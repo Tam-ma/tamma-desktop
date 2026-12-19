@@ -19,7 +19,7 @@ use super::receipt::{
     CodingCheck, CodingReceipt, DebugCheck, DebugReceipt, DocKind, ExperimentResult, HypothesisRef,
     Status, StepReceipt, WireQuestion,
 };
-use super::store::{ExperimentNote, Facts, HypothesisNote};
+use super::store::{ExperimentNote, Facts, HypothesisNote, UnavailableCheck};
 use super::{coding, debug, Kind};
 use crate::ports::{extract_json_object, PortError};
 use crate::requirements::stages::sha256_hex;
@@ -43,6 +43,12 @@ pub struct DevTurn {
     pub action: String,
     /// The provider routing role (`implementer` for stages that edit files).
     pub routing_role: String,
+    /// The Brain step's original raw role (for debugging), when a Brain step drove this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain_role: Option<String>,
+    /// Live turn id shared between `WORKFLOW.INPUTS.RECORDED` and `COST.TURN.RECORDED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_turn_id: Option<String>,
     pub prompt: String,
     #[serde(default)]
     pub approval_policy: tamma_providers::approvals::ReadPolicy,
@@ -584,8 +590,9 @@ fn reply_contract(kind: Kind, stage: &str, direct_fix: bool) -> String {
         (Kind::Coding, coding::RED) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"checks\": [{\"id\": \"acceptance\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\"}]",
         (Kind::Coding, coding::GREEN | coding::REFACTOR) => ", \"red_change_reason\": \"only when you had to change a red test: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
         (Kind::Coding, coding::RED_REVIEW) => ", \"review_approved\": true | false, \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
-        (Kind::Coding, coding::SELF_REVIEW) => ", \"review_approved\": true | false, \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
-        (Kind::Coding, coding::DESIGN | coding::VERIFY) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
+        (Kind::Coding, coding::SELF_REVIEW) => ", \"review_approved\": true | false, \"review_issues\": [{\"id\": \"a short stable id (letters, digits, _ or -)\", \"severity\": \"blocking\" | \"major\" | \"minor\" | \"nit\", \"category\": \"acceptance\" | \"plan\" | \"regression\" | \"security\" | \"edge_case\" | \"test\" | \"maintainability\" | \"style\" | \"documentation\" | \"performance\" | \"other\", \"assessment\": {\"impact\": \"data_loss\" | \"wrong_results\" | \"broken_feature\" | \"degraded\" | \"cosmetic\" | \"internal\", \"probability\": \"common\" | \"specific_inputs\" | \"rare\" | \"theoretical\", \"severity\": \"critical\" | \"major\" | \"minor\" | \"trivial\", \"workaround\": true | false, \"detectable\": true | false, \"reversible\": true | false, \"by_design\": true | false, \"impact_reason\": \"...\", \"probability_reason\": \"...\", \"severity_reason\": \"...\"}}], \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
+        (Kind::Coding, coding::DESIGN) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
+        (Kind::Coding, coding::VERIFY) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"unavailable\" (only run or traces) | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
         (Kind::Coding, _) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
         _ => "",
     };
@@ -613,9 +620,16 @@ fn guidance_mapping(kind: Kind, stage: &str) -> String {
             "The guidance's `telemetry`, its list of `evidence` and `attached` go in `document`; this object's `evidence` is only \"enough\" or \"thin\".\n",
         ),
         (Kind::Debug, debug::ROOT_CAUSE_REVIEW | debug::REVIEW)
-        | (Kind::Coding, coding::RED_REVIEW | coding::SELF_REVIEW) => m.push_str(
+        | (Kind::Coding, coding::RED_REVIEW | coding::SELF_REVIEW) => {
+            m.push_str(
             "A review decision in the guidance sets `review_approved`: `approve` or `APPROVE` is true; `request-changes`, `needs-discussion`, `REQUEST_CHANGES` or any other is false. The issues it asks for go in `document`, one per line with its severity, file and line. When you find nothing, `review_approved` is true and `document` says what you checked (the guidance's `summary.text`); counts such as `filesReviewed` and `issuesBySeverity` are not given.\n",
-        ),
+            );
+            if kind == Kind::Coding && stage == coding::SELF_REVIEW {
+                m.push_str(
+                    "Each issue also goes in `review_issues` with its id, severity and category (no text). The rules in the brief decide `review_approved`, whatever the guidance's own decision rule says.\n",
+                );
+            }
+        }
         _ => {}
     }
     m
@@ -748,6 +762,21 @@ pub fn prompt(
                 fence("tamma-root-cause", rc)
             ));
         }
+        // Self-review is told what verify could not run here, so its review says it.
+        if stage == coding::SELF_REVIEW {
+            let skipped: Vec<String> = f
+                .unavailable_checks
+                .iter()
+                .filter(|u| !u.required)
+                .map(|u| format!("- {} `{}`: {}", u.stage, u.id, u.why))
+                .collect();
+            if !skipped.is_empty() {
+                context.push_str(&format!(
+                    "\n### Checks that could not run on this computer\nThese were skipped, not passed. Check what you can by reading the change, and say in the document what stays unchecked.\n{}\n",
+                    fence("tamma-skipped-checks", &skipped.join("\n"))
+                ));
+            }
+        }
         if stage == coding::RED_REVIEW {
             if let Some(reason) = &f.red_change_reason {
                 context.push_str(&format!(
@@ -793,8 +822,13 @@ pub fn prompt(
         p.push_str("\n## What this run has so far\n");
         p.push_str(&context);
     }
+    let unavailable = if kind == Kind::Coding && stage == coding::VERIFY {
+        format!(" {UNAVAILABLE_CHECK}")
+    } else {
+        String::new()
+    };
     p.push_str(&format!(
-        "\n## Reply\n\nWork in the current folder. Leave committing to Tamma. Tamma runs the project's tests itself and counts the results from that run; it does not read counts from your reply. Put documents in `document` instead of writing them to files. {MISSING_PROGRAM} Reply with ONLY one JSON object:\n{}\n",
+        "\n## Reply\n\nWork in the current folder. Leave committing to Tamma. Tamma runs the project's tests itself and counts the results from that run; it does not read counts from your reply. Put documents in `document` instead of writing them to files. {MISSING_PROGRAM}{unavailable} Reply with ONLY one JSON object:\n{}\n",
         reply_contract(kind, stage, f.direct_fix_reason.is_some())
     ));
     if role_prompt.is_some_and(|r| !r.trim().is_empty()) {
@@ -950,6 +984,54 @@ fn shown_command(argv: &[String]) -> String {
     format!("`{}`", clip(&line, MAX_LINE))
 }
 
+/// What a coding stage does with a check it cannot run on this computer.
+pub const UNAVAILABLE_CHECK: &str = "If verify's `run` or `traces` check needs something this computer does not have (a browser, a device, an outside service, a tracing backend), do not fail or block the step for it: report that check as \"unavailable\" with what is missing as its evidence, and go on with every check that can run. Tamma records it as skipped and tells the review. Every other check that cannot run is failed, \"unavailable\" or not: the project's tests and lint are run by Tamma itself, and data and logs need their own evidence.";
+
+/// The evidence sent for an `unavailable` whose reply gave no real reason (the check fails).
+const UNAVAILABLE_WITHOUT_REASON: &str = "Reported as unavailable without saying what is missing.";
+
+/// The longest reason kept for an unavailable check.
+const MAX_UNAVAILABLE_WHY_CHARS: usize = 300;
+
+/// Whether an `unavailable` reason says nothing: too short to be evidence, or only words that
+/// restate the status ("n/a", "not available", "could not run", "skipped").
+fn is_empty_reason(why: &str) -> bool {
+    const FILLER: &[&str] = &[
+        "n",
+        "a",
+        "na",
+        "not",
+        "unavailable",
+        "available",
+        "applicable",
+        "could",
+        "can",
+        "cannot",
+        "couldn",
+        "can't",
+        "couldn't",
+        "t",
+        "run",
+        "be",
+        "skipped",
+        "skip",
+        "none",
+        "no",
+        "reason",
+        "given",
+        "here",
+        "this",
+        "check",
+        "is",
+        "was",
+    ];
+    why.chars().count() < coding::MIN_EVIDENCE_CHARS
+        || why
+            .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+            .filter(|w| !w.is_empty())
+            .all(|w| FILLER.contains(&w.to_lowercase().as_str()))
+}
+
 /// What a stage does when a command needs a program that is not installed.
 const MISSING_PROGRAM: &str = "If a command needs a program that is not installed, install it into this folder with the project's own package manager (for npm: `npm install --no-save --ignore-scripts <package>`, a package from the registry by name; Tamma asks the person when it must), never for the whole computer (no `-g`, `--global`, `brew`, `sudo`). Run its install scripts only when the person approved them. Only when it cannot be installed here, reply with status \"blocked\" and `missing_tool` naming the program and why it could not be installed: Tamma asks the person once how to go on.";
 
@@ -1025,6 +1107,9 @@ pub fn read_reply(kind: Kind, stage: &str, round: u32, raw: &str, facts: &Facts)
     }
     if let Some(b) = v["review_approved"].as_bool() {
         r.review_approved = Some(b);
+    }
+    if kind == Kind::Coding && stage == coding::SELF_REVIEW {
+        r.review_issues = super::receipt::read_review_issues(&v["review_issues"]);
     }
     match kind {
         Kind::Debug => read_debug(stage, round, &v, &mut r, &mut out),
@@ -1247,7 +1332,7 @@ fn read_coding(stage: &str, v: &Value, r: &mut StepReceipt, out: &mut Parsed) {
     if let Some(list) = v["checks"].as_array() {
         let mut checks = Vec::new();
         for x in list.iter().take(coding::MAX_CHECKS) {
-            let (Some(id), Some(status)) = (
+            let (Some(id), Some(said)) = (
                 x["id"]
                     .as_str()
                     .map(str::trim)
@@ -1255,12 +1340,46 @@ fn read_coding(stage: &str, v: &Value, r: &mut StepReceipt, out: &mut Parsed) {
                 x["status"]
                     .as_str()
                     .map(str::trim)
-                    .filter(|st| coding::STATUSES.contains(st)),
+                    .filter(|st| coding::STATUSES.contains(st) || *st == coding::UNAVAILABLE),
             ) else {
                 continue;
             };
-            let evidence = x["evidence"].as_str().unwrap_or_default();
-            if status == "n/a" && coding::na_needs_check(id) {
+            let mut evidence = x["evidence"].as_str().unwrap_or_default().to_owned();
+            let f = &mut out.facts;
+            f.unavailable_checks
+                .retain(|u| !(u.stage == stage && u.id == id));
+            let status = if said == coding::UNAVAILABLE {
+                // Could not run here. A reason that says nothing is no skip: the check fails,
+                // as an empty `n/a` would. Otherwise it is kept, and only `run` and `traces` at
+                // verify are skipped (sent as `n/a` with the reason); any other check fails.
+                let why: String = evidence
+                    .trim()
+                    .chars()
+                    .take(MAX_UNAVAILABLE_WHY_CHARS)
+                    .collect();
+                if is_empty_reason(&why) {
+                    evidence = UNAVAILABLE_WITHOUT_REASON.to_owned();
+                    "failed"
+                } else {
+                    let required = !coding::may_be_unavailable(stage, id);
+                    evidence = format!("Could not run here: {why}");
+                    f.unavailable_checks.push(UnavailableCheck {
+                        stage: stage.to_owned(),
+                        id: id.to_owned(),
+                        why,
+                        required,
+                    });
+                    if required {
+                        "failed"
+                    } else {
+                        "n/a"
+                    }
+                }
+            } else {
+                said
+            };
+            let evidence = evidence.as_str();
+            if said == "n/a" && coding::na_needs_check(id) {
                 out.na_claims.push(na_claim(id, &x["na"]));
             }
             let f = &mut out.facts;
@@ -1920,6 +2039,216 @@ mod tests {
         );
     }
 
+    /// The two verify checks that need what a computer may lack (a browser or device for
+    /// `run`, a tracing backend for `traces`) are skipped with their reason when they could not
+    /// run: they reach the cell as `n/a`, are kept as skipped here, and the stage passes when
+    /// every check that could run passed.
+    #[test]
+    fn an_unavailable_run_or_traces_check_is_skipped_with_its_reason_and_verify_passes() {
+        let raw = json!({"status": "succeeded", "checks": [
+            {"id": "build", "status": "done", "evidence": "npm run build: ok"},
+            {"id": "tests", "status": "done", "evidence": "npm test: 46 passed"},
+            {"id": "lint", "status": "done", "evidence": "npm run lint: clean"},
+            {"id": "run", "status": "unavailable", "evidence": "no browser on this computer to open the page"},
+            {"id": "logs", "status": "n/a", "evidence": "the change logs nothing",
+                "na": {"kind": "no_write_or_fail_path"}},
+            {"id": "traces", "status": "unavailable", "evidence": "no trace collector is running here"},
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data",
+                "na": {"kind": "no_write_or_fail_path"}}
+        ]})
+        .to_string();
+        let p = read_reply(Kind::Coding, coding::VERIFY, 0, &raw, &Facts::default());
+        let c = p.receipt.coding.clone().unwrap_or_default();
+        let status_of = |id: &str| {
+            c.checks
+                .iter()
+                .flatten()
+                .find(|x| x.id == id)
+                .map(|x| x.status.clone())
+        };
+        assert_eq!(status_of("run").as_deref(), Some("n/a"));
+        assert_eq!(status_of("traces").as_deref(), Some("n/a"));
+        assert!(coding::receipt_valid(&p.receipt));
+        assert_eq!(
+            coding::evidence_gaps(coding::VERIFY, Some(&c)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            p.facts.unavailable_checks,
+            [
+                UnavailableCheck {
+                    stage: coding::VERIFY.into(),
+                    id: "run".into(),
+                    why: "no browser on this computer to open the page".into(),
+                    required: false,
+                },
+                UnavailableCheck {
+                    stage: coding::VERIFY.into(),
+                    id: "traces".into(),
+                    why: "no trace collector is running here".into(),
+                    required: false,
+                },
+            ]
+        );
+        assert!(p.facts.coding_checks.contains(&(
+            coding::VERIFY.into(),
+            "run".into(),
+            "n/a".into()
+        )));
+    }
+
+    /// `unavailable` is no way around Tamma's own n/a check: at verify, data, logs (and every
+    /// other id but run and traces) that could not run stay failed and are kept as required,
+    /// so a change that writes data cannot skip the data check with one word.
+    #[test]
+    fn an_unavailable_data_or_logs_check_at_verify_stays_failed() {
+        for id in ["data", "logs", "build", "lint", "tests"] {
+            let raw = json!({"status": "succeeded", "checks": [
+                {"id": id, "status": "unavailable", "evidence": "no database or browser on this computer"}
+            ]})
+            .to_string();
+            let p = read_reply(Kind::Coding, coding::VERIFY, 0, &raw, &Facts::default());
+            let c = p.receipt.coding.clone().unwrap_or_default();
+            assert_eq!(
+                c.checks.clone().unwrap_or_default()[0].status,
+                "failed",
+                "{id}"
+            );
+            assert!(
+                coding::evidence_gaps(coding::VERIFY, Some(&c)).contains(&id.to_owned()),
+                "{id}"
+            );
+            assert!(p.na_claims.is_empty(), "{id}");
+            assert_eq!(
+                p.facts.unavailable_checks,
+                [UnavailableCheck {
+                    stage: coding::VERIFY.into(),
+                    id: id.into(),
+                    why: "no database or browser on this computer".into(),
+                    required: true,
+                }],
+                "{id}"
+            );
+        }
+    }
+
+    /// Outside verify nothing depends on this computer: an unavailable design item fails. A
+    /// later attempt that ran it drops the record.
+    #[test]
+    fn an_unavailable_check_outside_verify_stays_failed() {
+        let raw = json!({"status": "succeeded", "checks": [
+            {"id": "conventions", "status": "unavailable", "evidence": "no access to the style guide"}
+        ]})
+        .to_string();
+        let p = read_reply(Kind::Coding, coding::DESIGN, 0, &raw, &Facts::default());
+        let c = p.receipt.coding.unwrap_or_default();
+        assert_eq!(c.checks.unwrap_or_default()[0].status, "failed");
+        assert!(p.facts.unavailable_checks[0].required);
+        let raw = json!({"status": "succeeded", "checks": [
+            {"id": "conventions", "status": "done", "evidence": "read the module around the change"}
+        ]})
+        .to_string();
+        let again = read_reply(Kind::Coding, coding::DESIGN, 0, &raw, &p.facts);
+        assert!(again.facts.unavailable_checks.is_empty());
+    }
+
+    /// An `unavailable` with no reason, or one that only restates the status, is not a skip:
+    /// the check fails, as an empty `n/a` would be a gap, and nothing is kept as skipped.
+    #[test]
+    fn an_unavailable_check_without_a_real_reason_fails() {
+        for why in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("n/a"),
+            Some("Unavailable."),
+            Some("not available"),
+            Some("could not run"),
+            Some("N/A - skipped"),
+        ] {
+            let mut check = json!({"id": "run", "status": "unavailable"});
+            if let Some(w) = why {
+                check["evidence"] = json!(w);
+            }
+            let raw = json!({"status": "succeeded", "checks": [check]}).to_string();
+            let p = read_reply(Kind::Coding, coding::VERIFY, 0, &raw, &Facts::default());
+            let c = p.receipt.coding.clone().unwrap_or_default();
+            assert_eq!(
+                c.checks.clone().unwrap_or_default()[0].status,
+                "failed",
+                "{why:?}"
+            );
+            assert!(coding::evidence_gaps(coding::VERIFY, Some(&c)).contains(&"run".to_owned()));
+            assert!(p.facts.unavailable_checks.is_empty(), "{why:?}");
+        }
+    }
+
+    /// Self-review is told which verify checks were skipped and why, so its review says what
+    /// stays unchecked.
+    #[test]
+    fn self_review_is_told_which_checks_could_not_run_here() {
+        let inp = PromptInputs {
+            facts: Facts {
+                unavailable_checks: vec![UnavailableCheck {
+                    stage: coding::VERIFY.into(),
+                    id: "run".into(),
+                    why: "no browser on this computer".into(),
+                    required: false,
+                }],
+                ..Facts::default()
+            },
+            ..Default::default()
+        };
+        let text = prompt(Kind::Coding, coding::SELF_REVIEW, None, "# Review", &inp);
+        assert!(
+            text.contains("### Checks that could not run on this computer")
+                && text.contains("verify `run`: no browser on this computer"),
+            "{text}"
+        );
+        let green = prompt(Kind::Coding, coding::GREEN, None, "# Green", &inp);
+        assert!(!green.contains("Checks that could not run"));
+    }
+
+    /// Only verify is told how to report a check it cannot run here, and for which checks.
+    #[test]
+    fn verify_is_told_how_to_report_a_check_it_cannot_run() {
+        let verify = prompt(
+            Kind::Coding,
+            coding::VERIFY,
+            None,
+            "# Verify",
+            &PromptInputs::default(),
+        );
+        assert!(
+            verify.contains("\"unavailable\" (only run or traces)")
+                && verify.contains(UNAVAILABLE_CHECK),
+            "{verify}"
+        );
+        for stage in [
+            coding::GREEN,
+            coding::DESIGN,
+            coding::SESSION,
+            coding::SELF_REVIEW,
+        ] {
+            let text = prompt(
+                Kind::Coding,
+                stage,
+                None,
+                "# Coding",
+                &PromptInputs::default(),
+            );
+            assert!(!text.contains("unavailable"), "{stage}: {text}");
+        }
+        let debug = prompt(
+            Kind::Debug,
+            debug::FIX,
+            None,
+            "# Debug",
+            &PromptInputs::default(),
+        );
+        assert!(!debug.contains(UNAVAILABLE_CHECK));
+    }
+
     #[test]
     fn a_reply_that_is_not_json_fails_the_step() {
         let p = read_reply(
@@ -1991,5 +2320,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn self_review_reads_its_findings_and_is_asked_for_them() {
+        let raw = serde_json::json!({
+            "status": "succeeded",
+            "review_approved": false,
+            "notes": "NaN keys sort first",
+            "review_issues": [{"id": "nan-sort", "severity": "major", "category": "edge_case"}],
+        })
+        .to_string();
+        let p = read_reply(
+            Kind::Coding,
+            coding::SELF_REVIEW,
+            0,
+            &raw,
+            &Facts::default(),
+        );
+        assert_eq!(
+            p.receipt.review_issues,
+            Some(vec![super::super::receipt::ReviewIssue {
+                id: "nan-sort".into(),
+                severity: "major".into(),
+                category: "edge_case".into(),
+                assessment: None,
+            }])
+        );
+        // Other stages do not report findings.
+        let p = read_reply(Kind::Coding, coding::RED_REVIEW, 0, &raw, &Facts::default());
+        assert!(p.receipt.review_issues.is_none());
+        let contract = reply_contract(Kind::Coding, coding::SELF_REVIEW, false);
+        assert!(contract.contains("\"review_issues\""), "{contract}");
+        assert!(
+            contract.contains("\"probability_reason\"") && contract.contains("\"by_design\""),
+            "{contract}"
+        );
+        assert!(guidance_mapping(Kind::Coding, coding::SELF_REVIEW).contains("`review_issues`"));
+        assert!(!guidance_mapping(Kind::Coding, coding::RED_REVIEW).contains("`review_issues`"));
     }
 }

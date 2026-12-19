@@ -423,6 +423,7 @@ fn unreadable_local_checkpoints_report_a_store_error_for_every_incoming_operatio
         let policy = DevPolicy {
             kind,
             wait_secs: 60,
+            review_round_cap: tamma_workflows::devruns::coding::DEFAULT_REVIEW_ROUND_CAP,
         };
         for error in [
             policy

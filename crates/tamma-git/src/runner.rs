@@ -635,12 +635,22 @@ impl<'a> GitCmd<'a> {
                 (out.stdout, out.stderr, out.status.code())
             }
             Some(limit) => {
-                let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+                let done_signal =
+                    std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+                let read = |pipe: Option<Box<dyn std::io::Read + Send>>,
+                            sig: std::sync::Arc<(
+                                std::sync::Mutex<usize>,
+                                std::sync::Condvar,
+                            )>| {
                     std::thread::spawn(move || {
                         let mut buf = Vec::new();
                         if let Some(mut p) = pipe {
                             let _ = p.read_to_end(&mut buf);
                         }
+                        let (lock, cvar) = &*sig;
+                        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *count += 1;
+                        cvar.notify_all();
                         buf
                     })
                 };
@@ -649,23 +659,36 @@ impl<'a> GitCmd<'a> {
                         .stdout
                         .take()
                         .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+                    done_signal.clone(),
                 );
                 let err_reader = read(
                     child
                         .stderr
                         .take()
                         .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+                    done_signal.clone(),
                 );
                 let deadline = Instant::now() + limit;
+                let mut eof_poll = Duration::from_millis(1);
                 let code = loop {
                     if let Some(status) = child.try_wait()? {
                         break status.code();
                     }
-                    if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
                         kill_tree(&mut child);
                         break None;
                     }
-                    std::thread::sleep(Duration::from_millis(25));
+                    let remaining = deadline.saturating_duration_since(now);
+                    let (lock, cvar) = &*done_signal;
+                    let count = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *count >= 2 {
+                        drop(count);
+                        std::thread::sleep(eof_poll.min(remaining));
+                        eof_poll = (eof_poll * 2).min(Duration::from_millis(10));
+                    } else {
+                        let _ = cvar.wait_timeout(count, Duration::from_millis(25).min(remaining));
+                    }
                 };
                 let mut stderr = err_reader.join().unwrap_or_default();
                 if code.is_none() {
@@ -708,10 +731,17 @@ impl<'a> GitCmd<'a> {
             })),
             _ => None,
         };
+        let done_signal =
+            std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
         let stderr_reader = child.stderr.take().map(|pipe| {
+            let sig = done_signal.clone();
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
                 let _ = pipe.take((MAX_STDERR + 1) as u64).read_to_end(&mut buf);
+                let (lock, cvar) = &*sig;
+                let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *count += 1;
+                cvar.notify_all();
                 buf
             })
         });
@@ -719,18 +749,26 @@ impl<'a> GitCmd<'a> {
         let hit_cap = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stdout_reader = child.stdout.take().map(|pipe| {
             let hit_cap = hit_cap.clone();
+            let sig = done_signal.clone();
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
                 let _ = pipe.take(limit).read_to_end(&mut buf);
                 if buf.len() > max_stdout {
                     hit_cap.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
+                let (lock, cvar) = &*sig;
+                let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *count += 1;
+                cvar.notify_all();
                 buf
             })
         });
+        let expected_readers =
+            usize::from(stdout_reader.is_some()) + usize::from(stderr_reader.is_some());
         let deadline = self.timeout.map(|t| Instant::now() + t);
         let mut over_cap = false;
         let mut timed_out = false;
+        let mut eof_poll = Duration::from_millis(1);
         let code = loop {
             if let Some(status) = child.try_wait()? {
                 break status.code();
@@ -740,13 +778,25 @@ impl<'a> GitCmd<'a> {
                 over_cap = true;
                 kill_tree(&mut child);
             }
-            if deadline.is_some_and(|d| Instant::now() >= d) {
+            let now = Instant::now();
+            if deadline.is_some_and(|d| now >= d) {
                 timed_out = true;
                 kill_tree(&mut child);
                 let _ = child.wait();
                 break None;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            let remaining = deadline
+                .map(|d| d.saturating_duration_since(now))
+                .unwrap_or(Duration::from_millis(25));
+            let (lock, cvar) = &*done_signal;
+            let count = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if *count >= expected_readers || over_cap {
+                drop(count);
+                std::thread::sleep(eof_poll.min(remaining));
+                eof_poll = (eof_poll * 2).min(Duration::from_millis(10));
+            } else {
+                let _ = cvar.wait_timeout(count, Duration::from_millis(5).min(remaining));
+            }
         };
         let mut stdout_buf = stdout_reader
             .and_then(|t| t.join().ok())

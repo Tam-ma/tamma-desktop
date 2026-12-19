@@ -295,6 +295,9 @@ pub(crate) fn diff_escalation_summary(
             };
             format!("Stage {stage_id}: the review rounds ran out. {fixed} Request a revision or reject.")
         }
+        Choice::Person if decided_by == BY_RISK_GUARD => format!(
+            "Stage {stage_id}: the review rounds ran out. {CRITICAL_NEEDS_PERSON} Request a revision or reject."
+        ),
         Choice::Person => format!(
             "Stage {stage_id}: the review rounds ran out and {who} handed it to you. Request a revision or reject."
         ),
@@ -306,6 +309,7 @@ fn settler_label(decided_by: &str) -> &'static str {
     match decided_by {
         "majority" => "the team's majority",
         "orchestrator" | "orchestrator_red_flag" | "orchestrator_no_majority" => "the Orchestrator",
+        BY_RISK_GUARD => "the risk guard",
         _ => "Tamma",
     }
 }
@@ -427,6 +431,40 @@ pub(crate) struct RunInput<'a> {
     /// Team members (`(slot, route)`): `Some(None)` = unpinned (Orchestrator),
     /// `Some(Some(pin))` = strictly pinned member, `None` = no accepted turn route known.
     pub members: Vec<(String, Option<Option<tamma_providers::hub::ModelPin>>)>,
+}
+
+/// Who decided when the risk guard overruled an accept.
+pub(crate) const BY_RISK_GUARD: &str = "risk_guard";
+/// The risk guard's message.
+pub(crate) const CRITICAL_NEEDS_PERSON: &str =
+    "A finding is critical, so only a person can accept the work as done.";
+
+/// The cell's `IsCriticalByReviewer` (Tamma PR #743): the reviewer rated the issue critical (or
+/// blocker), or it is an open security finding (security, appsec, a vulnerability, …).
+pub(crate) fn critical_by_reviewer(issue: &Value) -> bool {
+    let severity = normalized(&issue["severity"]);
+    if matches!(severity.as_deref(), Some("critical" | "blocker")) {
+        return true;
+    }
+    let security = normalized(&issue["category"])
+        .is_some_and(|c| c.contains("secur") || c.contains("vuln") || c.contains("appsec"));
+    security && is_open(issue)
+}
+
+/// An accept with a critical finding open goes to the person, whoever decided it and at any
+/// dial; every other outcome stands.
+pub(crate) fn risk_guard(outcome: RunOutcome, review: &Value) -> RunOutcome {
+    let critical = review["issues"]
+        .as_array()
+        .is_some_and(|issues| issues.iter().any(critical_by_reviewer));
+    if outcome.answer.choice != Choice::Accept || !critical {
+        return outcome;
+    }
+    RunOutcome {
+        answer: Answer::rule(false, CRITICAL_NEEDS_PERSON),
+        decided_by: BY_RISK_GUARD,
+        team: outcome.team,
+    }
 }
 
 /// Output of the shared settle runner (`Workflows::execute_settle`).
@@ -1272,6 +1310,47 @@ mod tests {
         assert_eq!(ids, vec!["s".to_owned(), "a".to_owned()]);
         let (slots, ids) = red_flags(&open[1..], &votes[..1]);
         assert!(slots.is_empty() && ids.is_empty());
+    }
+
+    #[test]
+    fn the_risk_guard_gives_a_critical_accept_to_the_person_at_any_dial() {
+        let accept = |by: &'static str| RunOutcome {
+            answer: Answer {
+                choice: Choice::Accept,
+                reason: "good enough".into(),
+                invalid: false,
+                by_rule: false,
+            },
+            decided_by: by,
+            team: None,
+        };
+        for issue in [
+            json!({"id": "a", "severity": "critical", "category": "performance"}),
+            json!({"id": "b", "severity": "blocker", "category": "style"}),
+            json!({"id": "c", "severity": "major", "category": "security"}),
+            json!({"id": "d", "severity": "major", "category": "AppSec"}),
+            json!({"id": "e", "category": "vulnerability"}),
+        ] {
+            for by in ["orchestrator", "majority"] {
+                let out = risk_guard(accept(by), &review(json!([issue.clone()])));
+                assert_eq!(out.answer.choice, Choice::Person, "{issue} {by}");
+                assert_eq!(out.decided_by, BY_RISK_GUARD);
+                assert_eq!(out.answer.reason, CRITICAL_NEEDS_PERSON);
+            }
+        }
+        // A minor security nit, or a major non-security issue: the accept stands.
+        for issue in [
+            json!({"id": "f", "severity": "minor", "category": "security"}),
+            json!({"id": "g", "severity": "major", "category": "correctness"}),
+        ] {
+            let out = risk_guard(accept("orchestrator"), &review(json!([issue.clone()])));
+            assert_eq!(out.answer.choice, Choice::Accept, "{issue}");
+        }
+        // A revise with a critical finding open is not an accept: it stands.
+        let mut revise = accept("orchestrator");
+        revise.answer.choice = Choice::Revise;
+        let critical = review(json!([{"id": "a", "severity": "critical", "category": "security"}]));
+        assert_eq!(risk_guard(revise, &critical).answer.choice, Choice::Revise);
     }
 
     #[test]

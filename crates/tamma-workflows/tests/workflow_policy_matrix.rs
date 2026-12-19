@@ -61,6 +61,7 @@ fn each_required_coding_check_independently_requests_its_missing_evidence() {
     let backend = LocalBackend {
         kind: Kind::Coding,
         wait_secs: 60,
+        review_round_cap: tamma_workflows::devruns::coding::DEFAULT_REVIEW_ROUND_CAP,
     };
     for stage in coding::STAGE_IDS {
         let mut state = coding::State::initial(&[], 60);
@@ -114,6 +115,7 @@ fn a_failed_stage_receipt_is_consumed_once_even_when_it_retries_the_same_stage()
         let backend = LocalBackend {
             kind,
             wait_secs: 60,
+            review_round_cap: tamma_workflows::devruns::coding::DEFAULT_REVIEW_ROUND_CAP,
         };
         for &stage in stages {
             let token = match kind {
@@ -208,6 +210,7 @@ fn debug_receipts_progress_from_thin_evidence_to_a_reviewed_fix() {
     let backend = LocalBackend {
         kind: Kind::Debug,
         wait_secs: 60,
+        review_round_cap: tamma_workflows::devruns::coding::DEFAULT_REVIEW_ROUND_CAP,
     };
     let mut state = debug::State::initial(60);
     for (stage, fields, expected) in [
@@ -476,7 +479,7 @@ fn each_catalog_stage_can_only_read_outputs_from_preceding_stages_of_the_right_t
                 StageDef::Local { op, .. } => (
                     None,
                     match op {
-                        HygieneApply | CommitRun | CommitPush => true,
+                        HygieneApply | CommitRun | CommitPush | WriteDocs => true,
                         HygieneCheck | HygienePropose | HygieneApprove | HygieneReport
                         | CommitStage | CommitCheck | CommitApprove | CommitReport => false,
                     },
@@ -543,6 +546,7 @@ fn cancelled_debug_tokens_remain_terminal_when_a_late_receipt_arrives() {
     let backend = LocalBackend {
         kind: Kind::Debug,
         wait_secs: 60,
+        review_round_cap: tamma_workflows::devruns::coding::DEFAULT_REVIEW_ROUND_CAP,
     };
     let token = serde_json::to_string(&debug::State::initial(60)).unwrap();
     let stopped = backend.cancel(&token).unwrap();
@@ -624,6 +628,7 @@ fn local_backends_identify_their_runs_and_need_no_remote_session() {
         let backend = LocalBackend {
             kind,
             wait_secs: 60,
+            review_round_cap: tamma_workflows::devruns::coding::DEFAULT_REVIEW_ROUND_CAP,
         };
         let expected = match kind {
             Kind::Coding => "adl.coding",

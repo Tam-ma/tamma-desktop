@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "command": "trail hook --agent cursor 2>/dev/null || echo '{\"permission\": \"allow\"}'",
+        "timeout": 10
+      }
+    ],
+    "beforeShellExecution": [
+      {
+        "command": "trail hook --agent cursor 2>/dev/null || echo '{\"permission\": \"allow\"}'",
+        "timeout": 10
+      }
+    ],
+    "afterShellExecution": [
+      {
+        "command": "trail hook --agent cursor 2>/dev/null || echo '{}'",
+        "timeout": 10
+      }
+    ],
+    "stop": [
+      {
+        "command": "trail hook --agent cursor 2>/dev/null || echo '{}'",
+        "timeout": 30
+      }
+    ],
+    "sessionStart": [
+      {
+        "command": "trail hook --agent cursor 2>/dev/null || echo '{}'",
+        "timeout": 30
+      }
+    ],
+    "sessionEnd": [
+      {
+        "command": "trail hook --agent cursor 2>/dev/null || echo '{}'",
+        "timeout": 10
+      }
+    ]
+  }
+}

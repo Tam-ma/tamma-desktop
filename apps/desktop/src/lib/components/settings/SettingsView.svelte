@@ -36,6 +36,7 @@
   import KeybindingsEditor from "../views/KeybindingsEditor.svelte";
   import LegacyImportSection from "../views/LegacyImportSection.svelte";
   import BuiltInLevels from "./BuiltInLevels.svelte";
+  import RequirementsQuestionsSetting from "./RequirementsQuestionsSetting.svelte";
   import DevicesSettingsPanel from "./DevicesSettingsPanel.svelte";
   import EnvironmentsPanel from "./EnvironmentsPanel.svelte";
   import NetHostsPanel from "./NetHostsPanel.svelte";
@@ -339,6 +340,7 @@
               <Icon name="shield" size={13} />{i18n.t(tutorial.status?.completed ? "tutorial.settings.review" : "tutorial.settings.start")}
             </button>
           </section>
+          <RequirementsQuestionsSetting />
           <BuiltInLevels />
         </div>
       {/if}

@@ -18,6 +18,7 @@ import { affectedWorkflows } from "./policy/dial";
 import { rolesPrompt } from "./stores/rolesPrompt.svelte";
 import { requirements } from "./requirements/requirements.svelte";
 import { devruns } from "./devruns/devruns.svelte";
+import { tammaAi } from "./brain/brain.svelte";
 
 export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): void {
   switch (effect.type) {
@@ -51,6 +52,9 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
       return;
     case "devruns.refresh":
       void devruns.refresh();
+      return;
+    case "brain.waits.refresh":
+      void tammaAi.loadWaits();
       return;
     case "policy": {
       if (effect.change.old !== null && effect.change.old === effect.change.new) return;

@@ -425,6 +425,10 @@ pub struct PlumbingEntry {
 pub struct MatrixAction {
     pub id: String,
     pub level: u8,
+    /// Optional per-action override floor (`1..=101`, `<= level`): account overrides cannot
+    /// lower this action below `min_level` (rejected when set; clamped up when read).
+    #[serde(default)]
+    pub min_level: Option<u8>,
     pub about: String,
     #[serde(default)]
     pub examples: Vec<String>,
@@ -455,6 +459,19 @@ pub struct MatrixAction {
     pub renamed_from: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
+}
+
+impl MatrixAction {
+    /// Lowest level an account override may assign to this action.
+    /// Locked actions stay at [`ALWAYS_HUMAN`]; actions with `min_level` cannot go below it;
+    /// all other actions may be overridden down to 1.
+    pub fn min_override_level(&self) -> u8 {
+        if self.locked {
+            ALWAYS_HUMAN
+        } else {
+            self.min_level.unwrap_or(1).clamp(1, ALWAYS_HUMAN)
+        }
+    }
 }
 
 /// Raw deserialized TOML document before validation and indexing.
@@ -497,6 +514,14 @@ pub enum MatrixError {
     DuplicateId { id: String },
     #[error("action `{id}` has out-of-range level {level} (expected 0..={ALWAYS_HUMAN})")]
     InvalidLevel { id: String, level: u8 },
+    #[error(
+        "action `{id}` has invalid min_level {min_level} (expected 1..={ALWAYS_HUMAN} and <= level {level})"
+    )]
+    InvalidMinLevel {
+        id: String,
+        min_level: u8,
+        level: u8,
+    },
     #[error("action `{action}` references unknown `when` fact `{fact}` not defined in [facts]")]
     UnknownFact { action: String, fact: String },
     #[error("old key `{alias}` appears in multiple aliases lists (`{first}` and `{second}`)")]
@@ -718,6 +743,15 @@ impl ActionMatrix {
                     level: a.level,
                 });
             }
+            if let Some(min_level) = a.min_level {
+                if !(1..=ALWAYS_HUMAN).contains(&min_level) || min_level > a.level {
+                    return Err(MatrixError::InvalidMinLevel {
+                        id: a.id.clone(),
+                        min_level,
+                        level: a.level,
+                    });
+                }
+            }
             if !VALID_GROUPS.contains(&a.traits.group.as_str()) {
                 return Err(MatrixError::UnknownGroup {
                     id: a.id.clone(),
@@ -894,11 +928,11 @@ impl ActionMatrix {
         }
         let (lvl, source) = resolver.effective_level(self, &entry.id)?;
         // Level 0 is the shipped level of plain reads (`fs.read`, `git.read`): asked at no
-        // dial. An account override stays at 1 or above.
+        // dial. An account override stays at 1 or above, and never below the action's `min_level`.
         let floor = if source == LevelSource::Shipped && lvl == entry.level {
             0
         } else {
-            1
+            entry.min_override_level()
         };
         Some((lvl.clamp(floor, ALWAYS_HUMAN), source))
     }
@@ -987,23 +1021,23 @@ mod tests {
     fn shipped_matrix_loads_and_validates_cleanly() {
         let m = shipped_matrix();
         assert_eq!(m.schema, EXPECTED_SCHEMA);
-        assert_eq!(m.version, 2);
+        assert_eq!(m.version, 3);
         assert_eq!(m.dial.min, 0);
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
         assert_eq!(m.dial.never, 101);
-        // 344: 332 + 7 secret request/save actions (#125) + 2 disk-cache cleanup actions
-        // (#200) + the added-MCP-server tools (`mcp.servers.read`, `mcp.servers.call`) and
-        // Tamma's own start of a server (`mcp.server.start`).
-        assert_eq!(m.actions.len(), 344);
+        // 345: 332 + 7 secret request/save actions (#125) + 2 disk-cache cleanup actions
+        // (#200) + the added-MCP-server tools (`mcp.servers.read`, `mcp.servers.call`,
+        // `mcp.server.start`) + `orc.resolve.ambiguity`.
+        assert_eq!(m.actions.len(), 345);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);
 
         let always_ask_count = m.actions.iter().filter(|a| a.level == ALWAYS_HUMAN).count();
         // 61: #584's shell.invalid and shell.oversize, and #587's shell.run.elevated
-        // (supervisor's ruling); 68 with the seven secret request and save actions, which
-        // only the person answers.
-        assert_eq!(always_ask_count, 68);
+        // (supervisor's ruling); 68 with the seven secret request and save actions; 69 with
+        // `orc.resolve.ambiguity` (level 101, min_level 100).
+        assert_eq!(always_ask_count, 69);
 
         let locked: Vec<&str> = m
             .actions
@@ -1331,5 +1365,76 @@ aliases = ["platform-task:governance.policy.update"]
                 "data.read missing match rule {rule}"
             );
         }
+    }
+
+    #[test]
+    fn orc_resolve_ambiguity_ships_always_ask_with_min_level_100() {
+        let m = shipped_matrix();
+        let act = m
+            .action_by_id("orc.resolve.ambiguity")
+            .expect("orc.resolve.ambiguity exists");
+        assert_eq!(act.level, ALWAYS_HUMAN);
+        assert_eq!(act.min_level, Some(100));
+        assert_eq!(act.min_override_level(), 100);
+        assert!(!act.locked);
+        assert!(!act.judged);
+        assert_eq!(act.app, "orc");
+        assert_eq!(act.traits.group, "planning-and-analysis");
+        assert_eq!(act.traits.undo, ActionUndo::Hard);
+        assert_eq!(act.traits.affects, ActionAffects::User);
+        assert!(act.traits.flags.contains(&MatrixFlag::Mutating));
+        assert!(act.about.to_ascii_lowercase().contains("requirements"));
+
+        // Shipped effective level is 101 (always ask).
+        assert_eq!(
+            m.effective_level("orc.resolve.ambiguity"),
+            Some((ALWAYS_HUMAN, LevelSource::Shipped))
+        );
+
+        // An account override below 100 (e.g. 50 or 99) is clamped up to 100.
+        #[derive(Debug)]
+        struct FixedOverride(u8);
+        impl LevelResolver for FixedOverride {
+            fn effective_level(&self, _m: &ActionMatrix, _id: &str) -> Option<(u8, LevelSource)> {
+                Some((self.0, LevelSource::Override))
+            }
+        }
+        assert_eq!(
+            m.effective_level_with("orc.resolve.ambiguity", &FixedOverride(50)),
+            Some((100, LevelSource::Override))
+        );
+        assert_eq!(
+            m.effective_level_with("orc.resolve.ambiguity", &FixedOverride(99)),
+            Some((100, LevelSource::Override))
+        );
+        assert_eq!(
+            m.effective_level_with("orc.resolve.ambiguity", &FixedOverride(100)),
+            Some((100, LevelSource::Override))
+        );
+        assert_eq!(
+            m.effective_level_with("orc.resolve.ambiguity", &FixedOverride(101)),
+            Some((101, LevelSource::Override))
+        );
+    }
+
+    #[test]
+    fn loader_rejects_invalid_min_level() {
+        let zero = format!(
+            "{}\n[[action]]\nid = \"bad.zero\"\nlevel = 101\nmin_level = 0\nabout = \"x\"\nmatch = [\"stage(x)\"]\ntraits = {{ group = \"planning-and-analysis\", scope = \"tamma\", undo = \"hard\", affects = \"user\", cost = \"none\", flags = [\"mutating\"] }}\n",
+            minimal_valid_matrix()
+        );
+        assert!(matches!(
+            ActionMatrix::from_toml(&zero),
+            Err(MatrixError::InvalidMinLevel { id, min_level: 0, level: 101 }) if id == "bad.zero"
+        ));
+
+        let above = format!(
+            "{}\n[[action]]\nid = \"bad.above\"\nlevel = 80\nmin_level = 90\nabout = \"x\"\nmatch = [\"stage(x)\"]\ntraits = {{ group = \"planning-and-analysis\", scope = \"tamma\", undo = \"hard\", affects = \"user\", cost = \"none\", flags = [\"mutating\"] }}\n",
+            minimal_valid_matrix()
+        );
+        assert!(matches!(
+            ActionMatrix::from_toml(&above),
+            Err(MatrixError::InvalidMinLevel { id, min_level: 90, level: 80 }) if id == "bad.above"
+        ));
     }
 }

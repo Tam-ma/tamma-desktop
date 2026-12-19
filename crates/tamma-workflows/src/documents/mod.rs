@@ -70,10 +70,12 @@ document_types! {
     UxSpec => "ux-spec",
     Prose => "prose",
     WorkBrief => "work-brief",
+    Epic => "epic",
+    Stories => "stories",
 }
 
 /// Pinned registry size; changing it requires a conscious contract update.
-pub const DOCUMENT_TYPE_COUNT: usize = 18;
+pub const DOCUMENT_TYPE_COUNT: usize = 20;
 
 impl DocumentTypeKey {
     /// Case-sensitive parse; unknown keys fail with `DOCUMENT.TYPE.UNKNOWN`.
@@ -876,6 +878,17 @@ fn type_rules(key: DocumentTypeKey) -> Vec<String> {
             "Copy every exact/quoted string from the person's request or acceptance criteria character for character (the exact same spaces, quotes, arrows, and symbols) without reformatting (ASKED.EXACT_STRING_CHANGED).",
         ],
         K::Prose => &["body has text, not only whitespace (PROSE.BODY_BLANK)."],
+        K::Epic => &[
+            "slug is lower-case words joined by single hyphens (it names the epic's files).",
+            "No item is both in inScope and outOfScope (EPIC.SCOPE_OVERLAP).",
+            "slug is never a Windows device name: con, prn, aux, nul, com1…com9, lpt1…lpt9 (EPIC.SLUG_RESERVED).",
+            "touchesUi is true when the epic adds or changes anything a person sees or uses on screen.",
+        ],
+        K::Stories => &[
+            "Story ids (STORIES.DUPLICATE_STORY_ID) and slugs (STORIES.DUPLICATE_SLUG) are unique; a slug is lower-case words joined by single hyphens (it names the story's file).",
+            "Every story has at least one acceptance criterion; criterion ids (AC-1, AC-2, …) are unique within the story (STORIES.DUPLICATE_CRITERION_ID).",
+            "Every dependsOn entry is the id of a listed story (STORIES.UNRESOLVED_DEPENDENCY), never the story's own id (STORIES.SELF_DEPENDENCY), and dependencies form no cycle (STORIES.DEPENDENCY_CYCLE).",
+        ],
         K::WorkBrief => &[
             "findings, ambiguity, plan and testSpec are required objects; ux is required whenever plan.tasks[].files touches frontend files (WORK_BRIEF.UX_MISSING).",
             "Each part follows the same rules as its standalone document (findings, ambiguity-assessment, plan, test-spec and ux-spec), with pointers prefixed (/findings/..., /ambiguity/..., /plan/..., /testSpec/..., /ux/...).",
@@ -1024,7 +1037,64 @@ fn inline(s: &shape::Shape) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::collections::HashSet;
+
+    fn codes(key: DocumentTypeKey, body: &Value) -> Vec<String> {
+        validate_body(key, body, &ReferenceSets::default())
+            .violations
+            .into_iter()
+            .map(|v| v.code)
+            .collect()
+    }
+
+    /// The spec flow's kinds: their fixtures pass, their invalid fixtures are sent back with
+    /// the stated code, and each story rule sends a body back.
+    #[test]
+    fn epic_and_stories_check_what_their_files_are_named_and_built_from() {
+        use DocumentTypeKey as K;
+        for key in [K::Epic, K::Stories] {
+            assert!(
+                codes(key, &examples::valid_example(key)).is_empty(),
+                "{key}"
+            );
+            let (bad, code) = examples::invalid_example(key);
+            assert!(codes(key, &bad).contains(&code), "{key}: {code}");
+        }
+        let mut epic = examples::valid_example(K::Epic);
+        epic["slug"] = json!("Invoice Export");
+        assert!(codes(K::Epic, &epic).contains(&"SHAPE.INVALID_FORMAT".to_owned()));
+        for slug in ["con", "aux", "nul", "com1", "lpt9", "prn"] {
+            epic["slug"] = json!(slug);
+            assert!(
+                codes(K::Epic, &epic).contains(&"EPIC.SLUG_RESERVED".to_owned()),
+                "{slug}"
+            );
+        }
+        epic["slug"] = json!("console");
+        assert!(codes(K::Epic, &epic).is_empty());
+        let mut stories = examples::valid_example(K::Stories);
+        let criterion = stories["stories"][1]["acceptanceCriteria"][0].clone();
+        stories["stories"][1]["slug"] = json!("export-csv");
+        stories["stories"][1]["acceptanceCriteria"] = json!([criterion, criterion]);
+        stories["stories"][0]["dependsOn"] = json!(["S2"]);
+        let found = codes(K::Stories, &stories);
+        for code in [
+            "STORIES.DUPLICATE_SLUG",
+            "STORIES.DUPLICATE_CRITERION_ID",
+            "STORIES.DEPENDENCY_CYCLE",
+        ] {
+            assert!(found.contains(&code.to_owned()), "{code} in {found:?}");
+        }
+        stories["stories"][0]["dependsOn"] = json!(["S1"]);
+        assert!(codes(K::Stories, &stories).contains(&"STORIES.SELF_DEPENDENCY".to_owned()));
+        let mut empty = examples::valid_example(K::Stories);
+        empty["stories"][0]["acceptanceCriteria"] = json!([]);
+        assert!(
+            !codes(K::Stories, &empty).is_empty(),
+            "a story without criteria"
+        );
+    }
 
     /// Every document type's prompt carries an example body, and that example, sent back as a
     /// first attempt, passes the shape and semantic checks.
@@ -1195,6 +1265,45 @@ mod tests {
 
     /// The roombook-move diff review (Sonnet) as it replied: the `code-review.md` shape. Every
     /// difference from the review contract is a violation the contract's rules now name.
+    /// A local review round can only carry `blocking`, `major`, `minor` or `nit`; the cloud
+    /// reviewer's `suggestion` and `style` never reach a local completion check.
+    #[test]
+    fn a_local_review_rejects_any_severity_outside_its_four() {
+        let review = |severity: &str| {
+            serde_json::json!({
+                "subject": {"kind": "diff", "id": "d1", "revision": "r1"},
+                "verdict": "request_changes",
+                "summary": "Checked the sort.",
+                "issues": [{"id": "R1", "severity": severity, "category": "style",
+                    "description": "Rename the helper.", "proposedAction": "Rename it."}]
+            })
+        };
+        let at = |severity: &str| -> Vec<(String, String)> {
+            validate_body(
+                DocumentTypeKey::Review,
+                &review(severity),
+                &ReferenceSets::default(),
+            )
+            .violations
+            .into_iter()
+            .map(|v| (v.code, v.pointer))
+            .collect()
+        };
+        for allowed in ["blocking", "major", "minor", "nit"] {
+            assert_eq!(at(allowed), [], "{allowed}");
+        }
+        for other in ["style", "suggestion", "Minor", " nit"] {
+            assert_eq!(
+                at(other),
+                [(
+                    "SHAPE.INVALID_VALUE".to_owned(),
+                    "/issues/0/severity".to_owned()
+                )],
+                "{other}"
+            );
+        }
+    }
+
     #[test]
     fn the_roombook_review_reply_breaks_only_rules_the_contract_states() {
         let reply = serde_json::json!({
