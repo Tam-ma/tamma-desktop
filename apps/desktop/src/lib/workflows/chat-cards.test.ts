@@ -70,6 +70,12 @@ describe("live cards as rows of the main chat", () => {
 });
 
 describe("the rows the chat brings into view", () => {
+  it("reveals the pending question even when a progress note follows it, and stops after a reply", () => {
+    const rows = [msg("old", 10), msg("question", 20), msg("note", 30)];
+    expect(waitingRows(rows, [], undefined, "question")).toEqual([{ id: "question", since: 20 }]);
+    expect(waitingRows(rows)).toEqual([]);
+  });
+
   it("are the rows waiting on the person, oldest wait first, wherever they sit", () => {
     const cards = chatCardRows({ ...none, devruns: [run("dev", 15, true, 35)], requirements: [run("req", 12, true, 20)] });
     const rows = placeCards([msg("m1", 10), msg("m2", 40)], cards);
