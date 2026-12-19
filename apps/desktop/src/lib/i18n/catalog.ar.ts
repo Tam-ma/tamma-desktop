@@ -635,6 +635,13 @@ export const ar: Record<MessageKey, string> = {
 
   "right.startsHeading": "عمل ينتظر البدء",
   "right.lawhEmpty": "لا يوجد قرار بالانتظار.",
+  "right.tab.overview": "نظرة عامة",
+  "right.tab.decisions": "القرارات",
+  "right.tab.browser": "المتصفح",
+  "right.tab.simulator": "المحاكي",
+  "right.tab.simulatorShort": "المحاكي",
+  "right.tab.diff": "الفروق / طلب السحب",
+  "right.tab.diffShort": "الفروق",
   "right.browserUnavailable": "معاينة المتصفح غير متاحة.",
 
   "welcome.step.daemon": "البدء",

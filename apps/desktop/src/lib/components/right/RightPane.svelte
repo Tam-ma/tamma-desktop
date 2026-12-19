@@ -29,13 +29,13 @@
   import Icon, { type IconName } from "../primitives/Icon.svelte";
   import VirtualStream from "../primitives/VirtualStream.svelte";
 
-  const TABS: { id: RightTab; label: string; short: string; icon: IconName }[] = [
-    { id: "overview", label: "Overview", short: "Overview", icon: "activity" },
-    { id: "lawh", label: "Decisions", short: "Decisions", icon: "vote" },
-    { id: "browser", label: "Browser", short: "Browser", icon: "globe" },
-    { id: "simulator", label: "Simulator", short: "Sim", icon: "smartphone" },
-    { id: "diff", label: "Diff / PR", short: "Diff", icon: "fileDiff" },
-  ];
+  const TABS = $derived<{ id: RightTab; label: string; short: string; icon: IconName }[]>([
+    { id: "overview", label: i18n.t("right.tab.overview"), short: i18n.t("right.tab.overview"), icon: "activity" },
+    { id: "lawh", label: i18n.t("right.tab.decisions"), short: i18n.t("right.tab.decisions"), icon: "vote" },
+    { id: "browser", label: i18n.t("right.tab.browser"), short: i18n.t("right.tab.browser"), icon: "globe" },
+    { id: "simulator", label: i18n.t("right.tab.simulator"), short: i18n.t("right.tab.simulatorShort"), icon: "smartphone" },
+    { id: "diff", label: i18n.t("right.tab.diff"), short: i18n.t("right.tab.diffShort"), icon: "fileDiff" },
+  ]);
   const visibleTabs = $derived(TABS.filter((tab) => isRightTabEnabled(tab.id, i18n.experimental, ui.showDiffPrTab)));
   const tabGridCols = $derived(
     visibleTabs.length >= 5

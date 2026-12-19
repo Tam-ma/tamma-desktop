@@ -76,7 +76,7 @@
       >
         <div class="flex flex-wrap items-center gap-1.5">
           <span class="min-w-0 flex-1 truncate text-xs font-medium text-fg" title={node.title}>
-            {node.title}
+            <bdi>{node.title}</bdi>
           </span>
           <span
             class="inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] leading-none font-medium {meta.badgeClass}"

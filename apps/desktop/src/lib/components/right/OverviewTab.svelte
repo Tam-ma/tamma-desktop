@@ -268,7 +268,7 @@
           <div class="flex items-center justify-between gap-2 rounded-md border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-2xs text-warn">
             <span class="flex min-w-0 items-center gap-1.5">
               <Icon name="alert" size={12} class="shrink-0" />
-              <span class="truncate font-medium">{i18n.t("overview.status.stalePrefix")}: {flag.text}</span>
+              <span class="truncate font-medium">{i18n.t("overview.status.stalePrefix")}: <bdi>{flag.text}</bdi></span>
             </span>
             <button
               type="button"
@@ -298,7 +298,7 @@
               {#each model.status.waiting as item (item.id)}
                 <li class="flex items-start justify-between gap-2 text-2xs">
                   <span class="min-w-0 flex-1 text-fg">
-                    {item.text}
+                    <bdi>{item.text}</bdi>
                     {#if item.waitingOn}
                       <span class="ms-1 rounded bg-warn/15 px-1 py-0.5 text-[10px] font-medium text-warn">
                         {i18n.t("overview.status.waitingOn", { who: item.waitingOn })}
@@ -327,7 +327,7 @@
             <ul class="flex flex-col gap-1">
               {#each model.status.next as item (item.id)}
                 <li class="flex items-start justify-between gap-2 text-2xs">
-                  <span class="min-w-0 flex-1 text-fg">{item.text}</span>
+                  <span class="min-w-0 flex-1 text-fg"><bdi>{item.text}</bdi></span>
                   <button
                     type="button"
                     class="shrink-0 font-mono text-[10px] text-accent underline-offset-2 hover:underline"
@@ -350,7 +350,7 @@
             <ul class="flex flex-col gap-1">
               {#each model.status.done as item (item.id)}
                 <li class="flex items-start justify-between gap-2 text-2xs">
-                  <span class="min-w-0 flex-1 text-muted">{item.text}</span>
+                  <span class="min-w-0 flex-1 text-muted"><bdi>{item.text}</bdi></span>
                   <button
                     type="button"
                     class="shrink-0 font-mono text-[10px] text-accent underline-offset-2 hover:underline"
@@ -400,7 +400,7 @@
                     class="flex w-full items-center justify-between gap-2 rounded px-1 py-0.5 text-start text-2xs hover:bg-surface-2"
                     onclick={() => handleTarget(task.title, task.target)}
                   >
-                    <span class="min-w-0 flex-1 truncate text-fg" title={task.title}>{task.title}</span>
+                    <span class="min-w-0 flex-1 truncate text-fg" title={task.title}><bdi>{task.title}</bdi></span>
                     <span class="inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] leading-none {meta.badgeClass}">
                       <Icon name={meta.icon} size={9} />
                       <span>{i18n.t(meta.labelKey)}</span>
@@ -475,8 +475,8 @@
                   </span>
                 {/if}
               </div>
-              <p class="mt-0.5 truncate text-xs font-medium text-fg" title={doc.title}>{doc.title}</p>
-              <p class="mt-0.5 truncate text-2xs text-muted" title={doc.summary}>{doc.summary}</p>
+              <p class="mt-0.5 truncate text-xs font-medium text-fg" title={doc.title}><bdi>{doc.title}</bdi></p>
+              <p class="mt-0.5 truncate text-2xs text-muted" title={doc.summary}><bdi>{doc.summary}</bdi></p>
             </div>
             <span class="shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-medium {badge.cls}">
               {i18n.t(badge.key)}

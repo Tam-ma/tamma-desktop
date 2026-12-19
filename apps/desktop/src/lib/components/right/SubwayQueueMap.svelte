@@ -30,16 +30,19 @@
   const rtl = $derived(i18n.dir === "rtl");
   const STEP_X = 136;
   const PAD_X = 72;
-  const MAIN_Y = 48;
-  const BRANCH_FIRST_OFFSET = 64;
-  const BRANCH_GAP_Y = 44;
+  // Station labels sit above the line (under the "You are here" pill) so fan-out branches,
+  // which run below the line, never cross them.
+  const MAIN_Y = 74;
+  const LABEL_TOP = MAIN_Y - 48;
+  const BRANCH_FIRST_OFFSET = 40;
+  const BRANCH_GAP_Y = 40;
 
   const maxBranches = $derived(
     map.stations.reduce((max, st) => Math.max(max, st.branches.length), 0),
   );
   const svgWidth = $derived(Math.max(280, PAD_X * 2 + Math.max(0, map.stations.length - 1) * STEP_X));
   const svgHeight = $derived(
-    maxBranches > 0 ? MAIN_Y + BRANCH_FIRST_OFFSET + maxBranches * BRANCH_GAP_Y + 18 : MAIN_Y + 64,
+    maxBranches > 0 ? MAIN_Y + BRANCH_FIRST_OFFSET + maxBranches * BRANCH_GAP_Y + 18 : MAIN_Y + 16,
   );
 
   function branchY(branchOffsetIdx: number): number {
@@ -264,7 +267,7 @@
             dir={i18n.dir}
             class="absolute -translate-x-1/2 rounded px-1 py-0.5 text-center transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent"
             style:left="{cx}px"
-            style:top="{MAIN_Y - 14}px"
+            style:top="{LABEL_TOP}px"
             style:width="120px"
             aria-label="{st.title} — {i18n.t(meta.labelKey)}{st.reason ? `: ${st.reason}` : ''}"
             aria-describedby={st.reason && hoveredId === st.id ? "subway-reason-tip" : undefined}
@@ -279,12 +282,13 @@
             onblur={() => { if (hoveredId === st.id) hoveredId = null; }}
             onclick={() => onSelect(st.title, st.target)}
           >
-            <span class="block h-6"></span>
-            <span class="block truncate text-[11px] font-medium text-fg" title={st.title}>{st.title}</span>
-            <span class="mt-0.5 inline-flex items-center justify-center gap-0.5 text-[10px] {isAlert ? (st.status === 'blocked' ? 'text-danger' : 'text-warn') : st.isCurrent ? 'text-accent' : st.status === 'done' ? 'text-ok' : 'text-muted'}">
+            <span class="block truncate text-[11px] leading-4 font-medium text-fg" title={st.title}><bdi>{st.title}</bdi></span>
+            <span class="inline-flex max-w-full items-center justify-center gap-0.5 text-[10px] leading-4 {isAlert ? (st.status === 'blocked' ? 'text-danger' : 'text-warn') : st.isCurrent ? 'text-accent' : st.status === 'done' ? 'text-ok' : 'text-muted'}">
               <Icon name={meta.icon} size={10} />
-              <span>{i18n.t(meta.labelKey)}</span>
+              <span class="truncate">{i18n.t(meta.labelKey)}</span>
             </span>
+            <!-- Covers the station glyph so clicking the dot opens the station too. -->
+            <span class="block h-6"></span>
           </button>
 
           <!-- Parallel branch buttons -->
@@ -312,7 +316,7 @@
               <span class="inline-flex items-center gap-1">
                 <Icon name={bMeta.icon} size={10} />
                 <span class="font-medium">{br.role}</span>
-                <span class="max-w-20 truncate text-muted">{br.label}</span>
+                <span class="max-w-20 truncate text-muted"><bdi>{br.label}</bdi></span>
               </span>
             </button>
           {/each}

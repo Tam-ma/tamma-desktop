@@ -594,6 +594,13 @@ export const en = {
 
   "right.startsHeading": "Work waiting to start",
   "right.lawhEmpty": "No decision is waiting.",
+  "right.tab.overview": "Overview",
+  "right.tab.decisions": "Decisions",
+  "right.tab.browser": "Browser",
+  "right.tab.simulator": "Simulator",
+  "right.tab.simulatorShort": "Sim",
+  "right.tab.diff": "Diff / PR",
+  "right.tab.diffShort": "Diff",
   "right.browserUnavailable": "Browser preview is unavailable.",
 
   "welcome.step.daemon": "Start",
