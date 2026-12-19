@@ -51,7 +51,7 @@ fn late_answers_to_ended_local_runs_replay_the_stored_outcome_including_legacy_d
         let initial = serde_json::to_value(policy::State::initial(1, 60)).unwrap();
         let token = terminal_token(initial, stage, detail);
         let req = RequirementsPolicy::default()
-            .respond(&token, "old-question", "proceed", 0)
+            .respond("req-1", &token, "old-question", "proceed", None, 0)
             .unwrap();
         assert!(req.decision.is_terminal());
         assert_eq!(serde_json::to_value(req.decision).unwrap(), expected);

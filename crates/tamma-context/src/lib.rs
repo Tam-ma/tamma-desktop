@@ -25,7 +25,9 @@ mod frame;
 mod names;
 mod perms;
 mod project;
+pub mod projections;
 mod record;
+pub mod search;
 mod writer;
 
 #[cfg(test)]
@@ -43,11 +45,16 @@ use tokio::sync::oneshot;
 
 pub use error::{ContextError, Result};
 pub use names::{project_dir_name, thread_dir_name, ContextRef, ThreadKey, NO_PROJECT};
+pub use projections::{
+    ContextSnapshot, DecisionsProjection, FilesTouchedProjection, ProjectionKind, RecallChainEntry,
+    RecallQuery, RecallResult, SummaryProjection, TimelineProjection, PROJECTION_VERSION,
+};
 pub use record::{Receipt, Record, TurnOutput, RECORD_VERSION, TURN_OUTPUT};
+pub use search::{ReindexReport, SearchHit, SearchQuery, ThreadSummary};
 
 use perms::Owner;
 use project::{now_ms, Project};
-use writer::{Control, Draft, Msg, Writer};
+use writer::{run_search_worker, Control, Draft, Msg, SearchMsg, Writer};
 
 /// Store B's limits. The defaults are the design's; tests shrink them.
 #[derive(Debug, Clone)]
@@ -95,6 +102,8 @@ const STOPPED: &str = "the context writer has stopped";
 pub struct ContextStore {
     tx: SyncSender<Msg>,
     writer: Mutex<Option<JoinHandle<()>>>,
+    search_tx: SyncSender<SearchMsg>,
+    search_worker: Mutex<Option<JoinHandle<()>>>,
     /// Bytes of content queued and not yet taken by the writer.
     queued: Arc<AtomicUsize>,
     queue_bytes: usize,
@@ -176,9 +185,16 @@ impl ContextStore {
                 let _lock = lock;
                 writer.run(rx);
             })?;
+        let (search_tx, search_rx) = sync_channel(64);
+        let search_dir = dir.to_path_buf();
+        let search_handle = std::thread::Builder::new()
+            .name("tamma-context-search".into())
+            .spawn(move || run_search_worker(search_dir, search_rx))?;
         Ok(ContextStore {
             tx,
             writer: Mutex::new(Some(handle)),
+            search_tx,
+            search_worker: Mutex::new(Some(search_handle)),
             queued: Arc::new(AtomicUsize::new(0)),
             queue_bytes: config.queue_bytes,
         })
@@ -265,12 +281,94 @@ impl ContextStore {
         let hash = hash.to_owned();
         self.request(move |reply| Ok(Msg::Control(Control::Blob(project?, hash, reply))))
     }
+
+    /// Full-text FTS5 search across one project (or all projects when `project_id` is `None`).
+    ///
+    /// Runs on the dedicated read-only search worker via SQLite WAL so searches never block
+    /// turn writes or handoff recalls on the writer thread.
+    pub fn search(
+        &self,
+        query: SearchQuery,
+    ) -> impl Future<Output = Result<Vec<SearchHit>>> + Send + 'static {
+        let (reply, answer) = oneshot::channel();
+        let queued = self
+            .search_tx
+            .try_send(SearchMsg::Query(query, reply))
+            .map_err(|e| match e {
+                TrySendError::Full(_) => ContextError::Busy,
+                TrySendError::Disconnected(_) => ContextError::Unavailable(STOPPED.into()),
+            });
+        async move {
+            queued?;
+            answer
+                .await
+                .unwrap_or_else(|_| Err(ContextError::Unavailable(STOPPED.into())))
+        }
+    }
+
+    /// Rebuilds the SQLite FTS5 search index directly from Store B's immutable segment files.
+    pub fn reindex(
+        &self,
+        project_id: Option<&str>,
+    ) -> impl Future<Output = Result<ReindexReport>> + Send + 'static {
+        let pid = project_id.map(str::to_owned);
+        self.request(move |reply| Ok(Msg::Control(Control::Reindex(pid, reply))))
+    }
+
+    /// Lists threads recorded in `project_id`, most recently active first.
+    pub fn list_threads(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<ThreadSummary>>> + Send + 'static {
+        let project = names::project_id(Some(project_id));
+        self.request(move |reply| Ok(Msg::Control(Control::ListThreads(project?, limit, reply))))
+    }
+
+    /// Builds or incrementally updates one materialized projection (`context-snapshot`,
+    /// `decisions`, `files-touched`, `timeline`, or `summary`) for `(project_id, thread_key)`.
+    pub fn project(
+        &self,
+        project_id: &str,
+        thread_key: ThreadKey,
+        kind: ProjectionKind,
+        rebuild: bool,
+    ) -> impl Future<Output = Result<serde_json::Value>> + Send + 'static {
+        let project = names::project_id(Some(project_id));
+        self.request(move |reply| {
+            Ok(Msg::Control(Control::Project {
+                project_id: project?,
+                thread_key,
+                kind,
+                rebuild,
+                reply,
+            }))
+        })
+    }
+
+    /// Recalls structured multi-provider context for a thread (or the latest thread in
+    /// `project_id`), optionally following parent/preceding threads with tiered compression.
+    pub fn recall(
+        &self,
+        query: RecallQuery,
+    ) -> impl Future<Output = Result<RecallResult>> + Send + 'static {
+        self.request(move |reply| Ok(Msg::Control(Control::Recall(query, reply))))
+    }
 }
 
 impl ContextStore {
     /// Stops the writer once the batch in hand is written, and releases `context/.lock`. Later
     /// calls answer [`ContextError::Unavailable`].
     pub fn shutdown(&self) {
+        let _ = self.search_tx.send(SearchMsg::Shutdown);
+        let search_worker = self
+            .search_worker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(worker) = search_worker {
+            let _ = worker.join();
+        }
         let _ = self.tx.send(Msg::Control(Control::Shutdown));
         let writer = self.writer.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(writer) = writer {
@@ -332,5 +430,51 @@ impl ContextHandle {
     ) -> impl Future<Output = Result<Receipt>> + Send + 'static {
         let submitted = self.store().map(|s| s.submit_turn_output(out));
         async move { submitted?.await }
+    }
+
+    pub fn search(
+        &self,
+        query: SearchQuery,
+    ) -> impl Future<Output = Result<Vec<SearchHit>>> + Send + 'static {
+        let fut = self.store().map(|s| s.search(query));
+        async move { fut?.await }
+    }
+
+    pub fn reindex(
+        &self,
+        project_id: Option<&str>,
+    ) -> impl Future<Output = Result<ReindexReport>> + Send + 'static {
+        let fut = self.store().map(|s| s.reindex(project_id));
+        async move { fut?.await }
+    }
+
+    pub fn list_threads(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<ThreadSummary>>> + Send + 'static {
+        let fut = self.store().map(|s| s.list_threads(project_id, limit));
+        async move { fut?.await }
+    }
+
+    pub fn project(
+        &self,
+        project_id: &str,
+        thread_key: ThreadKey,
+        kind: ProjectionKind,
+        rebuild: bool,
+    ) -> impl Future<Output = Result<serde_json::Value>> + Send + 'static {
+        let fut = self
+            .store()
+            .map(|s| s.project(project_id, thread_key, kind, rebuild));
+        async move { fut?.await }
+    }
+
+    pub fn recall(
+        &self,
+        query: RecallQuery,
+    ) -> impl Future<Output = Result<RecallResult>> + Send + 'static {
+        let fut = self.store().map(|s| s.recall(query));
+        async move { fut?.await }
     }
 }

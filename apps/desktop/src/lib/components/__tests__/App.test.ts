@@ -91,13 +91,15 @@ describe("Locked 4-zone shell", () => {
 
     press("B", { shift: true });
     const pane = await screen.findByTestId("right-pane");
-    for (const tab of ["Decisions", "Diff / PR"]) {
+    for (const tab of ["Overview", "Decisions"]) {
       expect(within(pane).getByRole("tab", { name: new RegExp(tab) })).toBeInTheDocument();
     }
+    expect(within(pane).queryByRole("tab", { name: "Diff / PR" })).toBeNull();
     expect(within(pane).queryByRole("tab", { name: "Browser" })).toBeNull();
     expect(within(pane).queryByRole("tab", { name: "Simulator" })).toBeNull();
-    // Web decisions are on in the demo: the hosted Decisions view has its own "Open in browser",
-    // so the toolbar's "Open Externally ↗" steps aside on this tab.
+    // Switch to Decisions: hosted Decisions view has its own "Open in browser",
+    // so the toolbar's "Open Externally ↗" steps aside on that tab.
+    await userEvent.click(within(pane).getByRole("tab", { name: /Decisions/ }));
     expect(within(pane).queryByRole("button", { name: /Open Externally ↗/ })).toBeNull();
     expect(await within(pane).findByTestId("lawh-open-browser")).toBeInTheDocument();
     expect(within(pane).getByRole("switch", { name: "Auto-open" })).toBeInTheDocument();

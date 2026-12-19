@@ -51,6 +51,7 @@ it("preserves a dock split across reload and brings repeated checkpoint requests
   const before = state.dockSplit;
   state.toggleDockSplit();
   expect(new UiStore(localStorage).dockSplit).toBe(!before);
+  state.setShowDiffPrTab(true);
   state.zen = true;
   state.rightOpen = false;
   const request = state.focusCheckpointRequest;
@@ -63,13 +64,14 @@ it("preserves a dock split across reload and brings repeated checkpoint requests
 });
 
 it.each([
-  [[], ["lawh", "diff"]],
-  [["browser"], ["lawh", "browser", "diff"]],
-  [["simulator"], ["lawh", "simulator", "diff"]],
-  [["browser", "simulator"], ["lawh", "browser", "simulator", "diff"]],
+  [[], ["overview", "lawh"]],
+  [["browser"], ["overview", "lawh", "browser"]],
+  [["simulator"], ["overview", "lawh", "simulator"]],
+  [["browser", "simulator"], ["overview", "lawh", "browser", "simulator"]],
 ])("lists only reachable right tabs with flags %j", (flags, tabs) => {
-  const all: RightTab[] = ["lawh", "browser", "simulator", "diff"];
-  expect(all.filter((tab) => isRightTabEnabled(tab, flags))).toEqual(tabs);
+  const all: RightTab[] = ["overview", "lawh", "browser", "simulator", "diff"];
+  expect(all.filter((tab) => isRightTabEnabled(tab, flags, false))).toEqual(tabs);
+  expect(all.filter((tab) => isRightTabEnabled(tab, flags, true))).toEqual([...tabs, "diff"]);
 });
 
 it.each([true, false])("reads the system reduced-motion setting (%s)", (matches) => {

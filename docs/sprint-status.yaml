@@ -139,10 +139,20 @@ development_status:
 
   # ── Epic D13: Model-First Routing & Reliable Model Discovery ──
   epic-D13: in-planning
-  D13-1-canonical-model-identity: drafted                      # CanonicalModelId (exact-ID first, vendor/family/version, local/unknown namespacing) [P0]
+  D13-1-canonical-model-identity: done                         # CanonicalModelId (exact-ID first, vendor/family/version, local/unknown namespacing) [P0]
   D13-2-per-driver-model-discovery: drafted                    # Reliable verified discovery per driver (all drivers incl. Cursor/Gemini) + fixtures [P0]
   D13-3-scheduled-refresh-and-failure-visibility: drafted      # 5m scheduler, unified 6h TTL + 5m/15m/60m backoff, failure events & loud UI badges [P0]
   D13-4-model-routing-resolver-and-prefill: drafted            # 3-list ModelRoutingConfig (durable role_policies), bounded resolver (1-64), verified pre-fill [P0]
   D13-5-hub-wiring-migration-and-ipc: drafted                  # Hub wiring, ROLES.UNSERVED, migration (secondary+restrictions+tiers), flat writers, Desktop+unattended auth [P0]
   D13-6-runtime-failover-and-reviewer-independence: drafted    # Model-first failover (preferred+advance+model_size), context checks & canonical reviewer independence [P0]
   D13-7-desktop-settings-ui: drafted                           # Svelte Settings UI for role model order, company account order & third-party provider order [P0]
+
+  # ── Epic D14: Full Mode Brain-Driven Flows ──
+  epic-D14: in-planning
+  D14-1-protocol-v3-and-gateway-passthrough: drafted         # Protocol v3 DTOs, token claims, directive mapping, preflight Decision, gateway & Elsa plumbing [P0]
+  D14-2-brain-flow-routing-and-unified-lifecycle: drafted    # Brain auto routing with resolved workflow_id, unified desktop-work, phase receipt & privacy rules [P0]
+  D14-3-orchestrator-narration-stop-intervene-and-insist: drafted # Chat narration envelope, multi-run targeting, Stop/Intervene, Brain-driven insist, stop/skip events & follow-up [P0]
+  D14-4-test-command-action-levels-and-preflight-gates: drafted   # Separate selection vs authorization (test.run 30 with pinned confinement), Brain preflight gates [P0]
+  D14-5-brain-driven-new-project-flow-and-triggers: drafted  # Brain new-project workflow, TriggerDecision (Queued/Deferred), pull-triggered repo_pulled hygiene (live + on open), fingerprinted hygiene apply [P0]
+  D14-6-typed-step-execution-checks-and-delivery-facts: drafted   # StepKind dispatch, closed ReviewVerdict + CheckResultFact + DoneCheckFact + PreMergeFacts, Brain completion/delivery verdicts [P0]
+  D14-7-brain-driven-retries-timeouts-and-concurrency: drafted    # Brain retries/timeouts/recovery/concurrency, transport-only Desktop retry, Brain ask-or-run (no local dial check), full_v3 gate & 3-repo e2e [P0]

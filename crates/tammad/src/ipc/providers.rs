@@ -457,6 +457,15 @@ fn call(
                 params(raw)?,
             );
         }
+        "provider.cli.install.direct" => {
+            let gate = install_gate(state);
+            return super::cli_install::start_direct(
+                hub,
+                gate,
+                tamma_providers::cli_install::running_elevated(),
+                params(raw)?,
+            );
+        }
         "provider.account.login.terminal" => {
             let p: LoginTerminalParams = params(raw)?;
             let Some(launch) = hub

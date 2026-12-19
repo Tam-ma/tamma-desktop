@@ -2684,6 +2684,14 @@ fn role_resolved_event(
     e
 }
 
+/// A `TAMMA_SANDBOX_WRITE_ROOTS` value Tamma refuses: the error names the folder at fault.
+fn write_roots_refused(err: &tamma_core::sandbox_write_roots::WriteRootsError) -> HubError {
+    HubError::invalid(format!("{err}; the turn did not start")).with_data(json!({
+        "code": err.code(),
+        "path": err.path().to_string_lossy(),
+    }))
+}
+
 fn restrictions_unenforced(attempts: &[Value]) -> HubError {
     HubError::invalid(
         "no healthy provider account can enforce this turn's tool allowlist / turn budget",
@@ -5151,6 +5159,7 @@ impl ProviderHub {
             cwd: None,
             mcp_servers: self.default_mcp_servers.clone(),
             agent_pids: self.agent_pids.clone(),
+            sandbox_write_roots: Vec::new(),
         })
     }
 
@@ -9105,6 +9114,31 @@ impl ProviderHub {
                     }
                 };
                 ctx.cwd = cwd.clone();
+                // `TAMMA_SANDBOX_WRITE_ROOTS`, read for each attempt. A value that names a
+                // folder that is not absolute or not there refuses the turn (fail closed).
+                match tamma_core::sandbox_write_roots::from_env() {
+                    Ok(roots) => {
+                        ctx.sandbox_write_roots = roots.unwrap_or_default();
+                        // Only Claude Code (its shell commands, on macOS) and Codex take the
+                        // roots; say so when another driver runs a turn with them set.
+                        if !ctx.sandbox_write_roots.is_empty()
+                            && !matches!(inst.driver, DriverKind::ClaudeAgent | DriverKind::Codex)
+                        {
+                            tracing::warn!(
+                                instance_id = inst.instance_id.as_str(),
+                                driver = ?inst.driver,
+                                "TAMMA_SANDBOX_WRITE_ROOTS is set but this driver cannot cap writes; the turn runs without the cap"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        let _ = inner.attempts.finish(&fence);
+                        inner.state.cost.release(&fence.attempt_id);
+                        self.save(inner)?;
+                        self.emit(events);
+                        return Err(write_roots_refused(&err));
+                    }
+                }
                 // A4: the run's scratch folder is the agent's temporary folder, so its temp
                 // files stay in the run's data; the real `/tmp` stays outside the run.
                 let scratch_dir = spec
@@ -9368,7 +9402,9 @@ impl ProviderHub {
                 // reading runs in the background, never on the turn's path).
                 e.record_cli(Self::turn_cli(&dispatch.ctx));
                 if let Some((sb, run_root, scratch)) = dispatch.sandbox_candidate.take() {
-                    match sb.build_policy(&run_root, &scratch) {
+                    let write_roots = &dispatch.ctx.sandbox_write_roots;
+                    let write_roots = (!write_roots.is_empty()).then_some(write_roots.as_slice());
+                    match sb.build_turn_policy(&run_root, &scratch, write_roots) {
                         Ok((policy, read_only)) => match sb.verify_turn(&policy) {
                             Ok(receipt) => {
                                 tracing::debug!(
@@ -11722,6 +11758,37 @@ impl ProviderHub {
         crate::cli_install::Platform::current()
             .and_then(|p| crate::cli_install::recipe(&driver, p))
             .ok_or_else(crate::cli_install::no_recipe)
+    }
+
+    /// Whether direct verified installation for `driver` requires terms-on-install confirmation.
+    /// Fails closed (`true`) if the recipe table cannot be read for this platform.
+    pub fn cli_install_direct_terms_on_install(driver: &str) -> Result<bool, HubError> {
+        let parsed = crate::ids::DriverKind::parse(driver)?;
+        if !crate::direct_install::is_supported(&parsed) {
+            return Err(HubError::not_found(
+                "Direct verified installation is only available for Antigravity and Codex.",
+            ));
+        }
+        Ok(Self::cli_install_recipe(driver)
+            .map(|r| r.terms_on_install)
+            .unwrap_or(true))
+    }
+
+    /// Downloads, verifies (SHA-512/SHA-256), and installs the official CLI binary for `driver`
+    /// (`antigravity` or `codex`) into the standard per-user tool directory.
+    pub fn cli_install_direct(
+        &self,
+        driver: &str,
+    ) -> Result<crate::direct_install::DirectInstallResult, HubError> {
+        let parsed = crate::ids::DriverKind::parse(driver)?;
+        let target =
+            crate::direct_install::DirectDriver::from_driver(&parsed).ok_or_else(|| {
+                HubError::not_found(
+                    "Direct verified installation is only available for Antigravity and Codex.",
+                )
+            })?;
+        let env = self.ambient_vars();
+        crate::direct_install::install(target, &env)
     }
 
     /// Prepares an isolated PTY launch for running an instance's official CLI login command.

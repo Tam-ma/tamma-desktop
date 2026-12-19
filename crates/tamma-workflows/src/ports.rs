@@ -1630,6 +1630,8 @@ impl ImplementRequest {
             .and_then(|d| d.remove(PERSON_FEEDBACK))
             .and_then(|f| f.as_str().map(person_feedback));
         let mut prompt = format!("{} Edit files in the working directory. Leave committing to Tamma. Reply with JSON containing changed_files (relative paths) and summary.\n", self.instruction());
+        prompt.push_str(crate::role_prompts::KEEP_EXISTING_BEHAVIOUR);
+        prompt.push('\n');
         // What was asked comes first: the request, the person's answers and the approved
         // requirements, then the plan built from them.
         // Each line is fenced where it is made (the request, answers and requirements).
@@ -1703,7 +1705,7 @@ impl ImplementRequest {
         if !named.is_empty() && self.phase != ImplementPhase::Fix {
             // The criteria and test names are the planner's text: fenced, on this one line.
             prompt.push_str(&format!(
-                "\nAcceptance tests: write one test for each acceptance criterion and keep its criterion's id in the test's name, as planned (given as data): {}.",
+                "\nAcceptance tests: write one test for each acceptance criterion and keep its criterion's id in the test's name, as planned (given as data): {}. Write each as its own test case, not as subtests inside another test (such as `t.test`), so the test run names every failing test; grouping tests in a `describe` block is fine.",
                 crate::inputs::fenced_inline("tamma-acceptance-tests", &named.join("; "), usize::MAX)
             ));
         }
@@ -2076,6 +2078,18 @@ impl CommandOutcome {
 /// Runs a declared argv in a worktree.
 pub trait CommandRunner: Send + Sync + Debug {
     fn run(&self, cwd: &Path, argv: &[String], timeout: Duration) -> CommandOutcome;
+
+    /// Runs `argv` while polling `cancelled`; default delegates to [`Self::run`].
+    fn run_cancellable_with(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+        timeout: Duration,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> CommandOutcome {
+        let _ = cancelled;
+        self.run(cwd, argv, timeout)
+    }
 }
 
 /// `std::process` runner: argv only (no shell interpolation of untrusted text), cleared
@@ -2280,6 +2294,16 @@ fn read_bounded_stream(mut r: impl Read) -> Vec<u8> {
 
 impl CommandRunner for ProcessRunner {
     fn run(&self, cwd: &Path, argv: &[String], timeout: Duration) -> CommandOutcome {
+        self.run_cancellable_with(cwd, argv, timeout, &|| false)
+    }
+
+    fn run_cancellable_with(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+        timeout: Duration,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> CommandOutcome {
         #[cfg(unix)]
         if let Some(sandbox) = self
             .confine_with
@@ -2290,9 +2314,16 @@ impl CommandRunner for ProcessRunner {
                 .confine_with
                 .as_ref()
                 .is_some_and(|hub| hub.local_test_server_enabled());
-            return self.run_in_fresh_scratch(&sandbox, local_servers, cwd, argv, timeout);
+            return self.run_in_fresh_scratch(
+                &sandbox,
+                local_servers,
+                cwd,
+                argv,
+                timeout,
+                cancelled,
+            );
         }
-        self.run_cancellable(cwd, argv, timeout, || false)
+        self.run_cancellable(cwd, argv, timeout, cancelled)
     }
 }
 
@@ -2559,6 +2590,7 @@ impl ProcessRunner {
         cwd: &Path,
         argv: &[String],
         timeout: Duration,
+        cancelled: impl Fn() -> bool,
     ) -> CommandOutcome {
         let refused = |code: &str| {
             not_run(format!(
@@ -2586,7 +2618,7 @@ impl ProcessRunner {
             cwd,
             argv,
             timeout,
-            || false,
+            cancelled,
         ) {
             Ok(outcome) => outcome,
             Err(e) => {
@@ -4475,7 +4507,13 @@ mod tests {
             line.contains("AC-1 → ac1_ok; AC-2 → ACCEPTANCE-TEST"),
             "{line}"
         );
-        assert!(line.ends_with("</tamma-acceptance-tests>."), "{line}");
+        // Only Tamma's own rule follows the fence.
+        assert!(
+            line.ends_with(
+                "</tamma-acceptance-tests>. Write each as its own test case, not as subtests inside another test (such as `t.test`), so the test run names every failing test; grouping tests in a `describe` block is fine."
+            ),
+            "{line}"
+        );
     }
 
     #[test]

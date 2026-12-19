@@ -390,7 +390,7 @@ pub fn check_text(stage: &str, id: &str) -> &'static str {
         (DESIGN | SESSION, "error_handling") => "error handling, in the new code and in the existing code the change edits or relies on (each function it changes or directly calls, and the paths its acceptance criteria run through, such as saving and reloading): which failures are expected, what is retried, what fails closed, what the user sees; name each swallowed error on those paths (a catch that drops the error or returns a default without telling anyone) and put its fix in these design notes for green to make, or say why not",
         (DESIGN | SESSION, "logging") => "logging: what is logged at which level, with structured fields, no secrets or personal data, through the project's existing logger; where the project has no logger, where each failure on the existing paths the change edits or relies on is reported instead (stderr, a message on the page). \"The project has no logger\" alone is no reason to report nothing",
         (DESIGN | SESSION, "observability") => "observability: the traces, spans or metrics the new path adds (or why none)",
-        (DESIGN | SESSION, "data") => "data: inputs, edge cases, invalid data, migrations or data-shape changes, backward compatibility; state changes only after the write succeeds: a write that fails leaves no change visible (nothing in memory or a cache is updated before the write is done)",
+        (DESIGN | SESSION, "data") => "data: inputs, edge cases, invalid data, migrations or data-shape changes, backward compatibility. Ensure committed state changes only after the write succeeds, including in memory and caches. Preserve existing behaviour for unsaved work (edits the person made that are not yet written, held in memory or on screen) unless asked to change it",
         (RED | SESSION, "acceptance") => "a test for each acceptance criterion of the task, named with the criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it); Tamma counts a criterion as tested only by a test that carries its id",
         (RED | SESSION, "edge_cases") => "tests for the edge cases named in the design notes, and for items changed by the same operation conflicting with each other: when one operation changes several items at once, a test where the changed items clash with one another, not only with items it leaves alone (a series move whose moved bookings overlap each other)",
         (RED | SESSION, "invalid_input") => "tests for invalid input",
@@ -405,11 +405,11 @@ pub fn check_text(stage: &str, id: &str) -> &'static str {
         (VERIFY, "run") => "the change was run and its real output checked, not only the tests",
         (VERIFY, "logs") => "the logs it produces were read: no noise, no secrets, errors logged once with context",
         (VERIFY, "traces") => "the traces or metrics it adds show up",
-        (VERIFY, "data") => "the data it writes was read back; a migration was applied and reverted where there is one; a write made to fail leaves no change visible, because state changes only after the write succeeds (nothing in memory or a cache is updated before the write is done)",
+        (VERIFY, "data") => "read back the data written and apply and revert any migration. Force a write to fail and check that committed state and its cached copies stay unchanged and unsaved work behaves as requested",
         (SELF_REVIEW, "error_handling") => "error handling matches the design notes, in the new code and in the existing code the change edits or relies on; no swallowed errors on those paths",
         (SELF_REVIEW, "logging") => "logging matches the design notes: each failure on the existing paths the change edits or relies on is reported where a person or an operator sees it; no secrets or personal data",
         (SELF_REVIEW, "traces") => "traces and metrics match the design notes",
-        (SELF_REVIEW, "data") => "data handling, migrations and compatibility match the design notes; state changes only after the write succeeds: a write that fails leaves no change visible (nothing in memory or a cache is updated before the write is done)",
+        (SELF_REVIEW, "data") => "data handling, migrations and compatibility match the design notes. Check that committed state changes only after the write succeeds, including in memory and caches, and unsaved work behaves as requested",
         (SELF_REVIEW, "tests") => "tests cover the acceptance criteria, edge cases, invalid input and failure paths",
         (SELF_REVIEW | SESSION, "docs") => "docs and comments are updated where behaviour or usage changed",
         (SELF_REVIEW | SESSION, "config") => "config and environment changes are documented and have safe defaults",
@@ -566,6 +566,8 @@ pub struct State {
     pub proposed_red_tests_sha256: Option<String>,
     #[serde(default)]
     pub proposed_red_change_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved_red_changes: Vec<super::store::ApprovedRedChange>,
     #[serde(default)]
     pub red_tests_changed: bool,
     #[serde(default)]
@@ -911,6 +913,7 @@ impl State {
             red_rewrites: 0,
             proposed_red_tests_sha256: None,
             proposed_red_change_reason: None,
+            approved_red_changes: Vec::new(),
             red_tests_changed: false,
             refactor_done: false,
             debug_rounds: 0,
@@ -1046,6 +1049,9 @@ impl State {
                 question: w.question.clone(),
                 options: w.options.clone(),
                 questions: Vec::new(),
+                action_key: None,
+                assumed: false,
+                assumption_reason: None,
                 expires_at_ms: (w.expires_at_ms > 0).then_some(w.expires_at_ms),
             });
         }
@@ -1622,8 +1628,16 @@ impl State {
                         "red_change_rejected",
                     );
                 }
-                next.red_tests_sha256 = next.proposed_red_tests_sha256.take();
-                next.proposed_red_change_reason = None;
+                let accepted = next.proposed_red_tests_sha256.take();
+                let reason = next.proposed_red_change_reason.take().unwrap_or_default();
+                if let Some(sha) = accepted {
+                    next.approved_red_changes
+                        .push(super::store::ApprovedRedChange {
+                            sha256: sha.clone(),
+                            reason,
+                        });
+                    next.red_tests_sha256 = Some(sha);
+                }
                 next.red_tests_changed = true;
                 next.after_green()
             }
@@ -2131,6 +2145,9 @@ impl State {
             question: truncate(&q, 4_000),
             options,
             questions: Vec::new(),
+            action_key: None,
+            assumed: false,
+            assumption_reason: None,
             expires_at_ms: 0,
         });
         self
@@ -2345,6 +2362,9 @@ impl State {
             question: missing_tool::question(stage_label(&stage, false), t),
             options: missing_tool::options(t),
             questions: Vec::new(),
+            action_key: None,
+            assumed: false,
+            assumption_reason: None,
             expires_at_ms: 0,
         });
         self
@@ -2552,6 +2572,9 @@ impl State {
                 WaitChoice::new(CHOICE_ABORT, "Stop the run"),
             ],
             questions: Vec::new(),
+            action_key: None,
+            assumed: false,
+            assumption_reason: None,
             expires_at_ms,
         });
         self
@@ -2681,6 +2704,9 @@ impl State {
                 WaitChoice::new(CHOICE_ABORT, "Stop"),
             ],
             questions: Vec::new(),
+            action_key: None,
+            assumed: false,
+            assumption_reason: None,
             expires_at_ms: 0,
         });
         self
@@ -2707,6 +2733,9 @@ impl State {
                 WaitChoice::new(CHOICE_ABORT, "Stop"),
             ],
             questions: Vec::new(),
+            action_key: None,
+            assumed: false,
+            assumption_reason: None,
             expires_at_ms: 0,
         });
         self
@@ -2821,23 +2850,23 @@ impl State {
         match self.stage.as_str() {
             SESSION if self.direct_fix_reason.is_some() => "This is a direct fix round (skipping `design` and `red`) addressing the send-back findings below. Fix the reported issues in the implementation, following the earlier design notes where present, add or change tests as needed to cover the findings without breaking existing tests, refactor for clarity, and check docs/config. Report tests_passed from the full run.".into(),
             SESSION => {
-                let mut g = String::from("Complete the task test-first in one session: (1) design — read the surrounding code and conventions and decide error handling, logging, observability and data handling; (2) red — write lean, fast, in-process failing tests matching the project's existing test style covering every acceptance criterion (named with its criterion's id, e.g. AC-1 → `ac1_…`), edge cases, invalid input, failure paths and logs/traces (test modules, HTTP handlers, Worker fetch/Durable Objects, and UI logic directly via in-process calls or lightweight stubs instead of writing custom headless-browser/CDP harnesses or spawning dev servers such as `wrangler dev` or `vite` inside unit tests), leaving existing passing test assertions unchanged (add new test cases for new or changed behaviour rather than modifying existing tests, since Tamma runs your test diff on top of the unmodified base code to verify red and editing an existing test causes `old_test_broke`), run them to confirm every new test fails for the missing behaviour (a test the plan's acceptanceTests marks `\"constraint\": true` is a guard: name it exactly as the plan lists it; it passes now and must still pass after the change; any other new test that already passes before the change gets red sent back, so add no extra regression tests that pass now); tests must not read git history (such as `git show`), the network, or files outside the project — verify existing behaviour by running it; do not commit them, or anything later: the run's git folder is read-only to you, and Tamma makes the commits itself; (3) green — implement the task against those design decisions so every test passes without editing the red tests (if a red test is genuinely wrong, explain why in coding.red_change_reason so a reviewer can decide); keep existing UI forms and controls unchanged unless the request asks to modify them (never add unrequested extra inputs to existing forms), and place helper text or dynamic hints outside `<label>` (linked via `aria-describedby`), never nested inside `<label>`; (4) refactor — clean up the code while keeping all tests green and leaving the red tests untouched; (5) docs and config — update docs, comments and config defaults where behaviour or usage changed. Verify via the project's test suite, linter, and fast in-process checks; once the full test suite and linter pass once cleanly and docs/config are updated, finish promptly — do not run repeated multi-iteration test soak loops, launch dev servers (such as `npm start` or `wrangler dev`) for manual loopback smoke checks, leave background servers running, probe external/browser MCP tools (Tamma runs automated visual browser verification right after implement), or reorganize already-passing test helpers. Keep your final `document` field compact (~1–2 KiB: short bullet summary of design choices, changed files, and verification outcome; Tamma reads the git diff and test output directly). Tamma measures the red tests itself on the base code plus your new test files and measures green on the working tree, so do not compute hashes or report test counts.");
+                let mut g = String::from("Complete the task test-first in one session: (1) design — read the surrounding code and conventions and decide error handling, logging, observability and data handling; (2) red — write lean, fast, in-process tests matching the project's existing test style covering every acceptance criterion (named with its criterion's id, e.g. AC-1 → `ac1_…`), edge cases, invalid input, failure paths and logs/traces (test modules, HTTP handlers, Worker fetch/Durable Objects, and UI logic directly via in-process calls or lightweight stubs instead of writing custom headless-browser/CDP harnesses or spawning dev servers such as `wrangler dev` or `vite` inside unit tests), leaving existing passing test assertions unchanged (add new test cases for new or changed behaviour rather than modifying existing tests, since Tamma runs your test diff on top of the unmodified base code to verify red and editing an existing test causes `old_test_broke`). Run them to confirm each new test except a planned guard fails for missing behaviour (a test the plan's acceptanceTests marks `\"constraint\": true` is a guard: name it exactly as the plan lists it; it passes now and must still pass after the change; any other new test that already passes before the change gets red sent back, so add no extra regression tests that pass now); tests must not read git history (such as `git show`), the network, or files outside the project — verify existing behaviour by running it; do not commit them, or anything later: the run's git folder is read-only to you, and Tamma makes the commits itself; (3) green — implement the task against those design decisions so every test passes without editing the red tests (if a red test is genuinely wrong, explain why in coding.red_change_reason so a reviewer can decide); keep existing UI forms and controls unchanged unless the request asks to modify them (never add unrequested extra inputs to existing forms), and place helper text or dynamic hints outside `<label>` (linked via `aria-describedby`), never nested inside `<label>`; (4) refactor — clean up the code while keeping all tests green and leaving the red tests untouched; (5) docs and config — update docs, comments and config defaults where behaviour or usage changed. Verify via the project's test suite, linter, and fast in-process checks; once the full test suite and linter pass once cleanly and docs/config are updated, finish promptly — do not run repeated multi-iteration test soak loops, launch dev servers (such as `npm start` or `wrangler dev`) for manual loopback smoke checks, leave background servers running, probe external/browser MCP tools (Tamma runs automated visual browser verification right after implement), or reorganize already-passing test helpers. Keep your final `document` field compact (~1–2 KiB: short bullet summary of design choices, changed files, and verification outcome; Tamma reads the git diff and test output directly). Tamma measures the red tests itself on the base code plus your new test files and measures green on the working tree, so do not compute hashes or report test counts.");
                 if self.is_revision_run {
                     g.push_str(" This is a revision: when the findings change no behaviour (naming, comments, structure), add no tests and give the existing tests that cover the change as the acceptance evidence; Tamma then keeps those tests unchanged as it would new red tests.");
                 }
                 g
             }
-            DESIGN => "Write the design notes for this task before any code: read the surrounding code and the project's conventions, then decide the error handling, the logging, the observability and the data handling. Run no tests here: the red step runs them. Give the notes in full in `document`: Tamma keeps them on this computer and gives them to every later step (red, green, refactor, review). Change no files.".into(),
+            DESIGN => "Write the design notes for this task before any code: read the surrounding code, existing tests for every module you plan to modify, and the project's conventions, then decide the error handling, the logging, the observability and the data handling. Keep all existing behaviour and existing test contracts unchanged unless the request or approved requirements explicitly ask to change them; if the requirements explicitly ask to change an existing behaviour covered by an existing test, record which existing test(s) are superseded and cite the requirement so `red`, `green`, and `red_review` can handle the contract change explicitly. Run no tests here: the red step runs them. Give the notes in full in `document`: Tamma keeps them on this computer and gives them to every later step (red, green, refactor, review). Change no files.".into(),
             RED => {
-                let mut g = String::from("Write the failing tests for this task from the design notes: the acceptance tests, the edge cases, invalid input, the failure paths (the error handling actually works) and the logs and traces emitted where the project tests them. Run them with the project's own test command and read the output. Name each acceptance test with its criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it). Every new test must fail, and fail because the behaviour is missing (an assertion, or code that does not exist yet), not because the test is broken. A test the plan's acceptanceTests marks `\"constraint\": true` is a guard: it checks what must not change, so it passes now and must still pass after the change; it is not one of the failing tests. Tests must not read git history (such as `git show`), the network, or files outside the project; verify existing behaviour by running it. Report coding.fail_reason (assertion | missing_code) and the run output as a test_report document; when Tamma runs the project's test command itself, its own run decides both. Tamma counts the tests written and failing from its own run, so do not report counts or tests_passed. Tamma hashes the red test files itself and records the hash, so do not compute or report one.");
+                let mut g = String::from("Write the failing tests for this task from the design notes: the acceptance tests, the edge cases, invalid input, the failure paths (the error handling actually works) and the logs and traces emitted where the project tests them. Keep existing behaviour and existing passing test assertions unchanged unless the requirements explicitly ask to change them, and leave existing tracked test files untouched during `red` (editing an existing test in `red` breaks it against unmodified base code and causes `old_test_broke`). Never write a new test that contradicts an existing passing test for an unrequested behaviour change. When the requirements explicitly ask to change an existing behaviour covered by an existing test, write the new failing test for the requested behaviour here in `red` (leaving the existing test untouched so it still passes on base code) and update the superseded existing test in `green` with a `red_change_reason` citing that requirement so `red_review` can approve and record it. Run them with the project's own test command and read the output. Name each acceptance test with its criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it). Each new test except a planned guard must fail because the behaviour is missing (an assertion, or code that does not exist yet), not because the test is broken. A test the plan's acceptanceTests marks `\"constraint\": true` is a guard: name it exactly as the plan lists it. It must pass before and after the change. Tests must not read git history (such as `git show`), the network, or files outside the project; verify existing behaviour by running it. Report coding.fail_reason (assertion | missing_code) and the run output as a test_report document; when Tamma runs the project's test command itself, its own run decides both. Tamma counts the tests written and failing from its own run, so do not report counts or tests_passed. Tamma hashes the red test files itself and records the hash, so do not compute or report one.");
                 if self.is_revision_run {
                     g.push_str(" This is a revision: when the findings change no behaviour (naming, comments, structure), add no tests and give the existing tests that cover the change as the acceptance evidence; Tamma then keeps those tests unchanged as it would new red tests.");
                 }
                 g
             }
             GREEN if self.direct_fix_reason.is_some() => "This is a direct fix round (skipping `design` and `red`) addressing the send-back findings below. Fix the reported issues in the implementation, following the earlier design notes where present, and add or change tests as needed to cover the findings without breaking existing tests. Report tests_passed from the run.".into(),
-            GREEN => "Make the red tests pass by implementing the task against the design notes. Do not edit the red tests: Tamma hashes them after this step and compares the hash with red's, so do not compute or report one. If a red test is wrong and must change, change it, and say why in coding.red_change_reason; a reviewer decides. Report tests_passed from the run.".into(),
-            RED_REVIEW => format!("The implementation changed the red tests (sha256 {} → {}) and gave this reason: \"{}\". Review only that change: accept it (review_approved: true) when the test was wrong and the change keeps testing the acceptance criteria; otherwise reject it (review_approved: false). Change no files.",
+            GREEN => "Make the red tests pass by implementing the task against the design notes. Leave the red tests and existing tracked test files unchanged by default: Tamma hashes them after this step and compares the hash with red's, so do not compute or report one. Two reviewer-gated routes exist via coding.red_change_reason → red_review: (1) if a newly written red test is genuinely wrong or conflicts with an existing tracked test because of an unrequested behaviour change, keep the existing tracked test unchanged, fix the conflicting new red test (and implementation) so all tests pass, and explain the conflict in coding.red_change_reason; (2) only when the requirements explicitly ask to change an existing behaviour asserted by an existing tracked test, update that superseded expectation alongside the implementation and cite the specific requirement (e.g. AC-id) in coding.red_change_reason so red_review can approve and record the contract change. Never weaken or change an existing tracked test without an explicit requirement citation. Report tests_passed from the run.".into(),
+            RED_REVIEW => format!("The implementation changed guarded test files (sha256 {} → {}) and gave this reason: \"{}\". Review only that change: accept it (review_approved: true) when (1) a newly written red test was wrong or conflicted with an existing tracked test because of an unrequested behaviour change and the updated test still covers the acceptance criteria, OR (2) an existing tracked test's expectation was updated because the requirements explicitly ask for that behaviour change, the reason cites that specific requirement, and no unrelated assertions were weakened. Reject it (review_approved: false) if it weakens acceptance coverage or alters/weakens an existing tracked test without an explicit requirement citation. Change no files.",
                 self.red_tests_sha256.as_deref().unwrap_or(""), self.proposed_red_tests_sha256.as_deref().unwrap_or(""), self.proposed_red_change_reason.as_deref().unwrap_or("")),
             REFACTOR if self.direct_fix_reason.is_some() => "Refactor the changed code for clarity without changing behaviour. Keep every test green without weakening tests. Report tests_passed from the full run.".into(),
             REFACTOR => "Refactor the new code for clarity without changing behaviour. Keep every test green and leave the red tests unchanged (Tamma checks their hash itself; do not compute one). Report tests_passed from the full run.".into(),
@@ -4091,19 +4120,25 @@ mod tests {
         assert_eq!(evidence_gaps(VERIFY, v.coding.as_ref()), ["tests"]);
     }
 
-    /// The data checks ask for state that changes only after the write succeeds, and the steps
+    /// The data checks distinguish committed state from unsaved work, and the steps
     /// with an error handling, logging or data item say how an n/a on them is given.
     #[test]
     fn data_checks_ask_for_write_then_state_and_na_needs_a_checkable_reason() {
-        for stage in [DESIGN, VERIFY, SELF_REVIEW] {
-            assert!(
-                check_text(stage, "data").contains("state changes only after the write succeeds"),
-                "{stage}"
-            );
+        for stage in [DESIGN, SESSION, VERIFY, SELF_REVIEW] {
+            let data = check_text(stage, "data");
+            assert!(data.contains("unsaved work"), "{stage}");
+            if stage == VERIFY {
+                assert!(data.contains("Force a write to fail"));
+                assert!(data.contains("committed state and its cached copies stay unchanged"));
+            } else {
+                assert!(
+                    data.contains("committed state changes only after the write succeeds"),
+                    "{stage}"
+                );
+            }
             let b = State::initial(&[], DEFAULT_WAIT_SECS).go(stage).brief();
             assert!(b.contains(NA_RULE), "{stage}");
         }
-        assert!(check_text(DESIGN, "data").contains("a write that fails leaves no change visible"));
         for stage in [RED, GREEN, REFACTOR] {
             let b = State::initial(&[], DEFAULT_WAIT_SECS).go(stage).brief();
             assert!(!b.contains(NA_RULE), "{stage}");

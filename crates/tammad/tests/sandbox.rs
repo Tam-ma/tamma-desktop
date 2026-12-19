@@ -756,6 +756,7 @@ fn unsupported_providers_stay_unverified_even_with_live_daemon_sandbox() {
             cwd: Some(f.run.clone()),
             mcp_servers: Vec::new(),
             agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            sandbox_write_roots: Vec::new(),
         }
     };
     let codex_ctx = dummy_inst("codex", json!({}));

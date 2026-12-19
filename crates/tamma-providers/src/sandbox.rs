@@ -154,7 +154,22 @@ impl CommandSandbox {
         run_root: &Path,
         scratch: &Path,
     ) -> Result<(Policy, Vec<PathBuf>), PolicyError> {
-        let (builder, accepted_ro) = self.policy_builder(run_root, scratch)?;
+        self.build_turn_policy(run_root, scratch, None)
+    }
+
+    /// [`Self::build_policy`] for a turn, with `TAMMA_SANDBOX_WRITE_ROOTS` when it is set
+    /// (`write_roots`): commands then write only inside those folders and `scratch`, and the run
+    /// folder is read only unless one of them holds it. `None` is [`Self::build_policy`].
+    pub fn build_turn_policy(
+        &self,
+        run_root: &Path,
+        scratch: &Path,
+        write_roots: Option<&[PathBuf]>,
+    ) -> Result<(Policy, Vec<PathBuf>), PolicyError> {
+        let (mut builder, accepted_ro) = self.policy_builder(run_root, scratch)?;
+        if let Some(roots) = write_roots {
+            builder = builder.write_roots(roots.to_vec());
+        }
         Ok((builder.build()?, accepted_ro))
     }
 
@@ -371,6 +386,7 @@ impl CommandSandbox {
                 home: self.home.clone(),
                 run_root: policy.run_root().to_path_buf(),
                 scratch: policy.scratch().to_path_buf(),
+                write_roots: policy.write_roots().map(<[PathBuf]>::to_vec),
                 read_only: read_only.to_vec(),
                 failure_marker: guard.failure_marker.clone(),
                 failure_marker_id: guard.failure_marker_id,
@@ -1167,6 +1183,10 @@ struct LauncherConfig {
     home: PathBuf,
     run_root: PathBuf,
     scratch: PathBuf,
+    /// `TAMMA_SANDBOX_WRITE_ROOTS` for the turn ([`Policy::write_roots`]). Left out of the file
+    /// when unset, so a turn without it writes the same config as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    write_roots: Option<Vec<PathBuf>>,
     #[serde(default)]
     read_only: Vec<PathBuf>,
     failure_marker: PathBuf,
@@ -1591,6 +1611,9 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         );
         for ro in &cfg.read_only {
             builder = builder.read_only(ro);
+        }
+        if let Some(roots) = &cfg.write_roots {
+            builder = builder.write_roots(roots.clone());
         }
         builder = match &cfg.network {
             CommandNetwork::Off => builder,
@@ -2454,6 +2477,52 @@ fn write_private_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The launcher config's marker identity is `(dev, ino)`, a Unix-only shape.
+    #[cfg(unix)]
+    fn launcher_config(write_roots: Option<Vec<PathBuf>>) -> LauncherConfig {
+        LauncherConfig {
+            probe: "/p/tammad".into(),
+            state_root: "/s".into(),
+            home: "/h".into(),
+            run_root: "/s/run".into(),
+            scratch: "/s/tmp".into(),
+            write_roots,
+            read_only: Vec::new(),
+            failure_marker: "/s/l/1.failed".into(),
+            failure_marker_id: MarkerIdentity { dev: 1, ino: 2 },
+            seen_marker: "/s/l/1.seen".into(),
+            seen_marker_id: MarkerIdentity { dev: 1, ino: 3 },
+            seen_nonce: "n".into(),
+            pgids_dir: "/s/l/1.pgids".into(),
+            claude_tmpdir: None,
+            mcp_bypass: None,
+            network: CommandNetwork::Off,
+        }
+    }
+
+    /// `TAMMA_SANDBOX_WRITE_ROOTS` unset: the launcher's config file is what it was before the
+    /// variable existed, byte for byte. Set: the launcher reads the roots back.
+    #[cfg(unix)]
+    #[test]
+    fn launcher_config_carries_write_roots_only_when_set() {
+        let unset = serde_json::to_string(&launcher_config(None)).unwrap();
+        assert_eq!(
+            unset,
+            r#"{"probe":"/p/tammad","state_root":"/s","home":"/h","run_root":"/s/run","scratch":"/s/tmp","read_only":[],"failure_marker":"/s/l/1.failed","failure_marker_id":{"dev":1,"ino":2},"seen_marker":"/s/l/1.seen","seen_marker_id":{"dev":1,"ino":3},"seen_nonce":"n","pgids_dir":"/s/l/1.pgids","claude_tmpdir":null,"mcp_bypass":null,"network":"off"}"#
+        );
+        let back: LauncherConfig = serde_json::from_str(&unset).unwrap();
+        assert_eq!(back.write_roots, None);
+
+        let roots = vec![PathBuf::from("/bench/a"), PathBuf::from("/bench/b")];
+        let set = serde_json::to_string(&launcher_config(Some(roots.clone()))).unwrap();
+        assert!(
+            set.contains(r#""write_roots":["/bench/a","/bench/b"]"#),
+            "{set}"
+        );
+        let back: LauncherConfig = serde_json::from_str(&set).unwrap();
+        assert_eq!(back.write_roots, Some(roots));
+    }
 
     /// A private folder and a scratch folder, canonical, for the cwd relay tests.
     #[cfg(unix)]

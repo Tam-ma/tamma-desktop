@@ -215,6 +215,28 @@ export interface ChatQuotaOffer {
   switchTo: { offerId: string; instanceId: string; model: string } | null;
 }
 
+export interface AskQuestionItem {
+  id: string;
+  text: string;
+  options: string[];
+}
+
+export interface ChatAttachmentInput {
+  name: string;
+  content: string;
+  mime_type?: string;
+}
+
+export interface MessageAttachment {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  lineCount: number;
+  preview?: string | null;
+  /** Full text kept locally on the optimistic echo for instant preview before/after replay. */
+  content?: string | null;
+}
+
 export interface MessageItem {
   kind: "message";
   failure?: string | null;
@@ -228,8 +250,20 @@ export interface MessageItem {
   role: "user" | "orc" | "system";
   author: string;
   text: string;
+  attachments?: MessageAttachment[];
   at: number;
   streaming: boolean;
+  /** True when Tamma posted this message via `chat.ask` (interactive question card). */
+  asks?: boolean;
+  /** Optional suggested answers for a single-question `chat.ask` card. */
+  askOptions?: string[];
+  /** Optional structured multi-question items on a `chat.ask` card. */
+  askQuestions?: AskQuestionItem[];
+  /** Person's answer attached to this question card so Q&A stays together on one card. */
+  answeredText?: string | null;
+  answeredAt?: number | null;
+  /** Set on the person's reply message when it answered an open question card (`asks: true`). */
+  replyToAskId?: string | null;
   senderKind?: SenderKind;
   senderThreadId?: string | null;
   senderAttemptId?: string | null;
