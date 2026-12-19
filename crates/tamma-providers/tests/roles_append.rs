@@ -35,26 +35,31 @@ fn open_with_sink(
     factory: Arc<ScriptedFactory>,
     sink: EventSink,
 ) -> Arc<ProviderHub> {
-    Arc::new(
-        ProviderHub::open(
-            HubConfig {
-                secrets: None,
-                providers_dir: dir.join("providers"),
-                factory,
-                clock: Arc::new(SystemClock),
-                ambient: AmbientEnv::Fixed(vec![
-                    ("PATH".into(), "/usr/bin:/bin".into()),
-                    ("HOME".into(), dir.join("home").display().to_string()),
-                    ("USERPROFILE".into(), dir.join("home").display().to_string()),
-                ]),
-                default_mcp_servers: Vec::new(),
-                env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
-                sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
-            },
-            sink,
-            tamma_core::agent_pids::AgentPidRegistry::new(),
-        )
-        .unwrap(),
+    Arc::new(try_open(dir, factory, sink).unwrap())
+}
+
+fn try_open(
+    dir: &std::path::Path,
+    factory: Arc<ScriptedFactory>,
+    sink: EventSink,
+) -> Result<ProviderHub, tamma_providers::HubError> {
+    ProviderHub::open(
+        HubConfig {
+            secrets: None,
+            providers_dir: dir.join("providers"),
+            factory,
+            clock: Arc::new(SystemClock),
+            ambient: AmbientEnv::Fixed(vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("HOME".into(), dir.join("home").display().to_string()),
+                ("USERPROFILE".into(), dir.join("home").display().to_string()),
+            ]),
+            default_mcp_servers: Vec::new(),
+            env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
+            sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
+        },
+        sink,
+        tamma_core::agent_pids::AgentPidRegistry::new(),
     )
 }
 
@@ -811,4 +816,61 @@ fn opening_rankings_saved_under_older_role_names_moves_them_to_canonical_roles()
     );
     settle(hub);
     assert_eq!(std::fs::read(&backup).unwrap(), older_state);
+}
+
+/// The copy of an older version's state is kept before its rankings move, or the hub does not
+/// open: when the copy cannot be written (here, something that is not a kept copy occupies
+/// its name), opening fails naming it, and the older state is left exactly as it was (nothing
+/// moved, nothing saved), so the next open tries again.
+#[test]
+fn a_hub_that_cannot_keep_the_older_states_copy_does_not_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    {
+        let (hub, _) = open_with(dir.path(), factory.clone());
+        add(&factory, &hub, "claude", "claude", &["opus"]);
+        settle(hub);
+    }
+    let providers = dir.path().join("providers");
+    let path = providers.join("state.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let chains = state["chains"].as_object_mut().unwrap();
+    chains.insert(
+        "chains".into(),
+        json!({"desktop-implementer": {
+            "id": "desktop-implementer",
+            "scope": {"role": "implementer"},
+            "entries": [{"instance_id": "claude", "model": "opus"}],
+            "policy": {}
+        }}),
+    );
+    chains.remove("roles_canonical");
+    let older = serde_json::to_vec(&state).unwrap();
+    std::fs::write(&path, &older).unwrap();
+    let backup = providers.join(tamma_providers::hub::PRE_CANONICAL_BACKUP);
+    // A folder with something in it: no copy can be written over it.
+    std::fs::create_dir_all(backup.join("in-the-way")).unwrap();
+
+    let err = try_open(dir.path(), factory.clone(), Arc::new(|_| {}))
+        .err()
+        .expect("opened without keeping the older state's copy");
+    assert!(
+        err.message
+            .contains(tamma_providers::hub::PRE_CANONICAL_BACKUP),
+        "{}",
+        err.message
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        older,
+        "the older state changed"
+    );
+
+    // Out of the way: the copy is kept and the rankings move.
+    std::fs::remove_dir_all(&backup).unwrap();
+    let (hub, _) = open_with(dir.path(), factory.clone());
+    settle(hub);
+    assert_eq!(std::fs::read(&backup).unwrap(), older);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("\"implementer\""), "{saved}");
 }

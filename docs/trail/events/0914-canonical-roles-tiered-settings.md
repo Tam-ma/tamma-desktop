@@ -31,6 +31,13 @@ Those writes now record `ACT.STATE.WRITTEN` (foldable, keyed by path). A rename 
 that also leaves the temporary file behind now reports both errors instead of dropping the
 removal's error.
 
+The second review found three more gaps. A failed save inside a burst of saves was folded
+into a success, so it showed `ok`; failed saves now have their own fold key and are never
+folded. The baseline had been edited by hand, so it did not match what the guard generates
+(848 gaps instead of 842); it is now regenerated with `ACT_SITES_BLESS=1`. And a folder
+standing at the copy's name let the upgrade run with no copy kept; the hub now refuses to
+open when it cannot write the copy.
+
 ## What we learned
 
 The act-sites baseline is keyed by function name and line text. Moving code into a new
@@ -44,6 +51,18 @@ pins a label like "Research (lead)" is really pinning the role mapping.
 `cargo test -p tamma-workflows --tests` takes more than 30 minutes on this machine
 (`visual_verify` alone is about 10). A background run hit the 30-minute limit and had to be
 finished binary by binary; give it a 2-hour limit.
+
+When several events fold into one, the fold key decides what can be merged. If success and
+failure share a key, the folded event shows only the latest status, and a failure is lost.
+Put the status in the key, and test both the key and the status by mutating each one.
+
+Never edit `act-sites.v1.json` by hand. The guard also counts sites in functions that call a
+recording helper, so a hand edit misses sites the guard marks "(event via helper)". Bless
+it, run `scripts/act-sites-table.py`, and diff the result.
+
+A read-only providers folder cannot test a failed hub write: opening the hub sets that
+folder back to 0700. Put a non-empty folder where the file goes instead. A check for "the
+copy exists" must ask for a file (`is_file`), or a folder at that name counts as the copy.
 
 ## Keep doing
 

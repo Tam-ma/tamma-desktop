@@ -4777,9 +4777,17 @@ impl ProviderHub {
             // so its file is kept first, once, for it to be restored.
             if !inner.state.chains.roles_canonical {
                 if let Some(bytes) = &older_bytes {
+                    // Kept once: a copy already there is never replaced. Anything else under
+                    // its name fails the write, and the hub does not open rather than move the
+                    // rankings with no copy kept.
                     let backup = hub.state_path.with_file_name(PRE_CANONICAL_BACKUP);
-                    if !backup.exists() {
-                        crate::persist::write_bytes_atomic(&backup, bytes)?;
+                    if !backup.is_file() {
+                        crate::persist::write_bytes_atomic(&backup, bytes).map_err(|e| {
+                            HubError::internal(format!(
+                                "could not keep {PRE_CANONICAL_BACKUP} before moving the roles: {}",
+                                e.message
+                            ))
+                        })?;
                     }
                 }
             }

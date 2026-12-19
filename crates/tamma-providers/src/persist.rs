@@ -49,8 +49,10 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), HubError> {
     written
 }
 
-/// [`tamma_core::act_events::STATE_WRITTEN`] for one write. Repeated saves of one file fold
-/// into a count (the hub saves after every change).
+/// [`tamma_core::act_events::STATE_WRITTEN`] for one write. Repeated successful saves of one
+/// file fold into a count (the hub saves after every change). A failed save is never folded
+/// into a success: it has its own key, and it is not marked foldable, so at its level in the
+/// shipped matrix each failure is its own event.
 fn record_state_written(path: &Path, bytes: usize, ok: bool) {
     let shown = tamma_core::act_events::shown_path(&path.to_string_lossy(), None);
     let mut body = serde_json::Map::new();
@@ -63,10 +65,14 @@ fn record_state_written(path: &Path, bytes: usize, ok: bool) {
     tamma_core::act_own::record(tamma_core::act_own::OwnAct {
         event_type: tamma_core::act_events::STATE_WRITTEN,
         action_id: "fs.write",
-        // Folded per file: the key stays in memory, never in the event.
-        key: path.to_string_lossy().into_owned(),
+        // Per file and status: the key stays in memory, never in the event.
+        key: format!(
+            "{}\0{}",
+            path.to_string_lossy(),
+            if ok { "ok" } else { "failed" }
+        ),
         body,
-        fold: true,
+        fold: ok,
     });
 }
 
@@ -132,6 +138,77 @@ mod tests {
         assert_eq!(p["decidedBy"], "tamma");
         assert_eq!(p["decision"], "auto");
         assert_eq!(std::fs::read(&path).unwrap(), content.as_bytes());
+    }
+
+    /// `bytes` bytes of state: a size no other test's state has, since the sink is
+    /// process-wide and a path outside the home folder shows only as redacted.
+    fn padded(bytes: usize) -> Vec<u8> {
+        format!("{{\"pad\":\"{}\"}}", "x".repeat(bytes - 10)).into_bytes()
+    }
+
+    /// How many acts the recorded events of one size stand for, by status: each event is one
+    /// act, or `coalesced` acts when it carries a folded burst.
+    fn acts_by_status(events: &[tamma_core::act_own::OwnEvent], bytes: u64) -> (u64, u64) {
+        let (mut ok, mut failed) = (0, 0);
+        for e in events
+            .iter()
+            .filter(|e| e.event_type == act::STATE_WRITTEN && e.payload["bytes"] == bytes)
+        {
+            let n = e.payload["coalesced"].as_u64().unwrap_or(1);
+            match e.payload["status"].as_str() {
+                Some("ok") => ok += n,
+                Some("failed") => failed += n,
+                other => panic!("status {other:?}: {}", e.payload),
+            }
+        }
+        (ok, failed)
+    }
+
+    /// A burst of saves folds per file: two state files that both show as redacted (outside
+    /// the home folder) are counted apart, every write of each accounted for.
+    #[test]
+    fn saves_of_two_files_fold_per_file_even_when_both_show_redacted() {
+        let _lock = tamma_core::act_own::test_lock();
+        let (sink, seen) = tamma_core::act_own::collect();
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.json"), dir.path().join("b.json"));
+        for _ in 0..12 {
+            write_bytes_atomic(&a, &padded(7001)).unwrap();
+            write_bytes_atomic(&b, &padded(7002)).unwrap();
+        }
+        assert!(tamma_core::act_own::flush());
+        drop(sink);
+        let events = seen.lock().unwrap().clone();
+        assert_eq!(acts_by_status(&events, 7001), (12, 0), "{events:?}");
+        assert_eq!(acts_by_status(&events, 7002), (12, 0), "{events:?}");
+    }
+
+    /// A failed write is never folded into a later success: after ten saves, ten that fail
+    /// (the folder refuses the temporary file) and one that succeeds again, the events still
+    /// say ten failed.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_save_is_reported_failed_even_inside_a_burst() {
+        use std::os::unix::fs::PermissionsExt;
+        let _lock = tamma_core::act_own::test_lock();
+        let (sink, seen) = tamma_core::act_own::collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let content = padded(7003);
+        for _ in 0..10 {
+            write_bytes_atomic(&path, &content).unwrap();
+        }
+        let mode = |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m));
+        mode(0o500).unwrap();
+        for _ in 0..10 {
+            assert!(write_bytes_atomic(&path, &content).is_err());
+        }
+        mode(0o700).unwrap();
+        write_bytes_atomic(&path, &content).unwrap();
+        assert!(tamma_core::act_own::flush());
+        drop(sink);
+        let events = seen.lock().unwrap().clone();
+        assert_eq!(acts_by_status(&events, 7003), (11, 10), "{events:?}");
     }
 
     /// A rename that fails, leaving a temporary file that cannot be removed, reports both:
