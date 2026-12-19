@@ -76,6 +76,7 @@ it("switches between the projected pull request and its turn diff while retainin
     },
   ];
   daemon.state.localMergeBases = { repo: "main" };
+  ui.setShowDiffPrTab(true);
   ui.setRightTab("diff");
   vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
     const { op } = args as { op: { op: string } };
