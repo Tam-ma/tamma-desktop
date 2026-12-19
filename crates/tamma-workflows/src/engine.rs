@@ -3278,6 +3278,11 @@ impl Workflows {
                 )?;
             }
             let wf = load_workflow(tx, &p.workflow_id)?;
+            // Any resume lets a paused or stopped requirements step run again now, whoever
+            // resumes and whatever held the run (Tamma's own stop, a limits wait, a question):
+            // the pause's note asked for Continue. Released in this transaction (undone if the
+            // resume fails), so the drive below already sees it.
+            crate::requirements::store::release_trouble(tx, &wf.workflow_id)?;
             if crate::done_gates::release(tx, &wf, principal, p.feedback.as_deref(), p.force_retest, &now)? {
                 crate::intake::follow_resumed_run(tx, &wf.workflow_id, &now)?;
                 let resumed = load_workflow(tx, &wf.workflow_id)?;
@@ -3285,13 +3290,9 @@ impl Workflows {
                 return Ok(false);
             }
             // Tamma stopped or paused this run itself (no account could run it, or a
-            // requirements step kept failing): any resume, the person's own or the Orchestrator's
-            // on the person's "continue", lets the step run again now. Released in this
-            // transaction, so the drive below already sees it.
+            // requirements step kept failing): accounts refused by their own tool are tried
+            // again too (below, before the drive).
             let stopped_by_tamma = stopped_by_tamma(&wf);
-            if stopped_by_tamma {
-                crate::requirements::store::release_trouble(tx, &wf.workflow_id)?;
-            }
             match wf.status.as_str() {
                 "waiting" if paused_after_stage_failures(&wf) => {
                     let changed = tx.execute(

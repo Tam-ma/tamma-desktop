@@ -7244,6 +7244,17 @@
       "site": "let changed = tx.execute("
     },
     {
+      "count": 1,
+      "events": [
+        "SUBTHREAD.STATUS.CHANGED",
+        "WORKFLOW.RUN.WAITING"
+      ],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "pause_for_retry",
+      "kind": "durable_state",
+      "site": "let changed = tx.execute("
+    },
+    {
       "count": 3,
       "events": [
         "SUBTHREAD.STATUS.CHANGED",
@@ -7402,6 +7413,19 @@
       "function": "workflow_cancel",
       "kind": "durable_state",
       "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "WORKFLOW.RUN.ESCALATED",
+        "WORKFLOW.RUN.FAILED",
+        "WORKFLOW.RUN.RESUMED",
+        "WORKFLOW.STATE.TERMINAL"
+      ],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "workflow_resume",
+      "kind": "durable_state",
+      "site": "let changed = tx.execute("
     },
     {
       "count": 4,

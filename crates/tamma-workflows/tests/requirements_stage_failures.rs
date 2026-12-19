@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use common::*;
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use tamma_workflows::ports::PortError;
 use tamma_workflows::requirements::stages::{RequirementsModel, RequirementsTurn};
@@ -450,19 +451,23 @@ fn chat_reply(text: &str, calls: &[(&str, Value)]) -> tamma_workflows::ports::Ch
 /// writes "continue", and Tamma resumes the run with its own tool (`orc.tool.workflow.resume`).
 fn continue_in_chat(h: &Harness, wf: &Workflows, work: &str) {
     let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
-    let wake: String = conn
+    // A stopped run wakes the Orchestrator, which asks the person in the chat.
+    let wake: Option<String> = conn
         .query_row(
             "SELECT message_id FROM orc_messages WHERE project_id = 'proj'
                AND channel = 'trigger' AND kind = 'run.failed' ORDER BY seq DESC LIMIT 1",
             [],
             |r| r.get(0),
         )
+        .optional()
         .unwrap();
-    h.chat.push(chat_reply(
-        "The run stopped.",
-        &[("chat.ask", json!({"question": "Shall I run it again?"}))],
-    ));
-    wf.orc_wake("proj", &wake).unwrap();
+    if let Some(wake) = wake {
+        h.chat.push(chat_reply(
+            "The run stopped.",
+            &[("chat.ask", json!({"question": "Shall I run it again?"}))],
+        ));
+        wf.orc_wake("proj", &wake).unwrap();
+    }
     h.chat.push(chat_reply(
         "Continuing the run.",
         &[("workflow.resume", json!({"workflow_id": work}))],
@@ -476,6 +481,19 @@ fn continue_in_chat(h: &Harness, wf: &Workflows, work: &str) {
             true,
         )
         .unwrap();
+    // Nothing asked: the open requirements run holds the message and asks where it goes; the
+    // person says it is for Tamma.
+    let out = if out["requirements"]["route"] == "ask" {
+        wf.requirements_route(
+            json!({"run_id": out["requirements"]["run_id"], "message_id": out["message_id"],
+                   "route": "new_request"}),
+            "local:test",
+        )
+        .unwrap()["turn"]
+            .clone()
+    } else {
+        out
+    };
     let resumed: Vec<&Value> = out["tool_results"]
         .as_array()
         .into_iter()
@@ -590,7 +608,7 @@ fn a_pause_never_overwrites_a_limits_wait_and_says_how_to_go_on() {
     let h = Harness::new();
     let script = Arc::new(Script::default());
     *script.then_fail.lock().unwrap() = Some(generic_failure());
-    let (wf, _kicked) = open_recording(&h, &script);
+    let (wf, kicked) = open_recording(&h, &script);
     let work = start(&wf);
     let req = req_of(&wf, &work);
     let limits = json!({"limits": {"accounts": [{"id": "a"}]}});
@@ -615,4 +633,13 @@ fn a_pause_never_overwrites_a_limits_wait_and_says_how_to_go_on() {
     let notes = chat_notes(&h);
     assert!(!notes.iter().any(|(_, t)| t.contains("tries again")));
     assert!(notes.iter().any(|(_, t)| t.contains("Press Continue")));
+    // Review of #897 (round 4): and Continue does run it again, never a silent wait.
+    kicked.lock().unwrap().clear();
+    continue_in_chat(&h, &wf, &work);
+    assert!(
+        kicked.lock().unwrap().contains(&req),
+        "Continue drove the paused step again"
+    );
+    wf.requirements_drive(&req).unwrap();
+    assert!(turns(&script) > 3, "the step ran again");
 }

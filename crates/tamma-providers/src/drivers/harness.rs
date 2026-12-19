@@ -691,6 +691,7 @@ pub fn account_refusal(text: &str) -> Option<ReasonCode> {
             r"|\bno (?:auth(?:entication)? )?credentials (?:found|configured)\b",
             r"|\binvalid api key\b|\bproviderautherror\b",
             r"|\bmissing bearer (?:or basic )?authentication\b",
+            r"|\bplease set an auth method\b",
         ))
         .expect("valid pattern")
     });
@@ -728,9 +729,14 @@ pub fn classify_text(text: &str) -> ProviderError {
 /// - opens with an error lead the CLIs print: `Error:`, `Error 403:`/`Error 402 ...`,
 ///   `ERROR:`, `API Error`, `Received an error:`, Codex's `unexpected status 401 ...`, or a
 ///   log line's timestamp then `ERROR`;
-/// - or is the whole stderr (up to three such lines), each a plain sentence: it starts with a
-///   capital letter and carries no test framing (`::`, check or cross marks, `expect(`,
-///   `assert`).
+/// - or is the whole stderr (up to three such lines, a Node runtime's warnings aside), each
+///   a plain sentence: it starts with a capital letter and carries no test framing (`::`,
+///   check or cross marks, `expect(`, `assert`).
+///
+/// Lowercase `error: ...` is no lead. Signed out, codex prints `Error: Not logged in`, gemini
+/// a plain "Please set an Auth method ..." and claude its refusal on stdout, while cargo,
+/// git and test runners print `error: ...` ("error: test failed, to rerun pass ..."). Kimi's
+/// and Antigravity's lowercase errors come over ACP, which does not read stderr here.
 fn cli_error_lines(stderr: &str) -> Vec<&str> {
     static LOG_ERROR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let log_error = LOG_ERROR.get_or_init(|| {
@@ -759,7 +765,13 @@ fn cli_error_lines(stderr: &str) -> Vec<&str> {
         l.starts_with(|c: char| c.is_ascii_uppercase())
             && !FRAMING.iter().any(|f| lower.contains(f))
     };
-    let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+    // A Node runtime's warnings ("(node:42) DeprecationWarning: ...", "(Use `node
+    // --trace-...") come before the CLI's own words: they are neither its error nor framing.
+    let runtime_warning = |l: &str| l.starts_with("(node:") || l.starts_with("(Use `node ");
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !runtime_warning(l))
+        .collect();
     let unindented = |l: &&str| !l.starts_with(char::is_whitespace);
     let leads: Vec<&str> = lines
         .iter()
@@ -783,11 +795,14 @@ fn cli_error_lines(stderr: &str) -> Vec<&str> {
 pub fn classify_stderr(stderr: &str) -> ProviderError {
     let own = cli_error_lines(stderr);
     if own.is_empty() {
-        let mut e = classify_plain(stderr);
-        if matches!(e.kind, ErrorKind::AuthExpired | ErrorKind::CannotRun) {
-            e.kind = ErrorKind::Unknown;
-        }
-        return e;
+        // No line is the CLI's own: only what is never the account's plan or sign-in reads
+        // through (a rate limit, a prompt too long, a full disk). Quota, usage, plan, model
+        // or sign-in words here are a test's or a tool's ("Billing › renders ...").
+        let e = classify_plain(stderr);
+        return match e.kind {
+            ErrorKind::RateLimited | ErrorKind::ContextOverflow | ErrorKind::DiskFull => e,
+            _ => ProviderError::new(ErrorKind::Unknown, stderr),
+        };
     }
     let own = own.join("\n");
     if !tamma_core::disk_full::mentions_no_space(&own) {
@@ -3048,6 +3063,62 @@ mod r9_account_refusals {
         }
         let all = R10_TEST_OUTPUT.join("\n");
         assert_eq!(classify_stderr(&all).code, None);
+    }
+
+    /// Review of #897 (round 4): stderr with no line of the CLI's own is never read as the
+    /// account's quota or plan: a test named for billing is not a spent plan. Rate limits,
+    /// context overflow and a full disk still read through.
+    #[test]
+    fn r11_stderr_with_no_cli_error_line_is_never_a_spent_plan() {
+        for text in [
+            "  \u{25cf} Billing \u{203a} renders the quota exceeded banner",
+            "error: test failed, to rerun pass `-p billing --lib`",
+            "  \u{2715} shows 'You have hit your usage limit' (3 ms)",
+            "  left: \"insufficient_quota\"",
+        ] {
+            let e = classify_stderr(text);
+            assert_eq!(e.code, None, "{text}");
+            assert_eq!(e.kind, ErrorKind::Unknown, "{text}");
+        }
+        for (text, kind) in [
+            (
+                "429 Too Many Requests: rate limit exceeded",
+                ErrorKind::RateLimited,
+            ),
+            (
+                "prompt is too long: 250000 tokens > 200000 maximum",
+                ErrorKind::ContextOverflow,
+            ),
+            (
+                "write failed: No space left on device (os error 28)",
+                ErrorKind::DiskFull,
+            ),
+        ] {
+            assert_eq!(classify_stderr(text).kind, kind, "{text}");
+        }
+    }
+
+    /// Review of #897 (round 4): what the CLIs really print on stderr when signed out (codex
+    /// 0.x and gemini, run with an empty home), also under a Node runtime's warnings.
+    #[test]
+    fn r11_signed_out_stderr_of_each_cli_is_a_sign_in_refusal() {
+        const GEMINI: &str = "Please set an Auth method in your /home/me/.gemini/settings.json or specify one of the following environment variables before running: GEMINI_API_KEY, GOOGLE_GENAI_USE_VERTEXAI, GOOGLE_GENAI_USE_GCA";
+        const NODE_WARNINGS: &str = "(node:4242) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.\n(Use `node --trace-deprecation ...` to show where the warning was created)\n(node:4242) ExperimentalWarning: Fetch is an experimental feature\n(Use `node --trace-warnings ...` to show where the warning was created)";
+        let codex = "warning: Untrusted project-local configuration is disabled. Run `codex exec --trust` to allow project configuration.\nReading additional input from stdin...\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.";
+        for text in [
+            codex.to_owned(),
+            GEMINI.to_owned(),
+            format!("{NODE_WARNINGS}\n{GEMINI}"),
+        ] {
+            assert_eq!(
+                classify_stderr(&text).code,
+                Some(ReasonCode::NotSignedIn),
+                "{text}"
+            );
+        }
+        // Runtime warnings never make test output the CLI's own.
+        let noise = format!("{NODE_WARNINGS}\n{}", R10_TEST_OUTPUT[0]);
+        assert_eq!(classify_stderr(&noise).code, None);
     }
 
     #[test]
