@@ -636,11 +636,23 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
             .unwrap();
         let row = start_running_workflow(&h, &wf);
         let gate = Arc::new(tamma_providers::driver::ApprovalGate::new());
-        // Bounded rendezvous (not `Barrier`): a worker that errors or returns before its commit
-        // claim fails this test with its own message instead of hanging it until the runner's
-        // timeout.
+        // Bounded rendezvous (not `Barrier`): the worker reports every step on one channel, so
+        // a worker that errors, returns before its commit claim, or is asked to claim twice
+        // fails this test with its own story instead of hanging it until the runner's timeout.
+        // Fields are read through `Debug`, in this test's failure messages.
+        #[allow(dead_code)]
+        #[derive(Debug)]
+        enum WorkerEvent {
+            /// Inside the terminal transaction, holding the writer mutex, about to claim.
+            EnteredClaim,
+            /// The claim callback ran again (a single terminal transaction must claim once).
+            ClaimedAgain(usize),
+            /// The rendezvous expired: the worker refused to claim rather than guess.
+            RendezvousExpired,
+            Finished(Result<HeldToolDecision, String>),
+        }
         let rendezvous = std::time::Duration::from_secs(30);
-        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
         let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
 
         let wf_worker = Arc::clone(&wf);
@@ -660,23 +672,35 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
                 deadline: None,
                 decision_key: Some(gate_worker.decision_key()),
             };
-            wf_worker
-                .authorize_held_tool_call_with_commit(
-                    Some(&row_worker),
-                    &call,
-                    || false, // Simulate race: pre-check saw not cancelled before timeout claimed!
-                    || {
-                        // Signal main thread right inside the commit transaction, wait for main
-                        // thread to claim timeout, then try to claim worker commit.
-                        let _ = entered_tx.send(());
-                        let _ = proceed_rx.recv_timeout(rendezvous);
-                        gate_worker.try_claim_worker()
-                    },
-                )
-                .unwrap()
+            let claims = std::sync::atomic::AtomicUsize::new(0);
+            let res = wf_worker.authorize_held_tool_call_with_commit(
+                Some(&row_worker),
+                &call,
+                || false, // Simulate race: pre-check saw not cancelled before timeout claimed!
+                || {
+                    // Signal the main thread right inside the commit transaction (this thread
+                    // holds the writer mutex here), wait for it to claim timeout, then try to
+                    // claim the worker commit.
+                    let n = claims.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if n > 1 {
+                        let _ = event_tx.send(WorkerEvent::ClaimedAgain(n));
+                        return false;
+                    }
+                    let _ = event_tx.send(WorkerEvent::EnteredClaim);
+                    if proceed_rx.recv_timeout(rendezvous).is_err() {
+                        let _ = event_tx.send(WorkerEvent::RendezvousExpired);
+                        return false;
+                    }
+                    gate_worker.try_claim_worker()
+                },
+            );
+            let _ = event_tx.send(WorkerEvent::Finished(
+                res.clone().map_err(|e| format!("{e:?}")),
+            ));
+            res.unwrap()
         });
 
-        // Wait for the escalation task, accept it as the person.
+        // Wait for the escalation task.
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let task = loop {
             let inbox = wf
@@ -693,22 +717,50 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
             assert!(Instant::now() < deadline, "escalation task never appeared");
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
-        respond(&wf, &task, "accept", json!({}));
+        // Accept it as the person on ANOTHER thread. `task_respond` commits the accept and then
+        // flushes the outbox synchronously, which takes the writer mutex again. The worker,
+        // polling every 15 ms, can see the accepted bookmark first and enter its terminal
+        // transaction (holding that mutex) before the flush; its claim callback then waits for
+        // this thread. Accepting inline left this thread stuck in that flush, unable to claim
+        // the timeout: a deadlock under `Barrier`, a 30 s stall then a worker win under a
+        // timed rendezvous, seen on slower (Windows) runners. The timeout claim below needs no
+        // lock, so with the accept off this thread the race is exercised on any machine.
+        let wf_responder = Arc::clone(&wf);
+        let responder = std::thread::spawn(move || {
+            respond(&wf_responder, &task, "accept", json!({}));
+        });
 
-        // Worker has now read the accepted bookmark and entered its commit transaction.
-        if entered_rx.recv_timeout(rendezvous).is_err() {
-            let state = if worker.is_finished() {
-                format!("worker ended first: {:?}", worker.join())
-            } else {
-                "worker still running".to_owned()
-            };
-            panic!("worker never reached its commit claim within {rendezvous:?}: {state}");
+        // The worker has read the accepted bookmark and entered its commit transaction.
+        match event_rx.recv_timeout(rendezvous) {
+            Ok(WorkerEvent::EnteredClaim) => {}
+            other => {
+                let more: Vec<_> = event_rx.try_iter().collect();
+                panic!(
+                    "worker never reached its commit claim within {rendezvous:?}: first event \
+                     {other:?}, then {more:?} (worker finished: {})",
+                    worker.is_finished()
+                );
+            }
         }
         // Caller wins timeout right before `try_claim_worker`.
-        assert!(gate.try_claim_timeout());
+        let claimed_timeout = gate.try_claim_timeout();
         proceed_tx.send(()).unwrap();
-
+        if !claimed_timeout {
+            let more: Vec<_> = event_rx.try_iter().collect();
+            panic!(
+                "the caller could not claim timeout while the worker waited inside its commit \
+                 claim; worker events since: {more:?}"
+            );
+        }
+        responder.join().unwrap();
         let worker_decision = worker.join().unwrap();
+        let after: Vec<_> = event_rx.try_iter().collect();
+        assert!(
+            after
+                .iter()
+                .all(|e| matches!(e, WorkerEvent::Finished(Ok(_)))),
+            "the worker must claim once, promptly, and finish cleanly: {after:?}"
+        );
         assert!(
             matches!(worker_decision, HeldToolDecision::Deny { .. }),
             "worker must return Deny when caller won timeout inside commit tx: {worker_decision:?}"
