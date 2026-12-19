@@ -513,3 +513,89 @@ fn a_cloud_command_is_gated_and_recorded_at_its_classified_level() {
         "the catalog level was recorded: {levels:?}"
     );
 }
+
+#[test]
+fn stale_cached_premerge_check_is_rechecked_before_cloud_delivery() {
+    let run = Run::new(true);
+    let conn =
+        rusqlite::Connection::open(run.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    // Inject a cached passing premerge_check created under an older guard (no guard_version).
+    let stale = json!({
+        "revision": run.change["head"],
+        "passed": true,
+        "failed_checks": [],
+        "verification": {},
+    });
+    conn.execute(
+        "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2)) WHERE workflow_id = ?1",
+        rusqlite::params![run.row.workflow_id, stale.to_string()],
+    )
+    .unwrap();
+    // If cloud_deliver trusts the stale record without rechecking, this failing outcome is never
+    // consulted and delivery succeeds. With guard_version enforcement, it must recheck and fail.
+    run.h.runner.outcomes(&[false]);
+    assert!(
+        !run.wf
+            .cloud_deliver(&run.row, &run.change, || false)
+            .unwrap(),
+        "stale premerge_check without current guard_version must be rechecked before cloud delivery"
+    );
+    let saved = run.saved();
+    assert_eq!(saved["premerge_check"]["passed"], false, "{saved}");
+    assert!(saved.get("push").is_none(), "{saved}");
+    assert!(saved.get("pr").is_none(), "{saved}");
+    assert!(saved.get("merge").is_none(), "{saved}");
+}
+
+/// The daemon's `file_issue` step asks through an action card when the dial is below the
+/// action's level (65). Only the person's answer there approves it: the Orchestrator, an agent
+/// or a schedule answering that card is refused, and nothing is approved until the person is.
+#[test]
+fn only_the_person_approves_a_file_issue_card() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.set_kicker(Arc::new(|_| {}));
+    let capture = Arc::new(Capture {
+        stop_after_start: true,
+        ..Default::default()
+    });
+    wf.set_cloud_planner(capture.clone());
+    wf.workflow_start(
+        json!({"definition_id":"tamma-ai.issue-to-pr",
+        "project_id":"shop","brief":"Refresh the greeting."}),
+        "local:test",
+    )
+    .unwrap_err();
+    let row = capture.row.lock().unwrap().clone().unwrap();
+    wf.governance_dial_set(json!({"value":50}), "local:test")
+        .unwrap();
+    let handled = std::cell::Cell::new(false);
+    let allowed = wf
+        .authorize_cloud_action(Some(&row), "file_issue", "File the issue?", || {
+            let card = common::pending_task(&wf, &row.workflow_id);
+            if !card.is_null() && !handled.get() {
+                assert_eq!(card["action_key"], "file_issue");
+                for (i, who) in ["orc:shop:orc-1", "orchestrator", "agent:reviewer", "schedule:nightly"]
+                    .iter()
+                    .enumerate()
+                {
+                    let e = wf
+                        .task_respond(
+                            json!({"task_id": card["task_id"], "expected_revision": card["revision"],
+                                   "command_id": format!("not-person-{i}"), "response": "accept"}),
+                            who,
+                        )
+                        .unwrap_err();
+                    assert_eq!(e.stable_code(), Some("FILE_ISSUE.PERSON_REQUIRED"), "{who}");
+                }
+                // Still waiting for the person: the refused answers changed nothing.
+                assert_eq!(common::pending_task(&wf, &row.workflow_id)["task_id"], card["task_id"]);
+                common::respond(&wf, &card, "accept", json!({}));
+                handled.set(true);
+            }
+            false
+        })
+        .unwrap();
+    assert!(handled.get());
+    assert!(allowed);
+}

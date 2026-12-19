@@ -35,6 +35,7 @@ fn request(previous: Option<Value>, report: &ValidationReport) -> AgentRequest {
     let root = fixture("project");
     AgentRequest {
         stage_id: None,
+        live_turn_id: None,
         approval_policy: Default::default(),
         cwd: Some(root.clone()),
         review_authors: Vec::new(),

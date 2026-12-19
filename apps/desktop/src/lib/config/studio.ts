@@ -570,4 +570,5 @@ export const FAILOVER_REASON_LABEL: Record<FailoverReason, string> = {
   recovered: "Limit reset · switched back",
   manual: "Manual switch",
   error: "Provider error",
+  restrictions_unenforced: "Can't enforce step limits",
 };

@@ -1,0 +1,42 @@
+{
+  "agent-trail": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "trail hook --agent antigravity 2>/dev/null || echo '{}'",
+        "timeout": 15
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "trail hook --agent antigravity 2>/dev/null || echo '{}'",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "trail hook --agent antigravity 2>/dev/null || echo '{}'",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "trail hook --agent antigravity 2>/dev/null || echo '{}'",
+        "timeout": 15
+      }
+    ]
+  }
+}

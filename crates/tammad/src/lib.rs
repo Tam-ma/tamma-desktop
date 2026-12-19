@@ -22,6 +22,8 @@ mod handoff_host;
 pub mod ipc;
 pub mod lock;
 pub mod logging;
+#[cfg(target_os = "macos")]
+pub mod macos_tmpdir;
 #[cfg(unix)]
 pub mod parent_pipe;
 pub mod parent_watch;

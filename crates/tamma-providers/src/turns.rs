@@ -610,10 +610,11 @@ struct LiveTurn {
     /// act events' timing ids.
     stage_id: Option<String>,
     phase: Option<String>,
-    /// The step within the stage and the role that does it (`TurnSpec::place`), for the
-    /// approval request's own step and role.
+    /// The step within the stage, optional stage label, and raw Brain role (`TurnSpec::place`),
+    /// for act events, approval requests and audit records.
     step_id: Option<String>,
-    step_role: Option<String>,
+    stage: Option<String>,
+    brain_role: Option<String>,
     agent: Option<Arc<dyn AgentChannel>>,
     sub_thread_id: Option<String>,
     turn_id: String,
@@ -992,7 +993,7 @@ fn turn_identity(turn: &LiveTurn) -> TurnIdentity {
         turn_id: turn.turn_id.clone(),
         workflow_id: turn.workflow_id.clone(),
         project_id: turn.project_id.clone(),
-        role: turn.role.clone(),
+        role: Some(turn.recorded_role()),
         sub_thread_id: turn.sub_thread_id.clone(),
         agent_token_hash: turn.agent_token_hash.clone(),
     }
@@ -1189,6 +1190,11 @@ impl LiveTurn {
         }
     }
 
+    /// The owner's role whose model list runs this turn.
+    pub(super) fn recorded_role(&self) -> String {
+        crate::roles::recorded_role(self.role.as_deref())
+    }
+
     /// The project's Tamma records the decision in its `agent` channel, when attached.
     fn tell_agent(&self, audit: &AuditEvent, request_id: Option<&str>) {
         if let Some(agent) = &self.agent {
@@ -1198,7 +1204,7 @@ impl LiveTurn {
                 turn_id: self.turn_id.clone(),
                 request_id: request_id.map(str::to_owned),
                 sub_thread_id: self.sub_thread_id.clone(),
-                role: self.role.clone(),
+                role: Some(self.recorded_role()),
                 audit: audit.clone(),
             });
         }
@@ -1218,9 +1224,11 @@ impl LiveTurn {
     /// Which agent and step this turn is: role names and ids only.
     fn asked_by(&self) -> AskedBy {
         AskedBy {
-            role: self.role.clone(),
+            role: Some(self.recorded_role()),
+            brain_role: self.brain_role.clone(),
             sub_thread_id: self.sub_thread_id.clone(),
             stage_id: self.stage_id.clone(),
+            stage: self.stage.clone(),
             phase: self.phase.clone(),
         }
     }
@@ -1618,23 +1626,16 @@ impl LiveTurn {
             payload["reasonCode"] = json!(reason.code());
         }
         payload["shapeKey"] = json!(meta.shape_key());
-        // Where in the run it asked: the stage, the step and the role that does it, as the
-        // turn's usage record names them, so a wait is placed without a join.
-        let routing = crate::turn_usage::canonical_role(self.role.as_deref());
-        let role =
-            crate::turn_usage::canonical_role(self.step_role.as_deref().or(self.role.as_deref()));
+        // Where in the run it asked: the stage, the step and the owner's role that ran it, as
+        // the turn's usage record names them, so a wait is placed without a join.
+        let role = self.recorded_role();
         let place = [
             ("stageId", self.stage_id.clone()),
+            ("stage", self.stage.clone()),
             ("phase", self.phase.clone()),
             ("stepId", self.step_id.clone()),
-            (
-                "role",
-                (self.role.is_some() || self.step_role.is_some()).then_some(role),
-            ),
-            (
-                "workRole",
-                crate::roles::work_role_of(&routing).map(|w| w.id.to_owned()),
-            ),
+            ("role", Some(role)),
+            ("brainRole", self.brain_role.clone()),
         ];
         for (key, value) in place {
             if let Some(v) = value.as_deref().and_then(tamma_core::act_events::name_of) {
@@ -1666,7 +1667,8 @@ impl LiveTurn {
         // `sandbox_verified` is derived solely from the live `TurnSandboxController`; an
         // incoming `policy.sandbox_verified = true` can never override an inactive controller,
         // failed verification, or unsupported driver.
-        let sandbox_verified = !self.sandbox.is_latched_failed() && self.sandbox.is_verified();
+        let sandbox_verified =
+            self.sandbox.confinement() == crate::sandbox::TurnConfinement::Verified;
         let agent_anchor = self.agent_anchor.get();
         let xdg = self.xdg_config_home.lock().ok().and_then(|g| g.clone());
         let xdg_changed = xdg.is_some() && xdg != self.policy.xdg_config_home;
@@ -3180,8 +3182,8 @@ impl ActiveTurnRegistry {
         if spec.workflow_id.is_empty() || spec.workflow_id.len() > 128 {
             return Err(HubError::invalid("workflow_id must be 1-128 bytes"));
         }
-        // Where git's system and global config live, asked of git once per process (and
-        // environment) here, before any approval needs it: an approval reads the files itself.
+        // Warm git's system and global config paths asynchronously once per process environment
+        // so turn registration never blocks on slow probes; approvals still discover lazily.
         crate::approvals::git_config::warm();
         let agent = self.agent.get().cloned();
         // Audits and agent-channel records carry the requesting agent's project: a turn that
@@ -3237,7 +3239,14 @@ impl ActiveTurnRegistry {
                     .cloned()
             })
             .unwrap_or_default();
-        let turn_id = uuid::Uuid::now_v7().to_string();
+        let turn_id = spec
+            .place
+            .live_turn_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         let turn_token = (interactive || ask_eligible).then(mint_turn_token);
         let agent_token_hash = spec
             .mcp_servers
@@ -3271,7 +3280,8 @@ impl ActiveTurnRegistry {
             stage_id: spec.stage_id.clone(),
             phase: spec.phase.clone(),
             step_id: spec.place.step_id.clone(),
-            step_role: spec.place.step_role.clone(),
+            stage: spec.place.stage.clone(),
+            brain_role: spec.place.brain_role.clone(),
             agent,
             sub_thread_id: sub_thread_id.map(str::to_owned),
             started_at_ms: now_ms(),
@@ -4618,7 +4628,8 @@ mod tests {
         spec.cwd = Some(root_path.clone());
         spec.stage_id = Some("implement".into());
         spec.place.step_id = Some("produce:r0:a1".into());
-        spec.place.step_role = Some("tester".into());
+        spec.place.stage = Some("green".into());
+        spec.place.brain_role = Some("implementer".into());
         // A read-only step. A plain `rm` of a project file there the Orchestrator refuses
         // itself; one whose path the shell and Windows read differently (a backslash) is not
         // clear to the rules, so it goes to the person within the dial (`guard_needs_person`).
@@ -4666,11 +4677,12 @@ mod tests {
         assert!(asked["level"].as_u64().is_some_and(|l| l <= 80), "{asked}");
         assert_eq!(request["reasonCode"], "shell_outside_checkout", "{request}");
         assert_eq!(request["stageId"], "implement", "{request}");
+        assert_eq!(request["stage"], "green", "{request}");
         assert_eq!(request["phase"], "implement", "{request}");
         assert_eq!(request["stepId"], "produce:r0:a1", "{request}");
-        assert_eq!(request["role"], "tester", "{request}");
-        let work_role = crate::roles::work_role_of("implementer").expect("a work role");
-        assert_eq!(request["workRole"], work_role.id, "{request}");
+        assert_eq!(request["role"], "developer", "{request}");
+        assert_eq!(request["brainRole"], "implementer", "{request}");
+        assert!(request.get("workRole").is_none(), "{request}");
         // The shape key names the command and its options, never the file.
         let key = request["shapeKey"].as_str().expect("a shape key");
         let parts: Vec<tamma_decide::matrix::PartDecision> = {
@@ -5231,7 +5243,7 @@ mod tests {
         for r in &records {
             assert_eq!(r.project_id, "proj-from-workflow");
             assert_eq!(r.workflow_id, "wf-agent");
-            assert_eq!(r.role.as_deref(), Some("implementer"));
+            assert_eq!(r.role.as_deref(), Some("developer"));
             assert_eq!(
                 r.audit.project_id, "proj-from-workflow",
                 "audits carry the project"

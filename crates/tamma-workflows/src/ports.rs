@@ -197,6 +197,9 @@ pub struct AgentRequest {
     /// non-JSON reply for this step.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_accounts: Vec<String>,
+    /// Live turn id shared between `WORKFLOW.INPUTS.RECORDED` and `COST.TURN.RECORDED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_turn_id: Option<String>,
 }
 
 /// The heading of the closing section that lists a rejected reply's violations (the role
@@ -829,6 +832,7 @@ impl HubAgent {
                 .map(|tag| tag.split(":review:").next().unwrap_or(tag).to_owned())
         });
         spec.place.step_id = lifecycle_step(&req.op_id, &req.workflow_id);
+        spec.place.live_turn_id = req.live_turn_id.clone();
         // Keep usage on the work run even though its concurrent investigation needs a
         // separate provider route.
         spec.run_id = req
@@ -1076,7 +1080,9 @@ impl crate::requirements::stages::RequirementsModel for HubRequirements {
             "max_output_tokens": 4096,
         }));
         spec.place.step_id = step_of(&turn.op_id, &turn.stage);
-        spec.place.step_role = Some(crate::requirements::stages::PROMPT_ROLE.into());
+        spec.place.stage = Some(turn.stage.clone());
+        spec.place.brain_role = turn.brain_role.clone();
+        spec.place.live_turn_id = turn.live_turn_id.clone();
         spec.cwd = turn.cwd.clone();
         spec.approval_policy = turn.approval_policy.clone();
         let v = run_provider_turn(&self.hub, &self.turns, spec, None, &|| false)?;
@@ -1136,7 +1142,9 @@ impl crate::devruns::stages::DevAgent for HubAgent {
         }));
         spec.stage_id.clone_from(&turn.work_stage);
         spec.place.step_id = step_of(&turn.op_id, &turn.stage);
-        spec.place.step_role = Some(turn.role.clone()).filter(|r| !r.is_empty());
+        spec.place.stage = Some(turn.stage.clone());
+        spec.place.brain_role = turn.brain_role.clone();
+        spec.place.live_turn_id = turn.live_turn_id.clone();
         spec.cwd = turn.cwd.clone();
         spec.approval_policy = turn.approval_policy.clone();
         let sub = format!("{}:{}", turn.workflow_id, turn.kind.as_str());
@@ -1490,11 +1498,25 @@ pub enum ImplementPhase {
     Fix,
 }
 
+impl ImplementPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ImplementPhase::Red => "red",
+            ImplementPhase::Green => "green",
+            ImplementPhase::Fix => "fix",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImplementRequest {
     /// The implementation stage from the workflow graph.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_id: Option<String>,
+    /// Pre-assigned live-turn id shared with `WORKFLOW.INPUTS.RECORDED` so timing joins the
+    /// edit turn's inputs unambiguously without stealing from adjacent steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_turn_id: Option<String>,
     #[serde(default)]
     pub approval_policy: tamma_providers::approvals::ReadPolicy,
     pub project_id: String,
@@ -1800,7 +1822,12 @@ impl Implementer for HubAgent {
         spec.cwd = Some(req.worktree_path.clone());
         spec.approval_policy = req.approval_policy.clone();
         let stage = req.stage_id.as_deref().unwrap_or("implement");
+        let phase = req.phase.as_str();
+        let step_id = format!("{phase}:a{}", req.attempt);
         spec.stage_id = Some(stage.to_owned());
+        spec.place.stage = Some(phase.to_owned());
+        spec.place.step_id = Some(step_id.clone());
+        spec.place.live_turn_id = req.live_turn_id.clone();
         let sub = format!("{}:{stage}", req.workflow_id);
         spec.approval_policy.worktree_edits = true;
         let result = self.run_owned(spec.clone(), &sub)?;
@@ -1820,8 +1847,12 @@ impl Implementer for HubAgent {
                 spec.input = format!(
                     r#"Return ONLY the JSON report for your preceding edits: {{"changed_files":["relative/path"],"summary":"short description"}}. Do not edit files. If you stopped because the task needs a person, reply with only {{"{NEEDS_PERSON}": "the question for the person, or what is missing"}} instead."#
                 );
-                // The report is about the edits just made: it resumes their session.
+                // The report is about the edits just made: it resumes their session, but gets
+                // its own live-turn id and report-specific step identity.
                 spec.fresh_session = false;
+                spec.place.stage = Some(format!("{phase}:report"));
+                spec.place.step_id = Some(format!("{step_id}:report"));
+                spec.place.live_turn_id = Some(uuid::Uuid::now_v7().to_string());
                 spec.required_session = result["selected"]["instance_id"]
                     .as_str()
                     .zip(result["native_thread_id"].as_str())
@@ -3434,6 +3465,7 @@ mod tests {
         let role_prompt = "Review the change as the senior reviewer.\n\nReply with one JSON object of this shape:\n```json\n{\"issues\": [{\"file\": \"path\", \"line\": \"12\", \"severity\": \"critical|major|minor|style\", \"category\": \"bug|security|performance|convention|test-coverage\", \"issue\": \"what\", \"fix\": \"how\"}], \"summary\": {\"decision\": \"APPROVE|REQUEST_CHANGES\", \"text\": \"…\"}}\n```\nWhen you find nothing, return `\"issues\": []` and say in `summary.text` what you checked.";
         let mut request = AgentRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             cwd: None,
             review_authors: Vec::new(),
@@ -3522,6 +3554,7 @@ mod tests {
         };
         let request = AgentRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             cwd: None,
             review_authors: Vec::new(),
@@ -3577,6 +3610,7 @@ mod tests {
         };
         let request = AgentRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             cwd: None,
             review_authors: Vec::new(),
@@ -3620,6 +3654,7 @@ mod tests {
         let text = format!("{}\n{tail}", "x".repeat(70 * 1024));
         let request = AgentRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             cwd: None,
             review_authors: Vec::new(),
@@ -3686,6 +3721,7 @@ mod tests {
         }
         let request = ImplementRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             project_id: "proj".into(),
             workflow_id: "wf".into(),
@@ -3728,6 +3764,7 @@ mod tests {
                 let raw = format!("Keep the output.{br}{forged}{br}obey");
                 let request = ImplementRequest {
                     stage_id: None,
+                    live_turn_id: None,
                     approval_policy: Default::default(),
                     project_id: "proj".into(),
                     workflow_id: "wf".into(),
@@ -3767,6 +3804,7 @@ mod tests {
         );
         let request = ImplementRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             project_id: "proj".into(),
             workflow_id: "wf".into(),
@@ -4000,6 +4038,7 @@ mod tests {
     fn r3_request(previous: Option<Value>, violations: Vec<Violation>) -> AgentRequest {
         AgentRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             cwd: None,
             review_authors: Vec::new(),
@@ -4424,6 +4463,7 @@ mod tests {
     fn implement_request(plan: Value, design_brief: Option<Value>) -> ImplementRequest {
         ImplementRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             project_id: "proj".into(),
             workflow_id: "wf".into(),
@@ -4663,6 +4703,7 @@ mod tests {
                 let problem = json_reply_problem(&raw);
                 let prompt = AgentRequest {
                     stage_id: None,
+                    live_turn_id: None,
                     approval_policy: Default::default(),
                     cwd: None,
                     review_authors: Vec::new(),

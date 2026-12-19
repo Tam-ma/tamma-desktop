@@ -1745,12 +1745,21 @@ impl Workflows {
             self.append_user_requirements(&mut req)?;
         }
         let now = self.now();
+        let canonical_role = tamma_providers::roles::recorded_role(Some(&req.role));
+        let slot = (req.role != canonical_role).then(|| req.role.clone());
         let review_status = |tx: &Connection, status: &str, title: &str, failure: Option<Value>| {
             if kind == "review" {
-                ev("SUBTHREAD.STATUS.CHANGED", json!({
+                let mut payload = json!({
                     "subThreadId": req.sub_thread_id, "projectId": req.project_id, "workflowId": req.workflow_id,
-                    "agent": req.role, "status": status, "title": title, "failure": failure,
-                })).tag("workflowId", &req.workflow_id).tag("projectId", &req.project_id).emit(tx)?;
+                    "agent": canonical_role, "status": status, "title": title, "failure": failure,
+                });
+                if let Some(slot) = &slot {
+                    payload["slot"] = json!(slot);
+                }
+                ev("SUBTHREAD.STATUS.CHANGED", payload)
+                    .tag("workflowId", &req.workflow_id)
+                    .tag("projectId", &req.project_id)
+                    .emit(tx)?;
             }
             Ok(())
         };
@@ -1786,6 +1795,10 @@ impl Workflows {
                     )?;
                 }
             }
+            let live_turn_id = req
+                .live_turn_id
+                .get_or_insert_with(|| uuid::Uuid::now_v7().to_string())
+                .clone();
             if let Some((set, _)) = inputs {
                 crate::inputs::record(
                     tx,
@@ -1794,6 +1807,7 @@ impl Workflows {
                         project_id: &req.project_id,
                         run_id: None,
                         turn_id: op_id,
+                        live_turn_id: Some(&live_turn_id),
                     },
                     set,
                 )?;
@@ -2007,6 +2021,7 @@ impl Workflows {
                     .environment_facts_note(ctx.cwd.as_deref()),
             ),
             exclude_accounts: Vec::new(),
+            live_turn_id: None,
         };
         let mut reset_failed_for_round = false;
         if !run.context.failed_output_accounts.is_empty() {
@@ -2683,6 +2698,7 @@ impl Workflows {
                         .environment_facts_note(ctx.cwd.as_deref()),
                 ),
                 exclude_accounts: Vec::new(),
+                live_turn_id: None,
             };
             let role = req.role.clone();
             // The previous issues the author answered: one may come back only with a
@@ -2859,8 +2875,9 @@ impl Workflows {
                     }
                 }
             }
-            reviewer_routes.push(json!({
-                "role": role,
+            let canonical_role = tamma_providers::roles::recorded_role(Some(&role));
+            let mut route = json!({
+                "role": canonical_role,
                 "account_id": out["provider_instance_id"],
                 "provider": out["provider"],
                 "model_requested": out["model_requested"],
@@ -2870,7 +2887,11 @@ impl Workflows {
                 "reviewer_independence_basis": out["reviewer_independence_basis"],
                 "reviewer_independence_failed": out["reviewer_independence_failed"],
                 "reviewer_model_listed": out["reviewer_model_listed"],
-            }));
+            });
+            if role != canonical_role {
+                route["slot"] = json!(role);
+            }
+            reviewer_routes.push(route);
             match body {
                 Some(mut b) => {
                     // Still no reason: the repeat is a follow-up only, and its earlier
@@ -3344,6 +3365,13 @@ impl Workflows {
         &self,
         input: &settle::RunInput<'_>,
     ) -> Result<settle::RunOutcome> {
+        // The risk guard holds in every settle, at any dial and whatever the votes: only a
+        // person accepts work with a critical finding open (the cell's `IsCriticalByReviewer`).
+        let outcome = self.execute_settle_unguarded(input)?;
+        Ok(settle::risk_guard(outcome, input.review))
+    }
+
+    fn execute_settle_unguarded(&self, input: &settle::RunInput<'_>) -> Result<settle::RunOutcome> {
         match input.mode {
             Some(Settle::Orchestrator) => {
                 let answer = self.settle_orchestrator_turn(input, None)?;
@@ -4758,6 +4786,8 @@ fn plain_document_subject(key: DocumentTypeKey) -> &'static str {
         DocumentTypeKey::Diagnosis => "diagnosis",
         DocumentTypeKey::Prose => "document",
         DocumentTypeKey::WorkBrief => "work brief",
+        DocumentTypeKey::Epic => "epic",
+        DocumentTypeKey::Stories => "stories",
     }
 }
 
