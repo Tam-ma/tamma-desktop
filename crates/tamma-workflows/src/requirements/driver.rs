@@ -987,6 +987,13 @@ impl Workflows {
                                 }
                                 return Ok(row.status);
                             }
+                            // No account left and none waits on a reset: the work run stops at
+                            // once and the chat lists every account and why.
+                            Err(e) if e.stable_code() == Some(crate::ports::NO_ACCOUNT) => {
+                                self.requirements_error(&row, &e)?;
+                                self.stop_work_run(&row, &e)?;
+                                return Ok(row.status);
+                            }
                             Err(e) => return Err(e),
                         },
                     };
@@ -1014,12 +1021,13 @@ impl Workflows {
                     if stage_failed {
                         consecutive_stage_failures = consecutive_stage_failures.saturating_add(1);
                         if consecutive_stage_failures >= 3 {
-                            self.requirements_error(
-                                &row,
-                                &WorkflowError::internal(
-                                    "Requirements stage failed repeatedly; pausing before retrying.",
-                                ),
-                            )?;
+                            let e = WorkflowError::internal(
+                                "Requirements stage failed repeatedly; pausing before retrying.",
+                            );
+                            self.requirements_error(&row, &e)?;
+                            // Never a silent pause: the work run stops with the failure, so
+                            // the Orchestrator and the person hear about it.
+                            self.stop_work_run(&row, &e)?;
                             return Ok(status::ACTIVE.into());
                         }
                         if consecutive_stage_failures >= 2 {
@@ -1037,6 +1045,19 @@ impl Workflows {
                 }
             }
         }
+    }
+
+    /// Stops the work run this requirements run belongs to with `e` (the thread says why, and
+    /// the Orchestrator is told): its step would otherwise sit at "Working" with nothing
+    /// running.
+    fn stop_work_run(&self, row: &RequirementsRunRow, e: &WorkflowError) -> Result<()> {
+        let Some(work_id) = &row.work_workflow_id else {
+            return Ok(());
+        };
+        if let Ok(wf) = self.read(|c| crate::engine::load_workflow(c, work_id)) {
+            self.fail_workflow(&wf, e)?;
+        }
+        Ok(())
     }
 
     fn requirements_error(&self, row: &RequirementsRunRow, e: &WorkflowError) -> Result<()> {
@@ -1219,9 +1240,15 @@ impl Workflows {
                 };
                 let reply = self.cfg.ports.requirements.turn(&turn);
                 if let Err(err) = &reply {
+                    // No account can run the step (every one out, refused or signed out): not a
+                    // failed stage to try again, the run waits or stops and the chat says why.
                     if matches!(
                         err.reason.as_deref(),
-                        Some(crate::ports::WAITING_FOR_LIMITS | crate::ports::DAEMON_STOPPING)
+                        Some(
+                            crate::ports::WAITING_FOR_LIMITS
+                                | crate::ports::DAEMON_STOPPING
+                                | crate::ports::NO_ACCOUNT
+                        )
                     ) {
                         let code = err
                             .reason

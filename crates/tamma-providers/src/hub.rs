@@ -3629,13 +3629,16 @@ impl HubState {
                     Some(&SwitchContext {
                         from: fi,
                         from_tier: cur.tier.clone(),
-                        // An account that cannot serve its model or was excluded for this turn is
-                        // out the same way a used-up one is: its siblings may take over.
+                        // An account that cannot serve its model, was excluded for this turn, or
+                        // was refused by its own tool (billing, sign-in) is out the same way a
+                        // used-up one is: its siblings may take over.
                         exhausted: curd.exclusions.iter().any(|e| {
                             matches!(
                                 e,
                                 Exclusion::QuotaExhausted { .. }
                                     | Exclusion::ModelUnavailable { .. }
+                                    | Exclusion::CannotRun { .. }
+                                    | Exclusion::AuthRequired
                             )
                         }) || inp
                             .budget_excluded
@@ -4023,6 +4026,83 @@ impl HubState {
             "message": crate::limits::out_of_usage_sentence(&provider, window.as_deref(), kind, resets_at_ms, now),
             "switch_to": switch_to.map(|(t, offer_id)| json!({"instance_id": t.instance_id, "model": t.model, "position": t.position, "offer_id": offer_id})),
         })
+    }
+
+    /// Every account a turn could have run on and why it can't now, in ranking order, one
+    /// entry per account: `{account_id, provider, name, state, code?, resets_at_ms?}`.
+    /// `provider` is the product ("Claude"), so the chat can list accounts per provider;
+    /// `state` is `out`, `cannot_run` (with `code`, e.g. `billing_past_due`), `sign_in`,
+    /// `unreachable`, `model_unavailable`, `budget`, `off`, `near` or `unavailable`. Empty when
+    /// the turn stopped for a question to the person (an offer, a weaker model, a prompt too
+    /// big), which says so itself.
+    fn unavailable_accounts(&self, e: &Episode, now: i64) -> Vec<Value> {
+        let Outcome::Suspended { suspension, .. } = &e.outcome else {
+            return Vec::new();
+        };
+        if matches!(
+            suspension.reason.as_str(),
+            SWITCH_OFFERED | WEAKER_MODEL_ONLY | CONTEXT_TOO_SMALL | "approval_required"
+        ) {
+            return Vec::new();
+        }
+        // (rank, state, code, until): the lower the rank, the more it says about the account.
+        type Why = (u8, &'static str, Option<String>, Option<i64>);
+        let why = |d: &CandidateDecision| -> Option<Why> {
+            d.exclusions
+                .iter()
+                .map(|x| match x {
+                    Exclusion::CannotRun { code } => (0, "cannot_run", Some(code.clone()), None),
+                    Exclusion::AuthRequired | Exclusion::SignOutPending => {
+                        (1, "sign_in", None, None)
+                    }
+                    Exclusion::QuotaExhausted { resets_at_ms, .. } => {
+                        (2, "out", None, *resets_at_ms)
+                    }
+                    Exclusion::CircuitOpen { until_ms } => {
+                        (3, "unreachable", None, Some(*until_ms))
+                    }
+                    Exclusion::ModelUnavailable { until_ms } => {
+                        (4, "model_unavailable", None, Some(*until_ms))
+                    }
+                    Exclusion::BudgetDenied { .. } => (5, "budget", None, None),
+                    Exclusion::Disabled => (6, "off", None, None),
+                    Exclusion::OverThreshold { .. } => (8, "near", None, None),
+                    _ => (7, "unavailable", None, None),
+                })
+                .min_by_key(|w| w.0)
+        };
+        let mut out: Vec<(String, Why)> = Vec::new();
+        for d in &suspension.decisions {
+            let Some(w) = why(d) else { continue };
+            let key = d.instance_id.to_ascii_lowercase();
+            match out.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, kept)) if w.0 < kept.0 => *kept = w,
+                Some(_) => {}
+                None => out.push((key, w)),
+            }
+        }
+        out.into_iter()
+            .filter_map(|(key, (_, state, code, until))| {
+                let inst = self.registry.get(&key)?;
+                // A used-up account's reset: the one its exclusion gave, else its block's.
+                let block = self
+                    .usage
+                    .get(&inst.instance_id.fold_key())
+                    .and_then(|u| u.hard_block.as_ref())
+                    .and_then(|b| b.resets_at_ms);
+                let until = until
+                    .or(if state == "out" { block } else { None })
+                    .filter(|t| *t > now);
+                Some(json!({
+                    "account_id": inst.instance_id,
+                    "provider": inst.driver.product_name(),
+                    "name": named_account(inst).display_name(),
+                    "state": state,
+                    "code": code,
+                    "resets_at_ms": until,
+                }))
+            })
+            .collect()
     }
 
     /// [`Self::quota_notice`] for a turn that stopped because its account (or every account)
@@ -6356,10 +6436,19 @@ impl ProviderHub {
                 crate::limits::status(u, &inst.plan_limits, now).resets_at_ms
             })
             .flatten();
+        // Why an account can't run (e.g. `billing_past_due`), so the chat names it.
+        let code = (issue == Some(crate::health::HealthIssue::CannotRun))
+            .then(|| {
+                st.usage
+                    .get(&inst.instance_id.fold_key())
+                    .and_then(|u| u.cannot_run.clone())
+            })
+            .flatten();
         Some(crate::health::AccountHealth {
             account: named_account(inst),
             enabled: inst.enabled,
             issue,
+            code,
             resets_at_ms,
             // Tamma keeps using an account that hides its tools: nothing takes its work.
             fallback: issue
@@ -6878,8 +6967,15 @@ impl ProviderHub {
         let mut reset = None;
         // The probe got as far as the tool (whatever it answered): the account can run again,
         // e.g. after agy was downgraded. A refusal records its reason below.
-        // An unsupported check never ran the tool, so it says nothing either way.
+        // An unsupported check never ran the tool, so it says nothing either way. A billing
+        // refusal stays: a usage read can work while the tool still refuses every turn.
         if !matches!(&result, Err(e) if matches!(e.kind, ErrorKind::CannotRun | ErrorKind::Unsupported))
+            && !inner
+                .state
+                .usage
+                .get(&current.instance_id.fold_key())
+                .and_then(|u| u.cannot_run.as_deref())
+                .is_some_and(crate::driver::is_billing_refusal)
         {
             inner.state.usage_mut(&current).cannot_run = None;
         }
@@ -7853,6 +7949,8 @@ impl ProviderHub {
                                         e,
                                         Exclusion::QuotaExhausted { .. }
                                             | Exclusion::ModelUnavailable { .. }
+                                            | Exclusion::CannotRun { .. }
+                                            | Exclusion::AuthRequired
                                     )
                                 }) || excluded
                                     .contains(&cur.instance_id.to_ascii_lowercase())
@@ -8997,7 +9095,21 @@ impl ProviderHub {
                     self.emit(events);
                     if let Some(o) = v.as_object_mut() {
                         o.insert("attempts".into(), json!(attempts));
-                        if let Some(q) = inner.state.episode_quota_notice(&e, now) {
+                        // No account can run the turn: every one of them and why, so the person
+                        // hears it in the chat at once ([`HubState::unavailable_accounts`]).
+                        let accounts = inner.state.unavailable_accounts(&e, now);
+                        let mut quota = inner.state.episode_quota_notice(&e, now);
+                        if !accounts.is_empty() {
+                            if let Some(q) = quota.as_mut() {
+                                q["accounts"] = json!(accounts);
+                            }
+                            o.insert(
+                                "accounts_text".into(),
+                                json!(crate::health::accounts_lines(&accounts)),
+                            );
+                            o.insert("accounts".into(), json!(accounts));
+                        }
+                        if let Some(q) = quota {
                             o.insert("quota".into(), q);
                         }
                     }
@@ -11413,7 +11525,15 @@ impl ProviderHub {
         let current = current.clone();
         let usage = inner.state.usage_mut(&current);
         let code = code.map(str::to_owned);
-        if usage.cannot_run == code {
+        // A setup check that finds the tool installed says nothing about the account's own
+        // billing: a refusal from its last turn stays until it signs in again.
+        if usage.cannot_run == code
+            || (code.is_none()
+                && usage
+                    .cannot_run
+                    .as_deref()
+                    .is_some_and(crate::driver::is_billing_refusal))
+        {
             return;
         }
         usage.cannot_run = code;

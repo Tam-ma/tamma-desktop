@@ -47,8 +47,55 @@ pub struct PortError {
     pub data: Option<Value>,
 }
 
-/// Stable code: the chat's account is out of usage (`data`: the hub's quota notice).
+/// Stable code: the chat's account is out of usage (`data`: the hub's quota notice, with
+/// `accounts`: every account and why it can't run, when the hub listed them).
 pub const QUOTA_EXHAUSTED: &str = "quota_exhausted";
+/// Stable code: no account can run the chat's turn and none is simply out of usage (their
+/// tools refused for billing or sign-in, or they are off): `data` is `{accounts}`, the hub's
+/// per-account list ([`tamma_providers::health::accounts_lines`]).
+pub const PROVIDERS_UNAVAILABLE: &str = "providers_unavailable";
+/// The first line of a step's failure when no account can run it, before the per-account
+/// list ([`tamma_providers::health::accounts_lines`]).
+pub const NO_ACCOUNT_LEAD: &str = "No account can run this step:";
+/// Marks the per-account list (JSON) at the end of a step's failure message, so it survives
+/// the prefixes stages add ([`accounts_of`]).
+const ACCOUNTS_MARKER: &str = " accounts-list:";
+
+/// The per-account list carried at the end of a step's failure message, when present.
+pub fn accounts_of(message: &str) -> Option<Vec<Value>> {
+    let (_, tail) = message.rsplit_once(ACCOUNTS_MARKER)?;
+    serde_json::from_str::<Vec<Value>>(tail)
+        .ok()
+        .filter(|a| !a.is_empty())
+}
+
+/// `message` without the per-account list [`accounts_of`] reads.
+pub fn without_accounts(message: &str) -> &str {
+    message
+        .rsplit_once(ACCOUNTS_MARKER)
+        .map_or(message, |(head, _)| head)
+}
+
+impl PortError {
+    /// No account can run the step and none waits on a reset: every one of them and why
+    /// (`accounts`: the hub's per-account list). Nothing retries it by itself.
+    pub fn no_account(accounts: &[Value]) -> Self {
+        PortError {
+            reason: Some(NO_ACCOUNT.into()),
+            message: format!(
+                "{NO_ACCOUNT_LEAD}\n{}{ACCOUNTS_MARKER}{}",
+                tamma_providers::health::accounts_lines(accounts),
+                Value::from(accounts.to_vec())
+            ),
+            retryable: false,
+            outcome_unknown: false,
+            data: Some(json!({"accounts": accounts})),
+        }
+    }
+}
+
+/// Stable code: no account can run a step (none set up, signed in or able to run).
+pub const NO_ACCOUNT: &str = "provider_turn.no_ready_provider";
 
 /// Stable code: a step could not run because every account that may do it is out of usage.
 /// The run waits for a reset instead of failing.
@@ -3094,16 +3141,36 @@ impl ChatJudge {
 /// Why a chat turn that did not complete (`v`: the hub's turn view) gave no reply.
 fn incomplete_reply(v: &Value) -> PortError {
     // Out of usage: the real reason, the reset time and the account it may switch to.
+    // With every account the turn could have used, and why each can't (its own list).
+    let accounts_text = v["accounts_text"].as_str().filter(|t| !t.is_empty());
     if let Some(quota) = v.get("quota").filter(|q| q.is_object()) {
+        let sentence = quota["message"]
+            .as_str()
+            .unwrap_or("The account is out of usage.");
         return PortError {
             reason: Some(QUOTA_EXHAUSTED.into()),
-            message: quota["message"]
-                .as_str()
-                .unwrap_or("The account is out of usage.")
-                .to_owned(),
+            message: match accounts_text {
+                Some(list) => format!("{sentence}\n{list}"),
+                None => sentence.to_owned(),
+            },
             retryable: false,
             outcome_unknown: v["reconcile_required"] == true,
             data: Some(quota.clone()),
+        };
+    }
+    // No account can answer and none is simply out of usage: the list says why, at once. A
+    // turn that may have changed something still goes to the reconcile path below.
+    if let (Some(list), Some(accounts), false) = (
+        accounts_text,
+        v["accounts"].as_array().filter(|a| !a.is_empty()),
+        v["reconcile_required"] == true,
+    ) {
+        return PortError {
+            reason: Some(PROVIDERS_UNAVAILABLE.into()),
+            message: format!("No account can answer right now.\n{list}"),
+            retryable: false,
+            outcome_unknown: false,
+            data: Some(json!({"accounts": accounts})),
         };
     }
     // The disk is full: the typed `disk.full` outcome, with the cleanup that frees space. Never

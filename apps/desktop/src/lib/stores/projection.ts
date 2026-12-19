@@ -20,6 +20,7 @@ import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
   type AccountStatus,
   type ChatQuotaOffer,
+  type ProviderStatusEntry,
   type CompletionAskedItem,
   type CompletionCannotCheckHereItem,
   type CompletionCheck,
@@ -277,6 +278,21 @@ const oneOf = <T extends string>(v: unknown, allowed: readonly T[]): T | null =>
   typeof v === "string" && (allowed as readonly string[]).includes(v) ? (v as T) : null;
 
 /** The quota notice an out-of-usage chat reply carries (`ORC.MESSAGE.APPENDED.quota`). */
+/** A stopped turn's per-account list (`quota.accounts`), in ranking order; `[]` when none. */
+export function parseProviderStatus(v: unknown): ProviderStatusEntry[] {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return [];
+  const list = (v as Payload)["accounts"];
+  if (!Array.isArray(list)) return [];
+  return list.flatMap((x): ProviderStatusEntry[] => {
+    if (!x || typeof x !== "object" || Array.isArray(x)) return [];
+    const a = x as Payload;
+    const accountId = str(a, "account_id");
+    const state = str(a, "state");
+    if (!accountId || !state) return [];
+    return [{ accountId, provider: str(a, "provider") ?? "", name: str(a, "name") ?? accountId, state, code: str(a, "code"), resetsAt: num(a, "resets_at_ms") }];
+  });
+}
+
 export function parseQuotaOffer(v: unknown): ChatQuotaOffer | null {
   if (!v || typeof v !== "object" || Array.isArray(v)) return null;
   const q = v as Payload;
@@ -319,10 +335,14 @@ export function providerHealthText(v: unknown): string | null {
   const resetsAt = num(h, "resetsAt");
   const event = str(h, "event");
   const action = (issue: "out" | "sign_in" | "unreachable" | "cannot_run"): string => {
+    // An account its own tool refused for billing says so, not just "can't run".
+    const code = str(h, "code");
     const what =
       issue === "out" && resetsAt !== null
         ? i18n.t("providerHealth.chat.outUntil", { account, time: formatResetTime(resetsAt) })
-        : i18n.t(`providerHealth.chat.${issue}`, { account });
+        : issue === "cannot_run" && (code === "billing_past_due" || code === "subscription_unusable")
+          ? i18n.t(`providerHealth.chat.${code}`, { account })
+          : i18n.t(`providerHealth.chat.${issue}`, { account });
     if (fallback) {
       const key = issue === "out" && resetsAt === null ? "providerHealth.chat.useUntilBack" : "providerHealth.chat.useMeanwhile";
       return i18n.t(key, { what, fallback });
@@ -1472,6 +1492,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         id,
         failure: str(p, "failure"),
         ...(orc && p["quota"] ? { quota: parseQuotaOffer(p["quota"]) } : {}),
+        ...(orc && parseProviderStatus(p["quota"]).length > 0 ? { accounts: parseProviderStatus(p["quota"]) } : {}),
         ...(brainRunId ? { brainRunId } : {}),
         role: orc ? "orc" : "user",
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),

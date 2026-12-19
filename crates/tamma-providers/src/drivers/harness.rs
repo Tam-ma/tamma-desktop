@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use crate::driver::{
     Capabilities, DriverContext, DriverFactory, ErrorKind, HealthReport, HealthStatus, Protocol,
-    ProviderDriver, ProviderError, TokenUsage, TurnOutcome, TurnRequest,
+    ProviderDriver, ProviderError, ReasonCode, TokenUsage, TurnOutcome, TurnRequest,
 };
 use crate::ids::{DriverFamily, DriverKind};
 use crate::registry::ProviderInstance;
@@ -630,9 +630,91 @@ pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
         || whole
 }
 
+/// Whether a CLI's error refuses the turn for the account's own billing or sign-in, and which
+/// ([`ReasonCode`]). Read from the lowercase error text only, never from a reply:
+///
+/// * a payment past due or declined → [`ReasonCode::BillingPastDue`] (Claude Code: "Claude
+///   Code can't use your Claude subscription, usually because a payment is past due");
+/// * a subscription or plan the tool can't use (expired, cancelled, inactive, a deactivated
+///   workspace or organization, "can't use your … subscription") →
+///   [`ReasonCode::SubscriptionUnusable`];
+/// * a sign-in that expired or was revoked → [`ReasonCode::SignInExpired`];
+/// * no sign-in at all → [`ReasonCode::NotSignedIn`].
+///
+/// A billing refusal wins over sign-in words (Claude Code's past-due text says to "renew"),
+/// and both win over limit words (its link ends in `/billing`). Running out of usage is not a
+/// refusal: "upgrade your subscription to increase your limits" stays a used-up plan.
+pub fn account_refusal(text: &str) -> Option<ReasonCode> {
+    static PAST_DUE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static UNUSABLE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static EXPIRED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static SIGNED_OUT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let t = text.to_ascii_lowercase();
+    let past_due = PAST_DUE.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"\bpayment (?:is |was )?(?:past[ -]due|overdue)\b",
+            r"|\bpast[ -]due (?:payment|balance|invoice|account)\b",
+            r"|\b(?:payment|card|payment method) (?:was |has been )?declined\b",
+            r"|\bunpaid invoice\b",
+        ))
+        .expect("valid pattern")
+    });
+    let unusable = UNUSABLE.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"\b(?:can't|can\x{2019}t|cannot|can not|unable to) use your [\w .()-]{0,40}\b(?:subscription|plan)\b",
+            r"|\b(?:subscription|membership|plan) (?:has |is |was )?(?:expired|ended|cancell?ed|inactive|not active|suspended|paused)\b",
+            r"|\bno active (?:subscription|plan|membership)\b",
+            r"|\b(?:does not|doesn't|doesn\x{2019}t) have an active (?:subscription|plan|membership)\b",
+            r"|\b(?:account|workspace|organization|organisation) (?:has been |is |was )?(?:suspended|disabled|deactivated|banned)\b",
+            r"|\bdeactivated_workspace\b|\boauth_not_allowed_for_organization\b",
+            r"|\baccount is not eligible\b|\bnot eligible for (?:gemini|code assist|this (?:plan|service))\b",
+            r"|\bto use codex with your chatgpt plan\b",
+        ))
+        .expect("valid pattern")
+    });
+    let expired = EXPIRED.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"\b(?:oauth |access |auth |refresh |id )?token (?:has |is )?(?:expired|revoked|invalid)\b",
+            r"|\bexpired (?:oauth |access |auth )?token\b",
+            r"|\b(?:sign-in|login|credentials?) (?:has |have )?expired\b",
+            r"|\bcould not be refreshed\b|\brefresh_token_reused\b|\binvalid_grant\b",
+            r"|\b(?:sign|log) (?:out and (?:sign|log) )?in again\b|\bre-?authenticate\b",
+        ))
+        .expect("valid pattern")
+    });
+    let signed_out = SIGNED_OUT.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"\bnot (?:logged|signed) in\b",
+            r"|\b(?:login|sign-in|sign in|authentication) (?:is )?required\b",
+            r"|\bplease (?:run /login|log ?in|sign ?in)\b|\brun /login\b",
+            r"|\bno (?:auth(?:entication)? )?credentials (?:found|configured)\b",
+            r"|\binvalid api key\b|\bproviderautherror\b",
+        ))
+        .expect("valid pattern")
+    });
+    if past_due.is_match(&t) {
+        Some(ReasonCode::BillingPastDue)
+    } else if unusable.is_match(&t) {
+        Some(ReasonCode::SubscriptionUnusable)
+    } else if expired.is_match(&t) {
+        Some(ReasonCode::SignInExpired)
+    } else if signed_out.is_match(&t) {
+        Some(ReasonCode::NotSignedIn)
+    } else {
+        None
+    }
+}
+
 /// Normalizes vendor failure text at the integration boundary. Only this function looks at
 /// text; routing consumes the resulting [`ErrorKind`].
 pub fn classify_text(text: &str) -> ProviderError {
+    // The account's own billing or sign-in refused the turn: it is set aside (or must sign in
+    // again) and the next account takes the work at once. A full disk still comes first.
+    if !tamma_core::disk_full::mentions_no_space(text) {
+        if let Some(code) = account_refusal(text) {
+            return ProviderError::refused(code, text);
+        }
+    }
     let t = text.to_ascii_lowercase();
     let hit_your_limit = t.contains("hit your") && t.contains("limit") && !t.contains("rate limit");
     let plan_limit = hit_your_limit || t.contains("usage limit");
@@ -1013,6 +1095,14 @@ pub fn claude_result_after_with_models(
             text.to_owned()
         };
         let mut err = classify_text(&detail);
+        // Claude Code names a subscription it can't use in its error code too (HTTP 403
+        // `oauth_not_allowed_for_organization`), whatever its sentence says.
+        if err.code.is_none()
+            && v.get("api_error_code").and_then(Value::as_str)
+                == Some("oauth_not_allowed_for_organization")
+        {
+            err = ProviderError::refused(ReasonCode::SubscriptionUnusable, &detail);
+        }
         if outcome_has_spend(&outcome) {
             err = err.with_partial_outcome(outcome);
         }
@@ -2659,6 +2749,94 @@ mod r19_findings {
             "60 requests per minute quota exceeded",
         ] {
             assert_eq!(limit_kind(t), Some(ErrorKind::QuotaExhausted), "{t}");
+        }
+    }
+}
+
+/// Benchmark of 2026-12-19: a failover landed on a Claude account whose payment was past due.
+/// Its CLI refused every turn in 0.2 s, the refusal was read as an unknown error, and the work
+/// sat waiting until the 15-minute timeout. A billing or sign-in refusal is the account being
+/// unavailable, for every CLI Tamma drives.
+#[cfg(test)]
+mod r9_account_refusals {
+    use super::*;
+
+    /// Claude Code's `--output-format json` result, as the benchmark recorded it.
+    const CLAUDE_PAST_DUE: &str = r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"duration_ms":153,"api_error_status":403,"api_error_code":"oauth_not_allowed_for_organization","api_error_type":"permission_error","api_error_origin":"first_party","result":"Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly), or use an Anthropic API key instead"}"#;
+
+    #[test]
+    fn r9_claude_past_due_result_sets_the_account_aside() {
+        let e = parse_claude_result(CLAUDE_PAST_DUE).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::CannotRun, "{e:?}");
+        assert_eq!(e.code, Some(ReasonCode::BillingPastDue), "{e:?}");
+    }
+
+    #[test]
+    fn r9_claude_refusal_known_only_by_its_error_code_is_still_a_refusal() {
+        let v: Value = serde_json::from_str(
+            &CLAUDE_PAST_DUE.replace(
+                "Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly), or use an Anthropic API key instead",
+                "Request not allowed",
+            ),
+        )
+        .unwrap();
+        let e = claude_result_after_with_models(&v, false, None, None).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::CannotRun, "{e:?}");
+        assert_eq!(e.code, Some(ReasonCode::SubscriptionUnusable), "{e:?}");
+    }
+
+    /// Refusals as each CLI words them, and what Tamma reads them as.
+    const REFUSALS: &[(&str, &str, ReasonCode)] = &[
+        ("claude", "Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing", ReasonCode::BillingPastDue),
+        ("claude", "Your organization has been disabled.", ReasonCode::SubscriptionUnusable),
+        ("claude", "Invalid API key · Please run /login", ReasonCode::NotSignedIn),
+        ("claude", "Not logged in · Please run /login", ReasonCode::NotSignedIn),
+        ("claude", "OAuth token has expired. Please obtain a new token or refresh your existing token.", ReasonCode::SignInExpired),
+        ("codex", "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.", ReasonCode::SignInExpired),
+        ("codex", "unexpected status 402 Payment Required: {\"detail\":{\"code\":\"deactivated_workspace\"}}", ReasonCode::SubscriptionUnusable),
+        ("codex", "To use Codex with your ChatGPT plan, upgrade to Plus: https://openai.com/chatgpt/pricing.", ReasonCode::SubscriptionUnusable),
+        ("codex", "Your ChatGPT subscription has expired. Renew it to keep using Codex.", ReasonCode::SubscriptionUnusable),
+        ("opencode", "ProviderAuthError: No credentials found for provider opencode", ReasonCode::NotSignedIn),
+        ("opencode", "Your OpenCode Go subscription is inactive. Payment was declined.", ReasonCode::BillingPastDue),
+        ("antigravity", "Your current account is not eligible for Gemini Code Assist.", ReasonCode::SubscriptionUnusable),
+        ("antigravity", "Login required. Please sign in to continue.", ReasonCode::NotSignedIn),
+        ("gemini", "Your Google One AI subscription was cancelled.", ReasonCode::SubscriptionUnusable),
+        ("kimi", "Your membership has expired. Renew to continue.", ReasonCode::SubscriptionUnusable),
+        ("cursor", "Your account has been suspended. Contact support.", ReasonCode::SubscriptionUnusable),
+    ];
+
+    #[test]
+    fn r9_billing_and_sign_in_refusals_of_every_cli_mark_the_account_unavailable() {
+        for (cli, text, code) in REFUSALS {
+            let e = classify_text(text);
+            assert_eq!(e.code, Some(*code), "{cli}: {text}");
+            let kind = match code {
+                ReasonCode::NotSignedIn | ReasonCode::SignInExpired => ErrorKind::AuthExpired,
+                _ => ErrorKind::CannotRun,
+            };
+            assert_eq!(e.kind, kind, "{cli}: {text}");
+            // Not a failure another try on the same account would fix, and the work moves on.
+            assert!(!e.kind.is_transient(), "{cli}: {text}");
+        }
+    }
+
+    #[test]
+    fn r9_running_out_of_usage_is_never_read_as_a_refusal() {
+        let out = [
+            "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 20h44m38s.",
+            "OpenCode Go weekly usage limit reached. Switch to a free model, or turn on Extra Usage on the Go page in OpenCode Console to keep going.",
+            "You've hit your usage limit. Upgrade to Pro or try again in 2 days 4 hours.",
+            "Credit balance is too low",
+        ];
+        for text in out
+            .iter()
+            .copied()
+            .chain(LIMIT_CASES.iter().map(|(t, _)| *t))
+        {
+            assert_eq!(account_refusal(text), None, "{text}");
+        }
+        for text in NOT_LIMITS {
+            assert_eq!(account_refusal(text), None, "{text}");
         }
     }
 }

@@ -63,7 +63,13 @@ fn limits_wait(turn: &Value) -> Option<Value> {
             json!({"id": id, "resets_at_ms": resets})
         })
         .collect();
-    Some(json!({"resumes_at_ms": s["next_eligible_at_ms"], "accounts": accounts}))
+    // Every account the step could have used and why it can't (the hub's per-account list),
+    // so the thread can list them per provider while the run waits.
+    let mut wait = json!({"resumes_at_ms": s["next_eligible_at_ms"], "accounts": accounts});
+    if let Some(all) = turn["accounts"].as_array().filter(|a| !a.is_empty()) {
+        wait["unavailable"] = json!(all);
+    }
+    Some(wait)
 }
 
 /// Preserve the provider's normalized reason through the workflow failure boundary.
@@ -72,6 +78,15 @@ pub(crate) fn provider_failure(turn: &Value) -> crate::ports::PortError {
         turn["reconcile_required"] == true || turn["error"]["outcome_uncertain"] == true;
     if let Some(wait) = limits_wait(turn).filter(|_| !outcome_unknown) {
         return crate::ports::PortError::waiting_for_limits(&wait);
+    }
+    // No account can run the step and none waits on a reset (their tools refused for billing
+    // or sign-in, or they are off): the step stops at once and says why for each account,
+    // never a silent retry.
+    if let Some(accounts) = turn["accounts"]
+        .as_array()
+        .filter(|a| !a.is_empty() && turn["status"] == "suspended" && !outcome_unknown)
+    {
+        return crate::ports::PortError::no_account(accounts);
     }
     let reason = turn["error"]["kind"]
         .as_str()
@@ -4002,6 +4017,30 @@ impl Workflows {
                 }),
             )?;
             sub_thread(tx, wf, stage, "SUBTHREAD.STATUS.CHANGED", "waiting", None)?;
+            // The run just stopped to wait: the chat lists every account and why it can't run
+            // (out until when, payment past due, needs sign-in), once per wait.
+            let unavailable = wait["unavailable"].as_array().filter(|a| !a.is_empty());
+            if let (Some(all), "running") = (unavailable, cur.status.as_str()) {
+                let then = if can_auto_check {
+                    "It goes on by itself when an account is back."
+                } else {
+                    "Press Try again when an account is back."
+                };
+                let text = format!(
+                    "No account can run the {} step right now, so the run waits.\n{}\n{then}",
+                    stage.id(),
+                    tamma_providers::health::accounts_lines(all)
+                );
+                crate::orc::thread_note_listing(
+                    tx,
+                    wf,
+                    "run.waiting_limits",
+                    stage.id(),
+                    &text,
+                    Some(all),
+                    &now,
+                )?;
+            }
             Ok(Some("waiting"))
         })
     }
@@ -4362,7 +4401,7 @@ impl Workflows {
 
     /// Records `wf` as failed and archives its checkout. Returns true when Tamma continues the
     /// run by itself ([`crate::orc::run_failed`]): it is then running again from the archive.
-    fn fail_workflow(&self, wf: &WorkflowRow, e: &WorkflowError) -> Result<bool> {
+    pub(crate) fn fail_workflow(&self, wf: &WorkflowRow, e: &WorkflowError) -> Result<bool> {
         self.stop_review_ask(&wf.workflow_id);
         let now = self.now();
         let worktree = self
@@ -11197,6 +11236,62 @@ mod tests {
             limits_wait_message(&["GLM Work".into()], Some(1_796_168_340_000), false),
             "Waiting for GLM Work — resumes at 2026-12-01 23:39 UTC"
         );
+    }
+
+    /// Benchmark of 2026-12-19: the architect's step failed over to an account whose tool
+    /// refused for billing, and the step sat at "Working" until the timeout. A turn no account
+    /// can run, with none waiting on a reset, stops the step at once and names every account.
+    #[test]
+    fn a_turn_no_account_can_run_stops_the_step_with_every_account_listed() {
+        let accounts = json!([
+            {"account_id": "claude-hamza", "provider": "Claude", "name": "claude Hamza",
+             "state": "cannot_run", "code": "billing_past_due", "resets_at_ms": null},
+            {"account_id": "kimi", "provider": "Kimi", "name": "kimi",
+             "state": "sign_in", "code": null, "resets_at_ms": null},
+        ]);
+        let turn = json!({"status": "suspended", "accounts": accounts, "suspension": {
+            "reason": "all_candidates_unavailable",
+            "decisions": [
+                {"instance_id": "claude-hamza", "exclusions": [{"reason": "cannot_run", "code": "billing_past_due"}]},
+                {"instance_id": "kimi", "exclusions": [{"reason": "auth_required"}]},
+            ],
+        }});
+        let failure = provider_failure(&turn);
+        assert_eq!(failure.reason.as_deref(), Some(crate::ports::NO_ACCOUNT));
+        assert!(!failure.retryable && !failure.outcome_unknown);
+        assert!(
+            failure.message.starts_with(crate::ports::NO_ACCOUNT_LEAD),
+            "{}",
+            failure.message
+        );
+        assert!(
+            failure
+                .message
+                .contains("Claude: claude Hamza (payment past due)\nKimi: kimi (needs sign-in)"),
+            "{}",
+            failure.message
+        );
+        // The list survives a prefix added by the stage.
+        let listed =
+            crate::ports::accounts_of(&format!("brief turn failed: {}", failure.message)).unwrap();
+        assert_eq!(json!(listed), accounts);
+
+        // Accounts that wait on a reset still make a wait, which carries the whole list.
+        let mut waits = turn.clone();
+        waits["suspension"]["waiting_on"] = json!(["opencode"]);
+        waits["suspension"]["decisions"]
+            .as_array_mut()
+            .unwrap()
+            .push(
+                json!({"instance_id": "opencode", "exclusions": [{"reason": "quota_exhausted"}]}),
+            );
+        let failure = provider_failure(&waits);
+        assert_eq!(
+            failure.reason.as_deref(),
+            Some(crate::ports::WAITING_FOR_LIMITS)
+        );
+        let wait = crate::ports::limits_wait_of(&failure.message).unwrap();
+        assert_eq!(wait["unavailable"], accounts);
     }
 
     /// Only a weak model is left for a step: the hub stops and asks. The step fails with the
