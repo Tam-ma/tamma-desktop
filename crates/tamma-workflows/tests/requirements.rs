@@ -5356,7 +5356,10 @@ fn orc_resolve_ambiguity_asks_person_by_default_at_dial_75_and_dial_100() {
             // Shipped level is 101 (always ask): goes straight to the person, never held for
             // the Orchestrator, even at dial 100, for both Local and Brain runs.
             let r = get(&wf, &run);
-            assert_eq!(r["stage"], "ask", "with_brain={with_brain} dial={dial}: {r}");
+            assert_eq!(
+                r["stage"], "ask",
+                "with_brain={with_brain} dial={dial}: {r}"
+            );
             assert_eq!(
                 r["waiting_for_you"], true,
                 "with_brain={with_brain} dial={dial}: {r}"
