@@ -94,6 +94,15 @@ def main(profraw_dir, quarantine_dir):
         print(f"::warning title=Unusable profile::dropped {path.name}: {why}; {describe(path)}")
         shutil.move(str(path), str(Path(quarantine_dir, path.name)))
     allowed = allowed_drops(len(files))
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as out:
+            out.write(
+                f"\n**Coverage profiles dropped:** {len(unusable)} of {len(files)} "
+                f"(at most {allowed} tolerated): "
+                + ", ".join(f"`{path.name}`" for path, _ in unusable)
+                + "\n"
+            )
     if len(unusable) > allowed:
         print(
             f"::error::{len(unusable)} of {len(files)} profiles were unusable (at most "

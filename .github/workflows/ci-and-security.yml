@@ -239,6 +239,13 @@ jobs:
             target/coverage/*.lcov
             target/coverage/typescript/lcov.info
           if-no-files-found: error
+      - name: Upload unusable coverage profiles
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: corrupt-profraw-macos
+          path: target/coverage/corrupt-profraw/
+          if-no-files-found: ignore
 
   rust-workspace:
     name: Rust Build, Clippy & Tests
