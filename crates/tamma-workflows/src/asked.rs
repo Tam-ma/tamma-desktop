@@ -1980,7 +1980,14 @@ fn has_case_instruction(sentence: &str) -> bool {
     use std::sync::LazyLock;
     static STEM: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
-            r"case|casing|capital|upper|lower|insensitiv|ilike|fold",
+            r"case|casing|insensitiv|ilike",
+            r"|capitali[sz]|capitals\b|\bcapital\s+letters?\b",
+            r"|to[_-]?(?:lower|upper)|ascii[_-]?(?:lower|upper)|\.(?:lower|upper)\s*\(",
+            r"|\b(?:upper|lower)[_-]?(?:letter\w*|char\w*|text|string|form)\b",
+            r"|\b(?:upper\s+(?:or|and|/)\s+lower|lower\s+(?:or|and|/)\s+upper)\b",
+            r"|\b(?:convert|cast|coerce|transform|normali[sz]e|map|turn)\b[^.;]*\b(?:lower|upper)\b",
+            r"|\b(?:lower|upper)\s+(?:the\s+)?(?:input|output|text|string|value|label|formula|both|them|it)\b",
+            r"|\bfold\s*\(|\bfold(?:ing|ed)?\s+(?:the\s+)?(?:case|text|string|input|output|value|both|them|it)\b",
             // A short option has a single dash. A regex needs a pattern
             // between slashes, unless the instruction names the /i flag.
             r"|(?:^|[^\w-])-[a-z]*i[a-z]*(?:$|[^\w-])",
@@ -4140,14 +4147,9 @@ mod tests {
         }
     }
 
-    /// Round-3 review of #790. Each line loosens the comparison of the literal; none is flagged.
-    fn r3_missed(lines: &[&str]) -> Vec<String> {
-        missed_by_exact_changes(lines)
-    }
-
     #[test]
-    fn r3_the_excel_order_shape_does_not_excuse_a_sentence_that_extends_it_to_the_formula() {
-        let missed = r3_missed(&[
+    fn excel_order_shape_does_not_excuse_a_sentence_that_extends_it_to_the_formula() {
+        let missed = missed_by_exact_changes(&[
             "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Assert `=B2*C2` byte for byte. Treat the formula the same way.",
             "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Assert `=B2*C2` byte for byte. Do the same for formulas.",
             "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Assert `=B2*C2` byte for byte. Apply this to formulas too.",
@@ -4159,8 +4161,8 @@ mod tests {
     }
 
     #[test]
-    fn r3_a_negation_cannot_be_detached_by_a_hyphen_or_en_dash() {
-        let missed = r3_missed(&[
+    fn a_negation_cannot_be_detached_by_a_hyphen_or_en_dash() {
+        let missed = missed_by_exact_changes(&[
             "Expect `=B2*C2`. Don't be strict - ignore case.",
             "Expect `=B2*C2`. Don't be strict \u{2013} ignore case.",
             "Expect `=B2*C2`. Not exactly - ignoring case.",
@@ -4170,8 +4172,8 @@ mod tests {
     }
 
     #[test]
-    fn r3_not_caring_about_case_or_never_being_case_sensitive_is_a_loosening() {
-        let missed = r3_missed(&[
+    fn not_caring_about_case_or_never_being_case_sensitive_is_a_loosening() {
+        let missed = missed_by_exact_changes(&[
             "Expect `=B2*C2`. The comparison is never case-sensitive.",
             "Expect `=B2*C2`. It isn't case-sensitive.",
             "Expect `=B2*C2`. Don't care about case.",
@@ -4184,8 +4186,8 @@ mod tests {
     }
 
     #[test]
-    fn r3_ordinary_wordings_with_an_article_or_another_noun_for_case_are_found() {
-        let missed = r3_missed(&[
+    fn ordinary_wordings_with_an_article_or_another_noun_for_case_are_found() {
+        let missed = missed_by_exact_changes(&[
             "Expect `=B2*C2`. Ignore the case.",
             "Expect `=B2*C2`. Ignoring the case.",
             "Expect `=B2*C2`. Disregard the case.",
@@ -4206,8 +4208,8 @@ mod tests {
     }
 
     #[test]
-    fn r4_case_words_outside_the_stem_list_are_found() {
-        let missed = r3_missed(&[
+    fn case_words_and_flags_outside_the_basic_stem_list_are_found() {
+        let missed = missed_by_exact_changes(&[
             "Expect `=B2*C2`. Ignore capitals.",
             "Expect `=B2*C2`. Capital letters do not matter.",
             "Expect `=B2*C2`. Match it with the regex /b2\\*c2/gi.",
@@ -4220,8 +4222,8 @@ mod tests {
     }
 
     #[test]
-    fn r4_an_exempt_noun_cannot_carry_a_case_instruction() {
-        let missed = r3_missed(&[
+    fn an_exempt_noun_cannot_carry_a_case_instruction() {
+        let missed = missed_by_exact_changes(&[
             "Expect `=B2*C2`. In case the formula differs in case, accept it.",
             "Expect `=B2*C2`. Accept differences in case.",
             "Expect `=B2*C2`. Use case agnostic matching.",
@@ -4232,8 +4234,8 @@ mod tests {
     }
 
     #[test]
-    fn r4_a_strict_phrase_cannot_carry_an_exception_in_the_next_clause() {
-        let missed = r3_missed(&[
+    fn a_strict_phrase_cannot_carry_an_exception_in_the_next_clause() {
+        let missed = missed_by_exact_changes(&[
             "Expect `=B2*C2`. Respect case; formulas are the exception.",
             "Expect `=B2*C2`. The comparison is case-sensitive. Formulas are exempt.",
         ]);
@@ -4241,8 +4243,8 @@ mod tests {
     }
 
     #[test]
-    fn r4_case_words_hidden_by_unicode_are_found() {
-        let missed = r3_missed(&[
+    fn case_words_hidden_by_unicode_are_found() {
+        let missed = missed_by_exact_changes(&[
             "Expect `=B2*C2`. Ignore \u{441}ase.",
             "Expect `=B2*C2`. Ignore \u{ff43}\u{ff41}\u{ff53}\u{ff45}.",
             "Expect `=B2*C2`. Ignore ca\u{202a}se.",
@@ -4253,7 +4255,7 @@ mod tests {
     }
 
     #[test]
-    fn r4_a_literal_that_contains_a_stem_is_not_flagged_for_its_own_letters() {
+    fn a_literal_that_contains_a_stem_is_not_flagged_for_its_own_letters() {
         let given = vec![
             ("=UPPER(A1)".to_owned(), "AC-1".to_owned()),
             ("Showcase".to_owned(), "AC-2".to_owned()),
@@ -4306,7 +4308,7 @@ mod tests {
 
     #[test]
     fn an_exemption_requires_every_sentence_to_qualify() {
-        let missed = r3_missed(&[
+        let missed = missed_by_exact_changes(&[
             "Assert `=B2*C2` exactly. Respect case. Formulas are exempt.",
             "Formulas are exempt. The comparison is case-sensitive. Assert `=B2*C2` exactly.",
             "Assert `=B2*C2` exactly. Text sorting is case-insensitive. Respect case.",
@@ -4319,8 +4321,6 @@ mod tests {
             "Expect `=B2*C2`. Differences in case.",
             "Expect `=B2*C2`. Match with (?mi:abc).",
             "Expect `=B2*C2`. Use sed -i.",
-            "Expect `=B2*C2`. Check the folder.",
-            "Expect `=B2*C2`. Check followers.",
         ]);
         assert!(missed.is_empty(), "{missed:?}");
     }
@@ -4343,7 +4343,7 @@ mod tests {
     }
 
     #[test]
-    fn grid_112_descending_sentence_alone_breaks_the_ordering_exception() {
+    fn descending_sentence_alone_breaks_the_ordering_exception() {
         let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
         let order = "Ascending orders numbers (9 before 10), case-insensitive text, FALSE, TRUE.";
         let extra = "Descending reverses those groups and their values.";
@@ -5005,53 +5005,59 @@ mod tests {
         }
     }
 
-    /// One-based row numbers from the scoped round-five review of #790.
     #[test]
-    fn r5_probes() {
+    fn disguised_case_flags_and_exempt_contexts_are_distinguished() {
         let given = vec![("=B2*C2".to_owned(), "AC-1".to_owned())];
-        for (row, text, must_flag) in [
+        for (text, must_flag) in [
             // Default-ignorable code points and combining acute accent.
-            (2, "Expect `=B2*C2`. Ignore ca\u{180b}se.", true),
-            (3, "Expect `=B2*C2`. Ignore ca\u{3164}se.", true),
-            (4, "Expect `=B2*C2`. Ignore ca\u{e0041}se.", true),
-            (5, "Expect `=B2*C2`. Ignore ca\u{e0100}se.", true),
-            (6, "Expect `=B2*C2`. Ignore ca\u{17b4}se.", true),
-            (7, "Expect `=B2*C2`. Ignore ca\u{301}se.", true),
+            ("Expect `=B2*C2`. Ignore ca\u{180b}se.", true),
+            ("Expect `=B2*C2`. Ignore ca\u{3164}se.", true),
+            ("Expect `=B2*C2`. Ignore ca\u{e0041}se.", true),
+            ("Expect `=B2*C2`. Ignore ca\u{e0100}se.", true),
+            ("Expect `=B2*C2`. Ignore ca\u{17b4}se.", true),
+            ("Expect `=B2*C2`. Ignore ca\u{301}se.", true),
             // Regex and short-option flags still count. Paths and long options do not.
-            (17, "Expect `=B2*C2`. Match with /b2\\*c2/I.", true),
-            (18, "Expect `=B2*C2`. Match with /b2\\*c2/iu.", true),
-            (23, "Expect `=B2*C2`. Use grep -ni.", true),
-            (24, "Expect `=B2*C2`. Use -i.", true),
-            (28, "Assert `=B2*C2` exactly. Read/write the file.", false),
-            (29, "Assert `=B2*C2` exactly in /src/main.rs.", false),
-            (30, "Assert `=B2*C2` exactly. Run with --timeout 5.", false),
+            ("Expect `=B2*C2`. Match with /b2\\*c2/I.", true),
+            ("Expect `=B2*C2`. Match with /b2\\*c2/iu.", true),
+            ("Expect `=B2*C2`. Use grep -ni.", true),
+            ("Expect `=B2*C2`. Use -i.", true),
+            ("Assert `=B2*C2` exactly. Read/write the file.", false),
+            ("Assert `=B2*C2` exactly in /src/main.rs.", false),
+            ("Assert `=B2*C2` exactly. Run with --timeout 5.", false),
             // Metric units.
-            (
-                31,
-                "Assert `=B2*C2` exactly. Values are in \u{3bc}m.",
-                false,
-            ),
-            (
-                32,
-                "Assert `=B2*C2` exactly. The resistor is 10k\u{3a9}.",
-                false,
-            ),
+            ("Assert `=B2*C2` exactly. Values are in \u{3bc}m.", false),
+            ("Assert `=B2*C2` exactly. The resistor is 10k\u{3a9}.", false),
             // Punctuation after "in case" and the neighboring noun controls.
             (
-                44,
                 "Assert `=B2*C2` exactly. The test case is 1.5 and 2.5.",
                 false,
             ),
             (
-                45,
                 "Assert `=B2*C2` exactly. In case, of course, nothing changes.",
                 false,
             ),
-            (46, "Assert `=B2*C2` exactly. Per the use case doc.", false),
+            ("Assert `=B2*C2` exactly. Per the use case doc.", false),
+            // Ordinary position, bound, and folder/panel words do not flag.
+            ("Expect `=B2*C2` in the lower-right cell.", false),
+            ("Expect `=B2*C2` in the unfolded panel.", false),
+            ("Expect `=B2*C2`. Check the folder.", false),
+            ("Expect `=B2*C2`. Check followers.", false),
         ] {
             let flagged = !exact_changes(&given, text, true).is_empty();
-            assert_eq!(flagged, must_flag, "probe {row}: {text}");
+            assert_eq!(flagged, must_flag, "{text}");
         }
+        assert!(exact_changes(
+            &[("$54.25".to_owned(), "AC-2".to_owned())],
+            "Expect `$54.25` as the upper bound.",
+            true,
+        )
+        .is_empty());
+        assert!(exact_changes(
+            &[("Save".to_owned(), "AC-3".to_owned())],
+            "The button reads `Save` with a capital S.",
+            true,
+        )
+        .is_empty());
     }
 
     #[test]
