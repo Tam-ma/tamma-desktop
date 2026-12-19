@@ -154,6 +154,12 @@ const STANDARD_EFFORT_SUFFIXES: &[(&str, &str)] = &[
 /// priced models (`gpt-5.1-codex` vs `gpt-5.1-codex-max`, `gpt-5-chat-latest`,
 /// `kimi-k3.1-pro-highspeed`) are never merged. Local runtimes and loopback/private `base_url`
 /// accounts always namespace under `local:<base>` and never collide with hosted models.
+///
+/// Known limits: a model not yet in the shipped table takes its vendor from the id's prefix or,
+/// without one, from the driver (`openrouter:claude-opus-6` and `anthropic:claude-opus-6` stay
+/// apart until the table lists it). OpenRouter's dotted versions (`claude-opus-4.5`) and `:free`
+/// / `:thinking` suffixes are not normalized yet and parse as unknown models (never a false
+/// merge). A blank id yields an empty base (`<vendor>:`).
 pub fn parse_model(raw_id: &str, account: &ProviderInstance, pricing: &Pricing) -> ParsedModel {
     let provider_id = raw_id.trim().to_owned();
     let lower = provider_id.to_ascii_lowercase();
@@ -182,8 +188,11 @@ pub fn parse_model(raw_id: &str, account: &ProviderInstance, pricing: &Pricing) 
     // `openrouter/anthropic/claude-opus-5-5`, `kimi-code/k3.1-pro`).
     let (vendor_hint, base) = split_provider_prefix(&without_ctx);
 
-    // Step 5: Exact-ID / alias match FIRST before stripping ANY suffix.
-    if let Some(row) = lookup_exact(pricing, base) {
+    // Step 5: Exact-ID / alias match FIRST before stripping ANY suffix. A router's vendor
+    // prefix must agree with the row (`acme/opus` is not Anthropic's Opus).
+    let hint = vendor_hint.as_deref();
+    let hit = |candidate: &str| lookup_exact(pricing, candidate, hint);
+    if let Some(row) = hit(base) {
         return ParsedModel {
             canonical: canonical_from_price_row(row),
             variant,
@@ -191,12 +200,29 @@ pub fn parse_model(raw_id: &str, account: &ProviderInstance, pricing: &Pricing) 
         };
     }
 
-    // Step 6: Date / `-latest` stripping + re-lookup.
+    // Steps 6-7: strip date (`-YYYYMMDD`, `-YYYY-MM-DD`, `-latest`) and standard effort
+    // suffixes in whichever order they appear, re-looking up after each. The date is recorded
+    // whether or not the table knows the model, so `x-<date>-high` and `x-high-<date>` parse
+    // to the same slug.
     let mut working = base;
-    if let Some((stem, date_tag)) = strip_date_or_latest(working) {
-        variant.release_date = Some(date_tag.to_owned());
-        working = stem;
-        if let Some(row) = lookup_exact(pricing, working) {
+    loop {
+        if let Some((stem, date_tag)) = strip_date_or_latest(working) {
+            variant
+                .release_date
+                .get_or_insert_with(|| date_tag.to_owned());
+            working = stem;
+        } else if let Some((stem, effort)) = variant
+            .effort
+            .is_none()
+            .then(|| strip_standard_effort(working))
+            .flatten()
+        {
+            variant.effort = Some(effort.to_owned());
+            working = stem;
+        } else {
+            break;
+        }
+        if let Some(row) = hit(working) {
             return ParsedModel {
                 canonical: canonical_from_price_row(row),
                 variant,
@@ -205,38 +231,25 @@ pub fn parse_model(raw_id: &str, account: &ProviderInstance, pricing: &Pricing) 
         }
     }
 
-    // Step 7: Effort suffix stripping + re-lookup (`-max` only when stem matches a known model).
-    if let Some((stem, effort)) = strip_standard_effort(working) {
-        variant.effort = Some(effort.to_owned());
-        working = stem;
-        if let Some(row) = lookup_exact(pricing, working) {
-            return ParsedModel {
-                canonical: canonical_from_price_row(row),
-                variant,
-                provider_id,
-            };
-        }
-        // Also handle `<model>-<date>-<effort>` where date preceded the effort suffix.
-        if variant.release_date.is_none() {
-            if let Some((date_stem, date_tag)) = strip_date_or_latest(working) {
-                if let Some(row) = lookup_exact(pricing, date_stem) {
-                    variant.release_date = Some(date_tag.to_owned());
-                    return ParsedModel {
-                        canonical: canonical_from_price_row(row),
-                        variant,
-                        provider_id,
-                    };
+    // `-max` is stripped only when what is left (with any date before it) is a known model:
+    // `gpt-5.1-codex-max` stays a model of its own.
+    if variant.effort.is_none() {
+        if let Some(stem) = working.strip_suffix("-max").filter(|s| !s.is_empty()) {
+            let dated = strip_date_or_latest(stem);
+            let found = hit(stem).map(|row| (row, None)).or_else(|| {
+                dated.and_then(|(date_stem, tag)| hit(date_stem).map(|row| (row, Some(tag))))
+            });
+            if let Some((row, date_tag)) = found {
+                variant.effort = Some("max".to_owned());
+                if let Some(tag) = date_tag {
+                    variant.release_date.get_or_insert_with(|| tag.to_owned());
                 }
+                return ParsedModel {
+                    canonical: canonical_from_price_row(row),
+                    variant,
+                    provider_id,
+                };
             }
-        }
-    } else if let Some(stem) = working.strip_suffix("-max").filter(|s| !s.is_empty()) {
-        if let Some(row) = lookup_exact(pricing, stem) {
-            variant.effort = Some("max".to_owned());
-            return ParsedModel {
-                canonical: canonical_from_price_row(row),
-                variant,
-                provider_id,
-            };
         }
     }
 
@@ -262,9 +275,12 @@ pub fn parse_model(raw_id: &str, account: &ProviderInstance, pricing: &Pricing) 
 /// 1. If `requested_effort` is `Some(req)` and any candidate encodes an effort suffix, picks the
 ///    highest supported level at or below `req` (exact match wins; `xhigh`/`max` → `high`; `high`
 ///    over `[low, max]` → `low`); if none is at or below `req`, picks the lowest supported level
-///    and logs the fallback.
-/// 2. Otherwise prefers an exact non-dated, non-effort full ID (`claude-opus-5-5`) over a short
-///    alias (`opus`), then any other non-dated, non-effort variant.
+///    and logs the fallback at `warn`. Only effort-suffixed candidates take part here: on a
+///    provider that encodes effort in the id, a plain id is not an effort level, so a request for
+///    `high` over `[plain, -low]` picks `-low` (the effort the provider actually offers).
+/// 2. Otherwise prefers a non-dated, non-effort id without a context tag, an exact full ID
+///    (`claude-opus-5-5`) before a short alias (`opus`); a context-tagged id (`[1m]`) only when
+///    nothing else is plain.
 /// 3. If the provider only exposes effort-suffixed IDs and `requested_effort` is `None`, picks
 ///    deterministically: `medium` → `high` → `low` → `xhigh` → `minimal` → `max` → first listed.
 /// 4. If only dated snapshots exist, picks the newest date.
@@ -293,7 +309,7 @@ pub fn select_provider_variant(
                 effort_candidates.iter().map(|(_, lvl)| *lvl).collect();
             if let Some((chosen, fallback)) = resolve_effort_level(req, &supported) {
                 if fallback.is_fallback() {
-                    tracing::debug!(
+                    tracing::warn!(
                         requested = req.as_str(),
                         chosen = chosen.as_str(),
                         fallback = ?fallback,
@@ -324,8 +340,8 @@ pub fn select_provider_variant(
         }
     }
 
-    // 2. Prefer non-dated, non-effort candidates: exact full ID before short alias, non-context
-    //    before context-tagged.
+    // 2. Prefer non-dated, non-effort candidates: non-context before context-tagged, and an
+    //    exact full ID before a short alias.
     let plain: Vec<&ParsedModel> = candidates
         .iter()
         .filter(|c| c.variant.effort.is_none() && c.variant.release_date.is_none())
@@ -338,15 +354,17 @@ pub fn select_provider_variant(
         {
             return Some(exact_full);
         }
-        if let Some(full_with_ctx) = plain.iter().copied().find(|c| is_exact_full_id(c)) {
-            return Some(full_with_ctx);
-        }
+        // A plain alias beats a context-tagged full id: `[1m]` is a different (long-context,
+        // pricier) variant, never chosen silently.
         if let Some(no_ctx) = plain
             .iter()
             .copied()
             .find(|c| c.variant.context_tag.is_none())
         {
             return Some(no_ctx);
+        }
+        if let Some(full_with_ctx) = plain.iter().copied().find(|c| is_exact_full_id(c)) {
+            return Some(full_with_ctx);
         }
         return plain.first().copied();
     }
@@ -432,15 +450,19 @@ fn strip_local_prefix(lower: &str) -> &str {
 }
 
 fn strip_context_tag(lower: &str, variant: &mut ModelVariant) -> String {
-    if let (Some(open), Some(close)) = (lower.find('['), lower.rfind(']')) {
-        if close > open {
+    // The first bracket pair only: `x[1m][2m]` keeps `1m`.
+    if let Some(open) = lower.find('[') {
+        if let Some(close) = lower[open..].find(']').map(|i| open + i) {
             let tag = lower[open + 1..close].trim();
             if !tag.is_empty() {
                 variant.context_tag = Some(tag.to_owned());
             }
             let mut out = String::with_capacity(lower.len());
             out.push_str(lower[..open].trim_end());
-            out.push_str(lower[close + 1..].trim_start());
+            // Any further bracket groups are dropped with the first.
+            let rest = &lower[close + 1..];
+            let rest = rest.find('[').map_or(rest, |i| &rest[..i]);
+            out.push_str(rest.trim_start());
             return out;
         }
     }
@@ -491,21 +513,29 @@ fn normalize_vendor_segment(seg: &str) -> &str {
     }
 }
 
-fn lookup_exact<'a>(pricing: &'a Pricing, candidate: &str) -> Option<&'a ModelPrice> {
+/// The shipped row for `candidate` (its model id, else one of its aliases). With a vendor
+/// prefix from a router (`acme/opus`), only a row of that vendor matches: a short alias such as
+/// `opus` or `k3` names a model only inside its own vendor.
+fn lookup_exact<'a>(
+    pricing: &'a Pricing,
+    candidate: &str,
+    vendor_hint: Option<&str>,
+) -> Option<&'a ModelPrice> {
     if candidate.is_empty() {
         return None;
     }
-    pricing
-        .table()
-        .models
+    let vendor_ok = |m: &ModelPrice| {
+        vendor_hint
+            .is_none_or(|hint| normalize_vendor_segment(&m.provider.to_ascii_lowercase()) == hint)
+    };
+    let models = &pricing.table().models;
+    models
         .iter()
-        .find(|m| m.model.eq_ignore_ascii_case(candidate))
+        .find(|m| vendor_ok(m) && m.model.eq_ignore_ascii_case(candidate))
         .or_else(|| {
-            pricing
-                .table()
-                .models
-                .iter()
-                .find(|m| m.aliases.iter().any(|a| a.eq_ignore_ascii_case(candidate)))
+            models.iter().find(|m| {
+                vendor_ok(m) && m.aliases.iter().any(|a| a.eq_ignore_ascii_case(candidate))
+            })
         })
 }
 
@@ -1028,5 +1058,77 @@ mod tests {
 
         // Empty slice returns None.
         assert_eq!(select_provider_variant(&[], None), None);
+    }
+
+    #[test]
+    fn date_and_effort_parse_the_same_in_either_order() {
+        let pricing = Pricing::shipped();
+        let agy = account(DriverKind::Antigravity);
+        let claude = account(DriverKind::ClaudeAgent);
+
+        // Known model: `<model>-<date>-max` strips both and keeps the model's own vendor.
+        let max = parse_model("claude-opus-5-5-20260801-max", &agy, &pricing);
+        assert_eq!(max.canonical.slug, "claude-opus-5-5");
+        assert_eq!(max.canonical.vendor, "anthropic");
+        assert_eq!(max.variant.effort.as_deref(), Some("max"));
+        assert_eq!(max.variant.release_date.as_deref(), Some("20260801"));
+
+        // Unknown model: the date is recorded and stripped whatever the suffix order.
+        let a = parse_model("claude-opus-6-20270101-high", &claude, &pricing);
+        let b = parse_model("claude-opus-6-high-20270101", &claude, &pricing);
+        assert_eq!(a.canonical, b.canonical);
+        assert_eq!(a.canonical.slug, "anthropic:claude-opus-6");
+        assert_eq!(a.variant.release_date.as_deref(), Some("20270101"));
+        assert_eq!(b.variant.release_date.as_deref(), Some("20270101"));
+        assert_eq!(a.variant.effort.as_deref(), Some("high"));
+
+        let openrouter = account(DriverKind::OpenRouter);
+        let latest = parse_model("acme/foo-latest-high", &openrouter, &pricing);
+        assert_eq!(latest.canonical.slug, "acme:foo");
+        assert_eq!(latest.variant.release_date.as_deref(), Some("latest"));
+
+        // An unknown model keeps its own `-max` (it may be a model, not an effort).
+        let unknown_max = parse_model("acme/foo-20270101-max", &openrouter, &pricing);
+        assert_eq!(unknown_max.variant.effort, None);
+        assert_eq!(unknown_max.canonical.slug, "acme:foo-20270101-max");
+    }
+
+    #[test]
+    fn a_router_vendor_prefix_must_match_the_table_row() {
+        let pricing = Pricing::shipped();
+        let openrouter = account(DriverKind::OpenRouter);
+        let opus = parse_model("acme/opus", &openrouter, &pricing);
+        assert_eq!(opus.canonical.slug, "acme:opus");
+        let gpt = parse_model("acme/gpt-5", &openrouter, &pricing);
+        assert_eq!(gpt.canonical.slug, "acme:gpt-5");
+        // The right vendor still resolves through the table.
+        let real = parse_model(
+            "openrouter/anthropic/claude-opus-5-5",
+            &openrouter,
+            &pricing,
+        );
+        assert_eq!(real.canonical.slug, "claude-opus-5-5");
+        let k3 = parse_model(
+            "kimi-code/k3.1-pro",
+            &account(DriverKind::AcpRegistry("kimi-code".to_owned())),
+            &pricing,
+        );
+        assert_eq!(k3.canonical.slug, "kimi-k3.1-pro");
+    }
+
+    #[test]
+    fn a_plain_alias_beats_a_long_context_full_id_and_extra_brackets_are_dropped() {
+        let pricing = Pricing::shipped();
+        let claude = account(DriverKind::ClaudeAgent);
+        let candidates = vec![
+            parse_model("opus", &claude, &pricing),
+            parse_model("claude-opus-5-5[1m]", &claude, &pricing),
+        ];
+        let chosen = select_provider_variant(&candidates, None).unwrap();
+        assert_eq!(chosen.provider_id, "opus");
+
+        let doubled = parse_model("claude-opus-5-5[1m][2m]", &claude, &pricing);
+        assert_eq!(doubled.variant.context_tag.as_deref(), Some("1m"));
+        assert_eq!(doubled.canonical.slug, "claude-opus-5-5");
     }
 }
