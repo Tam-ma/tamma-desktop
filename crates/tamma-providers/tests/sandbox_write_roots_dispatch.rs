@@ -60,7 +60,7 @@ fn chat(wf: &str) -> tamma_providers::hub::TurnSpec {
 #[test]
 fn write_roots_are_checked_before_dispatch_and_handed_to_the_driver() {
     let dir = tempfile::tempdir().unwrap();
-    let out = std::fs::canonicalize(dir.path()).unwrap().join("out");
+    let out = tamma_core::paths::canonicalize(dir.path()).unwrap().join("out");
     std::fs::create_dir_all(&out).unwrap();
     let (factory, hub) = hub(dir.path());
     let account = factory.account("first");

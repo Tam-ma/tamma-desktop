@@ -34,7 +34,7 @@ fn write_roots_are_checked_and_recorded_at_run_start() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out");
     std::fs::create_dir_all(&out).unwrap();
-    let out = std::fs::canonicalize(&out).unwrap();
+    let out = tamma_core::paths::canonicalize(&out).unwrap();
 
     // Unset: no write roots on the start event.
     std::env::remove_var(ENV);
