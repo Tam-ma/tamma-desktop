@@ -400,6 +400,17 @@ export class UiStore {
   openCheckpoint(checkpointId: string): void {
     this.focusCheckpoint = checkpointId;
     this.focusCheckpointRequest += 1;
+    if (!this.showDiffPrTab) {
+      this.notice = {
+        level: "info",
+        message: i18n.t("overview.diffHiddenNotice"),
+        action: {
+          label: i18n.t("overview.diffHiddenAction"),
+          run: () => this.showSettings("appearance", "window"),
+        },
+      };
+      return;
+    }
     this.openRight("diff");
   }
 

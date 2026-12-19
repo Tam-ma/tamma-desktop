@@ -13,6 +13,7 @@
   import { lawhAccess } from "../../lawh/access.svelte";
   import {
     buildOverviewModel,
+    formatDocumentBody,
     STATUS_META,
     type OverviewDocItem,
     type OverviewNodeTarget,
@@ -31,10 +32,45 @@
       state: daemon.state,
       approvals: daemon.approvals,
       lawhEnabled: lawhAccess.on,
+      t: (k, p) => i18n.t(k, p),
     }),
   );
 
-  let selectedDoc = $state<{ title: string; docType?: string; body: string; source?: SourceLink } | null>(null);
+  let selectedDoc = $state<{ title: string; docType?: string; body: string; source?: SourceLink; loading?: boolean } | null>(null);
+  let previewEl = $state<HTMLElement | null>(null);
+  let previewSeq = 0;
+
+  function showPreview(doc: { title: string; docType?: string; body: string; source?: SourceLink; loading?: boolean }): void {
+    selectedDoc = doc;
+    queueMicrotask(() => {
+      if (previewEl) {
+        if (typeof previewEl.scrollIntoView === "function") {
+          previewEl.scrollIntoView({ block: "nearest", behavior: "auto" });
+        }
+        previewEl.focus({ preventScroll: true });
+      }
+    });
+  }
+
+  async function hydrateDocument(docId: string, seq: number, fallbackBody: string): Promise<void> {
+    if (daemon.connection.phase !== "connected") return;
+    try {
+      const res = (await daemon.call({ op: "document_get", document_id: docId })) as Record<string, unknown> | null;
+      if (seq !== previewSeq || !selectedDoc) return;
+      const env = (res?.["document"] as Record<string, unknown> | undefined) ?? res;
+      const bodyObj = (env?.["body"] as Record<string, unknown> | undefined) ?? env;
+      const formatted = formatDocumentBody(bodyObj);
+      selectedDoc = {
+        ...selectedDoc,
+        body: formatted ?? fallbackBody,
+        loading: false,
+      };
+    } catch {
+      if (seq === previewSeq && selectedDoc) {
+        selectedDoc = { ...selectedDoc, body: fallbackBody, loading: false };
+      }
+    }
+  }
 
   function openSubThread(threadId: string): void {
     ui.dockTab = threadId;
@@ -75,12 +111,17 @@
 
   function handleTarget(title: string, target: OverviewNodeTarget): void {
     if (target.kind === "doc") {
-      selectedDoc = {
+      const fallback = target.body ?? i18n.t("overview.docs.previewUnavailable", { id: target.docId });
+      const needsFetch = !target.body && daemon.connection.phase === "connected";
+      const seq = ++previewSeq;
+      showPreview({
         title: target.title,
         docType: target.docType,
-        body: target.body ?? i18n.t("overview.docs.previewUnavailable", { id: target.docId }),
-        source: { kind: "doc", label: target.docId, id: target.docId },
-      };
+        body: needsFetch ? i18n.t("overview.docs.loading") : fallback,
+        source: { kind: "doc", label: i18n.t("overview.source.doc"), id: target.docId },
+        loading: needsFetch,
+      });
+      if (needsFetch) void hydrateDocument(target.docId, seq, fallback);
       return;
     }
     if (target.kind === "decision") {
@@ -101,13 +142,23 @@
       const run = daemon.state.workflowRuns[target.workflowId];
       if (run) {
         const stages = Object.values(run.stages)
-          .map((s) => `- ${s.title || s.stageId}: ${s.status}`)
+          .map((s) => {
+            const label =
+              s.status === "done"
+                ? i18n.t("overview.status.done")
+                : s.status === "error"
+                  ? i18n.t("overview.status.blocked")
+                  : s.status === "waiting"
+                    ? i18n.t("overview.status.waitingOnPerson")
+                    : i18n.t("overview.status.inProgress");
+            return `- ${s.title || s.stageId}: ${label}`;
+          })
           .join("\n");
-        selectedDoc = {
-          title: `${title} (${run.workflowId})`,
+        showPreview({
+          title,
           body: stages || i18n.t("overview.run.noStages"),
-          source: { kind: "run", label: run.workflowId, id: run.workflowId },
-        };
+          source: { kind: "run", label: i18n.t("overview.source.run"), id: run.workflowId },
+        });
       }
       return;
     }
@@ -121,12 +172,17 @@
   }
 
   function openDocCard(doc: OverviewDocItem): void {
-    selectedDoc = {
+    const fallback = doc.body ?? doc.summary;
+    const needsFetch = !doc.body && doc.source.kind === "doc" && Boolean(doc.source.id) && daemon.connection.phase === "connected";
+    const seq = ++previewSeq;
+    showPreview({
       title: doc.title,
       docType: doc.docType,
-      body: doc.body ?? doc.summary,
+      body: needsFetch ? i18n.t("overview.docs.loading") : fallback,
       source: doc.source,
-    };
+      loading: needsFetch,
+    });
+    if (needsFetch && doc.source.id) void hydrateDocument(doc.source.id, seq, fallback);
   }
 
   function acceptanceBadge(acc: OverviewDocItem["acceptance"]): { cls: string; key: "overview.docs.accepted" | "overview.docs.inReview" | "overview.docs.draft" | "overview.docs.missing" } {
@@ -163,7 +219,9 @@
 
   {#if selectedDoc}
     <section
-      class="rounded-lg border border-accent/40 bg-surface-2 p-3 text-xs"
+      bind:this={previewEl}
+      tabindex="-1"
+      class="rounded-lg border border-accent/40 bg-surface-2 p-3 text-xs focus:outline-2 focus:outline-accent"
       aria-label={selectedDoc.title}
       data-testid="overview-inline-doc"
     >

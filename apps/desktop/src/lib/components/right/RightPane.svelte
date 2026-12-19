@@ -217,7 +217,7 @@
   const externalTarget = $derived.by((): ExternalTarget | null => {
     switch (ui.rightTab) {
       case "overview":
-        return pr ? { kind: "url", url: pr.url } : null;
+        return null;
       case "lawh": {
         const d = projectDecisions[0];
         return d ? { kind: "url", url: d.url } : null;

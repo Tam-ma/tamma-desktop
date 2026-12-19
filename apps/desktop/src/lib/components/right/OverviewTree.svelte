@@ -35,11 +35,8 @@
   {@const hasChildren = node.children.length > 0}
   {@const expanded = hasChildren && isExpanded(node)}
   {@const rollup = node.rollup}
+  {@const isDeepestActive = node.onActivePath && !node.children.some((c) => c.onActivePath)}
   <li
-    role="treeitem"
-    aria-selected={node.onActivePath ? "true" : "false"}
-    aria-expanded={hasChildren ? expanded : undefined}
-    aria-current={node.onActivePath ? "true" : undefined}
     class="list-none"
     data-testid="overview-tree-node"
     data-node-id={node.id}
@@ -57,6 +54,7 @@
         <button
           type="button"
           class="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded text-muted hover:bg-raised hover:text-fg"
+          aria-expanded={expanded}
           aria-label={expanded ? i18n.t("overview.tree.collapse") : i18n.t("overview.tree.expand")}
           onclick={() => toggle(node.id, expanded)}
           data-testid="overview-tree-toggle"
@@ -72,6 +70,7 @@
       <button
         type="button"
         class="min-w-0 flex-1 text-start"
+        aria-current={isDeepestActive ? "location" : undefined}
         onclick={() => onSelect(node, node.target)}
         data-testid="overview-tree-select"
       >
@@ -127,7 +126,7 @@
     </div>
 
     {#if expanded}
-      <ul role="group" class="mt-0.5 flex flex-col gap-0.5">
+      <ul class="mt-0.5 flex flex-col gap-0.5">
         {#each node.children as child (child.id)}
           {@render renderNode(child, depth + 1)}
         {/each}
@@ -136,6 +135,6 @@
   </li>
 {/snippet}
 
-<ul role="tree" aria-label={i18n.t("overview.tree.heading")} class="flex flex-col gap-0.5" data-testid="overview-tree">
+<ul aria-label={i18n.t("overview.tree.heading")} class="flex flex-col gap-0.5" data-testid="overview-tree">
   {@render renderNode(root, 0)}
 </ul>

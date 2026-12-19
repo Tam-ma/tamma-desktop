@@ -2,7 +2,8 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "../../i18n/i18n.svelte";
 import { lawhAccess } from "../../lawh/access.svelte";
-import { rollupStatuses } from "../../overview/model";
+import { buildOverviewModel, classifyDocType, rollupStatuses } from "../../overview/model";
+import { applyWorkflowRoute } from "../../shell/actions";
 import { daemon } from "../../stores/daemon.svelte";
 import { initialDaemonState } from "../../stores/reducer";
 import { isRightTabEnabled, LAYOUT_STORAGE_KEY, resolveRightTab, ui } from "../../stores/ui.svelte";
@@ -275,5 +276,95 @@ describe("Right-Pane Overview & Diff/PR toggle (D15-26)", () => {
     expect(rollupStatuses(["done", "in_progress", "planned"]).pct).toBe(33);
     expect(rollupStatuses(["done", "blocked"]).status).toBe("blocked");
     expect(rollupStatuses(["done", "waiting_on_person", "in_progress"]).status).toBe("waiting_on_person");
+  });
+
+  it("guides the user to Settings when opening a checkpoint or diff route while Diff / PR is hidden", () => {
+    const readNotice = () => ui.notice;
+    ui.setShowDiffPrTab(false);
+    ui.notice = null;
+    ui.openCheckpoint("cp-1");
+    expect(readNotice()?.message).toContain("Show Diff / PR tab");
+    expect(readNotice()?.action?.label).toBe("Open Settings");
+    readNotice()?.action?.run();
+    expect(ui.settingsOpen).toBe(true);
+    expect(ui.settingsSection).toBe("appearance");
+    expect(ui.settingsPage).toBe("window");
+
+    ui.closeView();
+    ui.notice = null;
+    daemon.state.projects = [
+      {
+        id: "proj-1",
+        name: "Demo",
+        scratch: false,
+        branch: null,
+        pr: null,
+        status: "idle",
+        currentTask: "",
+        activeSubThreads: 0,
+        pendingDecisions: 0,
+        completed: false,
+      },
+    ];
+    expect(applyWorkflowRoute({ route: "workflow", workflowId: "proj-1", view: "pr" }, daemon, ui)).toBe(true);
+    expect(ui.rightTab).toBe("overview");
+    expect(readNotice()?.message).toContain("Show Diff / PR tab");
+  });
+
+  it("places done tasks behind You are here, excludes finished sub-threads from branches, and matches doc types on word boundaries", () => {
+    expect(classifyDocType(null, "Linux kernel build")).toBeNull();
+    expect(classifyDocType(null, "Inspect logs")).toBeNull();
+    expect(classifyDocType("spec", "Flow Catalog")).toBe("spec");
+    expect(classifyDocType(null, "UX Design review")).toBe("design");
+    expect(classifyDocType("plan", "Implementation plan")).toBe("plan");
+
+    daemon.state.projects = [
+      {
+        id: "p1",
+        name: "P1",
+        scratch: false,
+        branch: null,
+        pr: null,
+        status: "running",
+        currentTask: "",
+        activeSubThreads: 1,
+        pendingDecisions: 0,
+        completed: false,
+      },
+    ];
+    daemon.state.activeProjectId = "p1";
+    daemon.state.tasks = [
+      { id: "T-DONE", title: "Already done", status: "done", priority: "high", milestoneId: null, projectId: "p1", source: "linear", url: "", assignee: null, labels: [] },
+      { id: "T-NEXT", title: "Upcoming work", status: "todo", priority: "medium", milestoneId: null, projectId: "p1", source: "linear", url: "", assignee: null, labels: [] },
+    ];
+    daemon.state.workflowRuns = {
+      "wf-1": {
+        workflowId: "wf-1",
+        projectId: "p1",
+        definitionId: "adl.feature",
+        issueId: "T-CUR",
+        source: "local",
+        status: "running",
+        currentStageId: "implement",
+        stages: {
+          plan: { stageId: "plan", title: "Plan", status: "done" },
+          implement: { stageId: "implement", title: "Implement", status: "running" },
+        },
+        updatedAt: Date.now(),
+      },
+    };
+    daemon.state.subThreads = [
+      { id: "s-done", workflowId: "wf-1", projectId: "p1", agent: "tester", title: "Old finished check", status: "done", lines: [] },
+      { id: "s-live", workflowId: "wf-1", projectId: "p1", agent: "developer", title: "Active branch", status: "running", lines: [] },
+    ];
+
+    const model = buildOverviewModel({ state: daemon.state, approvals: [], lawhEnabled: false });
+    const titles = model.subway.stations.map((s) => s.title);
+    const curIdx = model.subway.currentIndex;
+    expect(titles.indexOf("Already done")).toBeLessThan(curIdx);
+    expect(titles.indexOf("Plan")).toBeLessThan(curIdx);
+    expect(titles[curIdx]).toBe("Implement");
+    expect(titles.indexOf("Upcoming work")).toBeGreaterThan(curIdx);
+    expect(model.subway.stations[curIdx]!.branches.map((b) => b.label)).toEqual(["Active branch"]);
   });
 });

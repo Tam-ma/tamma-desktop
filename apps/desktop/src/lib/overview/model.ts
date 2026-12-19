@@ -9,6 +9,8 @@
  * (hosted Lawh items appear only when `lawhEnabled` is true).
  */
 import type { IconName } from "../components/primitives/Icon.svelte";
+import type { MessageKey } from "../i18n/catalog.en";
+import { i18n, type Params } from "../i18n/i18n.svelte";
 import type {
   LawhDecision,
   Milestone,
@@ -321,18 +323,23 @@ function runStatusToWorkStatus(run: WorkflowRunState): WorkStatus {
   return "in_progress";
 }
 
-function runWaitingReason(run: WorkflowRunState): string | undefined {
+export type OverviewTranslator = (key: MessageKey, params?: Params) => string;
+
+const MAX_DONE_TASK_STATIONS = 4;
+const MAX_PLANNED_TASK_STATIONS = 6;
+
+function runWaitingReason(run: WorkflowRunState, t: OverviewTranslator): string | undefined {
   if (run.failure?.message) return run.failure.message;
   if (run.reason) return run.reason;
-  if (run.codingStalled) return `Stalled at ${run.codingStalled.step ?? run.codingStalled.kind}`;
-  if (run.codingAsks) return `Needs your answer on ${run.codingAsks.step ?? run.codingAsks.kind}`;
-  if (run.waitingForLimits) return `Waiting on account limit reset (${run.waitingForLimits.accounts.join(", ")})`;
-  if (run.status === "waiting") return "Waiting for approval or input";
-  if (run.status === "escalated") return "Escalated to you";
+  if (run.codingStalled) return t("overview.reason.stalledAt", { stage: run.codingStalled.step ?? run.codingStalled.kind });
+  if (run.codingAsks) return t("overview.reason.needsAnswer", { stage: run.codingAsks.step ?? run.codingAsks.kind });
+  if (run.waitingForLimits) return t("overview.reason.waitingApproval");
+  if (run.status === "waiting") return t("overview.reason.waitingApproval");
+  if (run.status === "escalated") return t("overview.reason.escalated");
   return undefined;
 }
 
-function formatDocumentBody(body: Record<string, unknown> | null | undefined): string | null {
+export function formatDocumentBody(body: Record<string, unknown> | null | undefined): string | null {
   if (!body) return null;
   const direct = body["summary"] ?? body["markdown"] ?? body["content"] ?? body["text"];
   if (typeof direct === "string" && direct.trim()) return direct.trim();
@@ -347,9 +354,10 @@ export interface BuildOverviewInput {
   state: DaemonState;
   approvals: readonly OverviewApproval[];
   lawhEnabled: boolean;
+  t?: OverviewTranslator;
 }
 
-export function buildOverviewModel({ state, approvals, lawhEnabled }: BuildOverviewInput): OverviewModel {
+export function buildOverviewModel({ state, approvals, lawhEnabled, t = (k, p) => i18n.t(k, p) }: BuildOverviewInput): OverviewModel {
   const project =
     state.projects.find((p) => p.id === state.activeProjectId) ??
     state.projects.find((p) => !p.scratch) ??
@@ -384,6 +392,7 @@ export function buildOverviewModel({ state, approvals, lawhEnabled }: BuildOverv
     approvals: projectApprovals,
     completions: projectCompletions,
     threadItems: projectThreadItems,
+    t,
   });
 
   const byUser = buildUserGroups({
@@ -392,6 +401,7 @@ export function buildOverviewModel({ state, approvals, lawhEnabled }: BuildOverv
     subThreads: projectSubThreads,
     decisions: projectDecisions,
     approvals: projectApprovals,
+    t,
   });
 
   const tree = project
@@ -402,6 +412,7 @@ export function buildOverviewModel({ state, approvals, lawhEnabled }: BuildOverv
         runs: projectRuns,
         subThreads: projectSubThreads,
         decisions: projectDecisions,
+        t,
       })
     : null;
 
@@ -410,12 +421,14 @@ export function buildOverviewModel({ state, approvals, lawhEnabled }: BuildOverv
     runs: projectRuns,
     tasks: projectTasks,
     subThreads: projectSubThreads,
+    t,
   });
 
   const docs = buildActiveDocs({
     runs: projectRuns,
     decisions: projectDecisions,
     completions: projectCompletions,
+    t,
   });
 
   return {
@@ -437,11 +450,14 @@ function buildStatusSummary(args: {
   approvals: OverviewApproval[];
   completions: RunCompletionItem[];
   threadItems: OrcItem[];
+  t: OverviewTranslator;
 }): OverviewStatusSummary {
+  const { t } = args;
   const done: OverviewStatusLine[] = [];
   const waiting: OverviewStatusLine[] = [];
   const next: OverviewStatusLine[] = [];
   const staleFlags: OverviewStatusLine[] = [];
+  const youLabel = t("overview.actor.you");
 
   // 1. Live decisions (decided -> done; pending -> waiting on you; stale -> flagged).
   for (const d of args.decisions) {
@@ -450,23 +466,28 @@ function buildStatusSummary(args: {
         id: `stale-dec-${d.id}`,
         text: d.title,
         stale: true,
-        staleNote: "Marked stale against newer live events",
-        source: { kind: "decision", label: d.pageId ? `Decision ${d.key ?? d.id}` : d.title, id: d.id, url: d.url || undefined },
+        staleNote: t("overview.reason.stale"),
+        source: { kind: "decision", label: t("overview.source.decision"), id: d.id, url: d.url || undefined },
       });
     }
     if (d.status === "decided") {
-      const choice = d.options.find((o) => o.id === d.lockedOption)?.label ?? d.lockedOption ?? "Decided";
+      const choice = d.options.find((o) => o.id === d.lockedOption)?.label ?? d.lockedOption ?? t("overview.reason.decided");
       done.push({
         id: `done-dec-${d.id}`,
         text: `${d.title}: ${choice}`,
-        source: { kind: "decision", label: d.key ? `decision:${d.key}` : "Decision", id: d.id, url: d.url || undefined },
+        source: { kind: "decision", label: t("overview.source.decision"), id: d.id, url: d.url || undefined },
       });
     } else {
       waiting.push({
         id: `wait-dec-${d.id}`,
         text: d.title,
-        waitingOn: "You",
-        source: { kind: "decision", label: d.source === "task" ? "Task gate" : "Decision", id: d.id, url: d.url || undefined },
+        waitingOn: youLabel,
+        source: {
+          kind: "decision",
+          label: d.source === "task" ? t("overview.source.taskGate") : t("overview.source.decision"),
+          id: d.id,
+          url: d.url || undefined,
+        },
       });
     }
   }
@@ -476,34 +497,37 @@ function buildStatusSummary(args: {
     waiting.push({
       id: `wait-appr-${a.turnId}-${a.requestId}`,
       text: a.summary || a.toolName,
-      waitingOn: "You",
-      source: { kind: "event", label: `approval:${a.toolName}`, id: a.requestId },
+      waitingOn: youLabel,
+      source: { kind: "event", label: t("overview.source.approval"), id: a.requestId },
     });
   }
 
   // 3. Workflow runs (done, waiting, active/next).
   for (const run of args.runs) {
-    const label = run.issueId || run.definitionId || run.workflowId;
+    const label = run.issueId || run.definitionId || t("overview.source.run");
     const wStatus = runStatusToWorkStatus(run);
     if (wStatus === "done") {
       done.push({
         id: `done-run-${run.workflowId}`,
-        text: `${label} completed`,
-        source: { kind: "run", label: `run:${run.workflowId}`, id: run.workflowId },
+        text: t("overview.reason.runCompleted", { label }),
+        source: { kind: "run", label: t("overview.source.run"), id: run.workflowId },
       });
     } else if (wStatus === "waiting_on_person" || wStatus === "blocked") {
+      const reason = runWaitingReason(run, t) ?? t(STATUS_META[wStatus].labelKey);
       waiting.push({
         id: `wait-run-${run.workflowId}`,
-        text: `${label} — ${runWaitingReason(run) ?? wStatus}`,
-        waitingOn: run.waitingForLimits ? "Account reset" : "You",
-        source: { kind: "run", label: `run:${run.workflowId}`, id: run.workflowId },
+        text: t("overview.reason.runWaiting", { label, reason }),
+        waitingOn: youLabel,
+        source: { kind: "run", label: t("overview.source.run"), id: run.workflowId },
       });
     } else {
       const stage = run.currentStageId ? run.stages[run.currentStageId] : undefined;
       next.push({
         id: `next-run-${run.workflowId}`,
-        text: stage ? `${label}: ${stage.title || stage.stageId}` : `${label} in progress`,
-        source: { kind: "run", label: `run:${run.workflowId}`, id: run.workflowId },
+        text: stage
+          ? t("overview.reason.runStage", { label, stage: stage.title || stage.stageId })
+          : t("overview.reason.runStage", { label, stage: t("overview.status.inProgress") }),
+        source: { kind: "run", label: t("overview.source.run"), id: run.workflowId },
       });
     }
   }
@@ -513,15 +537,15 @@ function buildStatusSummary(args: {
     if (comp.verdict === "all_done" || comp.verdict === "ready_to_merge") {
       done.push({
         id: `done-comp-${comp.id}`,
-        text: comp.summary || `Run ${comp.workflowId} passed done checks`,
-        source: { kind: "event", label: `completion:${comp.workflowId}`, id: comp.workflowId },
+        text: comp.summary || t("overview.status.done"),
+        source: { kind: "event", label: t("overview.source.completion"), id: comp.workflowId },
       });
     }
     if (comp.nextStep && !comp.closed) {
       next.push({
         id: `next-comp-${comp.id}`,
         text: comp.nextStep.label,
-        source: { kind: "run", label: `run:${comp.workflowId}`, id: comp.workflowId },
+        source: { kind: "run", label: t("overview.source.run"), id: comp.workflowId },
       });
     }
   }
@@ -529,24 +553,25 @@ function buildStatusSummary(args: {
   // 5. PR status & stale-PR check.
   if (args.project?.pr) {
     const pr = args.project.pr;
+    const prLabel = t("overview.source.pr", { number: pr.number });
     if (pr.state === "merged") {
       done.push({
         id: `done-pr-${pr.number}`,
-        text: `PR #${pr.number} merged`,
-        source: { kind: "pr", label: `PR #${pr.number}`, url: pr.url },
+        text: t("overview.reason.runCompleted", { label: prLabel }),
+        source: { kind: "pr", label: prLabel, url: pr.url },
       });
     } else if (pr.checks === "failing") {
       waiting.push({
         id: `wait-pr-${pr.number}`,
-        text: `PR #${pr.number} checks failing`,
-        waitingOn: "CI / fix",
-        source: { kind: "pr", label: `PR #${pr.number}`, url: pr.url },
+        text: t("overview.reason.prChecksFailing", { number: pr.number }),
+        waitingOn: t("overview.actor.ci"),
+        source: { kind: "pr", label: prLabel, url: pr.url },
       });
     } else {
       next.push({
         id: `next-pr-${pr.number}`,
-        text: `PR #${pr.number} (${pr.state}, checks ${pr.checks})`,
-        source: { kind: "pr", label: `PR #${pr.number}`, url: pr.url },
+        text: t("overview.reason.prSummary", { number: pr.number, state: t("overview.status.inReview") }),
+        source: { kind: "pr", label: prLabel, url: pr.url },
       });
     }
   }
@@ -557,25 +582,25 @@ function buildStatusSummary(args: {
       waiting.push({
         id: `wait-prop-${item.proposalId}`,
         text: item.label,
-        waitingOn: "You",
-        source: { kind: "event", label: "Start approval", id: item.proposalId },
+        waitingOn: youLabel,
+        source: { kind: "event", label: t("overview.source.startApproval"), id: item.proposalId },
       });
     }
   }
 
   // 7. Queued / done tracker tasks if no runs filled them yet.
-  for (const t of args.tasks) {
-    if (t.status === "done" && done.length < 6) {
+  for (const task of args.tasks) {
+    if (task.status === "done" && done.length < 6) {
       done.push({
-        id: `done-task-${t.id}`,
-        text: t.title,
-        source: { kind: "event", label: t.id, url: t.url || undefined },
+        id: `done-task-${task.id}`,
+        text: task.title,
+        source: { kind: "event", label: task.id || t("overview.source.task"), url: task.url || undefined },
       });
-    } else if ((t.status === "todo" || t.status === "backlog") && next.length < 6) {
+    } else if ((task.status === "todo" || task.status === "backlog") && next.length < 6) {
       next.push({
-        id: `next-task-${t.id}`,
-        text: t.title,
-        source: { kind: "event", label: t.id, url: t.url || undefined },
+        id: `next-task-${task.id}`,
+        text: task.title,
+        source: { kind: "event", label: task.id || t("overview.source.task"), url: task.url || undefined },
       });
     }
   }
@@ -594,7 +619,12 @@ function buildUserGroups(args: {
   subThreads: SubThread[];
   decisions: LawhDecision[];
   approvals: OverviewApproval[];
+  t: OverviewTranslator;
 }): OverviewUserGroup[] {
+  const { t } = args;
+  const youLabel = t("overview.actor.you");
+  const tammaLabel = t("overview.actor.tamma");
+  const unassignedLabel = t("overview.actor.unassigned");
   const groups = new Map<string, OverviewUserGroup>();
   const ensure = (id: string, actor: string, kind: "person" | "agent"): OverviewUserGroup => {
     let g = groups.get(id);
@@ -607,20 +637,20 @@ function buildUserGroups(args: {
 
   // Person's waiting items first.
   for (const d of args.decisions.filter((x) => x.status === "pending")) {
-    ensure("person:you", "You", "person").tasks.push({
+    ensure("person:you", youLabel, "person").tasks.push({
       id: `u-dec-${d.id}`,
       title: d.title,
       status: "waiting_on_person",
-      detail: d.source === "task" ? "Workflow gate" : "Decision",
+      detail: d.source === "task" ? t("overview.reason.workflowGate") : t("overview.source.decision"),
       target: { kind: "decision", decisionId: d.id },
     });
   }
   for (const a of args.approvals) {
-    ensure("person:you", "You", "person").tasks.push({
+    ensure("person:you", youLabel, "person").tasks.push({
       id: `u-appr-${a.turnId}-${a.requestId}`,
       title: a.summary || a.toolName,
       status: "waiting_on_person",
-      detail: "Approval requested",
+      detail: t("overview.reason.approvalRequested"),
       target: { kind: "none" },
     });
   }
@@ -628,7 +658,7 @@ function buildUserGroups(args: {
   // Active sub-threads grouped by agent/role.
   for (const sub of args.subThreads) {
     if (sub.status === "done") continue;
-    const role = sub.agent || "agent";
+    const role = sub.agent || t("overview.actor.agent");
     const status: WorkStatus =
       sub.status === "error"
         ? "blocked"
@@ -646,37 +676,40 @@ function buildUserGroups(args: {
     });
   }
 
-  // Active workflow runs without sub-threads belong to orchestrator/active stage.
+  // Active workflow runs without sub-threads belong to Tamma or the person waiting.
   for (const run of args.runs) {
     const wStatus = runStatusToWorkStatus(run);
     if (wStatus === "done") continue;
     const hasSub = args.subThreads.some((s) => s.workflowId === run.workflowId && s.status !== "done");
     if (hasSub) continue;
     const stage = run.currentStageId ? run.stages[run.currentStageId] : undefined;
-    const actor = wStatus === "waiting_on_person" ? "You" : "Orchestrator";
-    const kind = wStatus === "waiting_on_person" ? "person" : "agent";
-    ensure(`${kind}:${actor.toLowerCase()}`, actor, kind).tasks.push({
+    const isPerson = wStatus === "waiting_on_person";
+    const actor = isPerson ? youLabel : tammaLabel;
+    const kind = isPerson ? "person" : "agent";
+    ensure(isPerson ? "person:you" : "agent:tamma", actor, kind).tasks.push({
       id: `u-run-${run.workflowId}`,
-      title: stage ? `${run.issueId || run.workflowId} · ${stage.title || stage.stageId}` : (run.issueId || run.workflowId),
+      title: stage ? `${run.issueId || t("overview.source.run")} · ${stage.title || stage.stageId}` : (run.issueId || t("overview.source.run")),
       status: wStatus,
-      detail: runWaitingReason(run),
+      detail: runWaitingReason(run, t),
       target: { kind: "run", workflowId: run.workflowId, stageId: run.currentStageId },
     });
   }
 
   // Active tracker tasks with assignees.
-  for (const t of args.tasks) {
-    if (t.status === "done" || t.status === "todo" || t.status === "backlog") continue;
-    const assignee = t.assignee?.trim() || "Unassigned";
-    const key = assignee === "You" ? "person:you" : `agent:${assignee.toLowerCase()}`;
-    const kind = assignee === "You" ? "person" : "agent";
+  for (const task of args.tasks) {
+    if (task.status === "done" || task.status === "todo" || task.status === "backlog") continue;
+    const rawAssignee = task.assignee?.trim();
+    const isYou = rawAssignee?.toLowerCase() === "you";
+    const assignee = isYou ? youLabel : (rawAssignee || unassignedLabel);
+    const key = isYou ? "person:you" : `agent:${assignee.toLowerCase()}`;
+    const kind = isYou ? "person" : "agent";
     const g = ensure(key, assignee, kind);
-    if (!g.tasks.some((existing) => existing.title === t.title)) {
+    if (!g.tasks.some((existing) => existing.title === task.title)) {
       g.tasks.push({
-        id: `u-task-${t.id}`,
-        title: t.title,
-        status: taskStatusToWorkStatus(t.status),
-        target: t.url ? { kind: "pr", url: t.url, number: 0 } : { kind: "none" },
+        id: `u-task-${task.id}`,
+        title: task.title,
+        status: taskStatusToWorkStatus(task.status),
+        target: task.url ? { kind: "pr", url: task.url, number: 0 } : { kind: "none" },
       });
     }
   }
@@ -694,17 +727,44 @@ function buildStatusTree(args: {
   runs: WorkflowRunState[];
   subThreads: SubThread[];
   decisions: LawhDecision[];
+  t: OverviewTranslator;
 }): OverviewTreeNode {
+  const { t } = args;
+  const bodyByDocId = new Map<string, { body: string | null; docType: "spec" | "design" | "plan" }>();
+  for (const d of args.decisions) {
+    if (d.documentId) {
+      bodyByDocId.set(d.documentId, {
+        body: formatDocumentBody(d.documentBody) ?? (d.summary || null),
+        docType: classifyDocType(d.documentType ?? d.subjectKind, d.title) ?? "plan",
+      });
+    }
+  }
+
+  const stageTarget = (run: WorkflowRunState, stage: WorkflowRunState["stages"][string]): OverviewNodeTarget => {
+    if (stage.documentId) {
+      const matched = bodyByDocId.get(stage.documentId);
+      const docType = matched?.docType ?? classifyDocType(stage.stageId, stage.title) ?? "plan";
+      return {
+        kind: "doc",
+        docId: stage.documentId,
+        title: stage.title || stage.stageId,
+        docType,
+        body: matched?.body ?? null,
+      };
+    }
+    return { kind: "run", workflowId: run.workflowId, stageId: stage.stageId };
+  };
+
   const epicNodes: OverviewTreeNode[] = [];
 
   // 1. Milestones as Epics -> their Tasks as Stories/Tasks.
   const usedTaskIds = new Set<string>();
   for (const ms of args.milestones) {
-    const msTasks = args.tasks.filter((t) => t.milestoneId === ms.id);
-    const storyNodes: OverviewTreeNode[] = msTasks.map((t) => {
-      usedTaskIds.add(t.id);
-      const st = taskStatusToWorkStatus(t.status);
-      const matchingRun = args.runs.find((r) => r.issueId === t.id);
+    const msTasks = args.tasks.filter((task) => task.milestoneId === ms.id);
+    const storyNodes: OverviewTreeNode[] = msTasks.map((task) => {
+      usedTaskIds.add(task.id);
+      const st = taskStatusToWorkStatus(task.status);
+      const matchingRun = args.runs.find((r) => r.issueId === task.id);
       const taskChildren: OverviewTreeNode[] = matchingRun
         ? Object.values(matchingRun.stages).map((stage) => {
             const stageSt = stageStatusToWorkStatus(stage.status, stage.title || stage.stageId);
@@ -716,9 +776,7 @@ function buildStatusTree(args: {
               rollup: rollupStatuses([], stageSt),
               onActivePath: matchingRun.currentStageId === stage.stageId && matchingRun.status === "running",
               reason: stage.failure?.message,
-              target: stage.documentId
-                ? { kind: "doc", docId: stage.documentId, title: stage.title || stage.stageId, docType: "plan" }
-                : { kind: "run", workflowId: matchingRun.workflowId, stageId: stage.stageId },
+              target: stageTarget(matchingRun, stage),
               children: [],
             };
           })
@@ -732,10 +790,10 @@ function buildStatusTree(args: {
         rollup.status === "waiting_on_person" ||
         taskChildren.some((c) => c.onActivePath);
       return {
-        id: `story:${t.id}`,
+        id: `story:${task.id}`,
         kind: "story",
-        title: t.title,
-        subtitle: t.assignee ?? undefined,
+        title: task.title,
+        subtitle: task.assignee ?? undefined,
         status: rollup.status,
         rollup,
         onActivePath,
@@ -757,7 +815,7 @@ function buildStatusTree(args: {
       id: `epic:${ms.id}`,
       kind: "epic",
       title: ms.name,
-      subtitle: ms.targetDate ? `Target ${ms.targetDate}` : undefined,
+      subtitle: ms.targetDate ? t("overview.tree.targetDate", { date: ms.targetDate }) : undefined,
       status: rollup.status,
       rollup,
       onActivePath: storyNodes.some((s) => s.onActivePath) || rollup.status === "in_progress",
@@ -766,7 +824,7 @@ function buildStatusTree(args: {
     });
   }
 
-  // 2. Runs not linked to a milestone task appear under an "Active Workflows" epic.
+  // 2. Runs not linked to a milestone task appear under a "Runs" group.
   const unlinkedRuns = args.runs.filter((r) => !r.issueId || !usedTaskIds.has(r.issueId));
   if (unlinkedRuns.length > 0) {
     const runStories: OverviewTreeNode[] = unlinkedRuns.map((run) => {
@@ -781,9 +839,7 @@ function buildStatusTree(args: {
           rollup: rollupStatuses([], st),
           onActivePath: run.currentStageId === stage.stageId && run.status !== "completed",
           reason: stage.failure?.message,
-          target: stage.documentId
-            ? { kind: "doc", docId: stage.documentId, title: stage.title || stage.stageId, docType: "plan" }
-            : { kind: "run", workflowId: run.workflowId, stageId: stage.stageId },
+          target: stageTarget(run, stage),
           children: [],
         };
       });
@@ -810,12 +866,12 @@ function buildStatusTree(args: {
       return {
         id: `run:${run.workflowId}`,
         kind: "story",
-        title: run.issueId || run.definitionId || run.workflowId,
-        subtitle: run.source === "tamma_ai" ? "Tamma AI" : "Local",
+        title: run.issueId || run.definitionId || t("overview.source.run"),
+        subtitle: run.source === "tamma_ai" ? "Tamma AI" : undefined,
         status: rollup.status,
         rollup,
         onActivePath: runSt === "in_progress" || runSt === "in_review" || runSt === "waiting_on_person",
-        reason: runWaitingReason(run),
+        reason: runWaitingReason(run, t),
         target: { kind: "run", workflowId: run.workflowId, stageId: run.currentStageId },
         children: stageNodes,
       };
@@ -824,7 +880,7 @@ function buildStatusTree(args: {
     epicNodes.push({
       id: "epic:workflows",
       kind: "epic",
-      title: "Active Runs",
+      title: t("overview.tree.runs"),
       status: rollup.status,
       rollup,
       onActivePath: runStories.some((s) => s.onActivePath),
@@ -834,15 +890,15 @@ function buildStatusTree(args: {
   }
 
   // 3. Remaining ungrouped tracker tasks.
-  const remainingTasks = args.tasks.filter((t) => !usedTaskIds.has(t.id));
+  const remainingTasks = args.tasks.filter((task) => !usedTaskIds.has(task.id));
   if (remainingTasks.length > 0) {
-    const taskNodes: OverviewTreeNode[] = remainingTasks.map((t) => {
-      const st = taskStatusToWorkStatus(t.status);
+    const taskNodes: OverviewTreeNode[] = remainingTasks.map((task) => {
+      const st = taskStatusToWorkStatus(task.status);
       return {
-        id: `task:${t.id}`,
+        id: `task:${task.id}`,
         kind: "task",
-        title: t.title,
-        subtitle: t.assignee ?? undefined,
+        title: task.title,
+        subtitle: task.assignee ?? undefined,
         status: st,
         rollup: rollupStatuses([], st),
         onActivePath: st === "in_progress" || st === "in_review",
@@ -854,7 +910,7 @@ function buildStatusTree(args: {
     epicNodes.push({
       id: "epic:backlog",
       kind: "epic",
-      title: "Tasks",
+      title: t("overview.tree.tasks"),
       status: rollup.status,
       rollup,
       onActivePath: taskNodes.some((n) => n.onActivePath),
@@ -882,7 +938,7 @@ function buildStatusTree(args: {
     subtitle: args.project.branch ?? undefined,
     status: projectRollup.status,
     rollup: projectRollup,
-    onActivePath: true,
+    onActivePath: epicNodes.some((e) => e.onActivePath),
     target: args.decisions[0]
       ? { kind: "decision", decisionId: args.decisions[0].id }
       : { kind: "none" },
@@ -895,19 +951,41 @@ function buildSubwayMap(args: {
   runs: WorkflowRunState[];
   tasks: TaskItem[];
   subThreads: SubThread[];
+  t: OverviewTranslator;
 }): OverviewSubwayMap {
+  const { t } = args;
   const activeRun =
     args.runs.find((r) => r.status === "running" || r.status === "waiting" || r.status === "escalated") ??
     args.runs[0] ??
     null;
 
   const stations: SubwayStation[] = [];
-  let lineTitle = args.project?.name ?? "Task Queue";
+  let lineTitle = args.project?.name ?? t("overview.queue.heading");
 
+  // 1. Completed tracker tasks sit BEHIND "You are here" (capped to keep the map compact).
+  const doneTasks = args.tasks
+    .filter((task) => task.status === "done" && task.id !== activeRun?.issueId)
+    .slice(-MAX_DONE_TASK_STATIONS);
+  for (const task of doneTasks) {
+    stations.push({
+      id: `st:task:${task.id}`,
+      title: task.title,
+      detail: task.assignee ?? undefined,
+      status: "done",
+      isCurrent: false,
+      branches: [],
+      target: { kind: "none" },
+    });
+  }
+
+  // 2. Active run's stages come next (with only active parallel sub-threads branching off).
   if (activeRun) {
-    lineTitle = activeRun.issueId || activeRun.definitionId || activeRun.workflowId;
+    lineTitle = activeRun.issueId || activeRun.definitionId || t("overview.source.run");
     const stages = Object.values(activeRun.stages);
-    const runSubs = args.subThreads.filter((s) => s.workflowId === activeRun.workflowId || !s.workflowId);
+    const baseOffset = stations.length;
+    const runSubs = args.subThreads.filter(
+      (s) => s.status !== "done" && (s.workflowId === activeRun.workflowId || (!s.workflowId && activeRun.status === "running")),
+    );
     for (let i = 0; i < stages.length; i++) {
       const stage = stages[i]!;
       const st = stageStatusToWorkStatus(stage.status, stage.title || stage.stageId);
@@ -922,11 +1000,11 @@ function buildSubwayMap(args: {
             .map((sub, bIdx) => ({
               id: `br-${sub.id}`,
               label: sub.title,
-              role: sub.agent || "agent",
+              role: sub.agent || t("overview.actor.agent"),
               status: stageStatusToWorkStatus(sub.status, sub.title),
-              reason: sub.failure?.message ?? (sub.status === "waiting" ? "Waiting on input" : undefined),
+              reason: sub.failure?.message ?? (sub.status === "waiting" ? t("overview.reason.waitingInput") : undefined),
               colorVar: BRANCH_COLOR_VARS[bIdx % BRANCH_COLOR_VARS.length]!,
-              rejoinIndex: Math.min(i + 1, Math.max(stages.length - 1, i)),
+              rejoinIndex: baseOffset + Math.min(i + 1, Math.max(stages.length - 1, i)),
               target: { kind: "thread", threadId: sub.id },
             }))
         : [];
@@ -935,29 +1013,30 @@ function buildSubwayMap(args: {
         title: stage.title || stage.stageId,
         status: st,
         isCurrent,
-        reason: stage.failure?.message ?? (isCurrent ? runWaitingReason(activeRun) : undefined),
+        reason: stage.failure?.message ?? (isCurrent ? runWaitingReason(activeRun, t) : undefined),
         branches,
         target: { kind: "run", workflowId: activeRun.workflowId, stageId: stage.stageId },
       });
     }
   }
 
-  // Append queued/planned project tasks as upcoming stations on the same line.
-  const orderedTasks = [...args.tasks].sort((a, b) => {
-    const rank = (s: TaskItem["status"]): number =>
-      s === "done" ? 0 : s === "in_progress" || s === "in_review" ? 1 : 2;
-    return rank(a.status) - rank(b.status);
-  });
-  for (const t of orderedTasks) {
-    if (stations.some((s) => s.title === t.title)) continue;
-    const st = taskStatusToWorkStatus(t.status);
+  // 3. Remaining active (when no run covers them) + upcoming planned tracker tasks (capped).
+  const upcomingTasks = args.tasks
+    .filter((task) => task.status !== "done" && task.id !== activeRun?.issueId)
+    .sort((a, b) => {
+      const rank = (s: TaskItem["status"]): number => (s === "in_progress" || s === "in_review" ? 0 : 1);
+      return rank(a.status) - rank(b.status);
+    })
+    .slice(0, MAX_PLANNED_TASK_STATIONS);
+  for (const task of upcomingTasks) {
+    if (stations.some((s) => s.title === task.title)) continue;
+    const st = taskStatusToWorkStatus(task.status);
     stations.push({
-      id: `st:task:${t.id}`,
-      title: t.title,
-      detail: t.assignee ?? undefined,
+      id: `st:task:${task.id}`,
+      title: task.title,
+      detail: task.assignee ?? undefined,
       status: st,
       isCurrent: false,
-      reason: st === "blocked" ? "Blocked on dependency or review" : undefined,
       branches: [],
       target: { kind: "none" },
     });
@@ -977,9 +1056,9 @@ function buildSubwayMap(args: {
       stations[currentIndex]!.branches = parallelSubs.map((sub, bIdx) => ({
         id: `br-${sub.id}`,
         label: sub.title,
-        role: sub.agent || "agent",
+        role: sub.agent || t("overview.actor.agent"),
         status: stageStatusToWorkStatus(sub.status, sub.title),
-        reason: sub.failure?.message ?? (sub.status === "waiting" ? "Waiting on input" : undefined),
+        reason: sub.failure?.message ?? (sub.status === "waiting" ? t("overview.reason.waitingInput") : undefined),
         colorVar: BRANCH_COLOR_VARS[bIdx % BRANCH_COLOR_VARS.length]!,
         rejoinIndex: Math.min(currentIndex + 1, stations.length - 1),
         target: { kind: "thread", threadId: sub.id },
@@ -990,11 +1069,11 @@ function buildSubwayMap(args: {
   return { lineTitle, stations, currentIndex };
 }
 
-function classifyDocType(raw: string | null | undefined, title: string): "spec" | "design" | "plan" | null {
+export function classifyDocType(raw: string | null | undefined, title: string): "spec" | "design" | "plan" | null {
   const probe = `${raw ?? ""} ${title}`.toLowerCase();
-  if (probe.includes("spec") || probe.includes("requirement")) return "spec";
-  if (probe.includes("design") || probe.includes("ux") || probe.includes("architecture")) return "design";
-  if (probe.includes("plan") || probe.includes("brief") || probe.includes("test-plan")) return "plan";
+  if (/\b(spec|specification|requirement|requirements)\b/.test(probe)) return "spec";
+  if (/\b(design|ux|architecture)\b/.test(probe)) return "design";
+  if (/\b(plan|brief|test[-_ ]?plan)\b/.test(probe)) return "plan";
   return null;
 }
 
@@ -1002,7 +1081,9 @@ function buildActiveDocs(args: {
   runs: WorkflowRunState[];
   decisions: LawhDecision[];
   completions: RunCompletionItem[];
+  t: OverviewTranslator;
 }): OverviewDocItem[] {
+  const { t } = args;
   const byType = new Map<"spec" | "design" | "plan", OverviewDocItem>();
 
   for (const d of args.decisions) {
@@ -1018,7 +1099,7 @@ function buildActiveDocs(args: {
         acceptance,
         summary: d.summary || d.title,
         body: formatDocumentBody(d.documentBody),
-        source: { kind: "decision", label: d.documentType ?? docType, id: d.id, url: d.url || undefined },
+        source: { kind: "decision", label: t("overview.source.decision"), id: d.id, url: d.url || undefined },
         stale: d.lawhStatus === "stale",
       });
     }
@@ -1029,21 +1110,22 @@ function buildActiveDocs(args: {
       if (!stage.documentId) continue;
       const docType = classifyDocType(stage.stageId, stage.title);
       if (!docType || byType.has(docType)) continue;
+      const runLabel = run.issueId || run.definitionId || t("overview.source.run");
       byType.set(docType, {
         id: stage.documentId,
         docType,
-        title: stage.title || `${docType} (${run.issueId || run.workflowId})`,
+        title: stage.title || runLabel,
         acceptance: stage.status === "done" ? "accepted" : stage.status === "waiting" ? "in_review" : "draft",
-        summary: `Produced by ${run.issueId || run.workflowId} (${stage.stageId})`,
+        summary: t("overview.reason.producedBy", { run: runLabel }),
         body: null,
-        source: { kind: "doc", label: stage.stageId, id: stage.documentId },
+        source: { kind: "doc", label: t("overview.source.doc"), id: stage.documentId },
       });
     }
   }
 
   const order: ("spec" | "design" | "plan")[] = ["spec", "design", "plan"];
-  return order.flatMap((t) => {
-    const existing = byType.get(t);
+  return order.flatMap((tKey) => {
+    const existing = byType.get(tKey);
     return existing ? [existing] : [];
   });
 }

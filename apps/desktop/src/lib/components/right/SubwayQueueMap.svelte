@@ -82,34 +82,51 @@
   });
 
   let scroller = $state<HTMLDivElement | null>(null);
+  let userScrolled = false;
+  let lastCenteredKey = "";
+
+  const currentStationId = $derived(
+    map.currentIndex >= 0 && map.currentIndex < map.stations.length
+      ? map.stations[map.currentIndex]!.id
+      : "",
+  );
+  const stationCount = $derived(map.stations.length);
+  const currentIndex = $derived(map.currentIndex);
 
   /** Scroll only the subway map's own horizontal container so the outer right pane keeps its vertical scroll. */
   function centerCurrentHorizontally(): void {
-    if (!scroller || scroller.clientWidth <= 0 || map.currentIndex < 0 || map.currentIndex >= map.stations.length) return;
-    const cx = stationX(map.currentIndex);
+    if (!scroller || scroller.clientWidth <= 0 || currentIndex < 0 || currentIndex >= stationCount) return;
+    const cx = stationX(currentIndex);
     const maxScroll = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
     const target = Math.max(0, Math.min(maxScroll, cx - scroller.clientWidth / 2));
     scroller.scrollLeft = target;
   }
 
+  // Re-center ONLY when the active station or reading direction changes — never on unrelated live updates.
+  $effect(() => {
+    const key = `${currentStationId}:${currentIndex}:${stationCount}:${rtl ? "rtl" : "ltr"}`;
+    if (!scroller || !currentStationId) return;
+    if (key === lastCenteredKey) return;
+    lastCenteredKey = key;
+    userScrolled = false;
+    centerCurrentHorizontally();
+    if (typeof requestAnimationFrame === "function") {
+      const raf = requestAnimationFrame(() => {
+        if (!userScrolled) centerCurrentHorizontally();
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+  });
+
+  // Stable ResizeObserver lifecycle bound only to the scroller element.
   $effect(() => {
     const el = scroller;
-    void map.currentIndex;
-    void map.stations.length;
-    void rtl;
-    if (!el) return;
-    centerCurrentHorizontally();
-    const raf = typeof requestAnimationFrame === "function"
-      ? requestAnimationFrame(() => centerCurrentHorizontally())
-      : null;
-    const ro = typeof ResizeObserver === "function"
-      ? new ResizeObserver(() => centerCurrentHorizontally())
-      : null;
-    ro?.observe(el);
-    return () => {
-      if (raf !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
-      ro?.disconnect();
-    };
+    if (!el || typeof ResizeObserver !== "function") return;
+    const ro = new ResizeObserver(() => {
+      if (!userScrolled) centerCurrentHorizontally();
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
   });
 </script>
 
@@ -138,6 +155,9 @@
       class="relative overflow-x-auto rounded-lg border border-line bg-bg px-2 py-2"
       role="region"
       aria-label={i18n.t("overview.queue.mapAria")}
+      onpointerdown={() => (userScrolled = true)}
+      onwheel={() => (userScrolled = true)}
+      ontouchstart={() => (userScrolled = true)}
     >
       <div class="relative" style:width="{svgWidth}px" style:height="{svgHeight}px">
         <svg
