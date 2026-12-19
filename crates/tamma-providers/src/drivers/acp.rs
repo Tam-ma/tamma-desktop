@@ -44,7 +44,9 @@ use crate::drivers::codex::{
     str_at, u64_at, CallError, ConnPool, Frame, ProcessLauncher, ReadErr, RpcConn, RpcLaunch,
     RpcLauncher, RpcLimits, INVALID_PARAMS, METHOD_NOT_FOUND, POLL, TOOL_OUTPUT_BUDGET,
 };
-use crate::drivers::harness::{classify_text, safe_token, HarnessDriver, HarnessSpec};
+use crate::drivers::harness::{
+    classify_cli_stderr, classify_text, safe_token, HarnessDriver, HarnessSpec, StderrCli,
+};
 use crate::ids::DriverKind;
 use crate::mcp_config::{merge_servers, validate_servers};
 
@@ -911,6 +913,7 @@ impl AcpDriver {
         .map(antigravity_layout::LogBaseline::before_launch);
         let mut conn = RpcConn::new(self.launcher.launch(&launch)?, true);
         conn.sign_in_proof = proof;
+        conn.stderr_cli = StderrCli::of(&self.kind);
         let init = json!({
             "protocolVersion": ACP_PROTOCOL_VERSION,
             "clientCapabilities": {
@@ -1410,7 +1413,9 @@ impl AcpDriver {
                     } else if stderr.trim().is_empty() {
                         ProviderError::new(ErrorKind::Unavailable, "the ACP agent exited mid-turn")
                     } else {
-                        classify_text(&stderr)
+                        // Bare stderr: the CLI's own error lines only, never what its tools
+                        // and test runs printed.
+                        classify_cli_stderr(conn.stderr_cli, &stderr)
                     };
                     if e.kind == ErrorKind::Unknown {
                         e.kind = ErrorKind::Unavailable;
