@@ -1356,7 +1356,12 @@ fn requirements_chat_text_with_attachments(
     }
     let names: Vec<String> = attachments
         .iter()
-        .map(|a| format!("{} ({} lines, {} bytes)", a.name, a.line_count, a.size_bytes))
+        .map(|a| {
+            format!(
+                "{} ({} lines, {} bytes)",
+                a.name, a.line_count, a.size_bytes
+            )
+        })
         .collect();
     let note = format!("[Attached pasted files: {}]", names.join(", "));
     if text.trim().is_empty() {
