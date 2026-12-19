@@ -13,6 +13,7 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("select_crates", HERE / "select-crates.py")
 sc = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = sc  # @dataclass looks its module up there
 spec.loader.exec_module(sc)
 
 
