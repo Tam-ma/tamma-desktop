@@ -1221,3 +1221,29 @@ fn a_turns_network_ends_when_tamma_is_killed() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
+
+/// `TAMMA_SANDBOX_WRITE_ROOTS` is a Seatbelt (macOS) feature: bwrap refuses a policy with write
+/// roots rather than run the command with the run folder writable.
+#[test]
+fn write_roots_are_refused_rather_than_dropped() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else {
+        return;
+    };
+    let policy = Policy::builder(
+        Purpose::AgentCommand,
+        RunPaths {
+            run_root: fx.run.clone(),
+            scratch: fx.scratch.clone(),
+            home: fx.home.clone(),
+            state_root: fx.state.clone(),
+        },
+    )
+    .write_roots(vec![fx.outside.clone()])
+    .build()
+    .unwrap();
+    let Err(err) = sb.command(&policy, Path::new("/bin/true"), std::iter::empty::<&str>()) else {
+        panic!("a write-roots policy must be refused on Linux");
+    };
+    assert_eq!(err, Unavailable::PolicyNotExpressible);
+}
