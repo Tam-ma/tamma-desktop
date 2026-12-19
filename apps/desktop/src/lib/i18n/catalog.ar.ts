@@ -2466,6 +2466,7 @@ export const ar: Record<MessageKey, string> = {
   "decision.reviewRequestChangesSummary": "طلب المراجع تعديلات. اطلب مراجعة لإعادته للإصلاح، أو اقبل على أي حال للمتابعة.",
   "decision.title.clarifyRequirements": "توضيح المتطلبات",
   "reading.approvalsHeading": "موافقات الأدوات بانتظارك",
+  "reading.replyInChat": "الرد في المحادثة",
   "stream.jumpToLatest": "الانتقال إلى الأحدث",
   "devruns.notConfigured": "غير مُعدّ",
   "devruns.didNotRun": "لم تُشغَّل",

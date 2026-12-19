@@ -291,10 +291,11 @@ fn target(conn: &Connection, workflow_id: &str, run_id: Option<&str>) -> Result<
         .collect::<std::result::Result<Vec<_>, _>>()?;
     for id in runs.iter().filter(|id| picks(id)) {
         let row = crate::requirements::store::load(conn, id)?;
-        // A Tamma AI run's wait is answered by the person only.
-        if let Some(wait) = row.wait.as_ref().filter(|_| {
-            row.phase == crate::requirements::store::phase::HUMAN && row.engine == "local"
-        }) {
+        if let Some(wait) = row
+            .wait
+            .as_ref()
+            .filter(|_| row.phase == crate::requirements::store::phase::HUMAN)
+        {
             return Ok(Some(Target::Requirements(id.clone(), wait.wait_id.clone())));
         }
     }

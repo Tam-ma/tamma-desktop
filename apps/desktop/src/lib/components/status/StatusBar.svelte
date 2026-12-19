@@ -2,7 +2,7 @@
   Persistent bottom status bar (D6-2 AC1, AC10, AC11). Rendered by App.svelte
   OUTSIDE the pane group, so no window state, canvas mode, Zen, theme or
   density can hide it. The escalation badge is a product invariant: it is
-  rendered unconditionally (also at zero) and reads `daemon.pendingDecisions`
+  rendered unconditionally (also at zero) and reads `daemon.pendingCount`
   directly — snooze/pin/archive cannot affect it. Do not make it conditional.
 -->
 <script lang="ts">
@@ -13,13 +13,14 @@
   import { approvalRecords } from "../../stores/approval-records.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
+  import { openChatQuestion } from "../../threads/navigate";
   import { tammaAi } from "../../brain/brain.svelte";
   import { connectionTitle } from "../../welcome/start-error";
   import AutonomyDial from "../canvas/AutonomyDial.svelte";
   import Icon from "../primitives/Icon.svelte";
   import ProviderHealth from "./ProviderHealth.svelte";
 
-  const pending = $derived(daemon.pendingDecisions.length + daemon.approvals.length);
+  const pending = $derived(daemon.pendingCount);
 
   type Health = "ok" | "connecting" | "offline";
   const health = $derived.by((): Health => {
@@ -57,9 +58,14 @@
   });
   const latencyTone = $derived(latency === null ? "text-faint" : latency > 150 ? "text-danger" : latency > 50 ? "text-warn" : "text-muted");
 
-  async function openApproval() {
+  async function openWaiting() {
     const first = daemon.approvals[0];
-    if (!first) return;
+    if (!first) {
+      const question = daemon.pendingQuestions[0];
+      if (question) openChatQuestion(question.projectId, question.id);
+      else openFirstPending();
+      return;
+    }
     daemon.selectProject(first.projectId);
     ui.closeView();
     if (first.subThreadId) {
@@ -154,8 +160,8 @@
     </span>
   {/if}
 
-  {#if daemon.approvals.length}
-    <button type="button" class="btn btn-sm text-warn" onclick={openApproval} data-testid="status-approvals">Waiting on you ({daemon.approvals.length})</button>
+  {#if pending}
+    <button type="button" class="btn btn-sm text-warn" onclick={openWaiting} data-testid="status-approvals">{i18n.t("dock.status.waiting")} ({pending})</button>
   {/if}
   <span class="ms-auto text-faint">{i18n.t("welcome.step.repos")} · {i18n.t("welcome.discovered", { count: daemon.registeredProjectCount })}</span>
   {#if daemon.connection.native}
