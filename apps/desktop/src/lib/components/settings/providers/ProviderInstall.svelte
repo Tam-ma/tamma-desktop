@@ -17,7 +17,14 @@
   import { daemon } from "../../../stores/daemon.svelte";
   import Icon from "../../primitives/Icon.svelte";
   import ProviderInstallTerminal from "./ProviderInstallTerminal.svelte";
-  import { argvLine, installRequest, needsConfirmation, normalizeInstallPlan, type InstallPlan } from "./providerInstall";
+  import {
+    argvLine,
+    directInstallRequest,
+    installRequest,
+    needsConfirmation,
+    normalizeInstallPlan,
+    type InstallPlan,
+  } from "./providerInstall";
 
   let {
     driver,
@@ -33,7 +40,8 @@
   } = $props();
 
   let plan = $state<InstallPlan | null>(null);
-  let phase = $state<"idle" | "confirm" | "starting" | "running" | "checking" | "after">("idle");
+  let phase = $state<"idle" | "confirm" | "starting" | "running" | "direct_running" | "checking" | "after">("idle");
+  let pendingMode = $state<"terminal" | "direct">("terminal");
   let allowElevation = $state(false);
   let terminalId = $state<string | null>(null);
   let exitCode = $state<number | null>(null);
@@ -54,15 +62,37 @@
 
   onMount(() => void loadPlan());
 
-  function press(): void {
+  function press(mode: "terminal" | "direct" = "terminal"): void {
     if (!plan) return;
     error = null;
+    pendingMode = mode;
     if (needsConfirmation(plan)) {
       allowElevation = false;
       phase = "confirm";
       return;
     }
-    void start(false);
+    if (mode === "direct") {
+      void startDirect(false);
+    } else {
+      void start(false);
+    }
+  }
+
+  async function startDirect(confirmed: boolean): Promise<void> {
+    if (!plan) return;
+    terminalId = null;
+    lost = null;
+    exitCode = null;
+    phase = "direct_running";
+    error = null;
+    try {
+      await daemon.request("daemon_call", { op: directInstallRequest(plan, confirmed, allowElevation) });
+      await finished(0);
+    } catch (e) {
+      error = toTransportError(e).message;
+      phase = "idle";
+      await loadPlan();
+    }
   }
 
   async function start(confirmed: boolean): Promise<void> {
@@ -149,10 +179,21 @@
           class="btn btn-sm btn-primary !h-8 text-xs"
           data-testid="provider-install-btn"
           disabled={disabled || p.decision === "refuse" || p.missing !== null}
-          onclick={press}
+          onclick={() => press("terminal")}
         >
           <Icon name="terminal" size={12} />{i18n.t("provider.install.button", { tool: toolLabel })}
         </button>
+        {#if p.directSupported}
+          <button
+            type="button"
+            class="btn btn-sm !h-8 text-xs"
+            data-testid="provider-install-direct-btn"
+            disabled={disabled || p.decision === "refuse"}
+            onclick={() => press("direct")}
+          >
+            <Icon name="shield" size={12} />{i18n.t("provider.install.directButton")}
+          </button>
+        {/if}
         <span class="text-2xs text-muted">{i18n.t("provider.install.runs")}</span>
         <code class="font-mono text-2xs break-all text-fg select-all" data-testid="provider-install-command">{p.command}</code>
         {#if p.docsUrl}
@@ -179,8 +220,14 @@
     {:else if phase === "confirm"}
       <div class="flex flex-col gap-2 rounded-lg border border-accent/40 bg-surface-2 p-3 text-xs" data-testid="provider-install-confirm">
         {#if p.decision === "ask"}<p class="text-fg">{i18n.t("provider.install.asks")}</p>{/if}
-        <code class="block rounded bg-bg px-2 py-1 font-mono text-2xs break-all text-fg select-all" data-testid="provider-install-confirm-command">{p.command}</code>
-        {@render starts(p)}
+        {#if pendingMode === "direct"}
+          <p class="text-fg" data-testid="provider-install-direct-confirm">
+            {i18n.t("provider.install.directConfirm", { tool: toolLabel })}
+          </p>
+        {:else}
+          <code class="block rounded bg-bg px-2 py-1 font-mono text-2xs break-all text-fg select-all" data-testid="provider-install-confirm-command">{p.command}</code>
+          {@render starts(p)}
+        {/if}
         {#if p.termsOnInstall}
           <p class="text-warn" data-testid="provider-install-terms-notice">{i18n.t("provider.install.termsOnInstall", { tool: toolLabel })}</p>
         {/if}
@@ -203,7 +250,7 @@
             class="btn btn-sm btn-primary !h-7 text-2xs"
             data-testid="provider-install-run"
             disabled={disabled || (p.elevated && !allowElevation)}
-            onclick={() => void start(true)}
+            onclick={() => void (pendingMode === "direct" ? startDirect(true) : start(true))}
           >
             {i18n.t("provider.install.run")}
           </button>
@@ -225,7 +272,11 @@
         />
       {/key}
     {/if}
-    {#if phase === "checking"}
+    {#if phase === "direct_running"}
+      <p class="text-xs text-muted" role="status" data-testid="provider-install-direct-running">
+        {i18n.t("provider.install.directRunning", { tool: toolLabel })}
+      </p>
+    {:else if phase === "checking"}
       <p class="text-xs text-muted" role="status">{i18n.t("provider.install.checking", { tool: toolLabel })}</p>
     {:else if phase === "after"}
       <p class="text-xs text-warn" role="status" data-testid="provider-install-after">{afterMessage(p)}</p>
