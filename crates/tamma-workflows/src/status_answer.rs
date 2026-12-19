@@ -148,8 +148,9 @@ pub struct StatusClassification {
     pub question: String,
     pub subject_tokens: Vec<String>,
     pub sources_to_read: Vec<LiveSourceKind>,
-    /// The one part of the answer the question asks for ("what's waiting on me?" → Waiting),
-    /// or every part when `None`.
+    /// The one part of the answer the question asks for, or every part when `None`. Waiting is
+    /// set only for a broad question (no subject tokens: "what's waiting on me?"); Done
+    /// ("what's done…") and Next ("what's next…") are set with or without subject tokens.
     #[serde(default)]
     pub focus: Option<ClaimBucket>,
     /// A broad "why did the run fail?": only failed work is shown, not every wait.
@@ -250,14 +251,21 @@ const MAX_STATUS_QUESTION_WORDS: usize = 24;
 /// Orchestrator flow-selection rule: returns `true` for status-shaped questions asked by a
 /// person so they ALWAYS route to `status-answer` rather than a direct LLM reply.
 ///
-/// Deliberately narrow: the message must be short and shaped like a question (a question mark
-/// or an interrogative opening), must not make a request anywhere ("make …", "… can you fix
-/// it", "please"), and must not be about the product's own status UI or code ("status code",
-/// "status panel"). Phrases match whole words; "what's next/done/running" only open the
-/// message and are followed by nothing or by the work ("what's next.js?" is not status), and a
-/// state word ("is X running?") must end the question, give or take a filler or more work.
-/// A miss falls through to the Orchestrator's normal turn, which costs less than hijacking a
-/// request.
+/// A wrong route (a coding question answered from project records) costs more than a miss (a
+/// status question answered by the normal turn), so when in doubt this says no. A status
+/// question:
+/// - is short, makes no request ("make …", "… can you fix it", "please fix …"; a trailing
+///   "please" is fine), and is not about the product's status UI or about code;
+/// - has one of these shapes, matched word by word:
+///   - an opening phrase ("what's waiting", "why did the run fail", "where are we", "what's
+///     next") followed by nothing, fillers ("yet", "on me") or the work ("for D15");
+///   - "is/did/has/which/what/who <work> <state>": the subject's last word is the work ("the
+///     PR", "D15", "the agents"; never "the run button"), "it" only as the whole subject of
+///     "is/did/has/was" ("is it done?"), and the state word ends the question, give or take
+///     fillers or more work ("merged into the release branch");
+///   - "how's <work> going?", "where is <work> at?", "what happened to <work>?";
+/// - or, in Arabic, a status phrase with no imperative and no code noun (see
+///   [`is_arabic_status_question`]).
 pub fn is_status_question(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -301,6 +309,7 @@ pub fn is_status_question(text: &str) -> bool {
         "hide ",
         "display ",
         "please ",
+        "please,",
         "can you ",
         "could you ",
         "would you ",
@@ -357,172 +366,157 @@ pub fn is_status_question(text: &str) -> bool {
             return false;
         }
     }
-
-    // A request later in the message ("…, and can you fix it", "… please").
+    // A request later in the message ("…, and can you fix it").
     if MID_REQUESTS.iter().any(|r| contains_word(&lower, r)) {
         return false;
     }
 
-    let interrogative = [
-        "what",
-        "who",
-        "where",
-        "why",
-        "how",
-        "when",
-        "which",
-        "is ",
-        "are ",
-        "has ",
-        "have ",
-        "did ",
-        "does ",
-        "do ",
-        "was ",
-        "were ",
-        "any ",
-        "anything ",
-        "status",
-    ]
-    .iter()
-    .any(|w| lower.starts_with(w));
-    if !(interrogative || lower.ends_with('?')) {
+    let w = question_words(&lower);
+    if w.is_empty() {
         return false;
     }
-
-    // Explicit status-shaped patterns from D15-26.
-    let direct_phrases = [
-        "what's waiting",
-        "whats waiting",
-        "what is waiting",
-        "who is waiting",
-        "waiting on me",
-        "waiting on us",
-        "blocked on me",
-        "what's blocked",
-        "what is blocked",
-        "did we decide",
-        "have we decided",
-        "was it decided",
-        "has it been decided",
-        "why did the run stop",
-        "why did it stop",
-        "why is the run stopped",
-        "why is it stopped",
-        "why did the workflow stop",
-        "why did the run fail",
-        "why did it fail",
-        "why did the build fail",
-        "why is ci red",
-        "why is ci failing",
-        "is ci green",
-        "is ci red",
-        "is ci passing",
-        "are the checks green",
-        "are checks passing",
-        "did the build finish",
-        "did the build pass",
-        "did ci pass",
-        "what's the status",
-        "whats the status",
-        "what is the status",
-        "status of ",
-        "status update",
-        "project status",
-        "where are we on",
-        "where do we stand",
-        "any open decisions",
-        "any pending decisions",
-        "any pending approvals",
-        "are the plans waiting",
-        "is anything running",
-    ];
-    if direct_phrases.iter().any(|p| lower.contains(p)) {
-        return true;
-    }
-    let bare =
-        lower.trim_end_matches(|c: char| c == '?' || c == '!' || c == '.' || c.is_whitespace());
-    // Whole short questions: "Where are we?", "Any updates?".
-    if [
-        "where are we",
-        "where are we at",
-        "where are we now",
-        "any updates",
-        "any update",
-        "any news",
-        "any progress",
-        "anything new",
-        "what's new",
-        "whats new",
-    ]
-    .contains(&bare)
+    // "Please" asks for something unless it closes the question ("what's the status please?").
+    if w.iter()
+        .position(|x| x == "please")
+        .is_some_and(|i| i + 1 < w.len())
     {
-        return true;
+        return false;
     }
-    // "What's next?", "What's done for D15?", "What is running now?": only at the start, and
-    // only about the work ("what's next.js?", "what is running on port 8080?" are not).
-    for opening in [
-        "what's next",
-        "whats next",
-        "what is next",
-        "what comes next",
-        "what's done",
-        "whats done",
-        "what is done",
-        "what's running",
-        "whats running",
-        "what is running",
-    ] {
-        if let Some(tail) = bare.strip_prefix(opening) {
-            if tail_is_about_the_work(tail) {
+    let w: Vec<&str> = w.iter().map(String::as_str).collect();
+
+    // Opening phrases, then nothing, fillers, or the work.
+    for opening in STRICT_OPENINGS {
+        if let Some(rest) = strip_words(&w, opening) {
+            if tail_is_about_the_work(rest) {
                 return true;
             }
         }
     }
-    // "How's D15 going?", "how is the PR going?"
-    if (lower.starts_with("how's ") || lower.starts_with("hows ") || lower.starts_with("how is "))
-        && (lower.contains(" going") || lower.contains(" coming along"))
-    {
-        return true;
+    // Decisions are named by anything ("did we decide model-routing?").
+    for opening in [
+        "did we decide",
+        "have we decided",
+        "was it decided",
+        "has it been decided",
+    ] {
+        if strip_words(&w, opening).is_some_and(|rest| rest.len() <= 6) {
+            return true;
+        }
+    }
+    // "How's D15 going?", "how is the PR coming along?"
+    if let Some(rest) = strip_words(&w, "how is") {
+        for end in ["going", "coming along"] {
+            let end: Vec<&str> = end.split(' ').collect();
+            if let Some(pos) = find_words(rest, &end) {
+                if is_work_subject(&rest[..pos], false)
+                    && tail_is_about_the_work(&rest[pos + end.len()..])
+                {
+                    return true;
+                }
+            }
+        }
     }
     // "Where is the PR for D14 at?"
-    if lower.starts_with("where is ") && (lower.ends_with(" at?") || lower.ends_with(" at")) {
-        return true;
+    if let Some(rest) = strip_words(&w, "where is") {
+        if rest.last() == Some(&"at") && is_work_subject(&rest[..rest.len() - 1], false) {
+            return true;
+        }
     }
-
-    let about_work = ABOUT_WORK.iter().any(|w| contains_word(&lower, w)) || has_work_ref(&lower);
     // "What happened to the run?"
-    if (lower.starts_with("what happened") || lower.starts_with("what's happening")) && about_work {
-        return true;
+    for opening in ["what happened", "what is happening"] {
+        if let Some(rest) = strip_words(&w, opening) {
+            let rest = match rest.first() {
+                Some(&("to" | "with" | "on" | "in")) => &rest[1..],
+                _ => rest,
+            };
+            if is_work_subject(rest, false) {
+                return true;
+            }
+        }
     }
 
-    // Pattern: "is <work item> done/finished/merged/decided/running/blocked/waiting?",
-    // "which tasks are blocked?", "did the agent finish?". Only about the work (a run, a story,
-    // a PR, a decision…: "is this function complete?" is not), and the state word ends the
-    // question, give or take a filler ("yet", "on me") or more work ("merged into the release
-    // branch"): "is the engine running on a separate thread?" is about code, not status.
-    let starts_status_q = [
-        "is ", "are ", "has ", "have ", "did ", "was ", "were ", "which ", "what ", "who ",
-    ]
-    .iter()
-    .any(|w| lower.starts_with(w));
-    if !(starts_status_q && about_work) {
+    // "Is <work> done?", "which tasks are blocked?", "did the agent finish?"
+    let Some(&opening) = w.first() else {
+        return false;
+    };
+    if !matches!(
+        opening,
+        "is" | "are" | "has" | "have" | "did" | "was" | "were" | "which" | "what" | "who"
+    ) {
         return false;
     }
-    let state_end = ASKS_STATE
-        .iter()
-        .filter_map(|kw| last_word_end(bare, kw))
-        .max();
-    state_end.is_some_and(|end| tail_is_about_the_work(&bare[end..]))
+    // The state word that ends the question (the last one whose tail is fillers or work).
+    let state = (1..w.len()).rev().find_map(|k| {
+        ASKS_STATE.iter().find_map(|s| {
+            let s: Vec<&str> = s.split(' ').collect();
+            (w[k..].starts_with(&s) && tail_is_about_the_work(&w[k + s.len()..])).then_some(k)
+        })
+    });
+    let Some(k) = state else {
+        return false;
+    };
+    let it_allowed = matches!(opening, "is" | "has" | "did" | "was");
+    is_work_subject(&w[1..k], it_allowed)
 }
 
+/// Opening phrases (contractions spelled out: "what's" → "what is") that make a status question
+/// when followed by nothing, fillers or the work.
+const STRICT_OPENINGS: [&str; 47] = [
+    "what is waiting",
+    "who is waiting",
+    "what is blocked",
+    "anything waiting",
+    "anything blocked",
+    "is anything running",
+    "is anything waiting",
+    "is anything blocked",
+    "why did the run stop",
+    "why did it stop",
+    "why is the run stopped",
+    "why is it stopped",
+    "why did the workflow stop",
+    "why did the run fail",
+    "why did it fail",
+    "why did the build fail",
+    "why is ci red",
+    "why is ci failing",
+    "is ci green",
+    "is ci red",
+    "is ci passing",
+    "are the checks green",
+    "are checks passing",
+    "did the build finish",
+    "did the build pass",
+    "did ci pass",
+    "what is the status",
+    "what is the project status",
+    "what is the status update",
+    "status update",
+    "project status",
+    "where are we",
+    "where do we stand",
+    "any open decisions",
+    "any pending decisions",
+    "any pending approvals",
+    "are the plans waiting",
+    "any updates",
+    "any update",
+    "any news",
+    "any progress",
+    "anything new",
+    "what is new",
+    "what is next",
+    "what comes next",
+    "what is done",
+    "what is running",
+];
+
 /// Requests made later in a message: it asks for work, even if it opens like a question.
-const MID_REQUESTS: [&str; 19] = [
+const MID_REQUESTS: [&str; 18] = [
     "can you",
     "could you",
     "would you",
     "will you",
-    "please",
     "and fix",
     "then fix",
     "fix it",
@@ -539,45 +533,52 @@ const MID_REQUESTS: [&str; 19] = [
     "and rename",
 ];
 
-/// Words naming the work a status question is about.
-const ABOUT_WORK: [&str; 37] = [
-    "it",
+/// Nouns naming the work a status question is about. A subject is about the work only when
+/// its last word is one of these ("the run", not "the run button").
+const WORK_NOUNS: [&str; 43] = [
+    "review",
+    "reviews",
+    "deploy",
+    "deploys",
+    "job",
+    "jobs",
+    "feature",
+    "features",
+    "work",
     "run",
     "runs",
     "build",
+    "builds",
     "ci",
     "pr",
     "prs",
-    "pull request",
     "story",
     "stories",
     "task",
     "tasks",
     "epic",
+    "epics",
     "issue",
     "issues",
     "ticket",
+    "tickets",
     "workflow",
+    "workflows",
     "plan",
+    "plans",
     "spec",
-    "design",
     "decision",
-    "review",
+    "decisions",
     "release",
-    "deploy",
     "deployment",
     "sprint",
-    "job",
     "pipeline",
     "branch",
-    "feature",
     "migration",
-    "everything",
-    "anything",
-    "work",
     "agent",
     "agents",
     "checks",
+    "request",
 ];
 
 /// State words a status question asks about.
@@ -614,44 +615,137 @@ const ASKS_STATE: [&str; 30] = [
     "succeed",
 ];
 
-/// What may follow a state word and keep the message a status question: nothing, fillers
-/// ("yet", "on me", "into main"), or more of the work ("merged into the release branch").
-/// Anything else ("on port 8080", "in rust", ".js") makes it a question about something else.
-fn tail_is_about_the_work(tail: &str) -> bool {
-    const FILLER: [&str; 30] = [
-        "yet", "now", "already", "still", "today", "or", "not", "ok", "right", "then", "by", "on",
-        "for", "to", "into", "in", "at", "me", "us", "you", "them", "someone", "anyone", "whom",
-        "who", "the", "a", "main", "so", "far",
-    ];
-    if tail.trim().is_empty() {
-        return true;
+/// Words that may follow a state word (or an opening) without changing what is asked.
+const FILLERS: [&str; 22] = [
+    "yet", "now", "already", "still", "today", "so", "far", "then", "please", "ok", "right", "or",
+    "not", "me", "us", "you", "them", "anyone", "someone", "whom", "main", "here",
+];
+const PREPOSITIONS: [&str; 10] = [
+    "on", "for", "to", "into", "in", "at", "of", "by", "with", "from",
+];
+const DETERMINERS: [&str; 10] = [
+    "the", "a", "an", "this", "that", "our", "my", "your", "these", "those",
+];
+/// Words that make a subject a clause ("it possible to make the test", "when the request is"),
+/// not a noun phrase naming the work.
+const CLAUSE_WORDS: [&str; 26] = [
+    "when", "if", "to", "does", "do", "did", "make", "get", "there", "way", "possible", "while",
+    "because", "should", "would", "could", "can", "will", "i", "we", "how", "why", "what", "which",
+    "who", "it",
+];
+/// Auxiliaries and adverbs around a subject ("which tasks ARE blocked", "has D15 BEEN merged").
+const AUX: [&str; 14] = [
+    "is", "are", "was", "were", "has", "have", "been", "being", "be", "still", "already", "all",
+    "really", "finally",
+];
+
+/// The message as words, lower case, contractions spelled out ("what's" → "what is"),
+/// punctuation trimmed from each word's ends ("next.js" stays one word).
+fn question_words(lower: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in lower.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        let word = raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                '?' | '!' | '.' | ':' | '(' | ')' | '"' | '\'' | '`' | '«' | '»'
+            )
+        });
+        if word.is_empty() {
+            continue;
+        }
+        match word {
+            "what's" | "whats" => out.extend(["what".to_owned(), "is".to_owned()]),
+            "how's" | "hows" => out.extend(["how".to_owned(), "is".to_owned()]),
+            "where's" => out.extend(["where".to_owned(), "is".to_owned()]),
+            "who's" => out.extend(["who".to_owned(), "is".to_owned()]),
+            _ => out.push(word.to_owned()),
+        }
     }
-    // "next.js", "done-ness": the state word ran on into another word.
-    if !tail.starts_with(|c: char| c.is_whitespace() || c == ',') {
-        return false;
-    }
-    let words: Vec<&str> = tail
-        .split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '#' || c == '-'))
-        .filter(|w| !w.is_empty())
-        .collect();
-    if words.iter().all(|w| FILLER.contains(w)) {
-        return true;
-    }
-    // "it" in a tail ("is it done in it?") says nothing about the work.
-    ABOUT_WORK
-        .iter()
-        .filter(|w| !matches!(**w, "it" | "anything" | "everything" | "work"))
-        .any(|w| contains_word(tail, w))
-        || has_work_ref(tail)
+    out
 }
 
-/// Arabic status questions (the app ships an Arabic locale): whole words only, never a request,
-/// and "هل تم" (has … been done) / "ماذا بعد" (what next) only about the work.
+/// `w` without the opening `phrase`, if it opens with it.
+fn strip_words<'a, 'b>(w: &'a [&'b str], phrase: &str) -> Option<&'a [&'b str]> {
+    let p: Vec<&str> = phrase.split(' ').collect();
+    w.starts_with(&p).then(|| &w[p.len()..])
+}
+
+fn find_words(w: &[&str], needle: &[&str]) -> Option<usize> {
+    (0..w.len()).find(|&i| w[i..].starts_with(needle))
+}
+
+/// A story/epic id, an issue/PR number, or a number right after a work noun ("run 1").
+fn is_work_word(w: &[&str], i: usize) -> bool {
+    let word = w[i];
+    WORK_NOUNS.contains(&word)
+        || has_work_ref(word)
+        || (word.chars().all(|c| c.is_ascii_digit()) && i > 0 && WORK_NOUNS.contains(&w[i - 1]))
+}
+
+/// What may follow a state word or an opening: nothing, fillers, or more of the work
+/// ("on me", "for D15", "into the release branch"). Anything else ("on port 8080", "in rust",
+/// "to compile") makes it a question about something else.
+fn tail_is_about_the_work(tail: &[&str]) -> bool {
+    (0..tail.len()).all(|i| {
+        let x = tail[i];
+        FILLERS.contains(&x)
+            || PREPOSITIONS.contains(&x)
+            || DETERMINERS.contains(&x)
+            || is_work_word(tail, i)
+    })
+}
+
+/// Whether `subject` names the work: a short noun phrase whose last word is a work noun or
+/// id ("the PR for D15": every part's last word), or "it"/"anything" alone when `it_allowed`.
+fn is_work_subject(subject: &[&str], it_allowed: bool) -> bool {
+    let mut s = subject;
+    while let Some((first, rest)) = s.split_first() {
+        if AUX.contains(first) || DETERMINERS.contains(first) {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = s.split_last() {
+        if AUX.contains(last) {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    if let [only] = s {
+        if matches!(*only, "it" | "anything" | "everything") {
+            return it_allowed;
+        }
+    }
+    if s.is_empty() || s.len() > 6 || s.iter().any(|x| CLAUSE_WORDS.contains(x)) {
+        return false;
+    }
+    // Each part ("the PR" / "D15" in "the PR for D15") ends on the work.
+    let mut start = 0;
+    for i in 0..=s.len() {
+        if i == s.len() || PREPOSITIONS.contains(&s[i]) {
+            let part = &s[start..i];
+            let part_start = start;
+            let Some(last) = part.len().checked_sub(1) else {
+                return false;
+            };
+            if !is_work_word(s, part_start + last) {
+                return false;
+            }
+            start = i + 1;
+        }
+    }
+    true
+}
+
+/// Arabic status questions (the app ships an Arabic locale): whole words, diacritics ignored.
+/// Never a request (an imperative such as اكتب, احذف, غيّر anywhere), never about code (متغير,
+/// دالة, …), and the subject-taking phrases ("ما حالة" the status of, "ما التالي" what next,
+/// "هل تم" has … been done, "ماذا بعد" what after) only about the work.
 fn is_arabic_status_question(lower: &str) -> bool {
-    const PHRASES: [&str; 13] = [
+    const PHRASES: [&str; 10] = [
         "ما الحالة",
-        "ما حالة",
-        "ما هي حالة",
         "ما هي الحالة",
         "وين وصلنا",
         "أين وصلنا",
@@ -661,9 +755,8 @@ fn is_arabic_status_question(lower: &str) -> bool {
         "ما المنتظر",
         "هل انتهى",
         "هل انتهت",
-        "ما التالي",
     ];
-    const NEED_WORK: [&str; 2] = ["هل تم", "ماذا بعد"];
+    const NEED_WORK: [&str; 5] = ["ما حالة", "ما هي حالة", "ما التالي", "هل تم", "ماذا بعد"];
     const WORK: [&str; 22] = [
         "المشروع",
         "العمل",
@@ -688,30 +781,85 @@ fn is_arabic_status_question(lower: &str) -> bool {
         "الوكلاء",
         "الاختبارات",
     ];
-    const REQUESTS: [&str; 16] = [
-        "أريد",
-        "اريد",
-        "أضف",
-        "اضف",
-        "أضيف",
-        "اضيف",
-        "أصلح",
-        "اصلح",
-        "نفذ",
+    // Imperatives and requests ("من فضلك" alone is only politeness).
+    const REQUESTS: [&str; 41] = [
+        "اكتب",
+        "اشرح",
+        "احذف",
+        "امسح",
+        "غير",
+        "عدل",
+        "حدث",
+        "شغل",
+        "ساعدني",
         "أنشئ",
         "انشئ",
-        "من فضلك",
-        "رجاء",
+        "أصلح",
+        "اصلح",
+        "أضف",
+        "اضف",
+        "نفذ",
+        "افتح",
+        "أغلق",
+        "اغلق",
+        "انقل",
+        "أعد",
+        "اعد",
+        "استخدم",
+        "اجعل",
+        "ابن",
+        "ابحث",
+        "راجع",
+        "اختبر",
+        "أوقف",
+        "اوقف",
+        "ألغ",
+        "الغ",
+        "وضح",
+        "أرني",
+        "ارني",
+        "أريد",
+        "اريد",
+        "أضيف",
+        "اضيف",
         "يمكنك",
-        "ممكن",
         "نحتاج",
     ];
-    if REQUESTS.iter().any(|r| contains_word(lower, r)) {
+    // Code, not work: "ما حالة المتغير في الدالة؟" is a programming question.
+    const CODE: [&str; 22] = [
+        "متغير",
+        "المتغير",
+        "متغيرات",
+        "دالة",
+        "الدالة",
+        "دوال",
+        "تسلسل",
+        "التسلسل",
+        "ملف",
+        "الملف",
+        "كود",
+        "الكود",
+        "الشيفرة",
+        "شيفرة",
+        "زر",
+        "الزر",
+        "المستخدم",
+        "مصفوفة",
+        "المصفوفة",
+        "الخادم",
+        "الصفحة",
+        "الكائن",
+    ];
+    // Arabic diacritics (fatha … sukun, shadda) do not change the word: "غيّر" is "غير".
+    let plain: String = lower
+        .chars()
+        .filter(|c| !('\u{064B}'..='\u{0652}').contains(c))
+        .collect();
+    let has = |words: &[&str]| words.iter().any(|w| contains_word(&plain, w));
+    if has(&REQUESTS) || has(&CODE) {
         return false;
     }
-    PHRASES.iter().any(|p| contains_word(lower, p))
-        || (NEED_WORK.iter().any(|p| contains_word(lower, p))
-            && (WORK.iter().any(|w| contains_word(lower, w)) || has_work_ref(lower)))
+    has(&PHRASES) || (has(&NEED_WORK) && (has(&WORK) || has_work_ref(&plain)))
 }
 
 /// A story/epic id (`d15`, `d15-26`) or an issue/PR number (`#855`).
@@ -735,13 +883,6 @@ fn has_work_ref(lower: &str) -> bool {
 
 fn contains_word(haystack: &str, needle: &str) -> bool {
     word_matches(haystack, needle).next().is_some()
-}
-
-/// The end (byte index) of the last whole-word match of `needle`.
-fn last_word_end(haystack: &str, needle: &str) -> Option<usize> {
-    word_matches(haystack, needle)
-        .last()
-        .map(|start| start + needle.len())
 }
 
 /// Start indexes of every whole-word match of `needle` (no letter, digit or `_` on either side).
@@ -876,9 +1017,6 @@ pub fn classify_question(question: &str) -> StatusClassification {
         "task",
         "build",
         "broken",
-        "pass",
-        "finish",
-        "stop",
         // Arabic question and status words: "ما حالة المشروع؟" is a broad question.
         "ما",
         "ماذا",
@@ -939,8 +1077,13 @@ pub fn classify_question(question: &str) -> StatusClassification {
         }
     }
 
-    // The part of the answer asked for. A question about a subject ("is D15 still waiting?")
-    // shows that subject whatever its state: a finished D15 is shown as done, not hidden.
+    // The part of the answer asked for:
+    // - Waiting (and failed-only for "fail"/"red"/"broken") only for a broad question, one with
+    //   no subject tokens: "is D15 still waiting?" shows D15 whatever its state, so a finished
+    //   D15 is shown as done, not hidden.
+    // - Done for "what's done…" and Next for "what's next…", with or without subject tokens:
+    //   "what's next for D15?" shows only D15's next work.
+    // - Otherwise every part.
     let broad = subject_tokens.is_empty();
     let asks_failure = broad
         && ["fail", "failed", "failing", "red", "broken", "فشل", "فشلت"]
@@ -1064,7 +1207,19 @@ pub fn reconcile_sources(
             b.tier
                 .cmp(&a.tier)
                 .then_with(|| cmp_recorded_at(&b.recorded_at, &a.recorded_at))
-                .then_with(|| b.seq.cmp(&a.seq))
+                // At the same time the run row wins over its event (the row has the detail);
+                // sequence numbers only order records of one source.
+                .then_with(|| {
+                    let row = |s: &GatheredSource| s.kind == LiveSourceKind::WorkflowRuns;
+                    row(b).cmp(&row(a))
+                })
+                .then_with(|| {
+                    if a.kind == b.kind {
+                        b.seq.cmp(&a.seq)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
                 .then_with(|| a.source_id.cmp(&b.source_id))
         });
 
@@ -1264,7 +1419,11 @@ pub fn render_answer(reconciled: &ReconciledStatus, question: &str) -> String {
             .iter()
             .filter(|c| c.bucket == b)
             .filter(|c| {
-                !reconciled.failed_only || matches!(c.state.as_str(), "failed" | "rejected")
+                !reconciled.failed_only
+                    || matches!(
+                        c.state.trim().to_ascii_lowercase().as_str(),
+                        "failed" | "rejected"
+                    )
             })
             .collect()
     };
@@ -1386,11 +1545,14 @@ struct GatherCtx<'a> {
 }
 
 /// What one source read gave: its records, and a note when the read hit its row limit.
+#[derive(Default)]
 struct SourceRead {
     sources: Vec<GatheredSource>,
     truncated: Option<String>,
     /// Runs left out on purpose (replaced by a newer run of the same issue and flow).
     superseded: Vec<String>,
+    /// Plain notes for the reader ("run wf-old was replaced by wf-new").
+    notes: Vec<String>,
 }
 
 fn truncation_note(rows: usize, limit: usize, what: &str) -> Option<String> {
@@ -1446,11 +1608,9 @@ fn gather_tasks(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceR
         out.push(GatheredSource {
             source_id: format!("task:{task_id}"),
             read_in_run_id: ctx.run_id.to_owned(),
-            entity_key: if !issue_id.is_empty() {
-                format!("decision:{issue_id}")
-            } else {
-                format!("task:{task_id}")
-            },
+            // One claim per card: two cards on one issue (a pending one and a newer resolved
+            // one, or two pending ones) are two things to show, never one.
+            entity_key: format!("task:{task_id}"),
             kind: if kind == "approval" {
                 LiveSourceKind::Approvals
             } else {
@@ -1476,12 +1636,71 @@ fn gather_tasks(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceR
     Ok(SourceRead {
         sources: out,
         truncated,
-        superseded: Vec::new(),
+        ..SourceRead::default()
     })
 }
 
+/// Runs replaced by a newer run of the same issue and flow (a retry), over every run of the
+/// project, not just the newest [`RUN_ROWS`]: so an old run past the row limit cannot come back
+/// through its events either. A cancelled run replaces nothing: cancelling a retry leaves the
+/// earlier run's failure standing. Returns the replaced run ids, and notes naming the replaced
+/// runs that bear on the question.
+fn replaced_runs(
+    c: &rusqlite::Connection,
+    ctx: &GatherCtx<'_>,
+) -> Result<(Vec<String>, Vec<String>)> {
+    const MAX_NOTES: usize = 5;
+    let mut stmt = c.prepare(
+        "SELECT workflow_id, definition_id, issue_id, status FROM workflows
+         WHERE project_id = ?1 AND workflow_id != ?2 AND definition_id != ?3 AND issue_id != ''
+         ORDER BY updated_at DESC, workflow_id DESC",
+    )?;
+    let rows = stmt
+        .query_map(params![ctx.project_id, ctx.run_id, DEFINITION_ID], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut newest: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut replaced = Vec::new();
+    let mut notes = Vec::new();
+    let mut unnoted = 0usize;
+    for (wf_id, def_id, issue_id, status) in rows {
+        let key = (issue_id.clone(), def_id.clone());
+        if let Some(by) = newest.get(&key) {
+            if matches_subject(ctx.tokens, &format!("{wf_id} {by} {def_id} {issue_id}")) {
+                if notes.len() < MAX_NOTES {
+                    notes.push(format!(
+                        "Not shown: run {} ({}, {}) was replaced by {}.",
+                        clean(&wf_id),
+                        clean(&issue_id),
+                        clean(&def_id),
+                        clean(by)
+                    ));
+                } else {
+                    unnoted += 1;
+                }
+            }
+            replaced.push(wf_id);
+        } else if !matches!(
+            status.to_ascii_lowercase().as_str(),
+            "cancelled" | "canceled"
+        ) {
+            newest.insert(key, wf_id);
+        }
+    }
+    if unnoted > 0 {
+        notes.push(format!("…and {unnoted} more replaced runs not shown."));
+    }
+    Ok((replaced, notes))
+}
+
 /// Workflow runs: the newest run per issue and flow only (a retried issue's old failed run is
-/// history), never a status-answer run.
+/// history, and said so in a note), never a status-answer run.
 fn gather_runs(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRead> {
     let pending_cards: BTreeSet<String> = {
         let mut q = c.prepare(
@@ -1514,15 +1733,11 @@ fn gather_runs(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRe
         )?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let truncated = truncation_note(rows.len(), RUN_ROWS, "runs");
-    let mut seen_issues = BTreeSet::new();
-    // Older runs of an issue and flow: their events must not bring them back.
-    let mut superseded = Vec::new();
+    let (superseded, notes) = replaced_runs(c, ctx)?;
+    let replaced: BTreeSet<&str> = superseded.iter().map(String::as_str).collect();
     let mut out = Vec::new();
     for (wf_id, def_id, issue_id, status, stage_idx, escalation, updated_at) in rows {
-        // Rows are newest first: a later row for the same issue and flow was replaced (a
-        // retry). Another flow on the same issue (its plan, then its feature run) is kept.
-        if !issue_id.is_empty() && !seen_issues.insert((issue_id.clone(), def_id.clone())) {
-            superseded.push(wf_id);
+        if replaced.contains(wf_id.as_str()) {
             continue;
         }
         let combined = format!("{wf_id} {def_id} {issue_id}");
@@ -1575,6 +1790,7 @@ fn gather_runs(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRe
         sources: out,
         truncated,
         superseded,
+        notes,
     })
 }
 
@@ -1665,7 +1881,7 @@ fn gather_events(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<Source
     Ok(SourceRead {
         sources: out,
         truncated,
-        superseded: Vec::new(),
+        ..SourceRead::default()
     })
 }
 
@@ -1736,7 +1952,7 @@ fn gather_thread_notes(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<
     Ok(SourceRead {
         sources: out,
         truncated,
-        superseded: Vec::new(),
+        ..SourceRead::default()
     })
 }
 
@@ -1776,9 +1992,11 @@ fn gather_issue_links(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<S
             .as_deref()
             .filter(|p| p.starts_with("https://") || p.starts_with("http://"));
         let link = pr_url.map_or_else(|| desktop_link(None, None), clean);
-        let norm_state = match state.as_str() {
+        let norm_state = match state.trim().to_ascii_lowercase().as_str() {
             "done" => "done",
-            "needs_you" | "failed" => "waiting",
+            "needs_you" => "waiting",
+            // Kept as failed, so "why did … fail?" finds it.
+            "failed" => "failed",
             "cancelled" => "cancelled",
             _ => "running",
         };
@@ -1805,14 +2023,14 @@ fn gather_issue_links(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<S
             summary,
             // `needs_you` and `failed` links wait on the project's owner (the person asking):
             // the link's own state names them, so "You" is recorded, not guessed.
-            waiting_on: (norm_state == "waiting").then(|| "You".into()),
+            waiting_on: matches!(norm_state, "waiting" | "failed").then(|| "You".into()),
             link,
         });
     }
     Ok(SourceRead {
         sources: out,
         truncated,
-        superseded: Vec::new(),
+        ..SourceRead::default()
     })
 }
 
@@ -1907,6 +2125,7 @@ impl Workflows {
                         notes.push(note);
                     }
                     superseded.extend(read.superseded);
+                    notes.extend(read.notes);
                     gathered.extend(read.sources);
                 }
                 Err(e) => {
@@ -2693,7 +2912,7 @@ mod tests {
             "Is it done?",
             "Is anything running?",
             "ما حالة D15؟",
-            "ما التالي؟",
+            "ما التالي في المشروع؟",
             "What’s waiting on me?",
         ] {
             assert!(is_status_question(q), "expected status question: {q}");
@@ -3127,5 +3346,238 @@ mod tests {
             !out.contains("title b") && !out.contains("title c"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn round3_routing_probes() {
+        for q in [
+            "What's the status please?",
+            "Any updates please?",
+            "ما الحالة من فضلك؟",
+            "Is it done?",
+            "Did it finish?",
+            "What happened to the run?",
+            "Is the review red?",
+            "Is the deploy green?",
+            "Is the build complete?",
+            "How's D15 going?",
+            "How is the plan going?",
+            "Where is the PR for D14 at?",
+            "What is the status of PR #855?",
+            "Is anything running?",
+            "Why did it fail?",
+            "Who is waiting on me?",
+            "What's blocked for D15?",
+            "ما حالة المشروع؟",
+            "ما التالي في المشروع؟",
+            "ما حالة D15؟",
+        ] {
+            assert!(is_status_question(q), "expected status question: {q}");
+        }
+        for non_q in [
+            // "it" only as the whole subject.
+            "Is it possible to make the test pass?",
+            "Is there a way to make it fail?",
+            "What does it do when the request is blocked?",
+            "Is it possible to get this done?",
+            "Which test does it fail?",
+            "What is it doing?",
+            "Is it done by design?",
+            // Direct phrases need an end or the work.
+            "Is anything running on port 8080?",
+            "Why did it fail to compile in rust?",
+            "Why did it stop at line 40 in gdb?",
+            "What's waiting on the mutex in this code?",
+            "Who is waiting on this future?",
+            "What's blocked in tokio when I call block_on?",
+            "What is the status of async fn in traits?",
+            "What's the status quo here?",
+            "Where is the config file at?",
+            "Where is the login button at?",
+            "How's the parser going to handle utf-8?",
+            // Compound nouns are not the work.
+            "What happened to the run button?",
+            "Is the review button red?",
+            "Is the deploy button green?",
+            "Is the build script complete?",
+            "Is the run command complete?",
+            // "please" with a request.
+            "Please tell me the status",
+            "What's the status? Please fix it",
+            // Arabic imperatives and code nouns.
+            "اكتب دالة تعيد ما حالة المستخدم",
+            "اشرح لي ما حالة المتغير",
+            "احذف الملف ثم ما الحالة؟",
+            "غير لون الزر. ما الحالة؟",
+            "غيّر لون الزر. ما الحالة؟",
+            "ما التالي في تسلسل فيبوناتشي؟",
+            "ما حالة المتغير في الدالة؟",
+            "ما التالي؟",
+        ] {
+            assert!(!is_status_question(non_q), "expected non-status: {non_q}");
+        }
+    }
+
+    fn scratch_db_with_links() -> rusqlite::Connection {
+        let c = scratch_db();
+        c.execute_batch(
+            "CREATE TABLE issue_links (thread_id TEXT, project_id TEXT, issue_ref TEXT,
+                blocked_by_project_id TEXT, blocked_by_issue_ref TEXT, pr TEXT, state TEXT,
+                updated_at TEXT);",
+        )
+        .unwrap();
+        c
+    }
+
+    fn ctx_all<'a>() -> GatherCtx<'a> {
+        GatherCtx {
+            run_id: "wf-now",
+            project_id: "p1",
+            tokens: &[],
+        }
+    }
+
+    #[test]
+    fn a_pending_card_is_never_lost_to_another_card_on_its_issue() {
+        let c = scratch_db();
+        c.execute_batch(
+            "INSERT INTO tasks VALUES ('t-pick','decision','wf-1','D1','p1','Pick db','','pending',NULL,1,'2026-12-01T00:00:00Z');
+             INSERT INTO tasks VALUES ('t-done','decision','wf-1','D1','p1','Name it','','resolved','owner',1,'2026-12-18T00:00:00Z');
+             INSERT INTO tasks VALUES ('t-a','decision','wf-2','D2','p1','Approve plan A','','pending',NULL,1,'2026-12-18T00:00:00Z');
+             INSERT INTO tasks VALUES ('t-b','decision','wf-2','D2','p1','Approve plan B','','pending',NULL,1,'2026-12-18T00:00:00Z');",
+        )
+        .unwrap();
+        let read = gather_tasks(&c, &ctx_all()).unwrap();
+        let rec = reconcile_sources(&read.sources, vec!["decision board".into()]);
+        let waiting: Vec<&str> = rec
+            .claims
+            .iter()
+            .filter(|c| c.bucket == ClaimBucket::Waiting)
+            .map(|c| c.statement.as_str())
+            .collect();
+        assert!(
+            waiting.iter().any(|s| s.starts_with("Pick db")),
+            "{waiting:?}"
+        );
+        assert!(
+            waiting.iter().any(|s| s.starts_with("Approve plan A")),
+            "{waiting:?}"
+        );
+        assert!(
+            waiting.iter().any(|s| s.starts_with("Approve plan B")),
+            "{waiting:?}"
+        );
+        assert!(rec
+            .claims
+            .iter()
+            .any(|c| c.bucket == ClaimBucket::Done && c.statement.starts_with("Name it")));
+    }
+
+    #[test]
+    fn a_replaced_run_is_said_and_a_cancelled_retry_keeps_the_failure() {
+        let c = scratch_db();
+        c.execute_batch(
+            "INSERT INTO workflows VALUES ('wf-old','adl.feature','D1','p1','failed',1,NULL,'2026-12-17T00:00:00Z');
+             INSERT INTO workflows VALUES ('wf-new','adl.feature','D1','p1','running',2,NULL,'2026-12-18T00:00:00Z');
+             INSERT INTO workflows VALUES ('wf-9old','adl.feature','D9','p1','failed',1,NULL,'2026-12-17T00:00:00Z');
+             INSERT INTO workflows VALUES ('wf-9new','adl.feature','D9','p1','cancelled',2,NULL,'2026-12-18T00:00:00Z');",
+        )
+        .unwrap();
+        let read = gather_runs(&c, &ctx_all()).unwrap();
+        assert_eq!(read.superseded, vec!["wf-old".to_owned()]);
+        assert!(
+            read.notes
+                .iter()
+                .any(|n| n.contains("wf-old") && n.contains("replaced by wf-new")),
+            "{:?}",
+            read.notes
+        );
+        let class = classify_question("Why did the run fail?");
+        let mut rec = reconcile_sources(&read.sources, vec!["workflow runs".into()]);
+        rec.focus = class.focus;
+        rec.failed_only = class.failed_only;
+        rec.notes = read.notes;
+        let out = render_answer(&rec, "Why did the run fail?");
+        assert!(out.contains("D9 (adl.feature) — failed"), "{out}");
+        assert!(!out.contains("Nothing has failed"), "{out}");
+        assert!(out.contains("replaced by wf-new"), "{out}");
+    }
+
+    #[test]
+    fn a_run_replaced_past_the_row_limit_stays_replaced() {
+        let c = scratch_db();
+        c.execute(
+            "INSERT INTO workflows VALUES ('wf-old','adl.feature','D1','p1','failed',1,NULL,'2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        for i in 0..RUN_ROWS {
+            c.execute(
+                "INSERT INTO workflows VALUES (?1,'adl.feature',?2,'p1','completed',1,NULL,'2026-06-01T00:00:00Z')",
+                [format!("wf-{i}"), format!("X{i}")],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO workflows VALUES ('wf-new','adl.feature','D1','p1','running',1,NULL,'2026-12-18T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let read = gather_runs(&c, &ctx_all()).unwrap();
+        assert!(read.superseded.contains(&"wf-old".to_owned()));
+        assert!(read.truncated.is_some());
+    }
+
+    #[test]
+    fn a_failed_link_shows_for_a_failure_question() {
+        let c = scratch_db_with_links();
+        c.execute(
+            "INSERT INTO issue_links VALUES ('th-1','p1','ISSUE-7','',NULL,'https://github.com/o/r/pull/7','FAILED','2026-12-18T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO issue_links VALUES ('th-2','p1','ISSUE-8','',NULL,NULL,'failed','2026-12-18T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let read = gather_issue_links(&c, &ctx_all()).unwrap();
+        let mut rec = reconcile_sources(&read.sources, vec![LOCAL_LINKS_LABEL.into()]);
+        rec.focus = Some(ClaimBucket::Waiting);
+        rec.failed_only = true;
+        let out = render_answer(&rec, "Why did the run fail?");
+        assert!(out.contains("ISSUE-8 — failed"), "{out}");
+        // A state stored in another case is still read as failed.
+        let upper = GatheredSource {
+            state: "FAILED".into(),
+            ..read.sources[0].clone()
+        };
+        let mut rec = reconcile_sources(&[upper], vec![LOCAL_LINKS_LABEL.into()]);
+        rec.focus = Some(ClaimBucket::Waiting);
+        rec.failed_only = true;
+        let out = render_answer(&rec, "Why did the run fail?");
+        assert!(out.contains("— FAILED"), "{out}");
+    }
+
+    #[test]
+    fn at_the_same_time_the_run_row_beats_its_event() {
+        let mut row = live(
+            "run:wf-9",
+            "run:wf-9",
+            LiveSourceKind::WorkflowRuns,
+            "waiting",
+            "2026-12-18T09:00:00Z",
+        );
+        row.seq = 1;
+        let mut ev = live(
+            "event:99",
+            "run:wf-9",
+            LiveSourceKind::EventStore,
+            "running",
+            "2026-12-18T09:00:00.000Z",
+        );
+        ev.seq = 99;
+        let rec = reconcile_sources(&[ev, row], vec!["workflow runs".into()]);
+        assert_eq!(rec.claims[0].source_id, "run:wf-9");
     }
 }
