@@ -63,7 +63,8 @@ fn record_state_written(path: &Path, bytes: usize, ok: bool) {
     tamma_core::act_own::record(tamma_core::act_own::OwnAct {
         event_type: tamma_core::act_events::STATE_WRITTEN,
         action_id: "fs.write",
-        key: shown,
+        // Folded per file: the key stays in memory, never in the event.
+        key: path.to_string_lossy().into_owned(),
         body,
         fold: true,
     });
@@ -108,27 +109,29 @@ mod tests {
         let (sink, seen) = tamma_core::act_own::collect();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
-        write_bytes_atomic(&path, b"{\"version\":2}").unwrap();
+        // A size no other test's state has: the sink is process-wide, and a path outside the
+        // home folder shows only as redacted.
+        let content = format!("{{\"pad\":\"{}\"}}", "x".repeat(7911));
+        write_bytes_atomic(&path, content.as_bytes()).unwrap();
         assert!(tamma_core::act_own::flush());
         drop(sink);
-        // The sink is process-wide: other tests' hubs save their own state meanwhile.
         let shown = act::shown_path(&path.to_string_lossy(), None);
         let events = seen.lock().unwrap().clone();
         let written: Vec<_> = events
             .iter()
-            .filter(|e| e.event_type == act::STATE_WRITTEN && e.payload["path"] == shown)
+            .filter(|e| e.event_type == act::STATE_WRITTEN && e.payload["bytes"] == 7921)
             .collect();
         assert_eq!(written.len(), 1, "{events:?}");
         let stored = &written[0].payload;
         assert!(stored.get("dropped").is_none(), "{stored}");
         let p = act::full(act::STATE_WRITTEN, stored);
         assert_eq!(p["actionId"], "fs.write");
-        assert_eq!(p["bytes"], 13);
+        assert_eq!(p["path"], shown);
         assert_eq!(p["status"], "ok");
         assert_eq!(p["actor"], "tamma");
         assert_eq!(p["decidedBy"], "tamma");
         assert_eq!(p["decision"], "auto");
-        assert_eq!(std::fs::read(&path).unwrap(), b"{\"version\":2}");
+        assert_eq!(std::fs::read(&path).unwrap(), content.as_bytes());
     }
 
     /// A rename that fails, leaving a temporary file that cannot be removed, reports both:
