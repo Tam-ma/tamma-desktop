@@ -605,6 +605,10 @@ pub struct StageRef {
 // wait via `/v1/workflows/respond` gives Desktop the exact facts needed to record
 // `FLOW.INTERRUPTION.RECORDED` (`action: "skipped", scope: "step"`).
 
+// Addition to CancelRunRequest (`POST /v1/workflows/cancel`):
+//   #[serde(default, skip_serializing_if = "Option::is_none")]
+//   pub stopped_hygiene_seq: Option<u64>,
+
 // Addition to HaltReason:
 //   #[serde(default, skip_serializing_if = "Vec::is_empty")]
 //   pub remaining_stages: Vec<StageRef>,
@@ -858,7 +862,7 @@ Under Full mode v3 (with Choice #1 decided: **Brain decides ask-or-run per step*
 Every row from `.claude/scratch/full-mode/hardcoded-audit-2026-12-17.md` (rows **1–49**) is classified as:
 - **`moved`** — Decision moves to Brain (Elsa workflow/policy/trigger/router); Desktop executes directives, enforces execution-safety limits, and reports facts/refusals.
 - **`kept-as-fact`** — Remains in Desktop as local fact reporting, user control propagation, or unreachable-Brain HTTP transport retry.
-- **`needs-owner-decision`** — Requires explicit owner choice in Lawh (§7).
+- **`needs-owner-decision`** — Requires explicit owner choice in Lawh (§7; 0 remaining — both choices decided 2026-12-17).
 
 **Totals:** **46 `moved` · 3 `kept-as-fact` · 0 `needs-owner-decision` = 49 / 49 rows.** (Both Owner Choice #1 and Owner Choice #2 were decided on Lawh on 2026-12-17; see §7.)
 
@@ -1324,4 +1328,4 @@ Before enabling `capabilities::FULL_V3` by default, a live 3-repo integration te
    - Desktop only reports the user's `autonomy_dial` setting (`ClientStartFacts.autonomy_dial`, plus `StepReceipt.autonomy_dial` if changed mid-run). There is **no local floor and no local dial check in Full mode** (Desktop enforces only hard execution-safety limits: sandbox confinement, pin integrity, and secret-push refusal). Brain computes ask vs. run for every step and emits `AwaitHuman` whenever confirmation is needed.
 2. **Ongoing `repo-hygiene` trigger (Audit Row 22) — DECIDED (Owner, 2026-12-17, Lawh: "smarter than weekly, on pull"):**
    - Remove the weekly `repo-hygiene` cron schedule completely (no Desktop cron, no Brain cron, and no "enable weekly checks?" prompt during `new-project`).
-   - Instead, ongoing `repo-hygiene` is triggered by pulls (`TriggerKind::RepoPulled` with closed `PullFacts`: `source`, `commits_received`, `files_changed`, `ignore_files_changed`, `hygiene_relevant_files_changed`, `tracked_files_added` — zero paths) whenever the local branch receives new commits from a pull (user, IDE, or Tamma) OR on project open when commits arrived while Desktop was closed. Brain decides whether a hygiene run is needed (skipping irrelevant pulls, collapsing rapid pulls, never overlapping an active check) and narrates it whenever it runs.
+   - Instead, ongoing `repo-hygiene` is triggered by pulls (`TriggerKind::RepoPulled` with closed `PullFacts`: `source`, `commits_received`, `files_changed`, `ignore_files_changed`, `hygiene_relevant_files_changed`, `tracked_files_added`, `hygiene_seq` — zero paths) whenever the local branch receives new commits from a pull (user, IDE, or Tamma) OR on project open when commits arrived while Desktop was closed. Brain decides whether a hygiene run is needed (skipping irrelevant pulls, collapsing rapid pulls, never overlapping an active check) and narrates it whenever it runs.
