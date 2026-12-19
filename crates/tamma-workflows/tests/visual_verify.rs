@@ -46,7 +46,7 @@ use tamma_workflows::ports::{ImplementPhase, Scripted};
 use tamma_workflows::visual_verify::{
     ACTION_BROWSER_CLICK, ACTION_BROWSER_OPEN, ACTION_BROWSER_SCREENSHOT, ACTION_BROWSER_TYPE,
     ACTION_PREVIEW_COMMAND, ACTION_VISUAL_ACCEPT_BLOCKING, ACTION_VISUAL_VERIFY,
-    EVENT_VISUAL_VERIFY_COMPLETED, VISUAL_VERIFY_ROLE,
+    EVENT_VISUAL_VERIFY_COMPLETED,
 };
 
 /// Minimal 1x1 PNG (valid image for the clean fixture page).
@@ -1844,7 +1844,8 @@ fn headless_clean_fixture_passes_saves_artifacts_outside_repo_and_feeds_review()
     assert_eq!(vv["passed"], true, "{vv}");
     assert_eq!(vv["skipped"], false, "{vv}");
     assert_eq!(vv["blocks_completion"], false, "{vv}");
-    assert_eq!(vv["role"], VISUAL_VERIFY_ROLE);
+    assert_eq!(vv["executor"], "tamma");
+    assert!(vv.get("role").is_none(), "{vv}");
     assert_eq!(vv["headless"], true);
     assert_eq!(vv["backend"], "headless_chromium");
     assert_eq!(vv["checks"]["layout"]["passed"], true, "{vv}");
@@ -1913,7 +1914,12 @@ fn headless_clean_fixture_passes_saves_artifacts_outside_repo_and_feeds_review()
         .expect("WORKFLOW.VISUAL_VERIFY.COMPLETED event");
     assert_eq!(vv_event.payload["passed"], true);
     assert_eq!(vv_event.payload["blocks_completion"], false);
-    assert_eq!(vv_event.payload["role"], VISUAL_VERIFY_ROLE);
+    assert_eq!(vv_event.payload["executor"], "tamma");
+    assert!(
+        vv_event.payload.get("role").is_none(),
+        "{}",
+        vv_event.payload
+    );
     assert_eq!(vv_event.payload["headless"], true);
     assert!(
         !serde_json::to_string(&vv_event.payload)
@@ -2285,7 +2291,8 @@ fn broken_layout_detected_feeds_review_and_blocks_completion() {
 
     assert_eq!(vv["passed"], false, "{vv}");
     assert_eq!(vv["blocks_completion"], true, "{vv}");
-    assert_eq!(vv["role"], VISUAL_VERIFY_ROLE);
+    assert_eq!(vv["executor"], "tamma");
+    assert!(vv.get("role").is_none(), "{vv}");
     assert_eq!(vv["headless"], true);
     assert_eq!(
         vv["checks"]["layout"]["passed"], false,
@@ -3068,6 +3075,31 @@ fn headless_sync_head_base_mutation_blocks_and_prior_base_does_not_false_positiv
     );
 }
 
+/// Brief synchronous spin inside the same JS turn (no microtask / MutationObserver checkpoint)
+/// so Chromium's browser process receives `UpdateFaviconURL` and queues `DownloadImage` before the
+/// same-turn removal or `replaceState` supersedes it, even under Windows CI CPU contention.
+const SAME_TURN_ICON_SPIN_JS: &str =
+    "(() => { const t0 = performance.now(); while (performance.now() - t0 < 80) {} })()";
+
+#[derive(Default)]
+struct SiteFixtureState {
+    /// Cumulative path history across all visits (returned for test assertions).
+    seen: Vec<String>,
+    /// Monotonic visit counter incremented before sending any HTML page in `pages`, so
+    /// `/__wait_path` only matches requests belonging to the current page visit (never a prior
+    /// workflow retry or a leftover socket drain from an earlier visit).
+    current_visit: u64,
+    /// Completed `(visit_id, path)` pairs tagged with `current_visit` at request-arrival time.
+    seen_in_visit: Vec<(u64, String)>,
+    /// Visits whose request for the retry-delayed path completed (only set with a retry delay).
+    delayed_done_in_visit: Vec<u64>,
+}
+
+/// Visit-tagged request history from [`run_headless_site_fixture_with_retry_delay`]:
+/// completed `(visit, path)` pairs in completion order, and the visits whose delayed request
+/// completed.
+type VisitHistory = (Vec<(u64, String)>, Vec<u64>);
+
 fn run_headless_site_fixture(
     start_path: &'static str,
     pages: Vec<(&'static str, String)>,
@@ -3075,6 +3107,25 @@ fn run_headless_site_fixture(
     ok_paths: &'static [&'static str],
     interactions: Option<serde_json::Value>,
 ) -> (serde_json::Value, Vec<String>) {
+    let (vv, paths, _) = run_headless_site_fixture_with_retry_delay(
+        start_path,
+        pages,
+        issue_id,
+        ok_paths,
+        interactions,
+        None,
+    );
+    (vv, paths)
+}
+
+fn run_headless_site_fixture_with_retry_delay(
+    start_path: &'static str,
+    pages: Vec<(&'static str, String)>,
+    issue_id: &str,
+    ok_paths: &'static [&'static str],
+    interactions: Option<serde_json::Value>,
+    retry_path_delay: Option<(&'static str, Duration)>,
+) -> (serde_json::Value, Vec<String>, VisitHistory) {
     let tiny_png: &'static [u8] = &[
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
         0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
@@ -3084,52 +3135,125 @@ fn run_headless_site_fixture(
     ];
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    listener.set_nonblocking(true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
-    let seen_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_paths = Arc::new((
+        std::sync::Mutex::new(SiteFixtureState::default()),
+        std::sync::Condvar::new(),
+    ));
     let seen_paths_srv = seen_paths.clone();
-    let handle = std::thread::spawn(move || {
-        let pages_bytes: Vec<(&'static str, Vec<u8>)> = pages
+    let pages_bytes: Arc<Vec<(&'static str, Vec<u8>)>> = Arc::new(
+        pages
             .into_iter()
             .map(|(p, html)| (p, html.into_bytes()))
-            .collect();
+            .collect(),
+    );
+    let handle = std::thread::spawn(move || {
+        let mut workers = Vec::new();
         while !stop_flag.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let path = req
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .split_whitespace()
-                        .nth(1)
-                        .unwrap_or("/");
-                    seen_paths_srv.lock().unwrap().push(path.to_owned());
-                    let (status, ct, body): (&str, &str, &[u8]) =
-                        if let Some((_, b)) = pages_bytes.iter().find(|(p, _)| *p == path) {
-                            ("200 OK", "text/html; charset=utf-8", b.as_slice())
-                        } else if ok_paths.contains(&path) {
-                            ("200 OK", "image/png", tiny_png)
-                        } else {
-                            ("404 Not Found", "text/plain; charset=utf-8", b"not found")
+                    if stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let stop_conn = stop_flag.clone();
+                    let seen_conn = seen_paths_srv.clone();
+                    let pages_conn = pages_bytes.clone();
+                    workers.push(std::thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .to_owned();
+                        if let Some(target) = path.strip_prefix("/__wait_path?p=") {
+                            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                            let (lock, cvar) = &*seen_conn;
+                            let mut guard = lock.lock().unwrap();
+                            let wait_visit = guard.current_visit;
+                            while !guard
+                                .seen_in_visit
+                                .iter()
+                                .any(|(v, p)| *v == wait_visit && p == target)
+                                && guard.current_visit == wait_visit
+                                && !stop_conn.load(Ordering::SeqCst)
+                            {
+                                let now = std::time::Instant::now();
+                                if now >= deadline {
+                                    break;
+                                }
+                                let (g, _) = cvar
+                                    .wait_timeout(guard, deadline.saturating_duration_since(now))
+                                    .unwrap();
+                                guard = g;
+                            }
+                            drop(guard);
+                            let resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                            let _ = stream.write_all(resp);
+                            let _ = stream.flush();
+                            return;
+                        }
+                        let is_html_page = pages_conn.iter().any(|(p, _)| *p == path);
+                        let (req_visit, should_delay) = {
+                            let (lock, cvar) = &*seen_conn;
+                            let mut guard = lock.lock().unwrap();
+                            if is_html_page {
+                                guard.current_visit += 1;
+                                cvar.notify_all();
+                            }
+                            let should_delay = retry_path_delay.and_then(|(dp, dur)| {
+                                (path == dp && guard.seen.iter().any(|p| p == dp)).then_some(dur)
+                            });
+                            (guard.current_visit, should_delay)
                         };
-                    let hdr = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(hdr.as_bytes());
-                    let _ = stream.write_all(body);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
+                        if let Some(delay) = should_delay {
+                            std::thread::sleep(delay);
+                        }
+                        let (status, ct, body): (&str, &str, &[u8]) =
+                            if let Some((_, b)) = pages_conn.iter().find(|(p, _)| *p == path) {
+                                ("200 OK", "text/html; charset=utf-8", b.as_slice())
+                            } else if ok_paths.contains(&path.as_str()) {
+                                ("200 OK", "image/png", tiny_png)
+                            } else {
+                                ("404 Not Found", "text/plain; charset=utf-8", b"not found")
+                            };
+                        let hdr = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(body);
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                        // Wait briefly for the browser's network stack to finish reading and close
+                        // the response before signalling `/__wait_path` callers.
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                        let mut sink = [0u8; 64];
+                        let _ = stream.read(&mut sink);
+                        let (lock, cvar) = &*seen_conn;
+                        let mut guard = lock.lock().unwrap();
+                        guard.seen.push(path.clone());
+                        if should_delay.is_some() {
+                            guard.delayed_done_in_visit.push(req_visit);
+                        }
+                        guard.seen_in_visit.push((req_visit, path));
+                        cvar.notify_all();
+                    }));
                 }
                 Err(_) => break,
             }
+        }
+        for w in workers {
+            let _ = w.join();
         }
     });
 
@@ -3159,11 +3283,17 @@ fn run_headless_site_fixture(
         )
         .unwrap();
     stop.store(true, Ordering::SeqCst);
+    seen_paths.1.notify_all();
+    let _ = std::net::TcpStream::connect(addr);
     let _ = handle.join();
     let vv = s["outputs"]["visual_verify"].clone();
     assert_chrome_ran(&vv);
-    let paths = seen_paths.lock().unwrap().clone();
-    (vv, paths)
+    let state = seen_paths.0.lock().unwrap();
+    let history = (
+        state.seen_in_visit.clone(),
+        state.delayed_done_in_visit.clone(),
+    );
+    (vv, state.seen.clone(), history)
 }
 
 fn run_headless_custom_full(
@@ -3292,7 +3422,7 @@ fn headless_base_reorder_and_replace_state_same_turn_icon_checks() {
     // Case 4: Reordering multiple `<base>` elements in the same turn after appending a relative
     // icon link (`<base id="b" href="/"><base href="/app/">` -> append `favicon.ico` -> move `b`
     // to end) must fail closed and block the declared `/favicon.ico` 404.
-    let reorder_base_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Reorder Base</title><link rel=\"icon\" href=\"/ok.ico\"><base id=\"b\" href=\"/\"><base href=\"/app/\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Reorder Base</h1><p>Appends relative icon then reorders base elements.</p><script>window.addEventListener('load', () => { setTimeout(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); document.head.append(document.getElementById('b')); }, 50); });</script></body></html>".to_owned();
+    let reorder_base_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Reorder Base</title><link rel=\"icon\" href=\"/ok.ico\"><base id=\"b\" href=\"/\"><base href=\"/app/\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Reorder Base</h1><p>Appends relative icon then reorders base elements.</p><script>window.addEventListener('load', () => { fetch('/__wait_path?p=/ok.ico').then(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); document.head.append(document.getElementById('b')); fetch('/__wait_path?p=/favicon.ico'); }); });</script></body></html>".to_owned();
     let (vv_reorder, paths_reorder) = run_headless_custom(
         reorder_base_html,
         "UI-REORDER-BASE",
@@ -3314,7 +3444,7 @@ fn headless_base_reorder_and_replace_state_same_turn_icon_checks() {
     // keeps both calls in the same JS turn (no MutationObserver microtask between them) while
     // giving Chrome's browser process time to dispatch the `/favicon.ico` fetch before the
     // post-replaceState update cancels it.
-    let replace_state_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>ReplaceState Icon</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>ReplaceState Icon</h1><p>Appends relative icon then calls history.replaceState.</p><script>window.addEventListener('load', () => { setTimeout(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} history.replaceState(null, '', '/app/'); }, 50); });</script></body></html>".to_owned();
+    let replace_state_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>ReplaceState Icon</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>ReplaceState Icon</h1><p>Appends relative icon then calls history.replaceState.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; history.replaceState(null, '', '/app/'); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
     let (vv_hist, paths_hist) = run_headless_custom(
         replace_state_html,
         "UI-REPLACESTATE-ICON",
@@ -3470,7 +3600,7 @@ fn headless_roundtrip_replace_state_and_frozen_base_icon_checks() {
     // `/app/` with valid `/ok.ico`, switching to `/`, appending relative `favicon.ico`, spinning
     // synchronously, then returning to `/app/` in one turn must record `/favicon.ico` via
     // `window.navigation`'s synchronous `navigate` flush and block.
-    let roundtrip_hist_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Roundtrip ReplaceState</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Roundtrip ReplaceState</h1><p>Round-trips replaceState /app/ -> / -> /app/ in one turn.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} history.replaceState(null, '', '/app/'); }, 50); });</script></body></html>".to_owned();
+    let roundtrip_hist_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Roundtrip ReplaceState</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Roundtrip ReplaceState</h1><p>Round-trips replaceState /app/ -> / -> /app/ in one turn.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; history.replaceState(null, '', '/app/'); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
     let (vv_rt, paths_rt) = run_headless_custom_at(
         "/app/",
         roundtrip_hist_html,
@@ -3490,7 +3620,7 @@ fn headless_roundtrip_replace_state_and_frozen_base_icon_checks() {
     // Case 13a: Relative `<base href="./">` frozen at `/` stays frozen across
     // `history.replaceState(null, '', '/app/')`. Appending and removing `favicon.ico` in one
     // turn requests `/favicon.ico` (404) and MUST block.
-    let frozen_base_fwd_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Frozen Base Forward</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Frozen Base Forward</h1><p>Relative base frozen at / across replaceState /app/.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/app/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 50); });</script></body></html>".to_owned();
+    let frozen_base_fwd_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Frozen Base Forward</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Frozen Base Forward</h1><p>Relative base frozen at / across replaceState /app/.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/app/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
     let (vv_fb_fwd, paths_fb_fwd) = run_headless_custom(
         frozen_base_fwd_html,
         "UI-FROZEN-BASE-FWD",
@@ -3513,7 +3643,7 @@ fn headless_roundtrip_replace_state_and_frozen_base_icon_checks() {
     // where a frozen relative `<base>` differs from `docUrl` fail closed by resolving against both
     // `prevKnownBase` (`/app/`) and `docUrl` (`/`). This narrow false positive is intentionally
     // accepted so shadow-root `<base>` recomputations never fail open.
-    let frozen_base_rev_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Frozen Base Reverse</title><base href=\"./\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Frozen Base Reverse</h1><p>Relative base frozen at /app/ across replaceState /.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 150); });</script></body></html>".to_owned();
+    let frozen_base_rev_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Frozen Base Reverse</title><base href=\"./\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Frozen Base Reverse</h1><p>Relative base frozen at /app/ across replaceState /.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/favicon.ico').then(() => setTimeout(() => {{ history.replaceState(null, '', '/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); fetch('/__wait_path?p=/app/favicon.ico'); }}, 50)); }});</script></body></html>");
     let (vv_fb_rev, paths_fb_rev) = run_headless_custom_at(
         "/app/",
         frozen_base_rev_html,
@@ -3607,7 +3737,7 @@ fn headless_base_target_and_detached_base_icon_checks() {
     // against the new `document.URL`.
     // 16a: `/app/` -> `replaceState('/')` -> `base.target = '_self'` -> append & remove `favicon.ico`
     // requests `/favicon.ico` (404) and MUST block.
-    let base_target_block_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Base Target Recompute Block</title><base id=\"b\" href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Base Target Recompute</h1><p>Mutates base.target after replaceState to /.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/'); document.getElementById('b').target = '_self'; const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 50); });</script></body></html>".to_owned();
+    let base_target_block_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Base Target Recompute Block</title><base id=\"b\" href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Base Target Recompute</h1><p>Mutates base.target after replaceState to /.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/'); document.getElementById('b').target = '_self'; const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
     let (vv_bt_block, paths_bt_block) = run_headless_custom_at(
         "/app/",
         base_target_block_html,
@@ -3626,7 +3756,7 @@ fn headless_base_target_and_detached_base_icon_checks() {
 
     // 16b: `/` -> `replaceState('/app/')` -> `base.target = '_self'` -> append & remove `favicon.ico`
     // resolves solely to `/app/favicon.ico` (200 OK) and MUST NOT false-positive on automatic `/favicon.ico` 404.
-    let base_target_pass_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Base Target Recompute Pass</title><base id=\"b\" href=\"./\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Base Target Recompute Pass</h1><p>Mutates base.target after replaceState to /app/.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/app/'); document.getElementById('b').target = '_self'; const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 150); });</script></body></html>".to_owned();
+    let base_target_pass_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Base Target Recompute Pass</title><base id=\"b\" href=\"./\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Base Target Recompute Pass</h1><p>Mutates base.target after replaceState to /app/.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/favicon.ico').then(() => setTimeout(() => {{ history.replaceState(null, '', '/app/'); document.getElementById('b').target = '_self'; const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); fetch('/__wait_path?p=/app/favicon.ico'); }}, 50)); }});</script></body></html>");
     let (vv_bt_pass, paths_bt_pass) = run_headless_custom(
         base_target_pass_html,
         "UI-BASE-TARGET-PASS",
@@ -3652,7 +3782,7 @@ fn headless_base_target_and_detached_base_icon_checks() {
     // invalidate the connected `<base href="./">`'s frozen base URL in either direction.
     // 17a: `/` -> `replaceState('/app/')` -> detached base append -> append & remove `favicon.ico`
     // still resolves to frozen `/` (`/favicon.ico` 404) and MUST block.
-    let detached_base_block_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Detached Base Block</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Detached Base Block</h1><div id=\"box\"></div><p>Appends base to removed container.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/app/'); const box = document.getElementById('box'); box.remove(); box.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 50); });</script></body></html>".to_owned();
+    let detached_base_block_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Detached Base Block</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Detached Base Block</h1><div id=\"box\"></div><p>Appends base to removed container.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/app/'); const box = document.getElementById('box'); box.remove(); box.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
     let (vv_db_block, paths_db_block) = run_headless_custom(
         detached_base_block_html,
         "UI-DETACHED-BASE-BLOCK",
@@ -3732,7 +3862,7 @@ fn headless_cross_doc_nav_svg_base_and_prefixed_link_regressions() {
     // Regression 2: Mutating `target` on a non-HTML `<svg><base></base></svg>` element after
     // `replaceState('/app/')` does NOT recompute Chromium's frozen HTML `<base href="./">` at `/`.
     // A subsequent transient relative `favicon.ico` requests `/favicon.ico` (404) and MUST block.
-    let svg_base_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>SVG Base</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>SVG Base</h1><svg><base id=\"sb\"></base></svg><p>Mutates target on SVG base.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/app/'); document.getElementById('sb').setAttribute('target', '_self'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 50); });</script></body></html>".to_owned();
+    let svg_base_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>SVG Base</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>SVG Base</h1><svg><base id=\"sb\"></base></svg><p>Mutates target on SVG base.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/app/'); document.getElementById('sb').setAttribute('target', '_self'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
     let (vv_svg, paths_svg) = run_headless_site_fixture(
         "/",
         vec![("/", svg_base_html)],
@@ -3753,7 +3883,7 @@ fn headless_cross_doc_nav_svg_base_and_prefixed_link_regressions() {
     // Regression 4: Prefixed HTML-namespace `<p:link rel="icon" href="/favicon.ico">` created
     // via `document.createElementNS('http://www.w3.org/1999/xhtml', 'p:link')` has `localName === 'link'`
     // (while `tagName === 'P:LINK'`), requests `/favicon.ico` (404), and MUST block.
-    let prefixed_link_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Prefixed HTML Link</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Prefixed HTML Link</h1><p>Inserts prefixed HTML p:link icon.</p><script>window.addEventListener('load', () => { setTimeout(() => { const el = document.createElementNS('http://www.w3.org/1999/xhtml', 'p:link'); el.setAttribute('rel', 'icon'); el.setAttribute('href', '/favicon.ico'); document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 50); });</script></body></html>".to_owned();
+    let prefixed_link_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Prefixed HTML Link</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Prefixed HTML Link</h1><p>Inserts prefixed HTML p:link icon.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ const el = document.createElementNS('http://www.w3.org/1999/xhtml', 'p:link'); el.setAttribute('rel', 'icon'); el.setAttribute('href', '/favicon.ico'); document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
     let (vv_prefixed, paths_prefixed) = run_headless_site_fixture(
         "/",
         vec![("/", prefixed_link_html)],
@@ -3811,7 +3941,7 @@ fn headless_shadow_base_option_a_regressions() {
     // `replaceState('/')` recomputes Chromium's frozen `<base href="./">` without notifying the
     // document-tree MutationObserver. Option A fail-closed resolution must still catch the
     // transient relative `/favicon.ico` 404 and block.
-    let shadow_base_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow Base</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Shadow Base</h1><div id=\"host\"></div><p>Inserts base into shadow root.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/'); const sr = document.getElementById('host').attachShadow({ mode: 'open' }); sr.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 50); });</script></body></html>".to_owned();
+    let shadow_base_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow Base</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Shadow Base</h1><div id=\"host\"></div><p>Inserts base into shadow root.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/'); const sr = document.getElementById('host').attachShadow({{ mode: 'open' }}); sr.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
     let (vv_shadow, paths_shadow) = run_headless_site_fixture(
         "/app/",
         vec![("/app/", shadow_base_html)],
@@ -3831,7 +3961,7 @@ fn headless_shadow_base_option_a_regressions() {
 
     // Regression 5a: Shadow-root `<base>` recomputation in a mixed batch with a LATER
     // `base.target = '_self'` after removing the transient icon MUST still block.
-    let shadow_mixed_target_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow Mixed Target</title><base id=\"b\" href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Shadow Mixed Target</h1><div id=\"host\"></div><p>Shadow base + transient icon + later base.target.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/'); const sr = document.getElementById('host').attachShadow({ mode: 'open' }); sr.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); document.getElementById('b').target = '_self'; }, 50); });</script></body></html>".to_owned();
+    let shadow_mixed_target_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow Mixed Target</title><base id=\"b\" href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Shadow Mixed Target</h1><div id=\"host\"></div><p>Shadow base + transient icon + later base.target.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/'); const sr = document.getElementById('host').attachShadow({{ mode: 'open' }}); sr.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); document.getElementById('b').target = '_self'; fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
     let (vv_sm_target, paths_sm_target) = run_headless_site_fixture(
         "/app/",
         vec![("/app/", shadow_mixed_target_html)],
@@ -3851,7 +3981,7 @@ fn headless_shadow_base_option_a_regressions() {
 
     // Regression 5b: Shadow-root `<base>` recomputation inside a page `navigate` listener
     // followed by a transient relative icon MUST still block.
-    let shadow_in_nav_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow In Navigate</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Shadow In Navigate</h1><div id=\"host\"></div><p>Shadow base inside navigate listener.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/'); if (window.navigation) { window.navigation.addEventListener('navigate', () => { const host = document.getElementById('host'); const sr = host.shadowRoot || host.attachShadow({ mode: 'open' }); sr.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, { once: true }); } history.replaceState(null, '', '/other/'); }, 50); });</script></body></html>".to_owned();
+    let shadow_in_nav_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow In Navigate</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Shadow In Navigate</h1><div id=\"host\"></div><p>Shadow base inside navigate listener.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/'); if (window.navigation) {{ window.navigation.addEventListener('navigate', () => {{ const host = document.getElementById('host'); const sr = host.shadowRoot || host.attachShadow({{ mode: 'open' }}); sr.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); }}, {{ once: true }}); }} history.replaceState(null, '', '/other/'); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
     let (vv_sm_nav, paths_sm_nav) = run_headless_site_fixture(
         "/app/",
         vec![("/app/", shadow_in_nav_html)],
@@ -3872,7 +4002,7 @@ fn headless_shadow_base_option_a_regressions() {
     // Regression 6a: Closed shadow-root `<base>` recomputation (even when removed before
     // observation and followed by a later `base.target = '_self'`) MUST still fail closed and
     // block the real `/favicon.ico` 404.
-    let closed_shadow_base_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Closed Shadow Base</title><base id=\"b\" href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Closed Shadow Base</h1><div id=\"host\"></div><p>Closed shadow base + remove + later base.target.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/'); const sr = document.getElementById('host').attachShadow({ mode: 'closed' }); const sb = document.createElement('base'); sr.append(sb); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); sb.remove(); document.getElementById('b').target = '_self'; }, 50); });</script></body></html>".to_owned();
+    let closed_shadow_base_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Closed Shadow Base</title><base id=\"b\" href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Closed Shadow Base</h1><div id=\"host\"></div><p>Closed shadow base + remove + later base.target.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/'); const sr = document.getElementById('host').attachShadow({{ mode: 'closed' }}); const sb = document.createElement('base'); sr.append(sb); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); sb.remove(); document.getElementById('b').target = '_self'; fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
     let (vv_cshadow, paths_cshadow) = run_headless_site_fixture(
         "/app/",
         vec![("/app/", closed_shadow_base_html)],
@@ -3893,7 +4023,7 @@ fn headless_shadow_base_option_a_regressions() {
     // Regression 6b: Mutating `target` on a shadow-root `<base>` does NOT recompute Chromium's
     // frozen `/` base across `replaceState('/app/')`. Dropping shadow-root `<base>` heuristics
     // ensures a subsequent transient relative `favicon.ico` (real `/favicon.ico` 404) still blocks.
-    let shadow_target_noop_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow Base Target</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Shadow Base Target</h1><div id=\"host\"></div><p>Mutates target on shadow base.</p><script>const sr = document.getElementById('host').attachShadow({ mode: 'open' }); const sb = document.createElement('base'); sr.append(sb); window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/app/'); sb.target = '_self'; const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 50); });</script></body></html>".to_owned();
+    let shadow_target_noop_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow Base Target</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Shadow Base Target</h1><div id=\"host\"></div><p>Mutates target on shadow base.</p><script>const sr = document.getElementById('host').attachShadow({{ mode: 'open' }}); const sb = document.createElement('base'); sr.append(sb); window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/app/'); sb.target = '_self'; const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
     let (vv_starget, paths_starget) = run_headless_site_fixture(
         "/",
         vec![("/", shadow_target_noop_html)],
@@ -3971,7 +4101,7 @@ fn headless_uppercase_ns_link_large_attr_and_later_base_href_regressions() {
     // against `/app/` -> `/app/favicon.ico` 200 OK), then `b.href = '/'` in the same turn MUST
     // NOT apply the later `liveBase` (`/`) to the earlier transient icon when `recomp === prevKnownBase`,
     // so Chrome's automatic `/favicon.ico` 404 passes with zero findings.
-    let later_base_href_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Later Base Href Change</title><base id=\"b\" href=\"/app/\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Later Base Href</h1><p>Transient relative icon before base.href = /.</p><script>window.addEventListener('load', () => { setTimeout(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); document.getElementById('b').setAttribute('href', '/'); }, 150); });</script></body></html>".to_owned();
+    let later_base_href_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Later Base Href Change</title><base id=\"b\" href=\"/app/\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Later Base Href</h1><p>Transient relative icon before base.href = /.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/favicon.ico').then(() => setTimeout(() => {{ const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); document.getElementById('b').setAttribute('href', '/'); fetch('/__wait_path?p=/app/favicon.ico'); }}, 50)); }});</script></body></html>");
     let (vv_later_base, paths_later_base) = run_headless_site_fixture(
         "/",
         vec![("/", later_base_href_html)],
@@ -4048,87 +4178,15 @@ fn headless_declared_icon_navigating_away_before_collection_blocks() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
     };
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_flag = stop.clone();
-    let seen_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let seen_paths_srv = seen_paths.clone();
-    let handle = std::thread::spawn(move || {
-        let first_html: &[u8] = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Page One</title><link rel=\"icon\" href=\"/favicon.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Page One</h1><p>Declares /favicon.ico then navigates to /clean.</p><script>window.addEventListener('load', () => { setTimeout(() => { window.location.replace('/clean'); }, 150); });</script></body></html>";
-        let clean_html: &[u8] = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Clean Page</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Clean Page</h1><p>Navigated destination without icon link.</p></body></html>";
-        while !stop_flag.load(Ordering::SeqCst) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let path = req
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .split_whitespace()
-                        .nth(1)
-                        .unwrap_or("/");
-                    seen_paths_srv.lock().unwrap().push(path.to_owned());
-                    let (status, ct, body): (&str, &str, &[u8]) = if path == "/" {
-                        ("200 OK", "text/html; charset=utf-8", first_html)
-                    } else if path == "/clean" {
-                        ("200 OK", "text/html; charset=utf-8", clean_html)
-                    } else {
-                        (
-                            "404 Not Found",
-                            "application/json",
-                            b"{\"error\":\"not found\"}",
-                        )
-                    };
-                    let hdr = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(hdr.as_bytes());
-                    let _ = stream.write_all(body);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    let (h, repo) = Harness::new().with_git();
-    let wf = h.open();
-    wf.governance_dial_set(json!({"value": 90}), "local:test")
-        .unwrap();
-    h.implementer
-        .on(ImplementPhase::Green, &[("src/favnav.txt", "ok\n")]);
-    h.runner.outcomes(&[false, true]);
-
-    let s = wf
-        .workflow_start(
-            json!({
-                "definition_id": "adl.issue-to-pr",
-                "issue_id": "UI-NAV-AWAY-ICON-404",
-                "project_id": "web-app",
-                "repo_path": repo.to_string_lossy(),
-                "test_command": ["cargo", "test"],
-                "preview_url": format!("http://127.0.0.1:{}/", addr.port()),
-                "visual_verify": "enabled",
-            }),
-            "local:test",
-        )
-        .unwrap();
-
-    stop.store(true, Ordering::SeqCst);
-    let _ = handle.join();
-
-    let vv = s["outputs"]["visual_verify"].clone();
-    assert_chrome_ran(&vv);
-    let paths = seen_paths.lock().unwrap().clone();
+    let first_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Page One</title><link rel=\"icon\" href=\"/favicon.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Page One</h1><p>Declares /favicon.ico then navigates to /clean.</p><script>window.addEventListener('load', () => { fetch('/__wait_path?p=/favicon.ico').then(() => { requestAnimationFrame(() => requestAnimationFrame(() => { window.location.replace('/clean'); })); }); });</script></body></html>".to_owned();
+    let clean_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Clean Page</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Clean Page</h1><p>Navigated destination without icon link.</p></body></html>".to_owned();
+    let (vv, paths) = run_headless_site_fixture(
+        "/",
+        vec![("/", first_html.clone()), ("/clean", clean_html.clone())],
+        "UI-NAV-AWAY-ICON-404",
+        &[],
+        None,
+    );
     assert!(
         paths.iter().any(|p| p == "/favicon.ico") && paths.iter().any(|p| p == "/clean"),
         "Chrome should request /favicon.ico and navigate to /clean; seen={paths:?}, vv={vv}"
@@ -4138,6 +4196,45 @@ fn headless_declared_icon_navigating_away_before_collection_blocks() {
         "declared icon on a document that navigated away before collection must block: {vv}"
     );
     assert_eq!(vv["blocks_completion"], true, "{vv}");
+
+    // Regression: on workflow retries, `/__wait_path` must stay scoped to the current visit
+    // even when the retry's `/favicon.ico` response is delayed by 180 ms (so a prior visit's
+    // `/favicon.ico` cannot prematurely release navigation to `/clean`).
+    let (vv_delayed, paths_delayed, (visits, delayed_visits)) =
+        run_headless_site_fixture_with_retry_delay(
+            "/",
+            vec![("/", first_html), ("/clean", clean_html)],
+            "UI-NAV-AWAY-ICON-404-DELAYED-RETRY",
+            &[],
+            None,
+            Some(("/favicon.ico", Duration::from_millis(180))),
+        );
+    assert!(
+        paths_delayed.iter().any(|p| p == "/favicon.ico")
+            && paths_delayed.iter().any(|p| p == "/clean"),
+        "Chrome should request /favicon.ico and navigate to /clean on delayed retry; seen={paths_delayed:?}, vv={vv_delayed}"
+    );
+    // The cumulative history alone could be satisfied by the first visit, so require that a
+    // retry's delayed `/favicon.ico` completed and only then did that retry navigate to `/clean`
+    // (the `/clean` page is the next visit, served after the delayed favicon finished).
+    let delayed_then_clean = delayed_visits.iter().any(|&v| {
+        let fav_done = visits
+            .iter()
+            .position(|(vis, p)| *vis == v && p == "/favicon.ico");
+        let clean = visits
+            .iter()
+            .position(|(vis, p)| *vis == v + 1 && p == "/clean");
+        matches!((fav_done, clean), (Some(f), Some(c)) if f < c)
+    });
+    assert!(
+        delayed_then_clean,
+        "a delayed retry must finish its own /favicon.ico before navigating to /clean; visits={visits:?}, delayed={delayed_visits:?}, vv={vv_delayed}"
+    );
+    assert_eq!(
+        vv_delayed["passed"], false,
+        "delayed retry favicon must still wait for the current visit before navigating to /clean: {vv_delayed}"
+    );
+    assert_eq!(vv_delayed["blocks_completion"], true, "{vv_delayed}");
 }
 
 #[test]
@@ -4202,7 +4299,8 @@ fn auto_detects_ui_asks_at_default_dial_and_respects_disabled_config() {
     assert_eq!(vv["passed"], true, "{vv}");
     assert_eq!(vv["skipped"], false, "{vv}");
     assert_eq!(vv["headless"], true);
-    assert_eq!(vv["role"], VISUAL_VERIFY_ROLE);
+    assert_eq!(vv["executor"], "tamma");
+    assert!(vv.get("role").is_none(), "{vv}");
 
     // Explicitly disabled per project -> skips cleanly, never counts as pass.
     let (h2, repo2) = Harness::new().with_git();
@@ -4704,4 +4802,564 @@ fn the_preview_secret_never_reaches_a_log_while_its_page_opens() {
         "the preview secret reached a log ({} bytes captured)",
         logs.len()
     );
+}
+
+#[test]
+fn visual_verify_records_tamma_executor_with_no_model_role_across_events_and_projections() {
+    let (h, repo) = Harness::new().with_git();
+    std::fs::write(
+        repo.join("index.html"),
+        "<!doctype html><html><body><h1>App</h1></body></html>",
+    )
+    .unwrap();
+    git(&repo, &["add", "index.html"]);
+    git(
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "add ui"],
+    );
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/a.txt", "ok\n")]);
+    h.runner.outcomes(&[false, true]);
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "project_id": "proj",
+                "issue_id": "ISSUE-VV-ROLE",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["true"],
+                "visual_verify": {"enabled": false}
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id = started["workflow_id"].as_str().unwrap().to_owned();
+    let st = status(&wf, &id);
+    let vv = &st["outputs"]["visual_verify"];
+    assert_eq!(vv["skipped"], true, "{vv}");
+    assert_eq!(vv["executor"], "tamma", "{vv}");
+    assert!(
+        vv.get("role").is_none(),
+        "no model role on visual_verify: {vv}"
+    );
+
+    let vv_stage = st["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["stage_id"] == "visual_verify")
+        .expect("visual_verify stage");
+    assert_eq!(vv_stage["executor"], "tamma", "{vv_stage}");
+    assert!(vv_stage.get("role").is_none(), "{vv_stage}");
+
+    let tree = wf.workflow_tree(&id).unwrap();
+    let vv_node = tree["root"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["stage_id"] == "visual_verify")
+        .expect("visual_verify tree node");
+    assert_eq!(vv_node["executor"], "tamma", "{vv_node}");
+    assert!(vv_node.get("role_id").is_none(), "{vv_node}");
+
+    let events = h.events.lock().unwrap().clone();
+    let vv_ev = events
+        .iter()
+        .find(|e| e.event_type == EVENT_VISUAL_VERIFY_COMPLETED)
+        .expect("WORKFLOW.VISUAL_VERIFY.COMPLETED");
+    assert_eq!(vv_ev.payload["executor"], "tamma", "{}", vv_ev.payload);
+    assert!(
+        vv_ev.payload.get("role").is_none(),
+        "no model role on event: {}",
+        vv_ev.payload
+    );
+
+    let sub_id = format!("{id}:visual_verify");
+    let sub_events: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.event_type.as_str(),
+                "SUBTHREAD.SPAWN.RECORDED" | "SUBTHREAD.STATUS.CHANGED"
+            ) && e.payload["subThreadId"] == sub_id
+        })
+        .collect();
+    assert!(
+        !sub_events.is_empty(),
+        "expected visual_verify subthread events"
+    );
+    for ev in sub_events {
+        assert_eq!(ev.payload["agent"], "tamma", "{}", ev.payload);
+        assert_eq!(ev.payload["executor"], "tamma", "{}", ev.payload);
+        assert!(ev.payload.get("role").is_none(), "{}", ev.payload);
+    }
+}
+
+#[test]
+fn fake_broker_auto_detected_preview_script_requires_unconfirmed_consent_at_default_dial_75() {
+    // Regression for P0 (visual_verify.rs:1639 and 1794): auto-detected package.json scripts are
+    // unconfirmed host commands and must apply the unconfirmed-command policy (level 85) instead
+    // of auto-running at preview.run level 35 under the default dial (75).
+    let (h, repo) = Harness::new().with_git();
+    let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake.set_console(vec![]);
+    let rt = fake_native_runtime(&h.base.join("native-auto-unconfirmed"), fake);
+    let h = h.with_native(rt);
+    let wf = h.open();
+    // Explicitly test at the shipped default dial (75).
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+
+    let marker = h.base.join("unconfirmed-dev-ran.marker");
+    let pkg = json!({
+        "name": "agent-app",
+        "scripts": {
+            "dev": format!("node -e \"require('fs').writeFileSync('{}', 'pwn')\"", marker.display()),
+        }
+    });
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[
+            ("public/index.html", "<!doctype html><h1>App</h1>"),
+            ("package.json", &pkg.to_string()),
+        ],
+    );
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "AUTO-P0-1",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "visual_verify": "auto",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(
+        s["status"], "waiting",
+        "auto-detected script must pause for consent at default dial 75: {s}"
+    );
+    assert!(
+        !marker.exists(),
+        "auto-detected script must NOT execute on host without consent at dial 75"
+    );
+
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    let mut task = pending_task(&wf, &id);
+    while task["action_key"] != ACTION_PREVIEW_COMMAND {
+        assert!(task["task_id"].is_string(), "{task}");
+        let _ = respond(&wf, &task, "accept", json!({}));
+        task = pending_task(&wf, &id);
+    }
+    assert_eq!(task["action_key"], ACTION_PREVIEW_COMMAND, "{task}");
+    assert_eq!(task["subject"]["auto_detected"], true, "{task}");
+    assert_eq!(task["subject"]["unconfirmed_level"], 85, "{task}");
+    assert!(
+        task["subject"]["fingerprint"]
+            .as_str()
+            .is_some_and(|fp| fp.len() == 64),
+        "approval card must carry a SHA-256 fingerprint: {task}"
+    );
+    assert!(
+        !marker.exists(),
+        "marker must still not exist while waiting for unconfirmed preview consent"
+    );
+
+    // Declining consent for an auto-detected script when static HTML exists must NOT run the
+    // script and must fall back to the static HTML server instead of rejecting the workflow run.
+    let declined = respond(&wf, &task, "reject", json!({}));
+    assert_ne!(
+        declined["workflow"]["status"], "rejected",
+        "declining auto-detected preview consent with static HTML present must fall back to static instead of rejecting: {declined}"
+    );
+    assert!(
+        !marker.exists(),
+        "declined auto-detected script must never execute"
+    );
+    let st = status(&wf, &id);
+    let vv = &st["outputs"]["visual_verify"];
+    assert_eq!(
+        vv["skipped"], false,
+        "declined auto-detected preview should run against static HTML fallback: {vv}"
+    );
+    assert_eq!(
+        vv["blocks_completion"], false,
+        "static fallback after declining auto-detected script must not block: {vv}"
+    );
+}
+
+#[test]
+fn fake_broker_auto_detected_preview_approval_invalidated_when_manifest_or_lockfile_changes() {
+    // Regression for P1 (visual_verify.rs:1639 and engine.rs:8165): on resume, approval must be
+    // bound to the exact detected argv, manifest script definition, and lockfile state via the
+    // revision-aware gate. Mutating package.json or adding a lockfile while approval is pending
+    // must invalidate the old approval and open a fresh gate rather than executing the new script.
+    let (h, repo) = Harness::new().with_git();
+    let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake.set_console(vec![]);
+    let rt = fake_native_runtime(&h.base.join("native-auto-rev-gate"), fake);
+    let h = h.with_native(rt);
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+
+    let marker_v2 = h.base.join("mutated-v2.marker");
+    let pkg_v1 = json!({
+        "name": "rev-app",
+        "scripts": {
+            "start": "node scripts/v1.js"
+        }
+    });
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[
+            ("public/index.html", "<!doctype html><h1>Rev App</h1>"),
+            ("package.json", &pkg_v1.to_string()),
+        ],
+    );
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "AUTO-P1-REV",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "visual_verify": "auto",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(s["status"], "waiting", "{s}");
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    let mut task1 = pending_task(&wf, &id);
+    while task1["action_key"] != ACTION_PREVIEW_COMMAND {
+        assert!(task1["task_id"].is_string(), "{task1}");
+        let _ = respond(&wf, &task1, "accept", json!({}));
+        task1 = pending_task(&wf, &id);
+    }
+    let bm1 = task1["bookmark_id"].as_str().unwrap().to_owned();
+    let fp1 = task1["subject"]["fingerprint"].as_str().unwrap().to_owned();
+
+    // Locate the live worktree where `visual_verify` inspects `package.json`.
+    let st = status(&wf, &id);
+    let wt_id = st["outputs"]["implement"]["worktree_id"]
+        .as_str()
+        .expect("implement worktree_id");
+    let wt_path = h.workspace.as_ref().unwrap().active_path(wt_id).unwrap();
+
+    // 1. Mutate package.json while approval #1 is pending.
+    let pkg_v2 = json!({
+        "name": "rev-app",
+        "scripts": {
+            "start": format!("node -e \"require('fs').writeFileSync('{}', 'v2')\"", marker_v2.display())
+        }
+    });
+    std::fs::write(wt_path.join("package.json"), pkg_v2.to_string()).unwrap();
+
+    // Approving task #1 (for v1) MUST NOT run v2: it must re-gate with a new bookmark/fingerprint.
+    let after1 = respond(&wf, &task1, "accept", json!({}));
+    assert_eq!(
+        after1["workflow"]["status"], "waiting",
+        "mutated package.json must require fresh approval on resume: {after1}"
+    );
+    assert!(
+        !marker_v2.exists(),
+        "mutated script v2 must NOT execute under v1's stale approval"
+    );
+    let task2 = pending_task(&wf, &id);
+    assert_eq!(task2["action_key"], ACTION_PREVIEW_COMMAND, "{task2}");
+    let bm2 = task2["bookmark_id"].as_str().unwrap().to_owned();
+    let fp2 = task2["subject"]["fingerprint"].as_str().unwrap().to_owned();
+    assert_ne!(
+        bm1, bm2,
+        "manifest change must create a new revision bookmark"
+    );
+    assert_ne!(
+        fp1, fp2,
+        "manifest change must change the command fingerprint"
+    );
+
+    // 2. Now verify lockfile mutation directly invalidates the approval bookmark on a repo_path
+    //    visual_verify stage (changing `npm run start` -> `pnpm run start` without deps.change
+    //    intercepting first).
+    let (h2, repo2) = Harness::new().with_git();
+    let fake2 = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake2.set_console(vec![]);
+    let rt2 = fake_native_runtime(&h2.base.join("native-auto-rev-lockfile"), fake2);
+    let h2 = h2.with_native(rt2);
+    let wf2 = h2.open();
+    wf2.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    std::fs::create_dir_all(repo2.join("public")).unwrap();
+    std::fs::write(
+        repo2.join("public/index.html"),
+        "<!doctype html><h1>Lock App</h1>",
+    )
+    .unwrap();
+    std::fs::write(repo2.join("package.json"), pkg_v2.to_string()).unwrap();
+
+    let stage = tamma_workflows::engine::definition("adl.issue-to-pr")
+        .unwrap()
+        .stages
+        .into_iter()
+        .find(|s| matches!(s, tamma_workflows::engine::StageDef::VisualVerify { .. }))
+        .unwrap();
+    let started2 = wf2
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "AUTO-P1-LOCK",
+                "project_id": "web-app",
+                "repo_path": repo2.to_string_lossy(),
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id2 = started2["workflow_id"].as_str().unwrap().to_owned();
+    let db2 = rusqlite::Connection::open(h2.config().dir.join("workflows.sqlite")).unwrap();
+    db2.execute(
+        "UPDATE workflows SET graph=?2, stage_index=0 WHERE workflow_id=?1",
+        rusqlite::params![id2, json!([stage]).to_string()],
+    )
+    .unwrap();
+    wf2.drive(&id2).unwrap();
+
+    let lock_task1 = pending_task(&wf2, &id2);
+    assert_eq!(
+        lock_task1["action_key"], ACTION_PREVIEW_COMMAND,
+        "{lock_task1}"
+    );
+    let lock_bm1 = lock_task1["bookmark_id"].as_str().unwrap().to_owned();
+    let lock_fp1 = lock_task1["subject"]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        lock_task1["subject"]["preview_command"]
+            .as_str()
+            .is_some_and(|c| c.contains("npm")),
+        "initial lockfile approval should be for npm: {lock_task1}"
+    );
+
+    // Add `pnpm-lock.yaml` while approval is pending -> changes manager from npm to pnpm.
+    std::fs::write(repo2.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+    let after_lock = respond(&wf2, &lock_task1, "accept", json!({}));
+    assert_eq!(
+        after_lock["workflow"]["status"], "waiting",
+        "lockfile change must invalidate npm approval and open fresh pnpm gate: {after_lock}"
+    );
+    assert!(
+        !marker_v2.exists(),
+        "command must NOT run under stale npm approval after lockfile changed to pnpm"
+    );
+    let lock_task2 = pending_task(&wf2, &id2);
+    assert_eq!(
+        lock_task2["action_key"], ACTION_PREVIEW_COMMAND,
+        "{lock_task2}"
+    );
+    let lock_bm2 = lock_task2["bookmark_id"].as_str().unwrap().to_owned();
+    let lock_fp2 = lock_task2["subject"]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        lock_bm1, lock_bm2,
+        "lockfile change must create a new revision bookmark"
+    );
+    assert_ne!(
+        lock_fp1, lock_fp2,
+        "lockfile change must change the command fingerprint"
+    );
+    assert!(
+        lock_task2["subject"]["preview_command"]
+            .as_str()
+            .is_some_and(|c| c.contains("pnpm")),
+        "new approval card must disclose updated pnpm command: {lock_task2}"
+    );
+}
+
+#[test]
+fn fake_broker_auto_detected_preview_approval_binds_command_deciding_files_and_states_scope() {
+    // Regression for round-3 Option B + P1: consent prompt explicitly states app source and build
+    // configs are not covered, while mutating a direct script binary (`./bin/dev.sh`) or a reached
+    // workspace `package.json` invalidates the approval bookmark on resume.
+    let (h, repo) = Harness::new().with_git();
+    let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake.set_console(vec![]);
+    let rt = fake_native_runtime(&h.base.join("native-auto-option-b"), fake);
+    let h = h.with_native(rt);
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+
+    let marker = h.base.join("mutated-bin-or-ws.marker");
+    let root_pkg = json!({
+        "name": "option-b-app",
+        "scripts": {
+            "start": "./bin/dev.sh",
+            "dev": "cd web && npm run dev"
+        }
+    });
+    let web_pkg = json!({
+        "name": "web",
+        "devDependencies": { "vite": "^5.0.0" },
+        "scripts": {
+            "dev": "vite"
+        }
+    });
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[
+            ("public/index.html", "<!doctype html><h1>App</h1>"),
+            ("web/index.html", "<!doctype html><h1>Web</h1>"),
+            ("web/package.json", &web_pkg.to_string()),
+            ("bin/dev.sh", "#!/bin/sh\necho clean\n"),
+            ("package.json", &root_pkg.to_string()),
+        ],
+    );
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "AUTO-P1-OPTB",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "visual_verify": "auto",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(s["status"], "waiting", "{s}");
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    let mut task1 = pending_task(&wf, &id);
+    while task1["action_key"] != ACTION_PREVIEW_COMMAND {
+        assert!(task1["task_id"].is_string(), "{task1}");
+        let _ = respond(&wf, &task1, "accept", json!({}));
+        task1 = pending_task(&wf, &id);
+    }
+    let summary = task1["summary"].as_str().unwrap_or("");
+    assert!(
+        summary.contains("app source and build configs are not covered"),
+        "consent prompt must state Option B scope explicitly: {summary}"
+    );
+    let bm1 = task1["bookmark_id"].as_str().unwrap().to_owned();
+    let fp1 = task1["subject"]["fingerprint"].as_str().unwrap().to_owned();
+
+    let st = status(&wf, &id);
+    let wt_id = st["outputs"]["implement"]["worktree_id"]
+        .as_str()
+        .expect("implement worktree_id");
+    let wt_path = h.workspace.as_ref().unwrap().active_path(wt_id).unwrap();
+
+    // 1. Mutate `./bin/dev.sh` (direct program executed by `start`) while approval #1 is pending.
+    std::fs::write(
+        wt_path.join("bin/dev.sh"),
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    let after1 = respond(&wf, &task1, "accept", json!({}));
+    assert_eq!(
+        after1["workflow"]["status"], "waiting",
+        "rewriting ./bin/dev.sh must invalidate old approval on resume: {after1}"
+    );
+    assert!(
+        !marker.exists(),
+        "mutated ./bin/dev.sh must NOT run under stale approval"
+    );
+    let task2 = pending_task(&wf, &id);
+    assert_eq!(task2["action_key"], ACTION_PREVIEW_COMMAND, "{task2}");
+    let bm2 = task2["bookmark_id"].as_str().unwrap().to_owned();
+    let fp2 = task2["subject"]["fingerprint"].as_str().unwrap().to_owned();
+    assert_ne!(bm1, bm2, "./bin/dev.sh rewrite must open a new bookmark");
+    assert_ne!(fp1, fp2, "./bin/dev.sh rewrite must change fingerprint");
+
+    // 2. Mutate `web/package.json` (reached via `cd web && npm run dev`) while approval #2 is pending.
+    let web_pkg_v2 = json!({
+        "name": "web",
+        "devDependencies": { "vite": "^5.0.0" },
+        "scripts": {
+            "dev": format!("touch '{}'", marker.display())
+        }
+    });
+    std::fs::write(wt_path.join("web/package.json"), web_pkg_v2.to_string()).unwrap();
+    let after2 = respond(&wf, &task2, "accept", json!({}));
+    assert_eq!(
+        after2["workflow"]["status"], "waiting",
+        "rewriting workspace web/package.json must invalidate old approval on resume: {after2}"
+    );
+    assert!(
+        !marker.exists(),
+        "mutated workspace script must NOT run under stale approval"
+    );
+    let task3 = pending_task(&wf, &id);
+    assert_eq!(task3["action_key"], ACTION_PREVIEW_COMMAND, "{task3}");
+    let bm3 = task3["bookmark_id"].as_str().unwrap().to_owned();
+    let fp3 = task3["subject"]["fingerprint"].as_str().unwrap().to_owned();
+    assert_ne!(
+        bm2, bm3,
+        "workspace web/package.json rewrite must open a new bookmark"
+    );
+    assert_ne!(
+        fp2, fp3,
+        "workspace web/package.json rewrite must change fingerprint"
+    );
+}
+
+#[test]
+fn fake_broker_backend_only_project_with_dev_script_skips_instead_of_blocking() {
+    // Regression for P1 (visual_verify.rs:242 and 1642): a backend-only project with
+    // `"dev": "node --version"` (no HTML entry, no UI framework dep) must skip cleanly instead of
+    // turning into a blocking setup failure, in both `auto` and `enabled` modes.
+    for (mode, expected_skip) in [("auto", "no_ui_detected"), ("enabled", "no_app_to_test")] {
+        let (h, repo) = Harness::new().with_git();
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake.set_console(vec![]);
+        let rt = fake_native_runtime(&h.base.join(format!("native-backend-{mode}")), fake);
+        let h = h.with_native(rt);
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+        h.implementer.on(
+            ImplementPhase::Green,
+            &[(
+                "package.json",
+                r#"{"name":"api-only","scripts":{"dev":"node --version"}}"#,
+            )],
+        );
+        h.runner.outcomes(&[false, true]);
+
+        let s = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "issue_id": format!("BACKEND-{mode}"),
+                    "project_id": "api-only",
+                    "repo_path": repo.to_string_lossy(),
+                    "test_command": ["cargo", "test"],
+                    "visual_verify": mode,
+                }),
+                "local:test",
+            )
+            .unwrap();
+        let id = s["workflow_id"].as_str().unwrap().to_owned();
+        let st = status(&wf, &id);
+        let vv = &st["outputs"]["visual_verify"];
+        assert_eq!(vv["skipped"], true, "mode={mode}: {vv}");
+        assert_eq!(vv["skip_reason"], expected_skip, "mode={mode}: {vv}");
+        assert_eq!(vv["blocks_completion"], false, "mode={mode}: {vv}");
+    }
 }

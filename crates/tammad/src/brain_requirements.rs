@@ -269,6 +269,7 @@ pub(crate) fn decision(d: Decision) -> ReqDecision {
         Decision::Execute(step) => ReqDecision::Execute {
             stage_id: step.stage_id.clone(),
             step_seq: step.step_seq,
+            brain_role: Some(step.role.as_str().to_owned()),
         },
         Decision::AwaitHuman(a) => ReqDecision::Await(wait(&a)),
         Decision::Complete(s) => ReqDecision::Complete {
@@ -350,6 +351,7 @@ impl RequirementsBackend for BrainRequirements {
             decision: ReqDecision::Execute {
                 stage_id: started.directive.stage_id.clone(),
                 step_seq: started.directive.step_seq,
+                brain_role: Some(started.directive.role.as_str().to_owned()),
             },
             remote_run_id: Some(started.run_id),
         })

@@ -2116,8 +2116,22 @@ pub(crate) fn record_override(
     Ok(entry)
 }
 
+/// True when the not-done card specifically held back *verification* commands (`tests_on_head` /
+/// `lint`) awaiting confirmation (as opposed to only a deploy/run command alongside an independent
+/// failure). Legacy bookmarks without `verification_needs_confirmation` fall back to
+/// `needs_command_confirmation`.
+fn verification_command_needs_confirmation(request: &Value) -> bool {
+    match request
+        .get("verification_needs_confirmation")
+        .and_then(Value::as_bool)
+    {
+        Some(flag) => flag,
+        None => needs_command_confirmation(request),
+    }
+}
+
 /// Check ids from earlier not-done questions of `workflow_id` where a person already sent
-/// work back (`request_revision` or `check_again`, excluding confirmation-only cards).
+/// work back (`request_revision` or `check_again`, excluding verification-confirmation-only cards).
 /// Persists across generation bumps so `premerge_gate` never runs a second automatic fix round
 /// for checks the person already sent back.
 pub(crate) fn person_sent_back_checks(
@@ -2144,7 +2158,9 @@ pub(crate) fn person_sent_back_checks(
             continue;
         }
         let request: Value = serde_json::from_str(&req_raw).unwrap_or(Value::Null);
-        if needs_command_confirmation(&request) || request["confirm_completion"] == true {
+        if verification_command_needs_confirmation(&request)
+            || request["confirm_completion"] == true
+        {
             continue;
         }
         let response: Value = serde_json::from_str(&resp_raw).unwrap_or(Value::Null);
@@ -2792,8 +2808,12 @@ fn failed_the_same_before(tx: &Connection, workflow_id: &str, failed: &[String])
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(requests.iter().any(|raw| {
         let request: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
-        // A card that only asked to confirm commands or completion was no failed retry.
-        if needs_command_confirmation(&request) || request["confirm_completion"] == true {
+        // A card that held back verification commands for confirmation or only asked to confirm
+        // completion was no failed retry. A deploy-only confirmation alongside independent
+        // failures (`verification_needs_confirmation: false`) still counts as a real failed check.
+        if verification_command_needs_confirmation(&request)
+            || request["confirm_completion"] == true
+        {
             return false;
         }
         let mut had: Vec<String> = request["failed_checks"]
@@ -2849,6 +2869,9 @@ pub(crate) fn hold_advised(
         .filter_map(|c| serde_json::from_value::<Vec<String>>(c.clone()).ok())
         .map(|argv| argv_digest(&argv))
         .collect();
+    let verification_needs_confirmation = local["verification_needs_confirmation"]
+        .as_bool()
+        .unwrap_or(false);
     let criteria_missing = local["criteria_missing"].clone();
     let attempt: i64 = tx.query_row(
         "SELECT COUNT(*) FROM bookmarks WHERE workflow_id = ?1 AND gate = ?2 AND subject_id = ?3",
@@ -2895,6 +2918,7 @@ pub(crate) fn hold_advised(
         "failed_checks": failed,
         "revision": revision,
         "needs_confirmation": needs_confirmation,
+        "verification_needs_confirmation": verification_needs_confirmation,
         "criteria_missing": criteria_missing,
         "counts": evidence["counts"],
         "repair_stalled": repair_stalled,
@@ -6502,6 +6526,86 @@ mod tests {
         assert_eq!(
             premerge_repair_note(&json!({"passed": false, "failed_checks": []}), &evidence),
             None
+        );
+    }
+
+    #[test]
+    fn person_sent_back_and_failed_same_before_use_verification_needs_confirmation_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        let insert_bm = |id: &str, wf_id: &str, request: Value| {
+            conn.execute(
+                "INSERT INTO bookmarks (bookmark_id, workflow_id, generation, gate, subject_id,
+                    subject_revision, attempt, request, response_schema, opened_at, closed_at,
+                    consumed_by, response)
+                 VALUES (?1, ?2, 0, ?3, ?4, 'check', 1, ?5, 'not-done/v1',
+                    '2026-01-01', '2026-01-02', 'local-uid:501', ?6)",
+                params![
+                    id,
+                    wf_id,
+                    GATE,
+                    NOT_DONE,
+                    request.to_string(),
+                    json!({"decision": "request_revision"}).to_string(),
+                ],
+            )
+            .unwrap();
+        };
+
+        // Case 1: Deploy-only confirmation alongside an independent failure (`verification_needs_confirmation: false`):
+        // MUST count as a real failed check in both `person_sent_back_checks` and `failed_the_same_before`.
+        insert_bm(
+            "bm-deploy-only",
+            "wf-deploy",
+            json!({
+                "kind": NOT_DONE,
+                "failed_checks": ["acceptance", "run_command"],
+                "needs_confirmation": ["digest-deploy"],
+                "verification_needs_confirmation": false,
+                "confirm_completion": false,
+            }),
+        );
+        let sent_back = person_sent_back_checks(&conn, "wf-deploy").unwrap();
+        assert!(
+            sent_back.contains("acceptance"),
+            "deploy-only confirmation must not hide person-sent-back acceptance failure: {sent_back:?}"
+        );
+        assert!(
+            failed_the_same_before(
+                &conn,
+                "wf-deploy",
+                &["acceptance".into(), "run_command".into()]
+            )
+            .unwrap(),
+            "deploy-only confirmation must not hide repeated identical failure"
+        );
+
+        // Case 2: Verification commands themselves withheld (`verification_needs_confirmation: true`):
+        // MUST be skipped by both `person_sent_back_checks` and `failed_the_same_before`.
+        insert_bm(
+            "bm-verify-confirm",
+            "wf-verify",
+            json!({
+                "kind": NOT_DONE,
+                "failed_checks": ["tests_on_head", "acceptance"],
+                "needs_confirmation": ["digest-test"],
+                "verification_needs_confirmation": true,
+                "confirm_completion": false,
+            }),
+        );
+        let sent_back_v = person_sent_back_checks(&conn, "wf-verify").unwrap();
+        assert!(
+            sent_back_v.is_empty(),
+            "withheld verification confirmation card must be skipped: {sent_back_v:?}"
+        );
+        assert!(
+            !failed_the_same_before(
+                &conn,
+                "wf-verify",
+                &["tests_on_head".into(), "acceptance".into()]
+            )
+            .unwrap(),
+            "withheld verification confirmation card must not count as repeated failure"
         );
     }
 }

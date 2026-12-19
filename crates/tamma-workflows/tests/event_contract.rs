@@ -676,7 +676,25 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
     // The brief and approved requirements. Only the original head lacks details.
-    for done in [false, true, true] {
+    // On the fixed head (idx == 1), push two collapsed 1-group all-true slips before the valid
+    // 2-group reply: the opportunistic review read (fail_closed = false) returns None on the first
+    // slip, then the synchronous pre-merge gate (fail_closed = true) sees the second slip, retries
+    // once (emitting WORKFLOW.COMPLETION.FORMAT_RETRIED), and succeeds on the 2-group reply.
+    for (idx, done) in [false, true, true].into_iter().enumerate() {
+        if idx == 1 {
+            for _ in 0..2 {
+                h.chat.push(ChatReply {
+                    text: json!({"sources": [
+                        [{"text": "CANARY_RAW_COMPLETION_SLIP", "done": true}]
+                    ]})
+                    .to_string(),
+                    models: Default::default(),
+                    tool_calls: Vec::new(),
+                    provider_instance_id: None,
+                    output_tokens: 8,
+                });
+            }
+        }
         h.chat.push(ChatReply {
             text: json!({"sources": [
                 [{"text": "Report details", "done": done}],
@@ -1009,6 +1027,29 @@ fn every_emitted_event_appends_to_a_real_store() {
         "{m}"
     );
     assert!(!m.to_string().contains("ready: yes"), "{m}");
+    let fr = first(tamma_workflows::completion::FORMAT_RETRY_EVENT);
+    let fr_keys: BTreeSet<_> = fr.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(
+        fr_keys,
+        BTreeSet::from([
+            "workflow_id",
+            "status",
+            "project_id",
+            "generation",
+            "stage",
+            "attempt",
+            "category",
+            "expected_sources",
+            "got_sources",
+        ]),
+        "{fr}"
+    );
+    assert_eq!(fr["attempt"], 2);
+    assert_eq!(fr["category"], "source_count_mismatch");
+    assert!(
+        !fr.to_string().contains("CANARY_RAW_COMPLETION_SLIP"),
+        "{fr}"
+    );
     let l = first("LAWH.DECISION.LOCKED");
     assert!(l["decisionId"].is_string() && l["optionId"].is_string());
 

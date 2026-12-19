@@ -731,6 +731,16 @@ pub enum DaemonOp {
         value: u8,
         surface: Option<String>,
     },
+    /// Active per-account action level overrides.
+    GovernanceActionOverrideList,
+    /// Set or clear a per-account action level override (Desktop only; tammad refuses agents).
+    GovernanceActionOverrideSet {
+        action_id: String,
+        #[serde(default)]
+        level: Option<u8>,
+        #[serde(default)]
+        acknowledged: Option<String>,
+    },
     /// The secret scan's hosts for a project (H6): approved hosts and the caller-info warn and
     /// block lists. Desktop only (tammad refuses agents and the CLI).
     GovernanceHostsList {
@@ -3355,6 +3365,32 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("value".into(), json!(value));
             put(&mut m, "surface", opt_id("surface", surface)?);
             "governance.dial.set"
+        }
+        DaemonOp::GovernanceActionOverrideList => "governance.action_override.list",
+        DaemonOp::GovernanceActionOverrideSet {
+            action_id,
+            level,
+            acknowledged,
+        } => {
+            m.insert("action_id".into(), json!(id("action_id", action_id)?));
+            if let Some(lvl) = level {
+                if !(1..=101).contains(lvl) {
+                    return Err(bad("level must be between 1 and 101"));
+                }
+                m.insert("level".into(), json!(lvl));
+            } else {
+                m.insert("level".into(), Value::Null);
+            }
+            if let Some(ack) = acknowledged {
+                let trimmed = ack.trim();
+                if !trimmed.is_empty() {
+                    if trimmed.len() > 64 {
+                        return Err(bad("acknowledged token too long"));
+                    }
+                    m.insert("acknowledged".into(), json!(trimmed));
+                }
+            }
+            "governance.action_override.set"
         }
         DaemonOp::GovernanceTutorialStatus => "governance.tutorial.status",
         DaemonOp::GovernanceTutorialLevels => "governance.tutorial.levels",

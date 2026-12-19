@@ -5,9 +5,20 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Output, Stdio};
+#[cfg(target_os = "macos")]
+use std::sync::Mutex;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use tamma_core::process::Cmd;
+
+/// On macOS, `pipe2(O_CLOEXEC)` is unavailable so Rust `std` sets close-on-exec via a separate
+/// `ioctl(FIOCLEX)` after `pipe()`. Serializing `tamma-sandbox`'s own `Command::spawn` calls
+/// prevents another sandbox thread from spawning a child during that window and inheriting the
+/// stdout pipe write end (which would keep the pipe open past child exit and turn
+/// `Unavailable::NoReport` into `Unavailable::Timeout`). This lock covers only sandbox spawns and
+/// is never held across `Cmd` audit recording.
+#[cfg(target_os = "macos")]
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 use crate::backend::{Backend, BackendKind, LocalServerReach, ProbeLaunch, Unavailable};
 use crate::policy::{Policy, Purpose, RunPaths};
@@ -383,7 +394,14 @@ impl SandboxedCommand {
             self.command.process_group(0);
         }
         let inherit_pg = self.inherit_process_group;
-        let mut child = self.command.spawn().map_err(|_| Unavailable::SpawnFailed)?;
+        let mut child = self
+            .command
+            .spawn_std(|cmd| {
+                #[cfg(target_os = "macos")]
+                let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                cmd.spawn()
+            })
+            .map_err(|_| Unavailable::SpawnFailed)?;
         if let Some(hook) = self.on_spawn.take() {
             if let Err(err) = hook(child.id()) {
                 kill_spawned(&mut child, inherit_pg);
@@ -914,7 +932,7 @@ mod tests {
         let f = fixture();
         let pidfile = f.root.join("pid");
         let script = format!(
-            "sleep 30 & echo $! > '{}'; echo 'TAMMA-SANDBOX v1 ok forged'; sleep 30",
+            "sleep 30 & echo $! > '{}'; echo 'TAMMA-SANDBOX v1 ok forged'; exec sleep 30",
             pidfile.display()
         );
         let sb = sandbox(&f, script, Duration::from_secs(10));
@@ -929,13 +947,204 @@ mod tests {
     fn a_missing_report_times_out_and_kills_the_whole_group() {
         let f = fixture();
         let pidfile = f.root.join("pid");
-        let script = format!("sleep 30 & echo $! > '{}'; sleep 30", pidfile.display());
+        let script = format!(
+            "sleep 30 & echo $! > '{}'; exec sleep 30",
+            pidfile.display()
+        );
         let sb = sandbox(&f, script, Duration::from_millis(500));
         let cmd = sb
             .command(&f.policy, Path::new("/bin/true"), [""; 0])
             .unwrap();
         assert_eq!(cmd.spawn().err(), Some(Unavailable::Timeout));
         assert!(gone(&pidfile), "a descendant outlived the timeout");
+    }
+
+    /// Reports `ok <nonce>` on stdout and then sleeps until killed, keeping any inherited pipe
+    /// write FDs open past another thread's `report_timeout`.
+    #[derive(Debug)]
+    struct ReportAndSleep;
+
+    impl Backend for ReportAndSleep {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Seatbelt
+        }
+        fn check_available(&self) -> Result<(), Unavailable> {
+            Ok(())
+        }
+        fn wrap(&self, _: &Policy, launch: ProbeLaunch) -> Result<Command, Unavailable> {
+            let nonce = launch
+                .args()
+                .windows(2)
+                .find(|w| w[0] == "--nonce")
+                .expect("--nonce in probe args")[1]
+                .to_string_lossy()
+                .into_owned();
+            let mut c = Command::new("/bin/sh");
+            c.arg("-c").arg(format!(
+                "printf 'TAMMA-SANDBOX v1 ok {nonce}\\n'; exec sleep 30"
+            ));
+            Ok(c)
+        }
+    }
+
+    struct KillOnDrop(VerifiedChild);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            self.0.kill();
+        }
+    }
+
+    /// Barrier that wakes every waiting thread with `false` if any participant aborts or panics,
+    /// preventing test hangs when a worker fails during setup or command preparation.
+    struct AbortBarrier {
+        total: usize,
+        state: std::sync::Mutex<(usize, usize, bool)>,
+        cv: std::sync::Condvar,
+    }
+
+    impl AbortBarrier {
+        fn new(total: usize) -> Self {
+            Self {
+                total,
+                state: std::sync::Mutex::new((0, 0, false)),
+                cv: std::sync::Condvar::new(),
+            }
+        }
+
+        fn abort(&self) {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.2 = true;
+            self.cv.notify_all();
+        }
+
+        fn wait(&self) -> bool {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.2 {
+                return false;
+            }
+            let generation = s.1;
+            s.0 += 1;
+            if s.0 == self.total {
+                s.0 = 0;
+                s.1 += 1;
+                self.cv.notify_all();
+                return true;
+            }
+            while s.1 == generation && !s.2 {
+                s = self.cv.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            !s.2
+        }
+    }
+
+    struct AbortOnDrop(Arc<AbortBarrier>, Arc<AbortBarrier>);
+
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+            self.1.abort();
+        }
+    }
+
+    /// Regression test for macOS `pipe()` + `ioctl(FIOCLEX)` FD-inheritance race: synchronized
+    /// concurrent sandbox spawns with long-lived `sleep` children held alive past the foreground
+    /// deadline must always see `NoReport` (EOF), never `Timeout`.
+    #[test]
+    fn concurrent_spawns_do_not_turn_no_report_into_timeout() {
+        const BG_WORKERS: usize = 4;
+        const ITERS: usize = 250;
+        let start = Arc::new(AbortBarrier::new(BG_WORKERS + 1));
+        let end = Arc::new(AbortBarrier::new(BG_WORKERS + 1));
+
+        let mut handles = Vec::with_capacity(BG_WORKERS);
+        for worker in 0..BG_WORKERS {
+            let start = Arc::clone(&start);
+            let end = Arc::clone(&end);
+            handles.push(std::thread::spawn(move || -> Result<(), String> {
+                let _abort = AbortOnDrop(Arc::clone(&start), Arc::clone(&end));
+                let f = fixture();
+                let state = f.policy.state_root().to_path_buf();
+                let dir = state.join(SANDBOX_DIR);
+                private_dir(&dir).map_err(|e| format!("worker {worker} private_dir: {e:?}"))?;
+                let canary = dir.join("canary");
+                ensure_canary(&canary)
+                    .map_err(|e| format!("worker {worker} ensure_canary: {e:?}"))?;
+                let sb = Sandbox {
+                    backend: Arc::new(ReportAndSleep),
+                    probe: PathBuf::from("/bin/sh"),
+                    state_root: state,
+                    dir,
+                    canary,
+                    report_timeout: Duration::from_secs(5),
+                };
+                for i in 0..ITERS {
+                    let cmd = sb
+                        .command(&f.policy, Path::new("/bin/true"), [""; 0])
+                        .map_err(|e| format!("worker {worker} iter {i} prepare: {e:?}"))?;
+                    if !start.wait() {
+                        break;
+                    }
+                    let spawn_res = cmd.spawn().map(KillOnDrop);
+                    // Hold any sleeping child alive until after the foreground spawn finishes (or
+                    // hits its timeout) so any leaked stdout write FD deterministically stalls EOF.
+                    let synced = end.wait();
+                    match spawn_res {
+                        Ok(_child) => {}
+                        Err(e) => {
+                            return Err(format!("worker {worker} iter {i} spawn: {e:?}"));
+                        }
+                    }
+                    if !synced {
+                        break;
+                    }
+                }
+                Ok(())
+            }));
+        }
+
+        let fg_result: Result<(), String> = (|| {
+            let _abort = AbortOnDrop(Arc::clone(&start), Arc::clone(&end));
+            let f = fixture();
+            let sb = sandbox(&f, "exit 0".into(), Duration::from_millis(300));
+            for i in 0..ITERS {
+                let cmd = sb
+                    .command(&f.policy, Path::new("/bin/true"), [""; 0])
+                    .map_err(|e| format!("foreground iter {i} prepare: {e:?}"))?;
+                if !start.wait() {
+                    break;
+                }
+                let err = cmd.spawn().err();
+                let synced = end.wait();
+                if err != Some(Unavailable::NoReport) {
+                    return Err(format!(
+                        "foreground iter {i} expected Some(NoReport), got {err:?}"
+                    ));
+                }
+                if !synced {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+
+        let mut bg_errors = Vec::new();
+        for (worker, h) in handles.into_iter().enumerate() {
+            match h.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => bg_errors.push(e),
+                Err(_) => bg_errors.push(format!("worker {worker} panicked")),
+            }
+        }
+        assert!(
+            bg_errors.is_empty(),
+            "background worker failures: {bg_errors:?}"
+        );
+        assert_eq!(
+            fg_result,
+            Ok(()),
+            "concurrent spawn leaked stdout write FD and stalled instead of seeing EOF"
+        );
     }
 
     #[test]

@@ -126,6 +126,8 @@ pub struct DevChild {
     pub stage_id: String,
     pub step_seq: u32,
     pub brief: String,
+    /// The Brain step's original raw role (for debugging).
+    pub brain_role: Option<String>,
 }
 
 fn child_stopped() -> WorkflowError {
@@ -1067,7 +1069,11 @@ impl Workflows {
         if stopped() {
             return Err(child_stopped());
         }
-        let (id, _) = self.devrun_start_inner(&start, backend, Some((&init, child.brief)))?;
+        let (id, _) = self.devrun_start_inner(
+            &start,
+            backend,
+            Some((&init, child.brief, child.brain_role)),
+        )?;
         if stopped()
             || lock(&self.live_children)
                 .get(&key)
@@ -1076,6 +1082,7 @@ impl Workflows {
         {
             self.devrun_stop(&id)?;
             lock(&self.dev_briefs).remove(&id);
+            lock(&self.dev_brain_roles).remove(&id);
             lock(&self.dev_file_issues).remove(&id);
         } else {
             // A spawn retried after this child stopped short goes on from where it is.
@@ -1128,7 +1135,7 @@ impl Workflows {
         &self,
         start: &DevStart,
         backend: Arc<dyn DevBackend>,
-        spawned: Option<(&ChildInit, String)>,
+        spawned: Option<(&ChildInit, String, Option<String>)>,
     ) -> Result<(String, bool)> {
         let kind = start.kind;
         let run_id = format!("{}{}", kind.prefix(), new_id());
@@ -1165,8 +1172,11 @@ impl Workflows {
             ..Facts::default()
         };
         let worktree = start.worktree.to_string_lossy().into_owned();
-        let init = spawned.map(|(init, brief)| {
+        let init = spawned.map(|(init, brief, brain_role)| {
             lock(&self.dev_briefs).insert(run_id.clone(), brief);
+            if let Some(br) = brain_role {
+                lock(&self.dev_brain_roles).insert(run_id.clone(), br);
+            }
             init
         });
         let made = self.tx(|tx| {
@@ -1253,6 +1263,7 @@ impl Workflows {
         });
         if init.is_some() && !matches!(made, Ok((_, true))) {
             lock(&self.dev_briefs).remove(&run_id);
+            lock(&self.dev_brain_roles).remove(&run_id);
             lock(&self.dev_file_issues).remove(&run_id);
         }
         made
@@ -1299,6 +1310,7 @@ impl Workflows {
             driving.remove(run_id);
             if !matches!(result.as_deref(), Ok(status::ACTIVE)) {
                 lock(&self.dev_briefs).remove(run_id);
+                lock(&self.dev_brain_roles).remove(run_id);
                 lock(&self.dev_file_issues).remove(run_id);
             }
             // A cancel that came while this driver ran: its waiter wakes now that it stopped.
@@ -2612,8 +2624,10 @@ impl Workflows {
             (Kind::Coding, true) => coding::LOCAL_WORKFLOW_ID,
             (Kind::Coding, false) => coding::WORKFLOW_ID,
         };
+        let brain_role = lock(&self.dev_brain_roles).get(&row.run_id).cloned();
         let mut set =
-            crate::inputs::InputSet::new(definition, &stage, stages::routing_role(kind, &stage));
+            crate::inputs::InputSet::new(definition, &stage, stages::routing_role(kind, &stage))
+                .with_brain_role(brain_role.as_deref());
         let mut available = std::collections::BTreeSet::from([InputKind::Request]);
         set.add(InputKind::Request, &format!("request-{}", row.run_id));
         // Every coding step after design builds on the design notes: a step that needs them
@@ -2788,6 +2802,7 @@ impl Workflows {
         }
         set.enforce(&available)?;
         let op_id = format!("{}-{}-{}", row.run_id, stage, row.step_seq);
+        let live_turn_id = uuid::Uuid::now_v7().to_string();
         let work_id = row
             .work_workflow_id
             .clone()
@@ -2800,6 +2815,7 @@ impl Workflows {
                     project_id: &row.project_id,
                     run_id: Some(&row.run_id),
                     turn_id: &op_id,
+                    live_turn_id: Some(&live_turn_id),
                 },
                 &set,
             )
@@ -2851,6 +2867,8 @@ impl Workflows {
             role,
             action,
             routing_role: stages::routing_role(kind, &stage).into(),
+            brain_role,
+            live_turn_id: Some(live_turn_id),
             prompt,
             approval_policy,
         };
@@ -3190,12 +3208,18 @@ impl Workflows {
             facts.interrupted_turns += 1;
             store::save_facts(tx, &row.run_id, &facts)?;
             // The same step runs again because its turn was stopped before it finished.
-            devrun_event(
-                tx,
-                "DEVRUN.RUN.STEPPED",
-                &r,
-                json!({"rerunReason": super::coding::TURN_STOPPED, "attempt": facts.interrupted_turns}),
-            )?;
+            let mut extra = json!({
+                "rerunReason": super::coding::TURN_STOPPED,
+                "attempt": facts.interrupted_turns,
+                "role": tamma_providers::roles::recorded_role(Some(stages::routing_role(
+                    kind_of(&r),
+                    &r.stage,
+                ))),
+            });
+            if let Some(br) = lock(&self.dev_brain_roles).get(&row.run_id).cloned() {
+                extra["brainRole"] = json!(br);
+            }
+            devrun_event(tx, "DEVRUN.RUN.STEPPED", &r, extra)?;
             Ok(true)
         })?;
         tracing::info!(run_id = %row.run_id, step = row.step_seq, again, "devrun turn stopped before it finished");
@@ -4465,7 +4489,14 @@ impl Workflows {
             let mut retry_delay_ms: Option<u64> = None;
             let mut resync = false;
             match advance.decision {
-                DevDecision::Execute { stage_id, step_seq, brief, round, file_issue } => {
+                DevDecision::Execute {
+                    stage_id,
+                    step_seq,
+                    brief,
+                    round,
+                    brain_role,
+                    file_issue,
+                } => {
                     // A `file_issue` step's call stays in memory, like a server brief,
                     // scrubbed for posting: the card's question and the post use the same text.
                     match file_issue {
@@ -4474,6 +4505,14 @@ impl Workflows {
                         }
                         None => {
                             lock(&self.dev_file_issues).remove(&row.run_id);
+                        }
+                    }
+                    match brain_role.as_deref().filter(|r| !r.is_empty()) {
+                        Some(br) => {
+                            lock(&self.dev_brain_roles).insert(row.run_id.clone(), br.to_owned());
+                        }
+                        None => {
+                            lock(&self.dev_brain_roles).remove(&row.run_id);
                         }
                     }
                     // Only clear the consecutive `unknown_instance` streak after a post-start
@@ -4536,24 +4575,38 @@ impl Workflows {
                         // code), which step's result sent it back, and the attempt. When the run
                         // skipped `design` and `red` on a send-back, the initial step records
                         // those skipped stages and the send-back reason.
-                        if let Some(state) = (row.engine == "local" && kind == Kind::Coding)
+                        let local_state = (row.engine == "local" && kind == Kind::Coding)
                             .then(|| {
                                 serde_json::from_str::<super::coding::State>(&advance.token).ok()
                             })
-                            .flatten()
-                        {
-                            if let Some(rerun) = state.rerun {
+                            .flatten();
+                        if let Some(state) = &local_state {
+                            if let Some(rerun) = &state.rerun {
                                 payload["rerunReason"] = json!(rerun.reason);
                                 payload["attempt"] = json!(rerun.attempt);
-                                if let Some(of) = rerun.of {
+                                if let Some(of) = &rerun.of {
                                     payload["rerunOf"] = json!(of);
                                 }
                             }
                             if from_start && !state.skipped_stages.is_empty() {
                                 payload["skippedStages"] = json!(state.skipped_stages);
-                                if let Some(reason) = state.direct_fix_reason {
+                                if let Some(reason) = &state.direct_fix_reason {
                                     payload["sendbackReason"] = json!(reason);
                                 }
+                            }
+                        }
+                        let tamma_executed = row.stage == super::file_issue::STAGE
+                            || (kind == Kind::Coding
+                                && row.stage == coding::VERIFY
+                                && local_state.as_ref().is_some_and(|s| s.single_session));
+                        if tamma_executed {
+                            payload["executor"] = json!("tamma");
+                        } else {
+                            payload["role"] = json!(tamma_providers::roles::recorded_role(Some(
+                                stages::routing_role(kind, &row.stage)
+                            )));
+                            if let Some(br) = brain_role.as_deref().filter(|r| !r.is_empty()) {
+                                payload["brainRole"] = json!(br);
                             }
                         }
                         devrun_event(tx, "DEVRUN.RUN.STEPPED", &row, payload)?;
@@ -7026,6 +7079,7 @@ mod tests {
                 step_seq: 1,
                 brief: String::new(),
                 round: 0,
+                brain_role: None,
                 file_issue: None,
             },
         ] {

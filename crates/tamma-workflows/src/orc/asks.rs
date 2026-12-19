@@ -483,6 +483,20 @@ impl Workflows {
             }
             Target::Requirements(run_id, wait_id) => {
                 let choice = choice.ok_or_else(|| WorkflowError::invalid("choice is required"))?;
+                // Requirements ask-stage questions are gated by `orc.resolve.ambiguity`
+                // (never applies to devrun waits or escalations). Check here as well as
+                // inside `requirements_answer` so a stale hold cannot be answered by the
+                // Orchestrator when the policy keeps it for the person.
+                self.read(|c| {
+                    let row = crate::requirements::store::load(c, &run_id)?;
+                    if row.stage == crate::requirements::policy::ASK
+                        && (choice == crate::requirements::policy::CHOICE_ANSWER
+                            || choice == crate::requirements::policy::CHOICE_PROCEED)
+                    {
+                        person_only(c, crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY)?;
+                    }
+                    Ok(())
+                })?;
                 let v = self.requirements_answer_by(&run_id, &wait_id, &choice, args, note, BY)?;
                 Ok(json!({"answered": REQUIREMENTS, "run_id": run_id, "answered_by": BY, "run": v}))
             }

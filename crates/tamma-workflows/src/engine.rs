@@ -346,14 +346,18 @@ impl StageDef {
         }
     }
 
-    pub(crate) fn agent(&self) -> &str {
+    pub(crate) fn agent(&self) -> String {
         match self {
-            StageDef::Cloud { .. } => "Tamma AI",
-            StageDef::Lifecycle { spec, .. } => &spec.role,
-            StageDef::Implement { .. } => "implementer",
-            StageDef::VisualVerify { role, .. } => role,
-            StageDef::Effect { .. } => "forge",
-            StageDef::Local { .. } => "Tamma",
+            StageDef::Cloud { .. } => "Tamma AI".into(),
+            StageDef::Lifecycle { spec, .. } => {
+                tamma_providers::roles::recorded_role(Some(&spec.role))
+            }
+            StageDef::Implement { .. } => {
+                tamma_providers::roles::recorded_role(Some("implementer"))
+            }
+            StageDef::VisualVerify { .. } => crate::visual_verify::VISUAL_VERIFY_EXECUTOR.into(),
+            StageDef::Effect { .. } => "forge".into(),
+            StageDef::Local { .. } => "Tamma".into(),
         }
     }
 }
@@ -403,11 +407,7 @@ impl WorkflowDefinition {
                     add("implementer", &mut roles);
                     add("debugger", &mut roles);
                 }
-                StageDef::VisualVerify { role, .. } => {
-                    if !roles.contains(&role.as_str()) {
-                        roles.push(role);
-                    }
-                }
+                StageDef::VisualVerify { .. } => {}
                 // Tamma AI dispatches its steps back to this computer's accounts, as any of
                 // these roles.
                 StageDef::Cloud { .. } => {
@@ -576,7 +576,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             K::Review,
             "reviewer",
             "review-diff",
-            "Review the exact implementation diff against the plan and test spec. The diff, plan, test spec, and visual check summary are already supplied — only read repository files when surrounding context not in the diff is genuinely needed, and focus findings on real bugs, regressions, or missing requirements. When verdict is request_changes, every entry in issues must include severity (blocking | major | minor | nit).",
+            "Review the exact implementation diff against the plan and test spec. The diff, plan, test spec, and visual check summary are already supplied — only read repository files when surrounding context not in the diff is genuinely needed, and focus findings on real bugs, regressions, or missing requirements. When the diff input lists changed UI files, inspect each of them and trace each asked user flow end to end: event listeners, select/input option values, dependent-control resets (e.g. changing room/date/category after picking a value), request payload, server handling, and post-action UI reload; do NOT treat static string/regex tests over HTML/JS source as proof that interactive flows or design checks work, and treat any broken primary user flow as a blocking finding. When verdict is request_changes, every entry in issues must include severity (blocking | major | minor | nit).",
             &["plan", "test_spec"],
             0,
         ),
@@ -1938,6 +1938,9 @@ fn sub_thread_waiting_on(
         "status": status,
         "workflowId": wf.workflow_id,
     });
+    if matches!(stage, StageDef::VisualVerify { .. }) {
+        payload["executor"] = json!(crate::visual_verify::VISUAL_VERIFY_EXECUTOR);
+    }
     if let Some(on) = waiting_on {
         payload["waitingOn"] = json!(on);
     }
@@ -2147,7 +2150,7 @@ fn stage_started(conn: &Connection, wf: &WorkflowRow, stage: &StageDef) -> Resul
     let mut payload =
         json!({"stage_id": stage.id(), "stage_index": wf.stage_index, "actor": actor});
     if let Some(role) = role {
-        payload["role"] = json!(role);
+        payload["role"] = json!(tamma_providers::roles::recorded_role(Some(role)));
     }
     if attempt > 1 {
         payload["attempt"] = json!(attempt);
@@ -2824,7 +2827,7 @@ impl Workflows {
                     } else {
                         "pending"
                     };
-                    json!({
+                    let mut entry = json!({
                         "stage_id": s.id(),
                         "kind": match s {
                             StageDef::Cloud { .. } => "cloud",
@@ -2834,12 +2837,17 @@ impl Workflows {
                             StageDef::Effect { .. } => "effect",
                             StageDef::Local { .. } => "local",
                         },
-                        "role": s.agent(),
                         "action_key": s.action_key(),
                         "state": state,
                         "failure": if state == "error" { wf.escalation.as_ref() } else { None },
                         "document_id": wf.accepted.get(s.id()),
-                    })
+                    });
+                    if matches!(s, StageDef::VisualVerify { .. }) {
+                        entry["executor"] = json!(crate::visual_verify::VISUAL_VERIFY_EXECUTOR);
+                    } else {
+                        entry["role"] = json!(s.agent());
+                    }
+                    entry
                 })
                 .collect();
             let mut stmt = c.prepare("SELECT bookmark_id FROM bookmarks WHERE workflow_id = ?1 AND closed_at IS NULL ORDER BY opened_at")?;
@@ -2972,17 +2980,22 @@ impl Workflows {
                     } else {
                         "pending"
                     };
-                    json!({
+                    let mut node = json!({
                         "thread_id": format!("{}:{}", wf.workflow_id, s.id()),
                         "kind": "stage",
                         "stage_id": s.id(),
-                        "role_id": s.agent(),
                         "title": stage_title(s.id()),
                         "work_state": stage_work_state(state),
                         "status": state,
                         "depth": 1,
                         "children": [],
-                    })
+                    });
+                    if matches!(s, StageDef::VisualVerify { .. }) {
+                        node["executor"] = json!(crate::visual_verify::VISUAL_VERIFY_EXECUTOR);
+                    } else {
+                        node["role_id"] = json!(s.agent());
+                    }
+                    node
                 })
                 .collect();
             let count = 1 + stages.len();
@@ -8471,6 +8484,7 @@ impl Workflows {
             }
             set.enforce(&available)?;
             let turn_id = format!("{}:{step}:{attempt}:{}", wf.workflow_id, wf.generation);
+            let live_turn_id = uuid::Uuid::now_v7().to_string();
             self.tx(|tx| {
                 crate::inputs::record(
                     tx,
@@ -8479,6 +8493,7 @@ impl Workflows {
                         project_id: &wf.project_id,
                         run_id: None,
                         turn_id: &turn_id,
+                        live_turn_id: Some(&live_turn_id),
                     },
                     &set,
                 )
@@ -8494,6 +8509,7 @@ impl Workflows {
                 .implementer
                 .implement(&ImplementRequest {
                     stage_id: Some(stage_id.to_owned()),
+                    live_turn_id: Some(live_turn_id),
                     context,
                     requirements: asked.approved.as_ref().map(|a| a.text()),
                     checks,
@@ -10340,38 +10356,11 @@ impl Workflows {
         }
         // A check that only a person can clear (a changed command waiting for their OK, or a
         // gate skipped behind one) is no work for an agent: it goes straight to the person.
-        let needs_person = result.local["needs_confirmation"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty());
-        let fixable = |c: &&crate::completion::Check| -> bool {
-            if c.ok || c.reason.as_deref() == Some(crate::done_gates::SKIPPED) {
-                return false;
-            }
-            match c.id.as_str() {
-                "tests_on_head" => {
-                    !(needs_person
-                        && result.local["commands"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .all(|c| c["exit_code"] == 0))
-                }
-                "run_command" => result.local["run_commands"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|r| r["state"] != "passed" && r["state"] != "needs_confirmation"),
-                // Gridcalc run 10: when every open exact-string proof is `input_also_holds`,
-                // another auto-fix round cannot satisfy mutation testing; escalate once to the
-                // person instead of looping.
-                "exact_strings" => exact_strings_is_fixable(&result.local),
-                // An unreadable pre-merge ask reply names no open items for the implementer to
-                // fix; fail closed to the person instead of spending a blind repair round.
-                "ask_completed" => !c.open.is_empty(),
-                _ => true,
-            }
-        };
-        let to_fix: Vec<&crate::completion::Check> = result.checks.iter().filter(fixable).collect();
+        let to_fix: Vec<&crate::completion::Check> = result
+            .checks
+            .iter()
+            .filter(|c| premerge_check_is_fixable(c, &result.local))
+            .collect();
         if !to_fix.is_empty()
             && self.can_fix_before_merge(wf, to_fix.iter().map(|c| c.id.as_str()))?
         {
@@ -11724,6 +11713,233 @@ mod tests {
         })));
     }
 
+    fn diff_section(path: &str, body: &str) -> String {
+        format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n+{body}\n")
+    }
+
+    /// Review of #875: a large lockfile or bundle must not push production source out of the
+    /// budget, and a file cut part-way is named as partly shown with a visible marker.
+    #[test]
+    fn prioritize_review_diff_keeps_source_ahead_of_generated_and_marks_partial_files() {
+        let big = "x".repeat(4000);
+        let diff = [
+            diff_section("package-lock.json", &big),
+            diff_section("public/app.js", "function move() {}"),
+            diff_section("public/vendor/chart.min.js", &big),
+            diff_section("src/server.js", "app.post('/move')"),
+        ]
+        .concat();
+        let (out, truncated, ui, omitted, partial) = prioritize_review_diff(&diff, 2000);
+        assert!(truncated);
+        assert!(
+            out.contains("function move()") && out.contains("app.post('/move')"),
+            "{out}"
+        );
+        assert_eq!(ui, vec!["public/app.js".to_owned()]);
+        assert_eq!(
+            omitted,
+            vec![
+                "package-lock.json".to_owned(),
+                "public/vendor/chart.min.js".to_owned()
+            ]
+        );
+        assert!(partial.is_empty());
+        assert!(out.len() <= 2000);
+
+        // A source file bigger than the space left is shown in part, marked, and named.
+        let diff = [
+            diff_section("src/a.rs", "fn a() {}"),
+            diff_section("src/b.rs", &"y".repeat(5000)),
+        ]
+        .concat();
+        let (out, _, _, omitted, partial) = prioritize_review_diff(&diff, 3000);
+        assert!(out.contains("fn a() {}"));
+        assert!(out.contains("[… rest of src/b.rs not shown …]"), "{out}");
+        assert_eq!(partial, vec!["src/b.rs".to_owned()]);
+        assert!(omitted.is_empty());
+        assert!(out.len() <= 3000);
+    }
+
+    /// A generated file that fits must not take space from a UI or source file that doesn't.
+    #[test]
+    fn prioritize_review_diff_gives_leftover_space_to_source_before_generated_files() {
+        let diff = [
+            diff_section("package-lock.json", &"l".repeat(1500)),
+            diff_section("public/app.js", &"u".repeat(4000)),
+            diff_section("src/server.js", "app.post('/move')"),
+        ]
+        .concat();
+        let (out, _, _, omitted, partial) = prioritize_review_diff(&diff, 3000);
+        assert!(out.contains("app.post('/move')"));
+        assert_eq!(partial, vec!["public/app.js".to_owned()]);
+        assert_eq!(omitted, vec!["package-lock.json".to_owned()]);
+        assert!(out.find("+uuu").unwrap() < out.find("rest of public/app.js").unwrap());
+        assert!(out.len() <= 3000);
+    }
+
+    #[test]
+    fn review_diff_paths_parse_quoted_and_odd_names_and_classify_by_role() {
+        let quoted = "diff --git \"a/test/caf\\303\\251.js\" \"b/test/caf\\303\\251.js\"\nindex 1..2\n--- \"a/test/caf\\303\\251.js\"\n+++ \"b/test/caf\\303\\251.js\"\n@@ -1 +1 @@\n+x\n";
+        assert_eq!(
+            extract_diff_section_path(quoted).as_deref(),
+            Some("test/café.js")
+        );
+        let quoted_binary =
+            "diff --git \"a/caf\\303\\251.png\" \"b/caf\\303\\251.png\"\nBinary files differ\n";
+        assert_eq!(
+            extract_diff_section_path(quoted_binary).as_deref(),
+            Some("café.png")
+        );
+        let spaced = "diff --git a/x b/y.js b/x b/y.js\nnew mode 100755\n";
+        assert_eq!(
+            extract_diff_section_path(spaced).as_deref(),
+            Some("x b/y.js")
+        );
+        let deleted = "diff --git a/src/old.rs b/src/old.rs\ndeleted file mode 100644\n--- a/src/old.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n";
+        assert_eq!(
+            extract_diff_section_path(deleted).as_deref(),
+            Some("src/old.rs")
+        );
+        let renamed = "diff --git a/src/a.rs b/src/b.rs\nsimilarity index 90%\nrename from src/a.rs\nrename to src/b.rs\n";
+        assert_eq!(
+            extract_diff_section_path(renamed).as_deref(),
+            Some("src/b.rs")
+        );
+        // Non-ASCII unquoted header with no +++/--- lines must not panic on a char boundary.
+        let mode_only = "diff --git a\u{e9} a\u{e9}\nold mode 100644\nnew mode 100755\n";
+        let _ = extract_diff_section_path(mode_only);
+        let mode_only = "diff --git a/\u{e9}.sh b/\u{e9}.sh\nold mode 100644\nnew mode 100755\n";
+        assert_eq!(
+            extract_diff_section_path(mode_only).as_deref(),
+            Some("\u{e9}.sh")
+        );
+
+        assert!(!is_ui_review_path("src/client/http.rs"));
+        assert!(!is_ui_review_path("public/logo.png"));
+        assert!(!is_ui_review_path("public/vendor/chart.min.js"));
+        assert!(is_ui_review_path("public/app.js"));
+        assert!(is_ui_review_path("src/pages/index.tsx"));
+        for test in [
+            "src/test_api.py",
+            "spec/models/user_spec.rb",
+            "crates/x/src/tests.rs",
+            "readme.md",
+        ] {
+            assert!(is_test_or_doc_review_path(test), "{test}");
+        }
+        assert!(!is_test_or_doc_review_path("prompts/reviewer.md"));
+        assert!(is_generated_review_path("cargo.lock"));
+    }
+
+    #[test]
+    fn premerge_check_is_fixable_skips_acceptance_and_exact_strings_when_tests_await_confirmation()
+    {
+        let local_waiting = json!({
+            "needs_confirmation": [["npm", "run", "lint"]],
+            "verification_needs_confirmation": true,
+            "commands": [],
+        });
+        let tests_check = crate::completion::Check::new(
+            crate::done_gates::DoneGate::TestsOnHead,
+            Err("A test or lint script was changed by this change; confirm it before its result counts.".into()),
+        );
+        let acceptance_check = crate::completion::Check::new(
+            crate::done_gates::DoneGate::Acceptance,
+            Err("No passing test or recorded manual check for AC-1.".into()),
+        )
+        .with_open(vec!["AC-1".into()]);
+        let exact_check = crate::completion::Check::new(
+            crate::done_gates::DoneGate::ExactStrings,
+            Err("The asked exact strings could not be checked: the change's tests did not run here.".into()),
+        );
+        assert!(!premerge_check_is_fixable(&tests_check, &local_waiting));
+        assert!(!premerge_check_is_fixable(
+            &acceptance_check,
+            &local_waiting
+        ));
+        assert!(!premerge_check_is_fixable(&exact_check, &local_waiting));
+
+        // When no confirmation is pending, failing acceptance IS fixable by the developer.
+        let local_no_confirm = json!({
+            "needs_confirmation": [],
+            "verification_needs_confirmation": false,
+            "commands": [{"exit_code": 0}],
+        });
+        assert!(premerge_check_is_fixable(
+            &acceptance_check,
+            &local_no_confirm
+        ));
+    }
+
+    #[test]
+    fn premerge_check_is_fixable_repairs_independent_failures_alongside_pending_deploy_confirmation(
+    ) {
+        // Tests ran and passed, while a deploy run-command awaits person confirmation.
+        // `needs_confirmation` is non-empty, but `verification_needs_confirmation` is false.
+        let local_deploy_pending = json!({
+            "needs_confirmation": [["npm", "run", "deploy:local"]],
+            "verification_needs_confirmation": false,
+            "commands": [{"command": ["npm", "test"], "exit_code": 0}],
+            "run_commands": [
+                {"script": "deploy:local", "command": ["npm", "run", "deploy:local"], "state": "needs_confirmation"}
+            ],
+            "exact_proofs": [{"verdict": "not_caught"}],
+        });
+        let acceptance_check = crate::completion::Check::new(
+            crate::done_gates::DoneGate::Acceptance,
+            Err("No passing test or recorded manual check for AC-2.".into()),
+        )
+        .with_open(vec!["AC-2".into()]);
+        let exact_check = crate::completion::Check::new(
+            crate::done_gates::DoneGate::ExactStrings,
+            Err("Exact string 'ready: yes' was not proven by tests.".into()),
+        );
+        let ask_check = crate::completion::Check::new(
+            crate::done_gates::DoneGate::AskCompleted,
+            Err("Still requested: show warning banner.".into()),
+        )
+        .with_open(vec!["show warning banner".into()]);
+        let run_cmd_check = crate::completion::Check::new(
+            crate::done_gates::DoneGate::RunCommand,
+            Err("The deploy:local command requires confirmation before it can run.".into()),
+        );
+
+        assert!(
+            premerge_check_is_fixable(&acceptance_check, &local_deploy_pending),
+            "uncovered acceptance criterion must still trigger auto-repair when only deploy awaits confirmation"
+        );
+        assert!(
+            premerge_check_is_fixable(&exact_check, &local_deploy_pending),
+            "fixable exact-string failure must still trigger auto-repair when only deploy awaits confirmation"
+        );
+        assert!(
+            premerge_check_is_fixable(&ask_check, &local_deploy_pending),
+            "open ask item must still trigger auto-repair when only deploy awaits confirmation"
+        );
+        assert!(
+            !premerge_check_is_fixable(&run_cmd_check, &local_deploy_pending),
+            "run_command itself awaiting confirmation must not trigger auto-repair"
+        );
+
+        // A failing test alongside a pending deploy confirmation is also fixable.
+        let local_tests_failed_and_deploy_pending = json!({
+            "needs_confirmation": [["npm", "run", "deploy:local"]],
+            "verification_needs_confirmation": false,
+            "commands": [{"command": ["npm", "test"], "exit_code": 1}],
+            "run_commands": [
+                {"script": "deploy:local", "command": ["npm", "run", "deploy:local"], "state": "needs_confirmation"}
+            ],
+        });
+        let tests_failed = crate::completion::Check::new(
+            crate::done_gates::DoneGate::TestsOnHead,
+            Err("Tests failed (exit code 1).".into()),
+        );
+        assert!(
+            premerge_check_is_fixable(&tests_failed, &local_tests_failed_and_deploy_pending),
+            "real test failure alongside pending deploy confirmation must trigger auto-repair"
+        );
+    }
+
     #[test]
     fn format_review_diff_input_inlines_fenced_diff_and_marks_truncation() {
         let small = " src/app.js | 2 +-\n@@ -1 +1 @@\n-old\n+new\n";
@@ -11737,6 +11953,51 @@ mod tests {
         let trunc = format_review_diff_input("base123", "head456", &big, 64);
         assert!(trunc.contains("truncated at 64 bytes"));
         assert!(trunc.contains("<tamma-diff untrusted=\"true\">"));
+
+        // Priority ordering: UI and production source files must be inlined ahead of large test
+        // files when truncating, and omitted files must be named explicitly.
+        let multi = format!(
+            " SPEC.md | 10 ++\n public/app.js | 5 ++\n test/huge.test.js | 500 ++\n\n\
+             diff --git a/SPEC.md b/SPEC.md\n--- a/SPEC.md\n+++ b/SPEC.md\n@@ -1 +1 @@\n+doc\n\
+             diff --git a/test/huge.test.js b/test/huge.test.js\n--- a/test/huge.test.js\n+++ b/test/huge.test.js\n@@ -1 +1 @@\n+{}\n\
+             diff --git a/public/app.js b/public/app.js\n--- a/public/app.js\n+++ b/public/app.js\n@@ -1 +1 @@\n+function fillMoveTimes() {{}}\n",
+            "x".repeat(400),
+        );
+        let prioritized = format_review_diff_input("base123", "head456", &multi, 320);
+        assert!(
+            prioritized.contains("function fillMoveTimes()"),
+            "UI file public/app.js must be prioritized ahead of large test files: {prioritized}"
+        );
+        assert!(
+            prioritized.contains("Changed UI files requiring end-to-end flow trace: public/app.js"),
+            "changed UI files must be called out explicitly: {prioritized}"
+        );
+        assert!(
+            prioritized.contains("Omitted files") && prioritized.contains("test/huge.test.js"),
+            "omitted test file must be listed in truncation header: {prioritized}"
+        );
+
+        // diff_review brief must require end-to-end UI flow tracing and reject static-regex proof.
+        let def = definition("adl.issue-to-pr").expect("adl definition");
+        let dr = def
+            .stages
+            .iter()
+            .find(|s| s.id() == "diff_review")
+            .expect("diff_review stage");
+        if let StageDef::Lifecycle { spec, .. } = dr {
+            assert!(
+                spec.brief.contains("trace each asked user flow end to end"),
+                "{}",
+                spec.brief
+            );
+            assert!(
+                spec.brief.contains("static string/regex tests"),
+                "{}",
+                spec.brief
+            );
+        } else {
+            panic!("expected lifecycle stage for diff_review");
+        }
 
         // Non-git / missing cwd falls back cleanly to the command hint.
         let git = tamma_git::Git::system().expect("git");
@@ -11759,11 +12020,16 @@ fn build_review_diff_input(
     base: &str,
     head: &str,
 ) -> String {
-    const DIFF_INLINE_MAX: usize = 48 * 1024;
+    const DIFF_INLINE_MAX: usize = 96 * 1024;
     if let Ok(out) = git
         .cmd(cwd)
         .args([
+            // Pin the path format the section parser expects, whatever the user's git config says.
+            "-c",
+            "core.quotePath=true",
             "diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--stat",
             "--patch",
             "--unified=3",
@@ -11785,22 +12051,355 @@ fn build_review_diff_input(
     format!("Review the exact commit {head} against base {base}. Inspect git diff {base} {head}.")
 }
 
+/// Lockfiles, minified bundles, build output, vendored code and binary assets: real changes the
+/// reviewer rarely needs inline, so they go last and never crowd out source files.
+fn is_generated_review_path(lower: &str) -> bool {
+    let base = lower.rsplit('/').next().unwrap_or(lower);
+    let lockfile = [
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "bun.lockb",
+        "bun.lock",
+        "cargo.lock",
+        "poetry.lock",
+        "pipfile.lock",
+        "uv.lock",
+        "gemfile.lock",
+        "composer.lock",
+        "go.sum",
+    ]
+    .contains(&base);
+    let minified = base.contains(".min.") || base.ends_with(".map");
+    let generated_dir = [
+        "dist/",
+        "build/",
+        "vendor/",
+        "node_modules/",
+        "out/",
+        ".next/",
+    ]
+    .iter()
+    .any(|dir| lower.starts_with(dir) || lower.contains(&format!("/{dir}")));
+    let binary_asset = [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg", ".woff", ".woff2", ".ttf",
+        ".otf", ".pdf", ".zip",
+    ]
+    .iter()
+    .any(|ext| base.ends_with(ext));
+    lockfile || minified || generated_dir || binary_asset
+}
+
+fn is_ui_review_path(path: &str) -> bool {
+    let lower = path.trim_start_matches("./").to_ascii_lowercase();
+    if is_test_or_doc_review_path(&lower) || is_generated_review_path(&lower) {
+        return false;
+    }
+    let ext_ui = [
+        ".html", ".htm", ".svelte", ".jsx", ".tsx", ".vue", ".css", ".scss",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext));
+    // A UI folder only makes a script a UI file; `src/client/http.rs` is not frontend code.
+    let web_script = [".js", ".mjs", ".cjs", ".ts", ".mts"]
+        .iter()
+        .any(|ext| lower.ends_with(ext));
+    let dir_ui = [
+        "public/",
+        "web/",
+        "ui/",
+        "client/",
+        "frontend/",
+        "views/",
+        "pages/",
+        "components/",
+    ]
+    .iter()
+    .any(|dir| lower.starts_with(dir) || lower.contains(&format!("/{dir}")));
+    ext_ui || (web_script && dir_ui)
+}
+
+fn is_test_or_doc_review_path(lower: &str) -> bool {
+    let base = lower.rsplit('/').next().unwrap_or(lower);
+    let doc_name = ["readme", "changelog", "contributing", "license", "history"]
+        .iter()
+        .any(|name| base.starts_with(name));
+    lower.starts_with("test/")
+        || lower.starts_with("tests/")
+        || lower.starts_with("spec/")
+        || lower.starts_with("docs/")
+        || lower.contains("/test/")
+        || lower.contains("/tests/")
+        || lower.contains("/spec/")
+        || lower.contains("/docs/")
+        || lower.contains("/__tests__/")
+        || base.contains(".test.")
+        || base.contains(".spec.")
+        || base.contains("_test.")
+        || base.contains("_spec.")
+        || base.starts_with("test_")
+        || base == "tests.rs"
+        || (base.ends_with(".md") && doc_name)
+}
+
+/// Undoes git's C-style path quoting (`"caf\303\251.js"`), returning raw text unchanged.
+fn unquote_git_path(s: &str) -> String {
+    let Some(inner) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return s.to_owned();
+    };
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' || i + 1 >= bytes.len() {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        let c = bytes[i + 1];
+        let octal = bytes
+            .get(i + 1..i + 4)
+            .filter(|d| d.iter().all(|b| (b'0'..=b'7').contains(b)));
+        if let Some(d) = octal {
+            out.push((d[0] - b'0') * 64 + (d[1] - b'0') * 8 + (d[2] - b'0'));
+            i += 4;
+            continue;
+        }
+        out.push(match c {
+            b'n' => b'\n',
+            b't' => b'\t',
+            b'r' => b'\r',
+            b'a' => 0x07,
+            b'b' => 0x08,
+            b'f' => 0x0c,
+            b'v' => 0x0b,
+            other => other,
+        });
+        i += 2;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The changed file's path for one `diff --git` section: the `+++`/`---` header (quoted or not),
+/// then `rename to`, then the `diff --git a/P b/P` line split by length (exact for non-renames,
+/// even when the path itself contains ` b/`).
+fn extract_diff_section_path(section: &str) -> Option<String> {
+    let mut lines = section.lines();
+    let first_line = lines.next()?;
+    let rest = first_line.strip_prefix("diff --git ")?;
+    let mut minus = None;
+    for line in lines {
+        if line.starts_with("@@") || line.starts_with("diff --git ") {
+            break;
+        }
+        if let Some(p) = line.strip_prefix("+++ ") {
+            let p = unquote_git_path(p.trim_end());
+            if p != "/dev/null" {
+                return Some(p.strip_prefix("b/").unwrap_or(&p).to_owned());
+            }
+        } else if let Some(p) = line.strip_prefix("--- ") {
+            let p = unquote_git_path(p.trim_end());
+            if p != "/dev/null" {
+                minus = Some(p.strip_prefix("a/").unwrap_or(&p).to_owned());
+            }
+        } else if let Some(p) = line.strip_prefix("rename to ") {
+            return Some(unquote_git_path(p.trim_end()));
+        }
+    }
+    if let Some(p) = minus {
+        return Some(p);
+    }
+    if let Some(inner) = rest.strip_prefix('"') {
+        // Quoted header: `"a/…" "b/…"`; the b side is the last quoted string.
+        let start = inner.find("\" \"")? + 2;
+        let b = unquote_git_path(&inner[start..]);
+        return Some(b.strip_prefix("b/").unwrap_or(&b).to_owned());
+    }
+    // `a/P b/P` with the same P on both sides: len = 2 * len(P) + 5.
+    let n = rest.len().checked_sub(5)? / 2;
+    let bytes = rest.as_bytes();
+    if rest.len() == 2 * n + 5 && bytes.get(2..2 + n) == bytes.get(n + 5..) {
+        if let Some(p) = rest.get(n + 5..) {
+            return Some(p.to_owned());
+        }
+    }
+    rest.rsplit(" b/").next().map(|p| p.trim().to_owned())
+}
+
+/// Reorders unified diff sections so the `--stat` preamble comes first, followed by UI/frontend
+/// files, other production code, test/doc files, and last generated files (lockfiles, bundles,
+/// build output). Whole files are packed in that order; a file that does not fit is skipped so
+/// smaller files after it still get in, and skipped non-generated files then get any space left,
+/// cut with a visible marker. Returns
+/// `(bounded_reordered_diff, truncated, ui_files, omitted_files, partial_files)`.
+fn prioritize_review_diff(
+    diff: &str,
+    max_bytes: usize,
+) -> (String, bool, Vec<String>, Vec<String>, Vec<String>) {
+    let truncate_head = |s: &str, limit: usize| -> String {
+        if s.len() <= limit {
+            return s.to_owned();
+        }
+        let mut end = limit;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s[..end].to_owned()
+    };
+
+    let marker = "\ndiff --git ";
+    let first_section = if diff.starts_with("diff --git ") {
+        Some(0)
+    } else {
+        diff.find(marker).map(|i| i + 1)
+    };
+    let Some(start) = first_section else {
+        let truncated = diff.len() > max_bytes;
+        return (
+            truncate_head(diff, max_bytes),
+            truncated,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+    };
+    let preamble = &diff[..start];
+    let body = &diff[start..];
+    let mut sections: Vec<(u8, String, &str)> = Vec::new();
+    let mut offset = 0usize;
+    while offset < body.len() {
+        let next = body[offset + 1..]
+            .find(marker)
+            .map(|i| offset + 1 + i + 1)
+            .unwrap_or(body.len());
+        let chunk = &body[offset..next];
+        let path = extract_diff_section_path(chunk).unwrap_or_default();
+        let lower = path.trim_start_matches("./").to_ascii_lowercase();
+        let tier = if is_generated_review_path(&lower) {
+            3
+        } else if is_ui_review_path(&path) {
+            0
+        } else if !is_test_or_doc_review_path(&lower) {
+            1
+        } else {
+            2
+        };
+        sections.push((tier, path, chunk));
+        offset = next;
+    }
+    sections.sort_by_key(|(tier, _, _)| *tier);
+
+    let ui_files: Vec<String> = sections
+        .iter()
+        .filter(|(tier, p, _)| *tier == 0 && !p.is_empty())
+        .map(|(_, p, _)| p.clone())
+        .collect();
+
+    let total_len = preamble.len() + sections.iter().map(|(_, _, c)| c.len()).sum::<usize>();
+    let truncated = total_len > max_bytes;
+
+    let mut out = String::with_capacity(total_len.min(max_bytes));
+    out.push_str(&truncate_head(preamble, max_bytes));
+    let mut skipped: Vec<&(u8, String, &str)> = Vec::new();
+    for section in sections.iter().filter(|(tier, _, _)| *tier < 3) {
+        if section.2.len() <= max_bytes.saturating_sub(out.len()) {
+            out.push_str(section.2);
+        } else {
+            skipped.push(section);
+        }
+    }
+    let mut omitted = Vec::new();
+    let mut partial = Vec::new();
+    const MIN_PARTIAL: usize = 1024;
+    for (_, path, chunk) in skipped {
+        let note = format!("\n[… rest of {path} not shown …]\n");
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining >= MIN_PARTIAL + note.len() {
+            out.push_str(&truncate_head(chunk, remaining - note.len()));
+            out.push_str(&note);
+            if !path.is_empty() {
+                partial.push(path.clone());
+            }
+        } else if !path.is_empty() {
+            omitted.push(path.clone());
+        }
+    }
+    // Generated files only get space every other file left over, and are never cut.
+    for (_, path, chunk) in sections.iter().filter(|(tier, _, _)| *tier == 3) {
+        if chunk.len() <= max_bytes.saturating_sub(out.len()) {
+            out.push_str(chunk);
+        } else if !path.is_empty() {
+            omitted.push(path.clone());
+        }
+    }
+    (out, truncated, ui_files, omitted, partial)
+}
+
 fn format_review_diff_input(base: &str, head: &str, diff: &str, max_bytes: usize) -> String {
-    let fenced_diff = crate::inputs::fenced("tamma-diff", diff, max_bytes);
-    if diff.len() > max_bytes {
+    let (ordered, truncated, ui_files, omitted, partial) = prioritize_review_diff(diff, max_bytes);
+    let ui_note = if ui_files.is_empty() {
+        String::new()
+    } else {
         format!(
-            "Review the exact commit {head} against base {base}. `git diff --stat --patch {base} {head}` truncated at {max_bytes} bytes (inspect any omitted files with `git diff {base} {head} -- <path>`):\n{fenced_diff}"
+            " Changed UI files requiring end-to-end flow trace: {}.",
+            ui_files.join(", ")
+        )
+    };
+    let fenced_diff = crate::inputs::fenced("tamma-diff", &ordered, max_bytes);
+    if truncated {
+        let omitted_note = if omitted.is_empty() {
+            String::new()
+        } else {
+            format!(" Omitted files: {}.", omitted.join(", "))
+        };
+        let partial_note = if partial.is_empty() {
+            String::new()
+        } else {
+            format!(" Partly shown (cut where marked): {}.", partial.join(", "))
+        };
+        format!(
+            "Review the exact commit {head} against base {base}.{ui_note} `git diff --stat --patch {base} {head}` truncated at {max_bytes} bytes (UI and production source files prioritized; inspect any omitted files with `git diff {base} {head} -- <path>`).{omitted_note}{partial_note}\n{fenced_diff}"
         )
     } else {
         format!(
-            "Review the exact commit {head} against base {base}. Complete `git diff --stat --patch {base} {head}` (review directly from this diff without running shell commands or reading repo files unless checking unchanged context):\n{fenced_diff}"
+            "Review the exact commit {head} against base {base}.{ui_note} Complete `git diff --stat --patch {base} {head}` (review directly from this diff without running shell commands or reading repo files unless checking unchanged context):\n{fenced_diff}"
         )
     }
 }
 
-/// Whether a failed `exact_strings` pre-merge check should trigger an automatic fixing round.
-/// Returns `false` when every un-proven proof has verdict `input_also_holds` (so the run
-/// escalates once to the person instead of looping).
+/// Whether a failed pre-merge check should trigger an automatic fixing round.
+/// Uses the explicit `verification_needs_confirmation` signal from `completion.rs` so pending
+/// deploy/run-command confirmations do not suppress auto-repair of independent failures.
+fn premerge_check_is_fixable(c: &crate::completion::Check, local: &Value) -> bool {
+    if c.ok || c.reason.as_deref() == Some(crate::done_gates::SKIPPED) {
+        return false;
+    }
+    let tests_blocked_on_confirmation = local["verification_needs_confirmation"]
+        .as_bool()
+        .unwrap_or(false);
+    match c.id.as_str() {
+        "tests_on_head" => !tests_blocked_on_confirmation,
+        // Acceptance and exact-string proofs depend on running tests; when verification commands
+        // themselves were withheld waiting for confirmation, escalate to the person instead of
+        // launching an automatic repair round.
+        "acceptance" => !tests_blocked_on_confirmation,
+        "run_command" => local["run_commands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|r| r["state"] != "passed" && r["state"] != "needs_confirmation"),
+        // Gridcalc run 10: when every open exact-string proof is `input_also_holds`,
+        // another auto-fix round cannot satisfy mutation testing; escalate once to the
+        // person instead of looping.
+        "exact_strings" => !tests_blocked_on_confirmation && exact_strings_is_fixable(local),
+        // An unreadable pre-merge ask reply names no open items for the implementer to
+        // fix; fail closed to the person instead of spending a blind repair round.
+        "ask_completed" => !c.open.is_empty(),
+        _ => true,
+    }
+}
+
 fn exact_strings_is_fixable(local: &Value) -> bool {
     let proofs = local["exact_proofs"]
         .as_array()

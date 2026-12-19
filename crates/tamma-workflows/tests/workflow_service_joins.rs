@@ -447,12 +447,14 @@ fn requirements_turns_report_shutdown_before_contacting_a_provider() {
     let error = model
         .turn(&RequirementsTurn {
             op_id: "op".into(),
+            live_turn_id: None,
             workflow_id: "wf".into(),
             project_id: "proj".into(),
             cwd: None,
             approval_policy: Default::default(),
             stage: "assess".into(),
             action: "assess".into(),
+            brain_role: None,
             prompt: "Assess readiness.".into(),
         })
         .unwrap_err();

@@ -227,6 +227,19 @@ pub fn is_agent_principal(principal: &str) -> bool {
             .any(|p| principal.starts_with(p))
 }
 
+fn req_stepped_recorded(tx: &Connection, run_id: &str, step_seq: u32) -> Result<bool> {
+    let found: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM outbox WHERE event_type = 'REQUIREMENTS.RUN.STEPPED' \
+             AND json_extract(payload, '$.runId') = ?1 \
+             AND json_extract(payload, '$.stepSeq') = ?2 LIMIT 1",
+            rusqlite::params![run_id, step_seq],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
 fn event(
     tx: &Connection,
     event_type: &'static str,
@@ -524,6 +537,10 @@ fn same_action_key(a: &str, b: &str) -> bool {
         && matrix.canonical_action_id(a) == matrix.canonical_action_id(b)
 }
 
+fn is_automated_threshold(t: &crate::governance::ResolvedThreshold) -> bool {
+    !t.always_escalate && t.decision == crate::governance::Decision::Automated && t.automated
+}
+
 /// Evaluates whether a requirements approval wait may be approved automatically or by the
 /// orchestrator. Applies [`approval_safety_check`] and enforces `doc.accept.acceptance_criteria`
 /// as the minimum level: if Brain names a different action key, the stricter of the two levels
@@ -533,7 +550,7 @@ fn evaluate_approval_policy(
     row: &RequirementsRunRow,
     data: &store::LocalData,
     wait: &super::ReqWait,
-) -> Result<std::result::Result<bool, ApprovalBlock>> {
+) -> Result<std::result::Result<crate::governance::ResolvedThreshold, ApprovalBlock>> {
     evaluate_approval_policy_with_warn(tx, row, data, wait, true)
 }
 
@@ -543,7 +560,7 @@ fn evaluate_approval_policy_with_warn(
     data: &store::LocalData,
     wait: &super::ReqWait,
     emit_mismatch: bool,
-) -> Result<std::result::Result<bool, ApprovalBlock>> {
+) -> Result<std::result::Result<crate::governance::ResolvedThreshold, ApprovalBlock>> {
     let key = match approval_safety_check(row, data, wait) {
         Ok(k) => k,
         Err(block) => return Ok(Err(block)),
@@ -551,9 +568,7 @@ fn evaluate_approval_policy_with_warn(
     let base = crate::policy::decide(tx, policy::APPROVE_ACTION_KEY)?;
     let canonical = tamma_decide::matrix::shipped_matrix().canonical_action_id(key);
     if canonical == Some(policy::APPROVE_ACTION_KEY) {
-        return Ok(Ok(!base.always_escalate
-            && base.decision == crate::governance::Decision::Automated
-            && base.automated));
+        return Ok(Ok(base));
     }
     let other = crate::policy::decide(tx, key)?;
     if emit_mismatch {
@@ -579,13 +594,18 @@ fn evaluate_approval_policy_with_warn(
             }),
         )?;
     }
-    let allowed = !base.always_escalate
-        && !other.always_escalate
-        && base.decision == crate::governance::Decision::Automated
-        && other.decision == crate::governance::Decision::Automated
-        && base.automated
-        && other.automated;
-    Ok(Ok(allowed))
+    let base_ok = is_automated_threshold(&base);
+    let other_ok = is_automated_threshold(&other);
+    let stricter = if !other_ok && base_ok {
+        other
+    } else if !base_ok && other_ok {
+        base
+    } else if threshold_strictness(&other) > threshold_strictness(&base) {
+        other
+    } else {
+        base
+    };
+    Ok(Ok(stricter))
 }
 
 /// Where why a requirements write was sent back is kept for its next attempt.
@@ -1064,6 +1084,9 @@ impl Workflows {
                 continue;
             }
             driving.remove(run_id);
+            if !matches!(result.as_deref(), Ok(status::ACTIVE)) {
+                lock(&self.req_brain_roles).remove(run_id);
+            }
             self.drive_done.notify_all();
             return result;
         }
@@ -1232,24 +1255,26 @@ impl Workflows {
         };
         // A round that comes from a change at approval is assessed with the change, never by
         // Jev from the first request alone.
-        let jev = (row.stage == ASSESS
+        let may_use_jev = row.stage == ASSESS
             && row.round == 0
             && data.answers.is_empty()
-            && data.change_request.is_none())
-        .then(|| {
-            let correlation = work
-                .as_ref()
-                .and_then(|w| w.correlation_id.parse().ok())
-                .unwrap_or_else(uuid::Uuid::now_v7);
-            crate::lifecycle::clarity::decide(
-                self.cfg.ports.decisions.as_ref(),
-                &data.request,
-                false,
-                correlation,
-            )
-        })
-        .flatten()
-        .and_then(|action| stages::assess_from_jev(action, &inp));
+            && data.change_request.is_none();
+        let jev = may_use_jev
+            .then(|| {
+                let correlation = work
+                    .as_ref()
+                    .and_then(|w| w.correlation_id.parse().ok())
+                    .unwrap_or_else(uuid::Uuid::now_v7);
+                crate::lifecycle::clarity::decide(
+                    self.cfg.ports.decisions.as_ref(),
+                    &data.request,
+                    false,
+                    correlation,
+                )
+            })
+            .flatten()
+            .and_then(|action| stages::assess_from_jev(action, &inp));
+        let decided_by_jev = jev.is_some();
         let out = match jev {
             Some(out) => out,
             None => {
@@ -1274,6 +1299,7 @@ impl Workflows {
                     }
                 });
                 let op_id = format!("{}-{}-{}", row.run_id, row.stage, row.step_seq);
+                let live_turn_id = uuid::Uuid::now_v7().to_string();
                 let workflow_id = row
                     .work_workflow_id
                     .clone()
@@ -1284,9 +1310,21 @@ impl Workflows {
                 } else {
                     super::BRAIN_WORKFLOW_ID
                 };
+                let brain_role = lock(&self.req_brain_roles).get(&row.run_id).cloned();
                 let (set, available) = stages::inputs(definition, &row.run_id, &row.stage, &inp);
+                let set = set.with_brain_role(brain_role.as_deref());
                 set.enforce(&available)?;
                 self.tx(|tx| {
+                    if may_use_jev && !req_stepped_recorded(tx, &row.run_id, row.step_seq)? {
+                        let mut extra = json!({
+                            "stepSeq": row.step_seq,
+                            "role": tamma_providers::roles::recorded_role(Some(stages::ROUTING_ROLE)),
+                        });
+                        if let Some(br) = brain_role.as_deref().filter(|r| !r.is_empty()) {
+                            extra["brainRole"] = json!(br);
+                        }
+                        event(tx, "REQUIREMENTS.RUN.STEPPED", row, extra)?;
+                    }
                     crate::inputs::record(
                         tx,
                         crate::inputs::TurnOf {
@@ -1294,6 +1332,7 @@ impl Workflows {
                             project_id: &row.project_id,
                             run_id: Some(&row.run_id),
                             turn_id: &op_id,
+                            live_turn_id: Some(&live_turn_id),
                         },
                         &set,
                     )
@@ -1334,6 +1373,8 @@ impl Workflows {
                     approval_policy,
                     stage: row.stage.clone(),
                     action: action.into(),
+                    brain_role,
+                    live_turn_id: Some(live_turn_id),
                     prompt: stages::prompt(&row.stage, role_prompt.as_deref(), &inp),
                 };
                 let reply = self.cfg.ports.requirements.turn(&turn);
@@ -1472,6 +1513,18 @@ impl Workflows {
             r.updated_at_ms = now_ms;
             store::save(tx, &r)?;
             store::save_data(tx, &row.run_id, &d)?;
+            if decided_by_jev && !req_stepped_recorded(tx, &r.run_id, r.step_seq)? {
+                event(
+                    tx,
+                    "REQUIREMENTS.RUN.STEPPED",
+                    &r,
+                    json!({
+                        "stepSeq": r.step_seq,
+                        "executor": "tamma",
+                        "decidedBy": "jev",
+                    }),
+                )?;
+            }
             Ok(StageRun::Receipt(receipt))
         })
     }
@@ -1527,7 +1580,19 @@ impl Workflows {
             row.updated_at_ms = now_ms;
             let mut after = WorkAfter::Nothing;
             match advance.decision {
-                ReqDecision::Execute { stage_id, step_seq } => {
+                ReqDecision::Execute {
+                    stage_id,
+                    step_seq,
+                    brain_role,
+                } => {
+                    match brain_role.as_deref().filter(|r| !r.is_empty()) {
+                        Some(br) => {
+                            lock(&self.req_brain_roles).insert(row.run_id.clone(), br.to_owned());
+                        }
+                        None => {
+                            lock(&self.req_brain_roles).remove(&row.run_id);
+                        }
+                    }
                     if stage_id == WRITE && !row.assumed {
                         let clarify_or_escalate = matches!(
                             sent.as_ref().and_then(|s| s.verdict),
@@ -1557,7 +1622,11 @@ impl Workflows {
                     row.phase = phase::STEP.into();
                     row.waiting_for = "step".into();
                     row.wait = None;
-                    if moved {
+                    let may_use_jev = row.stage == ASSESS
+                        && row.round == 0
+                        && data.answers.is_empty()
+                        && data.change_request.is_none();
+                    if moved && !may_use_jev {
                         // A write sent back runs again: its step says why, as a closed code.
                         let sent_back = if row.stage == WRITE && prev_stage == WRITE {
                             crate::inputs::kept(tx, RETRY_SCOPE, &row.run_id)?
@@ -1565,7 +1634,13 @@ impl Workflows {
                         } else {
                             None
                         };
-                        let mut extra = json!({"stepSeq": step_seq});
+                        let mut extra = json!({
+                            "stepSeq": step_seq,
+                            "role": tamma_providers::roles::recorded_role(Some(stages::ROUTING_ROLE)),
+                        });
+                        if let Some(br) = brain_role.as_deref().filter(|r| !r.is_empty()) {
+                            extra["brainRole"] = json!(br);
+                        }
                         if let Some(code) = sent_back {
                             extra["sentBack"] = json!(code);
                         }
@@ -1613,8 +1688,26 @@ impl Workflows {
                         0
                     };
                     let late = unwritten && late_used < u64::from(MAX_LATE_CHANGES);
-                    let automated = row.stage == APPROVE
-                        && matches!(evaluate_approval_policy(tx, &row, &data, &w)?, Ok(true));
+                    let ask_decision = if row.engine == "local"
+                        && row.stage == ASK
+                        && questions > 0
+                        && w.options.iter().any(|o| o.id == policy::CHOICE_ANSWER)
+                    {
+                        Some(crate::policy::decide(
+                            tx,
+                            crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let approve_decision = if row.stage == APPROVE {
+                        evaluate_approval_policy(tx, &row, &data, &w)?.ok()
+                    } else {
+                        None
+                    };
+                    let automated = approve_decision
+                        .as_ref()
+                        .is_some_and(is_automated_threshold);
                     row.wait = Some(w);
                     if fresh {
                         let note: String = if late {
@@ -1636,8 +1729,22 @@ impl Workflows {
                         };
                         // The Orchestrator's run asks the Orchestrator first: no card and no
                         // note reach the person unless it gives them the question.
-                        let held = !automated && !late && self.hold_requirements_wait(tx, &row, &note, &now)?;
+                        // Requirements ask-stage questions are gated by `orc.resolve.ambiguity`
+                        // (always asks unless overridden to 100 and dial is 100); when not
+                        // automated, go straight to the person without holding for the Orchestrator.
+                        let allow_hold = ask_decision.as_ref().is_none_or(|d| {
+                            !d.always_escalate
+                                && d.decision == crate::governance::Decision::Automated
+                        });
+                        let held = !automated
+                            && !late
+                            && allow_hold
+                            && self.hold_requirements_wait(tx, &row, &note, &now)?;
                         let mut payload = json!({"waitId": wait_id, "kind": kind, "questions": questions, "automated": automated || late});
+                        if let Some(d) = ask_decision.as_ref().or(approve_decision.as_ref()) {
+                            payload["actionKey"] = json!(d.action_key);
+                            payload["decision"] = json!(d.decision);
+                        }
                         if held {
                             payload["heldFor"] = json!(crate::orc::asks::BY);
                         }
@@ -2155,8 +2262,8 @@ impl Workflows {
             }
             if automated_only && choice == policy::CHOICE_APPROVE {
                 match evaluate_approval_policy(tx, &row, &data, &wait)? {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    Ok(d) if is_automated_threshold(&d) => {}
+                    Ok(_) => {
                         return Err(WorkflowError::invalid(
                             "Only the person can decide this: their settings keep it for them. Give them the question with workflow.ask_person.",
                         ));
@@ -2177,6 +2284,12 @@ impl Workflows {
                         ));
                     }
                 }
+            }
+            if automated_only
+                && row.stage == ASK
+                && (choice == policy::CHOICE_ANSWER || choice == policy::CHOICE_PROCEED)
+            {
+                crate::orc::asks::person_only(tx, crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY)?;
             }
             if choice == policy::CHOICE_ANSWER && answers.is_empty() && note.is_none() {
                 return Err(WorkflowError::invalid("Answer at least one question."));
@@ -2562,7 +2675,7 @@ impl Workflows {
                                     wait,
                                     !reconcile_warned,
                                 )?,
-                                Ok(true)
+                                Ok(d) if is_automated_threshold(&d)
                             ),
                             None => false,
                         }

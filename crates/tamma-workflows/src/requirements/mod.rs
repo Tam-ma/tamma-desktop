@@ -109,6 +109,9 @@ pub enum ReqDecision {
     Execute {
         stage_id: String,
         step_seq: u32,
+        /// The Brain step's original raw role (for debugging), when a Brain step drove this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brain_role: Option<String>,
     },
     Await(ReqWait),
     Complete {

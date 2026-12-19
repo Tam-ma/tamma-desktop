@@ -80,6 +80,23 @@ describe("A clarity check's questions", () => {
     expect(screen.getByTestId("clarification-submit")).toBeDisabled();
   });
 
+  it("keeps a tall clarification form in the card flow below its badges and heading", () => {
+    applyStoredEvents(daemon.state, [published()], false, []);
+    const decision = daemon.state.decisions.find((d) => d.id === "task-clarify-1")!;
+    decision.severity = "always_escalate";
+    decision.questions!.push({ id: "third", text: "What should happen after a retry?", impact: null });
+    render(DecisionCard, { props: { decision, compact: true } });
+
+    const form = screen.getByTestId("clarification-answers");
+    expect(screen.getByTestId("decision-required")).toAppearBefore(screen.getByRole("heading"));
+    expect(screen.getByRole("heading")).toAppearBefore(form);
+    expect(screen.getAllByRole("textbox")).toHaveLength(3);
+    // A sticky ancestor pins the entire form over the title in a short conversation pane.
+    for (const control of [screen.getByRole("checkbox"), form, screen.getByTestId("clarification-submit")]) {
+      expect(control.closest(".sticky")).toBeNull();
+    }
+  });
+
   it("sends the answers with the task response", async () => {
     applyStoredEvents(daemon.state, [published()], false, []);
     const decision = daemon.state.decisions.find((d) => d.id === "task-clarify-1")!;

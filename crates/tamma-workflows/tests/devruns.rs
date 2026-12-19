@@ -1582,11 +1582,17 @@ enum Inject {
     /// The call fails (the server is unreachable): the runtime sends it again later.
     Fail,
     /// The server decides this (its codes and ids unchecked).
-    Decide(tamma_workflows::devruns::DevDecision),
+    Decide(Box<tamma_workflows::devruns::DevDecision>),
     /// The server's own policy answers.
     Policy,
     /// This answer, then the next one on the call after.
     Then(Box<Inject>, Box<Inject>),
+}
+
+impl Inject {
+    fn decide(d: tamma_workflows::devruns::DevDecision) -> Self {
+        Self::Decide(Box::new(d))
+    }
 }
 
 impl FakeBrain {
@@ -1621,6 +1627,7 @@ impl FakeBrain {
                 stage_id,
                 step_seq,
                 brief,
+                brain_role,
                 file_issue,
                 ..
             } => DevDecision::Execute {
@@ -1628,6 +1635,7 @@ impl FakeBrain {
                 step_seq,
                 brief: format!("{brief}\n{BRIEF_MARKER}"),
                 round: 0,
+                brain_role,
                 file_issue,
             },
             d => d,
@@ -1695,7 +1703,7 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
             Some(Inject::Decide(decision)) => {
                 return Ok(tamma_workflows::devruns::DevAdvance {
                     token: token.to_owned(),
-                    decision,
+                    decision: *decision,
                     remote_run_id: None,
                     stale: false,
                 })
@@ -2383,6 +2391,7 @@ fn an_issue_cycles_coding_child_runs_here_from_the_step_it_was_spawned_at() {
                 stage_id,
                 step_seq,
                 brief,
+                brain_role: None,
             },
             &|| false,
         )
@@ -2438,6 +2447,7 @@ fn spawn_child(
             stage_id,
             step_seq,
             brief,
+            brain_role: None,
         },
         &|| false,
     )
@@ -2525,6 +2535,7 @@ fn a_cancel_answer_that_is_not_an_end_keeps_the_token_for_the_next_resume() {
         step_seq: 2,
         brief: String::new(),
         round: 0,
+        brain_role: None,
         file_issue: None,
     });
     wf.devrun_stop_child("wf-none", "run-1-coding-2").unwrap();
@@ -2588,7 +2599,7 @@ fn codes_and_ids_from_tamma_ai_reach_events_only_when_they_are_closed_values() {
         &wf,
         &brains[1],
         "run-1-coding-2",
-        Inject::Decide(DevDecision::Halt {
+        Inject::decide(DevDecision::Halt {
             code: leak.into(),
             message: "m".into(),
         }),
@@ -2602,7 +2613,7 @@ fn codes_and_ids_from_tamma_ai_reach_events_only_when_they_are_closed_values() {
         &wf,
         &brains[1],
         "run-1-coding-3",
-        Inject::Decide(DevDecision::Escalate {
+        Inject::decide(DevDecision::Escalate {
             stage_id: leak.into(),
             reason_code: format!("Bad {leak}"),
             message: "m".into(),
@@ -2618,11 +2629,12 @@ fn codes_and_ids_from_tamma_ai_reach_events_only_when_they_are_closed_values() {
         &wf,
         &brains[1],
         "run-1-coding-4",
-        Inject::Decide(DevDecision::Execute {
+        Inject::decide(DevDecision::Execute {
             stage_id: format!("../{leak}"),
             step_seq: 9,
             brief: String::new(),
             round: 0,
+            brain_role: None,
             file_issue: None,
         }),
     )
@@ -2648,6 +2660,7 @@ fn a_child_spawned_at_an_unknown_stage_or_after_its_cycle_stopped_never_starts()
         stage_id: stage.into(),
         step_seq: 1,
         brief: BRIEF_MARKER.into(),
+        brain_role: None,
     };
     let err = wf
         .devrun_run_child(child("/home/dev/shop/secret.rs"), &|| false)
@@ -5974,14 +5987,14 @@ fn coding_turns_record_the_role_that_does_each_step() {
             .unwrap_or_else(|| panic!("{step} in {recorded:?}"))
     };
     for (stage, role) in [
-        (coding::DESIGN, "developer"),
-        (coding::RED, "tester"),
+        (coding::DESIGN, "architect"),
+        (coding::RED, "developer"),
         (coding::GREEN, "developer"),
-        (coding::VERIFY, "tester"),
+        (coding::VERIFY, "architect"),
     ] {
         assert_eq!(role_of(stage), role, "{stage}");
     }
-    // Never the routing roles the accounts were chosen by.
+    // Never the raw routing roles (`implementer` / `planner`).
     assert!(
         recorded
             .iter()
@@ -8874,6 +8887,7 @@ fn file_issue_step_with(
         step_seq,
         brief: "# File the deferred review findings".into(),
         round: 0,
+        brain_role: None,
         file_issue: Some(tamma_workflows::deferred_issue::DeferredIssue {
             kind: "tech-debt".into(),
             title: title.into(),
@@ -8931,8 +8945,8 @@ fn a_file_issue_step_files_once_and_reports_the_issue_without_touching_the_workt
         &brains[1],
         "run-1-coding-fi",
         Inject::Then(
-            Box::new(Inject::Decide(file_issue_step(2))),
-            Box::new(Inject::Decide(halt())),
+            Box::new(Inject::decide(file_issue_step(2))),
+            Box::new(Inject::decide(halt())),
         ),
     )
     .unwrap();
@@ -8955,6 +8969,15 @@ fn a_file_issue_step_files_once_and_reports_the_issue_without_touching_the_workt
     assert_eq!(issues.creates().len(), 1);
     // The reviewed change is what is delivered: filing wrote nothing into the worktree.
     assert_eq!(head(&f.repo), before);
+    // `file_issue` executes locally in Tamma with no model turn, so it must not claim a role.
+    let fi_step =
+        f.h.events_of("DEVRUN.RUN.STEPPED")
+            .into_iter()
+            .find(|e| e["stage"] == "file_issue")
+            .expect("DEVRUN.RUN.STEPPED for file_issue");
+    assert_eq!(fi_step["executor"], "tamma", "{fi_step}");
+    assert!(fi_step.get("role").is_none(), "{fi_step}");
+    assert!(fi_step.get("brainRole").is_none(), "{fi_step}");
 }
 
 /// The server's approval wait for a filing (Tam-ma/tamma #745's `ApprovalWait`).
@@ -8992,7 +9015,7 @@ fn only_the_persons_approval_on_this_computer_files_a_resent_step() {
     let brain = &brains[0];
     // The intake answer brings the file_issue step; this computer asks; the server waits.
     brain.respond_with.lock().unwrap().push(file_issue_step(2));
-    *brain.inject.lock().unwrap() = Some(Inject::Decide(file_issue_approval(2)));
+    *brain.inject.lock().unwrap() = Some(Inject::decide(file_issue_approval(2)));
     let r = get(&wf, &id);
     let answers = vec![json!({"question_id": r["wait"]["questions"][0]["id"], "answer": "CSV"})];
     wf.devruns_respond(
@@ -9025,7 +9048,7 @@ fn only_the_persons_approval_on_this_computer_files_a_resent_step() {
 
     // The person approves at the card: the step sent again files the issue once.
     brain.respond_with.lock().unwrap().push(file_issue_step(3));
-    *brain.inject.lock().unwrap() = Some(Inject::Decide(halt()));
+    *brain.inject.lock().unwrap() = Some(Inject::decide(halt()));
     wf.devruns_respond(
         json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "approve"}),
         "local:test",
@@ -9056,7 +9079,7 @@ fn a_file_issue_steps_text_is_scrubbed_before_the_card_and_the_post() {
         .lock()
         .unwrap()
         .push(file_issue_step_with(2, &title, &body));
-    *brain.inject.lock().unwrap() = Some(Inject::Decide(file_issue_approval(2)));
+    *brain.inject.lock().unwrap() = Some(Inject::decide(file_issue_approval(2)));
     let r = get(&wf, &id);
     let answers = vec![json!({"question_id": r["wait"]["questions"][0]["id"], "answer": "CSV"})];
     wf.devruns_respond(
@@ -9074,7 +9097,7 @@ fn a_file_issue_steps_text_is_scrubbed_before_the_card_and_the_post() {
         .lock()
         .unwrap()
         .push(file_issue_step_with(3, &title, &body));
-    *brain.inject.lock().unwrap() = Some(Inject::Decide(halt()));
+    *brain.inject.lock().unwrap() = Some(Inject::decide(halt()));
     wf.devruns_respond(
         json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "approve"}),
         "local:test",
@@ -9115,8 +9138,8 @@ fn a_failed_filing_tells_the_person_why_without_the_trackers_message() {
         &brains[1],
         "run-1-coding-ff",
         Inject::Then(
-            Box::new(Inject::Decide(file_issue_step(2))),
-            Box::new(Inject::Decide(halt())),
+            Box::new(Inject::decide(file_issue_step(2))),
+            Box::new(Inject::decide(halt())),
         ),
     )
     .unwrap();
@@ -9155,10 +9178,10 @@ fn a_resent_file_issue_step_without_a_local_approval_is_denied() {
         &brains[1],
         "run-1-coding-fa",
         Inject::Then(
-            Box::new(Inject::Decide(file_issue_step(2))),
+            Box::new(Inject::decide(file_issue_step(2))),
             Box::new(Inject::Then(
-                Box::new(Inject::Decide(file_issue_step(3))),
-                Box::new(Inject::Decide(halt())),
+                Box::new(Inject::decide(file_issue_step(3))),
+                Box::new(Inject::decide(halt())),
             )),
         ),
     )
@@ -9188,8 +9211,8 @@ fn a_denied_file_issue_action_is_never_filed() {
         &brains[1],
         "run-1-coding-fd",
         Inject::Then(
-            Box::new(Inject::Decide(file_issue_step(2))),
-            Box::new(Inject::Decide(halt())),
+            Box::new(Inject::decide(file_issue_step(2))),
+            Box::new(Inject::decide(halt())),
         ),
     )
     .unwrap();
@@ -9217,8 +9240,8 @@ fn a_project_whose_tracker_cannot_file_reports_unsupported() {
         &brains[1],
         "run-1-coding-fu",
         Inject::Then(
-            Box::new(Inject::Decide(file_issue_step(2))),
-            Box::new(Inject::Decide(halt())),
+            Box::new(Inject::decide(file_issue_step(2))),
+            Box::new(Inject::decide(halt())),
         ),
     )
     .unwrap();
@@ -9227,4 +9250,45 @@ fn a_project_whose_tracker_cannot_file_reports_unsupported() {
     assert_eq!(r[0]["status"], "blocked");
     assert_eq!(r[0]["notes"], "unsupported");
     assert!(issues.creates().is_empty());
+}
+
+/// Scope check: `orc.resolve.ambiguity` (shipped 101, always ask) applies ONLY to requirements
+/// ask-stage questions — a coding run's wait at dial 75 (with no override) is still held for the
+/// Orchestrator and answerable by `workflow.answer`.
+#[test]
+fn coding_run_wait_answer_is_unaffected_by_orc_resolve_ambiguity() {
+    let f = fx();
+    let wf = f.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    // Confirm orc.resolve.ambiguity is at its shipped always-ask level (101).
+    let check = wf
+        .governance_policy_check(json!({"action_key": "orc.resolve.ambiguity"}))
+        .unwrap();
+    assert_eq!(check["decision"], "human", "{check}");
+
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = red_that_repeats(&f, &work, &wf);
+
+    let r = get(&wf, &id);
+    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    assert_eq!(r["waiting_for_you"], false, "{r}");
+
+    let (message_id, _) = ask_wakes(&f).remove(0);
+    orc_says(
+        &f,
+        "Answering the coding run.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "more_info", "note": "Keep existing_total failing."}),
+        )],
+    );
+    orc_says(&f, "I told the coding run what to change.", vec![]);
+    let out = wf.orc_wake("proj", &message_id).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(
+        out["tool_results"][0]["result"]["answered_by"],
+        "orchestrator"
+    );
 }

@@ -1254,6 +1254,222 @@ pub fn build_command_no_window(
     Ok(cmd)
 }
 
+fn env_lookup_os<'a>(
+    env: &'a [(std::ffi::OsString, std::ffi::OsString)],
+    key: &str,
+    is_windows: bool,
+) -> Option<&'a std::ffi::OsStr> {
+    env.iter()
+        .find(|(k, _)| {
+            if is_windows {
+                k.to_str().is_some_and(|s| s.eq_ignore_ascii_case(key))
+            } else {
+                k.as_os_str() == key
+            }
+        })
+        .map(|(_, v)| v.as_os_str())
+        .filter(|v| !v.is_empty())
+}
+
+/// Resolves a bare program name against a native `OsString` environment snapshot.
+///
+/// `PATH` is split natively via [`std::env::split_paths`] so a `PATH` containing non-UTF-8
+/// entries is never dropped or truncated during UTF-8 conversion. If any resolution-critical
+/// variable that must be represented as UTF-8 (`PATHEXT` on Windows, or an install-directory
+/// variable consulted after `PATH`) contains non-UTF-8 data, returns `None` (fail closed)
+/// rather than silently dropping it and selecting the wrong executable.
+pub fn resolve_executable_in_os_env(
+    program: &str,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+    is_windows: bool,
+) -> Option<PathBuf> {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let excluded = tamma_core::tool_path::excluded_roots();
+    if !tamma_core::tool_path::is_bare_program_name(trimmed) {
+        // Explicit path: only `HOME`/`USERPROFILE` (`~` expansion) and `PATHEXT` (Windows) are
+        // resolution-critical; fail closed if any of them is non-UTF-8.
+        let mut critical_env: Vec<(String, String)> = Vec::new();
+        for key in ["HOME", "USERPROFILE", "PATHEXT"] {
+            if let Some(val) = env_lookup_os(env, key, is_windows) {
+                critical_env.push((key.to_owned(), val.to_str()?.to_owned()));
+            }
+        }
+        return resolve_chosen_program(trimmed, &critical_env, is_windows, &excluded).ok();
+    }
+    let pathext = if is_windows {
+        let raw = match env_lookup_os(env, "PATHEXT", is_windows) {
+            Some(v) => Some(v.to_str()?),
+            None => None,
+        };
+        tamma_core::tool_path::launchable_pathext(raw)
+    } else {
+        Vec::new()
+    };
+    let candidates = candidate_filenames(trimmed, &pathext, is_windows);
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut try_dir = |dir: PathBuf| -> Option<PathBuf> {
+        if dir.as_os_str().is_empty() || seen.contains(&dir) {
+            return None;
+        }
+        seen.push(dir.clone());
+        if tamma_core::tool_path::entry_skip_reason(&dir, &excluded).is_some() {
+            return None;
+        }
+        for name in &candidates {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate, is_windows, &pathext)
+                && tamma_core::tool_path::usable_program(&candidate)
+            {
+                return Some(candidate);
+            }
+        }
+        None
+    };
+
+    // 1. Native `PATH` lookup first (preserves non-UTF-8 entries verbatim).
+    if let Some(path_os) = env_lookup_os(env, "PATH", is_windows) {
+        for dir in std::env::split_paths(path_os) {
+            if let Some(found) = try_dir(dir) {
+                return Some(found);
+            }
+        }
+    }
+
+    // 2. Fallback to standard install directories. If any consulted variable is present but
+    //    cannot be represented as UTF-8, fail closed rather than silently dropping it.
+    let unrepresentable = std::cell::Cell::new(false);
+    let install = tamma_core::tool_path::install_dirs(
+        &|k| match env_lookup_os(env, k, is_windows) {
+            Some(v) => match v.to_str() {
+                Some(s) => Some(s.to_owned()),
+                None => {
+                    unrepresentable.set(true);
+                    None
+                }
+            },
+            None => None,
+        },
+        is_windows,
+    );
+    if unrepresentable.get() {
+        return None;
+    }
+    for dir in install {
+        if let Some(found) = try_dir(dir) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Environment variables consulted during executable and Windows npm-shim resolution.
+///
+/// If any of these is present in a native `OsString` environment snapshot but cannot be
+/// represented as UTF-8 when a UTF-8 shim lookup is required, resolution fails closed rather
+/// than silently dropping the variable.
+const RESOLUTION_CRITICAL_ENV_VARS: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "NPM_CONFIG_PREFIX",
+    "NVM_SYMLINK",
+    "NVM_HOME",
+    "FNM_DIR",
+    "MISE_DATA_DIR",
+    "XDG_DATA_HOME",
+    "ASDF_DATA_DIR",
+];
+
+/// Native `OsString`-environment counterpart of [`build_command_no_window`].
+///
+/// Resolves `program` without converting `PATH` to UTF-8 (so a `PATH` containing non-UTF-8
+/// entries is never dropped) and fails closed if any resolution-critical variable required for
+/// Windows batch-shim or fallback lookup cannot be represented.
+pub fn build_command_no_window_os(
+    program: &str,
+    args: &[String],
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> std::io::Result<Cmd> {
+    #[cfg(test)]
+    if program == "git" {
+        GIT_SPAWNS.with(|n| n.set(n.get() + 1));
+        GIT_SPAWN_ARGS.with(|a| a.borrow_mut().push(args.to_vec()));
+    }
+    let is_windows = cfg!(windows);
+    let resolved = resolve_executable_in_os_env(program, env, is_windows).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("`{}` was not found", program.trim()),
+        )
+    })?;
+    let chosen_by_path = !tamma_core::tool_path::is_bare_program_name(program.trim());
+    let args_os = || args.iter().map(std::ffi::OsString::from);
+    let (target, final_args): (PathBuf, Vec<std::ffi::OsString>) = if is_windows
+        && is_windows_batch_shim(&resolved)
+    {
+        // Batch-shim inspection consults `PATH`, `PATHEXT`, and Windows/Unix install-folder
+        // variables; fail closed if any critical variable cannot be represented as UTF-8.
+        let mut shim_env: Vec<(String, String)> = Vec::new();
+        for (k, v) in env {
+            let Some(ks) = k.to_str() else {
+                continue;
+            };
+            if RESOLUTION_CRITICAL_ENV_VARS
+                .iter()
+                .any(|critical| ks.eq_ignore_ascii_case(critical))
+            {
+                let Some(vs) = v.to_str() else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("resolution-critical variable `{ks}` is not valid UTF-8"),
+                    ));
+                };
+                shim_env.push((ks.to_owned(), vs.to_owned()));
+            } else if let Some(vs) = v.to_str() {
+                shim_env.push((ks.to_owned(), vs.to_owned()));
+            }
+        }
+        match npm_shim_target_with(&resolved, &shim_env, is_windows, chosen_by_path) {
+            NpmShimTarget::Run(t, leading) => (t, leading.into_iter().chain(args_os()).collect()),
+            NpmShimTarget::Refused => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    REFUSED_NPM_SHIM,
+                ));
+            }
+            NpmShimTarget::NotNpmShim => {
+                if let Some(t) = claude_known_shim_target(&resolved) {
+                    (t, args_os().collect())
+                } else {
+                    if args.iter().any(|a| a.contains(['\n', '\r'])) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            MULTILINE_THROUGH_BATCH,
+                        ));
+                    }
+                    (resolved, args_os().collect())
+                }
+            }
+        }
+    } else {
+        (resolved, args_os().collect())
+    };
+    let mut cmd = Cmd::new(target);
+    cmd.args(final_args);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+        cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
+    }
+    Ok(cmd)
+}
+
 /// Extracts a clean semver string (`1.2.3` or `1.2.3-alpha.1`) from `--version` output.
 ///
 /// Non-zero exit codes return `None` so wrapper error messages (e.g. mise/npm) are never
