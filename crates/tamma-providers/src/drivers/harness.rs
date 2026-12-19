@@ -963,17 +963,21 @@ pub fn classify_cli_stderr(cli: StderrCli, stderr: &str) -> ProviderError {
 
 /// A `429` or `529` as an HTTP status, in lowercase text:
 /// - after a status word: `http`, `http_status`, `status`, `status code`/`status_code`/
-///   `statuscode`, `error`, `error_code`, `code`, `returned`, `received (a)`, `got (a)`,
-///   `responded with (a)`, `with (a)` ("HTTP 429.", `{"statusCode":429}`, "Error: 429: slow
-///   down", "Received a 429 error", "Server returned 529");
+///   `statuscode`, `status was`, `error`, `error_code`, `code`, `api`, `upstream`,
+///   `returned`, `received (a)`, `got (a)`, `responded with (a)`, `with (a)` ("HTTP 429.",
+///   `{"statusCode":429}`, "Error: 429: slow down", "Received a 429 error", "Server returned
+///   529", "Anthropic API 429");
 /// - in parentheses or brackets ("Rate limit exceeded (429)", "[429]");
-/// - before the providers' own rate-limit words ("429 Too Many Requests", "429 rate limit
-///   reached");
+/// - after a colon at the end of its line ("Failed to fetch: 429");
+/// - before its kind or the providers' own rate-limit words ("429 Too Many Requests", "429
+///   rate limit reached", "429 Client Error", "429 status code (no body)");
+/// - at the start of its line before a body (`429 {"error": ...}`, `529 <html>`);
 /// - alone on its line.
 ///
 /// Never a number that only holds those digits (a timing "0.429s", a port, an id, a line
 /// `file.rs:429:5`), a count after a status word ("Error: 429 tests passed", "status 529
-/// items"), an exit code, or a name ("Error: 429 ratelimiter.rs").
+/// items", "429 KB"), an exit's code or status ("exit code 429", "exited with status 529"),
+/// or a name ("Error: 429 ratelimiter.rs").
 fn rate_limit_status(t: &str) -> bool {
     static AFTER_WORD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static OTHER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -981,7 +985,7 @@ fn rate_limit_status(t: &str) -> bool {
     let after_word = AFTER_WORD.get_or_init(|| {
         regex::Regex::new(concat!(
             r#"(?:^|[^a-z0-9_])(?P<word>http[_ ]?status(?:[_ ]?code)?|http(?:/[\d.]+)?"#,
-            r#"|status(?:[_ ]?code)?|error[_ ]?code|error|code|returned"#,
+            r#"|status(?:[_ ]?code| was)?|error[_ ]?code|error|code|api|upstream|returned"#,
             r#"|responded with(?: an?)?|received(?: an?)?|got(?: an?)?|with(?: an?)?)"#,
             r#"["']?\s*[:=]?\s*["']?(?:429|529)"#,
         ))
@@ -991,8 +995,11 @@ fn rate_limit_status(t: &str) -> bool {
         regex::Regex::new(concat!(
             r"[(\[](?:429|529)[)\]]",
             r"|(?m:^\s*(?:429|529)\s*$)",
+            r"|(?m::\s+(?:429|529)\s*$)",
+            r"|(?m:^\s*(?:429|529)\s+[{<])",
             r"|(?:^|[^\w.:/-])(?:429|529)\s*[:,-]?\s*",
-            r"(?:too many requests|rate[ _-]?limit(?:s|ed|ing)?\b|overloaded|quota|resource_exhausted|throttl)",
+            r"(?:too many requests|rate[ _-]?limit(?:s|ed|ing)?\b|overloaded|quota|resource_exhausted|throttl",
+            r"|status code\b|client error\b|server error\b)",
         ))
         .expect("valid pattern")
     });
@@ -1000,8 +1007,8 @@ fn rate_limit_status(t: &str) -> bool {
     let count = COUNT.get_or_init(|| {
         regex::Regex::new(concat!(
             r"^\s+(?:tests?|files?|items?|rows?|lines?|records?|entries|bytes?|changes?",
-            r"|passed|failed|skipped|warnings?|issues?|results?|users?|times?|ms|seconds?",
-            r"|of|out of)\b",
+            r"|passed|failed|skipped|passing|failing|pending|warnings?|errors|events?|issues?",
+            r"|results?|users?|times?|ms|seconds?|[kmg]i?b|of|out of)\b",
         ))
         .expect("valid pattern")
     });
@@ -1026,7 +1033,12 @@ fn rate_limit_status(t: &str) -> bool {
         let (Some(all), Some(word)) = (c.get(0), c.name("word")) else {
             return false;
         };
-        !t[..word.start()].trim_end().ends_with("exit") && status_tail(&t[all.end()..])
+        // An exit's code or status: "exit code 429", "exited with status 529".
+        let before = t[..word.start()].trim_end();
+        let exit = ["exit", "exited", "exited with"]
+            .iter()
+            .any(|e| before.ends_with(e));
+        !exit && status_tail(&t[all.end()..])
     }) || other.is_match(t)
 }
 
@@ -3546,6 +3558,18 @@ mod r12_status_codes {
         "[529]",
         "429",
         "Error:\n529\n",
+        // Round 2 of #911: a line-leading status before its kind or body, and more wordings.
+        "429 status code (no body)",
+        "529 status code (no body)",
+        "429 Client Error",
+        "HTTPError: 429 Client Error: Unknown for url: https://api.example.com/v1",
+        "529 Server Error: Overloaded for url: https://api.example.com/v1",
+        "429 {\"error\":{\"message\":\"slow down\"}}",
+        "529 <html><body>Overloaded</body></html>",
+        "Failed to fetch: 429",
+        "response status was 429",
+        "Anthropic API 429",
+        "Upstream 529",
     ];
 
     /// Review of #911: counts, an exit code and a file named like a limiter, after a status
@@ -3561,6 +3585,14 @@ mod r12_status_codes {
         "got 429 rows from the fixture",
         "API Error: 429.rs not found",
         "Error: assertion at src/limits.rs:429:5",
+        // Round 2 of #911: more counts, and an exit with a code or status.
+        "Error: 429 errors found",
+        "Error: 529 events dropped",
+        "got 429 passing",
+        "Error: 429 KB written",
+        "Process exited with code 429",
+        "child exited with status 529",
+        "Error: see src/limits.rs:429",
     ];
 
     #[test]
