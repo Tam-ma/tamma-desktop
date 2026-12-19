@@ -73,9 +73,49 @@ impl WorkflowError {
     }
 }
 
+/// `data.code` of a store failure that is the storage's own (I/O, a full or read-only disk, a
+/// corrupt file, a lock that never cleared), as opposed to a query or a constraint.
+pub const STORAGE_FAILURE_CODE: &str = "STORE.STORAGE_FAILED";
+
+impl WorkflowError {
+    /// Whether this is a storage failure ([`STORAGE_FAILURE_CODE`]): only these put held-call
+    /// approvals in trouble.
+    pub fn is_storage_failure(&self) -> bool {
+        self.stable_code() == Some(STORAGE_FAILURE_CODE)
+    }
+
+    /// A storage failure ([`STORAGE_FAILURE_CODE`]).
+    pub fn storage(message: impl Into<String>) -> Self {
+        Self::coded(ErrorCode::Internal, STORAGE_FAILURE_CODE, message)
+    }
+}
+
+/// Whether SQLite failed because of the storage under it, not the statement.
+fn is_storage_error(e: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode as C;
+    matches!(
+        e.sqlite_error_code(),
+        Some(
+            C::SystemIoFailure
+                | C::DiskFull
+                | C::ReadOnly
+                | C::DatabaseCorrupt
+                | C::NotADatabase
+                | C::DatabaseBusy
+                | C::DatabaseLocked
+                | C::CannotOpen
+                | C::FileLockingProtocolFailed
+                | C::NoLargeFileSupport
+        )
+    )
+}
+
 impl From<rusqlite::Error> for WorkflowError {
     fn from(e: rusqlite::Error) -> Self {
         tracing::error!(error = %e, "workflow store failure");
+        if is_storage_error(&e) {
+            return WorkflowError::storage("internal workflow store error");
+        }
         WorkflowError::internal("internal workflow store error")
     }
 }

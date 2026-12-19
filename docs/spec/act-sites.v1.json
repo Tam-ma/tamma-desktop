@@ -7683,7 +7683,7 @@
       "file": "crates/tamma-workflows/src/held_record.rs",
       "function": "append",
       "kind": "fs_write",
-      "site": "let mut f = std::fs::OpenOptions::new()"
+      "site": "std::fs::OpenOptions::new()"
     },
     {
       "count": 1,
@@ -7721,9 +7721,9 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/held_record.rs",
-      "function": "written",
+      "function": "empty",
       "kind": "fs_write",
-      "site": "} else if let Err(e) = std::fs::File::create(&self.journal_path) {"
+      "site": "None => std::fs::File::create(&self.path).map(drop),"
     },
     {
       "count": 1,

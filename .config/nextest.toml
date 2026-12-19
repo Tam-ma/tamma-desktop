@@ -22,3 +22,15 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 filter = 'package(tamma-store) & binary(perf_gates)'
 threads-required = "num-test-threads"
 success-output = "final"
+
+# The held tool call's latency gates (`latency_gate_*`) assert the rules decision's p99 against
+# its 100 ms target. Beside other test processes they measure the load, not the rules, so they
+# run one at a time (`latency-gates`, one thread) and each with the machine to itself.
+[test-groups]
+latency-gates = { max-threads = 1 }
+
+[[profile.ci.overrides]]
+filter = '(package(tamma-workflows) & binary(held_tool_call_latency)) | (package(tammad) & test(/^brain_exec::tests::full_cycle_tools::latency_gate_/))'
+test-group = 'latency-gates'
+threads-required = "num-test-threads"
+success-output = "final"

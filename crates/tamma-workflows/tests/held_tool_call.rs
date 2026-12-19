@@ -3,8 +3,7 @@
 //! - Allow (action level within automation dial, `decider: "rules"`)
 //! - Deny (disabled action in policy and hard local security refusal, `decider: "rules"`)
 //! - Escalate to person (action level above dial; person accept and person deny, `decider: "user"`)
-//! - Latency: p99 < 100 ms over 100 consecutive rules decisions, with `decisionMs` recorded on
-//!   every `DECISION.AUDIT.MADE` event.
+//! - Latency: see `held_tool_call_latency.rs` (its own binary, so it runs alone).
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -272,106 +271,6 @@ fn held_tool_call_escalates_above_dial_and_honors_person_accept_and_deny() {
     }
 }
 
-#[test]
-fn held_tool_call_rules_decision_p99_is_under_100ms() {
-    let h = Harness::new();
-    let wf = h.open();
-    wf.governance_dial_set(json!({"value": 75}), "local:test")
-        .unwrap();
-    let row = start_running_workflow(&h, &wf);
-
-    // 100 allows and 100 refusals, so each p99 is a percentile and not the single worst sample.
-    const N: usize = 200;
-    let mut latencies_ms = Vec::with_capacity(N);
-    for i in 0..N {
-        let call = if i % 2 == 0 {
-            HeldToolCall {
-                step: "plan",
-                tool_call: "Edit",
-                action_key: "tool:file_write",
-                level: None,
-                hard_refusal: None,
-                role_denied: None,
-                title: "Edit file?",
-                card: None,
-                started_at: None,
-                deadline: None,
-                decision_key: None,
-            }
-        } else {
-            HeldToolCall {
-                step: "review",
-                tool_call: "Read",
-                action_key: "fs.read.secrets",
-                level: Some(101),
-                hard_refusal: Some("Refused: secret file"),
-                role_denied: None,
-                title: "Read secret?",
-                card: None,
-                started_at: None,
-                deadline: None,
-                decision_key: None,
-            }
-        };
-        let t0 = Instant::now();
-        let res = wf
-            .authorize_held_tool_call(Some(&row), &call, || false)
-            .unwrap();
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        if i % 2 == 0 {
-            // An allow answers when the rules decide: its wall time has no write in it.
-            latencies_ms.push(elapsed_ms);
-            assert!(matches!(
-                res,
-                HeldToolDecision::Allow {
-                    decider: "rules",
-                    ..
-                }
-            ));
-        } else {
-            assert!(matches!(
-                res,
-                HeldToolDecision::Deny {
-                    decider: "rules",
-                    ..
-                }
-            ));
-        }
-    }
-
-    // The 100 ms is the rules decision's own target, on every OS: an allow waits on no disk,
-    // and `decisionMs` (allow or refusal) is the rules' time, never a commit's.
-    let p99_of = |mut v: Vec<f64>| {
-        v.sort_by(|a, b| a.total_cmp(b));
-        let i = ((v.len() as f64 * 0.99).ceil() as usize)
-            .saturating_sub(1)
-            .min(v.len() - 1);
-        (v[i], v[v.len() - 1])
-    };
-    let (p99, max) = p99_of(latencies_ms);
-    assert!(
-        p99 < 100.0,
-        "allow wall-time p99 exceeded 100 ms: p99={p99:.2} ms (max={max:.2} ms)"
-    );
-
-    wf.flush();
-    let audits: Vec<_> = h
-        .events_of(DECISION_MADE_EVENT)
-        .into_iter()
-        .filter(|e| e["outsideAllowlist"] == true)
-        .collect();
-    assert_eq!(audits.len(), N);
-    let recorded: Vec<f64> = audits
-        .iter()
-        .map(|a| a["decisionMs"].as_u64().expect("decisionMs recorded") as f64)
-        .collect();
-    let (p99, max) = p99_of(recorded);
-    assert!(
-        p99 < 100.0,
-        "recorded rules decision p99 exceeded 100 ms: p99={p99:.0} ms (max={max:.0} ms)"
-    );
-}
-
 fn read_under_dial(key: &str) -> HeldToolCall<'_> {
     let started = Instant::now();
     HeldToolCall {
@@ -468,9 +367,10 @@ fn held_tool_call_clear_allow_waits_on_no_disk_and_refusals_stay_durable() {
     ));
 }
 
-/// A stop after the answer and before the writer committed the record loses nothing: at the
-/// next start the journaled request is queued again and its record rebuilt, with its decider
-/// and reason, once.
+/// A stop after the writer journaled a record and before its commit loses nothing: at the
+/// next start the journaled record is queued again and rebuilt, with its decider and reason,
+/// once. (A record the writer had not journaled yet is lost with the process: see
+/// `docs/spec/ACT-EVENTS.md`.)
 #[test]
 fn held_tool_call_allow_cut_off_before_its_record_is_rebuilt_at_restart() {
     let h = Harness::new();
@@ -478,7 +378,8 @@ fn held_tool_call_allow_cut_off_before_its_record_is_rebuilt_at_restart() {
     wf.governance_dial_set(json!({"value": 75}), "local:test")
         .unwrap();
     let row = start_running_workflow(&h, &wf);
-    wf.pause_held_records_for_tests(true);
+    // The writer journals the record, then its commit fails: the store goes into trouble.
+    wf.fail_held_records_for_tests(true);
     let res = wf
         .authorize_held_tool_call(Some(&row), &read_under_dial("cut-off"), || false)
         .unwrap();
@@ -492,7 +393,15 @@ fn held_tool_call_allow_cut_off_before_its_record_is_rebuilt_at_restart() {
         ),
         "{res:?}"
     );
-    // The stop: the writer never ran, nothing reached the store.
+    let until = Instant::now() + std::time::Duration::from_secs(10);
+    while !wf.held_storage_trouble_for_tests() {
+        assert!(
+            Instant::now() < until,
+            "the injected commit failure never surfaced"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // The stop: the record is journaled, nothing reached the store.
     drop(wf);
     assert!(
         h.events_of(DECISION_MADE_EVENT)
@@ -620,6 +529,17 @@ fn held_tool_call_storage_error_stops_automatic_approvals_until_a_write_succeeds
     wf.flush();
     assert_eq!(notes("approvals.storage_recovered"), 1);
     assert_eq!(notes("approvals.storage_failed"), 1);
+    let order: Vec<String> = h
+        .events_of("ORC.MESSAGE.APPENDED")
+        .into_iter()
+        .filter_map(|e| e["kind"].as_str().map(str::to_owned))
+        .filter(|k| k.starts_with("approvals."))
+        .collect();
+    assert_eq!(
+        order,
+        ["approvals.storage_failed", "approvals.storage_recovered"],
+        "the thread hears of the trouble, then of its end"
+    );
     let kept: Vec<_> = h
         .events_of(DECISION_MADE_EVENT)
         .into_iter()
@@ -629,6 +549,154 @@ fn held_tool_call_storage_error_stops_automatic_approvals_until_a_write_succeeds
         kept.len(),
         2,
         "the failed record is written once it can be: {kept:?}"
+    );
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let until = Instant::now() + std::time::Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < until, "timed out waiting: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn audits_for(h: &Harness, key: &str) -> Vec<serde_json::Value> {
+    h.events_of(DECISION_MADE_EVENT)
+        .into_iter()
+        .filter(|e| e["decisionKey"] == key)
+        .collect()
+}
+
+/// A record that keeps failing for a reason that is not the storage's (its payload, say) is
+/// tried a few times, then dropped and counted: it never stops automatic approvals, and the
+/// records after it are written.
+#[test]
+fn held_tool_call_record_failing_for_another_reason_is_quarantined_not_trouble() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let row = start_running_workflow(&h, &wf);
+
+    wf.fail_held_record_payloads_for_tests(true);
+    let res = wf
+        .authorize_held_tool_call(Some(&row), &read_under_dial("bad-payload"), || false)
+        .unwrap();
+    assert!(matches!(res, HeldToolDecision::Allow { .. }), "{res:?}");
+    wait_until("the bad record is quarantined", || {
+        wf.held_records_quarantined_for_tests() == 1
+    });
+    assert!(
+        !wf.held_storage_trouble_for_tests(),
+        "a failure that is not the storage's never stops automatic approvals"
+    );
+    wf.fail_held_record_payloads_for_tests(false);
+
+    let res = wf
+        .authorize_held_tool_call(Some(&row), &read_under_dial("after-bad"), || false)
+        .unwrap();
+    assert!(matches!(res, HeldToolDecision::Allow { .. }), "{res:?}");
+    wf.flush();
+    assert_eq!(audits_for(&h, "after-bad").len(), 1);
+    assert!(audits_for(&h, "bad-payload").is_empty());
+    assert_eq!(wf.held_records_quarantined_for_tests(), 1);
+
+    // Dropped for good: a restart does not bring it back from the journal.
+    drop(wf);
+    let wf = h.open();
+    wf.flush();
+    assert!(audits_for(&h, "bad-payload").is_empty());
+    assert_eq!(wf.held_records_quarantined_for_tests(), 0);
+}
+
+/// A writer that panics puts the store in trouble (nothing is allowed unrecorded meanwhile);
+/// the next held call starts a new writer, which writes the waiting record and ends it.
+#[test]
+fn held_tool_call_writer_panic_fails_closed_then_a_new_writer_recovers() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let row = start_running_workflow(&h, &wf);
+
+    wf.panic_held_record_writer_for_tests();
+    let res = wf
+        .authorize_held_tool_call(Some(&row), &read_under_dial("before-panic"), || false)
+        .unwrap();
+    assert!(matches!(res, HeldToolDecision::Allow { .. }), "{res:?}");
+    wait_until("the panic puts the store in trouble", || {
+        wf.held_storage_trouble_for_tests()
+    });
+
+    // Refused while in trouble; this call also starts the new writer.
+    let res = wf
+        .authorize_held_tool_call(Some(&row), &read_under_dial("during-panic"), || false)
+        .unwrap();
+    assert!(
+        matches!(res, HeldToolDecision::Deny { .. }),
+        "no automatic allow without a writer: {res:?}"
+    );
+    wait_until("a new writer ends the trouble", || {
+        !wf.held_storage_trouble_for_tests()
+    });
+    let res = wf
+        .authorize_held_tool_call(Some(&row), &read_under_dial("after-panic"), || false)
+        .unwrap();
+    assert!(matches!(res, HeldToolDecision::Allow { .. }), "{res:?}");
+    wf.flush();
+    assert_eq!(audits_for(&h, "before-panic").len(), 1);
+    assert_eq!(audits_for(&h, "after-panic").len(), 1);
+}
+
+/// Only a storage failure stops automatic approvals: a refusal whose save fails for another
+/// reason (here a constraint) is that call's error alone, and the next clear allow is still
+/// automatic.
+#[test]
+fn held_tool_call_non_storage_error_in_the_rules_write_does_not_stop_approvals() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let row = start_running_workflow(&h, &wf);
+    let conn = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER refuse_bad_key BEFORE INSERT ON held_tool_decisions \
+         WHEN NEW.decision_key = 'constraint-refusal' \
+         BEGIN SELECT RAISE(ABORT, 'refused by test trigger'); END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let res = wf.authorize_held_tool_call(
+        Some(&row),
+        &HeldToolCall {
+            hard_refusal: Some("Refused: secret file"),
+            action_key: "fs.read.secrets",
+            level: Some(101),
+            ..read_under_dial("constraint-refusal")
+        },
+        || false,
+    );
+    assert!(
+        res.is_err(),
+        "an unsaved refusal is never answered: {res:?}"
+    );
+    assert!(
+        !wf.held_storage_trouble_for_tests(),
+        "a constraint error is not the storage's"
+    );
+    let res = wf
+        .authorize_held_tool_call(Some(&row), &read_under_dial("still-automatic"), || false)
+        .unwrap();
+    assert!(
+        matches!(
+            res,
+            HeldToolDecision::Allow {
+                decider: "rules",
+                ..
+            }
+        ),
+        "{res:?}"
     );
 }
 
@@ -1758,17 +1826,22 @@ fn held_tool_call_slow_commit_never_delays_or_changes_an_automatic_allow() {
                 wf: Arc::clone(&wf),
                 row: None,
             }));
-        let t0 = Instant::now();
+        // Structural, not a clock: the writer is held back, so the allow can only return if it
+        // waits on no commit at all.
+        wf.pause_held_records_for_tests(true);
+        let commits_before = wf.durable_commits_for_tests();
         let decision = exec.decide_outside_allowlist(&req, &violation);
-        let wall = t0.elapsed();
         assert!(
             decision.is_allow(),
             "a {stall_ms} ms commit stall must never deny an automatic allow: {decision:?}"
         );
-        assert!(
-            wall < std::time::Duration::from_millis(stall_ms),
-            "the allow must not wait for the {stall_ms} ms commit (took {wall:?})"
+        assert_eq!(
+            wf.durable_commits_for_tests() - commits_before,
+            0,
+            "the allow returned while the writer was paused, with no durable commit"
         );
+        // Now the writer commits the record, through the stalled commit.
+        wf.pause_held_records_for_tests(false);
         wf.flush();
         let audits: Vec<_> = h
             .events_of(DECISION_MADE_EVENT)

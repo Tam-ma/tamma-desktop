@@ -11,7 +11,9 @@ for project in workspace desktop; do
   if [[ "$project" == desktop ]]; then manifest=apps/desktop/src-tauri/Cargo.toml; fi
   export CARGO_LLVM_COV_TARGET_DIR="$CARGO_TARGET_DIR/$project"
   cargo llvm-cov clean --workspace --manifest-path "$manifest"
-  cargo llvm-cov --locked --workspace --all-targets --no-report --no-fail-fast --manifest-path "$manifest" || status=1
+  # The latency gates (`latency_gate_*`) time the rules decision: an instrumented build beside
+  # the whole workspace measures neither, and the CI test jobs run them alone.
+  cargo llvm-cov --locked --workspace --all-targets --no-report --no-fail-fast --manifest-path "$manifest" -- --skip latency_gate_ || status=1
   flags=(--manifest-path "$manifest")
   # Count shared workspace crates in the root report once.
   if [[ "$project" == desktop ]]; then flags+=(--ignore-filename-regex '/crates/'); fi

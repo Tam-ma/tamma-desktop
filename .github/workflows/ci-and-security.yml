@@ -281,7 +281,11 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace
+          # The held tool call's latency gates (`latency_gate_*`) time the rules decision against
+          # its 100 ms target: they run alone, one at a time, after the rest of the workspace.
+          cargo test --locked --workspace -- --skip latency_gate_
+          cargo test --locked -p tamma-workflows --test held_tool_call_latency -- --test-threads=1
+          cargo test --locked -p tammad --lib latency_gate_ -- --test-threads=1
       # #316: the Linux sandbox's escape tests must run, not skip. First as the runner comes
       # (no bubblewrap: the Landlock + seccomp mechanism), then with bubblewrap installed and
       # unprivileged user namespaces allowed, where the full level must pass too.
@@ -378,7 +382,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked -p tamma-core -p tammad -p tamma-context --all-targets -- -D warnings
       - run: cargo test --locked -p tamma-core
-      - run: cargo test --locked -p tammad --lib
+      # The latency gates (`latency_gate_*`) run alone, one at a time, after the rest.
+      - run: cargo test --locked -p tammad --lib -- --skip latency_gate_
+      - run: cargo test --locked -p tammad --lib latency_gate_ -- --test-threads=1
       # Store B on Windows: its lock, rename over an existing file, the no-op folder sync, the
       # reparse-point open flag and the profile-ACL test; and B beside A in the daemon.
       - run: cargo test --locked -p tamma-context

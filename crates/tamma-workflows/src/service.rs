@@ -283,12 +283,19 @@ pub trait CloudPlanner: Send + Sync {
 /// What a cancelled debug or coding run wakes: (the work run, the coding run of a hand-off).
 pub(crate) type WakeTargets = (Option<String>, Option<String>);
 
+/// Read-only connections for the held calls' rules read.
+const RULES_CONNS: usize = 4;
+
 /// The database and its ordered outbox share a lifetime, including for background writes.
 pub(crate) struct WorkflowStore {
     conn: Mutex<Connection>,
     /// Dedicated read-only WAL connection so bounded durable recovery and read-only policy checks
     /// never block on `conn` while a committing worker holds the write mutex.
     read_conn: Mutex<Connection>,
+    /// Read-only WAL connections for the held calls' rules read ([`Workflows::read_readonly`]):
+    /// a call takes the first one free, so concurrent held calls do not queue behind each other
+    /// or behind a bounded recovery read on `read_conn`.
+    rules_conns: Vec<Mutex<Connection>>,
     /// Interrupt handle for `read_conn` so a timed-out bounded read cancels any in-flight SQLite
     /// query promptly after the caller's deadline expires.
     read_interrupt: rusqlite::InterruptHandle,
@@ -455,12 +462,16 @@ impl Workflows {
         let conn = crate::db::open(&db_path, &now)?;
         let read_conn = crate::db::open_readonly(&db_path)?;
         let read_interrupt = read_conn.get_interrupt_handle();
+        let rules_conns = (0..RULES_CONNS)
+            .map(|_| crate::db::open_readonly(&db_path).map(Mutex::new))
+            .collect::<Result<Vec<_>>>()?;
         crate::orc::begin_boot(&conn)?;
         crate::policy::drop_custom_levels(&conn, &now)?;
         let svc = Workflows(Arc::new(WorkflowState {
             store: Arc::new(WorkflowStore {
                 conn: Mutex::new(conn),
                 read_conn: Mutex::new(read_conn),
+                rules_conns,
                 read_interrupt,
                 sink,
                 flush_lock: Mutex::new(()),
@@ -526,9 +537,9 @@ impl Workflows {
         svc.reconcile_terminal_temp_dirs();
         // Records of held calls the rules allowed that a stop cut off before the store held
         // them: queued again, and written by the held-record writer (skipped when held).
-        if svc.store.held.load() > 0 {
-            crate::held_record::HeldRecorder::ensure_writer(&svc.store);
-        }
+        // The writer starts now, so no held call's answer ever starts a thread.
+        svc.store.held.load();
+        crate::held_record::HeldRecorder::ensure_writer(&svc.store);
         Ok(svc)
     }
 
@@ -965,7 +976,19 @@ impl Workflows {
     /// Runs a read-only query on the dedicated WAL `read_conn` (never contending with the writer
     /// mutex `self.store.conn`).
     pub(crate) fn read_readonly<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let conn = lock(&self.store.read_conn);
+        let conns = &self.store.rules_conns;
+        let free = conns.iter().find_map(|c| c.try_lock().ok());
+        let conn = match free {
+            Some(conn) => conn,
+            // All busy: wait for one, spread by thread so waiters do not pile on the first.
+            None => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                std::thread::current().id().hash(&mut h);
+                let i = usize::try_from(h.finish() % conns.len() as u64).unwrap_or(0);
+                lock(&conns[i])
+            }
+        };
         f(&conn)
     }
 
@@ -1015,6 +1038,25 @@ impl Workflows {
     #[cfg(feature = "test-fixtures")]
     pub fn fail_held_records_for_tests(&self, fail: bool) {
         self.store.held.set_fail_writes_for_tests(fail);
+    }
+
+    /// Test-only: makes every held-record write fail for a reason other than storage (a record
+    /// the store refuses), so it is quarantined and never stops approvals.
+    #[cfg(feature = "test-fixtures")]
+    pub fn fail_held_record_payloads_for_tests(&self, fail: bool) {
+        self.store.held.set_fail_records_for_tests(fail);
+    }
+
+    /// Test-only: the held-record writer panics on its next record.
+    #[cfg(feature = "test-fixtures")]
+    pub fn panic_held_record_writer_for_tests(&self) {
+        self.store.held.panic_once_for_tests();
+    }
+
+    /// Test-only: how many held records were quarantined.
+    #[cfg(feature = "test-fixtures")]
+    pub fn held_records_quarantined_for_tests(&self) -> u64 {
+        self.store.held.quarantined()
     }
 
     /// Test-only: whether a failed held-record write has stopped automatic approvals.

@@ -177,7 +177,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `held_record.rs` | `append`: 1 fs_write; `probe`: 1 durable_state; `rewrite_journal`: 2 fs_write; `upsert_held_tool_decision`: 1 durable_state; `written`: 1 fs_write | none [DECISION.TARGET.MISSED] |
+| `held_record.rs` | `append`: 1 fs_write; `empty`: 1 fs_write; `probe`: 1 durable_state; `rewrite_journal`: 2 fs_write; `upsert_held_tool_decision`: 1 durable_state | none [DECISION.TARGET.MISSED] |
 
 ## Workflow read models written with their events
 

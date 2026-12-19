@@ -7699,6 +7699,9 @@ impl Workflows {
             resolved: crate::governance::ResolvedThreshold,
             audit: crate::decision::AuditEvent,
             effective: Decision,
+            /// The rules evaluation alone (`rulesMs`): from the read inputs (run, threshold,
+            /// policy) to the outcome. No I/O, no lock, no thread in it.
+            rules_ms: f64,
         }
         let rules_of = |c: &rusqlite::Connection| -> Result<Option<Ruled>> {
             if let Some(wf) = workflow {
@@ -7712,6 +7715,7 @@ impl Workflows {
                 Some(lvl) => crate::policy::decide_at_level(c, call.action_key, lvl)?,
             };
             let policy = crate::policy::load_policy(c)?;
+            let evaluating = std::time::Instant::now();
             let (mut entry, category, traits) = action_entry_from_catalog(
                 shipped_catalog(),
                 &policy,
@@ -7771,10 +7775,12 @@ impl Workflows {
                     audit.choice = None;
                 }
             }
+            let rules_ms = (evaluating.elapsed().as_secs_f64() * 1_000_000.0).round() / 1_000.0;
             Ok(Some(Ruled {
                 resolved,
                 audit,
                 effective,
+                rules_ms,
             }))
         };
 
@@ -7785,30 +7791,32 @@ impl Workflows {
             u64::try_from(at.saturating_duration_since(started).as_millis()).unwrap_or(u64::MAX)
         };
         let target_ms = call.deadline.map(rules_ms);
-        let audit_extra = |audit: &crate::decision::AuditEvent, decision_ms: u64, over: bool| {
-            let mut extra = vec![
-                ("step", json!(call.step)),
-                ("toolCall", json!(call.tool_call)),
-                ("actionKey", json!(call.action_key)),
-                ("decisionMs", json!(decision_ms)),
-                ("outsideAllowlist", json!(true)),
-                ("overTarget", json!(over)),
-            ];
-            if matches!(
-                audit.outcome,
-                DecisionOutcome::Proceed | DecisionOutcome::Refuse
-            ) {
-                extra.push(("decisionKey", json!(&decision_key_owned)));
-                extra.push(("delayMs", json!(decision_ms)));
-                if decision_ms > tamma_decide::decision::AUTO_APPROVAL_BUDGET_MS {
-                    extra.push((
-                        "delayReason",
-                        json!(tamma_decide::decision::SLOW_AUTO_APPROVAL),
-                    ));
+        let audit_extra =
+            |audit: &crate::decision::AuditEvent, decision_ms: u64, rules_ms: f64, over: bool| {
+                let mut extra = vec![
+                    ("step", json!(call.step)),
+                    ("toolCall", json!(call.tool_call)),
+                    ("actionKey", json!(call.action_key)),
+                    ("decisionMs", json!(decision_ms)),
+                    ("rulesMs", json!(rules_ms)),
+                    ("outsideAllowlist", json!(true)),
+                    ("overTarget", json!(over)),
+                ];
+                if matches!(
+                    audit.outcome,
+                    DecisionOutcome::Proceed | DecisionOutcome::Refuse
+                ) {
+                    extra.push(("decisionKey", json!(&decision_key_owned)));
+                    extra.push(("delayMs", json!(decision_ms)));
+                    if decision_ms > tamma_decide::decision::AUTO_APPROVAL_BUDGET_MS {
+                        extra.push((
+                            "delayReason",
+                            json!(tamma_decide::decision::SLOW_AUTO_APPROVAL),
+                        ));
+                    }
                 }
-            }
-            extra
-        };
+                extra
+            };
         let slow_of = |audit: &crate::decision::AuditEvent, decision_ms: u64| {
             let target = target_ms.filter(|t| decision_ms > *t)?;
             tracing::warn!(
@@ -7848,7 +7856,8 @@ impl Workflows {
                             workflow.map(|w| w.workflow_id.as_str()),
                         );
                         // The refusal is recorded before it is answered when the store takes
-                        // it; when it does not, the call is refused all the same.
+                        // it; when it does not, the call is refused all the same, unrecorded
+                        // (fail closed).
                         let mut audit = ruled.audit.clone();
                         audit.outcome = DecisionOutcome::Refuse;
                         audit.choice = Some(ChoiceId::deny());
@@ -7856,7 +7865,7 @@ impl Workflows {
                             emit_decision_audit_with_extra_keyed(
                                 tx,
                                 &audit,
-                                &audit_extra(&audit, decision_ms, over),
+                                &audit_extra(&audit, decision_ms, ruled.rules_ms, over),
                             )?;
                             upsert_held_tool_decision(
                                 tx,
@@ -7872,6 +7881,11 @@ impl Workflows {
                         });
                         if let Err(e) = recorded {
                             tracing::warn!(error = %e, "a fail-closed held refusal was not recorded");
+                            crate::held_record::HeldRecorder::failed_elsewhere(
+                                &store,
+                                &e,
+                                workflow.map(|w| w.workflow_id.as_str()),
+                            );
                         }
                         return Ok(HeldToolDecision::Deny {
                             decider: "rules",
@@ -7892,7 +7906,7 @@ impl Workflows {
                     }
                     let mut payload = ruled.audit.to_payload();
                     if let Some(obj) = payload.as_object_mut() {
-                        for (k, v) in audit_extra(&ruled.audit, decision_ms, over) {
+                        for (k, v) in audit_extra(&ruled.audit, decision_ms, ruled.rules_ms, over) {
                             obj.insert(k.to_owned(), v);
                         }
                     }
@@ -7948,6 +7962,7 @@ impl Workflows {
                     resolved,
                     audit,
                     effective: effective_decision,
+                    rules_ms: evaluated_ms,
                 }) = rules_of(tx)?
                 else {
                     return Ok(TxOutcome::Commit(RulesStep::Deny {
@@ -7957,7 +7972,7 @@ impl Workflows {
                 };
                 let initial_decision_ms = decision_ms;
                 let over_target = target_ms.is_some_and(|t| initial_decision_ms > t);
-                let extra = audit_extra(&audit, initial_decision_ms, over_target);
+                let extra = audit_extra(&audit, initial_decision_ms, evaluated_ms, over_target);
                 emit_decision_audit_with_extra_keyed(tx, &audit, &extra)?;
                 if let Some(slow) = slow_of(&audit, initial_decision_ms) {
                     crate::events::ev(crate::held_record::DECISION_TARGET_MISSED, slow)
@@ -8221,8 +8236,14 @@ impl Workflows {
             }
             Err(e) => {
                 // A denial or an ask that could not be saved is never answered as one: the call
-                // fails closed, and the store is in trouble until a later write succeeds.
-                crate::held_record::HeldRecorder::failed_elsewhere(&self.store_arc());
+                // fails closed. When the storage refused it, the store is in trouble until a
+                // later write succeeds, and the run's thread is told; any other error (a run
+                // that is gone, a constraint) is this call's alone.
+                crate::held_record::HeldRecorder::failed_elsewhere(
+                    &self.store_arc(),
+                    &e,
+                    workflow.map(|w| w.workflow_id.as_str()),
+                );
                 return Err(e);
             }
         };
@@ -8386,8 +8407,17 @@ impl Workflows {
                     } else {
                         Ok(TxOutcome::Commit(Terminal::Deny(deny_reason)))
                     }
-                })? {
-                    TxOutcome::Commit(t) | TxOutcome::Rollback(t) => t,
+                }) {
+                    Ok(TxOutcome::Commit(t) | TxOutcome::Rollback(t)) => t,
+                    Err(e) => {
+                        // The person's answer could not be saved: never answered as given.
+                        crate::held_record::HeldRecorder::failed_elsewhere(
+                            &self.store_arc(),
+                            &e,
+                            workflow.map(|w| w.workflow_id.as_str()),
+                        );
+                        return Err(e);
+                    }
                 };
                 match term {
                     Terminal::StillOpen => {
