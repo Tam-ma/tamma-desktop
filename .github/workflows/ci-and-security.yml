@@ -480,10 +480,11 @@ jobs:
       - run: cargo test --locked -p tamma-cli --test hook_pre_commit
 
   # The full workspace on Windows: one job builds every test into a nextest archive, six jobs
-  # each run a sixth of the tests from it, and "Rust Tests (Windows, full workspace)" passes only
-  # when the build and every shard did. The job id stays so the Rust cache key stays warm.
+  # each run a sixth of the tests from it, one job runs the doc tests beside them, and
+  # "Rust Tests (Windows, full workspace)" passes only when all of them did. The build job's id
+  # stays so the Rust cache key stays warm.
   rust-workspace-windows:
-    name: Rust Tests (Windows, build and doc tests)
+    name: Rust Tests (Windows, build)
     needs: changes
     # Windows on PRs only when Rust (platform) code changed; always on main.
     if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
@@ -501,11 +502,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Every target that does not build on Windows, in one pass.
       - name: Build all tests
-        id: build
         run: cargo check --locked --workspace --all-targets --keep-going
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.154
       # The archive holds the test binaries, the workspace's own binaries and what
       # .config/nextest.toml adds for the ci profile; the shards extract it at the same path.
       - name: Archive tests
@@ -519,16 +519,30 @@ jobs:
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
-      # nextest does not run doc tests. They run here, not in the shards; a doc test failure
-      # still lets the shards run (they need only the archive), but fails this job.
+          # "Re-run failed jobs" builds and uploads the archive again under the same name.
+          overwrite: true
+
+  # nextest does not run doc tests: they build and run here, beside the shards.
+  rust-workspace-windows-doc:
+    name: Rust Doc Tests (Windows)
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Doc tests
-        if: (success() || failure()) && steps.build.outcome == 'success'
         run: cargo test --locked --workspace --doc
 
   rust-workspace-windows-shards:
     name: Rust Tests (Windows, shard ${{ matrix.shard }}/6)
     needs: rust-workspace-windows
-    if: always() && needs.rust-workspace-windows.outputs.archived == 'true'
+    if: ${{ !cancelled() && needs.rust-workspace-windows.outputs.archived == 'true' }}
     runs-on: windows-latest
     # A shard runs about 1,400 tests; tests that hang until nextest ends them (4 min each)
     # need the room.
@@ -558,7 +572,7 @@ jobs:
           }
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.154
       - uses: actions/download-artifact@v4
         with:
           name: nextest-archive-windows
@@ -581,7 +595,7 @@ jobs:
   # every shard succeeded.
   rust-workspace-windows-result:
     name: Rust Tests (Windows, full workspace)
-    needs: [changes, rust-workspace-windows, rust-workspace-windows-shards]
+    needs: [changes, rust-workspace-windows, rust-workspace-windows-doc, rust-workspace-windows-shards]
     if: >-
       always() && needs.changes.result == 'success' &&
       (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true')
@@ -591,10 +605,11 @@ jobs:
       - name: Build and every shard passed
         env:
           BUILD: ${{ needs.rust-workspace-windows.result }}
+          DOC: ${{ needs.rust-workspace-windows-doc.result }}
           SHARDS: ${{ needs.rust-workspace-windows-shards.result }}
         run: |
-          echo "build and doc tests: $BUILD, shards: $SHARDS"
-          [ "$BUILD" = success ] && [ "$SHARDS" = success ]
+          echo "build: $BUILD, doc tests: $DOC, shards: $SHARDS"
+          [ "$BUILD" = success ] && [ "$DOC" = success ] && [ "$SHARDS" = success ]
 
   # apps/desktop/src-tauri is its own Cargo project (not a workspace member).
   # Two static jobs (not a matrix) so the Windows check is always created and
