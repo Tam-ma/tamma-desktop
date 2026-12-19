@@ -345,13 +345,17 @@ function stageWorkStatus(run: WorkflowRunState, stage: WorkflowRunState["stages"
   const st = stageStatusToWorkStatus(stage.status, stage.title || stage.stageId);
   if (stage.stageId !== run.currentStageId || st === "done") return st;
   const runSt = runStatusToWorkStatus(run);
+  if (runSt === "done" && st === "in_progress") return "done";
   return runSt === "blocked" || runSt === "waiting_on_person" ? runSt : st;
 }
 
 /** The most recently updated run for the same issue (or the run itself when it has none). */
 function newestRunFor(runs: readonly WorkflowRunState[], run: WorkflowRunState): WorkflowRunState {
   if (!run.issueId) return run;
-  return runs.filter((r) => r.issueId === run.issueId).reduce((a, b) => (b.updatedAt > a.updatedAt ? b : a), run);
+  // Ties break on the workflow id, so exactly one run per issue counts as newest.
+  const newer = (a: WorkflowRunState, b: WorkflowRunState): boolean =>
+    b.updatedAt > a.updatedAt || (b.updatedAt === a.updatedAt && b.workflowId > a.workflowId);
+  return runs.filter((r) => r.issueId === run.issueId).reduce((a, b) => (newer(a, b) ? b : a), run);
 }
 
 export type OverviewTranslator = (key: MessageKey, params?: Params) => string;
@@ -822,7 +826,8 @@ function buildStatusTree(args: {
             };
           })
         : [];
-      const rollup = matchingRun
+      // A story the tracker marks done stays done whatever its last run did.
+      const rollup = matchingRun && st !== "done"
         ? rollupRun(taskChildren.map((c) => c.status), runStatusToWorkStatus(matchingRun))
         : rollupStatuses([], st);
       const onActivePath =

@@ -72,7 +72,8 @@
     try {
       const res = (await daemon.call({ op: "document_get", document_id: docId })) as Record<string, unknown> | null;
       if (seq !== previewSeq || !selectedDoc) return;
-      const env = res?.["document"] as Record<string, unknown> | undefined;
+      // `document_get` answers `{ envelope: { documentId, documentType, revision, body } }`.
+      const env = res?.["envelope"] as Record<string, unknown> | undefined;
       // Only the document's own body is shown; never the response envelope.
       const formatted = formatDocumentBody(env?.["body"] as Record<string, unknown> | undefined);
       selectedDoc = {

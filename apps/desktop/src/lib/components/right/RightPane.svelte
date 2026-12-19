@@ -58,8 +58,9 @@
 
   // -- Lawh -------------------------------------------------------------------
   $effect(() => {
-    // Overview (the default tab) shows decisions and tasks too, so it loads them as well.
-    if (daemon.connection.phase === "connected" && (ui.rightTab === "lawh" || (ui.rightTab === "overview" && lawhAccess.on))) {
+    // Overview (the default tab) shows decisions and tasks too, so it loads them as well,
+    // with or without Lawh: local task decisions open there when the Lawh tab is off.
+    if (daemon.connection.phase === "connected" && (ui.rightTab === "lawh" || ui.rightTab === "overview")) {
       void daemon.refreshDecisions().catch(() => {});
       void daemon.refreshTasks().catch(() => {});
     }

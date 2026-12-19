@@ -495,4 +495,37 @@ describe("Overview review fixes (D15-26 round 2)", () => {
     expect(ui.rightOpen).toBe(true);
     expect(ui.rightTab).toBe("overview");
   });
+
+  it("a document card shows the body that document_get returns inside its envelope, and drops a late answer for a closed preview", async () => {
+    project();
+    daemon.connection.phase = "connected";
+    daemon.state.workflowRuns = {
+      "wf-d": {
+        workflowId: "wf-d", projectId: "p1", definitionId: "adl.feature", issueId: "D-1", source: "local",
+        status: "running", currentStageId: "spec",
+        stages: { spec: { stageId: "spec", title: "Spec", status: "running", documentId: "doc-spec" } },
+        updatedAt: Date.now(),
+      },
+    } as unknown as typeof daemon.state.workflowRuns;
+    const resolvers: ((v: unknown) => void)[] = [];
+    vi.spyOn(daemon, "call").mockImplementation(((req: { op: string }) => {
+      if (req.op === "document_get") return new Promise((r) => resolvers.push(r));
+      return Promise.resolve(null);
+    }) as unknown as typeof daemon.call);
+
+    render(RightPane);
+    await fireEvent.click(screen.getAllByTestId("overview-doc-card")[0]!);
+    expect(resolvers.length).toBe(1);
+    resolvers[0]!({ envelope: { documentId: "doc-spec", documentType: "spec", revision: 1, body: { summary: "The spec says hello." } } });
+    await vi.waitFor(() => expect(screen.getByTestId("overview-inline-doc")).toHaveTextContent("The spec says hello."));
+
+    // A second open whose answer arrives after the preview closed changes nothing.
+    await fireEvent.click(screen.getByTestId("overview-inline-doc-close"));
+    await fireEvent.click(screen.getAllByTestId("overview-doc-card")[0]!);
+    expect(resolvers.length).toBe(2);
+    await fireEvent.click(screen.getByTestId("overview-inline-doc-close"));
+    resolvers[1]!({ envelope: { body: { summary: "Too late." } } });
+    await Promise.resolve();
+    expect(screen.queryByTestId("overview-inline-doc")).toBeNull();
+  });
 });
