@@ -686,7 +686,6 @@ pub fn account_refusal(text: &str) -> Option<ReasonCode> {
     let signed_out = SIGNED_OUT.get_or_init(|| {
         regex::Regex::new(concat!(
             r"\bnot (?:logged|signed) in\b",
-            r"|\b(?:login|sign-in|sign in|authentication) (?:is )?required\b",
             r"|\bplease (?:run /login|log ?in|sign ?in)\b|\brun /login\b",
             r"|\bno (?:auth(?:entication)? )?credentials (?:found|configured)\b",
             r"|\binvalid api key\b|\bproviderautherror\b",
@@ -701,11 +700,29 @@ pub fn account_refusal(text: &str) -> Option<ReasonCode> {
         Some(ReasonCode::SubscriptionUnusable)
     } else if expired.is_match(&t) {
         Some(ReasonCode::SignInExpired)
-    } else if signed_out.is_match(&t) {
+    } else if signed_out.is_match(&t) || sign_in_required(&t) {
         Some(ReasonCode::NotSignedIn)
     } else {
         None
     }
+}
+
+/// "Authentication required", "Login required", "Sign-in required": the account is not
+/// signed in. Not when the sign-in is required to do one thing or for one resource
+/// ("authentication required to push", "Authentication required for registry ..."): that is
+/// a tool's, and no CLI words its own sign-in failure that way.
+fn sign_in_required(t: &str) -> bool {
+    static REQUIRED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    REQUIRED
+        .get_or_init(|| {
+            regex::Regex::new(r"\b(?:login|sign-in|sign in|authentication) (?:is )?required\b")
+                .expect("valid pattern")
+        })
+        .find_iter(t)
+        .any(|m| {
+            let after = &t[m.end()..];
+            !(after.starts_with(" to ") || after.starts_with(" for "))
+        })
 }
 
 /// Normalizes vendor failure text at the integration boundary. Only this function looks at
@@ -937,6 +954,26 @@ pub fn classify_cli_stderr(cli: StderrCli, stderr: &str) -> ProviderError {
     e
 }
 
+/// A `429` or `529` as an HTTP status, in lowercase text: after "http", "status", "error" or
+/// "code" ("HTTP 429", "unexpected status 429", "API Error: 529", `"code":429`), in
+/// parentheses ("Rate limit exceeded (429)"), or before the providers' own rate-limit words
+/// ("429 Too Many Requests", "429 rate limit reached"). Never any number that holds those
+/// digits: a timing ("0.429s"), a port, an id, a count or a line number.
+fn rate_limit_status(t: &str) -> bool {
+    static STATUS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    STATUS
+        .get_or_init(|| {
+            regex::Regex::new(concat!(
+                r#"\b(?:http(?:/[\d.]+)?|status(?: code)?|error|code)["']?\s*[:=]?\s*["']?(?:429|529)\b(?:[^.:\w]|$)"#,
+                r"|\((?:429|529)\)",
+                r"|(?:^|[^\w.:/-])(?:429|529)\s*[:,-]?\s*",
+                r"(?:too many requests|rate[ _-]?limit|overloaded|quota|resource_exhausted|throttl)",
+            ))
+            .expect("valid pattern")
+        })
+        .is_match(t)
+}
+
 /// [`classify_text`] without the account refusals.
 fn classify_plain(text: &str) -> ProviderError {
     let t = text.to_ascii_lowercase();
@@ -965,11 +1002,7 @@ fn classify_plain(text: &str) -> ProviderError {
     } else if hit_your_limit {
         // Claude Code: "You've hit your limit · resets 5am", "You've hit your weekly limit".
         ErrorKind::QuotaExhausted
-    } else if t.contains("429")
-        || t.contains("529")
-        || t.contains("overloaded")
-        || t.contains("too many requests")
-    {
+    } else if rate_limit_status(&t) || t.contains("overloaded") || t.contains("too many requests") {
         ErrorKind::RateLimited
     } else if t.contains("login")
         || t.contains("log in")
@@ -3394,6 +3427,118 @@ mod r9_account_refusals {
         }
         for text in NOT_LIMITS {
             assert_eq!(account_refusal(text), None, "{text}");
+        }
+    }
+}
+
+/// Review of #904: a `429` or `529` counts as a rate limit only as a status code (next to
+/// "HTTP", "status", "error" or "code", in parentheses, or before the providers' own
+/// rate-limit words), never as any number that happens to hold those digits.
+#[cfg(test)]
+mod r12_status_codes {
+    use super::*;
+
+    /// Timings, ports, ids and line numbers: no rate limit, on any CLI's stderr or in text.
+    const NOT_STATUS_CODES: &[&str] = &[
+        "elapsed 0.429s\nerror: test failed",
+        "Error: test timed out after 0.529s",
+        "Error: connect ECONNREFUSED 127.0.0.1:4290",
+        "Error: listen EADDRINUSE: address already in use :::5290",
+        "Error: request 529 of 1000 failed",
+        "Error: invalid request id 7f429a",
+        "Error: build 4429 failed",
+        "Error: assertion failed at src/billing.rs:429:5",
+        "Error: expected 429 rows, got 430",
+        "Error: Cannot find module './users'\n    at Object.<anonymous> (src/app.test.js:529:11)",
+    ];
+
+    /// Real 429 and 529 messages from the providers and CLIs (each also in another test).
+    const STATUS_CODES: &[&str] = &[
+        "429 Too Many Requests: rate limit exceeded",
+        "HTTP 429 rate limit",
+        "Rate limit exceeded (429)",
+        "[API Error: 429 Too Many Requests]",
+        "API Error: 429 rate_limit_error",
+        "unexpected status 429 Too Many Requests: slow down",
+        "Error: 529 Overloaded",
+        "API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}",
+        "HTTP/1.1 529",
+        "{\"error\":{\"code\":429,\"message\":\"slow down\"}}",
+        "Error 429, Message: slow down",
+        "Request failed with status code 429",
+    ];
+
+    #[test]
+    fn numbers_that_hold_429_or_529_are_no_rate_limit() {
+        for text in NOT_STATUS_CODES {
+            assert_ne!(classify_plain(text).kind, ErrorKind::RateLimited, "{text}");
+            for cli in [StderrCli::Shared, StderrCli::Kimi, StderrCli::Antigravity] {
+                let e = classify_cli_stderr(cli, text);
+                assert_ne!(e.kind, ErrorKind::RateLimited, "{cli:?}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn real_429_and_529_messages_are_still_rate_limits() {
+        for text in STATUS_CODES {
+            assert_eq!(classify_plain(text).kind, ErrorKind::RateLimited, "{text}");
+        }
+    }
+}
+
+/// Review of #904: the shared capital `Error:` shape is every CLI's, so a tool's line in it
+/// reads like the CLI's own. Narrowed where no real CLI sample is lost; the rest is pinned.
+#[cfg(test)]
+mod r12_shared_error_lead {
+    use super::*;
+
+    /// A sign-in "required" for one action or one resource is a tool's (git push, a
+    /// registry), never the account signed out. No CLI's own sign-in words take that shape.
+    #[test]
+    fn a_sign_in_required_for_one_thing_is_a_tools() {
+        for text in [
+            "Error: authentication required to push",
+            "Error: Authentication required for registry https://registry.npmjs.org/",
+            "Error: login required to view this repository",
+            "Error: sign-in required for https://ghcr.io",
+        ] {
+            let e = classify_stderr(text);
+            assert_eq!(e.code, None, "{text}");
+            assert_eq!(e.kind, ErrorKind::Unknown, "{text}");
+        }
+        // The CLIs' own sign-in words, in the same shape, still sign the account out.
+        for text in [
+            "Error: Not logged in",
+            "Error: Authentication required",
+            "Error: authentication required. Please sign in.",
+            "Error: Login required. Please sign in to continue.",
+        ] {
+            assert_eq!(
+                classify_stderr(text).code,
+                Some(ReasonCode::NotSignedIn),
+                "{text}"
+            );
+        }
+    }
+
+    /// The limit, pinned: a tool's `Error:` line that says an account's billing or sign-in
+    /// words the way a CLI would ("Your subscription has expired", "Not logged in") still
+    /// reads as the CLI's refusal. Its words and shape are a real CLI refusal's
+    /// (`r9_refusals_on_stderr_keep_their_class`, codex's `Error: Not logged in`).
+    #[test]
+    fn a_tools_error_line_in_a_clis_own_words_still_reads_as_a_refusal() {
+        for (text, code) in [
+            (
+                "Error: Your subscription has expired",
+                ReasonCode::SubscriptionUnusable,
+            ),
+            (
+                "Error: you are not logged in to any GitHub hosts",
+                ReasonCode::NotSignedIn,
+            ),
+        ] {
+            assert_eq!(classify_stderr(text).code, Some(code), "{text}");
         }
     }
 }
