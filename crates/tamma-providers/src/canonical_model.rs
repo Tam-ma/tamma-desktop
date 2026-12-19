@@ -361,9 +361,13 @@ pub fn select_provider_variant(
         ReasoningEffort::Minimal,
         ReasoningEffort::Max,
     ];
-    let has_effort = candidates
-        .iter()
-        .any(|c| c.variant.effort.as_deref().and_then(ReasoningEffort::parse).is_some());
+    let has_effort = candidates.iter().any(|c| {
+        c.variant
+            .effort
+            .as_deref()
+            .and_then(ReasoningEffort::parse)
+            .is_some()
+    });
     if has_effort {
         for &target in DEFAULT_EFFORT_ORDER {
             if let Some(hit) = candidates.iter().find(|c| {
@@ -398,9 +402,7 @@ pub fn select_provider_variant(
 fn is_exact_full_id(parsed: &ParsedModel) -> bool {
     let lower = parsed.provider_id.trim().to_ascii_lowercase();
     let without_ctx = lower.split('[').next().unwrap_or(&lower);
-    let tail = without_ctx
-        .rsplit_once('/')
-        .map_or(without_ctx, |(_, t)| t);
+    let tail = without_ctx.rsplit_once('/').map_or(without_ctx, |(_, t)| t);
     tail == parsed.canonical.slug
         || parsed
             .canonical
@@ -564,12 +566,8 @@ fn split_family_version(slug: &str) -> (String, Option<String>) {
         // e.g. `claude-opus-5-5`, `claude-sonnet-4-6`, `claude-fable-5-2`
         if parts.len() >= 2 && is_version_token(parts[parts.len() - 1]) {
             if parts.len() >= 3
-                && parts[parts.len() - 2]
-                    .bytes()
-                    .all(|b| b.is_ascii_digit())
-                && parts[parts.len() - 1]
-                    .bytes()
-                    .all(|b| b.is_ascii_digit())
+                && parts[parts.len() - 2].bytes().all(|b| b.is_ascii_digit())
+                && parts[parts.len() - 1].bytes().all(|b| b.is_ascii_digit())
             {
                 let tier = parts[..parts.len() - 2].join("-");
                 let ver = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
@@ -705,7 +703,11 @@ mod tests {
                     ..ModelVariant::default()
                 },
             ),
-            (&opencode, "opencode/claude-opus-5-5", ModelVariant::default()),
+            (
+                &opencode,
+                "opencode/claude-opus-5-5",
+                ModelVariant::default(),
+            ),
             (
                 &opencode,
                 "anthropic/claude-opus-5-5",
@@ -762,7 +764,11 @@ mod tests {
             assert_eq!(parsed.canonical.slug, "glm-4.7", "raw={raw}");
             assert_eq!(parsed.canonical.vendor, "zhipu", "raw={raw}");
             assert_eq!(parsed.canonical.family, "glm", "raw={raw}");
-            assert_eq!(parsed.canonical.version.as_deref(), Some("4.7"), "raw={raw}");
+            assert_eq!(
+                parsed.canonical.version.as_deref(),
+                Some("4.7"),
+                "raw={raw}"
+            );
         }
 
         // Unknown hosted model on OpenRouter.
@@ -824,7 +830,11 @@ mod tests {
         assert_ne!(nested_acme.canonical.slug, nested_other.canonical.slug);
 
         // Multi-segment known vendor prefix (`openrouter/anthropic/claude-opus-5-5`).
-        let nested_opus = parse_model("openrouter/anthropic/claude-opus-5-5", &openrouter, &pricing);
+        let nested_opus = parse_model(
+            "openrouter/anthropic/claude-opus-5-5",
+            &openrouter,
+            &pricing,
+        );
         assert_eq!(nested_opus.canonical.slug, "claude-opus-5-5");
         assert_eq!(nested_opus.canonical.vendor, "anthropic");
 
