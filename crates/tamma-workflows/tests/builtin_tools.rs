@@ -113,6 +113,8 @@ fn args_for(tool: &str) -> Value {
         "watch.cancel" => json!({"watch_id": "watch-missing"}),
         "issue.work" => json!({"issue": "acme/app#12"}),
         "providers.limits" | "providers.models" | "chat.history" | "thread.history" => json!({}),
+        "context.search" => json!({"query": "decision"}),
+        "context.recall" => json!({}),
         "provider.switch" => json!({"target_kind": "self", "next_fallback": true}),
         other => panic!("{other}"),
     }
@@ -143,7 +145,11 @@ fn every_tool_is_governed_by_its_own_action_and_asks_below_the_maximum() {
         BUILTIN_TOOLS.iter().filter(|t| {
             !matches!(
                 t.name,
-                "providers.limits" | "providers.models" | "provider.switch"
+                "providers.limits"
+                    | "providers.models"
+                    | "provider.switch"
+                    | "context.search"
+                    | "context.recall"
             )
         })
     };
