@@ -1354,7 +1354,7 @@ pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
         PROCESS_STARTED => &["program", "subcommand", "argc", "cwd", "actor", "coalesced"],
         ACTS_DROPPED => &["actor", "count", "noSink", "queueFull", "sinkFailed"],
         STORAGE_CLEARED => &["op", "path", "category", "bytes", "files", "status"],
-        STATE_WRITTEN => &["path", "bytes", "status"],
+        STATE_WRITTEN => &["path", "bytes", "status", "actor", "coalesced"],
         APPROVAL_REQUESTED => APPROVAL_FIELDS,
         _ => return None,
     })
@@ -1421,7 +1421,7 @@ fn longest_string(v: &Value) -> usize {
 
 /// Tamma's own act types (outside any run): `decidedBy` and `actor` are `"tamma"` when absent.
 fn own_type(event_type: &str) -> bool {
-    matches!(event_type, PROCESS_STARTED | ACTS_DROPPED)
+    matches!(event_type, PROCESS_STARTED | ACTS_DROPPED | STATE_WRITTEN)
 }
 
 /// The reader's form of a stored act event, for tests: [`slim`] undone. Fills `decision` with

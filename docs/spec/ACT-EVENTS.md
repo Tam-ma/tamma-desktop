@@ -355,7 +355,8 @@ foldable: a burst of saves of one file is one event per window with `coalesced: 
 | `status` | `ok` (the file now holds them), or `failed` (it was left as it was; the temporary file is removed, and when it cannot be, the write's error says so) |
 
 Gate fields: `actionId` `fs.write`, `level` its level in the shipped matrix, `decision` `auto`,
-`decidedBy` and `actor` `tamma`. The file's content is never in the event.
+`decidedBy` and `actor` `tamma` (stored small, as on Tamma's other own acts), and `coalesced` on
+a folded burst. The file's content is never in the event.
 
 ### Turn-level facts
 

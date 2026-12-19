@@ -111,21 +111,23 @@ mod tests {
         write_bytes_atomic(&path, b"{\"version\":2}").unwrap();
         assert!(tamma_core::act_own::flush());
         drop(sink);
+        // The sink is process-wide: other tests' hubs save their own state meanwhile.
+        let shown = act::shown_path(&path.to_string_lossy(), None);
         let events = seen.lock().unwrap().clone();
         let written: Vec<_> = events
             .iter()
-            .filter(|e| e.event_type == act::STATE_WRITTEN)
+            .filter(|e| e.event_type == act::STATE_WRITTEN && e.payload["path"] == shown)
             .collect();
         assert_eq!(written.len(), 1, "{events:?}");
-        let p = &written[0].payload;
+        let stored = &written[0].payload;
+        assert!(stored.get("dropped").is_none(), "{stored}");
+        let p = act::full(act::STATE_WRITTEN, stored);
         assert_eq!(p["actionId"], "fs.write");
         assert_eq!(p["bytes"], 13);
         assert_eq!(p["status"], "ok");
-        assert_eq!(
-            p["path"],
-            act::shown_path(&path.to_string_lossy(), None),
-            "{p}"
-        );
+        assert_eq!(p["actor"], "tamma");
+        assert_eq!(p["decidedBy"], "tamma");
+        assert_eq!(p["decision"], "auto");
         assert_eq!(std::fs::read(&path).unwrap(), b"{\"version\":2}");
     }
 
