@@ -131,6 +131,7 @@ describe("Wave 8A — Quiet Studio, Usage & Limits, D5-4 / D5-5 / D9-4", () => {
 
   it("D5-4: checkpoints list, summary-first files, paged reader and a guarded restore", async () => {
     await renderShell();
+    ui.setShowDiffPrTab(true);
     ui.openRight("diff");
     const pane = await screen.findByTestId("right-pane");
     await userEvent.click(within(pane).getByRole("tab", { name: "Checkpoints" }));
@@ -154,6 +155,7 @@ describe("Wave 8A — Quiet Studio, Usage & Limits, D5-4 / D5-5 / D9-4", () => {
 
   it("D5-4: PR panel shows CI checks, stack layers and posts revision-bound review comments", async () => {
     await renderShell();
+    ui.setShowDiffPrTab(true);
     ui.openRight("diff");
     const pane = await screen.findByTestId("right-pane");
     await userEvent.click(within(pane).getByRole("tab", { name: "PR & CI" }));

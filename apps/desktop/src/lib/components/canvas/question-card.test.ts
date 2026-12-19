@@ -274,7 +274,7 @@ describe("QuestionCard and chat.ask projection", () => {
     await fireEvent.click(screen.getByTestId("question-card-option"));
     await fireEvent.click(screen.getByTestId("question-card-send"));
     await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
-    expect(sendSpy.mock.calls[0]?.[3]).toBe(openAsk.id);
+    expect(sendSpy.mock.calls[0]?.[4]).toBe(openAsk.id);
   });
 });
 

@@ -25,18 +25,30 @@
   import { hostedLawh, syncChip } from "../../lawh/hosted.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import CheckpointsPanel from "./CheckpointsPanel.svelte";
+  import OverviewTab from "./OverviewTab.svelte";
   import PrPanel from "./PrPanel.svelte";
   import Icon, { type IconName } from "../primitives/Icon.svelte";
   import VirtualStream from "../primitives/VirtualStream.svelte";
 
-  const TABS: { id: RightTab; label: string; short: string; icon: IconName }[] = [
-    { id: "lawh", label: "Decisions", short: "Decisions", icon: "vote" },
-    { id: "browser", label: "Browser", short: "Browser", icon: "globe" },
-    { id: "simulator", label: "Simulator", short: "Sim", icon: "smartphone" },
-    { id: "diff", label: "Diff / PR", short: "Diff", icon: "fileDiff" },
-  ];
-  const visibleTabs = $derived(TABS.filter((tab) => isRightTabEnabled(tab.id, i18n.experimental)));
-  const tabGridCols = $derived(visibleTabs.length === 4 ? "grid-cols-4" : visibleTabs.length === 3 ? "grid-cols-3" : "grid-cols-2");
+  const TABS = $derived<{ id: RightTab; label: string; short: string; icon: IconName }[]>([
+    { id: "overview", label: i18n.t("right.tab.overview"), short: i18n.t("right.tab.overview"), icon: "activity" },
+    { id: "lawh", label: i18n.t("right.tab.decisions"), short: i18n.t("right.tab.decisions"), icon: "vote" },
+    { id: "browser", label: i18n.t("right.tab.browser"), short: i18n.t("right.tab.browser"), icon: "globe" },
+    { id: "simulator", label: i18n.t("right.tab.simulator"), short: i18n.t("right.tab.simulatorShort"), icon: "smartphone" },
+    { id: "diff", label: i18n.t("right.tab.diff"), short: i18n.t("right.tab.diffShort"), icon: "fileDiff" },
+  ]);
+  const visibleTabs = $derived(TABS.filter((tab) => isRightTabEnabled(tab.id, i18n.experimental, ui.showDiffPrTab)));
+  const tabGridCols = $derived(
+    visibleTabs.length >= 5
+      ? "grid-cols-5"
+      : visibleTabs.length === 4
+        ? "grid-cols-4"
+        : visibleTabs.length === 3
+          ? "grid-cols-3"
+          : visibleTabs.length === 2
+            ? "grid-cols-2"
+            : "grid-cols-1",
+  );
   const DEVICES: { id: DevicePreset; label: string; icon: IconName; w: string }[] = [
     { id: "desktop", label: "Desktop", icon: "monitor", w: "100%" },
     { id: "tablet", label: "Tablet", icon: "tablet", w: "768px" },
@@ -47,7 +59,9 @@
 
   // -- Lawh -------------------------------------------------------------------
   $effect(() => {
-    if (daemon.connection.phase === "connected" && ui.rightTab === "lawh") {
+    // Overview (the default tab) shows decisions and tasks too, so it loads them as well,
+    // with or without Lawh: local task decisions open there when the Lawh tab is off.
+    if (daemon.connection.phase === "connected" && (ui.rightTab === "lawh" || ui.rightTab === "overview")) {
       void daemon.refreshDecisions().catch(() => {});
       void daemon.refreshTasks().catch(() => {});
     }
@@ -205,6 +219,8 @@
   /** What "Open Externally ↗" opens for each tab (null = nothing to open yet). */
   const externalTarget = $derived.by((): ExternalTarget | null => {
     switch (ui.rightTab) {
+      case "overview":
+        return null;
       case "lawh": {
         const d = projectDecisions[0];
         return d ? { kind: "url", url: d.url } : null;
@@ -253,7 +269,7 @@
   {/if}
 {/snippet}
 
-<aside class="flex h-full min-h-0 flex-col bg-surface" aria-label={i18n.browserEnabled || i18n.simulatorEnabled ? "Preview and decisions pane" : "Decisions and diff pane"} data-testid="right-pane">
+<aside class="flex h-full min-h-0 flex-col bg-surface" aria-label={i18n.browserEnabled || i18n.simulatorEnabled ? i18n.t("right.paneLabelPreview") : i18n.t("right.paneLabel")} data-testid="right-pane">
   <Tabs.Root value={ui.rightTab} onValueChange={(v) => ui.setRightTab(v as RightTab)} class="flex min-h-0 flex-1 flex-col">
     <Tabs.List class="grid h-11 shrink-0 {tabGridCols} gap-1 border-b border-line px-1.5 py-1.5">
       {#each visibleTabs as tab (tab.id)}
@@ -287,13 +303,18 @@
         </button>
         Auto-open
       </label>
-      {#if !hostedBar}
+      {#if !hostedBar && ui.rightTab !== "overview"}
         <button type="button" class="btn btn-sm ml-auto" disabled={!externalTarget} onclick={() => void openExternally()} title={externalTarget ? (externalTarget.kind === "simulator" ? "Open in Simulator.app" : "Open in the system browser") : "Nothing to open for this tab yet"} data-testid="right-open-externally">
           Open Externally ↗
         </button>
       {/if}
     </div>
     {#if externalError}<p class="border-b border-line bg-danger/10 px-3 py-1.5 text-xs text-danger" role="alert">{externalError}</p>{/if}
+
+    <!-- Overview (default tab; always available, works offline) ------------->
+    <Tabs.Content value="overview" class="min-h-0 flex-1 overflow-y-auto p-3">
+      <OverviewTab />
+    </Tabs.Content>
 
     <!-- Lawh (signed in with a Tamma account only) -------------------------->
     {#if lawhAccess.on}
@@ -439,7 +460,8 @@
     </Tabs.Content>
     {/if}
 
-    <!-- Diff / PR ----------------------------------------------------------->
+    <!-- Diff / PR (opt-in via Settings -> Show Diff / PR tab) --------------->
+    {#if ui.showDiffPrTab}
     <Tabs.Content value="diff" class="flex min-h-0 flex-1 flex-col">
       {#if pr}
         <div class="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2 text-xs" data-testid="pr-card">
@@ -491,5 +513,6 @@
         {/if}
       {/if}
     </Tabs.Content>
+    {/if}
   </Tabs.Root>
 </aside>

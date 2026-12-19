@@ -221,6 +221,22 @@ export interface AskQuestionItem {
   options: string[];
 }
 
+export interface ChatAttachmentInput {
+  name: string;
+  content: string;
+  mime_type?: string;
+}
+
+export interface MessageAttachment {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  lineCount: number;
+  preview?: string | null;
+  /** Full text kept locally on the optimistic echo for instant preview before/after replay. */
+  content?: string | null;
+}
+
 export interface MessageItem {
   kind: "message";
   failure?: string | null;
@@ -234,6 +250,7 @@ export interface MessageItem {
   role: "user" | "orc" | "system";
   author: string;
   text: string;
+  attachments?: MessageAttachment[];
   at: number;
   streaming: boolean;
   /** True when Tamma posted this message via `chat.ask` (interactive question card). */

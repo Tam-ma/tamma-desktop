@@ -591,7 +591,7 @@ describe("Settings: one home, two levels", () => {
     ui.setSettingsSection("appearance", "window");
     await waitFor(() => expect(within(screen.getByTestId("preferences")).getByTestId("prefs-panels")).toBeInTheDocument());
     expect(within(screen.getByTestId("preferences")).queryByRole("radiogroup", { name: "Theme" })).toBeNull();
-    const auto = within(screen.getByTestId("prefs-panels")).getByRole("switch");
+    const auto = within(screen.getByTestId("prefs-panels")).getByRole("switch", { name: /Open the side panel by itself|Auto-open/ });
     const before = ui.autoOpen;
     await userEvent.click(auto);
     expect(ui.autoOpen).toBe(!before);

@@ -53,6 +53,8 @@ import { arr, b, n, nOrNull, obj, s, sOrNull, type ChatModelPick, type DaemonOp,
 import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisions";
 import { providerLabel } from "../usage/model";
 import { accountLabel, catalogFromAccounts, type CatalogAccount } from "../chat/model-picker";
+import type { DraftAttachment } from "../chat/pasted-attachments";
+import type { ChatAttachmentInput, MessageAttachment } from "../ipc/types";
 import {
   AUTONOMY_MAX,
   AUTONOMY_MIN,
@@ -1079,6 +1081,7 @@ export class DaemonStore {
     text: string,
     commandId?: string,
     pick?: ChatModelPick | null,
+    attachments?: readonly DraftAttachment[] | null,
     targetAskId?: string | null,
   ): Promise<string | null> {
     const project_id = this.chatProjectId;
@@ -1087,6 +1090,20 @@ export class DaemonStore {
     const replyToAskId = commandId
       ? attachOpenAskAnswer(this.state, project_id, commandId, text, now, targetAskId)
       : null;
+    const staged = attachments && attachments.length > 0 ? attachments : null;
+    const echoAttachments: MessageAttachment[] | undefined = staged?.map((a) => ({
+      id: a.id,
+      name: a.name,
+      sizeBytes: a.sizeBytes,
+      lineCount: a.lineCount,
+      preview: a.preview,
+      content: a.content,
+    }));
+    const payloadAttachments: ChatAttachmentInput[] | undefined = staged?.map((a) => ({
+      name: a.name,
+      content: a.content,
+      mime_type: a.mimeType,
+    }));
     if (commandId) {
       pushThread(this.state, project_id, {
         kind: "message",
@@ -1097,6 +1114,7 @@ export class DaemonStore {
         streaming: false,
         text,
         ...(replyToAskId ? { replyToAskId } : {}),
+        ...(echoAttachments ? { attachments: echoAttachments } : {}),
       });
     }
     const echo = commandId ? this.state.threads[project_id]?.find(item => item.id === commandId) : undefined;
@@ -1110,6 +1128,7 @@ export class DaemonStore {
           op: "orc_chat",
           project_id,
           text,
+          ...(payloadAttachments ? { attachments: payloadAttachments } : {}),
           ...(commandId ? { command_id: commandId } : {}),
           ...(pick ? { model: { instance_id: pick.instance_id, model: pick.model }, ...(options ? { options } : {}) } : {}),
         },
