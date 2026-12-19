@@ -28,7 +28,7 @@ An orchestrator previously answered *"the plans are waiting on your answers"* fr
 4. **Computed Done Check (not model-judged):**
    - Every state claim in the answer is backed by a source actually read in this run.
    - Any claim without a read-in-this-run source fails the computed check and loops back to `gather`.
-5. **Actions:** Read-only tools for `gather`/`reconcile`, plus `message.send` to the main chat and `fix-stale` edits at their normal matrix levels. **Never ask the person** (`agent.ask.person` forbidden); this flow answers them.
+5. **Actions:** Read-only tools for `gather`/`reconcile` (`fs.read`, `git.read`, `forge.read`, `tracker.read`), the orchestrator's main-chat reply (not a remote `message.send.*` matrix action), and `fix-stale` edits at their normal matrix levels. **Never ask the person** (`agent.ask.person` forbidden); this flow answers them.
 6. **SaaS Parity:** Port `status-answer` to SaaS (`Tam-ma/tamma`) so the exact same job runs over the SaaS WebSocket chat.
 
 ## Part B — Right-Pane Overview (`apps/desktop/src/lib/components/right/RightPane.svelte`, own PR)

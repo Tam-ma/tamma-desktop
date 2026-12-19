@@ -10,7 +10,7 @@
 
 ```mermaid
 flowchart LR
-    W0["Wave 0: Triage Roles, No Overrides & status-answer<br/>(D15-1, D15-2, D15-2b, D15-3, D15-26)"] --> W1["Wave 1: Shared Base<br/>(D15-4..6b, D15-7)"]
+    W0["Wave 0: Triage Roles & No Overrides<br/>(D15-1, D15-2, D15-2b, D15-3; D15-26 starts)"] --> W1["Wave 1: Shared Base & status-answer Routing<br/>(D15-4..6b, D15-7, D15-26)"]
     W1 --> W2["Wave 2: First Four<br/>(D15-8..12)"]
     W2 --> W3["Wave 3: Test, Perf & DB<br/>(D15-13..15)"]
     W2 --> W4["Wave 4: Review, Ship, Sec & Support<br/>(D15-16..18)"]
