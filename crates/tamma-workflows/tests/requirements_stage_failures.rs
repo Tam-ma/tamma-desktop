@@ -26,6 +26,9 @@ struct Script {
     /// Once the script runs out: fail every turn with this (else the stage's normal reply).
     then_fail: Mutex<Option<PortError>>,
     turns: Mutex<Vec<String>>,
+    /// Per turn, whether the hub (when given) still set account `a` aside.
+    hub: Mutex<Option<Arc<tamma_providers::ProviderHub>>>,
+    a_set_aside: Mutex<Vec<bool>>,
 }
 
 impl std::fmt::Debug for Script {
@@ -49,6 +52,13 @@ fn reply_for(stage: &str) -> Value {
 impl RequirementsModel for Script {
     fn turn(&self, turn: &RequirementsTurn) -> Result<String, PortError> {
         self.turns.lock().unwrap().push(turn.stage.clone());
+        if let Some(hub) = self.hub.lock().unwrap().as_ref() {
+            let a = &hub.quota_snapshot(Some("a")).unwrap()["accounts"][0];
+            self.a_set_aside
+                .lock()
+                .unwrap()
+                .push(a["status"] == "cannot_run");
+        }
         match self.replies.lock().unwrap().pop_front() {
             Some(Reply::Text(t)) => return Ok(t),
             Some(Reply::Fail(e)) => return Err(e),
@@ -72,7 +82,16 @@ fn generic_failure() -> PortError {
 }
 
 fn open(h: &Harness, script: &Arc<Script>) -> Workflows {
+    open_with_hub(h, script, None)
+}
+
+fn open_with_hub(
+    h: &Harness,
+    script: &Arc<Script>,
+    hub: Option<Arc<tamma_providers::ProviderHub>>,
+) -> Workflows {
     let mut cfg = h.config();
+    cfg.ports.hub = hub;
     cfg.ports.requirements = script.clone();
     cfg.requirements.gate_work = true;
     let events = h.events.clone();
@@ -284,9 +303,9 @@ fn paused_notes(h: &Harness) -> usize {
         .count()
 }
 
-/// Review of #897 (round 2): while the step is paused, nothing but the delay or the person's
-/// own Continue drives it again: not a drive of the work run (a restart's recovery, the
-/// Orchestrator's resume) and not a drive of the requirements run itself.
+/// Review of #897 (rounds 2 and 3): while the step is paused, nothing but the delay or a
+/// Continue (a resume of the work run) drives it again: not a plain drive of the work run (a
+/// restart's recovery) and not a drive of the requirements run itself.
 #[test]
 fn a_paused_step_waits_out_its_delay_unless_the_person_continues() {
     let h = Harness::new();
@@ -308,8 +327,13 @@ fn a_paused_step_waits_out_its_delay_unless_the_person_continues() {
     let reopened = open(&h, &script);
     reopened.requirements_drive(&req).unwrap();
     assert_eq!(turns(&script), 3, "the pause holds across a restart");
-    // The person's own Continue lifts it at once.
-    wf.person_resumed(&work).unwrap();
+    // Continue lifts it at once (and the run no longer waits out the delay).
+    wf.workflow_resume(json!({"workflow_id": work}), "local:test")
+        .unwrap();
+    assert_eq!(
+        wf.workflow_status(json!({"workflow_id": work})).unwrap()["status"],
+        "running"
+    );
     assert!(kicked.lock().unwrap().contains(&req));
     wf.requirements_drive(&req).unwrap();
     assert_eq!(turns(&script), 6);
@@ -403,4 +427,192 @@ fn a_step_that_keeps_failing_stops_the_run_after_three_pauses() {
     assert!(wf.backoff_tick().unwrap().is_empty());
     wf.requirements_drive(&req).unwrap();
     assert_eq!(turns(&script), 12);
+}
+
+/// A Tamma reply in the chat that calls `calls`.
+fn chat_reply(text: &str, calls: &[(&str, Value)]) -> tamma_workflows::ports::ChatReply {
+    tamma_workflows::ports::ChatReply {
+        models: Default::default(),
+        text: text.into(),
+        tool_calls: calls
+            .iter()
+            .map(|(tool, args)| tamma_workflows::ports::ToolCall {
+                tool: (*tool).into(),
+                args: args.clone(),
+            })
+            .collect(),
+        provider_instance_id: None,
+        output_tokens: 1,
+    }
+}
+
+/// The run stopped; the Orchestrator's wake-up turn asks the person in the chat, the person
+/// writes "continue", and Tamma resumes the run with its own tool (`orc.tool.workflow.resume`).
+fn continue_in_chat(h: &Harness, wf: &Workflows, work: &str) {
+    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let wake: String = conn
+        .query_row(
+            "SELECT message_id FROM orc_messages WHERE project_id = 'proj'
+               AND channel = 'trigger' AND kind = 'run.failed' ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    h.chat.push(chat_reply(
+        "The run stopped.",
+        &[("chat.ask", json!({"question": "Shall I run it again?"}))],
+    ));
+    wf.orc_wake("proj", &wake).unwrap();
+    h.chat.push(chat_reply(
+        "Continuing the run.",
+        &[("workflow.resume", json!({"workflow_id": work}))],
+    ));
+    h.chat.push(chat_reply("It is running again.", &[]));
+    let out = wf
+        .orc_project_chat_from(
+            json!({"text": "continue", "project_id": "proj"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap();
+    let resumed: Vec<&Value> = out["tool_results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["tool"] == "workflow.resume")
+        .collect();
+    assert_eq!(resumed.len(), 1, "Tamma resumed the run with its tool");
+    assert_ne!(resumed[0]["status"], "denied");
+    assert_ne!(resumed[0]["status"], "failed");
+}
+
+/// Review of #897 (round 3): Desktop has no Continue button; the person types "continue" and
+/// Tamma resumes the run with `orc.tool.workflow.resume`. That resume runs the stopped step
+/// again (never a silent wait), whoever calls it, because Tamma itself stopped it.
+#[test]
+fn continuing_in_the_chat_runs_a_stopped_step_again() {
+    let h = Harness::new();
+    let script = Arc::new(Script::default());
+    *script.then_fail.lock().unwrap() = Some(generic_failure());
+    let (wf, kicked) = open_recording(&h, &script);
+    let work = start(&wf);
+    let req = req_of(&wf, &work);
+    wf.requirements_drive(&req).unwrap();
+    for _ in 0..3 {
+        h.clock.advance(6 * 60_000);
+        wf.backoff_tick().unwrap();
+        let _ = wf.drive(&work);
+        wf.requirements_drive(&req).unwrap();
+    }
+    assert_eq!(turns(&script), 12, "stopped after three pauses");
+    kicked.lock().unwrap().clear();
+    continue_in_chat(&h, &wf, &work);
+    assert!(
+        kicked.lock().unwrap().contains(&req),
+        "the resume drove the stopped step again"
+    );
+    wf.requirements_drive(&req).unwrap();
+    assert_eq!(turns(&script), 15, "the step ran again (and paused anew)");
+    assert_eq!(paused_notes(&h), 4, "the new pause is told, never silent");
+}
+
+/// Review of #897 (round 3): a run stopped because no account could take it, with an account
+/// its own tool refused for billing. The person's "continue" lets that account be tried again
+/// before the resumed step's first turn, so one Continue is enough.
+#[test]
+fn continuing_lifts_billing_refusals_before_the_first_turn() {
+    let h = Harness::new();
+    let (hub, _, factory) = scripted_hub_with_factory(&h.base);
+    factory
+        .account("a")
+        .set_probe(Err(tamma_providers::driver::ProviderError::refused(
+            tamma_providers::driver::ReasonCode::BillingPastDue,
+            "Claude Code can't use your Claude subscription, usually because a payment is past due",
+        )));
+    let _ = hub.probe("a");
+    assert_eq!(
+        hub.quota_snapshot(Some("a")).unwrap()["accounts"][0]["status"],
+        "cannot_run"
+    );
+    let script = Arc::new(Script::default());
+    *script.hub.lock().unwrap() = Some(hub.clone());
+    let accounts = [
+        json!({"account_id": "a", "provider": "Claude", "name": "Tool",
+        "state": "cannot_run", "code": "billing_past_due", "resets_at_ms": null}),
+    ];
+    script
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(Reply::Fail(PortError::no_account(&accounts)));
+    let wf = open_with_hub(&h, &script, Some(hub.clone()));
+    let work = start(&wf);
+    let req = req_of(&wf, &work);
+    assert_eq!(turns(&script), 1);
+    assert_eq!(*script.a_set_aside.lock().unwrap(), vec![true]);
+    // From here each kick of the step records whether `a` is still set aside at that moment.
+    let kicks: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+    {
+        let (kicks, hub) = (kicks.clone(), hub.clone());
+        wf.set_kicker(Arc::new(move |id: String| {
+            let a = &hub.quota_snapshot(Some("a")).unwrap()["accounts"][0];
+            kicks
+                .lock()
+                .unwrap()
+                .push((id, a["status"] == "cannot_run"));
+        }));
+    }
+    continue_in_chat(&h, &wf, &work);
+    let kicked: Vec<bool> = kicks
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(id, _)| *id == req)
+        .map(|(_, aside)| *aside)
+        .collect();
+    assert!(!kicked.is_empty(), "the resume ran the step again");
+    assert!(
+        kicked.iter().all(|aside| !aside),
+        "`a` was tried again before the step was kicked"
+    );
+    wf.requirements_drive(&req).unwrap();
+    let seen = script.a_set_aside.lock().unwrap().clone();
+    assert!(seen.len() >= 2, "the step ran again");
+    assert!(!seen[1], "its first turn found `a` back");
+}
+
+/// Review of #897 (round 3): a work run already waiting on an account limit keeps that wait
+/// when its requirements step pauses (never overwritten by the pause), and the chat is not
+/// told it tries again by itself, since nothing would: it says to press Continue.
+#[test]
+fn a_pause_never_overwrites_a_limits_wait_and_says_how_to_go_on() {
+    let h = Harness::new();
+    let script = Arc::new(Script::default());
+    *script.then_fail.lock().unwrap() = Some(generic_failure());
+    let (wf, _kicked) = open_recording(&h, &script);
+    let work = start(&wf);
+    let req = req_of(&wf, &work);
+    let limits = json!({"limits": {"accounts": [{"id": "a"}]}});
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE workflows SET status = 'waiting', escalation = ?2 WHERE workflow_id = ?1",
+        rusqlite::params![work, limits.to_string()],
+    )
+    .unwrap();
+    wf.requirements_drive(&req).unwrap();
+    assert_eq!(turns(&script), 3, "three tries, then a pause");
+    let escalation: String = db
+        .query_row(
+            "SELECT escalation FROM workflows WHERE workflow_id = ?1",
+            [&work],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let escalation: Value = serde_json::from_str(&escalation).unwrap();
+    assert!(escalation.get("limits").is_some(), "the limits wait stays");
+    assert!(escalation.get("cloud_backoff").is_none());
+    let notes = chat_notes(&h);
+    assert!(!notes.iter().any(|(_, t)| t.contains("tries again")));
+    assert!(notes.iter().any(|(_, t)| t.contains("Press Continue")));
 }

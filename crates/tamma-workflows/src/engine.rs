@@ -2269,6 +2269,27 @@ fn limits_wait_message(
     }
 }
 
+/// The run waits out the delay Tamma set after a requirements step kept failing.
+fn paused_after_stage_failures(wf: &WorkflowRow) -> bool {
+    wf.status == "waiting"
+        && wf
+            .escalation
+            .as_ref()
+            .is_some_and(|e| e["cloud_backoff"]["reason"] == "stage_failures")
+}
+
+/// Tamma stopped or paused this run by itself: no account could run it, a requirements step
+/// kept failing until Tamma stopped it, or Tamma paused that step for a while.
+fn stopped_by_tamma(wf: &WorkflowRow) -> bool {
+    let code = wf.escalation.as_ref().and_then(|e| e["code"].as_str());
+    (wf.status == "failed"
+        && matches!(
+            code,
+            Some(crate::ports::NO_ACCOUNT | crate::ports::REQUIREMENTS_STALLED)
+        ))
+        || paused_after_stage_failures(wf)
+}
+
 pub(crate) fn emit_resumed_event(
     conn: &Connection,
     wf: &WorkflowRow,
@@ -3246,7 +3267,7 @@ impl Workflows {
                 | crate::triage_markers::TriageReconcileOutcome::NotOwned => {}
             }
         }
-        self.tx(|tx| {
+        let stopped_by_tamma = self.tx(|tx| {
             let wf = load_workflow(tx, &p.workflow_id)?;
             if let Some(context) = p.context.clone() {
                 let previous = Self::read_supplied_context(wf.outputs.get("supplied_context"));
@@ -3260,9 +3281,28 @@ impl Workflows {
             if crate::done_gates::release(tx, &wf, principal, p.feedback.as_deref(), p.force_retest, &now)? {
                 crate::intake::follow_resumed_run(tx, &wf.workflow_id, &now)?;
                 let resumed = load_workflow(tx, &wf.workflow_id)?;
-                return wf_event(tx, "WORKFLOW.RUN.RESUMED", &resumed, "running", json!({"resumed_by": principal}));
+                wf_event(tx, "WORKFLOW.RUN.RESUMED", &resumed, "running", json!({"resumed_by": principal}))?;
+                return Ok(false);
+            }
+            // Tamma stopped or paused this run itself (no account could run it, or a
+            // requirements step kept failing): any resume, the person's own or the Orchestrator's
+            // on the person's "continue", lets the step run again now. Released in this
+            // transaction, so the drive below already sees it.
+            let stopped_by_tamma = stopped_by_tamma(&wf);
+            if stopped_by_tamma {
+                crate::requirements::store::release_trouble(tx, &wf.workflow_id)?;
             }
             match wf.status.as_str() {
+                "waiting" if paused_after_stage_failures(&wf) => {
+                    let changed = tx.execute(
+                        "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?2 WHERE workflow_id = ?1 AND generation = ?3 AND status = 'waiting'",
+                        params![wf.workflow_id, now, wf.generation],
+                    )?;
+                    if changed == 1 {
+                        wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}))?;
+                    }
+                    Ok(())
+                }
                 "waiting"
                     if self.cfg.ports.hub.is_none()
                         && wf
@@ -3297,8 +3337,16 @@ impl Workflows {
                 }
                 other => Err(WorkflowError::conflict(format!("workflow {} is {other} and cannot resume", wf.workflow_id))
                     .with_data(json!({"code": "WORKFLOW.STATE.TERMINAL", "status": other}))),
-            }
+            }?;
+            Ok(stopped_by_tamma)
         })?;
+        // Accounts set aside because their own tool refused them (billing, sign-in) are tried
+        // again on this resume, before the first drive below picks an account.
+        if stopped_by_tamma {
+            if let Some(hub) = self.cfg.ports.hub.as_ref() {
+                hub.recheck_refused_accounts();
+            }
+        }
         if p.wait.unwrap_or(true) {
             self.drive(&p.workflow_id)?;
         } else {
@@ -4085,9 +4133,17 @@ impl Workflows {
             .map_or_else(|| "requirements".to_owned(), |s| s.id().to_owned());
         self.tx(|tx| {
             let cur = load_workflow(tx, &wf.workflow_id)?;
-            // A run gathering its requirements already waits for them: it is parked the same.
+            // A run gathering its requirements is already `waiting` (for them, with no
+            // escalation): it is parked the same. A run waiting on anything else (an account
+            // limit, a question) keeps that wait: it is never overwritten here.
+            let waits_on_other = cur.status == "waiting"
+                && cur
+                    .escalation
+                    .as_ref()
+                    .is_some_and(|e| e.get("cloud_backoff").is_none());
             if cur.generation != wf.generation
                 || !matches!(cur.status.as_str(), "running" | "waiting")
+                || waits_on_other
             {
                 return Ok(false);
             }

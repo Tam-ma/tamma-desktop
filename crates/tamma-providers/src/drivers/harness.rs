@@ -720,82 +720,74 @@ pub fn classify_text(text: &str) -> ProviderError {
     classify_plain(text)
 }
 
-/// Lines another tool printed through the CLI's stderr ("gh: not logged in", "fatal:
-/// Authentication failed", "npm ERR! E401") or a test run's output ("FAILED test_login.py:
-/// expected 401", "Request failed with status code 401"): their sign-in or billing words are
-/// that tool's or that test's, never the account's.
-fn other_tool_line(line: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "gh:",
-        "git:",
-        "fatal:",
-        "remote:",
-        "error: failed to push",
-        "hint:",
-        "warning:",
-        "npm err!",
-        "npm error",
-        "npm warn",
-        "yarn ",
-        "pnpm ",
-        "docker:",
-        "aws:",
-        "gcloud",
-        "kubectl",
-        "ssh:",
-        "curl:",
-        "pip:",
-        "cargo:",
-        "stripe",
-        "heroku",
-        "vercel",
-        "netlify",
-        "+ ",
-        "$ ",
-        "failed ",
-        "passed ",
-        "error ",
-        "fail ",
-        "pass ",
-        "assertionerror",
-        "assert ",
-        "expected",
-        "received",
-        "at ",
-        ">",
-    ];
-    const TEST_WORDS: &[&str] = &[
-        "::test",
-        ".test.",
-        ".spec.",
-        "_test.",
-        "test_",
-        "assert",
-        " expected ",
-        "- expected",
-        "request failed with status code",
-        "returned 401",
-        "returned 403",
-        "status_code",
-        "statuscode",
-        "traceback",
-        "panicked at",
-    ];
-    let l = line.trim_start().to_ascii_lowercase();
-    PREFIXES.iter().any(|p| l.starts_with(p)) || TEST_WORDS.iter().any(|w| l.contains(w))
+/// The lines of a CLI's bare stderr that are the CLI's own error, as an allowlist of the
+/// CLIs' error shapes. Stderr also carries what the CLI's tools and test runs printed ("gh: not
+/// logged in", a Jest "\u{2715} shows a banner when payment is past due", a diff's `-
+/// "message": ...`, Rust's `left: "..."`): their billing or sign-in words are never the
+/// account's. A line counts when, unindented, it
+/// - opens with an error lead the CLIs print: `Error:`, `Error 403:`/`Error 402 ...`,
+///   `ERROR:`, `API Error`, `Received an error:`, Codex's `unexpected status 401 ...`, or a
+///   log line's timestamp then `ERROR`;
+/// - or is the whole stderr (up to three such lines), each a plain sentence: it starts with a
+///   capital letter and carries no test framing (`::`, check or cross marks, `expect(`,
+///   `assert`).
+fn cli_error_lines(stderr: &str) -> Vec<&str> {
+    static LOG_ERROR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let log_error = LOG_ERROR.get_or_init(|| {
+        regex::Regex::new(r"^\[?\d{4}-\d{2}-\d{2}[T ][\d:.]+Z?\]?\s+ERROR\b")
+            .expect("valid pattern")
+    });
+    static CODEX_STATUS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let codex_status = CODEX_STATUS
+        .get_or_init(|| regex::Regex::new(r"^unexpected status \d{3}\b").expect("valid pattern"));
+    let lead = |l: &str| {
+        let after_error = l.strip_prefix("Error ").unwrap_or_default();
+        l.starts_with("Error:")
+            || after_error.starts_with(|c: char| c.is_ascii_digit())
+            || l.starts_with("ERROR:")
+            || l.starts_with("API Error")
+            || l.starts_with("Received an error:")
+            || codex_status.is_match(l)
+            || log_error.is_match(l)
+    };
+    let plain_sentence = |l: &str| {
+        const FRAMING: &[&str] = &[
+            "::", "\u{2715}", "\u{2713}", "\u{2714}", "\u{2717}", "\u{2718}", "\u{25cf}",
+            "\u{203a}", "expect(", "assert",
+        ];
+        let lower = l.to_ascii_lowercase();
+        l.starts_with(|c: char| c.is_ascii_uppercase())
+            && !FRAMING.iter().any(|f| lower.contains(f))
+    };
+    let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+    let unindented = |l: &&str| !l.starts_with(char::is_whitespace);
+    let leads: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(unindented)
+        .filter(|l| lead(l))
+        .collect();
+    if !leads.is_empty() {
+        return leads;
+    }
+    if lines.len() <= 3 && lines.iter().all(|l| unindented(l) && plain_sentence(l)) {
+        return lines;
+    }
+    Vec::new()
 }
 
 /// [`classify_text`] for a CLI's bare stderr, which also carries what its tools and test runs
-/// printed. Lines from those are left out ([`other_tool_line`]); what is left is read for the
-/// account's own refusal ([`account_refusal`]). A sign-in failure counts only in the CLI's own
-/// sign-in words (that same pattern set): a bare "401" or "login" never signs the account out.
+/// printed. Only the CLI's own error lines ([`cli_error_lines`]) are read for the account's
+/// refusal ([`account_refusal`]). A sign-in failure counts only in the CLI's own sign-in
+/// words (that same pattern set): a bare "401" or "login" never signs the account out.
 pub fn classify_stderr(stderr: &str) -> ProviderError {
-    let own: Vec<&str> = stderr
-        .lines()
-        .filter(|l| !l.trim().is_empty() && !other_tool_line(l))
-        .collect();
+    let own = cli_error_lines(stderr);
     if own.is_empty() {
-        return ProviderError::new(ErrorKind::Unknown, stderr);
+        let mut e = classify_plain(stderr);
+        if matches!(e.kind, ErrorKind::AuthExpired | ErrorKind::CannotRun) {
+            e.kind = ErrorKind::Unknown;
+        }
+        return e;
     }
     let own = own.join("\n");
     if !tamma_core::disk_full::mentions_no_space(&own) {
@@ -3028,6 +3020,61 @@ mod r9_account_refusals {
             classify_stderr("Invalid API key · Please run /login").code,
             Some(ReasonCode::NotSignedIn)
         );
+    }
+
+    /// Review of #897 (round 3): stderr counts only in a CLI's own error shape. A test run's
+    /// output (Jest, Mocha, Vitest diffs, Rust `left:`/`right:`) quoting billing or sign-in
+    /// words is never the account's refusal, alone or around the CLI's own lines.
+    const R10_TEST_OUTPUT: &[&str] = &[
+        "  \u{2715} shows a banner when payment is past due (4 ms)",
+        "  left: \"Your subscription has expired\"",
+        "  right: \"Your subscription has expired\"",
+        "-   \"message\": \"Your organization has been disabled\",",
+        "+   \"message\": \"Your organization has been disabled\",",
+        "  \u{25cf} Billing \u{203a} renders when the token has expired",
+        "shows 'payment is past due' banner:",
+        "  shows 'payment is past due' banner:",
+        "  \u{2713} marks the account as subscription cancelled",
+        "    \u{2714} marks the account as subscription cancelled",
+    ];
+
+    #[test]
+    fn r10_test_runner_output_is_never_a_refusal() {
+        for text in R10_TEST_OUTPUT {
+            let e = classify_stderr(text);
+            assert_eq!(e.code, None, "{text}");
+            assert_ne!(e.kind, ErrorKind::CannotRun, "{text}");
+            assert_ne!(e.kind, ErrorKind::AuthExpired, "{text}");
+        }
+        let all = R10_TEST_OUTPUT.join("\n");
+        assert_eq!(classify_stderr(&all).code, None);
+    }
+
+    #[test]
+    fn r10_the_clis_own_error_lines_are_refusals_even_among_test_output() {
+        for (line, code) in [
+            (
+                "Error 403: your organization has been disabled",
+                ReasonCode::SubscriptionUnusable,
+            ),
+            ("Error 402 payment is past due", ReasonCode::BillingPastDue),
+            (
+                "Received an error: Not logged in \u{b7} Please run /login",
+                ReasonCode::NotSignedIn,
+            ),
+            (
+                "Error: Claude Code can't use your Claude subscription, usually because a payment is past due",
+                ReasonCode::BillingPastDue,
+            ),
+            (
+                "2026-12-19T10:00:00.000Z ERROR codex_core::client: unexpected status 401 Unauthorized: Your authentication token has been invalidated. Please try signing in again.",
+                ReasonCode::SignInExpired,
+            ),
+        ] {
+            assert_eq!(classify_stderr(line).code, Some(code), "{line}");
+            let mixed = format!("{}\n{line}\n{}", R10_TEST_OUTPUT[0], R10_TEST_OUTPUT[1]);
+            assert_eq!(classify_stderr(&mixed).code, Some(code), "{line}");
+        }
     }
 
     #[test]

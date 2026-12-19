@@ -678,44 +678,6 @@ fn workflow_status_call_with(
     Ok(status)
 }
 
-/// Resumes a run (`resume`), and only when that worked and the person asked (never an agent's
-/// resume) lets what held the run go: a requirements step paused after repeated failures and
-/// accounts their own tool refused for billing are tried again at once (`lift`). A resume
-/// that fails lifts nothing.
-pub(crate) fn resume_then_lift<T, E>(
-    is_agent: bool,
-    resume: impl FnOnce() -> Result<T, E>,
-    lift: impl FnOnce(),
-) -> Result<T, E> {
-    let out = resume()?;
-    if !is_agent {
-        lift();
-    }
-    Ok(out)
-}
-
-/// What the person's Continue on `workflow_id` lets go ([`resume_then_lift`]): its paused
-/// requirements step and accounts refused for billing (they may have paid). A new refusal
-/// sets an account aside again ([`tamma_providers::ProviderHub::recheck_refused_accounts`]).
-/// Blocking: the hub's lock.
-pub(crate) fn lift_after_person_resume(
-    wf: &Workflows,
-    hub: Option<&tamma_providers::ProviderHub>,
-    workflow_id: Option<&str>,
-) {
-    if let Some(id) = workflow_id {
-        if let Err(e) = wf.person_resumed(id) {
-            tracing::warn!(workflow_id = id, error = %e, "continue: paused step not released");
-        }
-    }
-    if let Some(hub) = hub {
-        let lifted = hub.recheck_refused_accounts();
-        if !lifted.is_empty() {
-            tracing::debug!(accounts = ?lifted, "continue: trying accounts refused for billing again");
-        }
-    }
-}
-
 pub(crate) async fn dispatch(
     state: &Arc<ServerState>,
     peer: &Peer,
@@ -769,7 +731,6 @@ pub(crate) async fn dispatch(
             && !is_agent);
     let threads = state.threads.clone();
     let turns = state.turns.clone();
-    let providers = state.providers.clone();
     match tokio::task::spawn_blocking(move || {
         if method == "workflow.status" {
             return workflow_status_call(&wf, &turns, threads.as_deref(), is_agent, raw);
@@ -838,47 +799,12 @@ pub(crate) async fn dispatch(
                 }
             }
         }
-        if method == "workflow.resume" {
-            let id = raw["workflow_id"].as_str().map(str::to_owned);
-            return resume_then_lift(
-                is_agent,
-                || wf.workflow_resume(raw, &principal).map_err(rpc_error),
-                || lift_after_person_resume(&wf, providers.as_deref(), id.as_deref()),
-            );
-        }
         call(&wf, &principal, &method, raw).map_err(rpc_error)
     })
     .await
     {
         Ok(r) => r,
         Err(_) => Err(RpcError::new(ErrorCode::Internal, "workflow task failed")),
-    }
-}
-
-#[cfg(test)]
-mod resume_lift_tests {
-    use super::resume_then_lift;
-    use std::cell::Cell;
-
-    /// Review of #897: Continue lets a run's holds go only after it resumed, and only for the
-    /// person, never for an agent's resume.
-    #[test]
-    fn only_a_persons_resume_that_worked_lifts_anything() {
-        for (is_agent, works, lifts) in [
-            (false, true, true),
-            (true, true, false),
-            (false, false, false),
-            (true, false, false),
-        ] {
-            let lifted = Cell::new(false);
-            let out = resume_then_lift(
-                is_agent,
-                || if works { Ok(1) } else { Err("not resumable") },
-                || lifted.set(true),
-            );
-            assert_eq!(out.is_ok(), works);
-            assert_eq!(lifted.get(), lifts, "agent={is_agent} works={works}");
-        }
     }
 }
 

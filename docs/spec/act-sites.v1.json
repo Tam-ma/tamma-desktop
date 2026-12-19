@@ -8523,6 +8523,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/requirements/store.rs",
+      "function": "release_trouble",
+      "kind": "durable_state",
+      "site": "Ok(conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/requirements/store.rs",
       "function": "save",
       "kind": "durable_state",
       "site": "conn.execute("

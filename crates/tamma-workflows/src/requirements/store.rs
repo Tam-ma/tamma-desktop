@@ -457,6 +457,19 @@ pub(crate) fn set_trouble(conn: &Connection, run_id: &str, t: &StageTrouble) -> 
     Ok(())
 }
 
+/// Clears the stage trouble of the active requirements runs of work run `workflow_id` that
+/// Tamma paused or stopped, so their step runs again. One guarded write: a count recorded
+/// meanwhile by the driver is never lost to a stale read.
+pub(crate) fn release_trouble(conn: &Connection, workflow_id: &str) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE requirements_runs SET trouble_in_a_row = 0, failed_in_a_row = 0,
+            pauses_in_a_row = 0, paused_until_ms = NULL
+         WHERE work_workflow_id = ?1 AND status = ?2
+           AND (paused_until_ms IS NOT NULL OR pauses_in_a_row > 0)",
+        params![workflow_id, status::ACTIVE],
+    )?)
+}
+
 pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
     fn parse<T: serde::de::DeserializeOwned + Default>(s: String) -> T {
         serde_json::from_str(&s).unwrap_or_default()
