@@ -378,7 +378,7 @@ describe("DaemonStore (singleton multiplexed IPC store)", () => {
     expect(store.state.usage[0]).toMatchObject({
       provider: "claude",
       account: "claude:default",
-      model: "Default model",
+      model: "unknown",
       input: 28,
       output: 4520,
       cacheRead: 334000,

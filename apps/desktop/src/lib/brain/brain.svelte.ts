@@ -164,12 +164,16 @@ class TammaAiStore {
     await this.act({ op: "brain_device_revoke" });
   }
 
+  private waitLoadSeq = 0;
+
   /** Reads every open question or approval of paused runs (`brain_run_pending`). */
   async loadWaits(): Promise<BrainWait[]> {
+    const seq = ++this.waitLoadSeq;
     try {
-      this.waits = normalizeBrainWaits(await this.call({ op: "brain_run_pending" }));
+      const next = normalizeBrainWaits(await this.call({ op: "brain_run_pending" }));
+      if (seq === this.waitLoadSeq) this.waits = next;
     } catch {
-      this.waits = [];
+      if (seq === this.waitLoadSeq) this.waits = [];
     }
     return this.waits;
   }
@@ -188,6 +192,7 @@ class TammaAiStore {
         choice,
         ...(text ? { answer: text } : {}),
       });
+      this.waitLoadSeq += 1;
       this.waits = this.waits.filter((w) => w.runId !== wait.runId || w.waitId !== wait.waitId);
       return true;
     } catch (e) {
@@ -202,7 +207,10 @@ class TammaAiStore {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = async () => {
       if (this.status?.enabled) await this.loadWaits();
-      else this.waits = [];
+      else {
+        this.waitLoadSeq += 1;
+        this.waits = [];
+      }
       if (!stopped) timer = setTimeout(() => void tick(), this.waitPollMs);
     };
     void tick();

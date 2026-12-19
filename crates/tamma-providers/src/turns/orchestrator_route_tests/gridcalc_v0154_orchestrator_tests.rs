@@ -515,10 +515,13 @@ fn a_judged_unknown_program_is_remembered_and_answered_without_the_model_next_ti
     assert_eq!(a["remembered"]["source"], "orchestrator", "{a:#}");
     assert_eq!(a["remembered"]["entryId"], "am-0", "{a:#}");
     assert!(waited < Duration::from_secs(2), "{waited:?}");
-    // The replay itself is the engine's classing of the call's paths: no model, no wait. The
-    // best of three, so a test machine busy with other tests does not stand for the path.
-    let mut best = a["routing"]["judge"]["delayMs"].as_u64().unwrap();
-    for i in 0..2 {
+    // The replay itself is the engine's classing of the call's paths: no model, no wait. Its
+    // work is fixed (the same few classings and disk looks each time), and a busy test machine
+    // (other tests on the same cores, a virus scanner on the first look at a file) only adds to
+    // it. So the fastest of several replays is the path's own cost, and a slow one stands for
+    // the machine: the bound is held to the fastest of eight, on every platform.
+    let mut samples = vec![a["routing"]["judge"]["delayMs"].as_u64().unwrap()];
+    for i in 0..7 {
         let req = bash(&format!("check-ignore-r{i}"), "git annotate -s SPEC.md");
         let (decision, _, audits) = g.ask(
             &format!("wf-l3-r{i}"),
@@ -529,9 +532,10 @@ fn a_judged_unknown_program_is_remembered_and_answered_without_the_model_next_ti
         );
         assert_eq!(decision, ApprovalDecision::AllowOnce);
         let a = audits.last().unwrap();
-        best = best.min(a["routing"]["judge"]["delayMs"].as_u64().unwrap());
+        samples.push(a["routing"]["judge"]["delayMs"].as_u64().unwrap());
     }
-    assert!(best <= 10, "replay took {best} ms");
+    let best = samples.iter().min().unwrap();
+    assert!(*best <= 10, "replay took {best} ms at best, of {samples:?}");
     assert_eq!(judge.calls(), 1);
     assert_eq!(kept.rows.lock().unwrap().len(), 1);
 }

@@ -450,6 +450,16 @@ impl MeasuredRecord {
     pub const MAX_KEPT: usize = 32;
 }
 
+/// A coding check a step could not run on this computer, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnavailableCheck {
+    pub stage: String,
+    pub id: String,
+    pub why: String,
+    /// The check must pass for the stage to pass, so it was recorded as failed (not skipped).
+    pub required: bool,
+}
+
 /// What a run keeps on this computer besides its documents: the closed values the UI shows
 /// and the local text the next stages need. Never sent, never in events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -573,6 +583,18 @@ pub struct Facts {
     /// Why Tamma did not accept red's last measured result, `None` once it is accepted.
     #[serde(default)]
     pub red_refused: Option<super::trusted::RedRefusal>,
+    /// The filing (its command id) this computer asked the person to approve through the
+    /// server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_issue_asked: Option<String>,
+    /// The filing (its command id) the person approved at the run's card on this computer.
+    /// Only this approval files a step sent again: a resent step alone is not one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_issue_approved: Option<String>,
+    /// Why the last filing failed (`no_permission`, `no_token` or `failed`; see
+    /// [`crate::deferred_issue::failure`]), shown on the run's card. Never the tracker's message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_issue_failure: Option<String>,
     /// Every red result Tamma did not accept, oldest first.
     #[serde(default)]
     pub red_refusals: Vec<RedRefusalRecord>,
@@ -585,6 +607,10 @@ pub struct Facts {
     pub lint_passed: Option<bool>,
     #[serde(default)]
     pub coding_checks: Vec<(String, String, String)>,
+    /// Checks a coding step said it could not run on this computer (no browser, device or
+    /// service), with why: an optional one was skipped (sent as `n/a`), a required one failed.
+    #[serde(default)]
+    pub unavailable_checks: Vec<UnavailableCheck>,
     #[serde(default)]
     pub red_change_reason: Option<String>,
     /// The debug hand-off's confirmed root cause (for green's next attempt).

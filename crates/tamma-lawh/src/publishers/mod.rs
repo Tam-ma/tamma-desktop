@@ -25,6 +25,8 @@ enum Kind {
     Long,
     Number,
     Object,
+    /// Array of strings, rendered as a bulleted list.
+    List,
     /// Array of objects keyed by `id` field, with ordered columns.
     Items(&'static str, &'static [&'static str]),
 }
@@ -54,7 +56,7 @@ struct DocType {
     sections: &'static [Sec],
 }
 
-use Kind::{Items, Long, Number, Object, Text};
+use Kind::{Items, List, Long, Number, Object, Text};
 
 const REGISTRY: &[DocType] = &[
     DocType {
@@ -350,6 +352,40 @@ const REGISTRY: &[DocType] = &[
             s("ux", "UX design brief", Object, false),
         ],
     },
+    DocType {
+        wire: "epic",
+        name: "Epic",
+        surface: "An epic's goal, scope and success measures",
+        sections: &[
+            s("title", "Title", Text, false),
+            s("goal", "Goal", Text, true),
+            s("context", "Context", Long, true),
+            s("inScope", "In scope", List, true),
+            s("outOfScope", "Out of scope", List, false),
+            s("successMeasures", "Success measures", List, true),
+        ],
+    },
+    DocType {
+        wire: "stories",
+        name: "Stories",
+        surface: "User stories with their acceptance criteria",
+        sections: &[s(
+            "stories",
+            "Stories",
+            Items(
+                "id",
+                &[
+                    "title",
+                    "asA",
+                    "iWant",
+                    "soThat",
+                    "acceptanceCriteria",
+                    "dependsOn",
+                ],
+            ),
+            true,
+        )],
+    },
 ];
 
 /// Every supported wire key (contract order).
@@ -532,6 +568,9 @@ pub fn render(doc: &TypedDocument) -> Result<Rendered> {
             }
             (Kind::Number, Some(Value::Number(_))) => true,
             (Kind::Object, Some(Value::Object(_))) => true,
+            (Kind::List, Some(Value::Array(a))) => {
+                a.iter().all(Value::is_string) && (!sec.required || !a.is_empty())
+            }
             (Kind::Items(..), Some(Value::Array(a))) => !sec.required || !a.is_empty(),
             _ => false,
         };
@@ -577,6 +616,17 @@ pub fn render(doc: &TypedDocument) -> Result<Rendered> {
         match sec.kind {
             Kind::Text | Kind::Number | Kind::Object => {
                 let _ = write!(main, "<div class=\"value\">{}</div>", inline(v));
+            }
+            Kind::List => {
+                main.push_str("<ul>");
+                for item in v.as_array().map(Vec::as_slice).unwrap_or_default() {
+                    let _ = write!(
+                        main,
+                        "<li>{}</li>",
+                        escape(item.as_str().unwrap_or_default())
+                    );
+                }
+                main.push_str("</ul>");
             }
             Kind::Long => {
                 let text = v.as_str().unwrap_or_default();
@@ -850,9 +900,9 @@ mod tests {
         assert!(matches!(descriptor.kind, Items("id", &["source"])));
         assert!(!descriptor.required);
         let types = document_types();
-        assert_eq!(types.len(), 18);
+        assert_eq!(types.len(), 20);
         let set: std::collections::BTreeSet<_> = types.iter().collect();
-        assert_eq!(set.len(), 18);
+        assert_eq!(set.len(), 20);
     }
 
     #[test]

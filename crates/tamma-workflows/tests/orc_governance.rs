@@ -1291,3 +1291,190 @@ fn every_bad_start_argument_is_named_and_the_list_is_capped() {
         assert!(!reason.contains("SECRET"), "never a value: {reason}");
     }
 }
+
+#[test]
+fn local_action_overrides_allow_only_actions_with_min_level_and_drop_disallowed_meta_keys() {
+    use tamma_decide::matrix::{ActionMatrix, LevelResolver, LevelSource};
+    use tamma_workflows::governance::{
+        resolve_threshold_with, shipped_catalog, shipped_matrix, AutonomyPolicy, Decision,
+        ALWAYS_HUMAN,
+    };
+
+    const ACK: &str = "always-ask-warning/1";
+
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+
+    // 1. Every shipped-101 action without `min_level` (all 60 unlocked 101s + all locked 101s)
+    //    is refused by `governance_action_override_set` and stays at 101 (`human`).
+    let matrix = shipped_matrix();
+    let mut refused_unlocked_101 = 0usize;
+    let mut refused_locked_101 = 0usize;
+    for action in &matrix.actions {
+        if action.level != ALWAYS_HUMAN || action.min_level.is_some() {
+            continue;
+        }
+        let err = wf
+            .governance_action_override_set(
+                json!({"action_id": action.id, "level": 1, "acknowledged": ACK}),
+                "local:test",
+            )
+            .expect_err(&format!("{} must not accept a local override", action.id));
+        let code = err.data.as_ref().and_then(|d| d["code"].as_str());
+        if action.locked {
+            assert_eq!(code, Some("POLICY.OVERRIDE.LOCKED"), "{}", action.id);
+            refused_locked_101 += 1;
+        } else {
+            assert_eq!(code, Some("POLICY.OVERRIDE.NOT_ALLOWED"), "{}", action.id);
+            refused_unlocked_101 += 1;
+        }
+        let checked = wf
+            .governance_policy_check(json!({"action_key": action.id}))
+            .unwrap();
+        assert_eq!(checked["decision"], "human", "{}", action.id);
+        assert_eq!(checked["min_autonomy"], ALWAYS_HUMAN, "{}", action.id);
+    }
+    assert!(refused_unlocked_101 >= 55, "{refused_unlocked_101}");
+    assert!(refused_locked_101 >= 8, "{refused_locked_101}");
+
+    // 2. Sub-101 actions (e.g. `agent.rollback` at 80, `git.push` at 60) are also refused.
+    for action_id in ["agent.rollback", "git.push"] {
+        let err = wf
+            .governance_action_override_set(
+                json!({"action_id": action_id, "level": 1}),
+                "local:test",
+            )
+            .expect_err(&format!("{action_id} must be refused"));
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some("POLICY.OVERRIDE.NOT_ALLOWED"),
+            "{action_id}: {err:?}"
+        );
+    }
+    assert_eq!(
+        wf.governance_policy_check(json!({"action_key": "agent.rollback"}))
+            .unwrap()["decision"],
+        "human"
+    );
+
+    // 3. Even a direct `resolve_threshold_with` caller using a custom `LevelResolver` cannot
+    //    bypass the shipped 101 floor on actions without `min_level`, whereas
+    //    `orc.resolve.ambiguity` (`min_level = 100`) resolves to 100 (clamped from 1).
+    #[derive(Debug)]
+    struct ForceOne;
+    impl LevelResolver for ForceOne {
+        fn effective_level(&self, _m: &ActionMatrix, _id: &str) -> Option<(u8, LevelSource)> {
+            Some((1, LevelSource::Override))
+        }
+    }
+    let policy_100 = AutonomyPolicy {
+        global_dial: 100,
+        ..AutonomyPolicy::default()
+    };
+    for id in [
+        "secret.reveal",
+        "deploy.production",
+        "purchase.make",
+        "db.drop.shared",
+        "repo.delete",
+        "git.push.force.shared",
+        "spend.over_limit",
+        "agent.ask.person",
+    ] {
+        let r = resolve_threshold_with(shipped_catalog(), &policy_100, id, 100, &ForceOne);
+        assert_eq!(r.decision, Decision::Human, "{id}");
+        assert_eq!(r.min_autonomy, ALWAYS_HUMAN, "{id}");
+        assert!(r.always_escalate, "{id}");
+    }
+    let amb = resolve_threshold_with(
+        shipped_catalog(),
+        &policy_100,
+        "orc.resolve.ambiguity",
+        100,
+        &ForceOne,
+    );
+    assert_eq!(amb.decision, Decision::Automated);
+    assert_eq!(amb.min_autonomy, 100);
+
+    // 4. Hand-written `policy.action_overrides` meta row containing disallowed keys (with no ack)
+    //    is ignored immediately when read and dropped on reopen (emitting
+    //    `POLICY.CUSTOM_LEVELS.DROPPED`), while `orc.resolve.ambiguity` is clamped to 100.
+    let db = h
+        .base
+        .join("state")
+        .join("workflows")
+        .join("workflows.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![
+                tamma_workflows::policy::ACTION_OVERRIDES_META_KEY,
+                json!({
+                    "shell.run.elevated": {"level": 1},
+                    "governance.change": {"level": 1},
+                    "secret.reveal": {"level": 1},
+                    "deploy.production": {"level": 1},
+                    "agent.rollback": {"level": 1},
+                    "orc.resolve.ambiguity": {"level": 1}
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+    }
+    for (id, expected_min) in [
+        ("shell.run.elevated", ALWAYS_HUMAN),
+        ("governance.change", ALWAYS_HUMAN),
+        ("secret.reveal", ALWAYS_HUMAN),
+        ("deploy.production", ALWAYS_HUMAN),
+        ("agent.rollback", 80),
+        ("orc.resolve.ambiguity", 100),
+    ] {
+        let checked = wf
+            .governance_policy_check(json!({"action_key": id}))
+            .unwrap();
+        assert_eq!(checked["decision"], "human", "dial 75 {id}: {checked}");
+        assert_eq!(checked["min_autonomy"], expected_min, "{id}: {checked}");
+    }
+    let listed = wf.governance_action_override_list().unwrap();
+    let keys: Vec<&str> = listed["overrides"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, vec!["orc.resolve.ambiguity"], "{listed}");
+    assert_eq!(listed["overrides"]["orc.resolve.ambiguity"]["level"], 100);
+
+    // Reopening drops the 5 disallowed keys and emits `POLICY.CUSTOM_LEVELS.DROPPED`,
+    // keeping `orc.resolve.ambiguity` clamped to 100.
+    drop(wf);
+    let wf = h.open();
+    wf.flush();
+    let dropped = h.events_of("POLICY.CUSTOM_LEVELS.DROPPED");
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert_eq!(dropped[0]["actionAssignments"], 5, "{dropped:?}");
+    let listed_after = wf.governance_action_override_list().unwrap();
+    assert_eq!(
+        listed_after["overrides"]["orc.resolve.ambiguity"]["level"],
+        100
+    );
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let raw: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            [tamma_workflows::policy::ACTION_OVERRIDES_META_KEY],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let stored: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        stored.as_object().unwrap().keys().collect::<Vec<_>>(),
+        vec!["orc.resolve.ambiguity"],
+        "{stored}"
+    );
+}

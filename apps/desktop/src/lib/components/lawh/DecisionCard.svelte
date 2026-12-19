@@ -105,17 +105,15 @@
   const needsFeedback = $derived(isTask && (isMultiVoter ? selected === "request_revision" : pendingOption === "request_revision"));
   const project = $derived(daemon.state.projects.find((p) => p.id === decision.projectId)?.name ?? decision.projectId);
   const reviewKind = $derived(decision.documentType === "plan" ? "plan" : "diff");
-  const reviewVersion = $derived.by(() => {
-    const row = daemon.state.threads[decision.projectId]?.find((item) =>
-      item.kind === "review" && item.workflowId === decision.workflowId && item.reviewKind === reviewKind,
-    );
-    return row?.kind === "review" ? row.version : "";
-  });
   const headerLabel = $derived(formatDecisionHeader(decision, project));
   const displayTitle = $derived(plainDecisionTitle(decision.title, decision));
   const escalation = $derived(decision.escalation);
   const displaySummary = $derived(escalation ? escalationSummary(decision.summary, escalation) : plainDecisionSummary(decision.summary, decision));
-  const reason = $derived(escalation ? plainNotDoneTitle(escalationReason(escalation)) : "");
+  const reason = $derived.by(() => {
+    if (!escalation) return "";
+    const text = escalationReason(escalation);
+    return decision.notDoneChecks ? plainNotDoneTitle(text, decision.notDoneChecks) : text;
+  });
   const question = $derived(escalation?.question ? escalationText(escalation.question) : "");
   const replying = $derived(Boolean(escalation?.question) && pendingOption === "request_revision");
   let showHygiene = $state(false);
@@ -420,6 +418,12 @@
     {#if verdict}<span class="chip text-muted" data-testid="decision-verdict">{verdict}</span>{/if}
   </div>
   {#if decision.context}<p class="mt-1 text-2xs text-muted" data-testid="decision-context"><Icon name="info" size={11} class="me-1 inline" />{decision.context}</p>{/if}
+  {#if decision.command}
+    <pre class="mt-2 max-h-48 overflow-auto rounded-md border border-line bg-surface-2 px-2.5 py-2 font-mono text-xs whitespace-pre-wrap break-all text-fg select-text" dir="ltr" data-testid="decision-command"><code>{decision.command}</code></pre>
+    {#if decision.commandTruncated && decision.commandTruncated > 0}
+      <p class="mt-1 text-2xs text-muted" data-testid="decision-command-truncated">{i18n.t("decision.commandTruncated", { count: decision.commandTruncated })}</p>
+    {/if}
+  {/if}
   {#if escalation}
     {#if displaySummary}<p class="mt-1 whitespace-pre-wrap break-words text-muted" data-testid="decision-escalation-summary">{displaySummary}</p>{/if}
     {#if reason && reason !== displaySummary && reason !== displayTitle}<p class="mt-1 whitespace-pre-wrap break-words text-muted" data-testid="decision-escalation-reason">{reason}</p>{/if}
@@ -461,7 +465,9 @@
       </ul>
     {/if}
     {#if escalation.reviewKind && decision.workflowId && decision.documentType !== "plan" && decision.documentType !== "review"}
-      <ReviewThread workflowId={decision.workflowId} kind={escalation.reviewKind} documentId={escalation.reviewId ?? decision.documentId} />
+      <ReviewThread workflowId={decision.workflowId} kind={escalation.reviewKind}
+        version={daemon.reviewVersion(decision.projectId, decision.workflowId, escalation.reviewKind)}
+        documentId={escalation.reviewId ?? decision.documentId} />
     {/if}
   {:else if displaySummary && (!compact || isTask)}
     <CollapsibleSummary text={displaySummary} class="mt-1 text-muted" />
@@ -496,7 +502,9 @@
   {:else if decision.commitPush}<p class="mt-2 text-xs text-muted" data-testid="commit-push-note">{i18n.t(decision.commitPushOnly ? "commitPush.approvePushNote" : "commitPush.approveNote")}</p>{/if}
   {#if decision.documentBody || decision.documentId}
     {#if decision.workflowId && (decision.documentType === "plan" || decision.documentType === "review")}
-      <ReviewThread workflowId={decision.workflowId} kind={reviewKind} version={reviewVersion} documentId={decision.documentId} />
+      <ReviewThread workflowId={decision.workflowId} kind={reviewKind}
+        version={daemon.reviewVersion(decision.projectId, decision.workflowId, reviewKind)}
+        documentId={decision.documentId} />
     {/if}
     <DocumentPreview {decision} hideVerdict={!!verdict} projectName={project} maxHeight={compact ? "14rem" : "22rem"} />
   {/if}
@@ -647,7 +655,8 @@
         <p class="mt-2 text-2xs text-muted" data-testid="decided-by">{i18n.t("decision.decidedBy", { who: decision.decidedBy.who, surface: decision.decidedBy.surface, time: i18n.time(decision.decidedBy.at) })}</p>
       {/if}
     {:else}
-      <footer class="sticky bottom-0 z-10 -mx-4 mt-3 border-t border-line bg-surface px-4 py-2">
+      <!-- A clarification can fill the pane. Pinning its fields to the bottom covers the heading and badges. -->
+      <footer class="-mx-4 mt-3 border-t border-line bg-surface px-4 py-2 {isClarification ? '' : 'sticky bottom-0 z-10'}">
         {#if blockedByCliDaemon}
           <div
             class="mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-warn/40 bg-warn/10 px-2.5 py-2 text-xs text-fg"

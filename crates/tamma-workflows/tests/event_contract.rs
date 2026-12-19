@@ -226,6 +226,9 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
     h.runner.outcomes(&[false, true, false, true, false]);
+    // Its diff review names the worktree with a miscopied id: the run corrects it and emits
+    // WORKFLOW.LIFECYCLE.SUBJECT_ID_CORRECTED (see tests/review_subject_id.rs).
+    h.agent.miscopy_next_subject_id("diff", "wt-miscopied");
     let fixed = wf.workflow_start(json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-FIX", "project_id": "proj", "repo_path": repo_s, "test_command": ["make", "test"]}), "local:test").unwrap();
     assert!(
         h.events
@@ -630,19 +633,23 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     let sq_done = wf.run_side_quest(&sq_project, &sq_id).unwrap();
     assert_eq!(sq_done["status"], "completed", "{sq_done}");
 
-    // An accepted criterion asks for an exact string the change adds as a literal: the
-    // completion check changes it and runs the tests once per change (with the harness's own
-    // implementer, not the failing one above).
+    // The literal in the code is proven by mutations. The test also uses its
+    // expected label as input, so the person accepts that label before a fix.
     drop(wf);
     let wf = h.open();
     wf.confirm_caller_test_commands_for_tests();
     h.implementer.on(
         ImplementPhase::Green,
-        &[(
-            "src/status.rs",
-            "pub fn status() -> &'static str { \"ready: yes\" }\n",
-        )],
+        &[
+            ("src/status.rs", "pub fn status() -> &'static str { \"ready: yes\" }\n"),
+            ("test/status.test.js", "test('ac1_status', () => {\n  const out = status('label: 1');\n  assert.equal(out.label, 'label: 1');\n});\n"),
+        ],
     );
+    h.implementer.on(
+        ImplementPhase::Fix,
+        &[("src/details.rs", "pub fn details() {}\n")],
+    );
+    // Fail all three mutations of the code literal on each head.
     h.runner.outcomes(&[false, true, true, false, false, false]);
     wf.governance_dial_set(json!({"value": 0}), "local:test")
         .unwrap();
@@ -655,11 +662,11 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
              status, phase, stage, waiting_for, max_rounds, started_at_ms, updated_at_ms)
          VALUES ('req-exact','adl.requirements','local','proj','thread','wire','chat','completed','done','approve','none',1,0,0);
          INSERT INTO requirements_data (run_id,request,document)
-         VALUES ('req-exact','Report readiness','## Acceptance criteria\n- AC-1: Shows readiness as ''ready: yes''.');",
+         VALUES ('req-exact','Report readiness','## Acceptance criteria\n- AC-1: Shows readiness as ''ready: yes'' and shows ''label: 1''.');",
     )
     .unwrap();
     db.execute(
-        "UPDATE workflows SET params=json_set(params,'$.requirements',json(?1)) WHERE workflow_id=?2",
+        "UPDATE workflows SET params=json_set(params,'$.requirements',json(?1),'$.captures_chat_inputs',json('true')) WHERE workflow_id=?2",
         rusqlite::params![
             json!({"state":"accepted","engine":"local","run_id":"req-exact"}).to_string(),
             exact_id
@@ -668,7 +675,77 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     .unwrap();
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
+    // The brief and approved requirements. Only the original head lacks details.
+    // On the fixed head (idx == 1), push two collapsed 1-group all-true slips before the valid
+    // 2-group reply: the opportunistic review read (fail_closed = false) returns None on the first
+    // slip, then the synchronous pre-merge gate (fail_closed = true) sees the second slip, retries
+    // once (emitting WORKFLOW.COMPLETION.FORMAT_RETRIED), and succeeds on the 2-group reply.
+    for (idx, done) in [false, true, true].into_iter().enumerate() {
+        if idx == 1 {
+            for _ in 0..2 {
+                h.chat.push(ChatReply {
+                    text: json!({"sources": [
+                        [{"text": "CANARY_RAW_COMPLETION_SLIP", "done": true}]
+                    ]})
+                    .to_string(),
+                    models: Default::default(),
+                    tool_calls: Vec::new(),
+                    provider_instance_id: None,
+                    output_tokens: 8,
+                });
+            }
+        }
+        h.chat.push(ChatReply {
+            text: json!({"sources": [
+                [{"text": "Report details", "done": done}],
+                [{"text": "Show readiness", "done": true}]
+            ]})
+            .to_string(),
+            models: Default::default(),
+            tool_calls: Vec::new(),
+            provider_instance_id: None,
+            output_tokens: 8,
+        });
+    }
     respond(&wf, &pending_task(&wf, &exact_id), "accept", json!({}));
+    let question = pending_task(&wf, &exact_id);
+    assert_eq!(
+        question["subject"]["failed_checks"],
+        json!(["exact_strings"]),
+        "{question}"
+    );
+    h.runner.outcomes(&[true, true, true, false, false, false]);
+    let result = respond(&wf, &question, "accept", json!({}));
+    assert_eq!(
+        h.events_of(tamma_workflows::completion::OVERRIDE_CARRIED_EVENT)
+            .len(),
+        1,
+        "{result}"
+    );
+    // The spec flow commits the epic and story files: WORKFLOW.SPEC_DOCS.WRITTEN.
+    let spec = wf.workflow_start(json!({"definition_id": "adl.spec", "issue_id": "ISSUE-SPEC", "project_id": "proj", "repo_path": repo_s, "title": "Invoice export"}), "local:test").unwrap();
+    assert_eq!(
+        h.events_of(tamma_workflows::spec_docs::WRITTEN_EVENT).len(),
+        1,
+        "{spec}"
+    );
+    assert!(
+        !h.events_of(tamma_workflows::repo_files::PATH_WRITTEN_EVENT)
+            .is_empty(),
+        "{spec}"
+    );
+    // A person's own epic file at the same path: the next spec run stops before writing
+    // anything, so it records no rollback.
+    std::fs::create_dir_all(repo.join("docs/epics")).unwrap();
+    std::fs::write(repo.join("docs/epics/invoice-export.md"), "HUMAN EPIC\n").unwrap();
+    common::git(repo, &["add", "-A"]);
+    common::git(repo, &["commit", "-q", "-m", "a person's epic"]);
+    let again = wf.workflow_start(json!({"definition_id": "adl.spec", "issue_id": "ISSUE-SPEC-2", "project_id": "proj", "repo_path": repo_s, "title": "Invoice export"}), "local:test").unwrap();
+    assert!(
+        h.events_of(tamma_workflows::repo_files::ROLLED_BACK_EVENT)
+            .is_empty(),
+        "{again}"
+    );
     drop(wf);
     // The wake was recorded with no host to run it; mark it as cut off mid-turn.
     rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))
@@ -950,6 +1027,29 @@ fn every_emitted_event_appends_to_a_real_store() {
         "{m}"
     );
     assert!(!m.to_string().contains("ready: yes"), "{m}");
+    let fr = first(tamma_workflows::completion::FORMAT_RETRY_EVENT);
+    let fr_keys: BTreeSet<_> = fr.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(
+        fr_keys,
+        BTreeSet::from([
+            "workflow_id",
+            "status",
+            "project_id",
+            "generation",
+            "stage",
+            "attempt",
+            "category",
+            "expected_sources",
+            "got_sources",
+        ]),
+        "{fr}"
+    );
+    assert_eq!(fr["attempt"], 2);
+    assert_eq!(fr["category"], "source_count_mismatch");
+    assert!(
+        !fr.to_string().contains("CANARY_RAW_COMPLETION_SLIP"),
+        "{fr}"
+    );
     let l = first("LAWH.DECISION.LOCKED");
     assert!(l["decisionId"].is_string() && l["optionId"].is_string());
 
@@ -996,6 +1096,12 @@ fn every_emitted_event_appends_to_a_real_store() {
                         // A start refused while the thread's requirements run is open, carried
                         // in ORC.TOOL.DENIED (#529).
                         "WORKFLOW.START.REQUIREMENTS_OPEN",
+                        // Recorded only when a docs step fails after writing (a commit the
+                        // secret guard stops); a refused check writes nothing and records no
+                        // rollback. Produced by tests/spec_files_guard.rs
+                        // (a_secret_named_file_in_the_worktree_stops_the_docs_commit) and the
+                        // repo_files unit tests.
+                        "WORKFLOW.DOCS.ROLLED_BACK",
                     ]
                     .contains(&ty.as_str())
                 {

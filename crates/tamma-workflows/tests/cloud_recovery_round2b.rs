@@ -111,6 +111,7 @@ fn a_resumed_planner_reads_legacy_question_ids_and_knows_which_decisions_are_set
         stage_id: "plan",
         step_seq: 1,
         run_id: "server-run",
+        live_turn_id: None,
         diff: None,
         checks: None,
     };
