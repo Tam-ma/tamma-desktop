@@ -136,7 +136,11 @@ fn the_cloud_review_and_evidence_refer_to_the_sealed_worktree() {
     assert!(!repo.join("greeting.txt").exists());
     wf.record_cloud_plan(&row, vec!["Add greeting".into()])
         .unwrap();
-    wf.record_cloud_review(&row, false, 2).unwrap();
+    let issues = [
+        json!({"text":"Handle an empty grid.","severity":"major"}),
+        json!({"text":"Name the sort order.","severity":null}),
+    ];
+    wf.record_cloud_review(&row, false, &issues).unwrap();
     let reopened = h.open();
     let status = common::status(&reopened, id);
     assert_eq!(
@@ -145,7 +149,7 @@ fn the_cloud_review_and_evidence_refer_to_the_sealed_worktree() {
     );
     assert_eq!(
         status["outputs"]["cloud_review"],
-        json!({"verdict":"request_changes","open_comments":2})
+        json!({"verdict":"request_changes","open_comments":2,"issues":issues})
     );
     let link = reopened.worktree_link(id).unwrap().unwrap();
     assert_eq!(link.run_id, *id);
@@ -443,12 +447,14 @@ fn requirements_turns_report_shutdown_before_contacting_a_provider() {
     let error = model
         .turn(&RequirementsTurn {
             op_id: "op".into(),
+            live_turn_id: None,
             workflow_id: "wf".into(),
             project_id: "proj".into(),
             cwd: None,
             approval_policy: Default::default(),
             stage: "assess".into(),
             action: "assess".into(),
+            brain_role: None,
             prompt: "Assess readiness.".into(),
         })
         .unwrap_err();

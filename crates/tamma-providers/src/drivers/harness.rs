@@ -728,6 +728,15 @@ pub fn claude_limit_notice_error(text: &str) -> ProviderError {
 
 /// Parses Claude Code's `--output-format json` result object.
 pub fn parse_claude_result(stdout: &str) -> Result<TurnOutcome, ProviderError> {
+    parse_claude_result_with_launched(stdout, None)
+}
+
+/// Parses Claude Code's `--output-format json` result object, keeping `launched_model` separate
+/// from the provider-reported primary model.
+pub fn parse_claude_result_with_launched(
+    stdout: &str,
+    launched_model: Option<&str>,
+) -> Result<TurnOutcome, ProviderError> {
     let line = stdout
         .lines()
         .rev()
@@ -738,7 +747,7 @@ pub fn parse_claude_result(stdout: &str) -> Result<TurnOutcome, ProviderError> {
     let v: Value = serde_json::from_str(line).map_err(|_| {
         ProviderError::new(ErrorKind::Unknown, "claude result was not valid JSON").uncertain()
     })?;
-    claude_result_from_value(&v)
+    claude_result_after_with_models(&v, false, None, launched_model)
 }
 
 /// Claude usage object (`result.usage`, also streamed in `message_delta`) → [`TokenUsage`].
@@ -763,29 +772,98 @@ pub fn claude_usage_reported(usage: &Value) -> crate::driver::UsageReported {
     )
 }
 
-/// The model a Claude `result` says did the work: the `modelUsage` entry with the most output
-/// tokens (Claude Code may also bill a small helper model), or a top-level `model`.
-pub fn claude_result_model(v: &Value) -> Option<String> {
-    let by_usage = v
+/// Strips Claude Code's context-window bracket suffix (`claude-opus-4-6[1m]` →
+/// `claude-opus-4-6`), ignores Claude's local `<synthetic>` placeholder, and validates the token.
+pub fn normalize_claude_model(raw: &str) -> Option<String> {
+    let base = raw.trim().split('[').next().unwrap_or_default().trim();
+    if base.eq_ignore_ascii_case("<synthetic>") || base.eq_ignore_ascii_case("synthetic") {
+        return None;
+    }
+    safe_token("model", base).ok().map(str::to_owned)
+}
+
+fn claude_model_matches_launched(candidate: &str, launched: &str) -> bool {
+    let c = candidate.to_ascii_lowercase();
+    let l = launched.to_ascii_lowercase();
+    if c == l || c.starts_with(&format!("{l}-")) {
+        return true;
+    }
+    matches!(l.as_str(), "opus" | "sonnet" | "haiku") && c.contains(&format!("-{l}-"))
+}
+
+/// Resolves the provider-reported primary model and any helper models (`auxModels`) from a Claude
+/// `result` frame.
+///
+/// Precedence for the provider-reported primary model:
+/// 1. Explicit top-level `result.model`
+/// 2. Primary assistant / session-init model observed on the stream (`streamed_primary`)
+/// 3. Unambiguous match in `modelUsage`:
+///    - When `launched_model` is provided: an exact (case-insensitive) entry in `modelUsage`, or
+///      a single unambiguous family/alias match (never picking the first of multiple matching
+///      generations such as `opus` matching both `claude-opus-4-1` and `claude-opus-4-6`).
+///    - When `modelUsage` has exactly one distinct model (and `launched_model` was not ambiguous):
+///      that sole model.
+///
+/// Never falls back to token counts, and never copies `launched_model` into the provider-reported
+/// primary model (`launched_model` is kept in its own separate field on [`TurnOutcome`]). When
+/// evidence is insufficient, primary is `None` and every distinct model in `modelUsage` is
+/// preserved in `aux_models` (sorted, deduped).
+pub fn claude_result_models(
+    v: &Value,
+    streamed_primary: Option<&str>,
+    launched_model: Option<&str>,
+) -> (Option<String>, Vec<String>) {
+    let mut usage_models: Vec<String> = v
         .get("modelUsage")
         .and_then(Value::as_object)
-        .and_then(|m| {
-            m.iter()
-                .max_by_key(|(_, u)| {
-                    u.get("outputTokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                        .saturating_add(u.get("inputTokens").and_then(Value::as_u64).unwrap_or(0))
-                })
-                .map(|(name, _)| name.clone())
-        });
-    by_usage
-        .or_else(|| v.get("model").and_then(Value::as_str).map(str::to_owned))
-        .and_then(|m| {
-            // `claude-opus-4-5[1m]` → `claude-opus-4-5`.
-            let base = m.split('[').next().unwrap_or_default();
-            safe_token("model", base).ok().map(str::to_owned)
+        .map(|m| {
+            m.keys()
+                .filter_map(|name| normalize_claude_model(name))
+                .collect()
         })
+        .unwrap_or_default();
+    usage_models.sort();
+    usage_models.dedup();
+
+    let result_model = v
+        .get("model")
+        .and_then(Value::as_str)
+        .and_then(normalize_claude_model);
+    let streamed = streamed_primary.and_then(normalize_claude_model);
+    let launched = launched_model.and_then(normalize_claude_model);
+
+    let primary = result_model.or(streamed).or_else(|| {
+        if let Some(l) = launched.as_deref() {
+            if let Some(exact) = usage_models.iter().find(|m| m.eq_ignore_ascii_case(l)) {
+                return Some(exact.clone());
+            }
+            let matches: Vec<&String> = usage_models
+                .iter()
+                .filter(|m| claude_model_matches_launched(m, l))
+                .collect();
+            if matches.len() == 1 {
+                return Some(matches[0].clone());
+            }
+            if matches.len() > 1 {
+                return None;
+            }
+        }
+        (usage_models.len() == 1).then(|| usage_models[0].clone())
+    });
+
+    let mut aux: Vec<String> = usage_models
+        .into_iter()
+        .filter(|m| primary.as_deref() != Some(m.as_str()))
+        .collect();
+    aux.sort();
+    aux.dedup();
+    (primary, aux)
+}
+
+/// The authoritative primary model a Claude `result` says did the work: top-level `model` first,
+/// falling back to `modelUsage` only when no top-level `model` was reported.
+pub fn claude_result_model(v: &Value) -> Option<String> {
+    claude_result_models(v, None, None).0
 }
 
 /// Maps one Claude `result` object (single-shot JSON or the final `stream-json` frame).
@@ -796,7 +874,128 @@ pub fn claude_result_from_value(v: &Value) -> Result<TurnOutcome, ProviderError>
 /// [`claude_result_from_value`] for a turn that may already have seen a rejected
 /// `rate_limit_event`; then the event, not the reply text, decides (see the Claude driver).
 pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, ProviderError> {
+    claude_result_after_with_models(v, rejected, None, None)
+}
+
+/// Builds the [`TurnOutcome`] usage/model/cost payload from a Claude `result` frame. Shared by
+/// both successful results and error results (e.g. `error_max_turns`) so spend before a failure
+/// is preserved via [`ProviderError::partial_outcome`].
+fn claude_result_outcome(
+    v: &Value,
+    text: &str,
+    streamed_primary: Option<&str>,
+    launched_model: Option<&str>,
+) -> TurnOutcome {
+    let usage = v.get("usage").cloned().unwrap_or(Value::Null);
+    // Preserve Claude's session total for the hub to turn into a per-turn cost.
+    let cost = v
+        .get("total_cost_usd")
+        .and_then(Value::as_f64)
+        .filter(|c| c.is_finite() && *c >= 0.0)
+        .map(|c| (c * 1_000_000.0).round() as i64);
+    let (model, aux_models) = claude_result_models(v, streamed_primary, launched_model);
+    let launched = launched_model.and_then(normalize_claude_model);
+    let mut model_usage: Vec<crate::driver::ModelTokenUsage> = Vec::new();
+    if let Some(map) = v.get("modelUsage").and_then(Value::as_object) {
+        for (name, u) in map {
+            let Some(norm) = normalize_claude_model(name) else {
+                continue;
+            };
+            let entry_usage = TokenUsage {
+                input_tokens: u64_at(u, "inputTokens"),
+                output_tokens: u64_at(u, "outputTokens"),
+                cached_input_tokens: u64_at(u, "cacheReadInputTokens"),
+                reasoning_tokens: 0,
+                cache_write_input_tokens: u64_at(u, "cacheCreationInputTokens"),
+            };
+            let entry_reported = crate::driver::UsageReported::from_keys(
+                u,
+                "inputTokens",
+                "outputTokens",
+                Some("cacheReadInputTokens"),
+                Some("cacheCreationInputTokens"),
+            );
+            let entry_cost = u
+                .get("costUSD")
+                .and_then(Value::as_f64)
+                .filter(|c| c.is_finite() && *c >= 0.0)
+                .map(|c| (c * 1_000_000.0).round() as i64);
+            crate::driver::merge_model_usage_with_cost(
+                &mut model_usage,
+                &norm,
+                entry_usage,
+                Some(entry_reported),
+                entry_cost,
+            );
+        }
+        model_usage.sort_by(|a, b| a.model.cmp(&b.model));
+    }
+    let mut total_usage = claude_usage(&usage);
+    let mut total_reported = claude_usage_reported(&usage);
+    if !model_usage.is_empty() {
+        let mut sum = TokenUsage::default();
+        let mut sum_reported = crate::driver::UsageReported::default();
+        for entry in &model_usage {
+            sum.input_tokens = sum.input_tokens.saturating_add(entry.usage.input_tokens);
+            sum.output_tokens = sum.output_tokens.saturating_add(entry.usage.output_tokens);
+            sum.cached_input_tokens = sum
+                .cached_input_tokens
+                .saturating_add(entry.usage.cached_input_tokens);
+            sum.cache_write_input_tokens = sum
+                .cache_write_input_tokens
+                .saturating_add(entry.usage.cache_write_input_tokens);
+            if let Some(r) = entry.reported {
+                sum_reported = sum_reported.union(r);
+            }
+        }
+        // When top-level `usage` only covers the primary turn while `modelUsage` includes
+        // subagent/helper calls, take the per-bucket max so billed helper tokens are never dropped.
+        total_usage.input_tokens = total_usage.input_tokens.max(sum.input_tokens);
+        total_usage.output_tokens = total_usage.output_tokens.max(sum.output_tokens);
+        total_usage.cached_input_tokens =
+            total_usage.cached_input_tokens.max(sum.cached_input_tokens);
+        total_usage.cache_write_input_tokens = total_usage
+            .cache_write_input_tokens
+            .max(sum.cache_write_input_tokens);
+        total_reported = total_reported.union(sum_reported);
+    }
+    TurnOutcome {
+        output: text.to_owned(),
+        native_thread_id: v
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        usage: total_usage,
+        reported_cost_micros: cost,
+        reported_cost_is_incremental: false,
+        headers: Vec::new(),
+        usage_id: v.get("uuid").and_then(Value::as_str).map(str::to_owned),
+        model,
+        launched_model: launched,
+        aux_models,
+        model_usage,
+        usage_reported: Some(total_reported),
+        usage_from_session_log: false,
+        single_request: false,
+        tool_activity: false,
+    }
+}
+
+fn outcome_has_spend(o: &TurnOutcome) -> bool {
+    o.usage.total() > 0 || o.reported_cost_micros.is_some() || !o.model_usage.is_empty()
+}
+
+/// [`claude_result_after`] with the streamed primary assistant/init model and the model we
+/// launched with, so helper models in `modelUsage` never overwrite the primary model.
+pub fn claude_result_after_with_models(
+    v: &Value,
+    rejected: bool,
+    streamed_primary: Option<&str>,
+    launched_model: Option<&str>,
+) -> Result<TurnOutcome, ProviderError> {
     let text = v.get("result").and_then(Value::as_str).unwrap_or_default();
+    let outcome = claude_result_outcome(v, text, streamed_primary, launched_model);
     if v.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
         let detail = if text.is_empty() {
             v.get("errors")
@@ -813,7 +1012,11 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
         } else {
             text.to_owned()
         };
-        return Err(classify_text(&detail));
+        let mut err = classify_text(&detail);
+        if outcome_has_spend(&outcome) {
+            err = err.with_partial_outcome(outcome);
+        }
+        return Err(err);
     }
     // Claude Code may send its plan-limit notice as an ordinary reply. The model wrote
     // nothing then; a reply with output tokens is the model's own text.
@@ -823,32 +1026,13 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
         .unwrap_or(0)
         == 0;
     if !rejected && no_output && is_claude_limit_notice(text) {
-        return Err(claude_limit_notice_error(text));
+        let mut err = claude_limit_notice_error(text);
+        if outcome_has_spend(&outcome) {
+            err = err.with_partial_outcome(outcome);
+        }
+        return Err(err);
     }
-    let usage = v.get("usage").cloned().unwrap_or(Value::Null);
-    // Preserve Claude's session total for the hub to turn into a per-turn cost.
-    let cost = v
-        .get("total_cost_usd")
-        .and_then(Value::as_f64)
-        .filter(|c| c.is_finite() && *c >= 0.0)
-        .map(|c| (c * 1_000_000.0).round() as i64);
-    Ok(TurnOutcome {
-        output: text.to_owned(),
-        native_thread_id: v
-            .get("session_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        usage: claude_usage(&usage),
-        reported_cost_micros: cost,
-        headers: Vec::new(),
-        usage_id: v.get("uuid").and_then(Value::as_str).map(str::to_owned),
-        model: claude_result_model(v),
-        usage_reported: Some(claude_usage_reported(&usage)),
-        usage_from_session_log: false,
-        single_request: false,
-        tool_activity: false,
-    })
+    Ok(outcome)
 }
 
 /// Whether `line` is a standalone Codex UI leaf directive such as
@@ -933,11 +1117,29 @@ pub fn parse_codex_events(stdout: &str) -> Result<TurnOutcome, ProviderError> {
     let mut messages: Vec<(String, Option<String>)> = Vec::new();
     let mut usage = TokenUsage::default();
     let mut reported = crate::driver::UsageReported::default();
+    let mut models = crate::driver::TurnModelTracker::default();
     let mut completed = false;
     for line in stdout.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        let is_user_item = v
+            .pointer("/item/type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| {
+                t.eq_ignore_ascii_case("user_message") || t.eq_ignore_ascii_case("userMessage")
+            });
+        if !is_user_item {
+            for ptr in ["/model", "/turn/model", "/thread/model", "/item/model"] {
+                if let Some(m) = v
+                    .pointer(ptr)
+                    .and_then(Value::as_str)
+                    .and_then(|s| safe_token("model", s).ok())
+                {
+                    models.observe(Some(m));
+                }
+            }
+        }
         match v.get("type").and_then(Value::as_str) {
             Some("thread.started") => {
                 thread = v
@@ -998,14 +1200,19 @@ pub fn parse_codex_events(stdout: &str) -> Result<TurnOutcome, ProviderError> {
             .iter()
             .map(|(text, phase)| (text.as_str(), phase.as_deref())),
     );
+    let (model, aux_models) = models.finish();
     Ok(TurnOutcome {
         output,
         native_thread_id: thread,
         usage,
         reported_cost_micros: None,
+        reported_cost_is_incremental: false,
         headers: Vec::new(),
         usage_id: None,
-        model: None,
+        model,
+        launched_model: None,
+        aux_models,
+        model_usage: Vec::new(),
         usage_reported: Some(reported),
         usage_from_session_log: false,
         single_request: false,
@@ -1186,16 +1393,12 @@ impl ProviderDriver for HarnessDriver {
     ) -> Result<TurnOutcome, ProviderError> {
         // The legacy single-shot path passes no tool or turn restrictions to the harness.
         req.reject_restricted("the legacy single-shot harness driver")?;
-        let parse: fn(&str) -> Result<TurnOutcome, ProviderError> = match self.spec.parser {
-            TurnParser::ClaudeJson => parse_claude_result,
-            TurnParser::CodexJsonl => parse_codex_events,
-            TurnParser::None => {
-                return Err(ProviderError::unsupported(format!(
-                    "structured turns for `{}` are not available in this build",
-                    ctx.instance.driver
-                )));
-            }
-        };
+        if self.spec.parser == TurnParser::None {
+            return Err(ProviderError::unsupported(format!(
+                "structured turns for `{}` are not available in this build",
+                ctx.instance.driver
+            )));
+        }
         let program = self
             .program(&ctx.instance)
             .ok_or_else(|| ProviderError::unsupported("no harness entrypoint configured"))?;
@@ -1218,7 +1421,17 @@ impl ProviderDriver for HarnessDriver {
         if captured.timed_out {
             return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
         }
-        let parsed = parse(&captured.stdout);
+        let launched = optional_model(&req.model)?;
+        let parsed = match self.spec.parser {
+            TurnParser::ClaudeJson => parse_claude_result_with_launched(&captured.stdout, launched),
+            TurnParser::CodexJsonl => parse_codex_events(&captured.stdout).map(|mut o| {
+                if o.launched_model.is_none() {
+                    o.launched_model = launched.map(str::to_owned);
+                }
+                o
+            }),
+            TurnParser::None => unreachable!("checked above"),
+        };
         match parsed {
             Err(e)
                 if !captured.success
@@ -1300,6 +1513,148 @@ mod tests {
                 .unwrap_err()
                 .outcome_uncertain
         );
+    }
+
+    #[test]
+    fn claude_result_prefers_authoritative_model_over_higher_token_helper_and_records_aux_models() {
+        // Result names Opus, while a Sonnet helper consumed far more tokens in `modelUsage`.
+        let v = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "plan ready",
+            "model": "claude-opus-4-6[1m]",
+            "usage": {"input_tokens": 200, "output_tokens": 100},
+            "modelUsage": {
+                "claude-opus-4-6[1m]": {"inputTokens": 200, "outputTokens": 100},
+                "claude-sonnet-4-6": {"inputTokens": 40_000, "outputTokens": 8_000},
+                "claude-haiku-4-5": {"inputTokens": 1_500, "outputTokens": 400}
+            }
+        });
+        let out = claude_result_from_value(&v).unwrap();
+        assert_eq!(out.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(
+            out.aux_models,
+            vec![
+                "claude-haiku-4-5".to_owned(),
+                "claude-sonnet-4-6".to_owned()
+            ]
+        );
+
+        // Without top-level `result.model`, the streamed primary assistant model wins over
+        // higher-token helpers in `modelUsage`.
+        let no_top_model = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "plan ready",
+            "usage": {"input_tokens": 200, "output_tokens": 100},
+            "modelUsage": {
+                "claude-opus-4-6": {"inputTokens": 200, "outputTokens": 100},
+                "claude-sonnet-4-6": {"inputTokens": 50_000, "outputTokens": 12_000}
+            }
+        });
+        let out = claude_result_after_with_models(
+            &no_top_model,
+            false,
+            Some("claude-opus-4-6"),
+            Some("claude-opus-4-6"),
+        )
+        .unwrap();
+        assert_eq!(out.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(out.aux_models, vec!["claude-sonnet-4-6".to_owned()]);
+
+        // Without top-level `model` or streamed assistant model, an unambiguous launched alias
+        // (`opus`) matches its sole `modelUsage` entry instead of letting Sonnet win by token count,
+        // while keeping `launched_model` separate from the provider-reported `model`.
+        let out =
+            claude_result_after_with_models(&no_top_model, false, None, Some("opus")).unwrap();
+        assert_eq!(out.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(out.launched_model.as_deref(), Some("opus"));
+        assert_eq!(out.aux_models, vec!["claude-sonnet-4-6".to_owned()]);
+    }
+
+    #[test]
+    fn claude_result_never_guesses_by_token_count_or_ambiguous_alias_and_separates_launched_model()
+    {
+        // Opus 10 output tokens + Sonnet 20,000 output tokens, with no reported or launched
+        // primary: never pick Sonnet by token count; leave primary `None` and keep both in aux.
+        let mixed = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "ok",
+            "usage": {"input_tokens": 500, "output_tokens": 20_010},
+            "modelUsage": {
+                "claude-opus-4-6": {"inputTokens": 50, "outputTokens": 10},
+                "claude-sonnet-4-6": {"inputTokens": 450, "outputTokens": 20_000}
+            }
+        });
+        let out = claude_result_from_value(&mixed).unwrap();
+        assert_eq!(out.model, None);
+        assert_eq!(out.launched_model, None);
+        assert_eq!(
+            out.aux_models,
+            vec!["claude-opus-4-6".to_owned(), "claude-sonnet-4-6".to_owned()]
+        );
+
+        // Ambiguous `opus` alias matching two Opus generations: never pick the first matching
+        // generation; keep `launched_model` separate from provider-reported `model` (`None`).
+        let two_opus = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "ok",
+            "usage": {"input_tokens": 100, "output_tokens": 50},
+            "modelUsage": {
+                "claude-opus-4-1": {"inputTokens": 40, "outputTokens": 20},
+                "claude-opus-4-6": {"inputTokens": 60, "outputTokens": 30}
+            }
+        });
+        let out = claude_result_after_with_models(&two_opus, false, None, Some("opus")).unwrap();
+        assert_eq!(out.model, None);
+        assert_eq!(out.launched_model.as_deref(), Some("opus"));
+        assert_eq!(
+            out.aux_models,
+            vec!["claude-opus-4-1".to_owned(), "claude-opus-4-6".to_owned()]
+        );
+
+        // Launched model with no provider-reported model or modelUsage: never promote
+        // `launched_model` into provider-reported `model`.
+        let bare = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "ok",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        let out = claude_result_after_with_models(&bare, false, None, Some("opus")).unwrap();
+        assert_eq!(out.model, None);
+        assert_eq!(out.launched_model.as_deref(), Some("opus"));
+        assert!(out.aux_models.is_empty());
+    }
+
+    #[test]
+    fn codex_jsonl_keeps_primary_model_collects_aux_models_and_handles_missing_model() {
+        let mixed = [
+            r#"{"type":"thread.started","thread_id":"th-1","model":"gpt-5.4"}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"ok","model":"gpt-5-mini"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":4}}"#,
+        ]
+        .join("\n");
+        let out = parse_codex_events(&mixed).unwrap();
+        assert_eq!(out.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(out.aux_models, vec!["gpt-5-mini".to_owned()]);
+
+        let missing = [
+            r#"{"type":"thread.started","thread_id":"th-2"}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":4}}"#,
+        ]
+        .join("\n");
+        let out = parse_codex_events(&missing).unwrap();
+        assert_eq!(out.model, None);
+        assert!(out.aux_models.is_empty());
     }
 
     #[test]

@@ -291,8 +291,11 @@ pub struct Turn {
     pub sub_thread: Option<String>,
     pub agent: Option<String>,
     pub role: Option<String>,
+    /// The Brain step's original raw role (for debugging), when a Brain step drove the turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brain_role: Option<String>,
     pub work_role: Option<String>,
-    /// The ranking role that chose the account, when the record names one apart from `role`.
+    /// The ranking role that chose the account, when a legacy record names one apart from `role`.
     pub routing_role: Option<String>,
     /// The role the step's inputs name (`WORKFLOW.INPUTS.RECORDED`).
     pub inputs_role: Option<String>,
@@ -319,6 +322,12 @@ pub struct Turn {
     pub fallback_reason: Option<String>,
     pub tokens: Tokens,
     pub cost_usd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_basis: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_source: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete_pricing: bool,
     pub started_at_ms: i64,
     pub ms: i64,
     /// Set for a repair round or a retry: the violation codes or the failure.
@@ -979,31 +988,70 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         .filter(|e| is_ours(e.s("workflow_id")) || is_ours(e.s("run_id")))
         .collect();
     let mut inputs_used = vec![false; inputs.len()];
-    // The first session start of each turn: the CLI it ran.
-    let mut clis: HashMap<&str, TurnCli> = HashMap::new();
+    struct SessionStart<'a> {
+        seq: u64,
+        ms: i64,
+        attempt_id: Option<&'a str>,
+        cli: Option<TurnCli>,
+    }
+    struct SessionEnd<'a> {
+        attempt_id: Option<&'a str>,
+        duration_ms: i64,
+    }
+    // Every session start and end per turn key (`live_turn_id` or legacy `turn_id`), in event
+    // order, so retries that switch CLI (e.g. Claude → Codex) each match their own session start
+    // and never borrow duration from another attempt or extend before workflow start.
+    let mut session_starts: HashMap<&str, Vec<SessionStart<'_>>> = HashMap::new();
     for e in evs.iter().filter(|e| e.ty == "ACT.SESSION.STARTED") {
-        if let (Some(turn), Some(cli)) = (e.s("turnId"), e.p.get("cli")) {
-            clis.entry(turn).or_insert_with(|| TurnCli {
+        if let Some(turn) = e.s("turnId") {
+            let cli = e.p.get("cli").map(|cli| TurnCli {
                 kind: str_at(cli, "kind"),
                 name: str_at(cli, "name"),
                 version: str_at(cli, "version"),
                 path: str_at(cli, "path"),
             });
+            session_starts.entry(turn).or_default().push(SessionStart {
+                seq: e.seq,
+                ms: e.ms,
+                attempt_id: e.s("attemptId"),
+                cli,
+            });
         }
     }
-    let session_ms: HashMap<&str, i64> = evs
-        .iter()
-        .filter(|e| e.ty == "ACT.SESSION.ENDED")
-        .filter_map(|e| Some((e.s("turnId")?, u64_at(e.p, "durationMs")? as i64)))
-        .collect();
+    let mut session_ends: HashMap<&str, Vec<SessionEnd<'_>>> = HashMap::new();
+    for e in evs.iter().filter(|e| e.ty == "ACT.SESSION.ENDED") {
+        if let (Some(turn), Some(dur)) = (e.s("turnId"), u64_at(e.p, "durationMs")) {
+            session_ends.entry(turn).or_default().push(SessionEnd {
+                attempt_id: e.s("attemptId"),
+                duration_ms: dur as i64,
+            });
+        }
+    }
     let mut chat_turns = 0u32;
     let mut no_duration = 0u32;
+    let mut incomplete_pricing_turns = 0u32;
+    let mut estimated_pricing_turns = 0u32;
     let mut turns: Vec<Turn> = Vec::new();
     let mut turn_intervals: Vec<(i64, i64, Option<String>)> = Vec::new();
-    let turn_ms = |e: &Ev| {
-        u64_at(e.p, "duration_ms")
-            .map(|d| d as i64)
-            .or_else(|| e.s("turn_id").and_then(|id| session_ms.get(id).copied()))
+    let session_key_of = |e: &Ev<'_>| -> Option<&str> {
+        let lookup = |id: &str| {
+            session_starts
+                .get_key_value(id)
+                .map(|(&k, _)| k)
+                .or_else(|| session_ends.get_key_value(id).map(|(&k, _)| k))
+        };
+        e.s("live_turn_id")
+            .and_then(lookup)
+            .or_else(|| e.s("turn_id").and_then(lookup))
+    };
+    let turn_ms_hint = |e: &Ev| {
+        u64_at(e.p, "duration_ms").map(|d| d as i64).or_else(|| {
+            session_key_of(e).and_then(|id| {
+                session_ends
+                    .get(id)
+                    .map(|ends| ends.iter().map(|s| s.duration_ms).sum())
+            })
+        })
     };
     // The run's own turns that started before its end, and the Orchestrator's chat turns in
     // the run's project that ended inside its time (chat turns carry no run id).
@@ -1019,7 +1067,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                 && e.s("run_id").is_none()
                 && e.e.tag("projectId") == run_project;
             if ours {
-                at - turn_ms(e).unwrap_or(0) < end
+                at - turn_ms_hint(e).unwrap_or(0) < end
             } else {
                 chat && at > start && at <= end
             }
@@ -1030,18 +1078,154 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         .filter_map(|e| e.s("agent_id"))
         .filter(|a| a.starts_with("orc-"))
         .collect();
+    // Order turns chronologically; for records without an explicit `duration_ms`, bound the
+    // estimated start by the matching preceding `ACT.SESSION.STARTED` and workflow `start` so
+    // retries sharing a live turn stay in execution order and never jump before workflow start.
     cost_turns.sort_by_key(|e| {
         let at = u64_at(e.p, "at_ms").map_or(e.ms, |v| v as i64);
-        at - turn_ms(e).unwrap_or(0)
+        let est_start = match u64_at(e.p, "duration_ms").map(|d| d as i64) {
+            Some(d) => at - d,
+            None => {
+                let sess_floor = session_key_of(e)
+                    .and_then(|key| session_starts.get(key))
+                    .and_then(|starts| starts.iter().rfind(|s| s.seq < e.seq).map(|s| s.ms))
+                    .unwrap_or(start)
+                    .max(start);
+                let hint = turn_ms_hint(e).unwrap_or(0);
+                (at - hint).max(sess_floor)
+            }
+        };
+        (est_start, e.seq)
     });
+    // Track explicit per-attempt durations and remaining shared session budgets so retries
+    // sharing one `live_turn_id` each receive only their bounded elapsed share (never doubled
+    // and never extending before workflow start or a prior attempt's end).
+    let mut explicit_by_session: HashMap<&str, i64> = HashMap::new();
+    for e in &cost_turns {
+        if let Some(d) = u64_at(e.p, "duration_ms").map(|d| d as i64) {
+            if let Some(key) = session_key_of(e) {
+                *explicit_by_session.entry(key).or_default() += d;
+            }
+        }
+    }
+    let mut used_starts: HashMap<&str, Vec<bool>> = session_starts
+        .iter()
+        .map(|(&k, v)| (k, vec![false; v.len()]))
+        .collect();
+    let mut used_ends: HashMap<&str, Vec<bool>> = session_ends
+        .iter()
+        .map(|(&k, v)| (k, vec![false; v.len()]))
+        .collect();
+    let mut remaining_session_ms: HashMap<&str, i64> = session_ends
+        .iter()
+        .map(|(&k, ends)| {
+            let total: i64 = ends
+                .iter()
+                .filter(|s| s.attempt_id.is_none())
+                .map(|s| s.duration_ms)
+                .sum();
+            let already = explicit_by_session.get(k).copied().unwrap_or(0);
+            (k, (total - already).max(0))
+        })
+        .collect();
+    let mut last_attempt_end: HashMap<&str, i64> = HashMap::new();
     for e in cost_turns {
         let agent_id = e.s("agent_id").unwrap_or_default();
         let at = u64_at(e.p, "at_ms").map_or(e.ms, |v| v as i64);
-        let duration = match turn_ms(e) {
-            Some(d) => d,
+        let turn_id = e.s("turn_id").unwrap_or_default().to_owned();
+        let sess_key = session_key_of(e);
+        // Join this attempt to its own `ACT.SESSION.STARTED`: exact `attemptId` first, then the
+        // latest unused session start preceding this cost record, falling back to the latest
+        // preceding session start when multiple retries share a single session start. Never fall
+        // forward to a later attempt's session start.
+        let matched_start: Option<(i64, Option<TurnCli>)> = sess_key.and_then(|key| {
+            let starts = session_starts.get(key)?;
+            let used = used_starts.get_mut(key)?;
+            let idx = starts
+                .iter()
+                .enumerate()
+                .find(|(i, s)| !used[*i] && s.attempt_id == Some(turn_id.as_str()))
+                .or_else(|| {
+                    starts
+                        .iter()
+                        .enumerate()
+                        .rfind(|(i, s)| !used[*i] && s.seq < e.seq)
+                })
+                .or_else(|| starts.iter().enumerate().rfind(|(_, s)| s.seq < e.seq))
+                .or_else(|| {
+                    // When a legacy `ACT.SESSION.STARTED` is keyed directly by this exact
+                    // attempt's `turn_id` (not a shared `live_turn_id`), allow matching it even if
+                    // replayed/appended out of sequence relative to `COST.TURN.RECORDED`.
+                    (key == turn_id.as_str()).then(|| {
+                        starts
+                            .iter()
+                            .enumerate()
+                            .find(|(i, s)| !used[*i] && s.attempt_id.is_none())
+                    })?
+                })
+                .map(|(i, _)| i)?;
+            used[idx] = true;
+            Some((starts[idx].ms, starts[idx].cli.clone()))
+        });
+        let (sess_start_ms, matched_cli) = match matched_start {
+            Some((ms, cli)) => (Some(ms), cli),
+            None => (None, None),
+        };
+        let duration = match u64_at(e.p, "duration_ms").map(|d| d as i64) {
+            Some(d) => {
+                if let Some(key) = sess_key {
+                    last_attempt_end.insert(key, at);
+                }
+                d
+            }
             None => {
-                no_duration += 1;
-                0
+                let mut lower_bound = start;
+                if let Some(ms) = sess_start_ms {
+                    lower_bound = lower_bound.max(ms);
+                }
+                if let Some(prev_end) = sess_key.and_then(|k| last_attempt_end.get(k).copied()) {
+                    lower_bound = lower_bound.max(prev_end);
+                }
+                let max_possible = (at - lower_bound).max(0);
+                // Check for an attempt-specific `ACT.SESSION.ENDED` first.
+                let exact_end = sess_key.and_then(|key| {
+                    let ends = session_ends.get(key)?;
+                    let used = used_ends.get_mut(key)?;
+                    let idx = ends
+                        .iter()
+                        .enumerate()
+                        .find(|(i, s)| !used[*i] && s.attempt_id == Some(turn_id.as_str()))
+                        .map(|(i, _)| i)?;
+                    used[idx] = true;
+                    Some(ends[idx].duration_ms)
+                });
+                let inferred = if let Some(d) = exact_end {
+                    Some(d.min(max_possible))
+                } else if let Some(key) = sess_key {
+                    if let Some(rem) = remaining_session_ms.get_mut(key) {
+                        if session_ends.contains_key(key) {
+                            let take = (*rem).min(max_possible);
+                            *rem = (*rem - take).max(0);
+                            Some(take)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(key) = sess_key {
+                    last_attempt_end.insert(key, at);
+                }
+                match inferred {
+                    Some(d) => d,
+                    None => {
+                        no_duration += 1;
+                        0
+                    }
+                }
             }
         };
         let t_start = at - duration;
@@ -1049,7 +1233,6 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         if chat {
             chat_turns += 1;
         }
-        let turn_id = e.s("turn_id").unwrap_or_default().to_owned();
         let finish = finishes.get(turn_id.as_str()).copied();
         let role_ev = finish.and_then(|f| {
             evs.iter().find(|r| {
@@ -1059,15 +1242,33 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                     && r.s("accountId") == f.s("accountId")
             })
         });
-        // The step's inputs: the latest unused ones recorded before the turn started.
+        // The step's inputs: join by exact `live_turn_id` first (so retries of the same live turn
+        // share its inputs cleanly without stealing anything). For legacy events recorded without
+        // `live_turn_id`, match only unused legacy inputs recorded BEFORE this turn's cost event
+        // (`inp.seq < e.seq`) within the start clock-skew window — never consume a later step's
+        // input event.
         let input = if chat {
             None
         } else {
-            let pick = inputs
-                .iter()
-                .enumerate()
-                .rfind(|(i, inp)| !inputs_used[*i] && inp.ms <= t_start + INPUTS_AFTER_START_MS)
-                .map(|(i, _)| i);
+            let by_live = e.s("live_turn_id").and_then(|ltid| {
+                inputs
+                    .iter()
+                    .enumerate()
+                    .rfind(|(_, inp)| inp.s("live_turn_id") == Some(ltid))
+                    .map(|(i, _)| i)
+            });
+            let pick = by_live.or_else(|| {
+                inputs
+                    .iter()
+                    .enumerate()
+                    .rfind(|(i, inp)| {
+                        !inputs_used[*i]
+                            && inp.s("live_turn_id").is_none()
+                            && inp.seq < e.seq
+                            && inp.ms <= t_start + INPUTS_AFTER_START_MS
+                    })
+                    .map(|(i, _)| i)
+            });
             if let Some(i) = pick {
                 inputs_used[i] = true;
             }
@@ -1100,12 +1301,15 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             stage.as_deref().and_then(sub_thread_of)
         };
         let role = e.s("role").map(str::to_owned);
+        let brain_role = str_at(e.p, "brainRole")
+            .or_else(|| str_at(e.p, "brain_role"))
+            .or_else(|| role_ev.and_then(|r| str_at(r.p, "brainRole")));
         let inputs_role = input.and_then(|i| i.s("role")).map(str::to_owned);
         let work_role =
             str_at(e.p, "work_role").or_else(|| role_ev.and_then(|r| str_at(r.p, "workRole")));
         let routing_role = str_at(e.p, "routing_role")
             .or_else(|| role_ev.and_then(|r| str_at(r.p, "routingRole")));
-        // The inputs name either the role or the work role (`chat`).
+        // The inputs name either the role or (in legacy records) the work role (`chat`).
         let role_flag = match (&role, &inputs_role) {
             (Some(r), Some(i)) if r != i && work_role.as_ref() != Some(i) => {
                 Some("contradicts_inputs")
@@ -1141,9 +1345,10 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             .find(|s| t_start >= s.started_at_ms && t_start < s.ended_at_ms)
             .map(|s| s.id.clone());
         let step = str_at(e.p, "step_id")
+            .or_else(|| str_at(e.p, "stage"))
             .or(step)
             .or_else(|| (in_req || in_dev).then(|| stage.clone()).flatten());
-        let cli = clis.get(turn_id.as_str()).cloned();
+        let cli = matched_cli;
         phases[phase_idx].turns += 1;
         turns.push(Turn {
             index: turns.len() as u32 + 1,
@@ -1157,6 +1362,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                 sub.map(|(_, a)| a)
             },
             role,
+            brain_role,
             work_role,
             routing_role,
             inputs_role,
@@ -1189,7 +1395,35 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             fell_back,
             fallback_reason,
             tokens,
-            cost_usd: str_at(e.p, "equivalent_cost_usd"),
+            cost_usd: {
+                let provider_cost = str_at(e.p, "provider_reported_cost_usd");
+                let equiv_cost = str_at(e.p, "equivalent_cost_usd");
+                provider_cost.or(equiv_cost)
+            },
+            cost_basis: {
+                let basis = str_at(e.p, "cost_basis");
+                if basis.as_deref() == Some("estimated") {
+                    estimated_pricing_turns += 1;
+                }
+                basis
+            },
+            cost_source: str_at(e.p, "costSource").or_else(|| str_at(e.p, "cost_source")),
+            incomplete_pricing: {
+                let has_provider_cost = str_at(e.p, "provider_reported_cost_usd").is_some();
+                let notes_incomplete =
+                    e.p.get("cost_notes")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| {
+                            arr.iter().any(|v| {
+                                matches!(v.as_str(), Some("incomplete_pricing" | "price_unknown"))
+                            })
+                        });
+                let incomplete = !has_provider_cost && notes_incomplete;
+                if incomplete {
+                    incomplete_pricing_turns += 1;
+                }
+                incomplete
+            },
             started_at_ms: t_start,
             ms: duration,
             repair: None,
@@ -1209,6 +1443,22 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         notes.push(Note {
             code: "turn_without_duration",
             detail: format!("{no_duration} turn(s) recorded no duration and count as zero"),
+        });
+    }
+    if incomplete_pricing_turns > 0 {
+        notes.push(Note {
+            code: "incomplete_pricing",
+            detail: format!(
+                "{incomplete_pricing_turns} turn(s) had incomplete pricing (missing rates for one \
+                 or more contributing models)"
+            ),
+        });
+    } else if estimated_pricing_turns > 0 {
+        notes.push(Note {
+            code: "estimated_pricing",
+            detail: format!(
+                "{estimated_pricing_turns} turn(s) used estimated pricing (not a plain list price)"
+            ),
         });
     }
 

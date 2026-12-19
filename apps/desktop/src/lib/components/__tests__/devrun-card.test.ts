@@ -51,12 +51,39 @@ afterEach(() => {
 });
 
 describe("DevRunCard", () => {
+  it("uses readable check names and statuses in the expandable checklist", () => {
+    const checks = [
+      { stage: "fix", id: "failure_path_tests", status: "done" },
+      { stage: "fix", id: "error_handling", status: "not_applicable" },
+      { stage: "fix", id: "future_check", status: "failed" },
+    ];
+    const run = normalizeRun(debugRun("dbg-checks", "w", { summary: { checks } }))!;
+    render(DevRunCard, { props: { run } });
+    const list = screen.getByTestId("devrun-checks");
+    expect(list).toHaveTextContent("Failure path tests");
+    expect(list).toHaveTextContent("Error handling · Not applicable");
+    expect(list).toHaveTextContent("Another check");
+    expect(list.textContent).not.toContain("_");
+  });
+
   it("never carries answers typed for one run into another with the same wait id", async () => {
     serve(() => ({ ...debugRun("dbg-a", "w-1"), hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
     const { rerender } = render(DevRunCard, { props: { run: normalizeRun(debugRun("dbg-a", "w-1"))! } });
     await userEvent.type(screen.getByTestId("devrun-answer"), "CSV for A");
     await rerender({ run: normalizeRun(debugRun("dbg-b", "w-1"))! });
     await waitFor(() => expect(screen.getByTestId("devrun-answer")).toHaveValue(""));
+  });
+
+  it("says why filing the deferred findings failed, in closed words, and ignores unknown reasons", async () => {
+    const { rerender } = render(DevRunCard, { props: { run: normalizeRun(debugRun("dbg-f", "w-1", { file_issue_failure: "no_token" }))! } });
+    expect(screen.getByTestId("devrun-file-issue-failed").textContent).toBe(en["devruns.fileIssueFailed.no_token"]);
+    await rerender({ run: normalizeRun(debugRun("dbg-f", "w-1", { file_issue_failure: "no_permission" }))! });
+    expect(screen.getByTestId("devrun-file-issue-failed").textContent).toBe(en["devruns.fileIssueFailed.no_permission"]);
+    await rerender({ run: normalizeRun(debugRun("dbg-f", "w-1", { file_issue_failure: "token ghp_x leaked" }))! });
+    expect(screen.queryByTestId("devrun-file-issue-failed")).toBeNull();
+    for (const reason of ["no_permission", "no_token", "failed"] as const) {
+      expect(ar[`devruns.fileIssueFailed.${reason}`]).toBeTruthy();
+    }
   });
 
   it("answers with a suggested option, once, and offers only the wait's choices", async () => {
@@ -268,6 +295,36 @@ describe("DevRunCard", () => {
     expect(screen.getAllByTestId("devrun-choice").map((b) => b.dataset["choice"])).toEqual(["retry", "abort"]);
     await userEvent.click(screen.getAllByTestId("devrun-choice")[0]!);
     expect(sent.filter((o) => o.op === "devruns_respond")[0]).toMatchObject({ choice: "retry" });
+  });
+
+  it("lets the person settle a stuck self-review as a known issue or tech debt", async () => {
+    const run = {
+      run_id: "cod-r",
+      kind: "coding",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      status: "active",
+      stage: "self_review",
+      waiting_for: "human",
+      waiting_for_you: true,
+      wait: {
+        wait_id: "wait-review-1",
+        stage_id: "self_review",
+        kind: "escalation",
+        reason_code: "stuck",
+        question: "The self-review is stuck on sum-fp.",
+        options: [{ id: "known_issue_fix_next" }, { id: "known_issue" }, { id: "retry" }, { id: "tech_debt_fix_next" }, { id: "tech_debt" }, { id: "abort" }],
+        questions: [],
+      },
+    };
+    const sent = serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    const choices = screen.getAllByTestId("devrun-choice");
+    expect(choices.map((b) => b.dataset["choice"]).sort()).toEqual(["abort", "known_issue", "known_issue_fix_next", "retry", "tech_debt", "tech_debt_fix_next"]);
+    const fixNext = choices.find((b) => b.dataset["choice"] === "known_issue_fix_next")!;
+    expect(fixNext).toHaveTextContent(en["devruns.choice.known_issue_fix_next"]);
+    await userEvent.click(fixNext);
+    expect(sent.filter((o) => o.op === "devruns_respond")[0]).toMatchObject({ choice: "known_issue_fix_next" });
   });
 
   it("asks once what to do about a program Tamma could not install: skip its checks, an alternative, or stop", async () => {

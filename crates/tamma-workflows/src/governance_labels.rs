@@ -335,6 +335,7 @@ pub fn plain_label(key: &str) -> Option<&'static str> {
         "infra.destroy" => "Delete cloud infrastructure",
         "mcp.destructive.unverified" => "Delete something in an unknown connected app",
         "mcp.unclassified" => "Use an unlabelled tool in a connected app",
+        "orc.resolve.ambiguity" => "Answer requirements questions for you",
         "orchestrator.config.change" => "Change Tamma's own model or budget",
         "pkg.publish.public" => "Publish a package or app publicly",
         "purchase.make" => "Buy something",

@@ -42,6 +42,7 @@ fn backend(workflow: &str) -> LocalBackend {
     LocalBackend {
         kind,
         wait_secs: 86_400,
+        review_round_cap: tamma_workflows::devruns::coding::DEFAULT_REVIEW_ROUND_CAP,
     }
 }
 

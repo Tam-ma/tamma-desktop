@@ -235,7 +235,7 @@
                     {#if turn.agent}<bdi dir="ltr" class="font-mono">{turn.agent}</bdi>{/if}{#if turn.subThread} · {turn.subThread}{/if}
                   </td>
                   <td>
-                    <bdi dir="ltr" class="font-mono">{turn.role ?? "–"}/{turn.workRole ?? "–"}{turn.routingRole ? ` via ${turn.routingRole}` : ""}</bdi>
+                    <bdi dir="ltr" class="font-mono">{turn.role ?? "–"}{turn.workRole && turn.workRole !== turn.role ? `/${turn.workRole}` : ""}{turn.brainRole && turn.brainRole !== turn.role ? ` (${turn.brainRole})` : turn.routingRole ? ` via ${turn.routingRole}` : ""}</bdi>
                     {#if turn.roleFlag}
                       <span class="text-warn" data-testid="run-timing-role-flag" title={turn.roleFlag}>
                         {t(turn.roleFlag === "routing_role" ? "runTiming.roleRouting" : "runTiming.roleContradicts", { role: turn.inputsRole ?? "–" })}

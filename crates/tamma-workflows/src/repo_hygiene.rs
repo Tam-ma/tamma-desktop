@@ -66,13 +66,15 @@ pub enum LocalOp {
     CommitRun,
     CommitPush,
     CommitReport,
+    /// The spec flow writes its accepted documents as files (see [`crate::spec_docs`]).
+    WriteDocs,
 }
 
 impl LocalOp {
     pub fn mutating(self) -> bool {
         matches!(
             self,
-            LocalOp::HygieneApply | LocalOp::CommitRun | LocalOp::CommitPush
+            LocalOp::HygieneApply | LocalOp::CommitRun | LocalOp::CommitPush | LocalOp::WriteDocs
         )
     }
 
@@ -83,6 +85,7 @@ impl LocalOp {
             LocalOp::CommitStage => cp::STAGE_KEY,
             LocalOp::CommitApprove | LocalOp::CommitRun => cp::COMMIT_KEY,
             LocalOp::CommitPush => cp::PUSH_KEY,
+            LocalOp::WriteDocs => crate::spec_docs::ACTION_KEY,
             _ => cp::CHECK_KEY,
         }
     }
@@ -183,6 +186,7 @@ impl Workflows {
             LocalOp::HygieneApprove => self.hygiene_approve(wf, stage_id),
             LocalOp::HygieneApply => self.hygiene_apply(wf),
             LocalOp::HygieneReport => self.hygiene_report(wf, stage_id),
+            LocalOp::WriteDocs => self.write_docs(wf, stage_id),
             _ => self.run_commit_push(wf, stage_id, op),
         }
     }

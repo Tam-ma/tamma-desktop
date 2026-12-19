@@ -150,7 +150,7 @@ it.each([
   expect(state.subThreads).toMatchObject([{ workflowId: "run", status }]);
 });
 
-const failovers = { preemptive: "failover", exhausted: "failover", manual: "provider_switch", recovered: "provider_switch", error: "failover" } satisfies Record<FailoverReason, string>;
+const failovers = { preemptive: "failover", exhausted: "failover", manual: "provider_switch", recovered: "provider_switch", error: "failover", restrictions_unenforced: "failover" } satisfies Record<FailoverReason, string>;
 
 it.each(Object.keys(failovers) as FailoverReason[])("preserves %s in the timeline and announcement", (reason) => {
   const { state, emit } = replay();

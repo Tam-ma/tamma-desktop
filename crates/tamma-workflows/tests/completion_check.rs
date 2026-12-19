@@ -1684,19 +1684,23 @@ fn cached_base_test_results_skip_redundant_rerun_until_forced() {
 #[derive(Debug)]
 struct MutatingOnceChat {
     wf: Mutex<std::sync::Weak<Workflows>>,
+    check: &'static str,
     calls: Mutex<usize>,
 }
 
 impl ChatModel for MutatingOnceChat {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        if req.text != self.check {
+            return CompletionChat::all_done().reply(req);
+        }
         let mut count = self.calls.lock().unwrap();
         *count += 1;
         if *count == 1 {
-            // Simulate a mid-check user message arriving while Tamma is checking completion.
-            if let Some(wf) = self.wf.lock().unwrap().upgrade() {
-                wf.record_turn_input(&req.message_id, "mid-check-1", "Also log metrics")
-                    .unwrap();
-            }
+            let wf = self.wf.lock().unwrap().upgrade().unwrap();
+            wf.record_turn_input(&req.message_id, "mid-check-1", "Also log metrics")
+                .unwrap();
+        } else {
+            assert!(req.prompt.contains("Also log metrics"));
         }
         CompletionChat::all_done().reply(req)
     }
@@ -1704,9 +1708,19 @@ impl ChatModel for MutatingOnceChat {
 
 #[test]
 fn drive_loop_persists_test_cache_when_sources_change_mid_completion() {
+    change_sources_during("Completion check");
+}
+
+#[test]
+fn a_new_request_during_review_discards_the_early_verdict() {
+    change_sources_during("Check before merge");
+}
+
+fn change_sources_during(check: &'static str) {
     let (h, repo) = Harness::new().with_git();
     let chat = Arc::new(MutatingOnceChat {
         wf: Mutex::new(std::sync::Weak::new()),
+        check,
         calls: Mutex::new(0),
     });
     let wf = Arc::new(open_with_local_forge(&h, None, Some(chat.clone())));

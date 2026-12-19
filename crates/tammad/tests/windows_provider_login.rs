@@ -28,8 +28,10 @@ fn official_login_streams_visible_output() {
     let detection = hub
         .detect(serde_json::from_value(json!({"instance_id":"smoke"})).unwrap())
         .unwrap();
-    assert_eq!(detection["installed"], true);
-    let version = detection["version"].as_str().expect("working --version");
+    assert_eq!(detection["installed"], true, "{detection}");
+    let Some(version) = detection["version"].as_str() else {
+        panic!("no version from a working --version: {detection}");
+    };
     let path = detection["binary_path"].as_str().unwrap();
     println!("{driver}: found {path}, version {version}");
     let mut launch = hub.login_terminal_launch("smoke").unwrap();

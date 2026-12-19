@@ -180,7 +180,7 @@ fn an_agent_falls_back_to_the_next_account_and_the_move_is_recorded() {
     assert_eq!(moved.len(), 1, "{moved:?}");
     let m = &moved[0];
     assert_eq!(m["workflowId"], "wf-dev");
-    assert_eq!(m["role"], "coder");
+    assert_eq!(m["role"], "developer");
     assert_eq!(m["mode"], "automatic");
     assert_eq!(m["fromAccountId"], "a");
     assert_eq!(m["toAccountId"], "b");
@@ -460,7 +460,7 @@ fn an_unattended_folder_falls_back_on_its_own_and_records_it() {
     let moved = rig.of(FELL_BACK);
     assert_eq!(moved.len(), 1, "{moved:?}");
     assert_eq!(moved[0]["mode"], "automatic");
-    assert_eq!(moved[0]["role"], "orchestrator");
+    assert_eq!(moved[0]["role"], "chat");
 }
 
 #[test]

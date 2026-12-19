@@ -49,6 +49,9 @@ pub struct DevRunsConfig {
     pub debug_wait_secs: u64,
     /// How long a coding run waits for its debug hand-off (seconds; the local engine).
     pub coding_wait_secs: u64,
+    /// Self-review rounds before the runaway guard asks for a decision (the local engine; kept to
+    /// 1–50). A last resort, not the normal stop: the loop goes on while each round makes progress.
+    pub review_round_cap: u32,
 }
 
 impl Default for DevRunsConfig {
@@ -57,6 +60,7 @@ impl Default for DevRunsConfig {
             enabled: true,
             debug_wait_secs: debug::DEFAULT_WAIT_SECS,
             coding_wait_secs: 86_400,
+            review_round_cap: coding::DEFAULT_REVIEW_ROUND_CAP,
         }
     }
 }
@@ -122,6 +126,8 @@ pub struct DevChild {
     pub stage_id: String,
     pub step_seq: u32,
     pub brief: String,
+    /// The Brain step's original raw role (for debugging).
+    pub brain_role: Option<String>,
 }
 
 fn child_stopped() -> WorkflowError {
@@ -391,6 +397,105 @@ fn clip(text: &str, max: usize) -> String {
     text.trim().chars().take(max).collect()
 }
 
+/// Returns the largest byte index `<= s.len()` on a Unicode extended grapheme cluster boundary
+/// whose prefix contains at most `max_chars` scalar values.
+fn grapheme_prefix_end(s: &str, max_chars: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut used_chars = 0usize;
+    for (byte_idx, grapheme) in s.grapheme_indices(true) {
+        let g_chars = grapheme.chars().count();
+        if used_chars + g_chars > max_chars {
+            return byte_idx;
+        }
+        used_chars += g_chars;
+    }
+    s.len()
+}
+
+fn is_cjk_sentence_end(ch: char) -> bool {
+    matches!(ch, '。' | '！' | '？' | '｡')
+}
+
+fn is_sentence_end(ch: char) -> bool {
+    is_cjk_sentence_end(ch)
+        || matches!(
+            ch,
+            '.' | '!' | '?' | '؟' | '۔' | '।' | '॥' | '‽' | '‼' | '⁉' | '⁈' | '⁇'
+        )
+}
+
+fn is_trailing_clause_punct(ch: char) -> bool {
+    matches!(ch, ',' | ';' | ':' | '،' | '؛' | '、' | '，' | '；' | '：')
+}
+
+/// Clips user-facing prose to at most `max` characters without cutting mid-word or inside a
+/// Unicode grapheme cluster: prefers a sentence boundary in the upper half of the budget,
+/// otherwise a word boundary with `…`, falling back to a grapheme-aligned cut with `…` only
+/// when a single unspaced token exceeds `max`.
+fn clip_prose(text: &str, max: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    let trimmed = text.trim();
+    if max == 0 || trimmed.is_empty() {
+        return String::new();
+    }
+    let total_chars = trimmed.chars().count();
+    if total_chars <= max {
+        return trimmed.to_owned();
+    }
+    let head_end = grapheme_prefix_end(trimmed, max);
+    let head = &trimmed[..head_end];
+    let min_sentence_chars = max / 2;
+    let mut last_sentence_end = None;
+    let mut chars_seen = 0usize;
+    for (byte_idx, grapheme) in head.grapheme_indices(true) {
+        chars_seen += grapheme.chars().count();
+        let mut chars = grapheme.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            if is_sentence_end(ch) && chars_seen >= min_sentence_chars {
+                let next_byte = byte_idx + grapheme.len();
+                let rest = &trimmed[next_byte..];
+                if is_cjk_sentence_end(ch)
+                    || rest.is_empty()
+                    || rest.starts_with(char::is_whitespace)
+                {
+                    last_sentence_end = Some(next_byte);
+                }
+            }
+        }
+    }
+    if let Some(cut) = last_sentence_end {
+        return head[..cut].trim_end().to_owned();
+    }
+    if max == 1 {
+        return "…".into();
+    }
+    let body_end = grapheme_prefix_end(trimmed, max - 1);
+    let body = &trimmed[..body_end];
+    // If the next character after `body` is whitespace, `body` itself ends at a word boundary.
+    let word_cut = if trimmed[body_end..].starts_with(char::is_whitespace) {
+        Some(body_end)
+    } else {
+        body.char_indices()
+            .rfind(|(_, c)| c.is_whitespace())
+            .map(|(idx, _)| idx)
+    };
+    if let Some(cut) = word_cut {
+        let prefix = body[..cut]
+            .trim_end_matches(|c: char| c.is_whitespace() || is_trailing_clause_punct(c));
+        if !prefix.is_empty() {
+            if prefix
+                .chars()
+                .last()
+                .is_some_and(|c| is_sentence_end(c) || c == '…')
+            {
+                return prefix.to_owned();
+            }
+            return format!("{prefix}…");
+        }
+    }
+    format!("{}…", body.trim_end())
+}
+
 /// The most of a diff a stage prompt carries.
 const MAX_DIFF: usize = 48 * 1024;
 /// How many times one step runs again after its turn was stopped before it finished (a
@@ -530,6 +635,110 @@ fn devrun_event(
         .emit(tx)
 }
 
+/// The thread note for a run that escalated at `stage_id`. A run of its own waits for the
+/// person. An issue cycle's coding child (`cycle_child`) waits for no one: Tamma AI decides how
+/// the work goes on, and the changes so far stay in the checkout.
+fn escalation_note(
+    cycle_child: bool,
+    stage_id: &str,
+    reason_code: &str,
+    detail: Option<&str>,
+) -> String {
+    let detail = detail.map(str::trim).filter(|s| !s.is_empty());
+    match (cycle_child, detail) {
+        (true, Some(text)) => {
+            let summary = clip_prose(text, 400);
+            let sep = if summary
+                .chars()
+                .last()
+                .is_some_and(|c| is_sentence_end(c) || c == '…')
+            {
+                " "
+            } else {
+                ". "
+            };
+            format!(
+                "The coding step stopped at {stage_id}: {summary}{sep}Tamma AI decides how the work goes on; the changes so far stay in the checkout."
+            )
+        }
+        (true, None) => format!(
+            "The coding step stopped at {stage_id} ({reason_code}). Tamma AI decides how the work goes on; the changes so far stay in the checkout."
+        ),
+        (false, Some(text)) => format!(
+            "The {stage_id} stage paused and needs input: {}",
+            clip_prose(text, 400)
+        ),
+        (false, None) => format!("The {stage_id} stage paused ({reason_code}) and needs input."),
+    }
+}
+
+/// One note for each required check a step reported it could not run here that `before` did
+/// not already hold (so a later attempt that reports it again adds none). Built after Tamma's
+/// own measuring ([`settle_unavailable`]). Fixed text and the closed check id only: the reply's
+/// reason stays on this computer.
+fn unavailable_required_notes(before: &Facts, after: &Facts) -> Vec<String> {
+    after
+        .unavailable_checks
+        .iter()
+        .filter(|u| {
+            u.required
+                && !before
+                    .unavailable_checks
+                    .iter()
+                    .any(|b| b.required && b.stage == u.stage && b.id == u.id)
+        })
+        .map(|u| {
+            format!(
+                "The {} check `{}` could not run on this computer, and the {} stage cannot pass without it.",
+                u.stage, u.id, u.stage
+            )
+        })
+        .collect()
+}
+
+/// Drops the unavailable checks of `stage` that Tamma settled itself after the reply (its own
+/// test or lint run, its n/a check): only those the receipt still shows as the reply's skip
+/// (`n/a`) or failure stay.
+fn settle_unavailable(stage: &str, receipt: &StepReceipt, facts: &mut Facts) {
+    let checks = receipt
+        .coding
+        .as_ref()
+        .and_then(|c| c.checks.clone())
+        .unwrap_or_default();
+    facts.unavailable_checks.retain(|u| {
+        u.stage != stage
+            || checks
+                .iter()
+                .rev()
+                .find(|c| c.id == u.id)
+                .is_some_and(|c| c.status == if u.required { "failed" } else { "n/a" })
+    });
+}
+
+/// The thread note of a completed coding run. A run that skipped checks it could not run here
+/// says which, instead of calling the change checked.
+fn coding_completion_note(facts: &Facts) -> String {
+    let what = if facts.direct_fix_reason.is_some() {
+        "The send-back fix is implemented"
+    } else {
+        "The change is written test-first"
+    };
+    let skipped: Vec<String> = facts
+        .unavailable_checks
+        .iter()
+        .filter(|u| !u.required)
+        .map(|u| format!("{} `{}`", u.stage, u.id))
+        .collect();
+    if skipped.is_empty() {
+        format!("{what}, checked and self-reviewed.")
+    } else {
+        format!(
+            "{what} and self-reviewed. Some checks could not run on this computer and were skipped, not passed: {}.",
+            skipped.join(", ")
+        )
+    }
+}
+
 /// A fixed-text Tamma message in the project's thread (never the bug report, the task or a
 /// document).
 fn thread_note(tx: &Connection, row: &DevRunRow, text: &str, now: &str) -> Result<()> {
@@ -621,6 +830,9 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
                 // did not run from a project with no lint command.
                 "lint_command": facts.lint_command,
                 "checks": facts.coding_checks.iter().map(|(s, id, st)| json!({"stage": s, "id": id, "status": st})).collect::<Vec<_>>(),
+                // Checks skipped because they could not run on this computer (closed ids; the
+                // reasons stay in the run's data and go to self-review).
+                "skipped_checks": facts.unavailable_checks.iter().filter(|u| !u.required).map(|u| json!({"stage": u.stage, "id": u.id})).collect::<Vec<_>>(),
                 "debug_runs": children.iter().map(|c| json!({"run_id": c.run_id, "status": c.status, "stage": c.stage})).collect::<Vec<_>>(),
                 "debug_rounds": children.iter().filter(|c| c.status == status::COMPLETED).count(),
                 // A revision (a review's or a done check's repair): its red may add no new tests,
@@ -728,6 +940,10 @@ fn view(conn: &Connection, row: &DevRunRow) -> Result<Value> {
             v["last_error_data"] = err_data;
         }
     }
+    // Why filing the deferred findings failed (a closed value), for the card.
+    if let Some(reason) = &facts.file_issue_failure {
+        v["file_issue_failure"] = json!(reason);
+    }
     let children = store::children(conn, &row.run_id)?;
     v["summary"] = summary(row, &facts, &children);
     if let Some(work) = row.work_workflow_id.as_deref() {
@@ -756,6 +972,7 @@ impl Workflows {
                 Kind::Debug => self.cfg.devruns.debug_wait_secs,
                 Kind::Coding => self.cfg.devruns.coding_wait_secs,
             },
+            review_round_cap: self.cfg.devruns.review_round_cap,
         }
     }
 
@@ -852,7 +1069,11 @@ impl Workflows {
         if stopped() {
             return Err(child_stopped());
         }
-        let (id, _) = self.devrun_start_inner(&start, backend, Some((&init, child.brief)))?;
+        let (id, _) = self.devrun_start_inner(
+            &start,
+            backend,
+            Some((&init, child.brief, child.brain_role)),
+        )?;
         if stopped()
             || lock(&self.live_children)
                 .get(&key)
@@ -861,6 +1082,8 @@ impl Workflows {
         {
             self.devrun_stop(&id)?;
             lock(&self.dev_briefs).remove(&id);
+            lock(&self.dev_brain_roles).remove(&id);
+            lock(&self.dev_file_issues).remove(&id);
         } else {
             // A spawn retried after this child stopped short goes on from where it is.
             self.devrun_drive(&id)?;
@@ -912,7 +1135,7 @@ impl Workflows {
         &self,
         start: &DevStart,
         backend: Arc<dyn DevBackend>,
-        spawned: Option<(&ChildInit, String)>,
+        spawned: Option<(&ChildInit, String, Option<String>)>,
     ) -> Result<(String, bool)> {
         let kind = start.kind;
         let run_id = format!("{}{}", kind.prefix(), new_id());
@@ -949,8 +1172,11 @@ impl Workflows {
             ..Facts::default()
         };
         let worktree = start.worktree.to_string_lossy().into_owned();
-        let init = spawned.map(|(init, brief)| {
+        let init = spawned.map(|(init, brief, brain_role)| {
             lock(&self.dev_briefs).insert(run_id.clone(), brief);
+            if let Some(br) = brain_role {
+                lock(&self.dev_brain_roles).insert(run_id.clone(), br);
+            }
             init
         });
         let made = self.tx(|tx| {
@@ -1037,6 +1263,8 @@ impl Workflows {
         });
         if init.is_some() && !matches!(made, Ok((_, true))) {
             lock(&self.dev_briefs).remove(&run_id);
+            lock(&self.dev_brain_roles).remove(&run_id);
+            lock(&self.dev_file_issues).remove(&run_id);
         }
         made
     }
@@ -1082,6 +1310,8 @@ impl Workflows {
             driving.remove(run_id);
             if !matches!(result.as_deref(), Ok(status::ACTIVE)) {
                 lock(&self.dev_briefs).remove(run_id);
+                lock(&self.dev_brain_roles).remove(run_id);
+                lock(&self.dev_file_issues).remove(run_id);
             }
             // A cancel that came while this driver ran: its waiter wakes now that it stopped.
             let wake = lock(&self.devrun_wake_on_exit).remove(run_id);
@@ -2239,6 +2469,10 @@ impl Workflows {
     /// Runs the current stage here and records its receipt before it is sent, so a retry
     /// sends the same receipt. `Ok(None)`: the run moved meanwhile.
     fn devrun_run_stage(&self, row: &DevRunRow) -> Result<Option<StepReceipt>> {
+        // No model turn and no worktree change: the deferred findings are filed.
+        if row.stage == super::file_issue::STAGE {
+            return self.devrun_file_issue(row).map(Some);
+        }
         let kind = kind_of(row);
         let stage = row.stage.clone();
         let data = self.read(|c| store::data(c, &row.run_id))?;
@@ -2390,8 +2624,10 @@ impl Workflows {
             (Kind::Coding, true) => coding::LOCAL_WORKFLOW_ID,
             (Kind::Coding, false) => coding::WORKFLOW_ID,
         };
+        let brain_role = lock(&self.dev_brain_roles).get(&row.run_id).cloned();
         let mut set =
-            crate::inputs::InputSet::new(definition, &stage, stages::routing_role(kind, &stage));
+            crate::inputs::InputSet::new(definition, &stage, stages::routing_role(kind, &stage))
+                .with_brain_role(brain_role.as_deref());
         let mut available = std::collections::BTreeSet::from([InputKind::Request]);
         set.add(InputKind::Request, &format!("request-{}", row.run_id));
         // Every coding step after design builds on the design notes: a step that needs them
@@ -2566,6 +2802,7 @@ impl Workflows {
         }
         set.enforce(&available)?;
         let op_id = format!("{}-{}-{}", row.run_id, stage, row.step_seq);
+        let live_turn_id = uuid::Uuid::now_v7().to_string();
         let work_id = row
             .work_workflow_id
             .clone()
@@ -2578,6 +2815,7 @@ impl Workflows {
                     project_id: &row.project_id,
                     run_id: Some(&row.run_id),
                     turn_id: &op_id,
+                    live_turn_id: Some(&live_turn_id),
                 },
                 &set,
             )
@@ -2629,6 +2867,8 @@ impl Workflows {
             role,
             action,
             routing_role: stages::routing_role(kind, &stage).into(),
+            brain_role,
+            live_turn_id: Some(live_turn_id),
             prompt,
             approval_policy,
         };
@@ -2768,6 +3008,7 @@ impl Workflows {
             &mut parsed.receipt,
             StepReceipt::with_status(Status::Failed),
         );
+        let prior_facts = facts.clone();
         let mut facts = parsed.facts.clone();
         facts.shell_failures = shell_streak;
         if let Some(id) = reply.provider_instance_id.clone() {
@@ -2814,7 +3055,14 @@ impl Workflows {
                 &mut parsed.documents,
             )?,
         }
+        // A required check the step could not run here is said once, when first reported,
+        // unless Tamma's own measuring above settled it.
+        if !stopped && kind == Kind::Coding {
+            settle_unavailable(&stage, &receipt, &mut facts);
+        }
+        let unavailable_notes = unavailable_required_notes(&prior_facts, &facts);
         let now_ms = self.now_ms();
+        let now = self.now();
         self.tx(|tx| {
             let mut r = store::load(tx, &row.run_id)?;
             if r.status != status::ACTIVE
@@ -2863,6 +3111,9 @@ impl Workflows {
             r.pending_receipt = Some(serde_json::to_string(&receipt)?);
             r.updated_at_ms = now_ms;
             store::save(tx, &r)?;
+            for note in &unavailable_notes {
+                thread_note(tx, &r, note, &now)?;
+            }
             facts.pending_work_ms = now_ms.saturating_sub(turn_started_ms).max(0);
             store::save_facts(tx, &row.run_id, &facts)?;
             Ok(Some(receipt))
@@ -2954,12 +3205,18 @@ impl Workflows {
             facts.interrupted_turns += 1;
             store::save_facts(tx, &row.run_id, &facts)?;
             // The same step runs again because its turn was stopped before it finished.
-            devrun_event(
-                tx,
-                "DEVRUN.RUN.STEPPED",
-                &r,
-                json!({"rerunReason": super::coding::TURN_STOPPED, "attempt": facts.interrupted_turns}),
-            )?;
+            let mut extra = json!({
+                "rerunReason": super::coding::TURN_STOPPED,
+                "attempt": facts.interrupted_turns,
+                "role": tamma_providers::roles::recorded_role(Some(stages::routing_role(
+                    kind_of(&r),
+                    &r.stage,
+                ))),
+            });
+            if let Some(br) = lock(&self.dev_brain_roles).get(&row.run_id).cloned() {
+                extra["brainRole"] = json!(br);
+            }
+            devrun_event(tx, "DEVRUN.RUN.STEPPED", &r, extra)?;
             Ok(true)
         })?;
         tracing::info!(run_id = %row.run_id, step = row.step_seq, again, "devrun turn stopped before it finished");
@@ -3375,6 +3632,14 @@ impl Workflows {
                 facts.last_test_output = Some(output.clone());
                 facts.tests_passed = run.is_some().then_some(passed);
                 receipt.tests_passed = Some(passed);
+                // The progress measures, Tamma's own: the test count and the change so far, so
+                // a fix round that lost tests or changed nothing shows (here and in the cell).
+                let base = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
+                let c = receipt.coding.get_or_insert_with(Default::default);
+                c.tests_total = run.as_ref().and_then(|o| trusted::parse_counts(o).total);
+                c.change_sha256 = git
+                    .and_then(|g| trusted::diff_against(g, root, &base))
+                    .map(|d| crate::requirements::stages::sha256_hex(d.as_bytes()));
                 // A test the plan marks as a guard must still pass after the step.
                 let guards = self.plan_guards(work);
                 let failing_guards = match &run {
@@ -4195,7 +4460,12 @@ impl Workflows {
             row.pending_answer = None;
             row.choice_at_ms = None;
             row.choice_command_id = None;
+            let before = local_coding_state(&row);
             row.bookmark_token = Some(advance.token.clone());
+            // The self-review loop's rounds and decisions, as the cell reports them.
+            if let (Some(before), Some(after)) = (before, local_coding_state(&row)) {
+                review_loop_events(tx, &row, &before, &after)?;
+            }
             if let Some(id) = &advance.remote_run_id {
                 row.remote_run_id = Some(id.clone());
             }
@@ -4216,7 +4486,32 @@ impl Workflows {
             let mut retry_delay_ms: Option<u64> = None;
             let mut resync = false;
             match advance.decision {
-                DevDecision::Execute { stage_id, step_seq, brief, round } => {
+                DevDecision::Execute {
+                    stage_id,
+                    step_seq,
+                    brief,
+                    round,
+                    brain_role,
+                    file_issue,
+                } => {
+                    // A `file_issue` step's call stays in memory, like a server brief,
+                    // scrubbed for posting: the card's question and the post use the same text.
+                    match file_issue {
+                        Some(f) => {
+                            lock(&self.dev_file_issues).insert(row.run_id.clone(), f.scrubbed());
+                        }
+                        None => {
+                            lock(&self.dev_file_issues).remove(&row.run_id);
+                        }
+                    }
+                    match brain_role.as_deref().filter(|r| !r.is_empty()) {
+                        Some(br) => {
+                            lock(&self.dev_brain_roles).insert(row.run_id.clone(), br.to_owned());
+                        }
+                        None => {
+                            lock(&self.dev_brain_roles).remove(&row.run_id);
+                        }
+                    }
                     // Only clear the consecutive `unknown_instance` streak after a post-start
                     // `next_step`/`respond` actually succeeds against the remote instance; a
                     // replacement `START -> Execute` that immediately 404s on its first step
@@ -4277,24 +4572,38 @@ impl Workflows {
                         // code), which step's result sent it back, and the attempt. When the run
                         // skipped `design` and `red` on a send-back, the initial step records
                         // those skipped stages and the send-back reason.
-                        if let Some(state) = (row.engine == "local" && kind == Kind::Coding)
+                        let local_state = (row.engine == "local" && kind == Kind::Coding)
                             .then(|| {
                                 serde_json::from_str::<super::coding::State>(&advance.token).ok()
                             })
-                            .flatten()
-                        {
-                            if let Some(rerun) = state.rerun {
+                            .flatten();
+                        if let Some(state) = &local_state {
+                            if let Some(rerun) = &state.rerun {
                                 payload["rerunReason"] = json!(rerun.reason);
                                 payload["attempt"] = json!(rerun.attempt);
-                                if let Some(of) = rerun.of {
+                                if let Some(of) = &rerun.of {
                                     payload["rerunOf"] = json!(of);
                                 }
                             }
                             if from_start && !state.skipped_stages.is_empty() {
                                 payload["skippedStages"] = json!(state.skipped_stages);
-                                if let Some(reason) = state.direct_fix_reason {
+                                if let Some(reason) = &state.direct_fix_reason {
                                     payload["sendbackReason"] = json!(reason);
                                 }
+                            }
+                        }
+                        let tamma_executed = row.stage == super::file_issue::STAGE
+                            || (kind == Kind::Coding
+                                && row.stage == coding::VERIFY
+                                && local_state.as_ref().is_some_and(|s| s.single_session));
+                        if tamma_executed {
+                            payload["executor"] = json!("tamma");
+                        } else {
+                            payload["role"] = json!(tamma_providers::roles::recorded_role(Some(
+                                stages::routing_role(kind, &row.stage)
+                            )));
+                            if let Some(br) = brain_role.as_deref().filter(|r| !r.is_empty()) {
+                                payload["brainRole"] = json!(br);
                             }
                         }
                         devrun_event(tx, "DEVRUN.RUN.STEPPED", &row, payload)?;
@@ -4310,6 +4619,13 @@ impl Workflows {
                         if let Some(l) = data.facts.questions.iter().find(|l| l.id == q.id) {
                             q.text.clone_from(&l.text);
                             q.options.clone_from(&l.options);
+                        }
+                    }
+                    // The person approves the filing this computer holds: the question names
+                    // that call, not the server's text.
+                    if super::file_issue::is_approval_wait(&w) {
+                        if let Some(call) = lock(&self.dev_file_issues).get(&row.run_id) {
+                            w.question = call.approval_question();
                         }
                     }
                     let handoff = w.reason_code.as_deref() == Some(coding::NEEDS_DEBUG);
@@ -4389,13 +4705,12 @@ impl Workflows {
                     row.result = Some(body);
                     devrun_event(tx, "DEVRUN.RUN.COMPLETED", &row, json!({"documents": store::docs(tx, run_id)?.len()}))?;
                     let note = match kind {
-                        Kind::Debug => "Debugging found the root cause, fixed it and checked the fix.",
-                        Kind::Coding if data.facts.direct_fix_reason.is_some() => {
-                            "The send-back fix is implemented, checked and self-reviewed."
+                        Kind::Debug => {
+                            "Debugging found the root cause, fixed it and checked the fix.".to_owned()
                         }
-                        Kind::Coding => "The change is written test-first, checked and self-reviewed.",
+                        Kind::Coding => coding_completion_note(&data.facts),
                     };
-                    thread_note(tx, &row, note, &now)?;
+                    thread_note(tx, &row, &note, &now)?;
                     after = wake;
                 }
                 DevDecision::Escalate {
@@ -4438,17 +4753,17 @@ impl Workflows {
                         &row,
                         json!({"code": reason_code, "stageId": stage_id}),
                     )?;
-                    let note_text = match detail {
-                        Some(text) => format!(
-                            "The {} stage paused and needs input: {}",
-                            stage_id,
-                            clip(&text, 400)
-                        ),
-                        None => format!(
-                            "The {} stage paused ({}) and needs input.",
-                            stage_id, reason_code
-                        ),
-                    };
+                    // An issue cycle's coding child waits for no one: Tamma AI decides.
+                    let cycle_child = row
+                        .work_stage
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("child/"));
+                    let note_text = escalation_note(
+                        cycle_child,
+                        &stage_id,
+                        &reason_code,
+                        detail.as_deref(),
+                    );
                     thread_note(tx, &row, &note_text, &now)?;
                     after = wake;
                 }
@@ -4697,8 +5012,40 @@ impl Workflows {
             if row.phase != phase::HUMAN {
                 return Err(WorkflowError::conflict("Tamma is no longer waiting for this answer."));
             }
-            if !wait.options.iter().any(|o| o.id == choice) {
+            let review_decision = coding::is_review_decision(wait.reason_code.as_deref());
+            let by_orchestrator = by == crate::orc::asks::BY;
+            // A re-design is the Orchestrator's choice only; it is not on the person's card.
+            let orc_replan = review_decision && by_orchestrator && choice == coding::CHOICE_REPLAN;
+            if !orc_replan && !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
+            }
+            if review_decision {
+                // The Orchestrator decides a stuck review only within its authority (the cell's
+                // settle rules); either way the policy learns who answered.
+                let Some(mut state) = local_coding_state(&row) else {
+                    return Err(WorkflowError::invalid("This review decision is not this computer's to answer."));
+                };
+                if by_orchestrator {
+                    state
+                        .orchestrator_may_decide(&choice, p.note.as_deref())
+                        .map_err(WorkflowError::invalid)?;
+                }
+                state.review_answer_by = Some(
+                    if by_orchestrator { coding::BY_ORCHESTRATOR } else { coding::BY_PERSON }.into(),
+                );
+                row.bookmark_token = Some(
+                    serde_json::to_string(&state).map_err(|e| WorkflowError::invalid(e.to_string()))?,
+                );
+            }
+            if super::file_issue::is_approval_wait(&wait) && choice == super::file_issue::CHOICE_APPROVE {
+                // The person's approval of a filing is recorded here, on this computer: it is
+                // what lets the step the server sends again file the issue.
+                if by_orchestrator {
+                    return Err(WorkflowError::invalid("Only the person can approve filing this issue: give it to them with workflow.ask_person."));
+                }
+                let mut d = store::data(tx, &p.run_id)?;
+                d.facts.file_issue_approved = d.facts.file_issue_asked.clone();
+                store::save_facts(tx, &p.run_id, &d.facts)?;
             }
             if wait.reason_code.as_deref() == Some(coding::NEEDS_DEBUG) && choice != coding::CHOICE_ABORT {
                 return Err(WorkflowError::invalid("Tamma retries with the root cause once debugging finds it. You can stop the run."));
@@ -4734,7 +5081,13 @@ impl Workflows {
             let reason = wait.reason_code.as_deref();
             let stop_wait = matches!(
                 reason,
-                Some(debug::REPEATING | shell::CANNOT_RUN_COMMANDS | missing_tool::MISSING_TOOL)
+                Some(
+                    debug::REPEATING
+                        | shell::CANNOT_RUN_COMMANDS
+                        | missing_tool::MISSING_TOOL
+                        | coding::REVIEW_STUCK
+                        | coding::ROUND_CAP_REACHED
+                )
             );
             let mut cancel_root = None;
             row.choice_at_ms = Some(now_ms);
@@ -4744,6 +5097,17 @@ impl Workflows {
             row.updated_at_ms = now_ms;
             crate::orc::asks::settled(tx, crate::orc::asks::DEVRUN, &p.run_id)?;
             if stop_wait && choice == coding::CHOICE_ABORT {
+                if review_decision {
+                    // A cancel ends the run without the policy seeing it: recorded here.
+                    let open = local_coding_state(&row).map(|st| st.review_open).unwrap_or_default();
+                    devrun_event(
+                        tx,
+                        "REVIEW.LOOP.RESOLVED",
+                        &row,
+                        json!({"stage": coding::SELF_REVIEW, "on": reason, "decision": "cancel",
+                            "decidedBy": coding::BY_PERSON, "findings": open}),
+                    )?;
+                }
                 cancel_root = Some(root_run_id(tx, &row)?);
             } else if reason == Some(shell::CANNOT_RUN_COMMANDS) {
                 let mut d = store::data(tx, &p.run_id)?;
@@ -4756,7 +5120,10 @@ impl Workflows {
             } else {
                 row.phase = phase::RESPOND.into();
                 row.pending_choice = Some(choice.clone());
-                let forwards = choice == coding::CHOICE_RETRY || choice == coding::CHOICE_MORE_INFO;
+                // A review decision's text is the direction, or the reason for deferring.
+                let forwards = choice == coding::CHOICE_RETRY
+                    || choice == coding::CHOICE_MORE_INFO
+                    || review_decision;
                 if forwards && reason != Some(coding::NEEDS_DEBUG) {
                     row.pending_answer = forwarded_answer;
                 }
@@ -4812,6 +5179,14 @@ impl Workflows {
         let Some(wait) = row.wait.as_ref() else {
             return Ok(false);
         };
+        // A stuck review the Orchestrator can do nothing with (its one direction given, and the
+        // findings only a person may accept) goes to the person at once.
+        if row.kind == "coding"
+            && coding::is_review_decision(wait.reason_code.as_deref())
+            && local_coding_state(row).is_some_and(|s| !s.orchestrator_can_settle())
+        {
+            return Ok(false);
+        }
         let Some(wf) =
             crate::orc::asks::mediating_run(tx, self.has_waker(), row.work_workflow_id.as_deref())?
         else {
@@ -6247,10 +6622,281 @@ pub(crate) fn red_hash(root: &Path, facts: &Facts) -> Option<String> {
     })
 }
 
+/// The self-review loop's events between two states of a local coding run, named as the cell's
+/// (Tamma PR #743): `REVIEW.LOOP.ROUND_JUDGED` per judged round, `REVIEW.LOOP.RESOLVED` per
+/// decision on a stuck or capped loop, with who decided and what.
+fn review_loop_events(
+    tx: &Connection,
+    row: &DevRunRow,
+    before: &coding::State,
+    after: &coding::State,
+) -> Result<()> {
+    for r in after.review_tried.iter().skip(before.review_tried.len()) {
+        devrun_event(
+            tx,
+            "REVIEW.LOOP.ROUND_JUDGED",
+            row,
+            json!({
+                "stage": coding::SELF_REVIEW, "round": r.round, "verdict": r.verdict,
+                "reason": r.reason, "repeated": r.repeated,
+                "testsCountCheck": r.tests_count_check, "changeCheck": r.change_check,
+            }),
+        )?;
+    }
+    for r in after
+        .review_resolutions
+        .iter()
+        .skip(before.review_resolutions.len())
+    {
+        let deferred = after.review_decision.as_ref().filter(|_| {
+            matches!(
+                r.decision.as_str(),
+                coding::CHOICE_KNOWN_ISSUE | coding::CHOICE_TECH_DEBT
+            )
+        });
+        devrun_event(
+            tx,
+            "REVIEW.LOOP.RESOLVED",
+            row,
+            json!({
+                "stage": coding::SELF_REVIEW,
+                "on": r.on,
+                "decision": r.decision,
+                "decidedBy": r.by,
+                "direction": r.direction,
+                "findings": before.review_open,
+                "tried": before.review_tried,
+                "fixWhen": deferred.map(|d| &d.fix_when),
+                "priority": deferred.and_then(|d| d.priority.as_ref()),
+                "reason": deferred.and_then(|d| d.reason.as_ref()),
+                "assessment": deferred.map(|d| &d.assessment),
+            }),
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// An issue cycle's coding child that escalates does not wait for anyone: its note says
+    /// Tamma AI decides how the work goes on and the changes so far stay. A run of its own
+    /// still says it needs input.
+    #[test]
+    fn a_cycle_childs_escalation_note_does_not_claim_it_needs_input() {
+        let child = escalation_note(
+            true,
+            coding::GREEN,
+            coding::DEBUG_ESCALATED,
+            Some("ran out"),
+        );
+        assert!(!child.contains("needs input"), "{child}");
+        assert!(child.contains("Tamma AI decides"), "{child}");
+        assert!(child.contains("changes so far stay"), "{child}");
+        assert!(child.contains("ran out"), "{child}");
+        let child = escalation_note(true, coding::GREEN, "needs_debug", None);
+        assert!(
+            !child.contains("needs input") && child.contains("needs_debug"),
+            "{child}"
+        );
+        let own = escalation_note(false, coding::GREEN, "needs_debug", Some("ran out"));
+        assert_eq!(own, "The green stage paused and needs input: ran out");
+        let own = escalation_note(false, coding::GREEN, "needs_debug", None);
+        assert_eq!(own, "The green stage paused (needs_debug) and needs input.");
+    }
+
+    #[test]
+    fn escalation_note_cuts_on_sentence_or_word_boundary_never_mid_word() {
+        // Exact benchmark regression: 404-char detail used to clip mid-word at char 400
+        // ("No files chan. Tamma AI decides...").
+        let detail = "All 28 frozen tests passed. The full `npm test` run passed 48 of 50. Both failures come from restored expectations in `test/ics.test.js:8` and `test/ics.test.js:38`. Their JavaScript string literals discard the backslash before a semicolon. The frozen AC-5 test at `test/move-api.test.js:147` requires that backslash in the feed, and `src/ics.js:8` emits it as design task T4 requires.\n\nNo files changed.";
+        let note = escalation_note(true, coding::GREEN, "needs_debug", Some(detail));
+        assert!(!note.contains("No files chan"), "{note}");
+        assert!(
+            note.contains("as design task T4 requires. Tamma AI decides how the work goes on"),
+            "{note}"
+        );
+        assert!(!note.contains(".."), "no double period: {note}");
+
+        // Long single sentence without a late sentence terminator clips cleanly on a word
+        // boundary with an ellipsis and never mid-word.
+        let long_sentence = "word ".repeat(90) + "supercalifragilistic";
+        let own = escalation_note(false, coding::GREEN, "needs_debug", Some(&long_sentence));
+        let clipped = own
+            .strip_prefix("The green stage paused and needs input: ")
+            .unwrap();
+        assert!(clipped.chars().count() <= 400, "{clipped}");
+        assert!(clipped.ends_with("word…"), "{clipped}");
+        assert!(!clipped.contains("supercal"), "{clipped}");
+
+        // Single overlong unspaced token falls back to a character cut with ellipsis.
+        let unspaced = "a".repeat(450);
+        let cut = clip_prose(&unspaced, 400);
+        assert_eq!(cut.chars().count(), 400);
+        assert!(cut.ends_with('…'));
+
+        // Whitespace-only detail falls back to the reason-code form.
+        let blank = escalation_note(true, coding::GREEN, "needs_debug", Some("   \n\t "));
+        assert!(blank.contains("(needs_debug). Tamma AI decides"), "{blank}");
+    }
+
+    #[test]
+    fn clip_prose_preserves_unicode_grapheme_clusters() {
+        // Arabic letter + combining kasra (2 scalars per grapheme cluster): must never drop kasra.
+        let arabic = "بِ".repeat(460);
+        let cut = clip_prose(&arabic, 400);
+        assert!(cut.chars().count() <= 400, "char ceiling exceeded");
+        assert!(cut.ends_with("بِ…"), "combining mark split: {cut:?}");
+        let body = cut.strip_suffix('…').unwrap();
+        assert_eq!(body, "بِ".repeat(199));
+
+        // Emoji with skin-tone modifier (2 scalars per grapheme cluster): must keep modifier.
+        let thumbs = "👍🏽".repeat(250);
+        let cut = clip_prose(&thumbs, 400);
+        assert!(cut.chars().count() <= 400, "char ceiling exceeded");
+        assert!(cut.ends_with("👍🏽…"), "skin-tone modifier split: {cut:?}");
+        assert_eq!(cut.strip_suffix('…').unwrap(), "👍🏽".repeat(199));
+
+        // Regional indicator flag pair (2 scalars per grapheme cluster): must never leave half a flag.
+        let flags = "🇯🇵".repeat(250);
+        let cut = clip_prose(&flags, 400);
+        assert!(cut.chars().count() <= 400, "char ceiling exceeded");
+        assert!(cut.ends_with("🇯🇵…"), "flag cluster split: {cut:?}");
+        assert_eq!(cut.strip_suffix('…').unwrap(), "🇯🇵".repeat(199));
+    }
+
+    #[test]
+    fn clip_prose_and_escalation_note_handle_non_ascii_sentence_terminators() {
+        // Arabic question mark: must not append an extra ASCII period.
+        let ar = escalation_note(true, coding::GREEN, "needs_debug", Some("كيف نتابع؟"));
+        assert!(
+            ar.contains("كيف نتابع؟ Tamma AI decides"),
+            "double punctuation on Arabic question mark: {ar}"
+        );
+        assert!(!ar.contains("؟."), "{ar}");
+
+        // Urdu full stop and CJK fullwidth terminators in escalation_note.
+        let ur = escalation_note(true, coding::GREEN, "needs_debug", Some("آگے کیسے بڑھیں۔"));
+        assert!(ur.contains("بڑھیں۔ Tamma AI decides"), "{ur}");
+        assert!(!ur.contains("۔."), "{ur}");
+
+        let zh = escalation_note(true, coding::GREEN, "needs_debug", Some("测试已通过。"));
+        assert!(zh.contains("测试已通过。 Tamma AI decides"), "{zh}");
+        assert!(!zh.contains("。."), "{zh}");
+
+        // Boundary search recognises Arabic ؟, Urdu ۔, and CJK 。/！/？ (including unspaced CJK).
+        let arabic_long = format!(
+            "{} كيف نتابع؟ {}",
+            "كلمة ".repeat(50),
+            "تفاصيل إضافية ".repeat(20)
+        );
+        let ar_cut = clip_prose(&arabic_long, 400);
+        assert!(ar_cut.ends_with('؟'), "should stop at ؟: {ar_cut}");
+        assert!(ar_cut.chars().count() <= 400);
+
+        let cjk_long = format!("{}。{}", "测试内容".repeat(70), "后续细节".repeat(50));
+        let cjk_cut = clip_prose(&cjk_long, 400);
+        assert!(cjk_cut.ends_with('。'), "should stop at 。: {cjk_cut}");
+        assert!(cjk_cut.chars().count() <= 400);
+
+        // Trailing Arabic comma before ellipsis is trimmed cleanly.
+        let ar_comma = format!("{}، {}", "كلمة ".repeat(75), "طويلةجدا".repeat(10));
+        let ar_comma_cut = clip_prose(&ar_comma, 400);
+        assert!(!ar_comma_cut.ends_with("،…"), "{ar_comma_cut}");
+        assert!(ar_comma_cut.ends_with('…'), "{ar_comma_cut}");
+    }
+
+    /// A required check the step could not run here is said once: a later attempt that
+    /// reports it again adds no note; an optional one that was skipped is never a note. The
+    /// note names the check by its closed id only, never the reply's reason.
+    #[test]
+    fn a_required_check_that_could_not_run_is_said_once() {
+        let unavailable = |id: &str, required: bool| store::UnavailableCheck {
+            stage: coding::VERIFY.into(),
+            id: id.into(),
+            why: "no browser here".into(),
+            required,
+        };
+        let before = Facts::default();
+        let after = Facts {
+            unavailable_checks: vec![unavailable("run", false), unavailable("data", true)],
+            ..Facts::default()
+        };
+        let notes = unavailable_required_notes(&before, &after);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("`data`"), "{notes:?}");
+        assert!(!notes[0].contains("no browser here"), "{notes:?}");
+        assert!(unavailable_required_notes(&after, &after.clone()).is_empty());
+    }
+
+    /// A check the step said it could not run, that Tamma then measured itself (the tests, the
+    /// lint), is no longer kept as unavailable: no "cannot pass" note when Tamma's run passed.
+    #[test]
+    fn a_check_tamma_measured_itself_is_not_kept_as_unavailable() {
+        let mut receipt = StepReceipt::with_status(Status::Succeeded);
+        let mut facts = Facts::default();
+        let raw = json!({"status": "succeeded", "checks": [
+            {"id": "tests", "status": "unavailable", "evidence": "no node on this computer"},
+            {"id": "run", "status": "unavailable", "evidence": "no browser on this computer"}
+        ]})
+        .to_string();
+        let parsed = stages::read_reply(Kind::Coding, coding::VERIFY, 0, &raw, &facts);
+        receipt.coding = parsed.receipt.coding.clone();
+        facts.unavailable_checks = parsed.facts.unavailable_checks.clone();
+        // Tamma's own test run passed and overwrote the reply's `tests`.
+        stages::set_check(
+            &mut receipt,
+            &mut facts,
+            coding::VERIFY,
+            "tests",
+            true,
+            "6 passed",
+        );
+        settle_unavailable(coding::VERIFY, &receipt, &mut facts);
+        assert_eq!(
+            facts
+                .unavailable_checks
+                .iter()
+                .map(|u| u.id.as_str())
+                .collect::<Vec<_>>(),
+            ["run"]
+        );
+        assert!(unavailable_required_notes(&Facts::default(), &facts).is_empty());
+    }
+
+    /// A run that skipped checks is not reported as fully checked: the completion note names
+    /// what could not run here.
+    #[test]
+    fn a_completion_with_skipped_checks_says_what_was_not_checked() {
+        let plain = coding_completion_note(&Facts::default());
+        assert_eq!(
+            plain,
+            "The change is written test-first, checked and self-reviewed."
+        );
+        let skipped = Facts {
+            unavailable_checks: vec![
+                store::UnavailableCheck {
+                    stage: coding::VERIFY.into(),
+                    id: "run".into(),
+                    why: "no browser".into(),
+                    required: false,
+                },
+                store::UnavailableCheck {
+                    stage: coding::VERIFY.into(),
+                    id: "traces".into(),
+                    why: "no collector".into(),
+                    required: false,
+                },
+            ],
+            ..Facts::default()
+        };
+        let note = coding_completion_note(&skipped);
+        assert!(!note.contains("checked and self-reviewed"), "{note}");
+        assert!(note.contains("verify `run`, verify `traces`"), "{note}");
+        assert!(!note.contains("no browser"), "{note}");
+    }
 
     /// The snapshot the run is held to (a change the reviewer accepted) is never pruned, nor
     /// red's or the newest; the oldest other one goes.
@@ -6427,6 +7073,8 @@ mod tests {
                 step_seq: 1,
                 brief: String::new(),
                 round: 0,
+                brain_role: None,
+                file_issue: None,
             },
         ] {
             assert!(

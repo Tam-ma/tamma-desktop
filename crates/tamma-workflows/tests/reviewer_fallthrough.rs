@@ -64,6 +64,7 @@ fn rig(dir: &std::path::Path) -> (Arc<ScriptedFactory>, HubAgent) {
 fn plan_review() -> AgentRequest {
     AgentRequest {
         stage_id: Some("plan".into()),
+        live_turn_id: None,
         approval_policy: Default::default(),
         cwd: None,
         review_authors: vec!["claude-msd".into()],
