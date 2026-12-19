@@ -368,10 +368,33 @@ fn unseen(id: &'static str) -> ToolAction<'static> {
     ToolAction::Own(Own::Unseen(id))
 }
 
+fn normalize_native(req: &ApprovalRequest) -> ToolAction<'_> {
+    if matches!(req.tool_name.as_str(), "Bash" | "shell") {
+        if let Some(cmd) = req.input.get("command") {
+            match cmd {
+                Value::String(_) | Value::Null => {}
+                Value::Array(argv) => {
+                    let Some(joined) = join_shell_argv(argv) else {
+                        return unseen(SHELL_OPAQUE);
+                    };
+                    let mut input = req.input.clone();
+                    input["command"] = Value::String(joined);
+                    return ToolAction::Request(Cow::Owned(ApprovalRequest {
+                        input,
+                        ..req.clone()
+                    }));
+                }
+                _ => return unseen(SHELL_OPAQUE),
+            }
+        }
+    }
+    ToolAction::Request(Cow::Borrowed(req))
+}
+
 fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'_> {
     let input = &req.input;
     match shape {
-        Shape::Native => ToolAction::Request(Cow::Borrowed(req)),
+        Shape::Native => normalize_native(req),
         Shape::TammaMcp(tool) => request(req, &format!("mcp__tamma__{tool}"), input.clone()),
         Shape::CodexMcp => {
             let (server, tool) = codex_mcp_call(&req.tool_name).unwrap_or_default();
@@ -1401,6 +1424,16 @@ fn move_paths(input: &Value) -> Option<[String; 2]> {
     }
 }
 
+/// Joins a non-empty JSON string argv array into a shell-quoted command string.
+fn join_shell_argv(argv: &[Value]) -> Option<String> {
+    if argv.is_empty() {
+        return None;
+    }
+    let words: Option<Vec<&str>> = argv.iter().map(Value::as_str).collect();
+    // An argv that is not all text has no command line to judge.
+    words.and_then(|w| shlex::try_join(w).ok())
+}
+
 /// The command line a shell tool runs: a string, or an argv array joined back into one.
 /// OpenCode lists each command it parsed in `patterns`. Multiple command-key spellings must
 /// agree: conflicting values (or non-string/non-argv non-null values) fail closed so one key
@@ -1424,14 +1457,7 @@ fn command(input: &Value) -> Option<String> {
             Value::Null => continue,
             Value::String(s) if s.trim().is_empty() => continue,
             Value::String(s) => s.clone(),
-            Value::Array(argv) => {
-                if argv.is_empty() {
-                    return None;
-                }
-                let words: Option<Vec<&str>> = argv.iter().map(Value::as_str).collect();
-                // An argv that is not all text has no command line to judge.
-                words.and_then(|w| shlex::try_join(w).ok())?
-            }
+            Value::Array(argv) => join_shell_argv(argv)?,
             // Any non-null, non-string, non-argv value cannot be safely judged.
             _ => return None,
         };

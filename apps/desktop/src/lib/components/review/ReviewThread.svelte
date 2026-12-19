@@ -19,16 +19,39 @@
   let stepTitles = $state<Record<string, string>>({});
   let failed = $state(false);
   let retry = $state(0);
+
+  // The virtual stream can supply a fresh row object on every update. Track the
+  // scalar inputs so an unchanged review doesn't restart its request.
+  const reviewWorkflow = $derived(workflowId);
+  const reviewKind = $derived(kind);
+  const reviewDocument = $derived(documentId);
+  const reviewVersion = $derived(version);
+
+  let open = $derived.by(() => {
+    void reviewWorkflow;
+    void reviewKind;
+    void reviewDocument;
+    return expanded;
+  });
+
+  // Keep the same review mounted during a refresh (including an open disclosure).
+  // Only a different subject should drop the previous history before the read.
   $effect(() => {
-    const id = workflowId;
-    const scope = kind;
-    const subject = documentId;
-    void version;
+    void reviewWorkflow;
+    void reviewKind;
+    void reviewDocument;
+    rounds = [];
+    stepTitles = {};
+  });
+
+  $effect(() => {
+    const id = reviewWorkflow;
+    const scope = reviewKind;
+    const subject = reviewDocument;
+    void reviewVersion;
     void retry;
     let active = true;
     failed = false;
-    rounds = [];
-    stepTitles = {};
     daemon.call({ op: "workflow_status", workflow_id: id }).then(raw => {
       if (!active) return;
       const payload = raw as { review_history?: Round[]; step_titles?: Record<string, string> };
@@ -48,7 +71,7 @@
 
 {#if latest}
   {@const summaryText = `Review · ${kind === "plan" ? "Plan" : "Changes"} · ${latest.settled === "accept" ? "Accepted (settled)" : verdict(latest.verdict)} · ${count} ${count === 1 ? "comment" : "comments"}${documentId ? " · View thread" : ""}`}
-  <details open={expanded} class="card my-1 p-3 text-xs">
+  <details bind:open class="card my-1 p-3 text-xs">
     <summary class="cursor-pointer font-semibold" aria-label={summaryText} data-testid="review-thread-toggle">{summaryText}</summary>
     {#each rounds as round, n (round.document_id)}
       <section class="mt-3 border-t border-line pt-2" aria-label={'Review round ' + (n + 1)}>
@@ -81,8 +104,9 @@
       </section>
     {/each}
   </details>
-{:else if failed}
-  <p class="text-xs">Couldn’t load the review. <button data-testid="review-thread-retry" class="btn" onclick={() => retry++}>Try again</button></p>
-{:else if expanded}
+{:else if expanded && !failed}
   <p class="px-2 py-1 text-xs text-muted">Waiting for the review.</p>
+{/if}
+{#if failed}
+  <p class="text-xs">{latest ? "Couldn’t refresh the review." : "Couldn’t load the review."} <button data-testid="review-thread-retry" class="btn" onclick={() => retry++}>Try again</button></p>
 {/if}

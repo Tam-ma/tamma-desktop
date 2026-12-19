@@ -1074,6 +1074,7 @@ impl State {
                 step_seq: self.steps + 1,
                 brief: self.brief(),
                 round: self.debug_rounds,
+                brain_role: None,
                 file_issue: None,
             },
         }
@@ -2768,14 +2769,14 @@ impl State {
         else {
             return String::new();
         };
-        let mut b = format!("# Coding: {}\n\nUse the {role} `{action}` prompt. {}\n\nUse the project's own tools and commands (its test runner, logger, tracer, build and linter); this step says what must be true, not which tool to use.\n\n", self.stage, self.goal());
+        let mut b = format!("# Coding: {}\n\nUse the {role} `{action}` prompt. {}\n\nUse the project's own tools and commands (its test runner, logger, tracer, build and linter); this step says what must be true, not which tool to use. Batch independent file reads and edits into parallel tool calls in a single turn rather than emitting one small edit per turn.\n\n", self.stage, self.goal());
         let checks = required_checks_for_mode(
             &self.stage,
             self.single_session,
             self.direct_fix_reason.is_some(),
         );
         if !checks.is_empty() {
-            b.push_str("## Checklist\n\nReport each item in coding.checks as {\"id\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\"}. Evidence is the commands you ran and a short summary of their output; for n/a it is the reason. A receipt without evidence is sent back.\n\n");
+            b.push_str("## Checklist\n\nReport each item in coding.checks as {\"id\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\"}. Keep each `evidence` value to one concise sentence (~1 line naming the exact command, file, or test result; for n/a, the brief reason) rather than multi-sentence prose. A receipt without evidence is sent back.\n\n");
             if checks.iter().any(|id| na_needs_check(id)) {
                 b.push_str(NA_RULE);
                 b.push_str("\n\n");
@@ -2820,7 +2821,7 @@ impl State {
         match self.stage.as_str() {
             SESSION if self.direct_fix_reason.is_some() => "This is a direct fix round (skipping `design` and `red`) addressing the send-back findings below. Fix the reported issues in the implementation, following the earlier design notes where present, add or change tests as needed to cover the findings without breaking existing tests, refactor for clarity, and check docs/config. Report tests_passed from the full run.".into(),
             SESSION => {
-                let mut g = String::from("Complete the task test-first in one session: (1) design — read the surrounding code and conventions and decide error handling, logging, observability and data handling; (2) red — write lean, fast, in-process failing tests matching the project's existing test style covering every acceptance criterion (named with its criterion's id, e.g. AC-1 → `ac1_…`), edge cases, invalid input, failure paths and logs/traces (test modules, HTTP handlers, Worker fetch/Durable Objects, and UI logic directly via in-process calls or lightweight stubs instead of writing custom headless-browser/CDP harnesses or spawning dev servers such as `wrangler dev` or `vite` inside unit tests), leaving existing passing test assertions unchanged (add new test cases for new or changed behaviour rather than modifying existing tests, since Tamma runs your test diff on top of the unmodified base code to verify red and editing an existing test causes `old_test_broke`), run them to confirm every new test fails for the missing behaviour (a test the plan's acceptanceTests marks `\"constraint\": true` is a guard: name it exactly as the plan lists it; it passes now and must still pass after the change; any other new test that already passes before the change gets red sent back, so add no extra regression tests that pass now); tests must not read git history (such as `git show`), the network, or files outside the project — verify existing behaviour by running it; do not commit them, or anything later: the run's git folder is read-only to you, and Tamma makes the commits itself; (3) green — implement the task against those design decisions so every test passes without editing the red tests (if a red test is genuinely wrong, explain why in coding.red_change_reason so a reviewer can decide); keep existing UI forms and controls unchanged unless the request asks to modify them (never add unrequested extra inputs to existing forms), and place helper text or dynamic hints outside `<label>` (linked via `aria-describedby`), never nested inside `<label>`; (4) refactor — clean up the code while keeping all tests green and leaving the red tests untouched; (5) docs and config — update docs, comments and config defaults where behaviour or usage changed. Verify via the project's test suite, linter, and fast in-process checks; once the project's test suite and linter pass and docs/config are updated, finish promptly — do not launch dev servers (such as `npm start` or `wrangler dev`) for manual loopback smoke checks, leave background servers running, probe external/browser MCP tools (Tamma runs automated visual browser verification right after implement), or reorganize already-passing test helpers. Tamma measures the red tests itself on the base code plus your new test files and measures green on the working tree, so do not compute hashes or report test counts.");
+                let mut g = String::from("Complete the task test-first in one session: (1) design — read the surrounding code and conventions and decide error handling, logging, observability and data handling; (2) red — write lean, fast, in-process failing tests matching the project's existing test style covering every acceptance criterion (named with its criterion's id, e.g. AC-1 → `ac1_…`), edge cases, invalid input, failure paths and logs/traces (test modules, HTTP handlers, Worker fetch/Durable Objects, and UI logic directly via in-process calls or lightweight stubs instead of writing custom headless-browser/CDP harnesses or spawning dev servers such as `wrangler dev` or `vite` inside unit tests), leaving existing passing test assertions unchanged (add new test cases for new or changed behaviour rather than modifying existing tests, since Tamma runs your test diff on top of the unmodified base code to verify red and editing an existing test causes `old_test_broke`), run them to confirm every new test fails for the missing behaviour (a test the plan's acceptanceTests marks `\"constraint\": true` is a guard: name it exactly as the plan lists it; it passes now and must still pass after the change; any other new test that already passes before the change gets red sent back, so add no extra regression tests that pass now); tests must not read git history (such as `git show`), the network, or files outside the project — verify existing behaviour by running it; do not commit them, or anything later: the run's git folder is read-only to you, and Tamma makes the commits itself; (3) green — implement the task against those design decisions so every test passes without editing the red tests (if a red test is genuinely wrong, explain why in coding.red_change_reason so a reviewer can decide); keep existing UI forms and controls unchanged unless the request asks to modify them (never add unrequested extra inputs to existing forms), and place helper text or dynamic hints outside `<label>` (linked via `aria-describedby`), never nested inside `<label>`; (4) refactor — clean up the code while keeping all tests green and leaving the red tests untouched; (5) docs and config — update docs, comments and config defaults where behaviour or usage changed. Verify via the project's test suite, linter, and fast in-process checks; once the full test suite and linter pass once cleanly and docs/config are updated, finish promptly — do not run repeated multi-iteration test soak loops, launch dev servers (such as `npm start` or `wrangler dev`) for manual loopback smoke checks, leave background servers running, probe external/browser MCP tools (Tamma runs automated visual browser verification right after implement), or reorganize already-passing test helpers. Keep your final `document` field compact (~1–2 KiB: short bullet summary of design choices, changed files, and verification outcome; Tamma reads the git diff and test output directly). Tamma measures the red tests itself on the base code plus your new test files and measures green on the working tree, so do not compute hashes or report test counts.");
                 if self.is_revision_run {
                     g.push_str(" This is a revision: when the findings change no behaviour (naming, comments, structure), add no tests and give the existing tests that cover the change as the acceptance evidence; Tamma then keeps those tests unchanged as it would new red tests.");
                 }
@@ -5558,5 +5559,33 @@ mod tests {
         ]);
         assert_eq!(s.stage, GREEN, "{:?}", s.failures);
         assert!(s.pending.is_none());
+    }
+
+    #[test]
+    fn session_goal_and_builtin_tdd_prompt_keep_document_compact_and_avoid_soak_loops() {
+        let goal = State::initial_session(&[], 0).goal();
+        assert!(
+            goal.contains("compact (~1–2 KiB") && goal.contains("repeated multi-iteration test soak loops"),
+            "SESSION goal should keep final document compact and avoid redundant soak loops: {goal}"
+        );
+        assert!(
+            crate::role_prompts::IMPLEMENT_TDD_PROMPT.contains("compact (~1–2 KiB")
+                && crate::role_prompts::IMPLEMENT_TDD_PROMPT
+                    .contains("repeated multi-iteration test soak loops"),
+            "IMPLEMENT_TDD_PROMPT should keep final document compact and avoid redundant soak loops"
+        );
+    }
+
+    #[test]
+    fn coding_brief_requests_concise_checklist_evidence_and_batched_edits() {
+        let brief = State::initial_session(&[], 0).brief();
+        assert!(
+            brief.contains("one concise sentence"),
+            "brief should ask for one-line checklist evidence: {brief}"
+        );
+        assert!(
+            brief.contains("Batch independent file reads and edits into parallel tool calls"),
+            "brief should encourage batching independent reads and edits: {brief}"
+        );
     }
 }

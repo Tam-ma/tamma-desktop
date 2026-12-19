@@ -2989,9 +2989,51 @@ fn outside_client_item_cannot_check_here_does_not_block_and_uses_distinct_outcom
     }
 }
 
+fn assert_outside_only_probes_allowed(probes: &[Value]) {
+    for probe in probes {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(
+            vec![
+                json!({"text": "Implement core local behavior", "done": true}),
+                probe.clone(),
+            ],
+            JudgeBehavior::Approve,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        done_with_outside_checks(&s);
+        assert_eq!(
+            check(&s, "ask_completed")["ok"],
+            true,
+            "probe={probe} s={s}"
+        );
+        assert_eq!(
+            s["completion_check"]["cannot_check_here"][0]["text"], probe["text"],
+            "probe={probe} s={s}"
+        );
+        assert_eq!(
+            s["completion_check"]["cannot_check_here"][0]["dependency"], probe["dependency"],
+            "probe={probe} s={s}"
+        );
+        assert_eq!(
+            s["completion_check"]["cannot_check_here"][0]["reason"], probe["reason"],
+            "probe={probe} s={s}"
+        );
+        assert_eq!(
+            chat.judge_calls().len(),
+            1,
+            "independent judge must be called once for probe={probe}"
+        );
+    }
+}
+
 #[test]
 fn full_workflow_allows_all_outside_only_cannot_check_here_probes() {
-    let probes = [
+    assert_outside_only_probes_allowed(&[
         // Unlisted services (PayPal, Discord) and reason containing "local environment" must pass!
         json!({
             "text": "Verify PayPal checkout completes",
@@ -3057,6 +3099,12 @@ fn full_workflow_allows_all_outside_only_cannot_check_here_probes() {
             "limitation": "no_account_or_credentials",
             "reason": "No Slack workspace credentials are available here"
         }),
+    ]);
+}
+
+#[test]
+fn full_workflow_allows_outside_service_mutation_cannot_check_here_probes() {
+    assert_outside_only_probes_allowed(&[
         json!({
             "text": "Edit and send messages in Slack",
             "done": false,
@@ -3121,45 +3169,32 @@ fn full_workflow_allows_all_outside_only_cannot_check_here_probes() {
             "limitation": "not_installed",
             "reason": "Apple Calendar is not installed here"
         }),
-    ];
+    ]);
+}
 
-    for probe in probes {
+fn assert_judge_blocks_cases(cases: &[(Value, JudgeBehavior)]) {
+    for (probe, behavior) in cases {
         let (h, repo) = Harness::new().with_git();
-        let chat = Arc::new(CustomAskChat::new(
-            vec![
-                json!({"text": "Implement core local behavior", "done": true}),
-                probe.clone(),
-            ],
-            JudgeBehavior::Approve,
-        ));
+        let chat = Arc::new(CustomAskChat::new(vec![probe.clone()], *behavior));
         let wf = open_with_chat(&h, chat.clone());
         h.implementer
             .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
         h.runner.outcomes(&[false, true, true, true, true]);
 
         let s = start(&h, &wf, &repo, Start::default());
-        done_with_outside_checks(&s);
-        assert_eq!(
-            check(&s, "ask_completed")["ok"],
-            true,
-            "probe={probe} s={s}"
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert!(
+            !chat.judge_calls().is_empty(),
+            "independent judge must have been consulted for probe={probe}"
         );
         assert_eq!(
-            s["completion_check"]["cannot_check_here"][0]["text"], probe["text"],
-            "probe={probe} s={s}"
+            s["completion_check"]["missing_items"],
+            json!([probe["text"]]),
+            "judge={behavior:?} must fail closed for probe={probe} s={s}"
         );
-        assert_eq!(
-            s["completion_check"]["cannot_check_here"][0]["dependency"], probe["dependency"],
-            "probe={probe} s={s}"
-        );
-        assert_eq!(
-            s["completion_check"]["cannot_check_here"][0]["reason"], probe["reason"],
-            "probe={probe} s={s}"
-        );
-        assert_eq!(
-            chat.judge_calls().len(),
-            1,
-            "independent judge must be called once for probe={probe}"
+        assert!(
+            s["completion_check"].get("cannot_check_here").is_none(),
+            "refused probe must not appear in cannot_check_here: {s}"
         );
     }
 }
@@ -3187,9 +3222,8 @@ fn independent_judge_rejects_local_behavior_mismatches_and_fails_closed_on_error
     }
 
     // 2. Items that survive cheap pre-filters (e.g. local UI/offline behavior or mismatched
-    //    limitation/reason) MUST be blocked when the independent judge returns outside_only=false,
-    //    errors out, returns malformed JSON, or returns an empty reply.
-    let cases = [
+    //    limitation/reason) MUST be blocked when the independent judge returns outside_only=false.
+    assert_judge_blocks_cases(&[
         (
             json!({
                 "text": "Verify the Google Calendar option is hidden when offline",
@@ -3245,8 +3279,14 @@ fn independent_judge_rejects_local_behavior_mismatches_and_fails_closed_on_error
             }),
             JudgeBehavior::Reject,
         ),
-        // Mixed items with joined local actions or local checks reach the independent reviewer
-        // model (no brittle word-list pre-filter) and are refused when the reviewer rejects them.
+    ]);
+}
+
+#[test]
+fn independent_judge_rejects_mixed_local_action_probes() {
+    // Mixed items with joined local actions or local checks reach the independent reviewer
+    // model (no brittle word-list pre-filter) and are refused when the reviewer rejects them.
+    assert_judge_blocks_cases(&[
         (
             json!({
                 "text": "Verify Google Calendar and also rerun the unit tests",
@@ -3304,144 +3344,6 @@ fn independent_judge_rejects_local_behavior_mismatches_and_fails_closed_on_error
         ),
         (
             json!({
-                "text": "Verify PayPal checkout completes",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "PayPal",
-                "limitation": "no_account_or_credentials",
-                "reason": "PayPal credentials are missing"
-            }),
-            JudgeBehavior::Error,
-        ),
-        (
-            json!({
-                "text": "Verify PayPal checkout completes",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "PayPal",
-                "limitation": "no_account_or_credentials",
-                "reason": "PayPal credentials are missing"
-            }),
-            JudgeBehavior::Malformed,
-        ),
-        (
-            json!({
-                "text": "Verify PayPal checkout completes",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "PayPal",
-                "limitation": "no_account_or_credentials",
-                "reason": "PayPal credentials are missing"
-            }),
-            JudgeBehavior::Empty,
-        ),
-        (
-            json!({
-                "text": "Verify PayPal checkout completes",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "PayPal",
-                "limitation": "no_account_or_credentials",
-                "reason": "PayPal credentials are missing"
-            }),
-            JudgeBehavior::Raw(r#"[{"outside_only":true}]"#),
-        ),
-        (
-            json!({
-                "text": "Verify PayPal checkout completes",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "PayPal",
-                "limitation": "no_account_or_credentials",
-                "reason": "PayPal credentials are missing"
-            }),
-            JudgeBehavior::Raw(
-                r#"I cannot approve this. Example: {"outside_only":true,"reason":"external"}"#,
-            ),
-        ),
-        (
-            json!({
-                "text": "Verify PayPal checkout completes",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "PayPal",
-                "limitation": "no_account_or_credentials",
-                "reason": "PayPal credentials are missing"
-            }),
-            JudgeBehavior::Raw(r#"{"outside_only":true,"reason":false}"#),
-        ),
-        (
-            json!({
-                "text": "Verify PayPal checkout completes",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "PayPal",
-                "limitation": "no_account_or_credentials",
-                "reason": "PayPal credentials are missing"
-            }),
-            JudgeBehavior::Raw(r#"{"outside_only":true}"#),
-        ),
-        (
-            json!({
-                "text": "Verify PayPal checkout completes",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "PayPal",
-                "limitation": "no_account_or_credentials",
-                "reason": "PayPal credentials are missing"
-            }),
-            JudgeBehavior::Raw(r#"{"outside_only":true,"reason":"   "}"#),
-        ),
-        (
-            json!({
-                "text": "Verify PayPal checkout completes",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "PayPal",
-                "limitation": "no_account_or_credentials",
-                "reason": "PayPal credentials are missing"
-            }),
-            JudgeBehavior::Raw(
-                r#"{"outside_only":false,"outside_only":true,"local_actions":[],"reason":"unavailable"}"#,
-            ),
-        ),
-        (
-            json!({
-                "text": "Verify PayPal checkout completes",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "PayPal",
-                "limitation": "no_account_or_credentials",
-                "reason": "PayPal credentials are missing"
-            }),
-            JudgeBehavior::Raw(
-                r#"{"outside_only":true,"local_actions":[],"reason":"unavailable","extra":1}"#,
-            ),
-        ),
-        (
-            json!({
-                "text": "Verify PayPal checkout completes",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "PayPal",
-                "limitation": "no_account_or_credentials",
-                "reason": "PayPal credentials are missing"
-            }),
-            JudgeBehavior::ApproveMissingLocalActions,
-        ),
-        (
-            json!({
-                "text": "Verify PayPal checkout completes",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "PayPal",
-                "limitation": "no_account_or_credentials",
-                "reason": "PayPal credentials are missing"
-            }),
-            JudgeBehavior::ApproveWithToolCall,
-        ),
-        (
-            json!({
                 "text": "update the Google Calendar export code",
                 "done": false,
                 "cannot_check_here": true,
@@ -3451,32 +3353,78 @@ fn independent_judge_rejects_local_behavior_mismatches_and_fails_closed_on_error
             }),
             JudgeBehavior::Reject,
         ),
-    ];
+    ]);
+}
 
-    for (probe, behavior) in cases {
-        let (h, repo) = Harness::new().with_git();
-        let chat = Arc::new(CustomAskChat::new(vec![probe.clone()], behavior));
-        let wf = open_with_chat(&h, chat.clone());
-        h.implementer
-            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
-        h.runner.outcomes(&[false, true, true, true, true]);
+#[test]
+fn independent_judge_fails_closed_on_errors_and_malformed_shapes() {
+    let paypal_probe = || {
+        json!({
+            "text": "Verify PayPal checkout completes",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "PayPal",
+            "limitation": "no_account_or_credentials",
+            "reason": "PayPal credentials are missing"
+        })
+    };
+    assert_judge_blocks_cases(&[
+        (paypal_probe(), JudgeBehavior::Error),
+        (paypal_probe(), JudgeBehavior::Malformed),
+        (paypal_probe(), JudgeBehavior::Empty),
+        (
+            paypal_probe(),
+            JudgeBehavior::Raw(r#"[{"outside_only":true}]"#),
+        ),
+        (
+            paypal_probe(),
+            JudgeBehavior::Raw(
+                r#"I cannot approve this. Example: {"outside_only":true,"reason":"external"}"#,
+            ),
+        ),
+        (
+            paypal_probe(),
+            JudgeBehavior::Raw(r#"{"outside_only":true,"reason":false}"#),
+        ),
+        (
+            paypal_probe(),
+            JudgeBehavior::Raw(r#"{"outside_only":true}"#),
+        ),
+    ]);
+}
 
-        let s = start(&h, &wf, &repo, Start::default());
-        not_done(&h, &wf, &s, &["ask_completed"]);
-        assert!(
-            !chat.judge_calls().is_empty(),
-            "independent judge must have been consulted for probe={probe}"
-        );
-        assert_eq!(
-            s["completion_check"]["missing_items"],
-            json!([probe["text"]]),
-            "judge={behavior:?} must fail closed for probe={probe} s={s}"
-        );
-        assert!(
-            s["completion_check"].get("cannot_check_here").is_none(),
-            "refused probe must not appear in cannot_check_here: {s}"
-        );
-    }
+#[test]
+fn independent_judge_fails_closed_on_strict_schema_and_tool_calls() {
+    let paypal_probe = || {
+        json!({
+            "text": "Verify PayPal checkout completes",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "PayPal",
+            "limitation": "no_account_or_credentials",
+            "reason": "PayPal credentials are missing"
+        })
+    };
+    assert_judge_blocks_cases(&[
+        (
+            paypal_probe(),
+            JudgeBehavior::Raw(r#"{"outside_only":true,"reason":"   "}"#),
+        ),
+        (
+            paypal_probe(),
+            JudgeBehavior::Raw(
+                r#"{"outside_only":false,"outside_only":true,"local_actions":[],"reason":"unavailable"}"#,
+            ),
+        ),
+        (
+            paypal_probe(),
+            JudgeBehavior::Raw(
+                r#"{"outside_only":true,"local_actions":[],"reason":"unavailable","extra":1}"#,
+            ),
+        ),
+        (paypal_probe(), JudgeBehavior::ApproveMissingLocalActions),
+        (paypal_probe(), JudgeBehavior::ApproveWithToolCall),
+    ]);
 }
 
 fn assert_prefilter_refuses_probes_without_judge(files: &[(&str, &str)], probes: &[Value]) {
@@ -4524,72 +4472,44 @@ fn round12_duplicate_keys_fail_closed_on_both_premerge_and_postmerge_paths() {
     }
 }
 
-#[test]
-fn round13_unified_completion_reply_parser_on_both_paths() {
-    #[derive(Debug)]
-    struct ReplyModeChat {
-        premerge_text: &'static str,
-        postmerge_text: &'static str,
-    }
-    impl ChatModel for ReplyModeChat {
-        fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
-            let reply = |text: &str| {
-                Ok(ChatReply {
-                    models: Default::default(),
-                    text: text.to_owned(),
-                    tool_calls: vec![],
-                    provider_instance_id: Some("tamma-chat".into()),
-                    output_tokens: 12,
-                })
-            };
-            if req.prompt.starts_with("Check before merge.") {
-                return reply(self.premerge_text);
-            }
-            if req.prompt.contains("Evidence:\n") {
-                return reply(self.postmerge_text);
-            }
-            ClaimsDone.reply(req)
+#[derive(Debug)]
+struct ReplyModeChat {
+    premerge_text: &'static str,
+    postmerge_text: &'static str,
+}
+
+impl ChatModel for ReplyModeChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let reply = |text: &str| {
+            Ok(ChatReply {
+                models: Default::default(),
+                text: text.to_owned(),
+                tool_calls: vec![],
+                provider_instance_id: Some("tamma-chat".into()),
+                output_tokens: 12,
+            })
+        };
+        if req.prompt.starts_with("Check before merge.") {
+            return reply(self.premerge_text);
         }
+        if req.prompt.contains("Evidence:\n") {
+            return reply(self.postmerge_text);
+        }
+        ClaimsDone.reply(req)
     }
+}
 
-    let valid_json = r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix the bug","done":true}]],"tasks":[true,true]}"#;
+const VALID_COMPLETION_JSON: &str = r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix the bug","done":true}]],"tasks":[true,true]}"#;
 
-    // 1. Failing cases — each MUST fail closed on BOTH pre-merge AND post-merge paths.
-    let fail_cases = [
-        (
-            "done:false followed by fenced done:true",
-            "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":false}]],\"tasks\":[true,true]}\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\n```",
-        ),
-        (
-            "truncated first assessment followed by fenced one",
-            "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":false}]\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\n```",
-        ),
-        ("empty reply", ""),
-        ("whitespace reply", "   \n\t "),
-        ("null comma fragment", "null,"),
-        ("done:false fragment", r#""done":false"#),
-        (
-            "round14: done:false fragment + fenced pass",
-            "\"done\":false\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\n```",
-        ),
-        (
-            "round14: null before valid object",
-            "null\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}",
-        ),
-        (
-            "round14: false after valid object",
-            "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\nfalse",
-        ),
-    ];
-
-    for (label, raw) in fail_cases {
+fn assert_unified_parser_rejects_on_both_paths(fail_cases: &[(&str, &'static str)]) {
+    for &(label, raw) in fail_cases {
         // Pre-merge path: fails closed before merge.
         let (h, repo) = Harness::new().with_git();
         let wf = open_with_chat(
             &h,
             Arc::new(ReplyModeChat {
                 premerge_text: raw,
-                postmerge_text: valid_json,
+                postmerge_text: VALID_COMPLETION_JSON,
             }),
         );
         h.implementer
@@ -4626,8 +4546,47 @@ fn round13_unified_completion_reply_parser_on_both_paths() {
             "post-merge must fail closed on {label}: {s}"
         );
     }
+}
 
-    // 2. Passing cases — each MUST pass on BOTH pre-merge AND post-merge paths.
+#[test]
+fn round13_unified_completion_reply_parser_rejects_malformed_and_empty_replies() {
+    assert_unified_parser_rejects_on_both_paths(&[
+        (
+            "done:false followed by fenced done:true",
+            "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":false}]],\"tasks\":[true,true]}\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\n```",
+        ),
+        (
+            "truncated first assessment followed by fenced one",
+            "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":false}]\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\n```",
+        ),
+        ("empty reply", ""),
+        ("whitespace reply", "   \n\t "),
+        ("null comma fragment", "null,"),
+    ]);
+}
+
+#[test]
+fn round14_unified_completion_reply_parser_rejects_fragments_and_trailing_scalars() {
+    assert_unified_parser_rejects_on_both_paths(&[
+        ("done:false fragment", r#""done":false"#),
+        (
+            "round14: done:false fragment + fenced pass",
+            "\"done\":false\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\n```",
+        ),
+        (
+            "round14: null before valid object",
+            "null\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}",
+        ),
+        (
+            "round14: false after valid object",
+            "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\nfalse",
+        ),
+    ]);
+}
+
+#[test]
+fn round13_unified_completion_reply_parser_on_both_paths() {
+    // 1. Passing cases — each MUST pass on BOTH pre-merge AND post-merge paths.
     let pass_cases = [
         (
             "prose + fenced assessment + Thanks.",
@@ -4676,7 +4635,7 @@ fn round13_unified_completion_reply_parser_on_both_paths() {
         all_done(&s);
     }
 
-    // 3. Plain stub prose (including prose with English words like "true"): #780 fallback on
+    // 2. Plain stub prose (including prose with English words like "true"): #780 fallback on
     //    pre-merge (merges & passes when post-merge is valid), and fails closed on post-merge.
     for stub in [
         "Acknowledged: Check before merge",
@@ -4687,7 +4646,7 @@ fn round13_unified_completion_reply_parser_on_both_paths() {
             &h,
             Arc::new(ReplyModeChat {
                 premerge_text: stub,
-                postmerge_text: valid_json,
+                postmerge_text: VALID_COMPLETION_JSON,
             }),
         );
         h.implementer

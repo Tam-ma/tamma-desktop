@@ -94,6 +94,7 @@ fn rig_with_sink(sink: tamma_providers::events::EventSink) -> Rig {
 fn dev_turn() -> DevTurn {
     DevTurn {
         work_stage: None,
+        live_turn_id: None,
         op_id: "op-1".into(),
         workflow_id: "wf-1".into(),
         project_id: "proj".into(),
@@ -103,6 +104,7 @@ fn dev_turn() -> DevTurn {
         role: "developer".into(),
         action: "red".into(),
         routing_role: "implementer".into(),
+        brain_role: None,
         prompt: "Write the failing tests.".into(),
         approval_policy: Default::default(),
     }
@@ -111,6 +113,7 @@ fn dev_turn() -> DevTurn {
 fn request() -> AgentRequest {
     AgentRequest {
         stage_id: None,
+        live_turn_id: None,
         approval_policy: Default::default(),
         cwd: None,
         review_authors: Vec::new(),
@@ -283,12 +286,14 @@ fn a_requirements_turn_after_shutdown_uses_the_parked_step_code() {
     let error = requirements
         .turn(&RequirementsTurn {
             op_id: "assess-1".into(),
+            live_turn_id: None,
             workflow_id: "wf-1".into(),
             project_id: "proj".into(),
             cwd: None,
             approval_policy: Default::default(),
             stage: "assess".into(),
             action: "assess".into(),
+            brain_role: None,
             prompt: "Assess the requirements.".into(),
         })
         .unwrap_err();

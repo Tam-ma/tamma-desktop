@@ -465,6 +465,7 @@ impl State {
                 step_seq: self.steps + 1,
                 brief: self.brief(),
                 round: self.rounds,
+                brain_role: None,
                 file_issue: None,
             },
         }

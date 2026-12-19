@@ -466,7 +466,7 @@ fn restricted_turn_skipping_chosen_account_emits_restrictions_skipped_event() {
     assert_eq!(skipped.payload["fromModel"], "gpt-6.2-astra");
     assert_eq!(skipped.payload["toAccountId"], "claude-fallback");
     assert_eq!(skipped.payload["toModel"], "opus");
-    assert_eq!(skipped.payload["role"], "planner");
+    assert_eq!(skipped.payload["role"], "architect");
     assert_eq!(skipped.payload["reason"], "restrictions_unenforced");
     assert!(
         skipped.payload.get("task").is_none(),
@@ -578,7 +578,7 @@ fn existing_route_switching_for_restrictions_emits_restrictions_skipped_event() 
     assert_eq!(skipped.payload["fromModel"], "gpt-6.2-astra");
     assert_eq!(skipped.payload["toAccountId"], "claude-fallback");
     assert_eq!(skipped.payload["toModel"], "opus");
-    assert_eq!(skipped.payload["role"], "planner");
+    assert_eq!(skipped.payload["role"], "architect");
     assert_eq!(skipped.payload["reason"], "restrictions_unenforced");
     assert!(
         skipped.payload.get("task").is_none(),
