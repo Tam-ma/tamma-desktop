@@ -152,6 +152,9 @@ pub struct StatusClassification {
     /// or every part when `None`.
     #[serde(default)]
     pub focus: Option<ClaimBucket>,
+    /// A broad "why did the run fail?": only failed work is shown, not every wait.
+    #[serde(default)]
+    pub failed_only: bool,
 }
 
 /// One state claim emitted in `answer`, backed by a `source_id` read in `gather`.
@@ -163,6 +166,9 @@ pub struct StatusClaim {
     pub waiting_on: Option<String>,
     pub source_id: String,
     pub source_link: String,
+    /// The recorded state behind the claim (`failed`, `waiting`…).
+    #[serde(default)]
+    pub state: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +209,9 @@ pub struct ReconciledStatus {
     /// The part of the answer the question asked for (see [`StatusClassification::focus`]).
     #[serde(default)]
     pub focus: Option<ClaimBucket>,
+    /// Show failed work only (see [`StatusClassification::failed_only`]).
+    #[serde(default)]
+    pub failed_only: bool,
 }
 
 /// Deterministic result of the computed done check (step 4).
@@ -242,8 +251,11 @@ const MAX_STATUS_QUESTION_WORDS: usize = 24;
 /// person so they ALWAYS route to `status-answer` rather than a direct LLM reply.
 ///
 /// Deliberately narrow: the message must be short and shaped like a question (a question mark
-/// or an interrogative opening), must not open with a request ("make", "change", "can you"),
-/// and must not be about the product's own status UI or code ("status code", "status panel").
+/// or an interrogative opening), must not make a request anywhere ("make …", "… can you fix
+/// it", "please"), and must not be about the product's own status UI or code ("status code",
+/// "status panel"). Phrases match whole words; "what's next/done/running" only open the
+/// message and are followed by nothing or by the work ("what's next.js?" is not status), and a
+/// state word ("is X running?") must end the question, give or take a filler or more work.
 /// A miss falls through to the Orchestrator's normal turn, which costs less than hijacking a
 /// request.
 pub fn is_status_question(text: &str) -> bool {
@@ -257,26 +269,7 @@ pub fn is_status_question(text: &str) -> bool {
         return false;
     }
 
-    // Arabic status questions (the app ships an Arabic locale).
-    if [
-        "ما الحالة",
-        "ما حالة",
-        "ما هي حالة",
-        "وين وصلنا",
-        "أين وصلنا",
-        "اين وصلنا",
-        "ماذا ينتظر",
-        "ما الذي ينتظر",
-        "ما المنتظر",
-        "هل انتهى",
-        "هل انتهت",
-        "هل تم",
-        "ماذا بعد",
-        "ما التالي",
-    ]
-    .iter()
-    .any(|p| lower.contains(p))
-    {
+    if is_arabic_status_question(&lower) {
         return true;
     }
 
@@ -365,6 +358,11 @@ pub fn is_status_question(text: &str) -> bool {
         }
     }
 
+    // A request later in the message ("…, and can you fix it", "… please").
+    if MID_REQUESTS.iter().any(|r| contains_word(&lower, r)) {
+        return false;
+    }
+
     let interrogative = [
         "what",
         "who",
@@ -433,23 +431,53 @@ pub fn is_status_question(text: &str) -> bool {
         "project status",
         "where are we on",
         "where do we stand",
-        "what's done",
-        "whats done",
-        "what is done",
-        "what's next",
-        "whats next",
-        "what is next",
-        "what comes next",
         "any open decisions",
         "any pending decisions",
         "any pending approvals",
         "are the plans waiting",
         "is anything running",
-        "what's running",
-        "what is running",
     ];
     if direct_phrases.iter().any(|p| lower.contains(p)) {
         return true;
+    }
+    let bare =
+        lower.trim_end_matches(|c: char| c == '?' || c == '!' || c == '.' || c.is_whitespace());
+    // Whole short questions: "Where are we?", "Any updates?".
+    if [
+        "where are we",
+        "where are we at",
+        "where are we now",
+        "any updates",
+        "any update",
+        "any news",
+        "any progress",
+        "anything new",
+        "what's new",
+        "whats new",
+    ]
+    .contains(&bare)
+    {
+        return true;
+    }
+    // "What's next?", "What's done for D15?", "What is running now?": only at the start, and
+    // only about the work ("what's next.js?", "what is running on port 8080?" are not).
+    for opening in [
+        "what's next",
+        "whats next",
+        "what is next",
+        "what comes next",
+        "what's done",
+        "whats done",
+        "what is done",
+        "what's running",
+        "whats running",
+        "what is running",
+    ] {
+        if let Some(tail) = bare.strip_prefix(opening) {
+            if tail_is_about_the_work(tail) {
+                return true;
+            }
+        }
     }
     // "How's D15 going?", "how is the PR going?"
     if (lower.starts_with("how's ") || lower.starts_with("hows ") || lower.starts_with("how is "))
@@ -462,77 +490,228 @@ pub fn is_status_question(text: &str) -> bool {
         return true;
     }
 
-    // Pattern: "is <work item> done/finished/merged/decided/running/blocked/waiting?" Only
-    // about the work: a run, a story, a PR, a decision… ("is this function complete?" is not).
-    let starts_status_q = lower.starts_with("is ")
-        || lower.starts_with("are ")
-        || lower.starts_with("has ")
-        || lower.starts_with("have ")
-        || lower.starts_with("did ")
-        || lower.starts_with("was ")
-        || lower.starts_with("were ");
-    let asks_state = [
-        "done",
-        "finished",
-        "merged",
-        "decided",
-        "approved",
-        "landed",
-        "blocked",
-        "waiting",
-        "stopped",
-        "paused",
-        "running",
-        "in progress",
-        "still open",
-        "ready to merge",
-        "complete",
-        "completed",
-        "shipped",
-        "released",
-    ]
-    .iter()
-    .any(|kw| contains_word(&lower, kw));
-    let about_work = [
-        "it",
-        "run",
-        "runs",
-        "build",
-        "ci",
-        "pr",
-        "prs",
-        "pull request",
-        "story",
-        "stories",
-        "task",
-        "tasks",
-        "epic",
-        "issue",
-        "ticket",
-        "workflow",
-        "plan",
-        "spec",
-        "design",
-        "decision",
-        "review",
-        "release",
-        "deploy",
-        "deployment",
-        "sprint",
-        "job",
-        "pipeline",
-        "branch",
-        "feature",
-        "migration",
-        "everything",
-        "anything",
-        "work",
-    ]
-    .iter()
-    .any(|w| contains_word(&lower, w))
-        || has_work_ref(&lower);
+    let about_work = ABOUT_WORK.iter().any(|w| contains_word(&lower, w)) || has_work_ref(&lower);
+    // "What happened to the run?"
+    if (lower.starts_with("what happened") || lower.starts_with("what's happening")) && about_work {
+        return true;
+    }
 
-    starts_status_q && asks_state && about_work
+    // Pattern: "is <work item> done/finished/merged/decided/running/blocked/waiting?",
+    // "which tasks are blocked?", "did the agent finish?". Only about the work (a run, a story,
+    // a PR, a decision…: "is this function complete?" is not), and the state word ends the
+    // question, give or take a filler ("yet", "on me") or more work ("merged into the release
+    // branch"): "is the engine running on a separate thread?" is about code, not status.
+    let starts_status_q = [
+        "is ", "are ", "has ", "have ", "did ", "was ", "were ", "which ", "what ", "who ",
+    ]
+    .iter()
+    .any(|w| lower.starts_with(w));
+    if !(starts_status_q && about_work) {
+        return false;
+    }
+    let state_end = ASKS_STATE
+        .iter()
+        .filter_map(|kw| last_word_end(bare, kw))
+        .max();
+    state_end.is_some_and(|end| tail_is_about_the_work(&bare[end..]))
+}
+
+/// Requests made later in a message: it asks for work, even if it opens like a question.
+const MID_REQUESTS: [&str; 19] = [
+    "can you",
+    "could you",
+    "would you",
+    "will you",
+    "please",
+    "and fix",
+    "then fix",
+    "fix it",
+    "fix this",
+    "fix that",
+    "and add",
+    "and change",
+    "and update",
+    "and make",
+    "and implement",
+    "and write",
+    "and remove",
+    "and refactor",
+    "and rename",
+];
+
+/// Words naming the work a status question is about.
+const ABOUT_WORK: [&str; 37] = [
+    "it",
+    "run",
+    "runs",
+    "build",
+    "ci",
+    "pr",
+    "prs",
+    "pull request",
+    "story",
+    "stories",
+    "task",
+    "tasks",
+    "epic",
+    "issue",
+    "issues",
+    "ticket",
+    "workflow",
+    "plan",
+    "spec",
+    "design",
+    "decision",
+    "review",
+    "release",
+    "deploy",
+    "deployment",
+    "sprint",
+    "job",
+    "pipeline",
+    "branch",
+    "feature",
+    "migration",
+    "everything",
+    "anything",
+    "work",
+    "agent",
+    "agents",
+    "checks",
+];
+
+/// State words a status question asks about.
+const ASKS_STATE: [&str; 30] = [
+    "done",
+    "finished",
+    "finish",
+    "merged",
+    "decided",
+    "approved",
+    "landed",
+    "blocked",
+    "waiting",
+    "stopped",
+    "stop",
+    "paused",
+    "running",
+    "in progress",
+    "still open",
+    "ready to merge",
+    "complete",
+    "completed",
+    "shipped",
+    "released",
+    "green",
+    "red",
+    "passing",
+    "failing",
+    "failed",
+    "fail",
+    "pass",
+    "broken",
+    "doing",
+    "succeed",
+];
+
+/// What may follow a state word and keep the message a status question: nothing, fillers
+/// ("yet", "on me", "into main"), or more of the work ("merged into the release branch").
+/// Anything else ("on port 8080", "in rust", ".js") makes it a question about something else.
+fn tail_is_about_the_work(tail: &str) -> bool {
+    const FILLER: [&str; 30] = [
+        "yet", "now", "already", "still", "today", "or", "not", "ok", "right", "then", "by", "on",
+        "for", "to", "into", "in", "at", "me", "us", "you", "them", "someone", "anyone", "whom",
+        "who", "the", "a", "main", "so", "far",
+    ];
+    if tail.trim().is_empty() {
+        return true;
+    }
+    // "next.js", "done-ness": the state word ran on into another word.
+    if !tail.starts_with(|c: char| c.is_whitespace() || c == ',') {
+        return false;
+    }
+    let words: Vec<&str> = tail
+        .split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '#' || c == '-'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.iter().all(|w| FILLER.contains(w)) {
+        return true;
+    }
+    // "it" in a tail ("is it done in it?") says nothing about the work.
+    ABOUT_WORK
+        .iter()
+        .filter(|w| !matches!(**w, "it" | "anything" | "everything" | "work"))
+        .any(|w| contains_word(tail, w))
+        || has_work_ref(tail)
+}
+
+/// Arabic status questions (the app ships an Arabic locale): whole words only, never a request,
+/// and "هل تم" (has … been done) / "ماذا بعد" (what next) only about the work.
+fn is_arabic_status_question(lower: &str) -> bool {
+    const PHRASES: [&str; 13] = [
+        "ما الحالة",
+        "ما حالة",
+        "ما هي حالة",
+        "ما هي الحالة",
+        "وين وصلنا",
+        "أين وصلنا",
+        "اين وصلنا",
+        "ماذا ينتظر",
+        "ما الذي ينتظر",
+        "ما المنتظر",
+        "هل انتهى",
+        "هل انتهت",
+        "ما التالي",
+    ];
+    const NEED_WORK: [&str; 2] = ["هل تم", "ماذا بعد"];
+    const WORK: [&str; 22] = [
+        "المشروع",
+        "العمل",
+        "المهمة",
+        "المهام",
+        "التشغيل",
+        "البناء",
+        "القصة",
+        "القصص",
+        "الطلب",
+        "المراجعة",
+        "القرار",
+        "القرارات",
+        "الخطة",
+        "الميزة",
+        "الإصدار",
+        "النشر",
+        "الدمج",
+        "دمج",
+        "الفرع",
+        "الوكيل",
+        "الوكلاء",
+        "الاختبارات",
+    ];
+    const REQUESTS: [&str; 16] = [
+        "أريد",
+        "اريد",
+        "أضف",
+        "اضف",
+        "أضيف",
+        "اضيف",
+        "أصلح",
+        "اصلح",
+        "نفذ",
+        "أنشئ",
+        "انشئ",
+        "من فضلك",
+        "رجاء",
+        "يمكنك",
+        "ممكن",
+        "نحتاج",
+    ];
+    if REQUESTS.iter().any(|r| contains_word(lower, r)) {
+        return false;
+    }
+    PHRASES.iter().any(|p| contains_word(lower, p))
+        || (NEED_WORK.iter().any(|p| contains_word(lower, p))
+            && (WORK.iter().any(|w| contains_word(lower, w)) || has_work_ref(lower)))
 }
 
 /// A story/epic id (`d15`, `d15-26`) or an issue/PR number (`#855`).
@@ -555,28 +734,38 @@ fn has_work_ref(lower: &str) -> bool {
 }
 
 fn contains_word(haystack: &str, needle: &str) -> bool {
+    word_matches(haystack, needle).next().is_some()
+}
+
+/// The end (byte index) of the last whole-word match of `needle`.
+fn last_word_end(haystack: &str, needle: &str) -> Option<usize> {
+    word_matches(haystack, needle)
+        .last()
+        .map(|start| start + needle.len())
+}
+
+/// Start indexes of every whole-word match of `needle` (no letter, digit or `_` on either side).
+fn word_matches<'a>(haystack: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
     let mut start = 0;
-    while let Some(idx) = haystack[start..].find(needle) {
-        let abs = start + idx;
-        let before_ok = abs == 0
-            || !haystack[..abs]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_');
-        let after = abs + needle.len();
-        let after_ok = after == haystack.len()
-            || !haystack[after..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_');
-        if before_ok && after_ok {
-            return true;
+    std::iter::from_fn(move || {
+        if needle.is_empty() {
+            return None;
         }
-        // Step past this match's first character (not byte), so non-ASCII text stays on a
-        // character boundary.
-        start = abs + haystack[abs..].chars().next().map_or(1, char::len_utf8);
-    }
-    false
+        while let Some(idx) = haystack.get(start..)?.find(needle) {
+            let abs = start + idx;
+            // Step past this match's first character (not byte), so non-ASCII text stays on a
+            // character boundary.
+            start = abs + haystack[abs..].chars().next().map_or(1, char::len_utf8);
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            let before_ok = !haystack[..abs].chars().next_back().is_some_and(is_word);
+            let after = abs + needle.len();
+            let after_ok = !haystack[after..].chars().next().is_some_and(is_word);
+            if before_ok && after_ok {
+                return Some(abs);
+            }
+        }
+        None
+    })
 }
 
 /// Step 1 (`classify`): determine subject tokens and which live sources bear on the question.
@@ -678,6 +867,62 @@ pub fn classify_question(question: &str) -> StatusClassification {
         "decisions",
         "approvals",
         "ready",
+        "updates",
+        "happened",
+        "doing",
+        "agents",
+        "agent",
+        "tasks",
+        "task",
+        "build",
+        "broken",
+        "pass",
+        "finish",
+        "stop",
+        // Arabic question and status words: "ما حالة المشروع؟" is a broad question.
+        "ما",
+        "ماذا",
+        "هل",
+        "هي",
+        "هو",
+        "حالة",
+        "الحالة",
+        "وضع",
+        "الوضع",
+        "المشروع",
+        "العمل",
+        "أين",
+        "اين",
+        "وين",
+        "وصلنا",
+        "الذي",
+        "ينتظر",
+        "المنتظر",
+        "ينتظرني",
+        "التالي",
+        "بعد",
+        "تم",
+        "انتهى",
+        "انتهت",
+        "في",
+        "على",
+        "من",
+        "إلى",
+        "الى",
+        "عن",
+        "هذا",
+        "هذه",
+        "الآن",
+        "الان",
+        "حتى",
+        "كل",
+        "شيء",
+        "لنا",
+        "لي",
+        "نحن",
+        "المهام",
+        "المهمة",
+        "القرارات",
     ]
     .into_iter()
     .collect();
@@ -694,17 +939,27 @@ pub fn classify_question(question: &str) -> StatusClassification {
         }
     }
 
-    let focus = if [
-        "waiting",
-        "blocked on me",
-        "pending decisions",
-        "pending approvals",
-        "open decisions",
-        "ينتظر",
-        "المنتظر",
-    ]
-    .iter()
-    .any(|p| lower.contains(p))
+    // The part of the answer asked for. A question about a subject ("is D15 still waiting?")
+    // shows that subject whatever its state: a finished D15 is shown as done, not hidden.
+    let broad = subject_tokens.is_empty();
+    let asks_failure = broad
+        && ["fail", "failed", "failing", "red", "broken", "فشل", "فشلت"]
+            .iter()
+            .any(|w| contains_word(&lower, w));
+    let focus = if broad
+        && ([
+            "waiting",
+            "blocked",
+            "pending decisions",
+            "pending approvals",
+            "open decisions",
+            "ينتظر",
+            "المنتظر",
+        ]
+        .iter()
+        .any(|p| lower.contains(p))
+            || asks_failure
+            || ["stop", "stopped"].iter().any(|w| contains_word(&lower, w)))
     {
         Some(ClaimBucket::Waiting)
     } else if ["what's done", "whats done", "what is done"]
@@ -778,6 +1033,7 @@ pub fn classify_question(question: &str) -> StatusClassification {
         subject_tokens,
         sources_to_read: sources.into_iter().collect(),
         focus,
+        failed_only: asks_failure,
     }
 }
 
@@ -785,7 +1041,8 @@ pub fn classify_question(question: &str) -> StatusClassification {
 ///
 /// Precedence rules:
 /// 1. Live source (`SourceTier::Live`) ALWAYS wins over static docs / PR bodies (`SourceTier::DocOrPrBody`).
-/// 2. Within the same tier, newest event wins (`seq` descending, then `recorded_at` descending).
+/// 2. Within the same tier, the newest record wins (`recorded_at` as parsed time, descending,
+///    then `seq` descending).
 /// 3. Whenever a `DocOrPrBody` source disagrees with a winning `Live` source for the same
 ///    `entity_key`, it is emitted in `stale_items` for `fix-stale`.
 pub fn reconcile_sources(
@@ -806,12 +1063,23 @@ pub fn reconcile_sources(
         group.sort_by(|a, b| {
             b.tier
                 .cmp(&a.tier)
-                .then_with(|| b.recorded_at.cmp(&a.recorded_at))
+                .then_with(|| cmp_recorded_at(&b.recorded_at, &a.recorded_at))
                 .then_with(|| b.seq.cmp(&a.seq))
                 .then_with(|| a.source_id.cmp(&b.source_id))
         });
 
         let winner = group[0];
+        // A run's newer event moves its state on, but an event carries no title and does not
+        // say who a wait is on: those stay the run row's.
+        let row = (winner.kind == LiveSourceKind::EventStore)
+            .then(|| {
+                group
+                    .iter()
+                    .find(|s| s.kind == LiveSourceKind::WorkflowRuns && s.tier == SourceTier::Live)
+            })
+            .flatten();
+        let title = row.map_or(&winner.title, |r| &r.title);
+        let winner_waiting_on = row.map_or(&winner.waiting_on, |r| &r.waiting_on);
 
         // Flag any doc / PR body that disagrees with a live winner.
         if winner.tier == SourceTier::Live {
@@ -844,17 +1112,16 @@ pub fn reconcile_sources(
             continue;
         };
         let statement = if winner.summary.is_empty() {
-            format!("{} — {}", winner.title, winner.state)
+            format!("{title} — {}", winner.state)
         } else {
-            format!("{} — {} ({})", winner.title, winner.state, winner.summary)
+            format!("{title} — {} ({})", winner.state, winner.summary)
         };
         claims.push(StatusClaim {
             bucket,
             entity_key,
             statement,
             waiting_on: if bucket == ClaimBucket::Waiting {
-                winner
-                    .waiting_on
+                winner_waiting_on
                     .clone()
                     .or_else(|| Some("not recorded".into()))
             } else {
@@ -862,6 +1129,7 @@ pub fn reconcile_sources(
             },
             source_id: winner.source_id.clone(),
             source_link: winner.link.clone(),
+            state: winner.state.clone(),
         });
     }
 
@@ -872,6 +1140,22 @@ pub fn reconcile_sources(
         sources_unread: Vec::new(),
         notes: Vec::new(),
         focus: None,
+        failed_only: false,
+    }
+}
+
+/// Compares two record times as time, not text: run rows store `…:00.123Z` and events
+/// `…:00Z`, which sort wrongly as strings. Unparseable times sort before parseable ones,
+/// and compare as text among themselves.
+fn cmp_recorded_at(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse = |s: &str| {
+        time::OffsetDateTime::parse(s.trim(), &time::format_description::well_known::Rfc3339).ok()
+    };
+    match (parse(a), parse(b)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (None, None) => a.cmp(b),
     }
 }
 
@@ -975,7 +1259,14 @@ pub fn render_answer(reconciled: &ReconciledStatus, question: &str) -> String {
         if !wanted(b) {
             return Vec::new();
         }
-        reconciled.claims.iter().filter(|c| c.bucket == b).collect()
+        reconciled
+            .claims
+            .iter()
+            .filter(|c| c.bucket == b)
+            .filter(|c| {
+                !reconciled.failed_only || matches!(c.state.as_str(), "failed" | "rejected")
+            })
+            .collect()
     };
     let done = pick(ClaimBucket::Done);
     let waiting = pick(ClaimBucket::Waiting);
@@ -994,12 +1285,16 @@ pub fn render_answer(reconciled: &ReconciledStatus, question: &str) -> String {
     }
 
     if done.is_empty() && waiting.is_empty() && next.is_empty() && other.is_empty() {
-        let checked = if reconciled.sources_checked.is_empty() {
-            "live project sources".to_owned()
-        } else {
-            reconciled.sources_checked.join(", ")
-        };
+        // Nothing read means nothing known: never say "nothing is waiting" from no records.
+        if reconciled.sources_checked.is_empty() {
+            return format!(
+                "Could not read this project's records, so there is no status for \"{}\" yet.{footer}",
+                clean(question)
+            );
+        }
+        let checked = reconciled.sources_checked.join(", ");
         let what = match reconciled.focus {
+            Some(ClaimBucket::Waiting) if reconciled.failed_only => "Nothing has failed",
             Some(ClaimBucket::Waiting) => "Nothing is waiting",
             Some(ClaimBucket::Done) => "Nothing finished",
             Some(ClaimBucket::Next) => "Nothing queued",
@@ -1025,13 +1320,13 @@ pub fn render_answer(reconciled: &ReconciledStatus, question: &str) -> String {
                     "- {} [waiting on: {}] (source: {})\n",
                     clean(&c.statement),
                     clean(who),
-                    c.source_link
+                    clean(&c.source_link)
                 ));
             } else {
                 out.push_str(&format!(
                     "- {} (source: {})\n",
                     clean(&c.statement),
-                    c.source_link
+                    clean(&c.source_link)
                 ));
             }
         }
@@ -1051,8 +1346,8 @@ pub fn render_answer(reconciled: &ReconciledStatus, question: &str) -> String {
         for s in reconciled.stale_items.iter().take(MAX_CLAIMS_PER_SECTION) {
             out.push_str(&format!(
                 "- {} — live source {} shows `{}` (stale: {})\n",
-                s.stale_link,
-                s.live_link,
+                clean(&s.stale_link),
+                clean(&s.live_link),
                 clean(&s.live_state),
                 clean(&s.stale_claim)
             ));
@@ -1074,8 +1369,10 @@ fn matches_subject(tokens: &[String], text: &str) -> bool {
 
 /// Label for the local `issue_links` records (tracker and PR links Tamma keeps on this computer).
 const LOCAL_LINKS_LABEL: &str = "linked issues & PRs (local records)";
-/// Rows read per source. Filters run in SQL first, so the limit only cuts genuinely older rows,
-/// and a cut is said in the answer.
+/// Rows read per source, newest first. SQL filters by project (and reads pending cards first);
+/// the subject-token match runs afterwards, in Rust, on the rows the limit let through. So a
+/// question about one subject can miss an older matching row past the limit: when a read hits
+/// its limit the answer says so ("Searched the newest N … only.").
 const TASK_ROWS: usize = 200;
 const RUN_ROWS: usize = 200;
 const EVENT_ROWS: usize = 300;
@@ -1092,6 +1389,8 @@ struct GatherCtx<'a> {
 struct SourceRead {
     sources: Vec<GatheredSource>,
     truncated: Option<String>,
+    /// Runs left out on purpose (replaced by a newer run of the same issue and flow).
+    superseded: Vec<String>,
 }
 
 fn truncation_note(rows: usize, limit: usize, what: &str) -> Option<String> {
@@ -1167,7 +1466,9 @@ fn gather_tasks(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceR
             } else {
                 summary
             },
-            // A pending card is answered by a person in this project.
+            // A pending card waits on a person's answer in this project, and the person asking
+            // is that person (Tamma is a single-owner desktop app), so "You" is the record's
+            // own truth, not a guess.
             waiting_on: (norm_state == "pending").then(|| "You".into()),
             link: desktop_link(Some(&task_wf_id), None),
         });
@@ -1175,11 +1476,12 @@ fn gather_tasks(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceR
     Ok(SourceRead {
         sources: out,
         truncated,
+        superseded: Vec::new(),
     })
 }
 
-/// Workflow runs: the newest run per issue only (a retried issue's old failed run is history),
-/// never a status-answer run.
+/// Workflow runs: the newest run per issue and flow only (a retried issue's old failed run is
+/// history), never a status-answer run.
 fn gather_runs(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRead> {
     let pending_cards: BTreeSet<String> = {
         let mut q = c.prepare(
@@ -1213,10 +1515,14 @@ fn gather_runs(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRe
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let truncated = truncation_note(rows.len(), RUN_ROWS, "runs");
     let mut seen_issues = BTreeSet::new();
+    // Older runs of an issue and flow: their events must not bring them back.
+    let mut superseded = Vec::new();
     let mut out = Vec::new();
     for (wf_id, def_id, issue_id, status, stage_idx, escalation, updated_at) in rows {
-        // Rows are newest first: a later row for the same issue was replaced.
-        if !issue_id.is_empty() && !seen_issues.insert(issue_id.clone()) {
+        // Rows are newest first: a later row for the same issue and flow was replaced (a
+        // retry). Another flow on the same issue (its plan, then its feature run) is kept.
+        if !issue_id.is_empty() && !seen_issues.insert((issue_id.clone(), def_id.clone())) {
+            superseded.push(wf_id);
             continue;
         }
         let combined = format!("{wf_id} {def_id} {issue_id}");
@@ -1268,6 +1574,7 @@ fn gather_runs(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRe
     Ok(SourceRead {
         sources: out,
         truncated,
+        superseded,
     })
 }
 
@@ -1358,6 +1665,7 @@ fn gather_events(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<Source
     Ok(SourceRead {
         sources: out,
         truncated,
+        superseded: Vec::new(),
     })
 }
 
@@ -1428,6 +1736,7 @@ fn gather_thread_notes(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<
     Ok(SourceRead {
         sources: out,
         truncated,
+        superseded: Vec::new(),
     })
 }
 
@@ -1466,7 +1775,7 @@ fn gather_issue_links(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<S
         let pr_url = pr
             .as_deref()
             .filter(|p| p.starts_with("https://") || p.starts_with("http://"));
-        let link = pr_url.map_or_else(|| desktop_link(None, None), str::to_owned);
+        let link = pr_url.map_or_else(|| desktop_link(None, None), clean);
         let norm_state = match state.as_str() {
             "done" => "done",
             "needs_you" | "failed" => "waiting",
@@ -1494,6 +1803,8 @@ fn gather_issue_links(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<S
             state: norm_state.to_owned(),
             title: label,
             summary,
+            // `needs_you` and `failed` links wait on the project's owner (the person asking):
+            // the link's own state names them, so "You" is recorded, not guessed.
             waiting_on: (norm_state == "waiting").then(|| "You".into()),
             link,
         });
@@ -1501,6 +1812,7 @@ fn gather_issue_links(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<S
     Ok(SourceRead {
         sources: out,
         truncated,
+        superseded: Vec::new(),
     })
 }
 
@@ -1562,6 +1874,7 @@ impl Workflows {
         let mut checked: Vec<String> = Vec::new();
         let mut unread: Vec<String> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
+        let mut superseded: BTreeSet<String> = BTreeSet::new();
 
         // Tests may inject snapshots of sources this build cannot read itself (a PR body, a
         // board snapshot). Never in a real build: a caller could pass its own claims as "live".
@@ -1593,6 +1906,7 @@ impl Workflows {
                     if let Some(note) = read.truncated {
                         notes.push(note);
                     }
+                    superseded.extend(read.superseded);
                     gathered.extend(read.sources);
                 }
                 Err(e) => {
@@ -1633,6 +1947,14 @@ impl Workflows {
                     .to_owned(),
             );
         }
+        // Events update a run that has a row, or one with no row at all; never one the run read
+        // left out because a newer run of its issue and flow replaced it.
+        gathered.retain(|g| {
+            g.kind != LiveSourceKind::EventStore
+                || g.entity_key
+                    .strip_prefix("run:")
+                    .is_none_or(|id| !superseded.contains(id))
+        });
         checked.sort();
         checked.dedup();
         unread.sort();
@@ -1655,6 +1977,7 @@ impl Workflows {
                 "sources_unread": unread,
                 "notes": notes,
                 "focus": classification.focus,
+                "failed_only": classification.failed_only,
             })),
         })
     }
@@ -1683,6 +2006,10 @@ impl Workflows {
             .get("focus")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .flatten();
+        reconciled.failed_only = gather_out
+            .get("failed_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         // Test-only hook: inject an unverified draft claim on loop 1 so contract tests
         // can verify that the deterministic claim-source check catches it and loops back to gather.
@@ -1727,6 +2054,7 @@ impl Workflows {
                 sources_unread: Vec::new(),
                 notes: Vec::new(),
                 focus: None,
+                failed_only: false,
             });
 
         // Deterministic computed done check (NOT model-judged).
@@ -2138,6 +2466,7 @@ mod tests {
                 waiting_on: None,
                 source_id: "s-live".into(),
                 source_link: "event:#1".into(),
+                state: "completed".into(),
             }],
             &gathered,
         );
@@ -2153,6 +2482,7 @@ mod tests {
                     waiting_on: None,
                     source_id: "s-old-run".into(),
                     source_link: "event:#0".into(),
+                    state: "completed".into(),
                 },
                 StatusClaim {
                     bucket: ClaimBucket::Waiting,
@@ -2161,6 +2491,7 @@ mod tests {
                     waiting_on: Some("You".into()),
                     source_id: "hallucinated".into(),
                     source_link: "https://example.invalid".into(),
+                    state: "waiting".into(),
                 },
             ],
             &gathered,
@@ -2362,6 +2693,7 @@ mod tests {
             "Is it done?",
             "Is anything running?",
             "ما حالة D15؟",
+            "ما التالي؟",
             "What’s waiting on me?",
         ] {
             assert!(is_status_question(q), "expected status question: {q}");
@@ -2595,6 +2927,205 @@ mod tests {
         assert!(
             waiting.contains("title b") && !waiting.contains("title a"),
             "{waiting}"
+        );
+    }
+
+    #[test]
+    fn reviewer_routing_probes() {
+        for q in [
+            "Is the build green?",
+            "Where are we?",
+            "Any updates?",
+            "Which tasks are blocked?",
+            "Who is the PR waiting on?",
+            "Did the agent finish?",
+            "What happened to the run?",
+            "What are the agents doing?",
+            "What's next?",
+            "What's next for D15?",
+            "What's done so far?",
+            "What is running now?",
+            "Is the PR merged into the release branch?",
+            "Has D15 been merged yet?",
+            "Is D15 still waiting?",
+            "ما حالة المشروع؟",
+            "هل تم دمج الطلب؟",
+            "ماذا بعد في المشروع؟",
+            "أين وصلنا؟",
+        ] {
+            assert!(is_status_question(q), "expected status question: {q}");
+        }
+        for non_q in [
+            "What is running on port 8080?",
+            "What's next.js?",
+            "What's done by git rebase?",
+            "Is the workflow engine running on a separate thread?",
+            "Is it done in rust?",
+            "Why did the build fail on windows only, and can you fix it",
+            "Why did the run fail? Please fix it",
+            "هل تمتلك ذاكرة؟",
+            "هل تمانع؟",
+            "ماذا بعد؟ أريد أن أضيف ميزة",
+            "هل تم؟",
+            "Look up run 1 for me.",
+            "Tell me about the plan.",
+        ] {
+            assert!(!is_status_question(non_q), "expected non-status: {non_q}");
+        }
+    }
+
+    #[test]
+    fn arabic_status_words_make_a_broad_question() {
+        let c = classify_question("ما حالة المشروع؟");
+        assert!(c.subject_tokens.is_empty(), "{:?}", c.subject_tokens);
+        let c = classify_question("ما حالة D15؟");
+        assert_eq!(c.subject_tokens, vec!["d15".to_owned()]);
+    }
+
+    #[test]
+    fn focus_follows_broad_questions_only() {
+        // A subject is shown whatever its state.
+        let c = classify_question("Is D15 still waiting?");
+        assert_eq!(c.focus, None);
+        let c = classify_question("Why did the run fail?");
+        assert!(c.subject_tokens.is_empty(), "{:?}", c.subject_tokens);
+        assert_eq!(c.focus, Some(ClaimBucket::Waiting));
+        assert!(c.failed_only);
+        assert_eq!(
+            classify_question("Which tasks are blocked?").focus,
+            Some(ClaimBucket::Waiting)
+        );
+    }
+
+    fn live(id: &str, key: &str, kind: LiveSourceKind, state: &str, at: &str) -> GatheredSource {
+        GatheredSource {
+            source_id: id.into(),
+            read_in_run_id: "wf".into(),
+            entity_key: key.into(),
+            kind,
+            tier: SourceTier::Live,
+            seq: 1,
+            recorded_at: at.into(),
+            state: state.into(),
+            title: format!("title {id}"),
+            summary: String::new(),
+            waiting_on: None,
+            link: format!("tamma://workflow/{id}"),
+        }
+    }
+
+    #[test]
+    fn a_newer_event_moves_the_run_state_but_keeps_its_title_and_wait() {
+        let mut row = live(
+            "run:wf-9",
+            "run:wf-9",
+            LiveSourceKind::WorkflowRuns,
+            "waiting",
+            // Stored with milliseconds: later than the event below as time, earlier as text.
+            "2026-12-18T09:00:00.500Z",
+        );
+        row.title = "D15-1 (adl.feature)".into();
+        row.waiting_on = Some("You".into());
+        let mut ev = live(
+            "event:7",
+            "run:wf-9",
+            LiveSourceKind::EventStore,
+            "failed",
+            "2026-12-18T09:00:01Z",
+        );
+        ev.seq = 7;
+        ev.title = "wf-9".into();
+        let rec = reconcile_sources(&[row.clone(), ev], vec!["workflow runs".into()]);
+        let claim = &rec.claims[0];
+        assert_eq!(claim.source_id, "event:7");
+        assert_eq!(claim.state, "failed");
+        assert!(
+            claim.statement.starts_with("D15-1 (adl.feature) — failed"),
+            "{}",
+            claim.statement
+        );
+        assert_eq!(claim.waiting_on.as_deref(), Some("You"));
+
+        // An older event (as parsed time) loses to the row even if it sorts later as text.
+        let mut old = live(
+            "event:8",
+            "run:wf-9",
+            LiveSourceKind::EventStore,
+            "running",
+            "2026-12-18T09:00:00Z",
+        );
+        old.seq = 8;
+        let rec = reconcile_sources(&[row, old], vec!["workflow runs".into()]);
+        assert_eq!(rec.claims[0].source_id, "run:wf-9");
+    }
+
+    #[test]
+    fn events_never_bring_back_a_replaced_run() {
+        let c = scratch_db();
+        c.execute_batch(
+            "INSERT INTO workflows VALUES ('wf-old','adl.feature','D1','p1','failed',1,NULL,'2026-12-17T00:00:00Z');
+             INSERT INTO workflows VALUES ('wf-new','adl.feature','D1','p1','running',2,NULL,'2026-12-18T00:00:00Z');
+             INSERT INTO workflows VALUES ('wf-plan','adl.plan','D1','p1','completed',3,NULL,'2026-12-16T00:00:00Z');",
+        )
+        .unwrap();
+        let ctx = GatherCtx {
+            run_id: "wf-now",
+            project_id: "p1",
+            tokens: &[],
+        };
+        let read = gather_runs(&c, &ctx).unwrap();
+        assert_eq!(read.superseded, vec!["wf-old".to_owned()]);
+        // Another flow on the same issue is kept.
+        assert!(read.sources.iter().any(|s| s.source_id == "run:wf-plan"));
+    }
+
+    #[test]
+    fn a_turn_that_read_no_source_never_says_nothing_is_waiting() {
+        let mut r = reconcile_sources(&[], Vec::new());
+        r.focus = Some(ClaimBucket::Waiting);
+        r.sources_unread = vec!["workflow runs".into()];
+        let out = render_answer(&r, "What's waiting on me?");
+        assert!(
+            out.starts_with("Could not read this project's records"),
+            "{out}"
+        );
+        assert!(!out.contains("Nothing is waiting"), "{out}");
+        assert!(out.contains("Could not read: workflow runs."), "{out}");
+    }
+
+    #[test]
+    fn a_broad_failure_question_lists_failed_work_only() {
+        let sources = vec![
+            live(
+                "a",
+                "run:a",
+                LiveSourceKind::WorkflowRuns,
+                "failed",
+                "2026-12-18T00:00:00Z",
+            ),
+            live(
+                "b",
+                "run:b",
+                LiveSourceKind::WorkflowRuns,
+                "waiting",
+                "2026-12-18T00:00:00Z",
+            ),
+            live(
+                "c",
+                "run:c",
+                LiveSourceKind::WorkflowRuns,
+                "completed",
+                "2026-12-18T00:00:00Z",
+            ),
+        ];
+        let mut r = reconcile_sources(&sources, vec!["workflow runs".into()]);
+        r.focus = Some(ClaimBucket::Waiting);
+        r.failed_only = true;
+        let out = render_answer(&r, "Why did the run fail?");
+        assert!(out.contains("title a"), "{out}");
+        assert!(
+            !out.contains("title b") && !out.contains("title c"),
+            "{out}"
         );
     }
 }
