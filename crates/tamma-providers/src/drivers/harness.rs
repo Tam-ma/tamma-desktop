@@ -968,16 +968,20 @@ pub fn classify_cli_stderr(cli: StderrCli, stderr: &str) -> ProviderError {
 ///   `{"statusCode":429}`, "Error: 429: slow down", "Received a 429 error", "Server returned
 ///   529", "Anthropic API 429");
 /// - in parentheses or brackets ("Rate limit exceeded (429)", "[429]");
-/// - after a colon at the end of its line ("Failed to fetch: 429");
+/// - at the end of a failed fetch or request's line ("Failed to fetch: 429", "Failed to
+///   fetch <resource> - 529", "request failed: 429");
 /// - before its kind or the providers' own rate-limit words ("429 Too Many Requests", "429
 ///   rate limit reached", "429 Client Error", "429 status code (no body)");
-/// - at the start of its line before a body (`429 {"error": ...}`, `529 <html>`);
+/// - at the start of its line before a JSON or HTML body (`429 {"error": ...}`, `529
+///   <html>`);
 /// - alone on its line.
 ///
 /// Never a number that only holds those digits (a timing "0.429s", a port, an id, a line
 /// `file.rs:429:5`), a count after a status word ("Error: 429 tests passed", "status 529
-/// items", "429 KB"), an exit's code or status ("exit code 429", "exited with status 529"),
-/// or a name ("Error: 429 ratelimiter.rs").
+/// items", "429 KB", "api: 429 requests served"), any line that only ends in `: 429`
+/// ("Total: 429", "PID: 429"), a numbered listing (`429\t{`, `529 <div>`), an exit's code or
+/// status ("exit code 429", "exited with status 529"), or a name ("Error: 429
+/// ratelimiter.rs").
 fn rate_limit_status(t: &str) -> bool {
     static AFTER_WORD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static OTHER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -995,8 +999,13 @@ fn rate_limit_status(t: &str) -> bool {
         regex::Regex::new(concat!(
             r"[(\[](?:429|529)[)\]]",
             r"|(?m:^\s*(?:429|529)\s*$)",
-            r"|(?m::\s+(?:429|529)\s*$)",
-            r"|(?m:^\s*(?:429|529)\s+[{<])",
+            // A failed fetch or request with its status last: wrangler's `Failed to fetch
+            // repository catalog: ${status}`, workers-utils' `Failed to fetch ${resource} -
+            // ${status}`, miniflare's `request failed: ${status} ${statusText}`.
+            r"|(?m:(?:failed to fetch|request failed)\b[^\n]*?(?::|\s-)\s+(?:429|529)\s*$)",
+            // The Stainless SDKs' (openai-node, anthropic-sdk) `${status} ${body}`: a JSON
+            // object or an HTML page.
+            r#"|(?m:^[ \t]*(?:429|529) (?:\{\s*"|<(?:!doctype|html|\?xml|head|body|title|h1)\b))"#,
             r"|(?:^|[^\w.:/-])(?:429|529)\s*[:,-]?\s*",
             r"(?:too many requests|rate[ _-]?limit(?:s|ed|ing)?\b|overloaded|quota|resource_exhausted|throttl",
             r"|status code\b|client error\b|server error\b)",
@@ -1038,7 +1047,17 @@ fn rate_limit_status(t: &str) -> bool {
         let exit = ["exit", "exited", "exited with"]
             .iter()
             .any(|e| before.ends_with(e));
-        !exit && status_tail(&t[all.end()..])
+        // `api` and `upstream` also name what a count is about ("api: 429 requests served"),
+        // so after them the status ends its line or its clause ("Anthropic API 429",
+        // "Upstream 529: overloaded").
+        let after = &t[all.end()..];
+        let clause_end = || {
+            let rest = after.lines().next().unwrap_or("").trim_start();
+            rest.is_empty() || rest.starts_with([':', ',', '.', ';', '{'])
+        };
+        !exit
+            && status_tail(after)
+            && (!matches!(word.as_str(), "api" | "upstream") || clause_end())
     }) || other.is_match(t)
 }
 
@@ -3518,6 +3537,16 @@ mod r12_status_codes {
         "Error: assertion failed at src/billing.rs:429:5",
         "Error: expected 429 rows, got 430",
         "Error: Cannot find module './users'\n    at Object.<anonymous> (src/app.test.js:529:11)",
+        // Round 3 of #911: a count or id after a colon ends its line, and a numbered listing
+        // puts 429 or 529 before a brace or a tag.
+        "Processed items: 429",
+        "Total: 429",
+        "Lines changed: 529",
+        "PID: 429",
+        "   429\t{",
+        "429 {",
+        "529 <div class=\"row\">",
+        "429 { retries: 3 }",
     ];
 
     /// Real 429 and 529 messages from the providers and CLIs (each also in another test).
@@ -3570,6 +3599,21 @@ mod r12_status_codes {
         "response status was 429",
         "Anthropic API 429",
         "Upstream 529",
+        // Round 3 of #911: the real request-failure wordings that end in the status.
+        // wrangler: `Failed to fetch repository catalog: ${response.status}`.
+        "Failed to fetch repository catalog: 429",
+        // @modelcontextprotocol PDF server: `Failed to fetch ${url}: ${res.status}`.
+        "Failed to fetch https://example.com/a.pdf: 429",
+        // @cloudflare/workers-utils: `Failed to fetch ${resource} - ${response.status}`.
+        "Failed to fetch /accounts/abc/workers/scripts - 529",
+        // miniflare: `request failed: ${response.status} ${response.statusText}`, HTTP/2 has
+        // no status text.
+        "request failed: 429 ",
+        // Stainless SDKs (openai-node, anthropic-sdk-typescript): `${status} ${msg}`, the raw
+        // body when it is not JSON.
+        "529 <!DOCTYPE html><html><body>Overloaded</body></html>",
+        "429 { \"error\": \"slow down\" }",
+        "Upstream 529: overloaded",
     ];
 
     /// Review of #911: counts, an exit code and a file named like a limiter, after a status
@@ -3593,6 +3637,12 @@ mod r12_status_codes {
         "Process exited with code 429",
         "child exited with status 529",
         "Error: see src/limits.rs:429",
+        // Round 3 of #911: `api` and `upstream` before a count or a measure.
+        "api 429 ms",
+        "upstream 529 bytes",
+        "api: 429 requests served",
+        "upstream 529 connections open",
+        "API 429 calls today",
     ];
 
     #[test]
