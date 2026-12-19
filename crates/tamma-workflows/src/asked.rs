@@ -1922,6 +1922,26 @@ const RULES_OUT: &[&str] = &[
     "rather than",
 ];
 
+/// Explicit loose-case phrases for lines that refer to an exact string without repeating it.
+/// Kept distinct from [`has_case_instruction`] so ordinary prose about the item ("covers the
+/// case where the euro amount is negative", "in that case TC-5 shows the → arrow") never flags.
+const EXPLICIT_LOOSE_CASE: &[&str] = &[
+    "case-insensitive",
+    "case insensitive",
+    "ignore case",
+    "ignoring case",
+    "ignores case",
+    "disregard case",
+    "disregarding case",
+    "casefold",
+    "case-fold",
+    "case fold",
+    "caseless",
+    "case-less",
+    "case-blind",
+    "case-agnostic",
+];
+
 /// Whether `lower` says one of `words` without ruling it out (see [`ruled_out`]).
 fn says(lower: &str, words: &[&str]) -> bool {
     words
@@ -1981,12 +2001,12 @@ fn has_case_instruction(sentence: &str) -> bool {
     static STEM: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"case|casing|insensitiv|ilike",
-            r"|capitali[sz]|capitals\b|\bcapital\s+letters?\b",
+            r"|capitali[sz]|capitals\b|\bcapital\s+letters?\b|\ball\s+caps\b|\bcaps\s+(?:don't|do not|doesn't|does not)\s+matter\b",
             r"|to[_-]?(?:lower|upper)|ascii[_-]?(?:lower|upper)|\.(?:lower|upper)\s*\(",
             r"|\b(?:upper|lower)[_-]?(?:letter\w*|char\w*|text|string|form)\b",
-            r"|\b(?:upper\s+(?:or|and|/)\s+lower|lower\s+(?:or|and|/)\s+upper)\b",
-            r"|\b(?:convert|cast|coerce|transform|normali[sz]e|map|turn)\b[^.;]*\b(?:lower|upper)\b",
-            r"|\b(?:lower|upper)\s+(?:the\s+)?(?:input|output|text|string|value|label|formula|both|them|it)\b",
+            r"|\b(?:upper\s*(?:or|and|/)\s*lower|lower\s*(?:or|and|/)\s*upper)\b",
+            r"|\b(?:convert|cast|coerce|transform|normali[sz]e|map|turn)\s+(?:\w+\s+){0,3}to\s+(?:lower|upper)(?:$|[^-\w])",
+            r"|\b(?:lower|upper)\s+the\s+(?:input|text|string|formula|both|them|it)\b",
             r"|\bfold\s*\(|\bfold(?:ing|ed)?\s+(?:the\s+)?(?:case|text|string|input|output|value|both|them|it)\b",
             // A short option has a single dash. A regex needs a pattern
             // between slashes, unless the instruction names the /i flag.
@@ -2884,10 +2904,12 @@ pub fn exact_changes(
                 .fold((*line).to_owned(), |l, o| l.replace(o, "\u{1}"));
             let wrong = changed_form(exact, &masked)
                 || (about(line)
-                    && ((spaced && says(&lower, OTHER_SPACE)) || (tests && loosens(&lower))))
-                || (tests
-                    && (whole(&lower, &folded) || about(line))
-                    && loose_case_comparison(line, exact, &exacts));
+                    && ((spaced && says(&lower, OTHER_SPACE))
+                        || (tests
+                            && (loosens(&lower)
+                                || (!whole(&lower, &folded)
+                                    && says(&lower, EXPLICIT_LOOSE_CASE))))))
+                || (tests && whole(&lower, &folded) && loose_case_comparison(line, exact, &exacts));
             if wrong {
                 out.push((exact.clone(), origin.clone(), (*line).to_owned()));
             }
@@ -5039,19 +5061,28 @@ mod tests {
             ("Assert `=B2*C2` exactly. Per the use case doc.", false),
             // Ordinary position, bound, and folder/panel words do not flag.
             ("Expect `=B2*C2` in the lower-right cell.", false),
+            ("Map `=B2*C2` to the lower-right cell.", false),
             ("Expect `=B2*C2` in the unfolded panel.", false),
             ("Expect `=B2*C2`. Check the folder.", false),
             ("Expect `=B2*C2`. Check followers.", false),
+            // Slash-separated upper/lower and caps phrasing still flag.
+            ("Expect `=B2*C2`. Upper/lower doesn't matter.", true),
+            ("Expect `=B2*C2`. ALL CAPS is fine.", true),
+            ("Expect `=B2*C2`. Caps don't matter.", true),
         ] {
             let flagged = !exact_changes(&given, text, true).is_empty();
             assert_eq!(flagged, must_flag, "{text}");
         }
-        assert!(exact_changes(
-            &[("$54.25".to_owned(), "AC-2".to_owned())],
+        for ok in [
             "Expect `$54.25` as the upper bound.",
-            true,
-        )
-        .is_empty());
+            "Expect `$54.25` as the upper value.",
+            "Expect `$54.25` as the lower value.",
+        ] {
+            assert!(
+                exact_changes(&[("$54.25".to_owned(), "AC-2".to_owned())], ok, true).is_empty(),
+                "{ok}"
+            );
+        }
         assert!(exact_changes(
             &[("Save".to_owned(), "AC-3".to_owned())],
             "The button reads `Save` with a capital S.",
@@ -5066,8 +5097,15 @@ mod tests {
         for loose in [
             "TC-5 compares the → label case-insensitively.",
             "TC-5 compares the euro amount case-insensitively.",
+            "TC-5 ignores case on the euro amount.",
         ] {
             assert_eq!(exact_changes(&given, loose, true).len(), 1, "{loose}");
+        }
+        for ordinary in [
+            "TC-5 covers the case where the euro amount is negative.",
+            "In that case TC-5 shows the → arrow.",
+        ] {
+            assert!(exact_changes(&given, ordinary, true).is_empty(), "{ordinary}");
         }
         let formula = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
         assert!(exact_changes(&formula, "All test cases pass with `=B2*C2`.", true).is_empty());
