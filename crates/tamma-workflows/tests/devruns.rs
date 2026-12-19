@@ -11837,9 +11837,48 @@ fn mixed_edit_loosening_regex_and_adding_failing_assertion_is_refused() {
     );
 }
 
-/// Round-6 Finding 2 (High): in-place base verification does NOT copy `node_modules` at all, so
-/// even a large dependency tree (6,000+ entries) completes quickly, and a persisted
-/// `BaseVerifyJournal` left behind by a crash is replayed cleanly on the next drive.
+/// Every `pkg-*` folder under `dir`, skipping `skip` (the real `node_modules`): a copy of the
+/// dependency tree anywhere else (a scratch tree, a temp worktree) shows up here.
+fn dependency_copies(dir: &Path, skip: &Path, found: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == skip || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        if entry.file_name().to_string_lossy().starts_with("pkg-") {
+            found.push(path);
+        } else {
+            dependency_copies(&path, skip, found);
+        }
+    }
+}
+
+/// Each dependency file's identity: its size, its modified time and (on Unix) its inode. A file
+/// rewritten, moved away and back, or replaced by a copy changes it.
+fn dependency_identity(nm: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime, u64)> {
+    let mut out = Vec::new();
+    let mut dirs: Vec<_> = std::fs::read_dir(nm).unwrap().flatten().collect();
+    dirs.sort_by_key(|e| e.file_name());
+    for pkg in dirs {
+        let file = pkg.path().join("index.js");
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        #[cfg(unix)]
+        let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+        #[cfg(not(unix))]
+        let ino = 0;
+        out.push((file, meta.len(), meta.modified().unwrap(), ino));
+    }
+    out
+}
+
+/// Round-6 Finding 2 (High): in-place base verification does NOT copy `node_modules` at all, and
+/// a persisted `BaseVerifyJournal` left behind by a crash is replayed cleanly on the next drive.
+/// The test checks the behaviour (no copy of the dependency tree anywhere, every dependency file
+/// left as it was); the time limit is only a generous backstop, since a slow runner can take
+/// several seconds for the rest of the run.
 #[test]
 fn base_verification_in_place_is_fast_with_large_dependency_tree_and_recovers_journal() {
     const BASE_SRC: &str = "exports.ics = (s) => s;\n";
@@ -11933,14 +11972,38 @@ fn base_verification_in_place_is_fast_with_large_dependency_tree_and_recovers_jo
         direct_fix_reason: None,
     };
     let id = wf.devrun_start(&spec).unwrap();
+    let deps_before = dependency_identity(&nm);
+    assert_eq!(deps_before.len(), 3000);
     let started = std::time::Instant::now();
     wf.devrun_drive(&id).unwrap();
     let elapsed = started.elapsed();
 
     assert_eq!(get(&wf, &id)["status"], "completed");
+    // The behaviour: no copy of the dependency tree anywhere under the test's folder (the repo,
+    // Tamma's state and its worktrees), and every dependency file is the same file as before.
+    let mut copies = Vec::new();
+    dependency_copies(&h.base, &nm, &mut copies);
     assert!(
-        elapsed < Duration::from_secs(6),
-        "in-place base verification with 6,000-entry node_modules took {elapsed:?} (should not copy node_modules)"
+        copies.is_empty(),
+        "base verification copied node_modules: {:?}",
+        &copies[..copies.len().min(5)]
+    );
+    let deps_after = dependency_identity(&nm);
+    let changed: Vec<_> = deps_before
+        .iter()
+        .zip(&deps_after)
+        .filter(|(a, b)| a != b)
+        .map(|(a, _)| &a.0)
+        .take(5)
+        .collect();
+    assert!(
+        deps_before.len() == deps_after.len() && changed.is_empty(),
+        "base verification touched node_modules: {changed:?}"
+    );
+    // A backstop only: copying 6,000 entries on top of the run would blow well past this.
+    assert!(
+        elapsed < Duration::from_secs(60),
+        "in-place base verification with 6,000-entry node_modules took {elapsed:?}"
     );
     assert_eq!(
         std::fs::read_to_string(repo.join("src/ics.js")).unwrap(),
