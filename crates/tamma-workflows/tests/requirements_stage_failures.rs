@@ -265,3 +265,142 @@ fn replies_sent_back_for_revision_are_not_failed_stages() {
     let req = req_row(&wf, &work);
     assert_ne!(req["stage"], "assess", "{req}");
 }
+
+/// A work run with a kicker that only records what it was asked to drive.
+fn open_recording(h: &Harness, script: &Arc<Script>) -> (Workflows, Arc<Mutex<Vec<String>>>) {
+    let wf = open(h, script);
+    let kicked = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+        let kicked = kicked.clone();
+        wf.set_kicker(Arc::new(move |id: String| kicked.lock().unwrap().push(id)));
+    }
+    (wf, kicked)
+}
+
+fn paused_notes(h: &Harness) -> usize {
+    chat_notes(h)
+        .iter()
+        .filter(|(k, _)| k == "run.paused")
+        .count()
+}
+
+/// Review of #897 (round 2): while the step is paused, nothing but the delay or the person's
+/// own Continue drives it again: not a drive of the work run (a restart's recovery, the
+/// Orchestrator's resume) and not a drive of the requirements run itself.
+#[test]
+fn a_paused_step_waits_out_its_delay_unless_the_person_continues() {
+    let h = Harness::new();
+    let script = Arc::new(Script::default());
+    *script.then_fail.lock().unwrap() = Some(generic_failure());
+    let (wf, kicked) = open_recording(&h, &script);
+    let work = start(&wf);
+    let req = req_of(&wf, &work);
+    wf.requirements_drive(&req).unwrap();
+    assert_eq!(turns(&script), 3);
+    kicked.lock().unwrap().clear();
+    // A drive of the work run does not re-kick the paused step.
+    let _ = wf.drive(&work);
+    assert!(!kicked.lock().unwrap().contains(&req));
+    // A drive of the requirements run (its rerun flag, a recovery) runs nothing.
+    wf.requirements_drive(&req).unwrap();
+    assert_eq!(turns(&script), 3, "the pause holds");
+    // A reopened runtime (a restart) keeps the pause.
+    let reopened = open(&h, &script);
+    reopened.requirements_drive(&req).unwrap();
+    assert_eq!(turns(&script), 3, "the pause holds across a restart");
+    // The person's own Continue lifts it at once.
+    wf.person_resumed(&work).unwrap();
+    assert!(kicked.lock().unwrap().contains(&req));
+    wf.requirements_drive(&req).unwrap();
+    assert_eq!(turns(&script), 6);
+}
+
+/// Replies that are never usable reach their own cap (8 in a row) and pause the same way.
+#[test]
+fn replies_never_usable_reach_their_cap_and_pause() {
+    let h = Harness::new();
+    let script = Arc::new(Script::default());
+    for _ in 0..20 {
+        script
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Reply::Text("Here is my assessment in prose.".into()));
+    }
+    let (wf, _) = open_recording(&h, &script);
+    let work = start(&wf);
+    let req = req_of(&wf, &work);
+    wf.requirements_drive(&req).unwrap();
+    assert_eq!(turns(&script), 8, "the eighth unusable reply pauses");
+    assert_eq!(paused_notes(&h), 1);
+    assert_eq!(status(&wf, &work)["status"], "waiting");
+}
+
+/// Failed stages and replies sent back for revision in turn are one streak: the failures in it
+/// still pause after three.
+#[test]
+fn alternating_failures_and_revisions_still_pause() {
+    let h = Harness::new();
+    let script = Arc::new(Script::default());
+    for i in 0..20 {
+        script.replies.lock().unwrap().push_back(if i % 2 == 0 {
+            Reply::Fail(generic_failure())
+        } else {
+            Reply::Text("Not JSON.".into())
+        });
+    }
+    let (wf, _) = open_recording(&h, &script);
+    let work = start(&wf);
+    let req = req_of(&wf, &work);
+    wf.requirements_drive(&req).unwrap();
+    assert_eq!(
+        turns(&script),
+        5,
+        "failed, revised, failed, revised, failed: paused"
+    );
+    assert_eq!(paused_notes(&h), 1);
+}
+
+/// A step that fails every time it is tried again stops the run after three pauses, and says
+/// why in the chat; nothing tries it again by itself after that.
+#[test]
+fn a_step_that_keeps_failing_stops_the_run_after_three_pauses() {
+    let h = Harness::new();
+    let script = Arc::new(Script::default());
+    *script.then_fail.lock().unwrap() = Some(generic_failure());
+    let (wf, _) = open_recording(&h, &script);
+    let work = start(&wf);
+    let req = req_of(&wf, &work);
+    wf.requirements_drive(&req).unwrap();
+    for pause in 1..=3 {
+        assert_eq!(turns(&script), 3 * pause, "pause {pause}");
+        assert_eq!(paused_notes(&h), pause);
+        h.clock.advance(6 * 60_000);
+        assert_eq!(
+            wf.backoff_tick().unwrap(),
+            vec![work.clone()],
+            "pause {pause}"
+        );
+        let _ = wf.drive(&work);
+        wf.requirements_drive(&req).unwrap();
+    }
+    assert_eq!(turns(&script), 12);
+    assert_eq!(paused_notes(&h), 3, "no fourth pause");
+    let notes = chat_notes(&h);
+    assert!(
+        notes
+            .iter()
+            .any(|(k, t)| k == "run.stopped" && t.contains("paused it 3 times")),
+        "{notes:?}"
+    );
+    let run = status(&wf, &work);
+    assert!(
+        !matches!(run["status"].as_str(), Some("running" | "waiting")),
+        "{run}"
+    );
+    // Nothing tries it again by itself.
+    h.clock.advance(60 * 60_000);
+    assert!(wf.backoff_tick().unwrap().is_empty());
+    wf.requirements_drive(&req).unwrap();
+    assert_eq!(turns(&script), 12);
+}

@@ -121,11 +121,12 @@ fn with_no_reviewer_left_the_review_fails_saying_so() {
         error
             .message
             .starts_with("No reviewer is left to take the review"),
-        "{error:?}"
+        "reason {:?}",
+        error.reason
     );
     assert!(error.message.contains(&format!("codex: {UNAVAILABLE}")));
     assert!(error.message.contains(&format!("claude: {UNAVAILABLE}")));
-    assert!(!error.retryable, "{error:?}");
+    assert!(!error.retryable, "reason {:?}", error.reason);
 }
 
 #[test]
@@ -141,8 +142,9 @@ fn a_request_refused_as_invalid_fails_at_once_without_trying_another_reviewer() 
     assert_eq!(
         error.reason.as_deref(),
         Some("invalid_request"),
-        "{error:?}"
+        "reason {:?}",
+        error.reason
     );
-    assert!(!error.retryable, "{error:?}");
+    assert!(!error.retryable, "reason {:?}", error.reason);
     assert_eq!(factory.account("claude").counters().turns, 0);
 }

@@ -721,8 +721,9 @@ pub fn classify_text(text: &str) -> ProviderError {
 }
 
 /// Lines another tool printed through the CLI's stderr ("gh: not logged in", "fatal:
-/// Authentication failed", "npm ERR! E401"): their sign-in or billing words are that tool's,
-/// never the account's.
+/// Authentication failed", "npm ERR! E401") or a test run's output ("FAILED test_login.py:
+/// expected 401", "Request failed with status code 401"): their sign-in or billing words are
+/// that tool's or that test's, never the account's.
 fn other_tool_line(line: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "gh:",
@@ -751,34 +752,43 @@ fn other_tool_line(line: &str) -> bool {
         "netlify",
         "+ ",
         "$ ",
+        "failed ",
+        "passed ",
+        "error ",
+        "fail ",
+        "pass ",
+        "assertionerror",
+        "assert ",
+        "expected",
+        "received",
+        "at ",
+        ">",
+    ];
+    const TEST_WORDS: &[&str] = &[
+        "::test",
+        ".test.",
+        ".spec.",
+        "_test.",
+        "test_",
+        "assert",
+        " expected ",
+        "- expected",
+        "request failed with status code",
+        "returned 401",
+        "returned 403",
+        "status_code",
+        "statuscode",
+        "traceback",
+        "panicked at",
     ];
     let l = line.trim_start().to_ascii_lowercase();
-    PREFIXES.iter().any(|p| l.starts_with(p))
+    PREFIXES.iter().any(|p| l.starts_with(p)) || TEST_WORDS.iter().any(|w| l.contains(w))
 }
 
-/// The CLI's own words for a billing or sign-in refusal, which no other tool prints. On bare
-/// stderr only these count ([`classify_stderr`]).
-fn cli_refusal_phrase(lc: &str) -> bool {
-    static OWN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    OWN.get_or_init(|| {
-        regex::Regex::new(concat!(
-            r"can(?:'|\x{2019}|no)?t use your claude subscription|\brun /login\b",
-            r"|\boauth token has expired\b|\brefresh token was already used\b",
-            r"|\brefresh_token_reused\b|\btoken has been invalidated\b",
-            r"|\bmissing bearer (?:or basic )?authentication\b",
-            r"|\bdeactivated_workspace\b|\boauth_not_allowed_for_organization\b",
-            r"|\bto use codex with your chatgpt plan\b|\bproviderautherror\b",
-            r"|\bnot eligible for gemini code assist\b",
-        ))
-        .expect("valid pattern")
-    })
-    .is_match(lc)
-}
-
-/// [`classify_text`] for a CLI's bare stderr, which also carries what its tools printed.
-/// Lines from other tools are left out ([`other_tool_line`]), and a billing or sign-in
-/// refusal counts only in the CLI's own words ([`cli_refusal_phrase`]): "payment declined"
-/// from a test run or "not logged in" from `gh` never sets the account aside.
+/// [`classify_text`] for a CLI's bare stderr, which also carries what its tools and test runs
+/// printed. Lines from those are left out ([`other_tool_line`]); what is left is read for the
+/// account's own refusal ([`account_refusal`]). A sign-in failure counts only in the CLI's own
+/// sign-in words (that same pattern set): a bare "401" or "login" never signs the account out.
 pub fn classify_stderr(stderr: &str) -> ProviderError {
     let own: Vec<&str> = stderr
         .lines()
@@ -788,14 +798,16 @@ pub fn classify_stderr(stderr: &str) -> ProviderError {
         return ProviderError::new(ErrorKind::Unknown, stderr);
     }
     let own = own.join("\n");
-    if !tamma_core::disk_full::mentions_no_space(&own)
-        && cli_refusal_phrase(&own.to_ascii_lowercase())
-    {
+    if !tamma_core::disk_full::mentions_no_space(&own) {
         if let Some(code) = account_refusal(&own) {
             return ProviderError::refused(code, stderr);
         }
     }
     let mut e = classify_plain(&own);
+    if e.kind == ErrorKind::AuthExpired {
+        // Not the CLI's own sign-in words (those are refusals above): a tool's 401 or login.
+        e.kind = ErrorKind::Unknown;
+    }
     e.message = stderr.to_owned();
     e
 }
@@ -2925,6 +2937,61 @@ mod r9_account_refusals {
                 assert_eq!(e.code, Some(code), "{text}");
                 assert_eq!(e.kind, ErrorKind::AuthExpired, "{text}");
             }
+        }
+    }
+
+    /// Review of #897 (round 2): every CLI's own refusal is read on bare stderr too, with
+    /// the right class.
+    #[test]
+    fn r9_refusals_on_stderr_keep_their_class() {
+        for (text, code) in [
+            (
+                "This organization has been disabled.",
+                ReasonCode::SubscriptionUnusable,
+            ),
+            (
+                "Your refresh token was revoked. Please log out and sign in again.",
+                ReasonCode::SignInExpired,
+            ),
+            (
+                "Your ChatGPT subscription has expired.",
+                ReasonCode::SubscriptionUnusable,
+            ),
+            (
+                "Your Google AI subscription was cancelled.",
+                ReasonCode::SubscriptionUnusable,
+            ),
+            (
+                "Your membership has expired. Renew to continue.",
+                ReasonCode::SubscriptionUnusable,
+            ),
+            ("Payment was declined.", ReasonCode::BillingPastDue),
+            (
+                "Your subscription is inactive.",
+                ReasonCode::SubscriptionUnusable,
+            ),
+        ] {
+            let e = classify_stderr(text);
+            assert_eq!(e.code, Some(code), "{text}");
+            assert_eq!(e.kind, ProviderError::refused(code, "").kind, "{text}");
+        }
+    }
+
+    /// Review of #897 (round 2): a test run's or an HTTP client's 401 or "login" is not the
+    /// account signed out; only the CLI's own sign-in words are.
+    #[test]
+    fn r9_tool_401s_and_login_words_on_stderr_do_not_sign_the_account_out() {
+        for text in [
+            "FAILED tests/test_login.py::test_x - expected 401",
+            "Error: Request failed with status code 401",
+            "AssertionError: assert response.status_code == 401",
+            "  login page rendered in 120ms",
+            "Unauthorized: GET /api/admin returned 401",
+        ] {
+            let e = classify_stderr(text);
+            assert_eq!(e.code, None, "{text}");
+            assert_ne!(e.kind, ErrorKind::AuthExpired, "{text}");
+            assert_ne!(e.kind, ErrorKind::CannotRun, "{text}");
         }
     }
 

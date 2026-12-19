@@ -107,6 +107,10 @@ impl PortError {
     }
 }
 
+/// Stable code: a requirements step kept failing after Tamma paused it several times, so the
+/// run stopped; only the person's Continue tries it again.
+pub const REQUIREMENTS_STALLED: &str = "requirements.stage_stalled";
+
 /// Stable code: no account can run a step (none set up, signed in or able to run).
 pub const NO_ACCOUNT: &str = "provider_turn.no_ready_provider";
 

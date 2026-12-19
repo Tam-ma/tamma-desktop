@@ -4967,8 +4967,14 @@ impl Workflows {
             }
             if let Some(rid) = wf.params["requirements"]["run_id"].as_str() {
                 if let Ok(req) = self.read(|c| crate::requirements::store::load(c, rid)) {
+                    // A step paused after repeated failures waits out its delay (or the
+                    // person's Continue): this drive (a recovery, a resume) never runs it early.
+                    let paused = self
+                        .read(|c| crate::requirements::store::trouble(c, rid))
+                        .is_ok_and(|t| t.paused_at(self.now_ms()));
                     if req.status == crate::requirements::store::status::ACTIVE
                         && req.last_error.is_some()
+                        && !paused
                     {
                         self.kick_requirements(rid);
                     }

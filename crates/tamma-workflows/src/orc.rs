@@ -659,6 +659,9 @@ pub(crate) fn run_failed(
         format!(
             "No account can run the {stage} step. Tamma stopped the run. Sign in to an account in Settings → AI accounts, then press Continue."
         )
+    } else if failure.code == Some(crate::ports::REQUIREMENTS_STALLED) {
+        // Its message already says why and how to go on.
+        failure.message.to_owned()
     } else if failure.code == Some(crate::ports::WEAKER_MODEL_ONLY) {
         format!(
             "Only a much weaker model is left for the {stage} step, so Tamma stopped the run instead of handing it over. Wait for a stronger account's limits to reset or sign in to another account, then press Continue. To use the weaker model anyway, rank it for this work by name in Settings → AI accounts → Roles."

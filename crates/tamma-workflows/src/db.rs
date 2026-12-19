@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 18;
+pub const SCHEMA_VERSION: i64 = 19;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -720,6 +720,25 @@ fn migrate_18(tx: &rusqlite::Transaction<'_>, now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Schema 19: a requirements run's trouble with its current step, kept across restarts and
+/// resumes ([`crate::requirements::store::StageTrouble`]): replies in a row that did not
+/// succeed, the failed ones among them, pauses in a row, and until when it is paused.
+fn migrate_19(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    for (column, kind) in [
+        ("trouble_in_a_row", "INTEGER NOT NULL DEFAULT 0"),
+        ("failed_in_a_row", "INTEGER NOT NULL DEFAULT 0"),
+        ("pauses_in_a_row", "INTEGER NOT NULL DEFAULT 0"),
+        ("paused_until_ms", "INTEGER"),
+    ] {
+        if !has_column(tx, "requirements_runs", column)? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE requirements_runs ADD COLUMN {column} {kind}"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
@@ -739,6 +758,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (16, migrate_16),
     (17, migrate_17),
     (18, migrate_18),
+    (19, migrate_19),
 ];
 
 /// Opens (creating if needed) and migrates the database.

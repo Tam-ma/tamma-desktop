@@ -350,15 +350,25 @@ impl StoreExecutor {
                         .ok_or_else(|| failed("object expected".into()))?;
                     obj.insert("command_id".into(), json!(c.command_id));
                 }
-                if method == "workflow.resume" {
-                    super::workflows::lift_billing_refusals(&state);
+                let wf = state.workflows.as_ref().ok_or_else(unavailable)?;
+                let mut out = if method == "workflow.resume" {
+                    // A remote Continue is the person's own (this path is the paired
+                    // Desktop's): what held the run goes only once the resume worked.
+                    let id = p["workflow_id"].as_str().map(str::to_owned);
+                    super::workflows::resume_then_lift(
+                        false,
+                        || super::workflows::call(wf, principal, method, p),
+                        || {
+                            super::workflows::lift_after_person_resume(
+                                wf,
+                                state.providers.as_deref(),
+                                id.as_deref(),
+                            )
+                        },
+                    )
+                } else {
+                    super::workflows::call(wf, principal, method, p)
                 }
-                let mut out = super::workflows::call(
-                    state.workflows.as_ref().ok_or_else(unavailable)?,
-                    principal,
-                    method,
-                    p,
-                )
                 .map_err(|e| failed(e.message))?;
                 match method {
                     "task.inbox" | "task.respond" => without_local_task_details(&mut out),

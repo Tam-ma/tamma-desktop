@@ -11617,7 +11617,9 @@ impl ProviderHub {
             );
         }
         drop(inner);
-        self.emit(events);
+        if !events.is_empty() {
+            self.emit(events);
+        }
         refused
             .into_iter()
             .map(|i| i.instance_id.to_string())

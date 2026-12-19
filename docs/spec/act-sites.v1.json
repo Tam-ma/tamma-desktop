@@ -6404,6 +6404,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/db.rs",
+      "function": "migrate_19",
+      "kind": "durable_state",
+      "site": "tx.execute_batch(&format!("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
       "function": "migrate_2",
       "kind": "durable_state",
       "site": "tx.execute_batch(&format!("
@@ -8524,6 +8532,14 @@
       "events": [],
       "file": "crates/tamma-workflows/src/requirements/store.rs",
       "function": "save_data",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/requirements/store.rs",
+      "function": "set_trouble",
       "kind": "durable_state",
       "site": "conn.execute("
     },
