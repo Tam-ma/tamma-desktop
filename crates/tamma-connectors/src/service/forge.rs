@@ -104,6 +104,7 @@ pub(crate) fn load_pr(
                     mergeable: r.get(9)?,
                     url: r.get(10)?,
                     updated_at: r.get(11)?,
+                    author: None,
                 },
                 r.get(12)?,
             ))
@@ -139,6 +140,7 @@ fn load_prs_for_head(
             mergeable: r.get(9)?,
             url: r.get(10)?,
             updated_at: r.get(11)?,
+            author: None,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -366,21 +368,19 @@ fn validate_line(field: &str, line: &str) -> Result<()> {
     Ok(())
 }
 
-/// `body` with the one line equal to `from` (ignoring a trailing `\r`) replaced by `to`.
-/// `None` when no line equals it; an error when more than one does.
+/// `body` with the one line equal to `from` (its line ending, `\r` included, apart and kept)
+/// replaced by `to`. `None` when no line equals it; an error when more than one does.
 fn replace_whole_line(body: &str, from: &str, to: &str) -> Result<Option<String>> {
     let mut out = String::with_capacity(body.len() + to.len());
     let mut hits = 0;
     for seg in body.split_inclusive('\n') {
-        let eol = if seg.ends_with("\r\n") {
-            "\r\n"
-        } else if seg.ends_with('\n') {
-            "\n"
-        } else {
-            ""
-        };
+        // Only the last segment can end without `\n`, and then perhaps with a lone `\r`.
+        let eol = ["\r\n", "\n", "\r"]
+            .into_iter()
+            .find(|e| seg.ends_with(e))
+            .unwrap_or("");
         let content = &seg[..seg.len() - eol.len()];
-        if content.strip_suffix('\r').unwrap_or(content) == from {
+        if content == from {
             hits += 1;
             out.push_str(to);
             out.push_str(eol);
@@ -867,24 +867,46 @@ impl Connectors {
     }
 
     /// Whether this computer's connector opened pull request `number` of `repo` with
-    /// `account_id`: a `forge.pr.create` it recorded (its receipt names the pull request).
+    /// `account_id`: a `forge.pr.create` it recorded that created the pull request (see
+    /// [`Self::own_pr_branches`]).
     pub fn pr_created_here(&self, account_id: &str, repo: &str, number: u64) -> Result<bool> {
+        Ok(self.own_pr_branches(account_id, repo, number)?.is_some())
+    }
+
+    /// The `(head, base)` branches pull request `number` of `repo` was opened with, when this
+    /// computer's connector opened it with `account_id`: a `forge.pr.create` receipt that
+    /// names the pull request and did not adopt it. A pull request found already open on the
+    /// branches (`reconciled`) may be someone else's, so it does not count, nor does a
+    /// create whose reply was lost and was later settled by finding the pull request.
+    fn own_pr_branches(
+        &self,
+        account_id: &str,
+        repo: &str,
+        number: u64,
+    ) -> Result<Option<(String, String)>> {
         let prefix = format!("pr:{account_id}:{repo}:");
         self.read(|c| {
-            let mut stmt = c.prepare(
+            let mut stmt = c.prepare_cached(
                 "SELECT m.target, r.response FROM receipts r
                  JOIN outbox_mutations m ON m.scope = r.scope AND m.command_id = r.command_id
-                 WHERE r.scope = 'forge.pr.create' AND m.account_id = ?1",
+                 WHERE r.scope = 'forge.pr.create' AND m.account_id = ?1
+                   AND substr(m.target, 1, length(?2)) = ?2",
             )?;
             let rows = stmt
-                .query_map(params![account_id], |r| {
+                .query_map(params![account_id, prefix], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            Ok(rows.into_iter().any(|(target, response)| {
-                target.starts_with(&prefix)
-                    && serde_json::from_str::<Value>(&response)
-                        .is_ok_and(|v| v["pr"]["number"].as_u64() == Some(number))
+            Ok(rows.into_iter().find_map(|(target, response)| {
+                let v = serde_json::from_str::<Value>(&response).ok()?;
+                if v["pr"]["number"].as_u64() != Some(number)
+                    || v["reconciled"].as_bool() != Some(false)
+                {
+                    return None;
+                }
+                // `pr:{account}:{repo}:{head}:{base}`; a branch name has no `:`.
+                let (head, base) = target.get(prefix.len()..)?.split_once(':')?;
+                Some((head.to_owned(), base.to_owned()))
             }))
         })
     }
@@ -923,12 +945,15 @@ impl Connectors {
         let account = self.resolve(&p.sel, "forge")?;
         let forge = forge_of(&account)?;
         account.require_writable("pull_requests")?;
-        if !self.pr_created_here(&account.account_id, &p.repo, p.number)? {
-            return Err(ConnectorError::conflict(
+        let not_own = || {
+            ConnectorError::conflict(
                 codes::NOT_OWN_PR,
                 "Tamma did not open this pull request; its description is not Tamma's to edit",
-            ));
-        }
+            )
+        };
+        let (head, base) = self
+            .own_pr_branches(&account.account_id, &p.repo, p.number)?
+            .ok_or_else(not_own)?;
         let target = format!("pr:{}:{}:{}", account.account_id, p.repo, p.number);
         let account_id = account.account_id.clone();
         let (repo, number) = (p.repo.clone(), p.number);
@@ -947,6 +972,15 @@ impl Connectors {
             || {
                 let read = || self.with_api(&account, None, |api| forge.get_pr(api, &repo, number));
                 let pr = read()?;
+                // The number alone is not enough: the live pull request must still be the
+                // one Tamma opened, on the same branches and by the bound account.
+                let by_account = pr
+                    .author
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&account.principal_login));
+                if !by_account || pr.head_ref != head || pr.base_ref != base {
+                    return Err(not_own());
+                }
                 let Some(body) = replace_whole_line(&pr.body, &p.replace.from, &p.replace.to)?
                 else {
                     let response = json!({"pr": pr_json(&pr), "changed": false});
@@ -1029,6 +1063,9 @@ impl Connectors {
                     }
                 }
                 let mut labels = had;
+                // Once something was written, a refused step leaves the swap half done (both
+                // labels on): that is retried, and the next pass finishes it.
+                let mut wrote = false;
                 if !to_add.is_empty() {
                     labels = api(&|a| forge.add_pr_labels(a, &repo, number, &to_add))?;
                     if !to_add.iter().all(|l| on(&labels, l)) {
@@ -1038,9 +1075,19 @@ impl Connectors {
                             "the provider did not report the label as added",
                         ));
                     }
+                    wrote = true;
                 }
                 for l in to_remove {
-                    labels = api(&|a| forge.remove_pr_label(a, &repo, number, l))?;
+                    labels =
+                        match api(&|a| forge.remove_pr_label(a, &repo, number, l)) {
+                            Ok(labels) => labels,
+                            Err(_) if wrote => return Err(ConnectorError::coded(
+                                tamma_core::ErrorCode::Internal,
+                                codes::UNCERTAIN,
+                                "a label was changed but another could not be removed; try again",
+                            )),
+                            Err(e) => return Err(e),
+                        };
                     if on(&labels, l) {
                         return Err(ConnectorError::coded(
                             tamma_core::ErrorCode::Internal,
@@ -1048,6 +1095,7 @@ impl Connectors {
                             "the provider did not report the label as removed",
                         ));
                     }
+                    wrote = true;
                 }
                 let response = json!({"labels": labels, "changed": true});
                 let commit: Commit = Box::new(|_| Ok(()));

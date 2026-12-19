@@ -158,6 +158,8 @@ impl Forge for WorkflowForge {
         Ok(json!({"mode": "github", "changed": out["changed"].as_bool().unwrap_or(true)}))
     }
 
+    /// From the connector's create receipts only (a pull request it only adopted does not
+    /// count); at edit time the connector also checks the live author and branches.
     fn pr_opened_by_tamma(&self, req: &StaleEditRequest) -> Result<bool, PortError> {
         let (svc, slug, account, number) = self.stale_target(req)?;
         svc.pr_created_here(&account, &slug, number)

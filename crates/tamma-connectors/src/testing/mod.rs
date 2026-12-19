@@ -243,6 +243,18 @@ impl FakeProviders {
         self.lock().gh.edit_pr_after_reads(repo, number, reads);
     }
 
+    /// Gives pull request `number` (added when missing, with an empty description) other
+    /// branches and another author: someone's pull request on Tamma's branch, or one with the
+    /// same number in a recreated repository.
+    pub fn gh_replace_pr(&self, repo: &str, number: u64, head: &str, base: &str, author: &str) {
+        self.lock().gh.replace_pr(repo, number, head, base, author);
+    }
+
+    /// The next removal of `label` from pull request `number` is refused (`422`).
+    pub fn gh_refuse_label_removal(&self, repo: &str, number: u64, label: &str) {
+        self.lock().gh.refuse_label_removal(repo, number, label);
+    }
+
     /// A snapshot of one pull request.
     pub fn gh_pr(&self, repo: &str, number: u64) -> Option<GhPr> {
         self.lock().gh.pr(repo, number)

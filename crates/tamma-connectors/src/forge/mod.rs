@@ -37,6 +37,9 @@ pub struct PullRequest {
     pub mergeable: String,
     pub url: String,
     pub updated_at: String,
+    /// The login that opened it, when the forge's reply names it (GitHub only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,6 +386,7 @@ mod tests {
             mergeable: "clean".into(),
             url: String::new(),
             updated_at: String::new(),
+            author: None,
         }
     }
 

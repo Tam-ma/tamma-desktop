@@ -28,6 +28,10 @@ pub struct GhPr {
     pub patches: u32,
     /// Someone else edits the description once this many more reads have been served.
     pub edited_after_reads: Option<u32>,
+    /// The login that opened it.
+    pub author: String,
+    /// Taking this label off is refused (`422`) once.
+    pub label_removal_refused: Option<String>,
 }
 
 /// A fake check run (a GitHub Actions job when `actions`).
@@ -99,6 +103,7 @@ fn pr_json(repo: &str, p: &GhPr) -> Value {
         "mergeable": true, "mergeable_state": "clean",
         "head": {"ref": p.head_ref, "sha": p.head_sha},
         "base": {"ref": p.base_ref},
+        "user": {"login": p.author},
         "html_url": format!("https://github.com/{repo}/pull/{}", p.number),
         "updated_at": p.updated_at,
         "labels": p.labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
@@ -223,6 +228,8 @@ impl GitHub {
                 labels: Vec::new(),
                 patches: 0,
                 edited_after_reads: None,
+                author: "someone-else".into(),
+                label_removal_refused: None,
             });
         body.clone_into(&mut p.body);
         p.labels = labels.iter().map(|l| (*l).to_owned()).collect();
@@ -235,6 +242,38 @@ impl GitHub {
             .and_then(|r| r.prs.get_mut(&number))
         {
             p.edited_after_reads = Some(reads);
+        }
+    }
+
+    /// Gives pull request `number` (added when missing) other branches and another author,
+    /// as a pull request with the same number in a recreated repository would have.
+    pub(super) fn replace_pr(
+        &mut self,
+        repo: &str,
+        number: u64,
+        head: &str,
+        base: &str,
+        author: &str,
+    ) {
+        self.set_pr_text(repo, number, "", &[]);
+        if let Some(p) = self
+            .repos
+            .get_mut(repo)
+            .and_then(|r| r.prs.get_mut(&number))
+        {
+            head.clone_into(&mut p.head_ref);
+            base.clone_into(&mut p.base_ref);
+            author.clone_into(&mut p.author);
+        }
+    }
+
+    pub(super) fn refuse_label_removal(&mut self, repo: &str, number: u64, label: &str) {
+        if let Some(p) = self
+            .repos
+            .get_mut(repo)
+            .and_then(|r| r.prs.get_mut(&number))
+        {
+            p.label_removal_refused = Some(label.to_owned());
         }
     }
 
@@ -454,6 +493,8 @@ pub(super) fn handle_rest(
                 labels: Vec::new(),
                 patches: 0,
                 edited_after_reads: None,
+                author: user.login.clone(),
+                label_removal_refused: None,
             };
             let v = pr_json(&repo, &pr);
             r.prs.insert(number, pr);
@@ -643,6 +684,13 @@ pub(super) fn handle_rest(
             };
             let labels = match (r.prs.get_mut(&n), r.issues.get_mut(&n)) {
                 (Some(p), _) => {
+                    if m == "DELETE"
+                        && matches!(rest, [name] if p.label_removal_refused.as_deref()
+                            .is_some_and(|l| l.eq_ignore_ascii_case(&percent_decode(name))))
+                    {
+                        p.label_removal_refused = None;
+                        return err_resp(422, "Validation Failed");
+                    }
                     p.patches += 1;
                     &mut p.labels
                 }
