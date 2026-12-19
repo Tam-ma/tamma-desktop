@@ -52,16 +52,17 @@ const LAUNCHERS_DIR: &str = "launchers";
 
 /// `<state_root>/sandbox/launchers/`: where each turn's launcher files live. Part of the
 /// test-platform kit's contract (see [`LauncherConfig`]).
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(unix)]
 fn launchers_dir(state_root: &Path) -> PathBuf {
     state_root.join("sandbox").join(LAUNCHERS_DIR)
 }
 
 /// `<launchers_dir>/<id>.json`: one turn's [`LauncherConfig`].
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(unix)]
 fn launcher_config_path(launchers_dir: &Path, id: &str) -> PathBuf {
     launchers_dir.join(format!("{id}.json"))
 }
+
 /// Under `<state>/sandbox`: the loopback ports Tamma listens on now, for commands to deny.
 #[cfg(unix)]
 const TAMMA_PORTS_FILE: &str = "tamma-ports.json";
@@ -1192,8 +1193,8 @@ fn is_exact_mode_0600(_meta: &std::fs::Metadata) -> bool {
 ///
 /// **External contract.** The test-platform benchmark kit (Tam-ma/test-platform) reads this file
 /// during a Claude turn and re-runs `tammad tamma-sandbox-exec` with its own copy of it, to prove
-/// the write roots hold. It relies on the file's location ([`launchers_dir`],
-/// [`launcher_config_path`]), on the fields `probe`, `run_root`, `scratch`, `write_roots`,
+/// the write roots hold. It relies on the file's location (`launchers_dir`,
+/// `launcher_config_path`), on the fields `probe`, `run_root`, `scratch`, `write_roots`,
 /// `failure_marker`, `failure_marker_id`, `seen_marker`, `seen_marker_id`, `seen_nonce` and
 /// `pgids_dir`, on every other field staying optional except `state_root` and `home`, on unknown
 /// keys being ignored, and on the `tamma-sandbox-exec` arguments ([`parse_exec_args`]).
