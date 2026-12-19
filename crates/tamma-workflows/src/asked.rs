@@ -5048,7 +5048,10 @@ mod tests {
             ("Assert `=B2*C2` exactly. Run with --timeout 5.", false),
             // Metric units.
             ("Assert `=B2*C2` exactly. Values are in \u{3bc}m.", false),
-            ("Assert `=B2*C2` exactly. The resistor is 10k\u{3a9}.", false),
+            (
+                "Assert `=B2*C2` exactly. The resistor is 10k\u{3a9}.",
+                false,
+            ),
             // Punctuation after "in case" and the neighboring noun controls.
             (
                 "Assert `=B2*C2` exactly. The test case is 1.5 and 2.5.",
@@ -5105,7 +5108,10 @@ mod tests {
             "TC-5 covers the case where the euro amount is negative.",
             "In that case TC-5 shows the → arrow.",
         ] {
-            assert!(exact_changes(&given, ordinary, true).is_empty(), "{ordinary}");
+            assert!(
+                exact_changes(&given, ordinary, true).is_empty(),
+                "{ordinary}"
+            );
         }
         let formula = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
         assert!(exact_changes(&formula, "All test cases pass with `=B2*C2`.", true).is_empty());
