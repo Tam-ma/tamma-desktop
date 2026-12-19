@@ -781,7 +781,7 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   const runningRun = runs.find((r) => r.status === "running" || coding(r));
   const waitingSub = activeSubs.some((s) => s.status === "waiting");
 
-  if (waitingRun || proj.pendingDecisions > 0 || waitingSub) {
+  if (proj.pendingQuestion || waitingRun || proj.pendingDecisions > 0 || waitingSub) {
     proj.status = "waiting_decision";
   } else if (runningRun || activeSubs.some((s) => s.status === "running")) {
     proj.status = "running";
@@ -800,6 +800,16 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   } else if (!activeRun && runs.length > 0 && activeSubs.length === 0) {
     proj.currentTask = "";
   }
+}
+
+/** A card and a chat question can outlast each other. Recheck the project when its card count changes. */
+export function syncProjectDecisions(state: DaemonState, projectId: string): void {
+  const project = state.projects.find((p) => p.id === projectId);
+  if (!project) return;
+  const count = state.decisions.filter((d) => d.projectId === projectId && d.status === "pending").length;
+  if (project.pendingDecisions === count) return;
+  project.pendingDecisions = count;
+  syncProjectWorkflowStatus(state, projectId);
 }
 
 const RUN_ORIGINS: readonly RunOrigin[] = ["schedule", "project_added", "project_opened", "agent", "orchestrator", "direct"];
@@ -1446,23 +1456,37 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     }
     case "ORC.MESSAGE.SUBMITTED":
     case "ORC.MESSAGE.APPENDED": {
-      const projectId = str(p, "projectId");
+      const projectId = p["projectId"];
+      if (typeof projectId !== "string") return;
       const orc = ev.type === "ORC.MESSAGE.APPENDED";
       const id = (!orc && str(p, "commandId")) || ev.event_id;
+      const timestamp = at(ev);
+      const submittedText = str(p, "text");
+      // Mirror open_questions in crates/tamma-cli/src/chat.rs. Each project keeps its
+      // latest chat.ask until a later submission, even when either event omits text.
+      if (ev.type === "ORC.MESSAGE.SUBMITTED") {
+        const project = state.projects.find((proj) => proj.id === projectId);
+        if (project?.pendingQuestion) {
+          delete project.pendingQuestion;
+          syncProjectWorkflowStatus(state, projectId);
+        }
+      } else if (p["asks"] === true) {
+        ensureProject(state, projectId).pendingQuestion = { id, text: submittedText ?? "", at: timestamp };
+        syncProjectWorkflowStatus(state, projectId);
+      }
       // A message to a thread gathering requirements may omit its text in events; when present
       // render the typed text, otherwise preserve any local echo for the same commandId before
       // falling back to the placeholder.
       const answered = ev.type === "ORC.MESSAGE.SUBMITTED" && str(p, "requirementsRunId") !== null;
-      const submittedText = str(p, "text");
-      const existing = projectId ? state.threads[projectId]?.find((row) => row.id === id) : undefined;
+      const existing = state.threads[projectId]?.find((row) => row.id === id);
       const existingText = existing?.kind === "message" && existing.text.trim() ? existing.text : null;
       const text = submittedText?.trim()
         ? submittedText
         : answered
           ? (existingText ?? i18n.t("requirements.thread.sentAnswer"))
           : null;
-      if (projectId && answered) effects.push({ type: "requirements.refresh", projectId });
-      if (!projectId || !text) return;
+      if (answered) effects.push({ type: "requirements.refresh", projectId });
+      if (!text) return;
       // A provider notice from the Orchestrator reads in the person's language.
       const health = orc ? providerHealthText(p["providerHealth"]) : null;
       // A Tamma AI run paused on a question: the thread answers it under this note.
@@ -1477,7 +1501,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),
         ...(orc && p["kind"] === "run.fixing" && !health ? { repairNotice: true } : {}),
         text: health ?? text,
-        at: at(ev),
+        at: timestamp,
         streaming: false,
       });
       return;
@@ -1937,9 +1961,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       };
       if (existing) Object.assign(existing, d);
       else state.decisions.push(d);
-      const proj = ensureProject(state, projectId);
-      proj.pendingDecisions = state.decisions.filter((x) => x.projectId === projectId && x.status === "pending").length;
       pushThread(state, projectId, { kind: "decision", id: `dc-${id}`, decisionId: id, title: normalizedTitle, severity: d.severity, at: d.at });
+      syncProjectDecisions(state, projectId);
       if (d.status === "pending") effects.push({ type: "attention", tab: "lawh" });
       return;
     }
@@ -1949,8 +1972,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!d || !optionId || !d.options.some((o) => o.id === optionId)) return;
       d.lockedOption = optionId;
       d.status = "decided";
-      const proj = state.projects.find((x) => x.id === d.projectId);
-      if (proj) proj.pendingDecisions = state.decisions.filter((x) => x.projectId === proj.id && x.status === "pending").length;
+      syncProjectDecisions(state, d.projectId);
       return;
     }
     case "TASK.GATE.CANCELLED": {
@@ -1958,8 +1980,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!d) return;
       d.lawhStatus = "withdrawn";
       d.status = "decided";
-      const proj = state.projects.find((x) => x.id === d.projectId);
-      if (proj) proj.pendingDecisions = state.decisions.filter((x) => x.projectId === proj.id && x.status === "pending").length;
+      syncProjectDecisions(state, d.projectId);
       return;
     }
     case "READING_ROOM.DECISION.REVISED": {
@@ -1977,6 +1998,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             d.status = "pending";
             d.lockedOption = null;
           }
+          syncProjectDecisions(state, d.projectId);
         }
       }
       effects.push({ type: "lawh.refresh" });
@@ -2021,6 +2043,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         d.lockedOption = optionId;
         d.status = "decided";
         d.lawhStatus = "answered";
+        syncProjectDecisions(state, d.projectId);
       }
       return;
     }
@@ -2953,6 +2976,7 @@ export function applyStoredEvents(
   const clarificationCards = new Set<string>();
   const hookCards = new Set<string>();
   const escalationCards = new Set<string>();
+  const chatQuestions = new Set<string>();
   const eventEffects: Effect[] = suppressTransients ? [] : effects;
   for (const ev of events) {
     if (typeof ev?.seq !== "string" || typeof ev.type !== "string") continue;
@@ -2960,6 +2984,9 @@ export function applyStoredEvents(
     state.lastSeq = ev.seq;
     state.dcb.push(ev);
     projectStoredEvent(state, ev, eventEffects);
+    if (!suppressTransients && ev.type === "ORC.MESSAGE.APPENDED" && ev.payload?.["asks"] === true) {
+      chatQuestions.add(ev.event_id);
+    }
     if (ev.type === "LAWH.DECISION.PUBLISHED" && ev.payload && typeof ev.payload === "object" && (ev.payload as Payload)["taskKind"] === "test_command") {
       const id = str(ev.payload as Payload, "decisionId");
       if (id) testCommandCards.add(id);
@@ -3006,6 +3033,10 @@ export function applyStoredEvents(
       effects.push({ type: "brain.waits.refresh" });
     }
     if (!suppressTransients && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
+  }
+  // Open Lawh only for a new live question that still needs an answer after the batch.
+  if (chatQuestions.size && state.projects.some((p) => p.pendingQuestion && chatQuestions.has(p.pendingQuestion.id))) {
+    effects.push({ type: "attention", tab: "lawh" });
   }
   if (suppressTransients) {
     // Replayed history hydrates state and background fetches, never transient toast notifications.

@@ -166,12 +166,16 @@ export function waitingRows(
   rows: readonly ChatRow[],
   brainWaits: readonly BrainWait[] = [],
   now = Date.now(),
+  pendingQuestionId?: string,
 ): WaitingRow[] {
   return rows
     .flatMap((row, index) => {
-      const since = waitsSince(row, brainWaits, now);
+      const isPendingQuestion = row.kind === "message" && row.id === pendingQuestionId;
+      const baseSince = waitsSince(row, brainWaits, now);
+      const since = isPendingQuestion ? Math.max(row.at, baseSince) : baseSince;
       if (since <= -Infinity) return [];
-      const onlyWhenAtBottom = row.kind === "message" && row.brainRunId ? true : undefined;
+      const onlyWhenAtBottom =
+        !isPendingQuestion && row.kind === "message" && row.brainRunId ? true : undefined;
       return [{ id: row.id, since, index, ...(onlyWhenAtBottom ? { onlyWhenAtBottom } : {}) }];
     })
     .sort((a, b) => a.since - b.since || a.index - b.index)

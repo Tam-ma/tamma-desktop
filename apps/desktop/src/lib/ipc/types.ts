@@ -166,6 +166,12 @@ export interface Project {
   currentTask: string;
   activeSubThreads: number;
   pendingDecisions: number;
+  /** The latest unanswered chat.ask, keyed by its thread row id. */
+  pendingQuestion?: {
+    id: string;
+    text: string;
+    at: number;
+  };
   /** Manually flagged by the user; never auto-hidden. */
   completed: boolean;
 }
