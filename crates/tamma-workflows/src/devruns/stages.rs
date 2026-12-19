@@ -160,6 +160,11 @@ pub struct ScriptedDevAgent {
 
     stopping: std::sync::atomic::AtomicBool,
     released: std::sync::Condvar,
+    /// How many times the agent's observable state changed (a turn started holding, a turn
+    /// was cancelled, or [`ScriptedDevAgent::poke`]), so [`ScriptedDevAgent::wait_until`]
+    /// sleeps until the next change instead of polling.
+    activity: Mutex<u64>,
+    activity_changed: std::sync::Condvar,
     /// The tool approvals a person is asked for now (see [`DevAgent::pending_approvals`]).
     approvals: std::sync::atomic::AtomicUsize,
     /// Told the work run's id by `raise_pending_approvals`, as a real turn raising or
@@ -181,6 +186,39 @@ impl ScriptedDevAgent {
     /// Whether a held turn is waiting now.
     pub fn holding(&self) -> bool {
         lock(&self.held).1
+    }
+
+    /// Wakes every [`ScriptedDevAgent::wait_until`] to look again: for a change the agent
+    /// cannot see itself (the test's own task finished).
+    pub fn poke(&self) {
+        *lock(&self.activity) += 1;
+        self.activity_changed.notify_all();
+    }
+
+    /// Blocks until `until` holds, looking again each time the agent's state changes (a turn
+    /// starts holding, a turn is cancelled, [`ScriptedDevAgent::poke`]) and not on a clock.
+    /// `backstop` only bounds a test whose change never comes: `false` when it passed.
+    pub fn wait_until(&self, backstop: std::time::Duration, until: impl Fn(&Self) -> bool) -> bool {
+        let deadline = std::time::Instant::now() + backstop;
+        loop {
+            // The count is read before the check, so a change between the two is not missed.
+            let seen = *lock(&self.activity);
+            if until(self) {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let guard = lock(&self.activity);
+            if *guard == seen {
+                drop(
+                    self.activity_changed
+                        .wait_timeout(guard, left)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+            }
+        }
     }
 
     /// The daemon starts stopping (as `cancel_all` does for the provider turns).
@@ -296,6 +334,7 @@ impl DevAgent for ScriptedDevAgent {
 
     fn cancel_turns(&self, workflow_id: &str, kind: Kind) {
         lock(&self.cancelled).push((workflow_id.to_owned(), kind));
+        self.poke();
     }
 
     fn turn(&self, turn: &DevTurn) -> Result<DevReply, PortError> {
@@ -305,6 +344,7 @@ impl DevAgent for ScriptedDevAgent {
             if let Some(i) = held.0.iter().position(|s| *s == turn.stage) {
                 held.0.remove(i);
                 held.1 = true;
+                self.poke();
                 while !held.2 {
                     held = self
                         .released

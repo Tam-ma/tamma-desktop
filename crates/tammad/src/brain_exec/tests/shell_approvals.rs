@@ -50,68 +50,155 @@ fn step_policy(edits: bool, pin_of: Option<&Path>) -> tamma_providers::approvals
     }
 }
 
-/// The run's open gates (the cards a person would see).
-fn open_gates(wf: &Workflows, workflow_id: &str) -> usize {
-    wf.workflow_bookmarks(json!({"workflow_id": workflow_id, "open_only": true}))
-        .unwrap()["bookmarks"]
-        .as_array()
-        .map_or(0, Vec::len)
-}
-
 /// Runs `decide` while watching the run for a gate: when one opens, the person never answers
 /// (the call is cancelled, as when the turn ends). Returns what `decide` answered and whether
-/// a gate opened. A decision alone runs nothing, so it has 20 s to finish or open a gate.
+/// a gate opened. A decision alone runs nothing, so it ends at once or opens a gate.
+///
+/// The wait is on the two events themselves (the decision returning, a `TASK.GATE.OPENED`
+/// event of the run), never on a clock: how long a decision takes is up to the machine under
+/// the parallel suite, and only what it did is what a test asserts. The backstop only turns a
+/// decision that hangs into a failure that says so.
 pub(super) fn watching_gates<T: Send>(
-    wf: &Workflows,
     workflow_id: &str,
     cancel: &CancellationToken,
     decide: impl FnOnce() -> T + Send,
 ) -> (T, bool) {
-    watching_gates_for(wf, workflow_id, cancel, DECISION_DEADLINE, decide)
+    watching_gates_for(workflow_id, cancel, DECISION_BACKSTOP, decide)
 }
 
-/// [`watching_gates`] for a verify gate that also runs its checks (`npm run test`). On a fresh
-/// Windows CI runner the first `npm` start under the parallel suite took 36 s to exit (its
-/// output closed with it; later starts took under 2 s), so 20 s would fail a check that runs
-/// and passes. A check's own limit is `CHECK_TIMEOUT`; this deadline only stops a test that
-/// would otherwise wait for it.
+/// [`watching_gates`] for a verify gate that also runs its checks (`npm run test`). A check
+/// takes as long as its process takes to start and exit: on a fresh Windows CI runner under
+/// the parallel suite, a decision that ran `npm run test` took over 180 s, though the check
+/// ran and passed. A check's own limit is `CHECK_TIMEOUT` (15 min); the backstop sits below
+/// it and costs a passing test nothing, as the wait ends with the decision.
 pub(super) fn watching_gates_running_checks<T: Send>(
-    wf: &Workflows,
     workflow_id: &str,
     cancel: &CancellationToken,
     decide: impl FnOnce() -> T + Send,
 ) -> (T, bool) {
-    watching_gates_for(wf, workflow_id, cancel, CHECKS_DEADLINE, decide)
+    watching_gates_for(workflow_id, cancel, CHECKS_BACKSTOP, decide)
 }
 
-const DECISION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
-const CHECKS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
+const DECISION_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(60);
+const CHECKS_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The gates one run has opened so far, and the wake-up of whoever waits for the next one.
+#[derive(Default)]
+struct GateWatch {
+    opened: Mutex<usize>,
+    changed: std::sync::Condvar,
+}
+
+/// A lock a panicking test may have poisoned: what it guards is a count, never half-written.
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn gate_watch(workflow_id: &str) -> Arc<GateWatch> {
+    static WATCHES: OnceLock<Mutex<std::collections::HashMap<String, Arc<GateWatch>>>> =
+        OnceLock::new();
+    let mut watches = locked(WATCHES.get_or_init(Mutex::default));
+    watches.entry(workflow_id.to_owned()).or_default().clone()
+}
+
+/// The workflow runtime's event sink for a test world: each `TASK.GATE.OPENED` (a card a person
+/// would see) is counted for its run and wakes a [`watching_gates`] waiting on it. The runtime
+/// delivers an event once its row is committed, so a gate is counted only after it is open.
+pub(super) fn gate_events() -> tamma_workflows::EventSink {
+    Arc::new(|event| {
+        if event.event_type == "TASK.GATE.OPENED" {
+            if let Some(workflow_id) = event.payload["workflow_id"].as_str() {
+                let watch = gate_watch(workflow_id);
+                *locked(&watch.opened) += 1;
+                watch.changed.notify_all();
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Sets `done` and wakes the waiter however `decide` ends, a panic included.
+struct Finished<'a> {
+    watch: &'a GateWatch,
+    done: &'a std::sync::atomic::AtomicBool,
+}
+
+impl Drop for Finished<'_> {
+    fn drop(&mut self) {
+        // Set under the waiter's lock: it either sees it before it sleeps or is woken after.
+        let _opened = locked(&self.watch.opened);
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.watch.changed.notify_all();
+    }
+}
 
 fn watching_gates_for<T: Send>(
-    wf: &Workflows,
     workflow_id: &str,
     cancel: &CancellationToken,
-    within: std::time::Duration,
+    backstop: std::time::Duration,
     decide: impl FnOnce() -> T + Send,
 ) -> (T, bool) {
-    let before = open_gates(wf, workflow_id);
+    let watch = gate_watch(workflow_id);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let before = *locked(&watch.opened);
     std::thread::scope(|s| {
-        let handle = s.spawn(decide);
-        let deadline = std::time::Instant::now() + within;
-        let mut opened = false;
-        while !handle.is_finished() {
-            if open_gates(wf, workflow_id) > before {
-                opened = true;
+        let handle = s.spawn(|| {
+            let _finished = Finished {
+                watch: &watch,
+                done: &done,
+            };
+            decide()
+        });
+        let deadline = std::time::Instant::now() + backstop;
+        let mut opened = locked(&watch.opened);
+        let mut cancelled = false;
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            if *opened > before && !cancelled {
+                cancelled = true;
                 cancel.cancel();
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the decision neither finished nor opened a gate"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                drop(opened);
+                // Stops the decision, or the scope would wait for it to end on its own.
+                cancel.cancel();
+                panic!(
+                    "the decision neither finished nor opened a gate within {} s \
+                     (its world must report its events to `gate_events`)",
+                    backstop.as_secs()
+                );
+            }
+            opened = watch
+                .changed
+                .wait_timeout(opened, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
         }
-        (handle.join().unwrap(), opened)
+        // A gate counts even when the decision ended before this saw it open.
+        let gated = *opened > before;
+        drop(opened);
+        (handle.join().unwrap(), gated)
     })
+}
+
+/// A decision that never ends is stopped and fails at the backstop, naming what it waited for,
+/// and the wait does not hold the test open for the decision it stopped.
+#[test]
+#[should_panic(expected = "the decision neither finished nor opened a gate within 1 s")]
+fn a_decision_that_hangs_fails_at_the_backstop() {
+    let cancel = CancellationToken::new();
+    watching_gates_for(
+        "workflow-that-hangs",
+        &cancel,
+        std::time::Duration::from_secs(1),
+        || {
+            while !cancel.is_cancelled() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        },
+    );
 }
 
 /// Decides one shell call of a step on a run at dial 75, its checks pinned as the project
@@ -142,7 +229,7 @@ async fn decide_at_75_after(
         let policy = &policies[usize::from(edits)];
         let request = bash(command);
         let (decision, gated) = tokio::task::block_in_place(|| {
-            watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+            watching_gates(&row.workflow_id, &cancel, || {
                 decide_tool_call(
                     &workflows,
                     Some(&row),
@@ -296,9 +383,7 @@ async fn a_tester_step_with_a_shell_starts_at_dial_75_without_a_gate() {
         max_turns: 8,
     };
     let (outcome, gated) = tokio::task::block_in_place(|| {
-        watching_gates(&w.wf, &row.workflow_id, &cancel, || {
-            exec.execute(&ctx, &call)
-        })
+        watching_gates(&row.workflow_id, &cancel, || exec.execute(&ctx, &call))
     });
     assert!(!gated, "the tester step asked the person");
     assert!(
@@ -382,9 +467,7 @@ async fn verify_at_75(change: impl Fn(&Path)) -> (CallOutcome, bool) {
         required_checks: vec!["test".into()],
     };
     tokio::task::block_in_place(|| {
-        watching_gates_running_checks(&w.wf, &row.workflow_id, &cancel, || {
-            exec.execute(&ctx, &call)
-        })
+        watching_gates_running_checks(&row.workflow_id, &cancel, || exec.execute(&ctx, &call))
     })
 }
 
@@ -485,9 +568,7 @@ async fn a_verify_gate_skips_the_missing_build_and_gates_and_runs_each_check_at_
         required_checks: vec!["build".into(), "test".into(), "lint".into()],
     };
     let (outcome, gated) = tokio::task::block_in_place(|| {
-        watching_gates_running_checks(&w.wf, &row.workflow_id, &cancel, || {
-            exec.execute(&ctx, &call)
-        })
+        watching_gates_running_checks(&row.workflow_id, &cancel, || exec.execute(&ctx, &call))
     });
     let report = outcome
         .artifacts
@@ -601,9 +682,7 @@ async fn an_editing_steps_confirmed_check_runs_through_execute_without_a_gate() 
         max_turns: 8,
     };
     let (_, gated) = tokio::task::block_in_place(|| {
-        watching_gates(&w.wf, &row.workflow_id, &cancel, || {
-            exec.execute(&ctx, &call)
-        })
+        watching_gates(&row.workflow_id, &cancel, || exec.execute(&ctx, &call))
     });
     assert!(!gated, "the confirmed check asked the person");
     assert!(
@@ -723,7 +802,7 @@ async fn a_step_command_card_shows_the_command_and_why_it_asks() {
     let cancel = CancellationToken::new();
     let request = bash("node t.js --only sort");
     let (decision, gated) = tokio::task::block_in_place(|| {
-        watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+        watching_gates(&row.workflow_id, &cancel, || {
             decide_tool_call(
                 &workflows,
                 Some(&row),
@@ -820,7 +899,7 @@ async fn confirmed_check_with_ansi_c_shell_script_never_leaks_to_inbox_or_card()
     let cancel = CancellationToken::new();
     let request = bash("node t.js --only sort");
     let (decision, gated) = tokio::task::block_in_place(|| {
-        watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+        watching_gates(&row.workflow_id, &cancel, || {
             decide_tool_call(
                 &workflows,
                 Some(&row),
@@ -1170,7 +1249,7 @@ async fn a_sandboxed_step_command_lands_at_40_and_runs_at_dial_75() {
         );
         let cancel = CancellationToken::new();
         let (decision, gated) = tokio::task::block_in_place(|| {
-            watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+            watching_gates(&row.workflow_id, &cancel, || {
                 decide_tool_call(
                     &workflows,
                     Some(&row),
@@ -1197,7 +1276,7 @@ async fn a_sandboxed_step_command_lands_at_40_and_runs_at_dial_75() {
             );
             let cancel = CancellationToken::new();
             let (decision, gated) = tokio::task::block_in_place(|| {
-                watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+                watching_gates(&row.workflow_id, &cancel, || {
                     decide_tool_call(
                         &workflows,
                         Some(&row),
