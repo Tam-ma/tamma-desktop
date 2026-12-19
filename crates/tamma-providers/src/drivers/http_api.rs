@@ -2274,9 +2274,33 @@ impl HttpApiDriver {
                 outcome.tool_activity = tool_activity;
                 return Ok(outcome);
             };
-            if exec.cancel.is_cancelled() {
-                let mut e = cancelled_error(tool_activity);
+            let attach_partial = |mut e: ProviderError,
+                                  usage: TokenUsage,
+                                  cost: Option<i64>,
+                                  cost_incomplete: bool,
+                                  reported: crate::driver::UsageReported,
+                                  models: &crate::driver::TurnModelTracker,
+                                  per_model_usage: &[crate::driver::ModelTokenUsage],
+                                  launched_model: &Option<String>,
+                                  tool_activity: bool|
+             -> ProviderError {
                 if let Some(partial) = build_partial(
+                    usage,
+                    cost,
+                    cost_incomplete,
+                    reported,
+                    models,
+                    per_model_usage,
+                    launched_model,
+                    tool_activity,
+                ) {
+                    e = e.with_partial_outcome(partial);
+                }
+                e
+            };
+            if exec.cancel.is_cancelled() {
+                return Err(attach_partial(
+                    cancelled_error(tool_activity),
                     usage,
                     cost,
                     cost_incomplete,
@@ -2285,15 +2309,20 @@ impl HttpApiDriver {
                     &per_model_usage,
                     &launched_model,
                     tool_activity,
-                ) {
-                    e = e.with_partial_outcome(partial);
-                }
-                return Err(e);
+                ));
             }
             if std::time::Instant::now() >= loop_deadline {
-                return Err(
-                    ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()
-                );
+                return Err(attach_partial(
+                    ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
+                    usage,
+                    cost,
+                    cost_incomplete,
+                    reported,
+                    &models,
+                    &per_model_usage,
+                    &launched_model,
+                    tool_activity,
+                ));
             }
             let calls = calls
                 .into_iter()
@@ -2309,21 +2338,49 @@ impl HttpApiDriver {
             let mut results = Vec::with_capacity(calls.len());
             for call in &calls {
                 if exec.cancel.is_cancelled() {
-                    return Err(cancelled_error(tool_activity));
+                    return Err(attach_partial(
+                        cancelled_error(tool_activity),
+                        usage,
+                        cost,
+                        cost_incomplete,
+                        reported,
+                        &models,
+                        &per_model_usage,
+                        &launched_model,
+                        tool_activity,
+                    ));
                 }
                 if std::time::Instant::now() >= loop_deadline {
-                    return Err(
-                        ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()
-                    );
+                    return Err(attach_partial(
+                        ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
+                        usage,
+                        cost,
+                        cost_incomplete,
+                        reported,
+                        &models,
+                        &per_model_usage,
+                        &launched_model,
+                        tool_activity,
+                    ));
                 }
                 tool_activity = true;
-                results.push(run_tool(
-                    exec,
-                    tools.as_mut(),
-                    &catalog,
-                    call,
-                    loop_deadline,
-                )?);
+                let res = match run_tool(exec, tools.as_mut(), &catalog, call, loop_deadline) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return Err(attach_partial(
+                            e,
+                            usage,
+                            cost,
+                            cost_incomplete,
+                            reported,
+                            &models,
+                            &per_model_usage,
+                            &launched_model,
+                            tool_activity,
+                        ));
+                    }
+                };
+                results.push(res);
             }
             convo.push_round(&outcome.output, &calls, &results);
             round += 1;

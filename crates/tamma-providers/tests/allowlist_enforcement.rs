@@ -2224,6 +2224,110 @@ fn http_api_tool_loop_enforces_single_total_deadline_across_rounds() {
 }
 
 #[test]
+fn http_api_tool_approval_timeout_preserves_partial_usage() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    // Round 1 spends tokens and requests a tool call; the approval handler stalls past the
+    // turn's loop_deadline so `run_tool` returns a timeout error. The returned ProviderError must
+    // preserve the completed round's usage in `partial_outcome` so billing is never lost.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_len > 0 {
+                let mut body = vec![0u8; content_len];
+                let _ = std::io::Read::read_exact(&mut reader, &mut body);
+            }
+            let sse = format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "model": "gpt-5",
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_0",
+                                "type": "function",
+                                "function": {"name": "ping", "arguments": "{}"}
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                }),
+                json!({
+                    "model": "gpt-5",
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": 120,
+                        "completion_tokens": 45
+                    }
+                })
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    struct SlowApproval;
+    impl ApprovalHandler for SlowApproval {
+        fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
+            std::thread::sleep(Duration::from_secs(2));
+            ApprovalDecision::AllowOnce
+        }
+    }
+
+    let base = format!("http://{addr}");
+    let f = fixture(
+        "openaiApi",
+        json!({"base_url": base, "api_mode": "chat_completions"}),
+        AccountHome::Isolated,
+    );
+    let mut ctx = f.ctx;
+    let layout = ProfileLayout::new(f._tmp.path().join("providers")).unwrap();
+    let profile = layout
+        .ensure(&ctx.instance.instance_id, &ctx.instance.driver)
+        .unwrap();
+    ctx.env = LaunchEnv::build(&ctx.instance, &profile, &[], Some("sk-test"));
+    let driver = HttpApiDriver::new(HttpApi::OpenAi)
+        .with_limits(HttpLimits {
+            turn_timeout: Duration::from_millis(250),
+            idle_timeout: Duration::from_secs(5),
+            ..HttpLimits::default()
+        })
+        .with_tool_host(Arc::new(DummyTools));
+    let req = TurnRequest::new("wf-http-partial", "a1", "gpt-5", "call ping");
+    let exec = TurnExecutionContext::default().with_approvals(Arc::new(SlowApproval));
+    let err = driver
+        .run_turn_streaming(&ctx, &req, &exec)
+        .expect_err("slow approval must time out at loop_deadline");
+    assert_eq!(err.kind, ErrorKind::Unavailable);
+    assert!(err.message.contains("timed out"), "{err:?}");
+    let partial = err
+        .partial_outcome
+        .as_deref()
+        .expect("tool-phase timeout must carry partial_outcome with round 1 usage");
+    assert_eq!(partial.usage.input_tokens, 120);
+    assert_eq!(partial.usage.output_tokens, 45);
+    assert!(partial.tool_activity);
+}
+
+#[test]
 fn http_api_slow_error_body_respects_single_total_deadline() {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
