@@ -3156,6 +3156,9 @@ impl Workflows {
                     crate::requirements::WaitChoice::new(coding::CHOICE_ABORT, "Stop"),
                 ],
                 questions: Vec::new(),
+                action_key: None,
+                assumed: false,
+                assumption_reason: None,
                 expires_at_ms: None,
             });
             r.updated_at_ms = now_ms;
@@ -6947,6 +6950,9 @@ mod tests {
                 WaitChoice::new("/home/dev/shop", "Leak"),
             ],
             questions: vec![],
+            action_key: None,
+            assumed: false,
+            assumption_reason: None,
             expires_at_ms: None,
         }
     }
