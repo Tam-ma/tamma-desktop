@@ -136,8 +136,8 @@ When one account offers multiple wire IDs for the same canonical model (for exam
 1. If `requested_effort` is `Some(req)` and any candidate encodes an effort suffix (e.g., Antigravity):
    - Pick the **highest supported level at or below `req`** on the ordered scale `minimal < low < medium < high < xhigh < max` (so exact match wins when present; `xhigh` or `max` picks `-high`).
    - If no supported level is at or below `req` (for example, requesting `minimal` when only `-low/-medium/-high` exist), pick the **lowest supported level** (`-low`) and log the fallback.
-2. Otherwise prefer an exact non-dated, non-effort full ID (`claude-opus-5-5`) over a short alias (`opus`).
-3. If the provider only exposes effort-suffixed IDs and `requested_effort` is `None`, pick deterministically: `medium` → `high` → `low` → `xhigh` → `minimal` → first listed.
+2. Otherwise prefer a non-dated, non-effort ID without a context tag, an exact full ID (`claude-opus-5-5`) before a short alias (`opus`); a context-tagged ID (`[1m]`) only when nothing else is plain.
+3. If the provider only exposes effort-suffixed IDs and `requested_effort` is `None`, pick deterministically: `medium` → `high` → `low` → `xhigh` → `minimal` → `max` → first listed.
 4. If only dated snapshots exist, pick the newest date.
 
 ---
