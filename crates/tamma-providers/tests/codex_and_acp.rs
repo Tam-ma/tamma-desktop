@@ -2012,7 +2012,7 @@ fn acp_advertises_allowlist_enforcement_and_rejects_malformed_restrictions() {
     // binary verification succeeds without relying on an unresolved bare default.
     let bin_dir = f.root.join(".local").join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
-    let agy_bin = bin_dir.join("agy");
+    let agy_bin = bin_dir.join(if cfg!(windows) { "agy.exe" } else { "agy" });
     #[cfg(target_os = "macos")]
     let magic: &[u8] = &[0xCF, 0xFA, 0xED, 0xFE, 0, 0, 0, 0];
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -2031,15 +2031,21 @@ fn acp_advertises_allowlist_enforcement_and_rejects_malformed_restrictions() {
     let profile = layout
         .ensure(&f.ctx.instance.instance_id, &f.ctx.instance.driver)
         .unwrap();
+    let path_env = if cfg!(windows) {
+        std::env::join_paths([bin_dir.as_path()])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        format!("{}:/usr/bin:/bin", bin_dir.display())
+    };
     f.ctx.env = tamma_providers::launch_env::LaunchEnv::build(
         &f.ctx.instance,
         &profile,
         &[
-            (
-                "PATH".into(),
-                format!("{}:/usr/bin:/bin", bin_dir.display()),
-            ),
+            ("PATH".into(), path_env),
             ("HOME".into(), f.root.to_string_lossy().into_owned()),
+            ("USERPROFILE".into(), f.root.to_string_lossy().into_owned()),
         ],
         None,
     );

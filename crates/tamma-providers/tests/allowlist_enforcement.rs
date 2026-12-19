@@ -233,24 +233,44 @@ fn write_native_stub(path: &std::path::Path) {
     }
 }
 
+fn exe_name(base: &str) -> String {
+    if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base.to_owned()
+    }
+}
+
+fn path_env_with(dirs: &[&std::path::Path]) -> String {
+    let mut all: Vec<std::path::PathBuf> = dirs.iter().map(|d| d.to_path_buf()).collect();
+    if cfg!(not(windows)) {
+        all.push(std::path::PathBuf::from("/usr/bin"));
+        all.push(std::path::PathBuf::from("/bin"));
+    }
+    std::env::join_paths(all)
+        .expect("valid PATH entries")
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn fixture(driver: &str, config: Value, account_home: AccountHome) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("providers");
     let work = tmp.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
     let mut cfg = config;
-    let mut path_env = "/usr/bin:/bin".to_owned();
+    let mut path_env = path_env_with(&[]);
     if driver == "antigravity" && cfg.get("binary").is_none() {
         let bin_dir = tmp.path().join(".local").join("bin");
-        let bin = bin_dir.join("antigravity-acp");
+        let bin = bin_dir.join(exe_name("antigravity-acp"));
         write_native_stub(&bin);
-        path_env = format!("{}:/usr/bin:/bin", bin_dir.to_string_lossy());
+        path_env = path_env_with(&[&bin_dir]);
     } else if driver.starts_with("acpRegistry:") && cfg.get("binary").is_none() {
         if driver == "acpRegistry:kimi-code" {
             let bin_dir = tmp.path().join(".kimi-code").join("bin");
-            let bin = bin_dir.join("kimi");
+            let bin = bin_dir.join(exe_name("kimi"));
             write_native_stub(&bin);
-            path_env = format!("{}:/usr/bin:/bin", bin_dir.to_string_lossy());
+            path_env = path_env_with(&[&bin_dir]);
             cfg["binary"] = json!(bin.to_string_lossy());
         } else {
             let bin = tmp.path().join("fake-acp");
@@ -282,6 +302,10 @@ fn fixture(driver: &str, config: Value, account_home: AccountHome) -> Fixture {
         &[
             ("PATH".into(), path_env),
             ("HOME".into(), tmp.path().to_string_lossy().into_owned()),
+            (
+                "USERPROFILE".into(),
+                tmp.path().to_string_lossy().into_owned(),
+            ),
         ],
         None,
     );
@@ -1026,10 +1050,10 @@ fn chain_selector_selects_codex_antigravity_kimi_and_opencode_bridge_for_restric
     let dir = tempfile::tempdir().unwrap();
     let fake_home = tempfile::tempdir().unwrap();
     let kimi_bin_dir = fake_home.path().join(".kimi-code").join("bin");
-    let fake_kimi = kimi_bin_dir.join("kimi");
+    let fake_kimi = kimi_bin_dir.join(exe_name("kimi"));
     write_native_stub(&fake_kimi);
     let agy_bin_dir = fake_home.path().join(".local").join("bin");
-    let fake_agy = agy_bin_dir.join("agy");
+    let fake_agy = agy_bin_dir.join(exe_name("agy"));
     write_native_stub(&fake_agy);
     let bins_dir = tempfile::tempdir().unwrap();
     let fake_bridge = bins_dir.path().join("opencode-bridge");
@@ -1052,16 +1076,13 @@ fn chain_selector_selects_codex_antigravity_kimi_and_opencode_bridge_for_restric
                 }),
                 clock: Arc::new(SystemClock),
                 ambient: AmbientEnv::Fixed(vec![
-                    (
-                        "PATH".into(),
-                        format!(
-                            "{}:{}:/usr/bin:/bin",
-                            kimi_bin_dir.to_string_lossy(),
-                            agy_bin_dir.to_string_lossy()
-                        ),
-                    ),
+                    ("PATH".into(), path_env_with(&[&kimi_bin_dir, &agy_bin_dir])),
                     (
                         "HOME".into(),
+                        fake_home.path().to_string_lossy().into_owned(),
+                    ),
+                    (
+                        "USERPROFILE".into(),
                         fake_home.path().to_string_lossy().into_owned(),
                     ),
                 ]),
@@ -2587,7 +2608,7 @@ fn acp_custom_launch_config_disables_enforcement_and_fails_closed() {
                 .path()
                 .join(".local")
                 .join("bin")
-                .join("antigravity-acp");
+                .join(exe_name("antigravity-acp"));
             std::fs::remove_file(&agy_stub).unwrap();
             let layout = ProfileLayout::new(f_e._tmp.path().join("providers")).unwrap();
             let profile = layout
@@ -2600,6 +2621,10 @@ fn acp_custom_launch_config_disables_enforcement_and_fails_closed() {
                     ("PATH".into(), "/nonexistent-bin-dir".into()),
                     (
                         "HOME".into(),
+                        f_e._tmp.path().to_string_lossy().into_owned(),
+                    ),
+                    (
+                        "USERPROFILE".into(),
                         f_e._tmp.path().to_string_lossy().into_owned(),
                     ),
                 ],
