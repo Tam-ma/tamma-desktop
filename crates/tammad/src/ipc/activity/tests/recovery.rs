@@ -7,7 +7,7 @@ fn events_without_a_recorded_role_use_the_default_actor_in_the_activity_feed() {
         (
             "WORKFLOW.RUN.RESUMED",
             json!({"workflow_id":"run-1"}),
-            "chat",
+            "orchestrator",
             "Run resumed",
         ),
         (

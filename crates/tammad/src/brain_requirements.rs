@@ -137,6 +137,8 @@ pub(crate) fn handoff_context(service: &BrainService, ctx: &RunContext) -> Optio
 pub(crate) fn wire_receipt(r: &ReqReceipt) -> StepReceipt {
     StepReceipt {
         filed_issue: None,
+        // A requirements stage's turn is admitted by the local workflow, not a Brain dispatch.
+        executed_role: None,
         status: match r.status {
             ReceiptStatus::Succeeded => WireStatus::Succeeded,
             ReceiptStatus::Failed => WireStatus::Failed,

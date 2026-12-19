@@ -212,7 +212,7 @@ pub struct ChainConfig {
     /// The one-time roles setup ([`crate::roles::inherited_rankings`]) has run.
     #[serde(default)]
     pub roles_set_up: bool,
-    /// Kinds of work (work role ids) that setup ranked from the person's existing choices,
+    /// Roles (canonical role ids) that setup ranked from the person's existing choices,
     /// until they save their roles: the app says so once and points to the Roles page.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles_setup_notice: Vec<String>,
@@ -220,7 +220,7 @@ pub struct ChainConfig {
     /// the person saves their roles.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles_setup_unused_projects: Vec<String>,
-    /// For each work role with a saved ranking, the accounts (fold keys) it has been offered:
+    /// For each role with a saved ranking, the accounts (fold keys) it has been offered:
     /// a signed-in account is appended to a role once, and one the person took out is never
     /// added again ([`crate::roles::offer_accounts`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -228,6 +228,10 @@ pub struct ChainConfig {
     /// `role_offers` was seeded from the rankings saved before it existed (once).
     #[serde(default)]
     pub role_offers_seeded: bool,
+    /// Rankings, offers and notices saved under older role names were moved to the 15
+    /// canonical roles (once: [`crate::roles::migrate_legacy_roles`]).
+    #[serde(default)]
+    pub roles_canonical: bool,
     /// Recent appends (newest last, a few kept) for the app's one-time notice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles_appended: Vec<RolesAppended>,
@@ -239,7 +243,7 @@ pub struct RolesAppended {
     pub instance_id: String,
     /// The account's name as the app shows it.
     pub account: String,
-    /// Work role ids it was appended to.
+    /// Canonical role ids it was appended to.
     pub work_roles: Vec<String>,
     /// The chains revision the append produced.
     pub revision: u64,
@@ -680,9 +684,12 @@ pub fn evaluate(
                             role: req.role.clone().unwrap_or_default(),
                         });
                     }
+                    // A rule names a role by any of its names: `implementer` and `developer`
+                    // are one role (stored rules are moved to canonical names once).
                     for role in [&req.role, &req.task_type].into_iter().flatten() {
-                        let denied = e.deny_roles.contains(role)
-                            || (!e.allow_roles.is_empty() && !e.allow_roles.contains(role));
+                        let named = |list: &[String]| list.iter().any(|r| same_role(r, role));
+                        let denied = named(&e.deny_roles)
+                            || (!e.allow_roles.is_empty() && !named(&e.allow_roles));
                         if denied {
                             ex.push(Exclusion::RoleDenied { role: role.clone() });
                         }

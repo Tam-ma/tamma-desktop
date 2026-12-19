@@ -87,14 +87,21 @@ fn wait_for_background(hub: &Arc<ProviderHub>) {
 }
 
 const ROLES: &[&str] = &[
-    "chat",
+    "orchestrator",
+    "product_owner",
     "developer",
+    "devops",
+    "sre",
     "tester",
     "architect",
     "reviewer",
-    "writer",
+    "pentester",
+    "tech_writer",
     "ux_designer",
-    "lead",
+    "researcher",
+    "dba",
+    "scrum_master",
+    "support",
 ];
 
 fn save_all(hub: &ProviderHub, entries: Value, rules: &[(&str, Value)]) {
@@ -340,7 +347,10 @@ fn removing_an_account_drops_it_from_every_ranking() {
         &[],
     );
     add(&factory, &hub, "hamza", "claude", &["opus"]);
-    assert_eq!(ranking(&hub.roles(spec(json!({}))), "chat").len(), 2);
+    assert_eq!(
+        ranking(&hub.roles(spec(json!({}))), "orchestrator").len(),
+        2
+    );
 
     hub.remove("hamza", None).unwrap();
     let view = hub.roles(spec(json!({})));
@@ -640,17 +650,26 @@ fn an_invalid_roles_save_is_refused_and_saves_nothing() {
     save_all(&hub, entries.clone(), &[]);
     wait_for_background(&hub);
     let ranked = |role: &str| json!({"role": role, "entries": entries});
-    let nine: Vec<Value> = ROLES
+    let sixteen: Vec<Value> = ROLES
         .iter()
         .chain(&["developer"])
         .map(|r| ranked(r))
         .collect();
     let cases = [
-        (json!([]), "choose a ranking for 1-8 roles"),
-        (Value::from(nine), "choose a ranking for 1-8 roles"),
+        (json!([]), "choose a ranking for 1-15 roles"),
+        (Value::from(sixteen), "choose a ranking for 1-15 roles"),
         (
             json!([ranked("developer"), ranked("astronaut")]),
             "unknown role `astronaut`",
+        ),
+        // Older names are read when routing, but a ranking is saved under a canonical role.
+        (
+            json!([ranked("developer"), ranked("triager")]),
+            "unknown role `triager`",
+        ),
+        (
+            json!([ranked("developer"), ranked("lead")]),
+            "unknown role `lead`",
         ),
         (
             json!([ranked("developer"), ranked("tester"), ranked("developer")]),
@@ -673,4 +692,82 @@ fn an_invalid_roles_save_is_refused_and_saves_nothing() {
             "{roles}: the revision did not move"
         );
     }
+}
+
+/// D15-1 upgrade: rankings an older version saved under `triager`, `planner`, `security`,
+/// `implementer` and the `lead` group's `researcher` come back as canonical rankings with
+/// nothing dropped, and `triager` is gone from the saved state.
+#[test]
+fn opening_rankings_saved_under_older_role_names_moves_them_to_canonical_roles() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    {
+        let (hub, _) = open_with(dir.path(), factory.clone());
+        add(&factory, &hub, "claude", "claude", &["opus"]);
+        add(&factory, &hub, "codex", "codex", &["gpt-5"]);
+        settle(hub);
+    }
+    let path = dir.path().join("providers/state.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let chain = |role: &str, accounts: &[&str]| {
+        json!({
+            "id": format!("desktop-{role}"),
+            "scope": {"role": role},
+            "entries": accounts.iter().map(|a| json!({
+                "instance_id": a, "model": if *a == "claude" { "opus" } else { "gpt-5" }
+            })).collect::<Vec<_>>(),
+            "policy": {}
+        })
+    };
+    let older = [
+        ("implementer", vec!["codex", "claude"]),
+        ("debugger", vec!["codex", "claude"]),
+        ("planner", vec!["claude"]),
+        ("security", vec!["codex"]),
+        ("triager", vec!["claude", "codex"]),
+        ("researcher", vec!["claude"]),
+        ("orchestrator", vec!["claude"]),
+    ];
+    let chains = state["chains"].as_object_mut().unwrap();
+    chains.insert(
+        "chains".into(),
+        older
+            .iter()
+            .map(|(role, accounts)| (format!("desktop-{role}"), chain(role, accounts)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+    );
+    chains.insert("roles_set_up".into(), json!(true));
+    chains.insert("role_offers_seeded".into(), json!(true));
+    chains.insert(
+        "role_offers".into(),
+        json!({"chat": ["claude", "codex"], "developer": ["claude", "codex"], "lead": ["claude", "codex"], "architect": ["claude", "codex"], "reviewer": ["claude", "codex"]}),
+    );
+    chains.remove("roles_canonical");
+    std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    let (hub, _) = open_with(dir.path(), factory.clone());
+    let view = hub.roles(spec(json!({})));
+    let accounts =
+        |role: &str| -> Vec<String> { ranking(&view, role).into_iter().map(|(a, _)| a).collect() };
+    assert_eq!(accounts("developer"), ["codex", "claude"]);
+    assert_eq!(
+        accounts("devops"),
+        ["codex", "claude"],
+        "shared the developer's"
+    );
+    assert_eq!(accounts("architect"), ["claude"]);
+    assert_eq!(accounts("pentester"), ["codex"]);
+    assert_eq!(accounts("product_owner"), ["claude", "codex"]);
+    assert_eq!(accounts("researcher"), ["claude"]);
+    assert_eq!(accounts("orchestrator"), ["claude"]);
+    assert!(view["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["id"] != "triager" && r["id"] != "lead" && r["id"] != "chat"));
+    settle(hub);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("triager"), "{saved}");
+    assert!(!saved.contains("\"implementer\""), "{saved}");
 }

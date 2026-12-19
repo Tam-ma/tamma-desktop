@@ -1415,23 +1415,24 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
             }
         })
     };
+    // Canonical roles (D15-1): the implementing and the diagnosing stages both run as the
+    // developer and share its ranking.
     let mut chains = vec![
-        role_chains("analyst", "fixture", "model-clarity"),
-        role_chains("planner", "fixture", "model-plan"),
+        role_chains("product_owner", "fixture", "model-clarity"),
+        role_chains("architect", "fixture", "model-plan"),
         role_chains("tester", "fixture", "model-test-plan"),
-        role_chains("implementer", "fixture", "model-implement"),
+        role_chains("developer", "fixture", "model-implement"),
         role_chains("reviewer", "fixture-reviewer", "model-review"),
-        role_chains("debugger", "fixture", "model-debug"),
         role_chains("orchestrator", "fixture", "model-chat"),
     ];
     // Every other kind of work is ranked on the decoy: a stage that missed its own ranking
     // would show up as the decoy model.
-    for role in tamma_providers::roles::WORK_ROLES
+    for role in tamma_providers::roles::CanonicalRole::ALL
         .iter()
-        .flat_map(|w| w.routing_roles.iter())
+        .map(|r| r.as_str())
     {
         let id = format!("desktop-{role}");
-        if *role != "researcher" && !chains.iter().any(|c| c["id"] == id) {
+        if role != "researcher" && !chains.iter().any(|c| c["id"] == id) {
             chains.push(role_chains(role, "fixture", "decoy-default-sonnet"));
         }
     }
@@ -1564,7 +1565,7 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
         models_for("Implement the plan and make"),
         vec!["model-implement"]
     );
-    assert_eq!(models_for("Produce a `diagnosis`"), vec!["model-debug"]);
+    assert_eq!(models_for("Produce a `diagnosis`"), vec!["model-implement"]);
     assert_eq!(
         models_for("Fix the diagnosed verification failure"),
         vec!["model-implement"]
@@ -2573,11 +2574,12 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
         "provider.roles.set",
         json!({
             "roles": [
-                {"role": "chat", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
+                {"role": "orchestrator", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
                 {"role": "architect", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
                 {"role": "reviewer", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
                 {"role": "developer", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
-                {"role": "lead", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
+                {"role": "product_owner", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
+                {"role": "researcher", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
             ],
             "expected_revision": 0,
         }),

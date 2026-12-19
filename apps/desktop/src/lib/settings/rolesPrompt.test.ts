@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "../i18n/i18n.svelte";
 import type { DaemonOp } from "../ipc/daemon-ops";
 import { TransportError } from "../ipc/transport";
-import { WORK_ROLE_IDS } from "./roles";
+import { ROLE_IDS } from "./roles";
 import { NEEDS_RANKING, RolesPrompt, ROLES_PAGE, needsRanking } from "./rolesPrompt.svelte";
 
 const entry = { instance_id: "claude-1", model: "sonnet" };
@@ -10,7 +10,7 @@ const entry = { instance_id: "claude-1", model: "sonnet" };
 function view(ranked: boolean) {
   return {
     revision: 4,
-    roles: WORK_ROLE_IDS.map((id) => ({ id, routing_roles: [], saved: ranked, entries: ranked ? [entry] : [], rules: null, older_orders: [] })),
+    roles: ROLE_IDS.map((id) => ({ id, routing_roles: [], saved: ranked, entries: ranked ? [entry] : [], rules: null })),
     suggested: [entry],
     needs_ranking: !ranked,
   };
@@ -48,7 +48,7 @@ describe("The Roles question before work starts", () => {
     expect(await go).toBe(true);
     const set = ops.find((o) => o.op === "roles_set") as Extract<DaemonOp, { op: "roles_set" }>;
     expect(set.expected_revision).toBe(4);
-    expect(set.roles.map((r) => r.role)).toEqual([...WORK_ROLE_IDS]);
+    expect(set.roles.map((r) => r.role)).toEqual([...ROLE_IDS]);
   });
 
   it("does not start when the roles cannot be read: it says why and offers Settings", async () => {
@@ -135,10 +135,10 @@ describe("The note after an upgrade set up new roles", () => {
     expect(ui.notice).toBeNull();
   });
   it("says once that a signed-in account was added as the last fallback, with a link to Roles", async () => {
-    const appended = { ...view(true), revision: 9, appended: [{ instance_id: "hamza", account: "hamza", work_roles: [...WORK_ROLE_IDS], revision: 9 }] };
+    const appended = { ...view(true), revision: 9, appended: [{ instance_id: "hamza", account: "hamza", work_roles: [...ROLE_IDS], revision: 9 }] };
     const { ui, prompt, store } = announcer(appended);
     await prompt.announceSetup();
-    expect(ui.notice).toMatchObject({ level: "info", message: "Added hamza as the last fallback in 8 roles.", action: { label: "Open Roles" } });
+    expect(ui.notice).toMatchObject({ level: "info", message: "Added hamza as the last fallback in 15 roles.", action: { label: "Open Roles" } });
     (ui.notice as unknown as { action: { run: () => void } }).action.run();
     expect(ui.showSettings).toHaveBeenCalledWith("ai-accounts", ROLES_PAGE);
     // Once per append on this computer.

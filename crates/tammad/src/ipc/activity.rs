@@ -627,7 +627,8 @@ fn stage_label(stage: &str) -> String {
 fn agent_id_for_stage(stage: &str) -> &'static str {
     match stage {
         "brief" | "plan" => "architect",
-        "research" | "ambiguity" | "triage" => "lead",
+        "research" => "researcher",
+        "ambiguity" | "triage" => "product_owner",
         "test_spec" | "test_plan" => "tester",
         "implement" => "developer",
         "diff_review" | "review" => "reviewer",
@@ -636,26 +637,44 @@ fn agent_id_for_stage(stage: &str) -> &'static str {
     }
 }
 
+/// The canonical role an agent id names (`implementer` is `developer`, a record written
+/// before D15-1 as `lead` is `product_owner`), or the id itself when it names no role.
 fn canonical_agent(raw: &str) -> String {
-    match tamma_providers::roles::work_role_of(raw) {
-        Some(work) => work.id.to_owned(),
+    match tamma_providers::roles::routing_role(raw) {
+        Some(role) => role.as_str().to_owned(),
         None => raw.to_owned(),
     }
 }
 
+/// What the activity feed calls an agent: its canonical role's name (any older name reads as
+/// its role), Tamma for the orchestrator and Tamma's own decisions.
 fn agent_label(id: &str) -> String {
-    match id {
-        "chat" | "orchestrator" | "orc" | "jev" | "decisions" => "Tamma".into(),
-        "developer" | "implementer" | "repairer" | "debugger" | "devops" => "Developer".into(),
-        "reviewer" | "security" => "Reviewer".into(),
-        "tester" | "qa" => "Tester".into(),
-        "architect" | "planner" => "Architect".into(),
-        "lead" | "researcher" | "analyst" | "triager" => "Lead".into(),
-        "writer" | "tech-writer" | "tech_writer" => "Writer".into(),
-        "ux_designer" | "ux-designer" => "UX designer".into(),
-        "forge" => "Release agent".into(),
-        _ => "Agent".into(),
+    use tamma_providers::roles::CanonicalRole as R;
+    if matches!(id, "jev" | "decisions") {
+        return "Tamma".into();
     }
+    if id == "forge" {
+        return "Release agent".into();
+    }
+    match tamma_providers::roles::routing_role(id) {
+        Some(R::Orchestrator) => "Tamma",
+        Some(R::ProductOwner) => "Product owner",
+        Some(R::Developer) => "Developer",
+        Some(R::Devops) => "DevOps",
+        Some(R::Sre) => "SRE",
+        Some(R::Tester) => "Tester",
+        Some(R::Architect) => "Architect",
+        Some(R::Reviewer) => "Reviewer",
+        Some(R::Pentester) => "Pentester",
+        Some(R::TechWriter) => "Tech writer",
+        Some(R::UxDesigner) => "UX designer",
+        Some(R::Researcher) => "Researcher",
+        Some(R::Dba) => "DBA",
+        Some(R::ScrumMaster) => "Scrum master",
+        Some(R::Support) => "Support",
+        None => "Agent",
+    }
+    .into()
 }
 
 fn safe_action_label(action_id: Option<&str>) -> String {

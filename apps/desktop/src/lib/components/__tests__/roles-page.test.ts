@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/sve
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "../../i18n/i18n.svelte";
 import type { DaemonOp } from "../../ipc/daemon-ops";
-import { WORK_ROLE_IDS } from "../../settings/roles";
+import { ROLE_IDS } from "../../settings/roles";
 import { daemon } from "../../stores/daemon.svelte";
 import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
 import RolesPanel from "../settings/RolesPanel.svelte";
@@ -25,9 +25,9 @@ const accounts = {
 function rolesView(saved: Partial<Record<string, (typeof claude)[]>>, rules: Record<string, unknown> = {}) {
   return {
     revision: 7,
-    roles: WORK_ROLE_IDS.map((id) => ({ id, routing_roles: [], saved: id in saved, entries: saved[id] ?? [], rules: rules[id] ?? null, older_orders: [] })),
+    roles: ROLE_IDS.map((id) => ({ id, routing_roles: [], saved: id in saved, entries: saved[id] ?? [], rules: rules[id] ?? null })),
     suggested: [claude, codex],
-    needs_ranking: Object.keys(saved).length < WORK_ROLE_IDS.length,
+    needs_ranking: Object.keys(saved).length < ROLE_IDS.length,
   };
 }
 
@@ -53,27 +53,39 @@ afterEach(() => {
 });
 
 describe("Settings → AI accounts → Roles", () => {
-  it("asks for an order when none is saved and offers the Chat account first", async () => {
+  it("shows a card for each role the tier's flows use and none for the others", async () => {
+    // Local tier today: 11 of the 15 roles (no sre, dba, scrum_master or support).
+    const shown = ["orchestrator", "product_owner", "developer", "devops", "tester", "architect", "reviewer", "pentester", "tech_writer", "ux_designer", "researcher"];
+    const all = rolesView(Object.fromEntries(ROLE_IDS.map((id) => [id, [claude]])));
+    const ops = serve({ ...all, tier: "local", needs_ranking: false, roles: all.roles.filter((r) => shown.includes(r.id)) });
+    render(RolesPanel);
+    await screen.findByTestId("role-orchestrator");
+    const cards = screen.getAllByTestId(/^role-[a-z_]+$/).map((c) => c.getAttribute("data-testid")).filter((id) => id !== "role-entry");
+    expect(cards).toEqual(shown.map((id) => `role-${id}`));
+    expect(ops.some((o) => o.op === "roles_set")).toBe(false);
+  });
+
+  it("asks for an order when none is saved and offers the orchestrator account first", async () => {
     const ops = serve(rolesView({}));
     render(RolesPanel);
     expect(await screen.findByTestId("roles-needs-ranking")).toHaveTextContent("Some kinds of work have no accounts in order yet.");
     const cards = screen.getAllByTestId(/^role-[a-z_]+$/);
-    expect(cards[0]).toHaveAttribute("data-testid", "role-chat");
-    const chat = within(screen.getByTestId("role-chat"));
+    expect(cards[0]).toHaveAttribute("data-testid", "role-orchestrator");
+    const chat = within(screen.getByTestId("role-orchestrator"));
     expect(chat.getAllByTestId("role-entry")[0]).toHaveAttribute("aria-label", expect.stringContaining("sonnet"));
-    expect(screen.getByTestId("role-chat-unset")).toBeInTheDocument();
+    expect(screen.getByTestId("role-orchestrator-unset")).toBeInTheDocument();
     // Nothing is saved until the person says so.
     expect(ops.some((o) => o.op === "roles_set")).toBe(false);
     await fireEvent.click(screen.getByRole("button", { name: "Use all suggestions" }));
     await vi.waitFor(() => expect(ops.some((o) => o.op === "roles_set")).toBe(true));
     const set = ops.find((o) => o.op === "roles_set") as Extract<DaemonOp, { op: "roles_set" }>;
     expect(set.expected_revision).toBe(7);
-    expect(set.roles.map((r) => r.role)).toEqual([...WORK_ROLE_IDS]);
+    expect(set.roles.map((r) => r.role)).toEqual([...ROLE_IDS]);
     expect(set.roles[0]!.entries).toEqual([claude, codex]);
   });
 
   it("notes the roles an upgrade set up from the person's choices, until they save", async () => {
-    const ranked = Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, [claude]]));
+    const ranked = Object.fromEntries(ROLE_IDS.map((id) => [id, [claude]]));
     const ops = serve({ ...rolesView(ranked), setup_notice: ["developer", "ux_designer"] });
     render(RolesPanel);
     const note = await screen.findByTestId("roles-setup-notice");
@@ -94,7 +106,7 @@ describe("Settings → AI accounts → Roles", () => {
   });
 
   it("notes the projects whose own order the upgrade left unused, until they save", async () => {
-    const ranked = Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, [claude]]));
+    const ranked = Object.fromEntries(ROLE_IDS.map((id) => [id, [claude]]));
     const ops = serve({ ...rolesView(ranked), setup_unused_projects: ["shop", "blog"] });
     render(RolesPanel);
     const note = await screen.findByTestId("roles-unused-project-orders");
@@ -107,11 +119,11 @@ describe("Settings → AI accounts → Roles", () => {
     await fireEvent.click(save);
     await vi.waitFor(() => expect(ops.some((o) => o.op === "roles_set")).toBe(true));
     const set = ops.find((o) => o.op === "roles_set") as Extract<DaemonOp, { op: "roles_set" }>;
-    expect(set.roles.map((r) => r.role)).toEqual([...WORK_ROLE_IDS]);
+    expect(set.roles.map((r) => r.role)).toEqual([...ROLE_IDS]);
   });
 
   it("reorders with the keyboard, announces the move and saves the new order", async () => {
-    const ranked = Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, [claude]]));
+    const ranked = Object.fromEntries(ROLE_IDS.map((id) => [id, [claude]]));
     const ops = serve(rolesView({ ...ranked, developer: [claude, opus, codex] }));
     render(RolesPanel);
     const developer = within(await screen.findByTestId("role-developer"));
@@ -132,7 +144,7 @@ describe("Settings → AI accounts → Roles", () => {
   });
 
   it("shows a role's allow and deny rules and the reviewer rule", async () => {
-    const ranked = Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, [claude, codex]]));
+    const ranked = Object.fromEntries(ROLE_IDS.map((id) => [id, [claude, codex]]));
     serve(rolesView(ranked, { reviewer: { allow: [], deny: ["openai"] } }));
     render(RolesPanel);
     const reviewer = within(await screen.findByTestId("role-reviewer"));
@@ -143,7 +155,7 @@ describe("Settings → AI accounts → Roles", () => {
   });
 
   it("edits a role's rules inline and saves them with the role's order", async () => {
-    const ranked = Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, [claude, codex]]));
+    const ranked = Object.fromEntries(ROLE_IDS.map((id) => [id, [claude, codex]]));
     const ops = serve(rolesView(ranked));
     render(RolesPanel);
     const developer = within(await screen.findByTestId("role-developer"));
@@ -168,7 +180,7 @@ describe("Settings → AI accounts → Roles", () => {
   });
 
   it("keys pressed on an entry's buttons never reorder the list", async () => {
-    const ranked = Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, [claude, codex]]));
+    const ranked = Object.fromEntries(ROLE_IDS.map((id) => [id, [claude, codex]]));
     serve(rolesView(ranked));
     render(RolesPanel);
     const developer = within(await screen.findByTestId("role-developer"));
@@ -178,24 +190,22 @@ describe("Settings → AI accounts → Roles", () => {
     expect(developer.getAllByTestId("role-entry")[0]).toHaveAttribute("aria-label", expect.stringContaining("sonnet"));
     expect(screen.getByTestId("roles-save")).toBeDisabled();
   });
-  it("names every role card and says in one line what that role does; Chat shows as Orchestrator", async () => {
-    serve(rolesView(Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, [claude]]))));
+  it("names every role card and says in one line what that role does; the orchestrator shows as Orchestrator", async () => {
+    serve(rolesView(Object.fromEntries(ROLE_IDS.map((id) => [id, [claude]]))));
     render(RolesPanel);
-    await screen.findByTestId("role-chat");
-    for (const id of WORK_ROLE_IDS) {
+    await screen.findByTestId("role-orchestrator");
+    for (const id of ROLE_IDS) {
       expect(screen.getByTestId(`role-${id}-name`).textContent?.trim(), id).toBeTruthy();
       const description = screen.getByTestId(`role-${id}-description`).textContent?.trim() ?? "";
       expect(description.length, `${id} has a description`).toBeGreaterThan(10);
       expect(description, `${id} has its own description`).not.toBe(screen.getByTestId(`role-${id}-name`).textContent?.trim());
     }
-    expect(screen.getByTestId("role-chat-name")).toHaveTextContent(/^Orchestrator$/);
-    expect(screen.getByTestId("role-chat-description")).toHaveTextContent("The agent you talk to; plans, starts workflows and hands work to the other roles.");
-    // Only the label changed: the role is still saved under its id.
-    expect(screen.getByTestId("role-chat")).toBeInTheDocument();
+    expect(screen.getByTestId("role-orchestrator-name")).toHaveTextContent(/^Orchestrator$/);
+    expect(screen.getByTestId("role-orchestrator-description")).toHaveTextContent("The agent you talk to; plans, starts workflows and hands work to the other roles.");
   });
 
   it("changes an entry's model in place: same position, same account", async () => {
-    const ranked = Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, [claude]]));
+    const ranked = Object.fromEntries(ROLE_IDS.map((id) => [id, [claude]]));
     const ops = serve(rolesView({ ...ranked, developer: [codex, claude] }));
     render(RolesPanel);
     const developer = within(await screen.findByTestId("role-developer"));
@@ -227,7 +237,7 @@ describe("Settings → AI accounts → Roles", () => {
   });
 
   it("\"Default model\" clears the entry's model, and a model another entry uses is not offered", async () => {
-    const ranked = Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, [claude]]));
+    const ranked = Object.fromEntries(ROLE_IDS.map((id) => [id, [claude]]));
     const ops = serve(rolesView({ ...ranked, reviewer: [opus, codex, claude] }));
     render(RolesPanel);
     const reviewer = within(await screen.findByTestId("role-reviewer"));
@@ -243,7 +253,7 @@ describe("Settings → AI accounts → Roles", () => {
   });
 
   it("the Add button asks for the account, then its model, and adds the entry at the end", async () => {
-    const ranked = Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, [claude]]));
+    const ranked = Object.fromEntries(ROLE_IDS.map((id) => [id, [claude]]));
     const ops = serve(rolesView({ ...ranked, tester: [claude] }));
     render(RolesPanel);
     const tester = within(await screen.findByTestId("role-tester"));
@@ -272,19 +282,19 @@ describe("Settings → AI accounts → Roles", () => {
   });
 
   it("Escape closes the Add picker without adding anything", async () => {
-    const ranked = Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, [claude]]));
+    const ranked = Object.fromEntries(ROLE_IDS.map((id) => [id, [claude]]));
     serve(rolesView(ranked));
     render(RolesPanel);
-    const writer = within(await screen.findByTestId("role-writer"));
-    await fireEvent.click(writer.getByTestId("role-writer-add"));
-    await fireEvent.keyDown(writer.getByTestId("role-writer-add-account"), { key: "Escape" });
-    expect(writer.queryByTestId("role-writer-adder")).toBeNull();
+    const writer = within(await screen.findByTestId("role-tech_writer"));
+    await fireEvent.click(writer.getByTestId("role-tech_writer-add"));
+    await fireEvent.keyDown(writer.getByTestId("role-tech_writer-add-account"), { key: "Escape" });
+    expect(writer.queryByTestId("role-tech_writer-adder")).toBeNull();
     expect(writer.getAllByTestId("role-entry")).toHaveLength(1);
-    await vi.waitFor(() => expect(document.activeElement).toBe(writer.getByTestId("role-writer-add")));
+    await vi.waitFor(() => expect(document.activeElement).toBe(writer.getByTestId("role-tech_writer-add")));
     expect(screen.getByTestId("roles-save")).toBeDisabled();
   });
   it("shows each role's suggestion with its cost mark and reason; Use puts it in the list to save", async () => {
-    const ranked = Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, [claude]]));
+    const ranked = Object.fromEntries(ROLE_IDS.map((id) => [id, [claude]]));
     const ops = serve({
       ...rolesView({ ...ranked, developer: [codex] }),
       suggested_by_role: {
@@ -314,7 +324,7 @@ describe("Settings → AI accounts → Roles", () => {
 
   it("Use all suggestions fills only the roles without a saved ranking", async () => {
     const saved = { developer: [codex], reviewer: [claude] };
-    const byRole = Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, { entries: [opus], specific: true, label: "Opus 5.5", reason: "r" }]));
+    const byRole = Object.fromEntries(ROLE_IDS.map((id) => [id, { entries: [opus], specific: true, label: "Opus 5.5", reason: "r" }]));
     const ops = serve({ ...rolesView(saved), suggested_by_role: byRole });
     render(RolesPanel);
     const developer = within(await screen.findByTestId("role-developer"));
@@ -325,25 +335,25 @@ describe("Settings → AI accounts → Roles", () => {
     await fireEvent.click(screen.getByTestId("roles-use-all"));
     await vi.waitFor(() => expect(ops.some((o) => o.op === "roles_set")).toBe(true));
     const set = ops.find((o) => o.op === "roles_set") as Extract<DaemonOp, { op: "roles_set" }>;
-    expect(set.roles.map((r) => r.role)).toEqual(WORK_ROLE_IDS.filter((id) => !(id in saved)));
+    expect(set.roles.map((r) => r.role)).toEqual(ROLE_IDS.filter((id) => !(id in saved)));
     expect(set.roles.every((r) => r.entries.length === 1 && r.entries[0]!.model === "opus")).toBe(true);
   });
   it("the first-run question offers each role its own suggestion and saves those", async () => {
     const byRole = {
-      ...Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, { entries: [claude], specific: true, label: "Sonnet 5.5", reason: "r" }])),
+      ...Object.fromEntries(ROLE_IDS.map((id) => [id, { entries: [claude], specific: true, label: "Sonnet 5.5", reason: "r" }])),
       developer: { entries: [opus, claude], specific: true, label: "Opus 5.5", reason: "Close behind" },
     };
-    const ops = serve({ ...rolesView({ chat: [claude] }), suggested_by_role: byRole });
+    const ops = serve({ ...rolesView({ orchestrator: [claude] }), suggested_by_role: byRole });
     render(RolesPromptDialog);
     const started = rolesPrompt.ensure();
     const developer = await screen.findByTestId("roles-prompt-role-developer");
     await vi.waitFor(() => expect(developer).toHaveTextContent("Developer Opus 5.5 · Claude (work) · $$"));
-    // Chat has a saved ranking: it is not asked about.
-    expect(screen.queryByTestId("roles-prompt-role-chat")).toBeNull();
+    // The orchestrator has a saved ranking: it is not asked about.
+    expect(screen.queryByTestId("roles-prompt-role-orchestrator")).toBeNull();
     await fireEvent.click(screen.getByRole("button", { name: "Use these suggestions" }));
     expect(await started).toBe(true);
     const set = ops.find((o) => o.op === "roles_set") as Extract<DaemonOp, { op: "roles_set" }>;
-    expect(set.roles.map((r) => r.role)).toEqual(WORK_ROLE_IDS.filter((id) => id !== "chat"));
+    expect(set.roles.map((r) => r.role)).toEqual(ROLE_IDS.filter((id) => id !== "orchestrator"));
     expect(set.roles.find((r) => r.role === "developer")!.entries).toEqual([opus, claude]);
   });
 });
