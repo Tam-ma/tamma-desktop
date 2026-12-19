@@ -160,7 +160,8 @@ async fn world_built(
     .unwrap();
     let account = factory.account("local");
 
-    let wf = Arc::new(Workflows::open(cfg.workflows, tamma_workflows::null_sink()).unwrap());
+    let wf =
+        Arc::new(Workflows::open(cfg.workflows, super::shell_approvals::gate_events()).unwrap());
     wf.set_kicker(Arc::new(|_| {}));
     wf.governance_dial_set(json!({"value": 100}), "desktop")
         .unwrap();
