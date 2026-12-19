@@ -951,3 +951,52 @@ fn acceptance_is_routed_by_the_requesting_projects_agent() {
     assert_eq!(shop_status["turns"], 0, "routing is never a model turn");
     assert!(shop_status["channels"]["agent"].as_i64().unwrap() >= 2);
 }
+
+/// A whole reply with one syntax error gets a syntax-fix turn first (no brief, no inputs); if
+/// that reply is broken too, the next repair runs the step again with the full prompt. Both
+/// are marked on the repair events.
+#[test]
+fn a_syntax_fix_that_fails_again_falls_back_to_the_full_repair() {
+    let h = Harness::new();
+    let wf = h.open();
+    let broken = "{\"decision\":\"line one\nline two\"}";
+    h.agent
+        .push(K::TriageDecision, Scripted::Raw(broken.into()));
+    h.agent
+        .push(K::TriageDecision, Scripted::Raw(broken.into()));
+    start(&wf, "adl.triage");
+    let calls: Vec<_> = h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.document_type == K::TriageDecision)
+        .collect();
+    assert!(calls.len() >= 3, "{}", calls.len());
+    assert!(!calls[0].is_syntax_repair());
+    assert!(calls[1].is_syntax_repair());
+    let fix = calls[1].render_prompt();
+    assert!(!fix.contains("\nBrief: "), "{fix}");
+    assert!(fix.contains("exactly the same keys and values"), "{fix}");
+    assert!(!calls[2].is_syntax_repair());
+    let full = calls[2].render_prompt();
+    assert!(full.contains("\nBrief: "), "{full}");
+    assert!(
+        calls[2]
+            .violations
+            .iter()
+            .all(|v| v.code == "OUTPUT.NOT_JSON"),
+        "{:?}",
+        calls[2].violations
+    );
+    let kinds = |ty: &str| -> Vec<String> {
+        h.events_of(ty)
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap_or("").to_owned())
+            .collect()
+    };
+    assert_eq!(
+        kinds("WORKFLOW.LIFECYCLE.REPAIR_REQUESTED")[..2],
+        ["syntax", "full"]
+    );
+    assert_eq!(kinds("WORKFLOW.LIFECYCLE.REPAIR_ENDED")[0], "syntax");
+}

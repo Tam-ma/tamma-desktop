@@ -238,11 +238,24 @@ impl FakeProviders {
         s.gh.merge_external(repo, number, &now);
     }
 
-    /// Adds an open issue.
+    /// Adds an open issue, opened by someone other than any test account.
     pub fn gh_add_issue(&self, repo: &str, number: u64, title: &str, body: &str, labels: &[&str]) {
+        self.gh_add_issue_by(repo, number, "someone-else", title, body, labels);
+    }
+
+    /// Adds an open issue opened by `author`.
+    pub fn gh_add_issue_by(
+        &self,
+        repo: &str,
+        number: u64,
+        author: &str,
+        title: &str,
+        body: &str,
+        labels: &[&str],
+    ) {
         let mut s = self.lock();
         let now = s.tick();
-        s.gh.add_issue(repo, number, title, body, labels, &now);
+        s.gh.add_issue(repo, number, author, title, body, labels, &now);
     }
 
     /// Adds a comment to an issue as `author`.

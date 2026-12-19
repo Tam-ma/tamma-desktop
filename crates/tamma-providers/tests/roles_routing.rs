@@ -134,8 +134,9 @@ fn a_role_resolves_its_first_entry_then_falls_back_down_the_list() {
         .collect();
     assert_eq!(history.len(), 1, "{history:?}");
     let h = &history[0];
-    assert_eq!(h["role"], "implementer");
-    assert_eq!(h["workRole"], "developer");
+    assert_eq!(h["role"], "developer");
+    assert!(h.get("workRole").is_none(), "{h}");
+    assert!(h.get("routingRole").is_none(), "{h}");
     assert_eq!(h["accountId"], "claude-1");
     assert_eq!(h["provider"], "claude");
     assert_eq!(h["requestedModel"], "opus");
@@ -283,7 +284,8 @@ fn several_providers_review_across_providers() {
     let recorded = of_type(&events, "PROVIDER_RUN.ROLE.RESOLVED");
     let last = recorded.last().unwrap();
     assert_eq!(last["reviewer_independence"], "cross_provider");
-    assert_eq!(last["workRole"], "reviewer");
+    assert_eq!(last["role"], "reviewer");
+    assert!(last.get("workRole").is_none(), "{last}");
     let done = of_type(&events, "PROVIDER_RUN.FINISH.SUCCEEDED");
     assert_eq!(
         done.last().unwrap()["reviewer_independence"],
@@ -1324,9 +1326,13 @@ fn reports(factory: &ScriptedFactory, id: &str, model: &str) {
             native_thread_id: None,
             usage: Default::default(),
             reported_cost_micros: None,
+            reported_cost_is_incremental: false,
             headers: Vec::new(),
             usage_id: None,
             model: Some(model.to_owned()),
+            launched_model: None,
+            aux_models: Vec::new(),
+            model_usage: Vec::new(),
             usage_reported: None,
             usage_from_session_log: false,
             single_request: false,
@@ -1552,4 +1558,66 @@ fn the_local_test_server_off_switch_is_kept_across_restarts() {
     drop(hub);
     let (_, hub, _) = open(dir.path());
     assert_eq!(hub.local_test_server()["enabled"], json!(true));
+}
+
+#[test]
+fn blank_entry_launches_account_default_model_and_records_model_unavailable_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    factory.account("agy").set_models(Ok(vec![
+        "gemini-4-neon-medium".into(),
+        "claude-opus-5-5-medium".into(),
+    ]));
+    hub.register(spec(json!({
+        "instance_id": "agy",
+        "driver": "antigravity",
+        "account": "agy",
+        "account_home": "system",
+        "billing": "subscription",
+        "models": ["gemini-4-neon-medium", "claude-opus-5-5-medium"]
+    })))
+    .unwrap();
+    hub.models_refresh("agy").unwrap();
+    hub.update(spec(json!({
+        "instance_id": "agy",
+        "default_model": "gemini-4-neon-medium"
+    })))
+    .unwrap();
+    add(&factory, &hub, "claude-2", "claude", &["opus"]);
+
+    hub.set_roles(spec(json!({"roles": [{
+        "role": "developer",
+        "entries": [
+            {"instance_id": "agy", "model": ""},
+            {"instance_id": "claude-2", "model": "opus"}
+        ]
+    }]})))
+    .unwrap();
+
+    // 1. Blank entry resolves to `default_model` in `TurnRequest.model` so launch matches routing.
+    let out = turn(&hub, "wf-default-launch", "implementer");
+    assert_eq!(out["status"], "completed", "{out}");
+    assert_eq!(out["selected"]["instance_id"], "agy", "{out}");
+    let req = factory.account("agy").requests().pop().unwrap();
+    assert_eq!(
+        req.model, "gemini-4-neon-medium",
+        "blank chain entry must pass the resolved account default_model in TurnRequest.model"
+    );
+
+    // 2. When `agy` fails with `ModelUnavailable`, the cooldown is recorded under the resolved
+    //    default model, rotating this turn AND excluding `agy` on the next turn.
+    factory.account("agy").fail_next_turn(ProviderError::new(
+        ErrorKind::ModelUnavailable,
+        "model gone",
+    ));
+    let rotated = turn(&hub, "wf-default-unavail-1", "implementer");
+    assert_eq!(rotated["status"], "completed", "{rotated}");
+    assert_eq!(rotated["selected"]["instance_id"], "claude-2");
+
+    let next = turn(&hub, "wf-default-unavail-2", "implementer");
+    assert_eq!(next["status"], "completed", "{next}");
+    assert_eq!(
+        next["selected"]["instance_id"], "claude-2",
+        "just-failed default model must not be re-offered on the next turn: {next}"
+    );
 }

@@ -54,6 +54,12 @@ fn requests_report_the_service_that_could_not_start_after_runtime_shutdown() {
         .max_blocking_threads(1)
         .build()
         .unwrap();
+    // Hold the only blocking worker so the first poll cannot finish the peer lookup and go on
+    // to queue the workflow task while this runtime is still alive. Without this, a fast peer
+    // lookup let the workflow task run here, and the request reported its own params error
+    // ("Missing proposal") instead of the shutdown.
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let held = worker.spawn_blocking(move || gate.recv().unwrap());
     let mut proposal = Box::pin(workflows::dispatch(
         &state,
         &peer,
@@ -64,7 +70,9 @@ fn requests_report_the_service_that_could_not_start_after_runtime_shutdown() {
         let _entered = worker.enter();
         assert!(proposal.as_mut().now_or_never().is_none());
     }
-    // One blocking worker runs both the peer lookup and this barrier in queue order.
+    release.send(()).unwrap();
+    worker.block_on(held).unwrap();
+    // One blocking worker runs the peer lookup and then this barrier, in queue order.
     worker.block_on(worker.spawn_blocking(|| ())).unwrap();
     let retired = worker.handle().clone();
     worker.shutdown_background();

@@ -105,3 +105,23 @@ it("numbers matched replies on a plan review and renders findings without sugges
   expect(screen.getByText("Comment 1 · Added examples")).toBeVisible();
   expect(screen.getByText(/Examples are missing/)).toBeVisible();
 });
+
+it("keeps a failed refresh retryable and clears history immediately for a different document", async () => {
+  vi.spyOn(daemon, "call")
+    .mockResolvedValueOnce({ review_history: [round] })
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce({ review_history: [{ ...round, verdict: "approve" }] })
+    .mockReturnValue(new Promise(() => {}));
+  const view = render(ReviewThread, { workflowId: "w", kind: "diff", documentId: "review", version: "1" });
+  const toggle = await screen.findByTestId("review-thread-toggle");
+  await view.rerender({ version: "2" });
+  const retry = await screen.findByTestId("review-thread-retry");
+  expect(toggle).toBeInTheDocument();
+  await fireEvent.click(retry);
+  expect(await screen.findByText(/Changes · Approve/)).toBe(toggle);
+  expect(screen.queryByTestId("review-thread-retry")).toBeNull();
+
+  await view.rerender({ documentId: "other" });
+  expect(toggle).not.toBeInTheDocument();
+  expect(screen.queryByTestId("review-thread-toggle")).toBeNull();
+});

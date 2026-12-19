@@ -555,6 +555,9 @@ impl Workflows {
     /// `<workflows_dir>/runs/<workflow_id>/tmp` folder and the scratch folder of any managed
     /// worktree owned by `workflow_id` (even when the worktree checkout itself is retained).
     pub(crate) fn cleanup_run_temp(&self, workflow_id: &str) {
+        if self.stop_review_ask(workflow_id) && self.defer_cleanup_if_driving(workflow_id, false) {
+            return;
+        }
         self.remove_run_temp_dir(workflow_id);
         self.remove_run_baseline_dir(workflow_id);
         if let Some(ws) = self.cfg.ports.workspace.as_ref() {
@@ -567,9 +570,14 @@ impl Workflows {
     }
 
     /// Driver ids in `self.driving` that may still be using `workflow_id`'s temp/scratch folder:
-    /// `workflow_id` itself plus any child devrun owned by it.
+    /// the workflow, its asked-item reads, completion/outside-judge turns, and any child devrun.
     fn driver_ids_for_run(&self, workflow_id: &str) -> Vec<String> {
-        let mut ids = vec![workflow_id.to_owned()];
+        let mut ids = vec![
+            workflow_id.to_owned(),
+            crate::completion::review_ask_key(workflow_id),
+            crate::completion::premerge_ask_key(workflow_id),
+            crate::completion::completion_ask_key(workflow_id),
+        ];
         if let Ok(children) = self.read(|c| {
             let mut stmt = c.prepare("SELECT run_id FROM dev_runs WHERE work_workflow_id = ?1")?;
             let rows = stmt
@@ -582,13 +590,30 @@ impl Workflows {
         ids
     }
 
-    /// Waits up to `timeout` for any active local driver of `workflow_id` (or its child devruns)
-    /// to finish exiting after cancellation.
+    fn active_driver_for_watched(
+        driving: &std::collections::HashMap<String, bool>,
+        watched: &[String],
+    ) -> Option<String> {
+        driving
+            .keys()
+            .find(|active| {
+                watched.iter().any(|id| {
+                    *active == id
+                        || active
+                            .strip_prefix(id.as_str())
+                            .is_some_and(|rest| rest.starts_with(":outside-judge:"))
+                })
+            })
+            .cloned()
+    }
+
+    /// Waits up to `timeout` for any active local driver of `workflow_id` (or its child devruns
+    /// or outside-judge turns) to finish exiting after cancellation.
     pub(crate) fn wait_for_drivers_to_exit(&self, workflow_id: &str, timeout: std::time::Duration) {
         let watched = self.driver_ids_for_run(workflow_id);
         let deadline = std::time::Instant::now() + timeout;
         let mut driving = self.driving.lock().unwrap_or_else(|e| e.into_inner());
-        while watched.iter().any(|id| driving.contains_key(id)) {
+        while Self::active_driver_for_watched(&driving, &watched).is_some() {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 break;
@@ -600,20 +625,21 @@ impl Workflows {
         }
     }
 
-    /// If any local driver/turn for `workflow_id` (or its child devruns) is currently active in
-    /// `self.driving`, queues `(workflow_id, full_cancel)` onto that driver's exit hook and
-    /// returns `true`. Otherwise returns `false` so the caller can clean up immediately.
+    /// If any local driver/turn for `workflow_id` (or its child devruns or outside-judge turns)
+    /// is currently active in `self.driving`, queues `(workflow_id, full_cancel)` onto that
+    /// driver's exit hook and returns `true`. Otherwise returns `false` so the caller can clean
+    /// up immediately.
     pub(crate) fn defer_cleanup_if_driving(&self, workflow_id: &str, full_cancel: bool) -> bool {
         let watched = self.driver_ids_for_run(workflow_id);
         let driving = self.driving.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(busy) = watched.iter().find(|id| driving.contains_key(*id)) else {
+        let Some(busy) = Self::active_driver_for_watched(&driving, &watched) else {
             return false;
         };
         let mut deferred = self
             .deferred_cleanups
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let list = deferred.entry(busy.clone()).or_default();
+        let list = deferred.entry(busy).or_default();
         if let Some((_, existing_full)) = list.iter_mut().find(|(id, _)| id == workflow_id) {
             *existing_full |= full_cancel;
         } else {
@@ -650,7 +676,10 @@ impl Workflows {
             tamma_core::private_dir::list_real_child_names(&self.cfg.dir, &["runs"])
         {
             for name in entries {
-                if terminal.contains(&name) {
+                let owner = name
+                    .strip_prefix(crate::fast_path::investigation::KEY_PREFIX)
+                    .unwrap_or(&name);
+                if terminal.contains(owner) {
                     remove_run_temp_dir(&self.cfg.dir, &name);
                 }
             }

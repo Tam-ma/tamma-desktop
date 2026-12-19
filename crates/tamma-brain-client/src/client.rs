@@ -373,6 +373,8 @@ impl RemoteWorkflowBrain {
                 client_request_id: req.client_request_id.clone(),
                 protocol_version: req.protocol_version.clone(),
                 run_context: req.run_context.clone(),
+                capabilities: req.capabilities.clone(),
+                follow_up_of: None,
             };
             validate_start(&safe)?;
             return self.post(path, &safe, None).await;
@@ -776,6 +778,19 @@ pub fn validate_start(req: &StartRunRequest) -> BrainResult<()> {
         return Err(BrainClientError::Invalid(
             "workflow_id must be a server-side playbook id (1-128 of A-Z a-z 0-9 - _ . :)".into(),
         ));
+    }
+    // A follow-up names its parent run and issue, and starts with the run id the parent handed
+    // out (`<run_id>.follow-up.<issue_number>`), so a second start replays the first.
+    if let Some(f) = &req.follow_up_of {
+        let expected = format!("{}.follow-up.{}", f.run_id, f.issue_number);
+        if !id_ok(&f.run_id)
+            || f.issue_number == 0
+            || req.client_request_id.as_deref() != Some(expected.as_str())
+        {
+            return Err(BrainClientError::Invalid(
+                "a follow-up starts with the run id its parent handed out".into(),
+            ));
+        }
     }
     let t = req.issue.title.trim();
     if t.is_empty() || t.chars().count() > limits::MAX_TITLE_CHARS {

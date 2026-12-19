@@ -238,6 +238,13 @@ impl Port<'_> {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// How many calls the rules classed through a [`Port`] on this thread: what a test counts to
+    /// show the judge classes each path once.
+    pub(crate) static CLASSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl AskPolicy for Port<'_> {
     fn worktree_edits(&self) -> bool {
         self.policy.worktree_edits
@@ -248,6 +255,8 @@ impl AskPolicy for Port<'_> {
     }
 
     fn decide(&self, tool: &str, input: &serde_json::Value, editing: bool) -> AuditEvent {
+        #[cfg(test)]
+        CLASSED.with(|n| n.set(n.get() + 1));
         let call = ApprovalRequest {
             request_id: "judge-target".into(),
             tool_name: tool.into(),

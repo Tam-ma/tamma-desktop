@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
-use std::mem::{size_of, MaybeUninit};
+use std::mem::{size_of, size_of_val, MaybeUninit};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -134,66 +134,125 @@ pub(super) fn process_info(pid: u32) -> Option<ProcessInfo> {
     })
 }
 
-fn list_all_pids() -> Result<Vec<i32>, IdentResult> {
-    // SAFETY: passing null buffer with size 0 queries the number of PIDs.
-    let est_bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    if est_bytes <= 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(match err.kind() {
-            std::io::ErrorKind::PermissionDenied => IdentResult::Denied,
-            _ => IdentResult::Error,
-        });
-    }
-    let count = (est_bytes as usize) / size_of::<i32>() + 64;
-    let mut pids = vec![0i32; count];
-    let buf_bytes = (pids.len() * size_of::<i32>()) as c_int;
-    // SAFETY: `pids` is valid writable memory of `buf_bytes` bytes.
-    let actual_bytes =
-        unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<c_void>(), buf_bytes) };
-    if actual_bytes <= 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(match err.kind() {
-            std::io::ErrorKind::PermissionDenied => IdentResult::Denied,
-            _ => IdentResult::Error,
-        });
-    }
-    let n = (actual_bytes as usize / size_of::<i32>()).min(pids.len());
-    pids.truncate(n);
-    Ok(pids)
+/// How many times a listing is read before giving up while every read fills its buffer.
+const LIST_ATTEMPTS: usize = 8;
+/// Extra PIDs on top of the size query, for processes that start before the read.
+const PID_SLACK: usize = 64;
+/// Extra FD entries on top of the size query, for FDs opened before the read.
+const FD_SLACK: usize = 16;
+
+/// What a libproc listing call returns when it succeeds.
+#[derive(Debug, Clone, Copy)]
+enum ListUnits {
+    /// A count of entries (`proc_listallpids`).
+    Entries,
+    /// A count of bytes (`proc_pidinfo(PROC_PIDLISTFDS)`).
+    Bytes,
 }
 
-fn list_pid_fds(pid: i32) -> Option<Vec<libc::proc_fdinfo>> {
-    // SAFETY: null buffer with size 0 queries the FD buffer size for `pid`.
-    let est = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-    if est <= 0 {
-        return None;
+impl ListUnits {
+    /// How many `size`-byte entries a successful result `ret` stands for.
+    fn entries(self, ret: usize, size: usize) -> usize {
+        match self {
+            Self::Entries => ret,
+            Self::Bytes => ret / size,
+        }
     }
-    let fd_size = size_of::<libc::proc_fdinfo>();
-    let count = (est as usize) / fd_size + 16;
-    let mut fds = vec![
-        libc::proc_fdinfo {
-            proc_fd: 0,
-            proc_fdtype: 0,
-        };
-        count
-    ];
-    let buf_bytes = (fds.len() * fd_size) as c_int;
-    // SAFETY: `fds` is valid writable memory of `buf_bytes` bytes.
-    let actual = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDLISTFDS,
-            0,
-            fds.as_mut_ptr().cast::<c_void>(),
-            buf_bytes,
-        )
+}
+
+/// One libproc listing call: `None` asks for the size, `Some(buf)` reads into `buf`. Returns
+/// the raw libproc result: negative with errno set on failure.
+type ListCall<'a, T> = dyn FnMut(Option<&mut [T]>) -> c_int + 'a;
+
+fn os_error() -> IdentResult {
+    match std::io::Error::last_os_error().kind() {
+        std::io::ErrorKind::PermissionDenied => IdentResult::Denied,
+        _ => IdentResult::Error,
+    }
+}
+
+/// Maps a libproc result to a length. Only a negative result sets errno, so a zero is an
+/// `Error` without reading a stale errno.
+fn listing_len(ret: c_int, units: ListUnits, size: usize) -> Result<usize, IdentResult> {
+    match ret {
+        n if n < 0 => Err(os_error()),
+        0 => Err(IdentResult::Error),
+        n => Ok(units.entries(n as usize, size)),
+    }
+}
+
+/// Reads a libproc listing. The size query gives a first buffer; a read that fills the buffer
+/// may have been cut short (libproc keeps what fits and drops the rest), so it is read again
+/// with a buffer twice as big, never returned.
+fn read_listing<T: Copy>(
+    units: ListUnits,
+    slack: usize,
+    blank: T,
+    call: &mut ListCall<'_, T>,
+) -> Result<Vec<T>, IdentResult> {
+    let size = size_of::<T>();
+    let mut capacity = listing_len(call(None), units, size)? + slack;
+    for _ in 0..LIST_ATTEMPTS {
+        // Keeps every buffer's byte length within `c_int`, as libproc takes it.
+        if capacity > c_int::MAX as usize / size {
+            return Err(IdentResult::Error);
+        }
+        let mut buf = vec![blank; capacity];
+        let n = listing_len(call(Some(&mut buf)), units, size)?;
+        if n < capacity {
+            buf.truncate(n);
+            return Ok(buf);
+        }
+        capacity *= 2;
+    }
+    Err(IdentResult::Error)
+}
+
+/// `buf`'s length in bytes. `read_listing` keeps it within `c_int`.
+fn byte_len<T>(buf: &[T]) -> c_int {
+    size_of_val(buf) as c_int
+}
+
+/// Lists every PID. `proc_listallpids` returns a PID count (not bytes) and lists the newest
+/// processes first, so a short buffer would drop the oldest ones.
+fn list_all_pids() -> Result<Vec<i32>, IdentResult> {
+    read_listing(ListUnits::Entries, PID_SLACK, 0i32, &mut |buf| match buf {
+        // SAFETY: a null buffer with size 0 queries the number of PIDs.
+        None => unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) },
+        // SAFETY: `buf` is valid writable memory of `byte_len(buf)` bytes.
+        Some(buf) => unsafe {
+            libc::proc_listallpids(buf.as_mut_ptr().cast::<c_void>(), byte_len(buf))
+        },
+    })
+}
+
+/// Lists `pid`'s open FDs, or none if they can't be read. `proc_pidinfo(PROC_PIDLISTFDS)`
+/// returns bytes, and a short buffer would drop the highest-numbered FDs.
+fn list_pid_fds(pid: i32) -> Vec<libc::proc_fdinfo> {
+    fds_from(&mut |buf| match buf {
+        // SAFETY: a null buffer with size 0 queries the FD buffer size for `pid`.
+        None => unsafe {
+            libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0)
+        },
+        // SAFETY: `buf` is valid writable memory of `byte_len(buf)` bytes.
+        Some(buf) => unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                buf.as_mut_ptr().cast::<c_void>(),
+                byte_len(buf),
+            )
+        },
+    })
+}
+
+fn fds_from(call: &mut ListCall<'_, libc::proc_fdinfo>) -> Vec<libc::proc_fdinfo> {
+    let blank = libc::proc_fdinfo {
+        proc_fd: 0,
+        proc_fdtype: 0,
     };
-    if actual <= 0 {
-        return None;
-    }
-    let n = (actual as usize / fd_size).min(fds.len());
-    fds.truncate(n);
-    Some(fds)
+    read_listing(ListUnits::Bytes, FD_SLACK, blank, call).unwrap_or_default()
 }
 
 fn inspect_tcp_listener_fd(pid: i32, fd: i32) -> Option<(IpAddr, u16)> {
@@ -283,9 +342,7 @@ pub(super) fn snapshot(deadline: Instant) -> ProbeSnapshot {
                 processes: HashMap::new(),
             };
         }
-        let Some(fds) = list_pid_fds(pid) else {
-            continue;
-        };
+        let fds = list_pid_fds(pid);
         let mut pid_listeners = Vec::new();
         for fd in fds {
             if fd.proc_fdtype != PROX_FDTYPE_SOCKET {
@@ -327,5 +384,165 @@ pub(super) fn snapshot(deadline: Instant) -> ProbeSnapshot {
         result: IdentResult::Ok,
         listeners,
         processes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `proc_listallpids` lists the newest processes first, so a list cut short drops the oldest
+    /// ones: launchd (PID 1) is always the oldest, and a long-running dev server goes with it.
+    #[test]
+    fn pid_list_covers_every_process_from_launchd_to_self() {
+        let pids = list_all_pids().expect("list pids");
+        assert!(
+            pids.contains(&1),
+            "launchd missing from {} pids",
+            pids.len()
+        );
+        let me = std::process::id() as i32;
+        assert!(pids.contains(&me), "self missing from {} pids", pids.len());
+    }
+
+    #[test]
+    fn fd_list_holds_each_open_socket_once_and_no_padding() {
+        use std::os::fd::AsRawFd as _;
+        let socks: Vec<std::net::UdpSocket> = (0..3)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").expect("bind udp"))
+            .collect();
+        let fds = list_pid_fds(std::process::id() as i32);
+        for sock in &socks {
+            let fd = sock.as_raw_fd();
+            let entry = fds.iter().find(|f| f.proc_fd == fd);
+            assert_eq!(
+                entry.map(|f| f.proc_fdtype),
+                Some(PROX_FDTYPE_SOCKET),
+                "fd {fd}"
+            );
+        }
+        // Each FD appears once: a byte count read as an entry count would pad the list with
+        // zeroed `fd 0` entries.
+        let mut numbers: Vec<i32> = fds.iter().map(|f| f.proc_fd).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        assert_eq!(numbers.len(), fds.len());
+    }
+
+    /// A scripted libproc: the size query returns `size`, then each read returns the next
+    /// result, where `FULL` means "filled the whole buffer" in the call's units.
+    const FULL: c_int = c_int::MIN;
+
+    struct Fake {
+        size: c_int,
+        reads: Vec<c_int>,
+        units: ListUnits,
+        seen: Vec<usize>,
+    }
+
+    impl Fake {
+        fn new(units: ListUnits, size: c_int, reads: &[c_int]) -> Self {
+            Self {
+                size,
+                reads: reads.iter().rev().copied().collect(),
+                units,
+                seen: Vec::new(),
+            }
+        }
+
+        fn call<T>(&mut self, buf: Option<&mut [T]>) -> c_int {
+            let Some(buf) = buf else {
+                return self.size;
+            };
+            self.seen.push(buf.len());
+            match self.reads.pop().expect("an unscripted read") {
+                FULL => match self.units {
+                    ListUnits::Entries => buf.len() as c_int,
+                    ListUnits::Bytes => byte_len(buf),
+                },
+                n => n,
+            }
+        }
+    }
+
+    fn set_errno(code: c_int) {
+        // SAFETY: `__error` returns this thread's errno slot.
+        unsafe { *libc::__error() = code };
+    }
+
+    fn pids(fake: &mut Fake) -> Result<Vec<i32>, IdentResult> {
+        read_listing(ListUnits::Entries, PID_SLACK, 0i32, &mut |b| fake.call(b))
+    }
+
+    #[test]
+    fn a_full_read_is_read_again_with_a_doubled_buffer_never_returned() {
+        let mut fake = Fake::new(ListUnits::Entries, 10, &[FULL, FULL, FULL, 5]);
+        assert_eq!(pids(&mut fake).map(|p| p.len()), Ok(5));
+        assert_eq!(fake.seen, vec![74, 148, 296, 592]);
+    }
+
+    #[test]
+    fn a_read_one_short_of_the_buffer_is_kept() {
+        let mut fake = Fake::new(ListUnits::Entries, 10, &[73]);
+        assert_eq!(pids(&mut fake).map(|p| p.len()), Ok(73));
+        assert_eq!(fake.seen, vec![74]);
+    }
+
+    #[test]
+    fn a_listing_that_stays_full_gives_up_after_the_attempt_cap() {
+        let mut fake = Fake::new(ListUnits::Entries, 10, &[FULL; LIST_ATTEMPTS]);
+        assert_eq!(pids(&mut fake), Err(IdentResult::Error));
+        assert_eq!(fake.seen.len(), LIST_ATTEMPTS);
+        assert_eq!(fake.seen.last(), Some(&(74 << (LIST_ATTEMPTS - 1))));
+
+        let mut ok_on_last = vec![FULL; LIST_ATTEMPTS - 1];
+        ok_on_last.push(1);
+        let mut fake = Fake::new(ListUnits::Entries, 10, &ok_on_last);
+        assert_eq!(pids(&mut fake).map(|p| p.len()), Ok(1));
+    }
+
+    #[test]
+    fn a_zero_result_is_an_error_without_reading_a_stale_errno() {
+        set_errno(libc::EPERM);
+        let mut fake = Fake::new(ListUnits::Entries, 0, &[]);
+        assert_eq!(pids(&mut fake), Err(IdentResult::Error));
+        set_errno(libc::EPERM);
+        let mut fake = Fake::new(ListUnits::Entries, 10, &[0]);
+        assert_eq!(pids(&mut fake), Err(IdentResult::Error));
+    }
+
+    #[test]
+    fn a_negative_result_reports_errno() {
+        set_errno(libc::EPERM);
+        let mut fake = Fake::new(ListUnits::Entries, -1, &[]);
+        assert_eq!(pids(&mut fake), Err(IdentResult::Denied));
+        let mut fake = Fake::new(ListUnits::Entries, 10, &[-1]);
+        set_errno(libc::EIO);
+        assert_eq!(pids(&mut fake), Err(IdentResult::Error));
+        set_errno(libc::EPERM);
+        let mut fake = Fake::new(ListUnits::Entries, 10, &[-1]);
+        assert_eq!(pids(&mut fake), Err(IdentResult::Denied));
+    }
+
+    #[test]
+    fn a_buffer_past_c_int_bytes_is_an_error_before_any_read() {
+        let mut fake = Fake::new(ListUnits::Entries, c_int::MAX, &[]);
+        assert_eq!(pids(&mut fake), Err(IdentResult::Error));
+        assert!(fake.seen.is_empty());
+    }
+
+    #[test]
+    fn fd_listings_count_bytes_and_come_back_empty_when_unreadable() {
+        let entry = size_of::<libc::proc_fdinfo>() as c_int;
+        let mut fake = Fake::new(ListUnits::Bytes, 10 * entry, &[FULL, 3 * entry]);
+        assert_eq!(fds_from(&mut |b| fake.call(b)).len(), 3);
+        assert_eq!(fake.seen, vec![26, 52]);
+
+        let mut fake = Fake::new(ListUnits::Bytes, 10 * entry, &[FULL; LIST_ATTEMPTS]);
+        assert!(fds_from(&mut |b| fake.call(b)).is_empty());
+        assert_eq!(fake.seen.len(), LIST_ATTEMPTS);
+
+        let mut fake = Fake::new(ListUnits::Bytes, -1, &[]);
+        assert!(fds_from(&mut |b| fake.call(b)).is_empty());
     }
 }

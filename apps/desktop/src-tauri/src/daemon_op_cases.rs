@@ -212,6 +212,8 @@ cases! {
     GovernanceEnvironmentsList "governance_environments_list" => "governance.environments.list", "{}";
     GovernanceEnvironmentsSet "governance_environments_set" => "governance.environments.set", r#"{"targets":[{"kind":"ssh","name":"web-1","environment":"dev","read_only_role":true,"redacting":true}]}"#;
     GovernanceDialSet "governance_dial_set" => "governance.dial.set", r#"{"value":0}"#;
+    GovernanceActionOverrideList "governance_action_override_list" => "governance.action_override.list", "{}";
+    GovernanceActionOverrideSet "governance_action_override_set" => "governance.action_override.set", r#"{"action_id":"orc.resolve.ambiguity","level":100,"acknowledged":"always-ask-warning/1"}"#;
     GovernanceHostsList "governance_hosts_list" => "governance.hosts.list", r#"{"project_id":"p1"}"#;
     GovernanceHostsGrant "governance_hosts_grant" => "governance.hosts.grant", r#"{"project_id":"p1","host":"api.vendor.example","port":8443,"source_request_id":"r1"}"#
         => r#"{"project_id":"p1","host":"api.vendor.example","port":8443,"source_request_id":"r1","kind":"secret"}"#;

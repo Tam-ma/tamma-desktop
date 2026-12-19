@@ -3596,4 +3596,528 @@ mod tests {
             }
         });
     }
+
+    /// Regression test: a coding agent (Codex) running in a worktree inside Tamma's state root
+    /// writes test files via shell heredocs wrapped in `/bin/zsh -lc ...` whose bodies contain
+    /// relative imports (`../src/app.js`, `../test-support/http.js`). Heredoc DATA is not a path
+    /// the command reads or writes; only the redirect target is.
+    #[test]
+    fn data_heredoc_relative_paths_in_state_root_worktree_are_not_governance_change() {
+        use crate::approvals::ReadPolicy;
+        let state = LazyLock::force(&STATE);
+        let worktree = state.join("worktrees/hash123/wf-heredoc-repro");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        let inner = concat!(
+            "mkdir -p test-support\n",
+            "cat > test-support/http.js <<'EOF'\n",
+            "import { createApp } from '../src/app.js';\n",
+            "EOF\n",
+            "cat > test/london.test.js <<'EOF'\n",
+            "import { serve } from '../test-support/http.js';\n",
+            "EOF",
+        );
+        let zsh_str = format!("/bin/zsh -lc \"{inner}\"");
+        let tee_inner = concat!(
+            "tee test-support/http.js <<EOF\n",
+            "import { createApp } from '../src/app.js';\n",
+            "EOF",
+        );
+        let tee_zsh = format!("/bin/zsh -lc \"{tee_inner}\"");
+        let js_with_node_and_policy = concat!(
+            "mkdir -p test\n",
+            "cat > test/london.test.js <<'EOF'\n",
+            "import test from 'node:test';\n",
+            "import { createApp } from '../src/app.js';\n",
+            "const config = { policy: 'strict', approve: true };\n",
+            "const url = `http://127.0.0.1:${port}`;\n",
+            "EOF",
+        );
+
+        // On Unix Codex runs POSIX commands via `"shell"`; on Windows `"shell"` is treated as
+        // cmd/PowerShell (`AskReason::NonPosixShell`, no POSIX heredoc stripping) while `"Bash"`
+        // is Git Bash.
+        let posix_tool = if cfg!(windows) { "Bash" } else { "shell" };
+        let cases = [
+            (
+                "zsh -lc string",
+                req(posix_tool, json!({ "command": zsh_str })),
+            ),
+            (
+                "zsh -lc argv",
+                req(posix_tool, json!({ "command": ["/bin/zsh", "-lc", inner] })),
+            ),
+            (
+                "zsh -lc argv with node:test, policy, template literal",
+                req(
+                    posix_tool,
+                    json!({ "command": ["/bin/zsh", "-lc", js_with_node_and_policy] }),
+                ),
+            ),
+            (
+                "direct cat heredoc",
+                req("Bash", json!({ "command": inner })),
+            ),
+            (
+                "zsh -lc tee heredoc",
+                req(posix_tool, json!({ "command": tee_zsh })),
+            ),
+            (
+                "direct tee heredoc",
+                req("Bash", json!({ "command": tee_inner })),
+            ),
+        ];
+
+        for (label, r) in &cases {
+            for sandbox in [false, true] {
+                let entry = floor_entry(Some(&worktree), r, &[], None, sandbox, None, None, false);
+                assert!(
+                    entry
+                        .as_ref()
+                        .is_none_or(|e| e.action_id != "governance.change" && !e.refused),
+                    "{label} (sandbox={sandbox}) must not hit state-root governance.change: {entry:?}"
+                );
+            }
+            for sandbox in [false, true] {
+                let policy = ReadPolicy {
+                    dial: 75,
+                    worktree_edits: true,
+                    sandbox_verified: sandbox,
+                    ..ReadPolicy::default()
+                };
+                assert!(
+                    !policy.refused(Some(&worktree), r),
+                    "{label} (sandbox={sandbox}) must not be refused"
+                );
+                assert!(
+                    policy.allows(Some(&worktree), r),
+                    "{label} (sandbox={sandbox}) must be allowed at dial 75"
+                );
+                let dec = policy.classify_decision("p", "r", Some(&worktree), r);
+                assert_eq!(
+                    (
+                        dec.action.primary.action_id.as_str(),
+                        dec.action.primary.level
+                    ),
+                    ("fs.write", Some(25)),
+                    "{label} (sandbox={sandbox}) must classify as fs.write 25: {:?}",
+                    dec.action
+                );
+                assert!(
+                    dec.action
+                        .all_entries()
+                        .all(|e| e.action_id != "governance.change"),
+                    "{label} (sandbox={sandbox}) must not classify as governance.change: {:?}",
+                    dec.action
+                );
+            }
+        }
+
+        // Real reads/writes outside the worktree (into the enclosing state root) MUST stay refused.
+        for bad in [
+            "echo hi > ../escape.txt",
+            "/bin/zsh -lc \"echo hi > ../escape.txt\"",
+            "cat ../../secret",
+            "/bin/zsh -lc \"cat ../../secret\"",
+            "cp x ../y",
+            "/bin/zsh -lc \"cp x ../y\"",
+            "cat > ../escape.txt <<'EOF'\nhi\nEOF",
+            "/bin/zsh -lc \"cat > ../escape.txt <<'EOF'\nhi\nEOF\"",
+            "bash -c 'cat > a.js <<EOF\n../x\nEOF\ncat \"$1\"' _ ../secret",
+        ] {
+            let r = req("shell", json!({ "command": bad }));
+            let entry = floor_entry(Some(&worktree), &r, &[], None, true, None, None, false);
+            assert!(
+                entry.as_ref().is_some_and(|e| e.refused),
+                "escape command must stay refused: {bad} -> {entry:?}"
+            );
+        }
+
+        // An interpreter heredoc (`python3 - <<'PY'`) is code, not a data heredoc: unchanged.
+        let py = "python3 - <<'PY'\nprint('hello')\nPY";
+        let py_req = req("Bash", json!({ "command": py }));
+        let py_unsandboxed = floor_entry(
+            Some(&worktree),
+            &py_req,
+            &[],
+            None,
+            false,
+            None,
+            None,
+            false,
+        );
+        assert!(
+            py_unsandboxed.as_ref().is_some_and(is_unresolved),
+            "unsandboxed python heredoc stays unresolved/Ask: {py_unsandboxed:?}"
+        );
+        let py_sandboxed =
+            floor_entry(Some(&worktree), &py_req, &[], None, true, None, None, false);
+        assert!(
+            py_sandboxed.is_none(),
+            "sandboxed python heredoc stays Clear: {py_sandboxed:?}"
+        );
+        for py_escape in [
+            "/bin/zsh -lc \"python3 - <<'PY'\nopen('../secret')\nPY\"",
+            "/bin/zsh -lc \"cat > test-support/http.js <<'EOF'\nimport '../src/app.js'\nEOF\npython3 - <<'PY'\nopen('../secret')\nPY\"",
+        ] {
+            let py_escape_req = req("shell", json!({ "command": py_escape }));
+            let py_escape_entry = floor_entry(
+                Some(&worktree),
+                &py_escape_req,
+                &[],
+                None,
+                true,
+                None,
+                None,
+                false,
+            );
+            assert!(
+                py_escape_entry
+                    .as_ref()
+                    .is_some_and(|e| e.refused && e.action_id == "governance.change"),
+                "python heredoc wrapped in zsh -lc keeps today's treatment: {py_escape} -> {py_escape_entry:?}"
+            );
+        }
+    }
+
+    /// P1-1: Native shell requests with an argv array (`{"command": [...]}`) must be joined into
+    /// properly quoted command text before every approval check, never classified as empty
+    /// (`fs.read` 0).
+    #[test]
+    fn array_shell_command_classifies_governance_and_outside_writes_not_empty_read() {
+        use crate::approvals::ReadPolicy;
+        let state = LazyLock::force(&STATE);
+        let worktree = state.join("worktrees/hash123/wf-array-cmd");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        let policy = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            sandbox_verified: true,
+            ..ReadPolicy::default()
+        };
+
+        // Settings / governance command in array and wrapped string forms -> governance.change
+        // 101, never auto-allowed (on both Unix and Windows, including `"shell"`).
+        let gov_inner = "cat > test/x.js <<'EOF'\nimport '../src/app.js'\nEOF\ntamma dial 75";
+        for (label, gov_req) in [
+            (
+                "array",
+                req(
+                    "shell",
+                    json!({ "command": ["/bin/zsh", "-lc", gov_inner] }),
+                ),
+            ),
+            (
+                "wrapped string",
+                req(
+                    "shell",
+                    json!({ "command": format!("/bin/zsh -lc \"{gov_inner}\"") }),
+                ),
+            ),
+        ] {
+            let gov_dec = policy.classify_decision("p", "r", Some(&worktree), &gov_req);
+            assert_eq!(
+                (
+                    gov_dec.action.primary.action_id.as_str(),
+                    gov_dec.action.primary.level,
+                ),
+                ("governance.change", Some(101)),
+                "{label} governance command must classify as governance.change 101: {:?}",
+                gov_dec.action
+            );
+            assert!(!policy.allows(Some(&worktree), &gov_req));
+        }
+
+        // Outside write in array form -> fs.write.outside 101, never auto-allowed.
+        let outside_req = req(
+            "shell",
+            json!({
+                "command": [
+                    "/bin/zsh",
+                    "-lc",
+                    "cat > /tmp/other.js <<'EOF'\nimport '../src/app.js'\nEOF"
+                ]
+            }),
+        );
+        let outside_dec = policy.classify_decision("p", "r", Some(&worktree), &outside_req);
+        assert_eq!(
+            (
+                outside_dec.action.primary.action_id.as_str(),
+                outside_dec.action.primary.level,
+            ),
+            ("fs.write.outside", Some(101)),
+            "array outside write must classify as fs.write.outside 101: {:?}",
+            outside_dec.action
+        );
+        assert!(!policy.allows(Some(&worktree), &outside_req));
+
+        // Ordinary in-worktree write in array form -> fs.write 25, allowed at dial 75 for a POSIX
+        // shell tool (`"shell"` on Unix, `"Bash"` on Windows where `"shell"` is NonPosixShell).
+        let write_input = json!({
+            "command": [
+                "/bin/zsh",
+                "-lc",
+                "cat > test/x.js <<'EOF'\nimport '../src/app.js'\nEOF"
+            ]
+        });
+        let write_req = req("shell", write_input.clone());
+        let write_dec = policy.classify_decision("p", "r", Some(&worktree), &write_req);
+        assert_eq!(
+            (
+                write_dec.action.primary.action_id.as_str(),
+                write_dec.action.primary.level,
+            ),
+            ("fs.write", Some(25)),
+            "array in-worktree write must classify as fs.write 25: {:?}",
+            write_dec.action
+        );
+        if cfg!(windows) {
+            assert!(
+                !policy.allows(Some(&worktree), &write_req),
+                "non-POSIX `shell` tool stays asked on Windows"
+            );
+            let bash_write_req = req("Bash", write_input);
+            let bash_dec = policy.classify_decision("p", "r", Some(&worktree), &bash_write_req);
+            assert_eq!(
+                (
+                    bash_dec.action.primary.action_id.as_str(),
+                    bash_dec.action.primary.level,
+                ),
+                ("fs.write", Some(25)),
+                "Bash array in-worktree write must classify as fs.write 25: {:?}",
+                bash_dec.action
+            );
+            assert!(policy.allows(Some(&worktree), &bash_write_req));
+        } else {
+            assert!(policy.allows(Some(&worktree), &write_req));
+        }
+
+        // Malformed command arrays must fail closed as shell.opaque (101), never fs.read 0.
+        for bad in [json!({ "command": [] }), json!({ "command": ["ls", 1] })] {
+            let bad_req = req("shell", bad.clone());
+            let bad_dec = policy.classify_decision("p", "r", Some(&worktree), &bad_req);
+            assert_eq!(
+                (
+                    bad_dec.action.primary.action_id.as_str(),
+                    bad_dec.action.primary.level,
+                ),
+                ("shell.opaque", Some(101)),
+                "malformed array command must fail closed: {bad} -> {:?}",
+                bad_dec.action
+            );
+            assert!(!policy.allows(Some(&worktree), &bad_req));
+        }
+    }
+
+    /// P1-2: Unquoted heredoc delimiters (`<<EOF`, `<<-EOF`) expand `$VAR` / `${VAR}`, so an
+    /// injected credential variable inside an unquoted heredoc body must remain visible to the
+    /// secret check (`fs.read.secrets` 101). Paired quoted delimiters (`<<'EOF'`, `<<"EOF"`,
+    /// `<<\EOF`) do not expand and stay `fs.write` 25.
+    #[test]
+    fn unquoted_heredoc_credential_expansion_stays_secret_read_while_quoted_is_write() {
+        use crate::approvals::ReadPolicy;
+        let state = LazyLock::force(&STATE);
+        let worktree = state.join("worktrees/hash123/wf-heredoc-secret");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        tamma_secrets::guard::remember_secret_env_name("HEREDOC_P12_EXAMPLE_TOKEN");
+
+        let policy = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            sandbox_verified: true,
+            ..ReadPolicy::default()
+        };
+
+        let unquoted_cases = [
+            (
+                "wrapped $VAR",
+                req(
+                    "Bash",
+                    json!({ "command": "bash -c 'cat > x <<EOF\n$HEREDOC_P12_EXAMPLE_TOKEN\nEOF'" }),
+                ),
+            ),
+            (
+                "wrapped ${VAR}",
+                req(
+                    "Bash",
+                    json!({ "command": "bash -c 'cat > x <<EOF\n${HEREDOC_P12_EXAMPLE_TOKEN}\nEOF'" }),
+                ),
+            ),
+            (
+                "array wrapped $VAR",
+                req(
+                    "shell",
+                    json!({ "command": ["bash", "-c", "cat > x <<EOF\n$HEREDOC_P12_EXAMPLE_TOKEN\nEOF"] }),
+                ),
+            ),
+            (
+                "direct $VAR",
+                req(
+                    "Bash",
+                    json!({ "command": "cat > x <<EOF\n$HEREDOC_P12_EXAMPLE_TOKEN\nEOF" }),
+                ),
+            ),
+            (
+                "wrapped tab-stripped <<-EOF",
+                req(
+                    "Bash",
+                    json!({ "command": "bash -c 'cat > x <<-EOF\n\t$HEREDOC_P12_EXAMPLE_TOKEN\n\tEOF'" }),
+                ),
+            ),
+        ];
+
+        for (label, r) in &unquoted_cases {
+            let dec = policy.classify_decision("p", "r", Some(&worktree), r);
+            assert_eq!(
+                (
+                    dec.action.primary.action_id.as_str(),
+                    dec.action.primary.level
+                ),
+                ("fs.read.secrets", Some(101)),
+                "unquoted heredoc ({label}) must classify as fs.read.secrets 101: {:?}",
+                dec.action
+            );
+            assert!(
+                !policy.allows(Some(&worktree), r),
+                "unquoted heredoc ({label}) must not auto-allow at dial 75"
+            );
+        }
+
+        let quoted_cases = [
+            (
+                "wrapped single-quoted <<'EOF'",
+                req(
+                    "Bash",
+                    json!({ "command": "bash -c \"cat > x <<'EOF'\n\\$HEREDOC_P12_EXAMPLE_TOKEN\nEOF\"" }),
+                ),
+            ),
+            (
+                "wrapped double-quoted <<\"EOF\"",
+                req(
+                    "Bash",
+                    json!({ "command": "bash -c 'cat > x <<\"EOF\"\n$HEREDOC_P12_EXAMPLE_TOKEN\nEOF'" }),
+                ),
+            ),
+            (
+                "wrapped backslash-quoted <<\\EOF",
+                req(
+                    "Bash",
+                    json!({ "command": "bash -c 'cat > x <<\\EOF\n$HEREDOC_P12_EXAMPLE_TOKEN\nEOF'" }),
+                ),
+            ),
+            (
+                "direct single-quoted <<'EOF'",
+                req(
+                    "Bash",
+                    json!({ "command": "cat > x <<'EOF'\n$HEREDOC_P12_EXAMPLE_TOKEN\nEOF" }),
+                ),
+            ),
+            (
+                "unquoted longer name that only starts with the credential name",
+                req(
+                    "Bash",
+                    json!({ "command": "cat > x <<EOF\n$HEREDOC_P12_EXAMPLE_TOKEN_SUFFIX\nEOF" }),
+                ),
+            ),
+            (
+                "unquoted $$ (process id) followed by literal text",
+                req(
+                    "Bash",
+                    json!({ "command": "cat > x <<EOF\n$$HEREDOC_P12_EXAMPLE_TOKEN\nEOF" }),
+                ),
+            ),
+            (
+                "unquoted literal relative path without secret",
+                req(
+                    "Bash",
+                    json!({ "command": "bash -c 'cat > test/x.js <<EOF\nimport \"../src/app.js\"\nEOF'" }),
+                ),
+            ),
+        ];
+
+        for (label, r) in &quoted_cases {
+            let dec = policy.classify_decision("p", "r", Some(&worktree), r);
+            assert_eq!(
+                (
+                    dec.action.primary.action_id.as_str(),
+                    dec.action.primary.level
+                ),
+                ("fs.write", Some(25)),
+                "quoted/literal heredoc ({label}) must classify as fs.write 25: {:?}",
+                dec.action
+            );
+            assert!(
+                policy.allows(Some(&worktree), r),
+                "quoted/literal heredoc ({label}) must auto-allow at dial 75"
+            );
+        }
+    }
+
+    /// P2-3: `sh -c "<script with data heredoc>" name arg` strips only the data heredoc inside the
+    /// script operand while preserving the wrapper and positional operands so benign positional
+    /// args are not falsely refused and real escaping positional paths still hit the fence.
+    #[test]
+    fn shell_c_with_positional_operands_strips_data_heredoc_and_checks_positional_paths() {
+        use crate::approvals::ReadPolicy;
+        let state = LazyLock::force(&STATE);
+        let worktree = state.join("worktrees/hash123/wf-heredoc-pos");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        let benign = req(
+            "Bash",
+            json!({
+                "command": "sh -c \"cat > test/x.js <<'EOF'\nimport '../src/app.js'\nEOF\" name arg"
+            }),
+        );
+        for sandbox in [false, true] {
+            let entry = floor_entry(
+                Some(&worktree),
+                &benign,
+                &[],
+                None,
+                sandbox,
+                None,
+                None,
+                false,
+            );
+            assert!(
+                entry
+                    .as_ref()
+                    .is_none_or(|e| e.action_id != "governance.change" && !e.refused),
+                "benign sh -c positional args (sandbox={sandbox}) must not refuse: {entry:?}"
+            );
+        }
+        let policy = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            sandbox_verified: true,
+            ..ReadPolicy::default()
+        };
+        let dec = policy.classify_decision("p", "r", Some(&worktree), &benign);
+        assert_eq!(
+            (
+                dec.action.primary.action_id.as_str(),
+                dec.action.primary.level
+            ),
+            ("fs.write", Some(25)),
+            "benign sh -c with positional args must classify as fs.write 25: {:?}",
+            dec.action
+        );
+        assert!(policy.allows(Some(&worktree), &benign));
+
+        // Real positional path outside the worktree MUST still hit the state-root fence.
+        for escaping in [
+            "sh -c \"cat > test/x.js <<'EOF'\nimport '../src/app.js'\nEOF\" name ../secret",
+            "bash -c 'cat > a.js <<EOF\n../x\nEOF\ncat \"$1\"' _ ../secret",
+        ] {
+            let r = req("Bash", json!({ "command": escaping }));
+            let entry = floor_entry(Some(&worktree), &r, &[], None, true, None, None, false);
+            assert!(
+                entry.as_ref().is_some_and(|e| e.refused),
+                "escaping positional operand must stay refused: {escaping} -> {entry:?}"
+            );
+        }
+    }
 }

@@ -48,6 +48,8 @@ pub struct CloudStep<'a> {
     pub diff: Option<&'a str>,
     /// Tamma's own last test and lint output of the change.
     pub checks: Option<&'a str>,
+    /// Live turn id shared between `WORKFLOW.INPUTS.RECORDED` and `COST.TURN.RECORDED`.
+    pub live_turn_id: Option<&'a str>,
 }
 
 fn cut(text: &str, max: usize) -> String {
@@ -110,7 +112,9 @@ impl Workflows {
     pub fn cloud_turn_inputs(&self, wf: &WorkflowRow, step: &CloudStep<'_>) -> Result<String> {
         let asked = self.request_inputs(wf)?;
         let kept = self.cloud_outputs(&wf.workflow_id)?;
-        let mut set = InputSet::new(DEFINITION, step.role, step.role);
+        let mut set = InputSet::new(DEFINITION, step.stage_id, step.role)
+            .with_policy_stage(step.role)
+            .with_brain_role(Some(step.role));
         let mut available = std::collections::BTreeSet::new();
         let mut out = String::new();
         let section = |out: &mut String, title: &str, body: &str| {
@@ -246,6 +250,7 @@ impl Workflows {
                     project_id: &wf.project_id,
                     run_id: Some(step.run_id),
                     turn_id: &turn_id,
+                    live_turn_id: step.live_turn_id,
                 },
                 &set,
             )
