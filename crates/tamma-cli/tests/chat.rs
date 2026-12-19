@@ -719,7 +719,7 @@ async fn chat_ignores_readonly_workflow_status_and_refuses_ambiguous_projects() 
                 "chat",
                 "--project",
                 &project_id,
-                "How is run 1 going?",
+                "Look up run 1 for me.",
                 "--json",
             ],
             None,
