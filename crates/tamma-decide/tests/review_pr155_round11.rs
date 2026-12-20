@@ -270,7 +270,8 @@ fn h19_git_push_floors_at_85_when_index_tracks_secret_or_fails_closed() {
     let c = MatchContext::for_run(&run)
         .with_project_root(&run)
         .with_home_dir(&home)
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
 
     // Clean index -> verified tamma/ push stays 60.
     table_with(
@@ -327,7 +328,8 @@ fn m9_byte_safe_v4_index_multibyte_and_300_fuzzed_indexes_never_panic() {
     let c = MatchContext::for_run(&run)
         .with_project_root(&run)
         .with_home_dir(&home)
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
 
     // Must not panic, and clean v4 index keeps `git diff --cached` at 1 and `git push` at 60.
     table_with(
@@ -452,7 +454,8 @@ fn m10_fail_closed_history_and_index_edge_cases() {
     let c = MatchContext::for_run(&run)
         .with_project_root(&run)
         .with_home_dir(&home)
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
 
     // Fresh `git init` with NO `.git/index` yet -> `git diff --cached` stays 1!
     assert!(!run.join(".git/index").exists());
@@ -592,7 +595,8 @@ fn m11_fetch_pull_ls_remote_verify_configured_remote_and_low_dotdot_refspec() {
     let c = MatchContext::for_run(&run)
         .with_project_root(&run)
         .with_home_dir(&home)
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
 
     // Outside-project local path remotes -> 101.
     floor_with(

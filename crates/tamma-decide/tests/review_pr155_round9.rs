@@ -383,7 +383,8 @@ fn h10_fail_closed_secret_walk_git_objects_stash_and_archives() {
     let c = MatchContext::for_run(&run)
         .with_project_root(&run)
         .with_home_dir(tmp.p().join("home"))
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
 
     // Every recursive search over a tree with `.env` hits 85 (M6: asks by default, overridable
     // by dial), regardless of exclude/include/glob/ignore flags or 600-entry padding.

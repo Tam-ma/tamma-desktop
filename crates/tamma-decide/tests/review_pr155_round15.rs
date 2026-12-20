@@ -164,7 +164,8 @@ fn make_repo(tag: &str, with_env: bool) -> (Tmp, PathBuf, PathBuf, MatchContext)
         .with_project_root(&repo)
         .with_home_dir(&home)
         .with_test_commands(vec![vec!["cargo".into(), "test".into()]])
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
     (tmp, home, repo, ctx)
 }
 
@@ -340,7 +341,8 @@ fn round15_over_raises_reflog_no_includes_cd_and_rg_dotfiles() {
     let ctx_rgignore = MatchContext::for_run(&repo)
         .with_project_root(&repo)
         .with_home_dir(repo.parent().expect("parent").join("home"))
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
     floor_with(
         &ctx_rgignore,
         "R15 rg foo with .rgignore still >= 85",

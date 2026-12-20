@@ -196,7 +196,8 @@ fn h22_h23_h24_h25_explicit_arity_check_and_double_dash_disambiguation() {
     let c = MatchContext::for_run(&run)
         .with_project_root(&run)
         .with_home_dir(&home)
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
 
     // H22: bare `--pretty` must NOT swallow `-p`/`-U3`/`--raw`; bare `--format` -> 85.
     floor_with(
@@ -365,7 +366,8 @@ fn l3_global_and_xdg_gitconfig_insteadof_and_fail_closed() {
     let c = MatchContext::for_run(&run)
         .with_project_root(&proj)
         .with_home_dir(&home)
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
 
     // L3: `gl` rewrites to outside via `~/.gitconfig` -> 101 for fetch/pull/ls-remote/push!
     floor_with(
@@ -477,6 +479,62 @@ fn l4_oversized_git_config_fails_closed_fast() {
         oversized.is_empty(),
         "L4 read files over the 1 MiB git config cap: {oversized:?}"
     );
+}
+
+/// L4: every `url` and `pushurl` value counts toward `MAX_GIT_CONFIG_ENTRIES` (10k), not only
+/// remote names and `insteadOf` rules. Many URLs under one remote, all well under the 1 MiB
+/// size cap, must fail closed rather than be walked one by one. No timing involved: the walks
+/// get all the time they want.
+#[test]
+fn l4_url_and_pushurl_values_count_toward_the_entry_cap() {
+    for (tag, key, lines, want_over_cap) in [
+        ("l4-url-under", "url", 9_990usize, false),
+        ("l4-url-over", "url", 10_001, true),
+        ("l4-pushurl-over", "pushurl", 10_001, true),
+    ] {
+        let tmp = Tmp::new(tag);
+        let home = tmp.p().join("home");
+        let run = tmp.p().join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        init_git_repo(&run, Some("https://example.com/repo.git"));
+
+        let cfg_path = run.join(".git/config");
+        let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        cfg.push_str("[remote \"origin\"]\n");
+        for i in 0..lines {
+            cfg.push_str(&format!("\t{key} = https://example.com/m{i}.git\n"));
+        }
+        assert!(
+            cfg.len() < 1024 * 1024,
+            "{tag}: must stay under the size cap"
+        );
+        std::fs::write(&cfg_path, cfg).unwrap();
+
+        let c = MatchContext::for_run(&run)
+            .with_project_root(&run)
+            .with_home_dir(&home)
+            .with_log_fallbacks(false)
+            .with_walk_budget(Duration::from_secs(600));
+        for cmd in [
+            "git fetch origin",
+            "git fetch --all",
+            "git ls-remote origin",
+        ] {
+            let (id, lv) = bash_with(&c, cmd);
+            if want_over_cap {
+                assert_eq!(
+                    lv, 101,
+                    "{tag}: `{cmd}` got {id} ({lv}), want 101 (over the cap)"
+                );
+            } else {
+                assert_eq!(
+                    lv, 3,
+                    "{tag}: `{cmd}` got {id} ({lv}), want 3 (under the cap)"
+                );
+            }
+        }
+    }
 }
 
 /// A path as a gitconfig value or subsection may hold it: `\` starts an escape there, so a

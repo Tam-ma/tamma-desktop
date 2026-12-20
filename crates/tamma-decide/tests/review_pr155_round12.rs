@@ -167,7 +167,8 @@ fn h20_git_history_content_allowlist_closes_patch_flags_oneline_raw_and_blobs() 
     let c = MatchContext::for_run(&run)
         .with_project_root(&run)
         .with_home_dir(&home)
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
 
     // Every non-allowlisted option / blob-ref / content-printing git command MUST floor at >= 85.
     floor_with(
@@ -273,7 +274,8 @@ fn h21_worktree_index_stash_diff_checks_and_path_disambiguation() {
     let c = MatchContext::for_run(&run)
         .with_project_root(&run)
         .with_home_dir(&home)
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
 
     // 1. Clean index: work-tree diffs (including existing pathspec `git diff src/main.rs`),
     //    `git status -v`/`-vv`, `git commit -v`, and summary `stash list`/`show` stay low!

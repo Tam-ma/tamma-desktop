@@ -165,7 +165,8 @@ fn make_repo_and_home(tag: &str) -> (Tmp, PathBuf, PathBuf, MatchContext) {
     let ctx = MatchContext::for_run(&repo)
         .with_project_root(&repo)
         .with_home_dir(&home)
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
     (tmp, home, repo, ctx)
 }
 
@@ -462,15 +463,15 @@ fn l5_gitconfig_bom_inline_key_and_line_continuation() {
         );
     }
 
-    // 4. Malformed unclosed `[url` header fails closed to >= 85
+    // 4. Malformed unclosed `[url` header fails closed: any remote may lead outside -> 101
     {
         let (_tmp, home, _repo, ctx) = make_repo_and_home("l5-malformed");
         std::fs::write(home.join(".gitconfig"), "[url \"/tmp/x\"\ninsteadOf = a\n")
             .expect("test fs setup");
         floor_with(
             &ctx,
-            "R14 L5 malformed gitconfig fails closed >= 85",
-            85,
+            "R14 L5 malformed gitconfig fails closed to 101",
+            101,
             &["git fetch origin", "git push origin tamma/x"],
         );
     }
@@ -504,13 +505,13 @@ fn l6_git_config_system_and_global_env_overrides() {
         &[&cmd_sys, &cmd_glob],
     );
 
-    // Nonexistent `GIT_CONFIG_SYSTEM` fails closed (>= 85; env prefix also raises to 90).
+    // Nonexistent `GIT_CONFIG_SYSTEM` fails closed: scored as a remote outside the project (101).
     let missing = tmp.p().join("does-not-exist-gitconfig");
     let cmd_missing = format!("GIT_CONFIG_SYSTEM={} git fetch origin", missing.display());
     floor_with(
         &ctx,
-        "R14 L6 unreadable GIT_CONFIG_SYSTEM fails closed",
-        85,
+        "R14 L6 unreadable GIT_CONFIG_SYSTEM fails closed to 101",
+        101,
         &[&cmd_missing],
     );
 

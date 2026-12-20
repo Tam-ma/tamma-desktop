@@ -86,7 +86,8 @@ struct GitConfigRemotes {
     /// `(prefix_to_replace, replacement_base)` from `[url "<base>"] pushInsteadOf = <prefix>`.
     push_instead_of: Vec<(String, String)>,
     /// L3/L4: Set when a config file could not be read/parsed cleanly, contained `[include]`/
-    /// `[includeIf]`, exceeded `MAX_GIT_CONFIG_BYTES` (1 MiB) or `MAX_GIT_CONFIG_ENTRIES` (10k),
+    /// `[includeIf]`, exceeded `MAX_GIT_CONFIG_BYTES` (1 MiB) or `MAX_GIT_CONFIG_ENTRIES` (10k
+    /// remotes, `url`/`pushurl` values and rewrite rules together),
     /// or hit the 150ms walk deadline -> fail closed: scored as a remote outside the project
     /// (101).
     failed_closed: bool,
@@ -182,7 +183,8 @@ const MAX_WALK_DURATION: std::time::Duration = std::time::Duration::from_millis(
 /// The most a test may give the walks (`MatchContext::with_walk_budget`).
 #[cfg(any(test, feature = "test-fixtures"))]
 const MAX_TEST_WALK_DURATION: std::time::Duration = std::time::Duration::from_secs(600);
-// L4: Hard caps on git config parsing (per file / total remotes + url rules) and packed-refs.
+// L4: Hard caps on git config parsing (per file / remotes, url and pushurl values and rewrite
+// rules together) and packed-refs.
 const MAX_GIT_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_GIT_CONFIG_ENTRIES: usize = 10_000;
 const MAX_PACKED_REFS_BYTES: u64 = 4 * 1024 * 1024;
@@ -343,9 +345,21 @@ impl Default for MatchContext {
             bundled_cli: None,
             tree_walk_entry_cap: MAX_TREE_WALK_ENTRIES,
             #[cfg(any(test, feature = "test-fixtures"))]
-            walk_budget: MAX_WALK_DURATION,
+            walk_budget: test_default_walk_budget(),
         }
     }
+}
+
+/// The walk budget a test context starts with: `MAX_WALK_DURATION`, or
+/// `TAMMA_TEST_WALK_BUDGET_MS` when set. CI runs the review-round tests with it at 0, so a test
+/// that checks what a walk finds but leaves the budget at its default fails every time instead
+/// of only on a slow runner. Not in shipped builds.
+#[cfg(any(test, feature = "test-fixtures"))]
+fn test_default_walk_budget() -> std::time::Duration {
+    super::host_disk::var("TAMMA_TEST_WALK_BUDGET_MS")
+        .ok()
+        .and_then(|ms| ms.trim().parse::<u64>().ok())
+        .map_or(MAX_WALK_DURATION, std::time::Duration::from_millis)
 }
 
 impl MatchContext {
@@ -17568,6 +17582,17 @@ fn parse_git_config_into(
     walk_deadline: std::time::Instant,
 ) -> bool {
     const MAX_GIT_CONFIG_LINE_BYTES: usize = 64 * 1024;
+    // Every remote, `url`, `pushurl` and rewrite rule counts toward `MAX_GIT_CONFIG_ENTRIES`,
+    // across all the files read into the same tables, so the remote walk that follows is bounded
+    // by the cap rather than by the walk deadline.
+    let mut url_values: usize = remotes.values().map(|(u, p)| u.len() + p.len()).sum();
+    let over_cap = |remotes: &BTreeMap<String, (Vec<String>, Vec<String>)>,
+                    url_values: usize,
+                    instead_of: &Vec<(String, String)>,
+                    push_instead_of: &Vec<(String, String)>| {
+        remotes.len() + url_values + instead_of.len() + push_instead_of.len()
+            > MAX_GIT_CONFIG_ENTRIES
+    };
 
     enum Section {
         None,
@@ -17702,8 +17727,7 @@ fn parse_git_config_into(
                         section = Section::Url(sub);
                     }
                 }
-                if remotes.len() + instead_of.len() + push_instead_of.len() > MAX_GIT_CONFIG_ENTRIES
-                {
+                if over_cap(remotes, url_values, instead_of, push_instead_of) {
                     return true;
                 }
                 continue;
@@ -17724,8 +17748,10 @@ fn parse_git_config_into(
                             let entry = remotes.entry(name.clone()).or_default();
                             if key.eq_ignore_ascii_case("url") {
                                 entry.0.push(val);
+                                url_values += 1;
                             } else if key.eq_ignore_ascii_case("pushurl") {
                                 entry.1.push(val);
+                                url_values += 1;
                             }
                         }
                         Section::Url(base) => {
@@ -17737,9 +17763,7 @@ fn parse_git_config_into(
                         }
                         Section::None => {}
                     }
-                    if remotes.len() + instead_of.len() + push_instead_of.len()
-                        > MAX_GIT_CONFIG_ENTRIES
-                    {
+                    if over_cap(remotes, url_values, instead_of, push_instead_of) {
                         return true;
                     }
                 }
@@ -18071,7 +18095,9 @@ fn rewrite_git_remote_url(
 /// remote (`Some(name)`) or all configured remotes (`None`, e.g. `git fetch --all` or bare
 /// `git fetch`), applying both repo and global/XDG `insteadOf`/`pushInsteadOf` rules:
 /// - Local path or `file://` URL outside the project -> `RemoteUrlRisk::OutsideProject` (101)
-/// - Local path or `file://` URL inside the project, `ext::...`, or failed-closed config -> `InsideProjectOrLocal` (85)
+/// - Local path or `file://` URL inside the project, or `ext::...` -> `InsideProjectOrLocal` (85)
+/// - A config that failed closed (unreadable, `[include]`, malformed, over a cap or past the walk
+///   deadline) -> `OutsideProject` (101): it may name a remote outside the project
 /// - Network URL -> `SafeNetwork`
 fn evaluate_configured_remote_url_risk(
     repo: &GitRepoInfo,
@@ -18128,8 +18154,9 @@ fn evaluate_configured_remote_url_risk(
             }
         }
     } else {
-        // The loaders cap the remotes at `MAX_GIT_CONFIG_ENTRIES`, and the walk stops at the first
-        // one outside the project.
+        // Bounded without a deadline: the parser counts every remote, `url` and `pushurl` toward
+        // `MAX_GIT_CONFIG_ENTRIES` and fails closed past it, and the walk stops at the first
+        // remote outside the project.
         for (urls, pushurls) in cfg.remotes.values() {
             for u in urls {
                 worst = worse_remote_url_risk(worst, check_url(u));

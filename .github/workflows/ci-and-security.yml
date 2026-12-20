@@ -300,6 +300,18 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
+      # #923: a review-round test that checks what a walk finds must give its walks time
+      # (`with_walk_budget`); left at the 150 ms default it fails only on a slow runner. With the
+      # default at 0 here, such a test fails on every run instead.
+      - name: Review-round tests with no default walk time
+        if: steps.check.outputs.has_cargo == 'true'
+        env:
+          TAMMA_TEST_WALK_BUDGET_MS: "0"
+        run: |
+          cargo test --locked -p tamma-decide \
+            --test review_pr155_round9 --test review_pr155_round10 --test review_pr155_round11 \
+            --test review_pr155_round12 --test review_pr155_round13 --test review_pr155_round14 \
+            --test review_pr155_round15
       # #316: the Linux sandbox's escape tests must run, not skip. First as the runner comes
       # (no bubblewrap: the Landlock + seccomp mechanism), then with bubblewrap installed and
       # unprivileged user namespaces allowed, where the full level must pass too.
