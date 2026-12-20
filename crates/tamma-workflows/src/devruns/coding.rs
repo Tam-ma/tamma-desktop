@@ -1287,10 +1287,16 @@ impl State {
                         next.revise(SESSION, SESSION, note, true, code)
                     }
                     VERIFY => next.revise(VERIFY, fix_stage, Some(VERIFY_FAILED_NOTE), true, code),
-                    // Only the reviewer's own "no" rejects the edit; a review step that failed,
-                    // stopped or gave no receipt judged nothing.
+                    // Only the reviewer's own "no" rejects the edit, read from its verdict and
+                    // not from the code shown (failing tests show `tests_not_passing`); a
+                    // review step that failed, stopped or gave no receipt judged nothing.
                     RED_REVIEW => {
-                        next.red_review_rejected(fix_stage, code, code == "needs_revision")
+                        let rejected = receipt.is_some_and(|r| {
+                            !r.turn_stopped
+                                && r.status != super::receipt::Status::Failed
+                                && r.review_approved == Some(false)
+                        });
+                        next.red_review_rejected(fix_stage, code, rejected)
                     }
                     SELF_REVIEW => next.revise(SELF_REVIEW, GREEN, None, true, code),
                     s => next.revise(s, s, None, true, code),
@@ -6195,6 +6201,30 @@ mod tests {
                 .orchestrator_may_decide_red_edit(CHOICE_APPROVE_RED_EDIT, Some("r"))
                 .is_ok());
         }
+    }
+
+    /// A review that said no while the tests failed is still a rejection: it is recorded by
+    /// the verdict, not by the code the rerun shows.
+    #[test]
+    fn a_review_that_said_no_with_failing_tests_rejects_the_edit() {
+        let a = decide(
+            &edited_three_times(),
+            BY_ORCHESTRATOR,
+            CHOICE_APPROVE_RED_EDIT,
+            Some("AC-2 asks only for a non-empty greeting."),
+        );
+        let no = StepReceipt {
+            review_approved: Some(false),
+            tests_passed: Some(false),
+            ..ok(RED_REVIEW, CodingReceipt::default())
+        };
+        let s = a.advance(Some(&no), 0);
+        assert_eq!(s.stage, GREEN);
+        assert_eq!(rerun(&s).0, Some("tests_not_passing"));
+        assert_eq!(s.red_edit_rejected, [SHA2]);
+        assert_eq!(s.red_edit_restored, [SHA2]);
+        assert!(s.approved_red_changes.is_empty());
+        assert_eq!(s.red_tests_sha256.as_deref(), Some(SHA));
     }
 
     /// What the decisions remember survives the bookmark the run is kept in.

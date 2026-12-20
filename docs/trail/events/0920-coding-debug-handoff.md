@@ -39,7 +39,9 @@ The second re-check found that redaction ran line by line after clipping. A priv
 split over lines, or a token cut at the 160-character clip, escaped it. Each file is now
 redacted whole before diffing, and paths too. A review step that failed (a failed step, a
 stopped turn, an unreadable receipt) was recorded as a rejection; now only the reviewer's
-"no" is, and a failed review still approves nothing.
+"no" is, and a failed review still approves nothing. The third re-check found that the "no"
+was read from the code shown, which says `tests_not_passing` when the tests also failed, so
+that rejection was lost. It is now read from the review's verdict.
 
 ## What we learned
 A policy budget shared by several kinds of failure must not send them all to the same next
@@ -63,6 +65,8 @@ and rejected), or a different path loops.
 Redact before you cut. Redaction patterns match whole secrets, so clipping or splitting text
 first leaves pieces no pattern recognises. A failure to get a verdict is not a verdict: keep
 "the step failed" apart from "the reviewer said no", or a flaky step blocks the Orchestrator.
+Decide on the data, not on a label derived from it for display: a label has one value per
+case, and the first matching case hides the others.
 
 ## Keep doing
 Keep the shell contract test, which checks that every choice constant's value equals its name
