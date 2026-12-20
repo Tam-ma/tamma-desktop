@@ -466,7 +466,48 @@ pub fn load_dir(dir: &Path) -> Loaded {
             }
         }
     }
+    refuse_cycles(&mut loaded);
     loaded
+}
+
+/// Sets aside each flow whose `load.leftovers` start leads, through other loaded flows, back
+/// to itself: flows that start each other would never end. (A flow starting itself is refused
+/// by its own check.)
+fn refuse_cycles(loaded: &mut Loaded) {
+    let starts: Vec<(String, String)> = loaded
+        .flows
+        .iter()
+        .filter_map(|f| crate::machine::leftovers_flow(f).map(|to| (f.id.clone(), to)))
+        .collect();
+    let leads_back = |id: &str| {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut next: Vec<&str> = vec![id];
+        while let Some(at) = next.pop() {
+            for (_, to) in starts.iter().filter(|(from, _)| from == at) {
+                if to == id {
+                    return true;
+                }
+                if seen.insert(to.as_str()) {
+                    next.push(to);
+                }
+            }
+        }
+        false
+    };
+    for flow in std::mem::take(&mut loaded.flows) {
+        match crate::machine::leftovers_flow(&flow) {
+            Some(to) if leads_back(&flow.id) => loaded.broken.push(Broken {
+                reason: format!(
+                    "load.leftovers starts {to}, which leads back to {}: the flows start each \
+                     other in a cycle",
+                    flow.id
+                ),
+                version: Some(flow.version.to_string()),
+                id: flow.id,
+            }),
+            _ => loaded.flows.push(flow),
+        }
+    }
 }
 
 /// Loads `files` (`(id, definition)`), checking each one; a bad one is set aside with its
@@ -491,6 +532,7 @@ pub fn load_for_engine(files: &[(&str, &str)], engine: u32) -> Loaded {
             }),
         }
     }
+    refuse_cycles(&mut loaded);
     loaded
 }
 

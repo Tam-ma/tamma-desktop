@@ -521,13 +521,23 @@ pub struct LeftoverParams {
     pub stop_on: Vec<String>,
 }
 
-/// Refuses a definition whose `load.leftovers` starts a flow it does not declare
-/// (`requires.flows`), or stops on a trigger the flow never starts on (a typo would silently
-/// never stop).
+/// Refuses a definition whose `load.leftovers` starts the flow itself or a workflow built into
+/// Tamma, starts a flow it does not declare (`requires.flows`), or stops on a trigger the flow
+/// never starts on (a typo would silently never stop). A cycle through other flows is refused
+/// once they are all loaded ([`leftovers_flow`]).
 pub(crate) fn check_leftovers(flow: &SharedFlow) -> std::result::Result<(), String> {
     let Some(ask) = stage_params::<LeftoverParams>(&flow.stages, LEFTOVERS.id) else {
         return Ok(());
     };
+    if ask.flow == flow.id {
+        return Err("load.leftovers starts itself".into());
+    }
+    if crate::engine::definition(&ask.flow).is_some() {
+        return Err(format!(
+            "load.leftovers starts {}, a workflow built into Tamma",
+            ask.flow
+        ));
+    }
     if !flow.requires.flows.contains_key(&ask.flow) {
         return Err(format!(
             "load.leftovers starts {}, which requires.flows does not name",
@@ -545,6 +555,11 @@ pub(crate) fn check_leftovers(flow: &SharedFlow) -> std::result::Result<(), Stri
         )),
         None => Ok(()),
     }
+}
+
+/// The flow `flow`'s `load.leftovers` starts, when it has that step.
+pub(crate) fn leftovers_flow(flow: &SharedFlow) -> Option<String> {
+    stage_params::<LeftoverParams>(&flow.stages, LEFTOVERS.id).map(|p| p.flow)
 }
 
 /// `load.report` takes no parameters.
