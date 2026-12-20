@@ -141,9 +141,8 @@ pub struct ThreadsConfig {
     /// Trusted exporter keys for `tamma-local-export-v1` archives.
     pub trusted_import_keys: Vec<TrustedKey>,
     pub faults: Arc<Faults>,
-    /// The worktree flow's plan; `None` is the shipped one. A plan comes only from
-    /// `Plan::shipped` or `Plan::from_definition`, so it passed the flow loader (tests run
-    /// the flow with other parameters this way).
+    /// The worktree flow's plan, which the flow loader checked; `None` (nothing in the app
+    /// hands one over yet) keeps the checkout code below it.
     pub worktree_flow: Option<tamma_workflows::worktree_flow::Plan>,
 }
 

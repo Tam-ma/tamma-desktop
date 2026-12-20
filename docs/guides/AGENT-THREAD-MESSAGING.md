@@ -304,6 +304,15 @@ Open **Settings**, then find **Agents**. Changes save immediately to the local c
 
 Cross-project delivery needs both the cross-project setting and the governance decision. The current implementation does not queue a human approval for a rejected cross-project send.
 
+### Projects with several repositories
+
+These settings behave differently for the project folder and for another repository of the project that an agent works in:
+
+- **Project folder:** the switch in Settings → Agents applies to every project on this computer and wins over the folder's own setting, even when the folder says `false`.
+- **Another repository:** its own explicit `false` wins over that switch. A repository that says nothing doesn't block. Settings of its own that don't parse, or a repository that is gone, count as `false`. Its `true` never overrides the project folder.
+
+An agent works in another repository only when the host gives threads a worktree flow that allows it. The app doesn't do that yet.
+
 You can inspect the effective values with:
 
 ```sh

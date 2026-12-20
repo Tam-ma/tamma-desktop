@@ -1,12 +1,12 @@
 {
-  "id": "run.worktrees.prepare",
+  "id": "sample.worktrees.make",
   "version": "1.0.0",
   "requires": {
     "engine": ">=1"
   },
   "runs": "inline",
-  "title": "Prepare a run's worktree",
-  "description": "Give a run or a thread its own checkout of the repository it works in: use the one already registered for it, or make one. Runs inside the checkout step of a run or a thread, not by itself.",
+  "title": "Sample: make a checkout",
+  "description": "A made-up flow for tests: find the checkout made for this work, use it, or make one.",
   "triggers": {
     "workflow-checkout": {},
     "thread-checkout": {}
@@ -14,7 +14,7 @@
   "stages": [
     {
       "kind": "action",
-      "stage_id": "targets",
+      "stage_id": "look",
       "action": "worktree.status",
       "params": {
         "child_repos": "project"
@@ -22,13 +22,13 @@
     },
     {
       "kind": "action",
-      "stage_id": "reuse",
+      "stage_id": "use",
       "action": "worktree.reuse",
       "params": {}
     },
     {
       "kind": "action",
-      "stage_id": "create",
+      "stage_id": "make",
       "action": "worktree.create",
       "params": {
         "base_ref": "HEAD",

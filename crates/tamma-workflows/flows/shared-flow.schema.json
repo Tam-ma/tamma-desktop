@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Tamma shared local flow, definition format 1",
-  "description": "A flow shipped with the app and run the same way on every tier. Each step names one primitive action and the parameters the flow gives it; the primitive checks its own parameters and keeps its own floors. The app refuses a definition that does not match this format, and only that flow is off.",
+  "description": "A flow run the same way on every tier, provided to the app (it ships none). Each step names one primitive action and the parameters the flow gives it; the primitive checks its own parameters and keeps its own floors. The app refuses a definition that does not match this format, and only that flow is off.",
   "type": "object",
   "additionalProperties": false,
   "required": ["id", "version", "requires", "title", "description", "triggers", "stages"],
@@ -36,7 +36,7 @@
         "additionalProperties": false,
         "properties": {
           "skip_if_completed_within_secs": { "type": "integer", "minimum": 0 },
-          "outcomes": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true, "minItems": 1 }
+          "outcomes": { "description": "The outcomes of a completed run's last step that count as a recent run. The loader also checks each name against the outcomes the last step's primitive can give, which this format cannot see.", "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true, "minItems": 1 }
         },
         "dependentRequired": {
           "skip_if_completed_within_secs": ["outcomes"],

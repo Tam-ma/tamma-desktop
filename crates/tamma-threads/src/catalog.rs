@@ -56,6 +56,18 @@ pub(crate) fn runtime_value<'a>(runtime: &'a [(String, Value)], path: &str) -> O
 
 /// Runtime overrides for a project (dot path → value).
 pub(crate) fn runtime_overrides(c: &Connection, key: &str) -> Result<Vec<(String, Value)>> {
+    let mut overrides = own_overrides(c, key)?;
+    if key != "global" {
+        // The desktop messaging switches apply to every project on this machine.
+        overrides.extend(own_overrides(c, "global")?.into_iter().filter(|(path, _)| {
+            path == "agents" || path == "agents.messaging" || path.starts_with("agents.messaging.")
+        }));
+    }
+    Ok(overrides)
+}
+
+/// The runtime overrides set for `key` itself, without the machine-wide messaging switches.
+pub(crate) fn own_overrides(c: &Connection, key: &str) -> Result<Vec<(String, Value)>> {
     let mut stmt = c.prepare_cached(
         "SELECT path, value FROM config_runtime WHERE project_key = ?1 ORDER BY path",
     )?;
@@ -64,23 +76,10 @@ pub(crate) fn runtime_overrides(c: &Connection, key: &str) -> Result<Vec<(String
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let mut overrides: Vec<(String, Value)> = rows
+    Ok(rows
         .into_iter()
         .filter_map(|(p, v)| serde_json::from_str(&v).ok().map(|v| (p, v)))
-        .collect();
-    if key != "global" {
-        // The desktop messaging switches apply to every project on this machine.
-        overrides.extend(
-            runtime_overrides(c, "global")?
-                .into_iter()
-                .filter(|(path, _)| {
-                    path == "agents"
-                        || path == "agents.messaging"
-                        || path.starts_with("agents.messaging.")
-                }),
-        );
-    }
-    Ok(overrides)
+        .collect())
 }
 
 fn generation(c: &Connection, key: &str) -> Result<i64> {

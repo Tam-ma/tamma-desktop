@@ -1,4 +1,5 @@
-//! A child thread's checkout comes from the shared flow `run.worktrees.prepare`. The flow says
+//! A child thread's checkout comes from the worktree flow the host hands threads (here a
+//! made-up one). The flow says
 //! which repositories a child may work in: its parent's, or another one the project recorded.
 //! A recorded repository's folder is read from the project's list and checked again at use.
 #![allow(clippy::disallowed_types)]
@@ -7,7 +8,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{err_code, git, ok, Fx};
+use common::{err_code, flow_with_child_repos, git, ok, Fx};
 use serde_json::{json, Value};
 
 /// A repository with one commit (a worktree needs one).
@@ -52,6 +53,46 @@ fn project_with_api(fx: &Fx, t: &tamma_threads::Threads) -> (String, String, Pat
     (project, parent, api)
 }
 
+/// The fixture's threads, handed a worktree flow that lets a child work in another repository.
+fn threads(fx: &Fx) -> tamma_threads::Threads {
+    let mut cfg = fx.config();
+    cfg.worktree_flow = Some(flow_with_child_repos("project"));
+    tamma_threads::Threads::open(cfg, fx.sink()).unwrap()
+}
+
+#[test]
+fn without_a_worktree_flow_children_stay_home_and_are_checked_out_as_before() {
+    let fx = Fx::new();
+    // As the app runs today: the host hands no flow.
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    assert_eq!(
+        err_code(&t, "thread.delegate", delegate(&parent, &api)),
+        "THREAD.SCOPE_MISMATCH"
+    );
+    let d = ok(&t, "thread.delegate", delegate(&parent, &fx.repo));
+    let wt = PathBuf::from(d["thread"]["worktree_path"].as_str().unwrap());
+    assert!(wt.join("README.md").exists());
+    let child = d["thread"]["thread_id"].as_str().unwrap();
+    let ready = fx
+        .events_of("THREAD.WORKSPACE.READY")
+        .into_iter()
+        .find(|e| e["threadId"] == child)
+        .unwrap();
+    for key in ["flowId", "flowVersion", "reused"] {
+        assert!(ready.get(key).is_none(), "{key}");
+    }
+}
+
+#[test]
+fn a_restart_without_the_flow_refuses_a_child_waiting_for_another_repository() {
+    let fx = Fx::new();
+    let got = checkout_after_restart(&fx, None, |_, _, _, _| {});
+    assert_eq!(got["thread"]["workspace_state"], "failed");
+    assert!(got["thread"]["worktree_path"].is_null());
+    untouched(&fx, &fx.repo.join("api"));
+}
+
 fn delegate(parent: &str, repo: &Path) -> Value {
     json!({"parent_thread_id": parent, "role": "developer", "task": "Fix the API", "repo_path": repo})
 }
@@ -63,7 +104,7 @@ fn thread(t: &tamma_threads::Threads, id: &str) -> Value {
 #[test]
 fn a_child_works_in_another_repository_the_project_recorded() {
     let fx = Fx::new();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api) = project_with_api(&fx, &t);
     let d = ok(&t, "thread.delegate", delegate(&parent, &api));
     assert_eq!(d["thread"]["workspace_state"], "ready", "{d}");
@@ -78,7 +119,7 @@ fn a_child_works_in_another_repository_the_project_recorded() {
         .into_iter()
         .find(|e| e["threadId"] == child)
         .unwrap();
-    assert_eq!(ready["flowId"], "run.worktrees.prepare");
+    assert_eq!(ready["flowId"], "sample.worktrees.make");
     assert_eq!(ready["flowVersion"], "1.0.0");
     assert_eq!(ready["reused"], false);
 }
@@ -86,7 +127,7 @@ fn a_child_works_in_another_repository_the_project_recorded() {
 #[test]
 fn a_child_in_its_parents_repository_is_checked_out_as_before() {
     let fx = Fx::new();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, _) = project_with_api(&fx, &t);
     let d = ok(&t, "thread.delegate", delegate(&parent, &fx.repo));
     let wt = PathBuf::from(d["thread"]["worktree_path"].as_str().unwrap());
@@ -96,7 +137,7 @@ fn a_child_in_its_parents_repository_is_checked_out_as_before() {
 #[test]
 fn a_repository_the_project_did_not_record_is_refused() {
     let fx = Fx::new();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, _) = project_with_api(&fx, &t);
     let web = fx.repo.join("web");
     committed_repo(&web, "web.rs");
@@ -119,16 +160,16 @@ fn checkout_after(
     fx: &Fx,
     between: impl FnOnce(&tamma_threads::Threads, &str, &Path, &str),
 ) -> Value {
-    checkout_after_restart(fx, None, between)
+    checkout_after_restart(fx, Some(flow_with_child_repos("project")), between)
 }
 
-/// [`checkout_after`], with the restart running the worktree flow `flow` (`None`: shipped).
+/// [`checkout_after`], with the restart running the worktree flow `flow`.
 fn checkout_after_restart(
     fx: &Fx,
     flow: Option<tamma_workflows::worktree_flow::Plan>,
     between: impl FnOnce(&tamma_threads::Threads, &str, &Path, &str),
 ) -> Value {
-    let t = fx.threads();
+    let t = threads(fx);
     let (project, parent, api) = project_with_api(fx, &t);
     fx.faults.arm("checkout.before", 1);
     let d = ok(&t, "thread.delegate", delegate(&parent, &api));
@@ -141,16 +182,6 @@ fn checkout_after_restart(
     let t = tamma_threads::Threads::open(cfg, fx.sink()).unwrap();
     t.recover().unwrap();
     thread(&t, &child)
-}
-
-/// The shipped worktree flow with `child_repos` set to `value`.
-fn flow_with_child_repos(value: &str) -> tamma_workflows::worktree_flow::Plan {
-    let mut flow: Value = serde_json::from_str(include_str!(
-        "../../tamma-workflows/flows/run.worktrees.prepare/1.0.0.json"
-    ))
-    .unwrap();
-    flow["stages"][0]["params"]["child_repos"] = json!(value);
-    tamma_workflows::worktree_flow::Plan::from_definition(&flow.to_string()).unwrap()
 }
 
 /// No branch Tamma made and no worktree entry in the repository at `dir`.
@@ -212,7 +243,7 @@ fn a_recorded_repository_swapped_after_the_check_is_refused_by_the_checkout() {
     let fx = Fx::new();
     let outside = fx.base.join("outside");
     committed_repo(&outside, "secret.rs");
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api) = project_with_api(&fx, &t);
     // Between the flow's check and the checkout, the folder becomes a link to outside.
     let (swap, to) = (api.clone(), outside.clone());
@@ -274,7 +305,7 @@ fn a_flow_that_keeps_children_home_refuses_another_repository_at_admission() {
 #[test]
 fn a_child_in_another_repository_is_governed_by_that_repository() {
     let fx = Fx::new();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api) = project_with_api(&fx, &t);
     ok(
         &t,
@@ -292,7 +323,7 @@ fn a_child_in_another_repository_is_governed_by_that_repository() {
 #[test]
 fn another_repository_cannot_loosen_the_projects_rules() {
     let fx = Fx::new();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api) = project_with_api(&fx, &t);
     // The project's runtime rules deny the child; `api` says nothing.
     ok(
@@ -320,7 +351,7 @@ fn a_child_in_another_repository_runs_that_repositorys_setup() {
         }),
         std::sync::Arc::new(|_, _| {}),
     );
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api) = project_with_api(&fx, &t);
     let d = ok(&t, "thread.delegate", delegate(&parent, &api));
     assert_eq!(d["thread"]["workspace_state"], "ready", "{d}");
@@ -369,7 +400,7 @@ fn a_child_in_another_repository_never_goes_without_a_checkout() {
         "display_name = \"Scout\"\ndescription = \"Looks around.\"\nprompt_template = \"roles/reviewer\"\nrouting_role = \"developer\"\ndefault_workspace_mode = \"scratch\"\n",
     )
     .unwrap();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api) = project_with_api(&fx, &t);
     let scout = |repo: &Path| {
         let mut d = delegate(&parent, repo);
@@ -405,7 +436,7 @@ fn deny_in(t: &tamma_threads::Threads, repo: &Path, key: &str) {
 #[test]
 fn a_grandchild_works_under_the_rules_of_its_parents_repository() {
     let fx = Fx::new();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api) = project_with_api(&fx, &t);
     let child = child_in_api(&t, &parent, &api, true);
     deny_in(&t, &api, "agent-action:delegate.reviewer");
@@ -426,7 +457,7 @@ fn a_grandchild_works_under_the_rules_of_its_parents_repository() {
 #[test]
 fn work_in_another_repository_resumes_only_if_that_repository_still_allows_it() {
     let fx = Fx::new();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api) = project_with_api(&fx, &t);
     let child = child_in_api(&t, &parent, &api, false);
     ok(&t, "thread.drive", json!({"thread_id": child}));
@@ -441,7 +472,7 @@ fn work_in_another_repository_resumes_only_if_that_repository_still_allows_it() 
 #[test]
 fn a_role_the_two_repositories_define_differently_is_refused() {
     let fx = Fx::new();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api) = project_with_api(&fx, &t);
     // In `api`, "developer" names another role than in the project folder.
     std::fs::create_dir_all(api.join(".tamma")).unwrap();
@@ -481,7 +512,7 @@ fn governance_file(repo: &Path, text: &str) {
 #[test]
 fn a_child_of_one_repository_working_in_another_is_under_the_rules_of_both() {
     let fx = Fx::new();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api, web) = project_with_api_and_web(&fx, &t);
     let child = child_in_api(&t, &parent, &api, true);
     // `api` (where its parent works) denies reviewers; `web` says nothing.
@@ -509,7 +540,7 @@ fn a_child_of_one_repository_working_in_another_is_under_the_rules_of_both() {
 #[test]
 fn a_repository_caps_the_autonomy_of_work_in_it() {
     let fx = Fx::new();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api) = project_with_api(&fx, &t);
     let parent_level = thread(&t, &parent)["thread"]["autonomy_level"]
         .as_u64()
@@ -540,7 +571,7 @@ fn a_repository_caps_the_autonomy_of_work_in_it() {
 #[test]
 fn a_repository_floor_above_the_childs_level_is_refused() {
     let fx = Fx::new();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api) = project_with_api(&fx, &t);
     let parent_level = thread(&t, &parent)["thread"]["autonomy_level"]
         .as_u64()
@@ -562,7 +593,7 @@ fn a_repository_floor_above_the_childs_level_is_refused() {
 #[test]
 fn a_repository_that_asks_a_person_keeps_the_question() {
     let fx = Fx::new();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api) = project_with_api(&fx, &t);
     governance_file(
         &api,
@@ -582,7 +613,7 @@ fn a_repository_that_asks_a_person_keeps_the_question() {
 #[test]
 fn a_grandchild_resumes_only_while_its_repositorys_rules_allow_it() {
     let fx = Fx::new();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api) = project_with_api(&fx, &t);
     let child = child_in_api(&t, &parent, &api, true);
     let d = ok(
@@ -599,7 +630,7 @@ fn a_grandchild_resumes_only_while_its_repositorys_rules_allow_it() {
 #[test]
 fn a_panel_under_a_repository_has_the_narrowest_size_of_all_rules() {
     let fx = Fx::new();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api) = project_with_api(&fx, &t);
     let child = child_in_api(&t, &parent, &api, true);
     let refused = |members: u8| {
@@ -609,21 +640,19 @@ fn a_panel_under_a_repository_has_the_narrowest_size_of_all_rules() {
     governance_file(&api, "[panel]\nmin_members = 3\n");
     assert!(
         refused(2).contains("a review panel has 3-3 members"),
-        "{}",
-        refused(2)
+        "another refusal"
     );
     governance_file(&api, "[panel]\nmax_members = 2\n");
     assert!(
         refused(3).contains("a review panel has 2-2 members"),
-        "{}",
-        refused(3)
+        "another refusal"
     );
 }
 
 #[test]
 fn a_role_the_repository_defines_differently_under_the_same_name_is_refused() {
     let fx = Fx::new();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api) = project_with_api(&fx, &t);
     // Same id, another definition: a different turn budget.
     ok(
@@ -641,7 +670,7 @@ fn a_role_the_repository_defines_differently_under_the_same_name_is_refused() {
 #[test]
 fn work_in_a_repository_whose_folder_is_gone_does_not_resume() {
     let fx = Fx::new();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api) = project_with_api(&fx, &t);
     let child = child_in_api(&t, &parent, &api, false);
     ok(&t, "thread.drive", json!({"thread_id": child}));
@@ -660,7 +689,7 @@ fn work_in_a_repository_whose_folder_is_gone_does_not_resume() {
 #[test]
 fn work_in_a_repository_swapped_for_a_link_does_not_resume() {
     let fx = Fx::new();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api) = project_with_api(&fx, &t);
     let child = child_in_api(&t, &parent, &api, false);
     ok(&t, "thread.drive", json!({"thread_id": child}));
@@ -681,7 +710,7 @@ fn work_in_a_repository_swapped_for_a_link_does_not_resume() {
 #[test]
 fn work_whose_role_a_repository_now_defines_differently_stops() {
     let fx = Fx::new();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api) = project_with_api(&fx, &t);
     let parked = child_in_api(&t, &parent, &api, false);
     let queued = child_in_api(&t, &parent, &api, false);
@@ -722,7 +751,7 @@ fn work_whose_role_a_repository_now_defines_differently_stops() {
 #[test]
 fn a_repository_cap_below_the_floor_is_named_in_the_refusal() {
     let fx = Fx::new();
-    let t = fx.threads();
+    let t = threads(&fx);
     let (_, parent, api) = project_with_api(&fx, &t);
     let parent_level = thread(&t, &parent)["thread"]["autonomy_level"]
         .as_u64()
@@ -740,6 +769,6 @@ fn a_repository_cap_below_the_floor_is_named_in_the_refusal() {
         .call("thread.delegate", "test", delegate(&parent, &api))
         .unwrap_err()
         .to_string();
-    assert!(refused.contains("at most 50"), "{refused}");
-    assert!(refused.contains("51"), "{refused}");
+    assert!(refused.contains("at most 50"), "another refusal");
+    assert!(refused.contains("51"), "the floor is not named");
 }

@@ -190,52 +190,17 @@ pub(crate) fn checkout_base_branch(
     }
 }
 
-impl Workflows {
-    /// A run's checkout, from the worktree flow `run.worktrees.prepare`. `start_from_origin`
-    /// may ask the forge: it is asked only when the flow follows the setting and a new
-    /// checkout is made.
-    pub(crate) fn workflow_checkout(
-        &self,
-        ws: &tamma_git::Workspace,
-        wf: &WorkflowRow,
-        repo: &std::path::Path,
-        start_from_origin: impl Fn() -> bool,
-    ) -> tamma_git::Result<tamma_git::WorktreeRecord> {
-        checkout_with(&self.worktree_plan()?, ws, wf, repo, &start_from_origin)
-    }
-}
-
-fn checkout_with(
-    plan: &crate::worktree_flow::Plan,
+pub(crate) fn workflow_checkout(
     ws: &tamma_git::Workspace,
     wf: &WorkflowRow,
     repo: &std::path::Path,
-    start_from_origin: &dyn Fn() -> bool,
+    start_from_origin: impl FnOnce() -> bool,
 ) -> tamma_git::Result<tamma_git::WorktreeRecord> {
     let remediation = wf.outputs.get("completion_remediation");
-    // The checkout comes from the shared flow `run.worktrees.prepare`. A remediation's new
-    // generation starts from its verified commit on the integration branch, never the remote.
-    let revision =
-        remediation.and_then(|r| r["revision"].as_str().zip(r["integration_branch"].as_str()));
-    let checkout = crate::worktree_flow::Checkout {
-        trigger: crate::worktree_flow::WORKFLOW_CHECKOUT,
-        owner: &wf.workflow_id,
-        source: repo,
-        recorded_under: None,
-        project_folder: None,
-        base_ref: match revision {
-            Some((_, base_branch)) => Some(base_branch),
-            None => wf.params["base_ref"].as_str(),
-        },
-        origin_setting: start_from_origin,
-        revision: revision.map(|(commit, _)| (wf.generation, commit)),
-    };
-    let checked = plan.check(&checkout)?;
     if let Some(record) = existing_checkout(ws, wf)? {
         let Some(remediation) = remediation
             .filter(|r| r["previous_worktree_id"].as_str() == Some(record.worktree_id.as_str()))
         else {
-            // `worktree.reuse`: the run's own checkout, adopted every time it asks.
             return Ok(record);
         };
         // A local merge performed by the person can still have its checkout. Remove only the
@@ -257,7 +222,28 @@ fn checkout_with(
             )?;
         }
     }
-    Ok(plan.create(ws, &checkout, &checked)?.record)
+    if let Some((revision, base_branch)) =
+        remediation.and_then(|r| r["revision"].as_str().zip(r["integration_branch"].as_str()))
+    {
+        return ws.create_revision(
+            &tamma_git::CreateRequest {
+                repo_path: repo.to_owned(),
+                workflow_id: wf.workflow_id.clone(),
+                base_ref: base_branch.to_owned(),
+                mode: tamma_git::CheckoutMode::Branch,
+                start_from_origin: false,
+            },
+            wf.generation,
+            revision,
+        );
+    }
+    ws.create(&tamma_git::CreateRequest {
+        repo_path: repo.to_owned(),
+        workflow_id: wf.workflow_id.clone(),
+        base_ref: wf.params["base_ref"].as_str().unwrap_or("HEAD").to_owned(),
+        mode: tamma_git::CheckoutMode::Branch,
+        start_from_origin: start_from_origin(),
+    })
 }
 
 /// Which effects [`Workflows::cloud_deliver_effects`] runs for a Tamma AI run's change.
@@ -736,9 +722,6 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
         crate::git_commit_push::definition(),
         crate::status_answer::definition(),
     ]
-    .into_iter()
-    .chain(crate::shared_flows::definitions())
-    .collect()
 }
 
 pub fn definition(id: &str) -> Option<WorkflowDefinition> {
@@ -2480,16 +2463,22 @@ impl Workflows {
 
     /// `workflow.start`.
     pub fn workflow_start(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, false, None, false)
+        self.start_workflow(raw, principal, false, None, None)
     }
 
     pub(crate) fn start_with_approved_lint(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, true, None, false)
+        self.start_workflow(raw, principal, true, None, None)
     }
 
-    /// Starts a shared flow; [`crate::Workflows::shared_flow_run`] is its only caller.
-    pub(crate) fn start_shared_flow(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, false, None, true)
+    /// Starts the shared flow `flow`, from the definitions the caller provided;
+    /// [`crate::Workflows::shared_flow_run`] is its only caller.
+    pub(crate) fn start_shared_flow(
+        &self,
+        raw: Value,
+        principal: &str,
+        flow: WorkflowDefinition,
+    ) -> Result<Value> {
+        self.start_workflow(raw, principal, false, None, Some(flow))
     }
 
     /// A start a Tamma turn makes on its own (#529): refused, in the start's own transaction,
@@ -2501,7 +2490,7 @@ impl Workflows {
         principal: &str,
         thread: &str,
     ) -> Result<Value> {
-        self.start_workflow(raw, principal, true, Some(thread), false)
+        self.start_workflow(raw, principal, true, Some(thread), None)
     }
 
     /// [`Self::workflow_start`] refused the same way while `thread` has an open requirements
@@ -2512,7 +2501,7 @@ impl Workflows {
         principal: &str,
         thread: &str,
     ) -> Result<Value> {
-        self.start_workflow(raw, principal, false, Some(thread), false)
+        self.start_workflow(raw, principal, false, Some(thread), None)
     }
 
     fn start_workflow(
@@ -2521,12 +2510,12 @@ impl Workflows {
         principal: &str,
         approved_proposal: bool,
         unless_open_on: Option<&str>,
-        shared_flow: bool,
+        shared_flow: Option<WorkflowDefinition>,
     ) -> Result<Value> {
         let mut p: StartParams = parse(raw)?;
         // A shared flow starts only through `workflow.shared.run`, which checks its trigger and
         // its rule; no other start (a person's, a turn's, a schedule's) can run one.
-        if crate::shared_flows::is_shared_flow(&p.definition_id) != shared_flow {
+        if shared_flow.is_none() && self.shared_flows().knows(&p.definition_id) {
             return Err(WorkflowError::coded(
                 tamma_core::ErrorCode::InvalidParams,
                 "WORKFLOW.SHARED_FLOW.START",
@@ -2543,7 +2532,11 @@ impl Workflows {
             }
         }
         let normalized = serde_json::to_value(&p)?;
-        let def = definition(&p.definition_id).ok_or_else(|| {
+        let def = match shared_flow {
+            Some(flow) => Some(flow),
+            None => definition(&p.definition_id),
+        };
+        let def = def.ok_or_else(|| {
             WorkflowError::coded(
                 tamma_core::ErrorCode::InvalidParams,
                 "WORKFLOW.DEFINITION.UNKNOWN",
@@ -2729,6 +2722,10 @@ impl Workflows {
             if p.visual_verify.is_none() && !config["visual_verify"].is_null() {
                 p.visual_verify = Some(config["visual_verify"].clone());
             }
+        }
+        if let Some(visual_verify) = &p.visual_verify {
+            crate::visual_verify::preview_start_budget(visual_verify)
+                .map_err(WorkflowError::invalid)?;
         }
         if let Some(url) = &p.preview_url {
             if url.len() > 2048
@@ -3235,8 +3232,16 @@ impl Workflows {
                     "waiting_on": waiting_on(w, tasks, coding.as_ref()), "coding": coding,
                 }));
             }
+            // The shared flows the caller provided are listed too; a plain start refuses them.
+            // One that runs inside a checkout is not a run, so it is left out.
+            let shared = self.shared_flows();
+            let as_runs = shared
+                .flows
+                .iter()
+                .filter(|f| f.runs == crate::shared_flows::Runs::Workflow);
             let definitions: Vec<Value> = catalog()
                 .into_iter()
+                .chain(as_runs.map(crate::shared_flows::SharedFlow::definition))
                 .map(|d| json!({"id": d.id, "version": d.version, "title": d.title, "description": d.description, "stages": d.stages.iter().map(StageDef::id).collect::<Vec<_>>()}))
                 .collect();
             Ok(json!({"workflows": rows, "definitions": definitions}))
@@ -6900,8 +6905,7 @@ impl Workflows {
         let Some(repo) = repo else {
             return Ok(None);
         };
-        let rec = match self.workflow_checkout(ws, wf, &repo, || self.start_from_origin(wf, &repo))
-        {
+        let rec = match workflow_checkout(ws, wf, &repo, || self.start_from_origin(wf, &repo)) {
             Ok(rec) => rec,
             Err(_) if ws.git().resolve_commit(&repo, "HEAD").is_err() => return Ok(None),
             Err(e) => return Err(git_err(e)),
@@ -7786,9 +7790,7 @@ impl Workflows {
                 ));
             }
         }
-        let record = self
-            .workflow_checkout(ws, &pinned, repo, || from_origin)
-            .map_err(git_error)?;
+        let record = workflow_checkout(ws, &pinned, repo, || from_origin).map_err(git_error)?;
         ws.active_path(&record.worktree_id).map_err(git_error)
     }
 
@@ -7826,8 +7828,7 @@ impl Workflows {
                 .ok_or_else(|| WorkflowError::invalid("Missing repository"))?,
         );
         let git_err = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
-        let rec = self
-            .workflow_checkout(ws, wf, repo, || self.start_from_origin(wf, repo))
+        let rec = workflow_checkout(ws, wf, repo, || self.start_from_origin(wf, repo))
             .map_err(git_err)?;
         let root = ws.active_path(&rec.worktree_id).map_err(git_err)?;
         let git = ws.guarded_git(&rec).map_err(WorkflowError::from_git)?;
@@ -7961,8 +7962,7 @@ impl Workflows {
                 .ok_or_else(|| WorkflowError::invalid("Missing repository"))?,
         );
         let git_err = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
-        let rec = self
-            .workflow_checkout(ws, wf, repo, || self.start_from_origin(wf, repo))
+        let rec = workflow_checkout(ws, wf, repo, || self.start_from_origin(wf, repo))
             .map_err(git_err)?;
         if let Some(ch) = change {
             if let (Some(head), Some(tree)) = (ch["head"].as_str(), ch["tree"].as_str()) {
@@ -8674,11 +8674,10 @@ impl Workflows {
         let worktree_id = match state["worktree_id"].as_str() {
             Some(id) => id.to_owned(),
             None => {
-                let rec = self
-                    .workflow_checkout(&ws, wf, &repo_path, || {
-                        self.start_from_origin(wf, &repo_path)
-                    })
-                    .map_err(git_err)?;
+                let rec = workflow_checkout(&ws, wf, &repo_path, || {
+                    self.start_from_origin(wf, &repo_path)
+                })
+                .map_err(git_err)?;
                 state["worktree_id"] = json!(rec.worktree_id);
                 state["branch"] = json!(rec.branch);
                 state["base_branch"] =
@@ -11174,63 +11173,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_runs_checkout_is_reused_each_time_the_run_asks_for_it() {
-        let tmp = tempfile::tempdir().unwrap();
-        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
-        let repo = base.join("project");
-        std::fs::create_dir_all(&repo).unwrap();
-        let git = tamma_git::Git::system().unwrap();
-        let run = |args: &[&str]| git.cmd(&repo).args(args).run().unwrap();
-        run(&["init", "-q", "-b", "main"]);
-        std::fs::write(repo.join("f.txt"), "x").unwrap();
-        run(&["add", "-A"]);
-        run(&[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-q",
-            "--no-verify",
-            "-m",
-            "init",
-        ]);
-        let ws =
-            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(base.join("worktrees")))
-                .unwrap();
-        let wf = WorkflowRow {
-            workflow_id: "wf-twice".into(),
-            definition_id: "adl.issue-to-pr".into(),
-            definition_version: 1,
-            issue_id: "ISSUE-1".into(),
-            project_id: "proj".into(),
-            correlation_id: "corr".into(),
-            status: "running".into(),
-            stage_index: 0,
-            generation: 1,
-            dry_run: false,
-            params: json!({"repo_path": repo}),
-            graph: Vec::new(),
-            accepted: Default::default(),
-            outputs: Map::new(),
-            escalation: None,
-            occurrence_id: None,
-            created_at: "2026-12-20T00:00:00.000Z".into(),
-            updated_at: "2026-12-20T00:00:00.000Z".into(),
-        };
-        let plan = crate::worktree_flow::Plan::shipped().unwrap();
-        // Every step of a run that needs its checkout asks again: the same one each time.
-        let first = checkout_with(&plan, &ws, &wf, &repo, &|| false).unwrap();
-        for _ in 0..2 {
-            let again = checkout_with(&plan, &ws, &wf, &repo, &|| false).unwrap();
-            assert_eq!(again.worktree_id, first.worktree_id);
-            assert_eq!(again.worktree_path, first.worktree_path);
-        }
-    }
-
-    #[test]
     fn stage_actor_says_who_does_the_work() {
         let effect = StageDef::Effect {
             stage_id: "push".into(),
@@ -11355,87 +11297,6 @@ mod tests {
     }
 
     #[test]
-    fn a_runs_checkout_is_made_as_the_worktree_flow_says() {
-        use tamma_git::{Workspace, WorkspaceConfig};
-
-        let dir = tempfile::tempdir().unwrap();
-        let ws = std::sync::Arc::new(
-            Workspace::open(WorkspaceConfig::new(dir.path().join("worktrees"))).unwrap(),
-        );
-        let mut cfg = crate::service::WorkflowsConfig::new(
-            dir.path().join("workflows"),
-            tamma_core::agent_pids::AgentPidRegistry::new(),
-        );
-        cfg.ports.workspace = Some(ws.clone());
-        let runtime = Workflows::open(cfg, std::sync::Arc::new(|_| Ok(()))).unwrap();
-        let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let git = |args: &[&str]| {
-            ws.git()
-                .cmd(&repo)
-                .args(args)
-                .checkpoint_identity()
-                .run()
-                .unwrap()
-                .text()
-        };
-        git(&["init", "-q", "-b", "main"]);
-        let commit = |m: &str| {
-            git(&[
-                "commit",
-                "--allow-empty",
-                "--no-gpg-sign",
-                "--no-verify",
-                "-qm",
-                m,
-            ]);
-            git(&["rev-parse", "HEAD"])
-        };
-        let first = commit("first");
-        git(&["tag", "first"]);
-        let head = commit("second");
-
-        let mut flow: Value =
-            serde_json::from_str(include_str!("../flows/run.worktrees.prepare/1.0.0.json"))
-                .unwrap();
-        flow["stages"][2]["params"]["base_ref"] = json!("first");
-        flow["stages"][2]["params"]["start_from_origin"] = json!("never");
-        let plan = crate::worktree_flow::Plan::from_definition(&flow.to_string()).unwrap();
-        let start = |plan: Option<crate::worktree_flow::Plan>| {
-            *crate::service::lock(&runtime.worktree_plan_for_tests) = plan;
-            let request = json!({
-                "definition_id": "adl.issue-to-pr", "input": {"size": "small"}, "wait": false
-            });
-            let started = runtime.workflow_start(request, "local:test").unwrap();
-            let id = started["workflow_id"].as_str().unwrap().to_owned();
-            runtime.read(|c| load_workflow(c, &id)).unwrap()
-        };
-        let asked = std::cell::Cell::new(0);
-        let setting = || {
-            asked.set(asked.get() + 1);
-            false
-        };
-        // The shipped flow: the run's base (HEAD), and the setting asked once.
-        let row = start(None);
-        let rec = runtime
-            .workflow_checkout(&ws, &row, &repo, setting)
-            .unwrap();
-        assert_eq!(
-            (rec.resolved_base_oid.as_str(), asked.get()),
-            (head.as_str(), 1)
-        );
-        // Another definition of the flow: its base, and `never` asks nothing.
-        let row = start(Some(plan));
-        let rec = runtime
-            .workflow_checkout(&ws, &row, &repo, setting)
-            .unwrap();
-        assert_eq!(
-            (rec.resolved_base_oid.as_str(), asked.get()),
-            (first.as_str(), 1)
-        );
-    }
-
-    #[test]
     fn saved_investigation_is_offered_only_during_the_brief() {
         use crate::inputs::InputKind;
         use tamma_git::{Workspace, WorkspaceConfig};
@@ -11476,8 +11337,7 @@ mod tests {
         let started = runtime.workflow_start(request, "local:test").unwrap();
         let id = started["workflow_id"].as_str().unwrap();
         let mut row = runtime.read(|c| load_workflow(c, id)).unwrap();
-        let oid = runtime
-            .workflow_checkout(&ws, &row, &repo, || false)
+        let oid = workflow_checkout(&ws, &row, &repo, || false)
             .unwrap()
             .resolved_base_oid;
         let findings = json!({"summary": "Found the serializer."});

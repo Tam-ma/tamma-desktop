@@ -346,10 +346,6 @@ pub struct WorkflowState {
     /// in a shipped build.
     #[cfg(feature = "test-fixtures")]
     asked_actions_for_tests: Mutex<std::collections::HashSet<String>>,
-    /// The worktree flow's plan in place of the shipped one (the crate's tests set one made by
-    /// `Plan::from_definition`, so it passed the flow loader). Not in a shipped build.
-    #[cfg(feature = "test-fixtures")]
-    pub(crate) worktree_plan_for_tests: Mutex<Option<crate::worktree_flow::Plan>>,
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
     /// The folder of a project that is still registered (no fallback to past runs).
     pub(crate) registered_project: Mutex<Option<ProjectFolder>>,
@@ -359,6 +355,9 @@ pub struct WorkflowState {
     /// Held while a shared flow's start checks for a run and starts one: two triggers at once
     /// start one run.
     pub(crate) shared_flow_starts: Mutex<()>,
+    /// The shared flow definitions the host provided ([`Self::set_shared_flows`]): none until
+    /// it does, and the app ships none of its own.
+    pub(crate) shared_flows: Mutex<Arc<crate::shared_flows::Loaded>>,
     /// The shared flows (id, version) already reported off by this process: said once each.
     pub(crate) shared_flows_reported_off:
         Mutex<std::collections::BTreeSet<(String, Option<String>)>>,
@@ -466,8 +465,6 @@ impl Workflows {
             blocked_actions_for_tests: Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "test-fixtures")]
             asked_actions_for_tests: Mutex::default(),
-            #[cfg(feature = "test-fixtures")]
-            worktree_plan_for_tests: Mutex::default(),
             project_config: Mutex::new(None),
             test_command_store: Mutex::new(None),
             role_prompts: Mutex::new(None),
@@ -476,6 +473,7 @@ impl Workflows {
             project_repos: Mutex::new(None),
             repo_registry: Mutex::new(None),
             shared_flow_starts: Mutex::new(()),
+            shared_flows: Mutex::default(),
             shared_flows_reported_off: Mutex::default(),
             project_host: Mutex::new(None),
             kicker: Mutex::new(None),
@@ -722,15 +720,6 @@ impl Workflows {
     #[cfg(feature = "test-fixtures")]
     pub fn ask_person_for_tests(&self, action_key: &str) {
         lock(&self.asked_actions_for_tests).insert(action_key.to_owned());
-    }
-
-    /// The worktree flow's plan: the shipped one, unless a test harness set another.
-    pub(crate) fn worktree_plan(&self) -> tamma_git::Result<crate::worktree_flow::Plan> {
-        #[cfg(feature = "test-fixtures")]
-        if let Some(plan) = lock(&self.worktree_plan_for_tests).clone() {
-            return Ok(plan);
-        }
-        crate::worktree_flow::Plan::shipped()
     }
 
     /// Whether a test harness made the gate for `action_key` ask the person.

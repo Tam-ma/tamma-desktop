@@ -2180,6 +2180,7 @@ export const en = {
   "repos.scan": "Scan again",
   "repos.scanning": "Scanning…",
   "repos.limited": "The scan stopped early, so some repositories may be missing. Add them by path.",
+  "repos.scanOff": "Searching for repositories is not available on this computer yet. Add them by path.",
   "repos.waiting": "The search is waiting for your answer in Needs you.",
   "repos.running": "A search is already running. Its result shows here when it ends.",
   "repos.remove": "Remove",

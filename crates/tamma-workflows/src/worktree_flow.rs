@@ -1,4 +1,4 @@
-//! `run.worktrees.prepare`: the shared local flow that gives a run or a thread its checkout.
+//! The worktree flow: a shared local flow that gives a run or a thread its checkout.
 //!
 //! The flow runs inline, inside the checkout step of a run (`workflow-checkout`) or a thread
 //! (`thread-checkout`). Its definition decides; the code only runs the primitives, each with the
@@ -12,8 +12,8 @@
 //!   remote as the caller's setting says (`start_from_origin`), with its setup command read
 //!   from the project folder or from the checkout it starts from (`setup_from`).
 //!
-//! The shipped defaults are what Tamma did before the flow existed, so a single-repository
-//! project sees no change. A repository folder read from the project's list is never trusted
+//! The app ships no definition and nothing uses the flow yet: a host that hands threads no plan
+//! (`ThreadsConfig::worktree_flow`) keeps the checkout code it has. A repository folder read from the project's list is never trusted
 //! as stored: it is canonicalized again and must still be inside the project folder, at use.
 
 use std::collections::BTreeSet;
@@ -24,10 +24,8 @@ use serde_json::Value;
 use tamma_git::{GitError, Workspace, WorktreeRecord};
 
 use crate::engine::StageDef;
-use crate::shared_flows::{load, loaded, Runs, SharedFlow};
+use crate::shared_flows::{load, Runs, SharedFlow};
 
-/// The worktree flow.
-pub const WORKTREES_PREPARE: &str = "run.worktrees.prepare";
 /// The trigger of a run's checkout.
 pub const WORKFLOW_CHECKOUT: &str = "workflow-checkout";
 /// The trigger of a thread's checkout.
@@ -171,24 +169,11 @@ fn params<T: serde::de::DeserializeOwned>(flow: &SharedFlow, action: &str) -> Re
 }
 
 impl Plan {
-    /// The shipped flow's plan. A definition that did not load leaves checkouts refused, with
-    /// its reason: nothing falls back to a hard-coded default.
-    pub fn shipped() -> tamma_git::Result<Plan> {
-        let off = |reason: &str| {
-            GitError::Conflict(format!(
-                "the worktree flow {WORKTREES_PREPARE} is off: {reason}"
-            ))
-        };
-        let flow = loaded().get(WORKTREES_PREPARE).map_err(|e| off(&e))?;
-        Plan::from_flow(flow).map_err(|e| off(&e))
-    }
-
-    /// The plan a definition of the flow describes, checked by the same loader as the shipped
-    /// one, so a definition the loader refuses gives no plan. Tests use it to run the flow
-    /// with other parameters.
-    pub fn from_definition(text: &str) -> Result<Plan, String> {
-        let loaded = load(&[(WORKTREES_PREPARE, text)]);
-        Plan::from_flow(loaded.get(WORKTREES_PREPARE)?)
+    /// The plan the definition `text` of the flow `id` describes, checked by the flow loader:
+    /// a definition the loader refuses gives no plan.
+    pub fn from_definition(id: &str, text: &str) -> Result<Plan, String> {
+        let loaded = load(&[(id, text)]);
+        Plan::from_flow(loaded.get(id)?)
     }
 
     /// The plan `flow` describes.
@@ -310,40 +295,48 @@ fn recheck(source: &Path, root: &Path) -> tamma_git::Result<PathBuf> {
     }
 }
 
+/// A made-up worktree flow for the crate's tests (the app ships no definition).
+#[cfg(test)]
+pub(crate) const SAMPLE_ID: &str = "sample.worktrees.make";
+#[cfg(test)]
+pub(crate) const SAMPLE: &str =
+    include_str!("../tests/fixtures/sample-flows/sample.worktrees.make/1.0.0.json");
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared_flows::load;
     use serde_json::json;
 
-    fn shipped_text() -> Value {
-        serde_json::from_str(include_str!("../flows/run.worktrees.prepare/1.0.0.json")).unwrap()
+    fn sample_json() -> Value {
+        serde_json::from_str(SAMPLE).unwrap()
     }
 
     fn plan_of(flow: &Value) -> Result<Plan, String> {
-        Plan::from_definition(&flow.to_string())
+        Plan::from_definition(SAMPLE_ID, &flow.to_string())
+    }
+
+    fn sample_plan() -> Plan {
+        plan_of(&sample_json()).unwrap()
     }
 
     #[test]
-    fn the_shipped_plan_is_what_tamma_did_before() {
-        let plan = Plan::shipped().unwrap();
+    fn a_plan_is_what_its_definition_says() {
+        let plan = sample_plan();
         assert_eq!(
             (plan.flow.as_str(), plan.version.to_string().as_str()),
-            (WORKTREES_PREPARE, "1.0.0")
+            (SAMPLE_ID, "1.0.0")
         );
         assert_eq!(plan.create.base_ref, "HEAD");
         assert_eq!(plan.create.start_from_origin, StartFrom::Setting);
         assert_eq!(plan.create.setup_from, SetupFrom::ProjectFolder);
         assert!(plan.triggers.contains(WORKFLOW_CHECKOUT));
         assert!(plan.triggers.contains(THREAD_CHECKOUT));
-        // Inline: never in the catalog, never a run of its own.
-        assert!(crate::engine::definition(WORKTREES_PREPARE).is_none());
     }
 
     #[test]
     fn a_definition_that_still_says_what_to_do_with_a_registered_checkout_is_refused() {
         // `worktree.reuse` takes no parameter: it always adopts the work's own checkout.
-        let mut flow = shipped_text();
+        let mut flow = sample_json();
         flow["stages"][1]["params"] = json!({"registered": "adopt"});
         let why = plan_of(&flow).unwrap_err();
         assert!(why.contains("registered"), "{why}");
@@ -351,25 +344,23 @@ mod tests {
 
     #[test]
     fn a_worktree_step_belongs_only_in_an_inline_flow() {
-        let mut flow = shipped_text();
+        let mut flow = sample_json();
         flow["runs"] = json!("workflow");
         assert!(plan_of(&flow).unwrap_err().contains("worktree.status"));
-        let mut discover: Value =
-            serde_json::from_str(include_str!("../flows/project.repos.discover/1.0.0.json"))
-                .unwrap();
+        let mut discover: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/sample-flows/sample.repos.scan/1.0.0.json"
+        ))
+        .unwrap();
         discover["runs"] = json!("inline");
         let text = discover.to_string();
-        let loaded = load(&[(crate::shared_flows::REPOS_DISCOVER, &text)]);
+        let loaded = load(&[("sample.repos.scan", &text)]);
         assert!(loaded.broken[0].reason.contains("repos.find"));
     }
 
     #[test]
     fn which_repositories_a_child_may_work_in_is_the_flows() {
-        assert_eq!(
-            Plan::shipped().unwrap().status.child_repos,
-            ChildRepos::Project
-        );
-        let mut flow = shipped_text();
+        assert_eq!(sample_plan().status.child_repos, ChildRepos::Project);
+        let mut flow = sample_json();
         flow["stages"][0]["params"]["child_repos"] = json!("parent");
         assert_eq!(
             plan_of(&flow).unwrap().status.child_repos,
@@ -392,7 +383,7 @@ mod tests {
 
     #[test]
     fn the_flow_runs_only_on_its_triggers() {
-        let plan = Plan::shipped().unwrap();
+        let plan = sample_plan();
         let here = Path::new(".");
         assert!(plan.check(&checkout(THREAD_CHECKOUT, here, None)).is_ok());
         let err = plan.check(&checkout("schedule", here, None)).unwrap_err();
@@ -436,7 +427,7 @@ mod tests {
         let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let repo = repo_with_commit(&base, "project");
         let ws = workspace(&base);
-        let plan = Plan::shipped().unwrap();
+        let plan = sample_plan();
         let c = checkout(THREAD_CHECKOUT, &repo, None);
         let made = plan.prepare(&ws, &c).unwrap();
         assert!(!made.reused);
@@ -453,7 +444,7 @@ mod tests {
         let project = base.join("project");
         let api = repo_with_commit(&base, "project/api");
         let ws = workspace(&base);
-        let plan = Plan::shipped().unwrap();
+        let plan = sample_plan();
         // While it is inside the project, it is checked out.
         assert!(plan
             .check(&checkout(THREAD_CHECKOUT, &api, Some(&project)))
@@ -474,10 +465,10 @@ mod tests {
 
     #[test]
     fn a_missing_step_or_a_bad_parameter_leaves_no_plan() {
-        let mut flow = shipped_text();
+        let mut flow = sample_json();
         flow["stages"].as_array_mut().unwrap().remove(1);
         assert!(plan_of(&flow).unwrap_err().contains("worktree.reuse"));
-        let mut flow = shipped_text();
+        let mut flow = sample_json();
         flow["stages"][2]["params"]["start_from_origin"] = json!("sometimes");
         assert!(plan_of(&flow).unwrap_err().contains("worktree.create"));
     }
@@ -565,7 +556,7 @@ mod tests {
             }
         };
         let plan_with = |start: &str| {
-            let mut flow = shipped_text();
+            let mut flow = sample_json();
             flow["stages"][2]["params"]["start_from_origin"] = json!(start);
             plan_of(&flow).unwrap()
         };
@@ -578,10 +569,10 @@ mod tests {
             head_of(&plan.prepare(&ws, &c).unwrap().record)
         };
 
-        // The shipped flow follows the setting, and asks it once.
-        let shipped = Plan::shipped().unwrap();
-        assert_eq!(made(&shipped, "s-off", &setting(false)), fx.local_head);
-        assert_eq!(made(&shipped, "s-on", &setting(true)), fx.upstream_head);
+        // The sample flow follows the setting, and asks it once.
+        let sample = sample_plan();
+        assert_eq!(made(&sample, "s-off", &setting(false)), fx.local_head);
+        assert_eq!(made(&sample, "s-on", &setting(true)), fx.upstream_head);
         assert_eq!(asked.get(), 2);
         // `always` and `never` decide without asking: the setting may ask the forge.
         assert_eq!(
@@ -594,7 +585,7 @@ mod tests {
         );
         assert_eq!(asked.get(), 2);
         // A checkout already registered is reused without asking.
-        assert_eq!(made(&shipped, "s-off", &setting(true)), fx.local_head);
+        assert_eq!(made(&sample, "s-off", &setting(true)), fx.local_head);
         assert_eq!(asked.get(), 2);
     }
 
@@ -613,7 +604,7 @@ mod tests {
             revision: Some((2, &fx.first)),
             ..checkout(WORKFLOW_CHECKOUT, &fx.project, None)
         };
-        let record = Plan::shipped().unwrap().prepare(&ws, &c).unwrap().record;
+        let record = sample_plan().prepare(&ws, &c).unwrap().record;
         assert_eq!(head_of(&record), fx.first);
         assert_eq!(asked.get(), 0);
     }
@@ -622,13 +613,13 @@ mod tests {
     fn the_base_when_none_is_named_is_the_flows() {
         let fx = clone_behind_upstream();
         let (ws, _) = recording_workspace(&fx.base);
-        let shipped = Plan::shipped().unwrap();
+        let sample = sample_plan();
         let c = checkout(THREAD_CHECKOUT, &fx.project, None);
         assert_eq!(
-            head_of(&shipped.prepare(&ws, &c).unwrap().record),
+            head_of(&sample.prepare(&ws, &c).unwrap().record),
             fx.local_head
         );
-        let mut flow = shipped_text();
+        let mut flow = sample_json();
         flow["stages"][2]["params"]["base_ref"] = json!("first");
         let plan = plan_of(&flow).unwrap();
         let c = Checkout {
@@ -658,8 +649,8 @@ mod tests {
             project_folder: Some(&folder),
             ..checkout(THREAD_CHECKOUT, &fx.project, None)
         };
-        Plan::shipped().unwrap().prepare(&ws, &c).unwrap();
-        let mut flow = shipped_text();
+        sample_plan().prepare(&ws, &c).unwrap();
+        let mut flow = sample_json();
         flow["stages"][2]["params"]["setup_from"] = json!("source");
         let c = Checkout { owner: "t2", ..c };
         plan_of(&flow).unwrap().prepare(&ws, &c).unwrap();

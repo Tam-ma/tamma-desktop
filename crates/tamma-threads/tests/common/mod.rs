@@ -259,6 +259,21 @@ impl Fx {
     }
 }
 
+/// The made-up worktree flow, with `child_repos` set to `value` (`project`: a child may work
+/// in another repository the project recorded).
+pub fn flow_with_child_repos(value: &str) -> tamma_workflows::worktree_flow::Plan {
+    let mut flow: Value = serde_json::from_str(include_str!(
+        "../../../tamma-workflows/tests/fixtures/sample-flows/sample.worktrees.make/1.0.0.json"
+    ))
+    .unwrap();
+    flow["stages"][0]["params"]["child_repos"] = json!(value);
+    tamma_workflows::worktree_flow::Plan::from_definition(
+        "sample.worktrees.make",
+        &flow.to_string(),
+    )
+    .unwrap()
+}
+
 /// Calls a method and unwraps, reporting only the stable error code on failure.
 pub fn ok(t: &Threads, method: &str, params: Value) -> Value {
     match t.call(method, "test", params) {

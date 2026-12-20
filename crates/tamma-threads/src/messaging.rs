@@ -402,23 +402,66 @@ impl Threads {
         std::sync::Arc::new(exec)
     }
 
-    /// Whether `agents.messaging.<key>` is on for `row`'s work: under its own config and the
-    /// rules of every repository it works under (all must say yes). A repository whose rules
-    /// cannot be read says no; its own config's error is returned, as before.
+    /// Whether `agents.messaging.<key>` is on for `row`'s work: under its own config (the
+    /// project folder's, where the machine-wide switch outranks the folder's own setting), and
+    /// with no "no" from another repository it works under ([`Self::repository_says_no`]).
     pub(crate) fn messaging_allows(
         &self,
         conn: &Connection,
         row: &ThreadRow,
         key: &str,
     ) -> Result<bool> {
-        let on = |rules: &crate::config::Resolved| rules.value["agents"]["messaging"][key] == true;
-        if !on(&self.resolve_for_conn(conn, row.repo_path.as_deref())?) {
+        let own = self.resolve_for_conn(conn, row.repo_path.as_deref())?;
+        if own.value["agents"]["messaging"][key] != true {
             return Ok(false);
         }
         let ids = crate::delegation::rules_repos_of(row);
-        Ok(self
-            .repo_rules_conn(conn, &row.project_id, &ids)
-            .is_ok_and(|repos| repos.iter().all(on)))
+        // A repository that is gone, or no longer where the project recorded it, says no.
+        let Ok(folders) = self.repo_folders_conn(conn, &row.project_id, &ids) else {
+            return Ok(false);
+        };
+        for folder in &folders {
+            if self.repository_says_no(conn, folder, key)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether the repository at `folder` itself turns `agents.messaging.<key>` off: in its
+    /// `.tamma/local.toml`, or a runtime setting the person made for it. Its "no" wins over the machine-wide switch;
+    /// a repository that says nothing does not block. Settings of its own that do not parse
+    /// count as a "no".
+    fn repository_says_no(
+        &self,
+        conn: &Connection,
+        folder: &std::path::Path,
+        key: &str,
+    ) -> Result<bool> {
+        use crate::config::{self, Layer};
+        let resolved = config::resolve(&config::Inputs {
+            global_dir: None,
+            repo_root: Some(folder.to_owned()),
+            local_candidate: None,
+            runtime: crate::catalog::own_overrides(
+                conn,
+                &crate::catalog::project_key(Some(folder)),
+            )?,
+        });
+        let path = format!("agents.messaging.{key}");
+        let own = || {
+            resolved
+                .layers
+                .iter()
+                .filter(|l| matches!(l.layer, Layer::Repo | Layer::Local))
+        };
+        Ok(
+            own().any(|l| l.diagnostics.iter().any(config::Diagnostic::is_error))
+                || own()
+                    .filter_map(|l| config::get_path(&l.doc, &path))
+                    .next_back()
+                    .is_some_and(|said| said != &json!(true)),
+        )
     }
 
     pub(crate) fn message_sender(
