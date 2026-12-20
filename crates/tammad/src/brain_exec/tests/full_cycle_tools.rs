@@ -1283,25 +1283,14 @@ async fn held_tool_call_slow_audit_insert_never_delays_an_automatic_allow() {
     );
 }
 
-/// R3-4: On a fully tracked 15,000-file git repository with a pinned `cargo test` check
-/// (`ProjectChecks::live`), neither `Role::Planner` nor unsandboxed `Role::Tester` waits for a
-/// full checkout verification (460-520 ms unbounded): the verification stops at the gate's
-/// deadline and the call fails closed. That bound is asserted by the outcome, not the clock:
-/// the checkout IS clean at its base, so a verification that ran to the end would allow the
-/// Tester's `cargo test`. Each recorded `decisionMs` is reported against the 100 ms target.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn driver_to_decision_on_tracked_15k_repo_with_pinned_cargo_check_fails_closed_at_its_deadline(
+/// A fully tracked 15,000-file git repository, clean at its base commit, with a pinned
+/// `cargo test` check (`ProjectChecks::live`) at that commit.
+fn tracked_15k_repo() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    tamma_providers::project_checks::ProjectChecks,
 ) {
-    use std::time::Instant;
-    use tamma_providers::driver::{ApprovalRequest, TurnExecutionContext};
     use tamma_providers::project_checks::ProjectChecks;
-    use tamma_providers::tool_actions::ToolSet;
-    use tamma_providers::tool_allowlist;
-
-    let w = world().await;
-    w.wf.governance_dial_set(json!({"value": 75}), "local:test")
-        .unwrap();
-
     let repo = tempfile::tempdir().unwrap();
     let repo_root = tamma_core::paths::canonicalize(repo.path()).unwrap();
     std::fs::write(
@@ -1342,6 +1331,93 @@ async fn driver_to_decision_on_tracked_15k_repo_with_pinned_cargo_check_fails_cl
 
     let mut pin = ProjectChecks::live(&repo_root, true).expect("project checks pin");
     pin.base_oid = Some(head);
+    (repo, repo_root, pin)
+}
+
+/// The unsandboxed gate for `cargo test` on [`tracked_15k_repo`] with the gate deadline
+/// given, and a fresh per-turn checkout memo (nothing remembered from another call).
+fn gate_cargo_test_until(
+    repo_root: &Path,
+    pin: &tamma_providers::project_checks::ProjectChecks,
+    deadline: std::time::Instant,
+) -> Option<(String, u8)> {
+    let policy = tamma_providers::approvals::ReadPolicy {
+        dial: 75,
+        worktree_edits: false,
+        commands: vec![vec!["cargo".into(), "test".into()]],
+        project_checks: Some(pin.clone()),
+        ..Default::default()
+    };
+    let request = ApprovalRequest {
+        request_id: "r-15k-gate".into(),
+        tool_name: "shell".into(),
+        input: json!({"command": "cargo test"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(tamma_providers::tool_actions::ToolSet::Codex),
+    };
+    let classified =
+        bounded_classification_with_preclassified(&policy, Some(repo_root), &request, None)?;
+    let winning =
+        tamma_decide::decision::DecisionModule::with_rules(policy.dial).preview(&classified);
+    shell_gate_from_classified(
+        &policy,
+        Some(repo_root),
+        &request,
+        CheckConfinement::Unsandboxed,
+        &classified,
+        winning,
+        Some(deadline),
+    )
+}
+
+/// R3-4, both sides of the deadline, with the deadline given rather than raced: on the clean
+/// 15k checkout an expired gate deadline stops the checkout verification and the pinned
+/// `cargo test` fails closed (`shell.run.local`), and a generous one lets it finish, so the
+/// same call stays `test.run`. The 5 s bound guards only against a gross regression in the
+/// full verification: about 0.5 s on macOS, so 10x that, which covers a shared runner several
+/// times slower (a Windows runner has run 7x slow).
+#[test]
+fn a_pinned_check_on_a_15k_checkout_fails_closed_past_its_deadline_and_holds_within_it() {
+    use std::time::{Duration, Instant};
+    let (_repo, repo_root, pin) = tracked_15k_repo();
+
+    let expired = gate_cargo_test_until(&repo_root, &pin, Instant::now());
+    assert_eq!(expired, Some(("shell.run.local".to_owned(), 85)));
+
+    const REGRESSION_BOUND: Duration = Duration::from_secs(5);
+    let started = Instant::now();
+    let generous = gate_cargo_test_until(&repo_root, &pin, started + Duration::from_secs(60));
+    let took = started.elapsed();
+    assert_eq!(
+        generous.as_ref().map(|(id, _)| id.as_str()),
+        Some(TEST_RUN),
+        "a clean checkout verified in time keeps its pinned check: {generous:?}"
+    );
+    assert!(
+        took <= REGRESSION_BOUND,
+        "the full verification of the 15k checkout took {took:?}"
+    );
+}
+
+/// R3-4, through the driver: on the tracked 15k checkout, a Planner's `cargo test` is refused
+/// (the role floor), and every decision for the Planner and an unsandboxed Tester is recorded.
+/// Whether the Tester's checkout verification finishes inside the real 100 ms gate budget
+/// depends on the machine, so its outcome is not asserted here (the test above proves both
+/// sides with the deadline given); each `decisionMs` is reported against the 100 ms target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn driver_to_decision_on_tracked_15k_repo_with_pinned_cargo_check_is_recorded_against_its_target(
+) {
+    use std::time::Instant;
+    use tamma_providers::driver::{ApprovalRequest, TurnExecutionContext};
+    use tamma_providers::tool_actions::ToolSet;
+    use tamma_providers::tool_allowlist;
+
+    let w = world().await;
+    w.wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+
+    let (_repo, repo_root, pin) = tracked_15k_repo();
     let read_only = tools(&["Read", "Grep", "Glob"]);
 
     for (role, step) in [(Role::Planner, "plan"), (Role::Tester, "verify")] {
@@ -1400,21 +1476,19 @@ async fn driver_to_decision_on_tracked_15k_repo_with_pinned_cargo_check_fails_cl
                 let dec = tool_allowlist::decide(&exec, Some(&read_only), Some(&repo_root), req);
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 max_ms = max_ms.max(ms);
-                // Neither Planner nor unsandboxed cold 15k Tester may auto-approve past budget.
-                assert!(
-                    !dec.is_allow(),
-                    "{role:?} [{label}] must fail closed / deny rather than auto-approve: {dec:?}"
-                );
+                if role == Role::Planner {
+                    assert!(
+                        !dec.is_allow(),
+                        "a Planner never runs `cargo test` [{label}]: {dec:?}"
+                    );
+                }
             }
             eprintln!("tracked 15k pinned [{role:?}/{label}]: max={max_ms:.2} ms");
         }
         // The 100 ms is a measured target, never a pass/fail limit: a miss is recorded
-        // (`DECISION.TARGET.MISSED` + WARN), so it is reported here, as in the other 15k
-        // tests. The assert is a regression guard only: 2 s, the other 15k tests' bound, is 20x
-        // the target and above anything a loaded shared runner adds (a Windows runner missed
-        // 100 ms with 153 ms). The wall time above also holds each refusal's durable write.
+        // (`DECISION.TARGET.MISSED` + WARN), so it is reported here. The wall time above also
+        // holds each refusal's durable write.
         const TARGET_MS: u64 = 100;
-        const REGRESSION_BOUND_MS: u64 = 2_000;
         let recorded: Vec<u64> = held_audit_payloads(&w)
             .iter()
             .skip(measured_from)
@@ -1426,13 +1500,6 @@ async fn driver_to_decision_on_tracked_15k_repo_with_pinned_cargo_check_fails_cl
              target: {recorded:?}",
             recorded.len()
         );
-        for ms in &recorded {
-            assert!(
-                *ms <= REGRESSION_BOUND_MS,
-                "tracked 15k pinned [{role:?}] decisionMs={ms} exceeded the \
-                 {REGRESSION_BOUND_MS} ms regression bound: {recorded:?}"
-            );
-        }
     }
 }
 

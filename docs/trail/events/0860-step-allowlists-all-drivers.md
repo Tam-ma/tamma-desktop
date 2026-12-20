@@ -120,9 +120,11 @@ now print each decision against the 100 ms target and assert only a 2 s regressi
   at 153 ms. The work is bounded, not repo-sized past the budget: the clean-by-content check
   stops at the gate deadline (100 ms less 35 ms headroom) and the call fails closed
   (`shell.run.local`). The extra 53 ms is git teardown and the rules on a loaded runner.
-  Like the other 15k tests, it now reports against the 100 ms target and asserts only a 2 s
-  regression bound; whether the verification stays bounded is asserted by the outcome (the
-  checkout is clean, so a verification that ran to its end would allow the `cargo test`).
+  The driver test now only reports against the 100 ms target. Asserting its outcome instead
+  races the machine too (a fast machine verifies 15k files inside the budget and allows, a
+  slow one fails closed), so both sides are proven with the deadline given: an expired
+  deadline fails closed (`shell.run.local`), a 60 s one keeps `test.run` (shepherd ruling).
+  A test that asserts what a deadline does gives it the deadline; it never races one.
 - A `#[cfg(feature = ...)]` attribute belongs to the item right after it: inserting a new
   function between an attribute and its function moves the gate. `cargo check -p <crate>`
   without the feature catches it; clippy over the crate's tests does not, since the crate's
