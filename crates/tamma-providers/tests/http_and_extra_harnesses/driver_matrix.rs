@@ -192,15 +192,22 @@ fn saved_accounts_drive_launch_restrictions_and_context_continuity() {
         );
         assert_eq!(caps.native_resume, resume, "{wire}");
         assert_eq!(caps.handoff_injection, family != Unknown, "{wire}");
-        assert!(caps.satisfies(None, None));
-        let restricted = protocol == Http || kind == DriverKind::ClaudeAgent;
-        assert_eq!(caps.satisfies(Some(&[]), None), restricted, "{wire}");
-        assert_eq!(caps.satisfies(None, Some(1)), restricted, "{wire}");
+        assert!(caps.satisfies(None));
+        assert!(caps.satisfies(None), "{wire}: max_turns never excludes");
+        // Custom `config.binary` (`matrix_agent.py`) disqualifies ACP drivers from claiming
+        // allowlist enforcement (fail closed on custom launch configs).
+        let enforces_named = matches!(kind, DriverKind::ClaudeAgent | DriverKind::Codex);
+        let enforces_empty = protocol == Http || matches!(kind, DriverKind::ClaudeAgent);
+        assert_eq!(caps.satisfies(Some(&[])), enforces_empty, "{wire}");
         assert_eq!(
-            caps.satisfies(Some(&["Read".into()]), Some(1)),
-            kind == DriverKind::ClaudeAgent,
+            caps.satisfies(Some(&["Read".into(), "Grep".into(), "Glob".into()])),
+            enforces_named,
             "{wire}"
         );
+        if kind == DriverKind::Codex {
+            assert!(!caps.satisfies(Some(&["Read".into()])), "{wire}");
+            assert!(!caps.satisfies(Some(&["Glob".into()])), "{wire}");
+        }
 
         let mut history = Lineage::new("workflow");
         history.record_run(
@@ -507,10 +514,24 @@ fn check_cli_methods(kind: &DriverKind, driver: &dyn ProviderDriver, ctx: &Drive
     }
     req.max_turns = Some(1);
     let result = driver.run_turn(ctx, &req);
-    if kind == &DriverKind::ClaudeAgent {
-        assert_eq!(result.unwrap().output, "fixture reply");
+    if kind.is_known() {
+        assert_eq!(result.unwrap().output, "fixture reply", "{kind}");
     } else {
         assert_eq!(result.unwrap_err().kind, ErrorKind::Unsupported, "{kind}");
+    }
+    req.allowed_tools = Some(vec!["Read".into(), "Grep".into(), "Glob".into()]);
+    let restricted_result = driver.run_turn(ctx, &req);
+    // In this matrix, every account uses a custom fixture `config.binary` (`matrix_agent.py`),
+    // so ACP drivers (`Antigravity` / `kimi-code`) reject custom launch configs for allowlist
+    // enforcement and fail closed; Claude and Codex still enforce through their protocols.
+    if matches!(kind, DriverKind::ClaudeAgent | DriverKind::Codex) {
+        assert_eq!(restricted_result.unwrap().output, "fixture reply", "{kind}");
+    } else {
+        assert_eq!(
+            restricted_result.unwrap_err().kind,
+            ErrorKind::Unsupported,
+            "{kind}"
+        );
     }
     check_session_methods(kind, driver, ctx);
     if matches!(

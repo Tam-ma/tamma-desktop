@@ -4156,7 +4156,7 @@
       "file": "crates/tamma-providers/src/drivers/http_api.rs",
       "function": "read_error_body",
       "kind": "network",
-      "site": "async fn read_error_body(resp: reqwest::Response, control: &TurnControl) -> String {"
+      "site": "resp: reqwest::Response,"
     },
     {
       "count": 1,
@@ -6460,6 +6460,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/db.rs",
+      "function": "migrate_22",
+      "kind": "durable_state",
+      "site": "tx.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
       "function": "migrate_3",
       "kind": "durable_state",
       "site": "tx.execute_batch("
@@ -6519,6 +6527,14 @@
       "function": "open",
       "kind": "durable_state",
       "site": "let mut conn = Connection::open_with_flags("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
+      "function": "open_readonly",
+      "kind": "durable_state",
+      "site": "let conn = Connection::open_with_flags("
     },
     {
       "count": 1,
@@ -6943,6 +6959,7 @@
       "count": 1,
       "events": [
         "DEVRUN.RUN.ANSWERED",
+        "RED.EDIT.RESOLVED",
         "REVIEW.LOOP.RESOLVED"
       ],
       "file": "crates/tamma-workflows/src/devruns/driver.rs",
@@ -7770,6 +7787,14 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-workflows/src/events.rs",
+      "function": "mark_delivered_batch",
+      "kind": "durable_state",
+      "site": "stmt.execute(params![id, &now])?;"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-workflows/src/evidence.rs",
       "function": "fill",
       "kind": "fs_write",
@@ -7948,6 +7973,76 @@
       "function": "thread_send_tool",
       "kind": "durable_state",
       "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/held_record.rs",
+      "function": "append",
+      "kind": "fs_write",
+      "site": "None => std::fs::OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/held_record.rs",
+      "function": "park",
+      "kind": "fs_write",
+      "site": "let mut f = std::fs::OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/held_record.rs",
+      "function": "probe",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/held_record.rs",
+      "function": "record_terminal_denial",
+      "kind": "durable_state",
+      "site": ".execute(rusqlite::params!["
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/held_record.rs",
+      "function": "rewrite_journal",
+      "kind": "fs_write",
+      "site": "let mut f = std::fs::File::create(&tmp)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/held_record.rs",
+      "function": "rewrite_journal",
+      "kind": "fs_write",
+      "site": "std::fs::rename(&tmp, &self.journal_path)"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/held_record.rs",
+      "function": "upsert_held_tool_decision",
+      "kind": "durable_state",
+      "site": ".execute(rusqlite::params!["
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/held_record.rs",
+      "function": "written",
+      "kind": "fs_write",
+      "site": "} else if let Err(e) = std::fs::File::create(&self.journal_path) {"
     },
     {
       "count": 1,
@@ -9031,6 +9126,16 @@
       ],
       "file": "crates/tamma-workflows/src/status_answer.rs",
       "function": "orc_chat_status_answer",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/status_fix_stale.rs",
+      "function": "status_fix_stale",
       "kind": "durable_state",
       "site": "tx.execute("
     },

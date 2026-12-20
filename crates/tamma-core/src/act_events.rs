@@ -1354,7 +1354,7 @@ pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
         PROCESS_STARTED => &["program", "subcommand", "argc", "cwd", "actor", "coalesced"],
         ACTS_DROPPED => &["actor", "count", "noSink", "queueFull", "sinkFailed"],
         STORAGE_CLEARED => &["op", "path", "category", "bytes", "files", "status"],
-        STATE_WRITTEN => &["path", "bytes", "status", "actor", "coalesced"],
+        STATE_WRITTEN => &["file", "path", "bytes", "status", "actor", "coalesced"],
         APPROVAL_REQUESTED => APPROVAL_FIELDS,
         _ => return None,
     })
