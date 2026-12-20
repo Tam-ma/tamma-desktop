@@ -25,6 +25,7 @@ fn classify_fixture(
 
 fn ctx() -> MatchContext {
     MatchContext::for_run("/workspace/worktrees/run-1")
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root("/workspace")
         .with_scratch_root("/workspace/scratch/run-1")
         .with_home_dir("/home/dev")
@@ -251,6 +252,7 @@ fn high5_realfs_symlink_copies_archives_and_ln_outside() {
         symlink(&home, run.join("link")).expect("symlink home");
 
         let real = MatchContext::for_run(&run)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_project_root(&run)
             .with_home_dir(&home)
             .with_log_fallbacks(false);

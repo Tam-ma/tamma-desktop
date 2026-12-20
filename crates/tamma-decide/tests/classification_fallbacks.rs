@@ -11,7 +11,8 @@ fn missing_rules_use_the_configured_fallback_then_require_a_person_if_it_is_abse
     for action in &mut catalog.actions {
         action.match_rules.clear();
     }
-    let context = MatchContext::default();
+    let context = MatchContext::default()
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known());
     for (key, call) in [
         (
             "WebFetch",
@@ -44,6 +45,7 @@ fn missing_rules_use_the_configured_fallback_then_require_a_person_if_it_is_abse
 #[test]
 fn a_compound_fallback_records_the_tool_kind_and_total_parts_for_the_activity_view() {
     let ctx = MatchContext::default()
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_sandbox_verified(true)
         .with_log_fallbacks(true);
     let calls = [
@@ -122,7 +124,8 @@ fn a_failed_level_lookup_returns_an_unknown_action_that_requires_a_person() {
     }
     let result = classify_call_with(
         shipped_matrix(),
-        &MatchContext::default(),
+        &MatchContext::default()
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known()),
         &ToolCall::ActionId {
             id: "fs.read".into(),
         },
@@ -137,7 +140,8 @@ fn a_failed_level_lookup_returns_an_unknown_action_that_requires_a_person() {
 fn shipped_actions_publish_their_canonical_classification_for_every_name() {
     use tamma_decide::decision::ActionShape;
     let matrix = shipped_matrix();
-    let ctx = MatchContext::default();
+    let ctx = MatchContext::default()
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known());
     for action in &matrix.actions {
         for name in std::iter::once(&action.id).chain(&action.aliases) {
             let result = classify_call(matrix, &ctx, &ToolCall::ActionId { id: name.clone() });
@@ -174,7 +178,8 @@ fn typed_rules_match_their_declared_tool_calls_with_their_declared_facts() {
         action.match_rules.clear();
     }
     for (index, action) in shipped_matrix().actions.iter().enumerate() {
-        let mut context = MatchContext::default();
+        let mut context = MatchContext::default()
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known());
         for (name, value) in &action.when {
             context = context.with_fact(name, value.as_normalized());
         }
@@ -262,7 +267,8 @@ fn scan_results_distinguish_independent_vendor_formats_in_one_input() {
 fn a_native_web_search_uses_the_catalog_search_rule() {
     let result = classify_call(
         shipped_matrix(),
-        &MatchContext::default(),
+        &MatchContext::default()
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known()),
         &ToolCall::WebSearch,
     );
     assert_eq!(result.matched_by, MatchedBy::Rule);

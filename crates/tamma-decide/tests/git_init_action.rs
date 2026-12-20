@@ -22,6 +22,7 @@ fn folders() -> (tempfile::TempDir, PathBuf, MatchContext) {
         std::fs::create_dir_all(dir).unwrap();
     }
     let ctx = MatchContext::for_run(&project)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&project)
         .with_home_dir(&home)
         .with_state_root(&state)

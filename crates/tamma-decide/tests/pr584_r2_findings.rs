@@ -21,6 +21,7 @@ fn decide(cmd: &str) -> Classification {
     }
     std::fs::write(wt.join("src/a.js"), "x\n").unwrap();
     let ctx = MatchContext::for_run(&wt)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_cwd(&wt)
         .with_home_dir(&home)
         .with_scratch_root(&scratch)

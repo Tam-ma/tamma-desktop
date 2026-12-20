@@ -107,6 +107,7 @@ impl Fixture {
 
     fn ctx(&self) -> MatchContext {
         MatchContext::for_run(&self.repo)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_project_root(&self.repo)
             .with_home_dir(&self.home)
             .with_log_fallbacks(false)
@@ -517,6 +518,7 @@ fn include_if_gitdir_matches_through_links_as_git_does() {
     );
     let via_link = g.home.join("alias/repo");
     let c = MatchContext::for_run(&via_link)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&via_link)
         .with_home_dir(&g.home)
         .with_log_fallbacks(false)
@@ -592,6 +594,7 @@ fn an_include_in_the_project_or_scratch_folder_fails_closed() {
             &format!("[include]\n\tpath = {}\n", slashed(&dir.join("x.inc"))),
         );
         let c = MatchContext::for_run(&f.repo)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_project_root(&proj)
             .with_scratch_root(&scratch)
             .with_home_dir(&f.home)
@@ -1294,10 +1297,15 @@ fn a_named_gitfile_git_refuses_fails_closed() {
 #[test]
 fn a_fetch_with_no_run_folder_fails_closed() {
     for (label, c) in [
-        ("no run folder", MatchContext::default()),
+        (
+            "no run folder",
+            MatchContext::default()
+                .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known()),
+        ),
         (
             "a missing run folder",
-            MatchContext::for_run("/tamma-test-missing/run"),
+            MatchContext::for_run("/tamma-test-missing/run")
+                .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known()),
         ),
     ] {
         for cmd in [
@@ -1310,4 +1318,65 @@ fn a_fetch_with_no_run_folder_fails_closed() {
             assert!(lv >= 101, "{label}: `{cmd}`: got {id} ({lv})");
         }
     }
+}
+
+/// `GIT_DIR` or `GIT_COMMON_DIR` the agent's shell inherits moves the repo as one on the line
+/// does: a fetch reads the remotes of the repo it names. One that can't be told (the shell may
+/// see two values, or nothing is known of it) leaves the remotes unknown. The line's own value
+/// and `unset` before the command replace it.
+#[test]
+fn an_inherited_git_dir_names_the_repo_a_fetch_reads() {
+    use tamma_decide::matrix::InheritedEnv;
+    let f = Fixture::new("inherited-git-dir");
+    // A second repo in the run, whose `origin` is a folder outside the project.
+    let other = f.repo.join("vendor/lib");
+    std::fs::create_dir_all(&other).unwrap();
+    let outside = slashed(&f.outside);
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["remote", "add", "origin", outside.as_str()][..],
+    ] {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(&other)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?}");
+    }
+    let none = || std::iter::empty::<(String, String)>();
+    let own = slashed(&f.repo.join(".git"));
+    let theirs = slashed(&other.join(".git"));
+    let with = |env: InheritedEnv, line: &str| level(&f.ctx().with_inherited_env(env), line).1;
+    let fetch = "git fetch origin";
+    let low = with(InheritedEnv::empty_known(), fetch);
+    assert!(low < 85, "control, nothing inherited: {low}");
+    for name in ["GIT_DIR", "GIT_COMMON_DIR"] {
+        let set = |v: &str| InheritedEnv::from_vars([(name, v)]);
+        // Controls: the run's own repo, and a variable set but empty.
+        assert_eq!(with(set(&own), fetch), low, "{name}=<run>/.git");
+        assert_eq!(with(set(""), fetch), low, "{name}=");
+
+        assert_eq!(with(set(&theirs), fetch), 101, "{name}=<other repo>");
+        assert_eq!(with(set("$X"), fetch), 101, "{name}=$X");
+        // Only the desktop's own environment holds it: the shell may or may not see it.
+        let maybe = InheritedEnv::launched(none(), [(name, own.as_str())]);
+        assert_eq!(with(maybe, fetch), 101, "{name} set or not");
+
+        // The line's own value is the one git sees.
+        assert_eq!(
+            with(set(&theirs), &format!("{name}='{own}' {fetch}")),
+            low,
+            "{name} on the line"
+        );
+        // `unset` itself asks at its own level; the fetch no longer raises the line.
+        let unset = format!("unset {name}; {fetch}");
+        let gone = with(InheritedEnv::empty_known(), &unset);
+        assert!(gone < 101, "control, {unset}: {gone}");
+        assert_eq!(with(set(&theirs), &unset), gone, "{unset}");
+    }
+    assert_eq!(
+        with(InheritedEnv::unknown(), fetch),
+        101,
+        "unknown environment"
+    );
 }

@@ -220,6 +220,24 @@ pub fn mark_delivered(conn: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
+/// Marks a batch of delivered outbox rows inside one transaction (one commit/fsync per batch
+/// instead of one per event).
+pub fn mark_delivered_batch(conn: &mut Connection, ids: &[i64]) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let now = tamma_core::now_rfc3339();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    {
+        let mut stmt = tx.prepare_cached("UPDATE outbox SET delivered_at = ?2 WHERE id = ?1")?;
+        for &id in ids {
+            stmt.execute(params![id, &now])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod secret_guard_tests {
     #![allow(clippy::unwrap_used)]

@@ -1245,6 +1245,7 @@ fn jev_receives_v2_abstract_context_without_commands_paths_names_or_when_facts()
     let canary_cmd = "apt-get install -y CANARY_PKG_7781";
     let canary_root = "/private/CANARY_WORKSPACE_7781";
     let ctx = MatchContext::for_run(canary_root)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_fact("env", "qa")
         .with_log_fallbacks(false);
     let cls = classify_call(

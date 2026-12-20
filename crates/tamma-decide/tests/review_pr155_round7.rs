@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
-use tamma_decide::matrix::host_disk::hermetic_env;
 use tamma_decide::matrix::{
     classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
 };
@@ -24,13 +23,12 @@ fn classify_fixture(
     ctx: &MatchContext,
     call: &ToolCall,
 ) -> tamma_decide::matrix::Classification {
-    // The test's own environment: none of this process's variables (`foreign_env`).
-    let _env = hermetic_env(&[]);
     classify_call_with_map(matrix, ctx, call, fixture_map(), &ShippedLevels)
 }
 
 fn ctx() -> MatchContext {
     MatchContext::for_run("/workspace/worktrees/run-1")
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root("/workspace")
         .with_scratch_root("/workspace/scratch/run-1")
         .with_home_dir("/home/dev")
@@ -345,6 +343,7 @@ fn h9_globs_bash32_dot_wildcards_zsh_groups_extglob_and_qualifiers() {
     symlink(home.join(".zshrc"), run.join("src/a/zrc")).unwrap();
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&proj)
         .with_home_dir(&home)
         .with_log_fallbacks(false);

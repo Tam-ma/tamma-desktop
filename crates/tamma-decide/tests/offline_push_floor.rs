@@ -27,7 +27,8 @@ impl LevelResolver for LowShellPush {
 #[test]
 fn offline_a_lowered_shell_push_keeps_the_outside_floor() {
     go_offline();
-    let ctx = MatchContext::for_run("/workspace/run");
+    let ctx = MatchContext::for_run("/workspace/run")
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known());
     for command in ["git push origin feature", "git push net main"] {
         let cls = classify_call_with_map(
             shipped_matrix(),

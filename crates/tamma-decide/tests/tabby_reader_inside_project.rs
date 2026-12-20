@@ -22,12 +22,13 @@ use std::path::Path;
 use std::process::Command;
 
 use tamma_decide::matrix::{
-    classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+    classify_call_with_map, shipped_matrix, CommandMap, InheritedEnv, MatchContext, ShippedLevels,
+    ToolCall,
 };
 
 fn git(dir: &Path, args: &[&str]) {
     let mut cmd = Command::new("git");
-    // A child of `an_inherited_git_variable_has_no_listing` runs with a variable git reads.
+    // The repository is built the same whatever `GIT_…` or `BASH_…` variable the run inherits.
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("GIT_") || k.to_string_lossy().starts_with("BASH_") {
             cmd.env_remove(k);
@@ -60,6 +61,7 @@ fn tabby_repo() -> (tempfile::TempDir, MatchContext) {
     git(&repo, &["commit", "-q", "-m", "init"]);
 
     let ctx = MatchContext::for_run(&repo)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&repo)
         .with_home_dir(&home)
         .with_state_root(&state)
@@ -137,6 +139,7 @@ fn repo_with(setup: impl FnOnce(&Path)) -> (tempfile::TempDir, MatchContext, std
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "--allow-empty", "-m", "setup"]);
     let ctx = MatchContext::for_run(&repo)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&repo)
         .with_home_dir(root.join("home"))
         .with_state_root(root.join("state"))
@@ -335,29 +338,10 @@ fn a_config_that_may_move_the_work_tree_has_no_listing() {
 
 /// A `GIT_…` variable in the environment the agent's shell inherits may point git at another
 /// repository or config, and a function bash imports from the environment may stand for any
-/// program: no listing. A variable git only uses to ask, sign or edit keeps it. Each runs in a
-/// child process so the variable reaches no other test.
+/// program: no listing. A variable git only uses to ask, sign or edit keeps it.
 #[test]
 fn an_inherited_git_variable_has_no_listing() {
-    const NAME: &str = "an_inherited_git_variable_has_no_listing";
-    const CHILD: &str = "TAMMA_TABBY_CHILD_EXPECTS";
     let (_tmp, ctx) = tabby_repo();
-    match std::env::var("TAMMA_TABBY_CHILD_EXPECTS").ok().as_deref() {
-        Some("outside") => {
-            assert_not_inside(&ctx, "wc -l $(git ls-files)");
-            assert_not_inside(&ctx, "cat $(ls package.json)");
-            return;
-        }
-        Some("git-outside") => {
-            assert_not_inside(&ctx, "wc -l $(git ls-files)");
-            return;
-        }
-        Some(_) => {
-            assert_inside(&ctx, "wc -l $(git ls-files)");
-            return;
-        }
-        None => {}
-    }
     assert_inside(&ctx, "wc -l $(git ls-files)");
     for (var, value, expects) in [
         ("GIT_WORK_TREE", "/", "git-outside"),
@@ -370,16 +354,17 @@ fn an_inherited_git_variable_has_no_listing() {
         ("GIT_EDITOR", "vi", "inside"),
         ("GIT_TERMINAL_PROMPT", "0", "inside"),
     ] {
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", NAME, "--nocapture"])
-            .env(var, value)
-            .env(CHILD, expects)
-            .status()
-            .unwrap();
-        assert!(
-            status.success(),
-            "the child with {var} set failed: {status:?}"
-        );
+        let ctx = ctx
+            .clone()
+            .with_inherited_env(InheritedEnv::from_vars([(var, value)]));
+        match expects {
+            "outside" => {
+                assert_not_inside(&ctx, "wc -l $(git ls-files)");
+                assert_not_inside(&ctx, "cat $(ls package.json)");
+            }
+            "git-outside" => assert_not_inside(&ctx, "wc -l $(git ls-files)"),
+            _ => assert_inside(&ctx, "wc -l $(git ls-files)"),
+        }
     }
 }
 
@@ -402,6 +387,7 @@ fn a_linked_worktree_reads_its_own_index() {
         ],
     );
     let ctx = MatchContext::for_run(&linked)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&linked)
         .with_sandbox_verified(true)
         .with_log_fallbacks(false);

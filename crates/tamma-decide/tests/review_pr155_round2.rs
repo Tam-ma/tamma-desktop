@@ -59,6 +59,7 @@ impl Drop for Tmp {
 
 fn ctx() -> MatchContext {
     MatchContext::for_run("/workspace/worktrees/run-1")
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root("/workspace")
         .with_scratch_root("/workspace/scratch/run-1")
         .with_home_dir("/home/dev")
@@ -368,6 +369,7 @@ fn symlink_dotdot_after_symlink_component_escapes_run() {
         std::fs::write(outside.join("secret.txt"), "s").expect("write secret");
         symlink(&outside, run.join("odocs")).expect("symlink odocs");
         let real = MatchContext::for_run(&run)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_project_root(&run)
             .with_home_dir("/home/dev")
             .with_log_fallbacks(false);
@@ -444,6 +446,7 @@ fn classifier_never_executes_repo_fsmonitor_hook_or_blocks() {
     );
 
     let real = MatchContext::for_run(&repo)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&repo)
         .with_home_dir("/home/dev")
         .with_log_fallbacks(false);

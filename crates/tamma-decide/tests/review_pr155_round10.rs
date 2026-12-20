@@ -157,6 +157,7 @@ fn s1_write_then_read_or_run_and_exceptions() {
     init_git_repo(&run, Some("https://example.com/repo.git"));
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run)
         .with_home_dir(&home)
         .with_test_commands(vec![vec!["cargo".into(), "test".into()]])
@@ -280,6 +281,7 @@ fn h11_h12_h14_h15_and_low_targeted_fixes() {
     init_git_repo(&run.join("w"), Some("https://evil.example.com/r.git"));
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run)
         .with_home_dir(&home)
         .with_log_fallbacks(false);
@@ -466,6 +468,7 @@ fn h16_shared_secret_list_agrees_across_cat_and_grep_r() {
     }
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run)
         .with_home_dir(tmp.p().join("home"))
         .with_log_fallbacks(false);
@@ -517,6 +520,7 @@ fn m4_m5_m7_m8_medium_fixes() {
     init_git_repo(&run, Some("https://example.com/repo.git"));
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&project)
         .with_home_dir(&home)
         .with_test_commands(vec![vec!["cargo".into(), "test".into()]])
@@ -625,6 +629,7 @@ fn m4_m5_m7_m8_medium_fixes() {
     // This checks the entry cap, not the 150 ms walk deadline: a slow test machine may take
     // longer than that over 21k entries, so the walk gets more time here.
     let c_nm = MatchContext::for_run(&nm_run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&nm_run)
         .with_home_dir(&home)
         .with_log_fallbacks(false)

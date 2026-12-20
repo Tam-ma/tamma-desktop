@@ -22,6 +22,7 @@ fn classify_fixture(
 
 fn ctx() -> MatchContext {
     MatchContext::for_run("/workspace/worktrees/run-1")
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root("/workspace")
         .with_scratch_root("/workspace/scratch/run-1")
         .with_home_dir("/home/dev")

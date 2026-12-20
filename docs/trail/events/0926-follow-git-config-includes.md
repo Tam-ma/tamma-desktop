@@ -102,6 +102,12 @@ still fails closed, and the hook check then keeps its old text test.
   push is 101 as shipped. Round 8 put them back as one floor. An account may lower
   `git.push.shell` (it isn't locked), and then only the floor keeps an outside push at 101.
   "Unobservable" has to hold under every resolver, not only the shipped levels.
+- Merging #934 (the inherited environment on the context) left one clash git did not show: the
+  repo lookup still read `GIT_DIR`/`GIT_COMMON_DIR` from the line or this process. It now weighs
+  what the agent's shell may hold; when that can't be told (nothing known, or two possible
+  values) the repo is unknown and the remote check fails closed. The cached url rules are keyed by
+  the repo and hold only for the same environment and folder. The hook check follows an include
+  with each home the shell may have.
 
 ## Open
 - #933: the hook check says "no hook" when the command's folder is unknown or has no repo.
@@ -111,8 +117,6 @@ still fails closed, and the hook check then keeps its old text test.
   own: Tamma reads that folder's repo, git reads the sourced one.
 - `cd lnk && git fetch` through a link: git matches `includeIf "gitdir:"` against the folder as
   `$PWD` spells it too; the folder walk keeps only the resolved git dir.
-- The host environment still reaches `GIT_DIR`/`GIT_COMMON_DIR` after `env -i`, `env -u` or
-  `unset`: #934 reads the context's environment instead.
 - `env A+=b` and `sudo A+=b` set a variable named `A+` there, but Tamma reads them as an
   append to `A`. That can only raise a score (the value is unread), so it stays.
 - Round 8 lessons:

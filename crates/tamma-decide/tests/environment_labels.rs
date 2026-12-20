@@ -70,7 +70,8 @@ fn labels_and_discovery_use_the_default_profile_until_a_state_root_is_pinned() {
             let _env = hermetic_env_os(vars);
             let root = explicit.map_or_else(|| tmp.path().join(".tamma"), |r| r.to_path_buf());
             assert_eq!(labels_path(), Some(root.join(LABELS_FILE)), "{home}");
-            let ctx = tamma_decide::matrix::MatchContext::default();
+            let ctx = tamma_decide::matrix::MatchContext::default()
+                .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known());
             assert_eq!(ctx.home_dir.as_deref(), Some(canonical.as_path()), "{home}");
             assert_eq!(
                 ctx.xdg_config_home.as_deref(),

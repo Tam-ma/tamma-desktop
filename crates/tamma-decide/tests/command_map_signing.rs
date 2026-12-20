@@ -55,7 +55,9 @@ fn signed_command_map_envelope_verifies_and_classifies() {
     assert!(!verified.map.is_empty());
     assert!(verified.map.dropped_forms().is_empty());
 
-    let ctx = MatchContext::for_run("/workspace/run-1").with_log_fallbacks(false);
+    let ctx = MatchContext::for_run("/workspace/run-1")
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+        .with_log_fallbacks(false);
     let ls = classify_call_with_map(
         matrix,
         &ctx,
@@ -327,6 +329,7 @@ fn key_rotation_supports_current_and_next_and_retires_old() {
 fn empty_map_fails_closed_to_85_while_raise_only_rules_still_escalate() {
     let matrix = shipped_matrix();
     let ctx = MatchContext::for_run("/workspace/run-1")
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_test_commands(vec![vec!["cargo".into(), "test".into()]])
         .with_preview_commands(vec![vec!["npm".into(), "run".into(), "dev".into()]])
         .with_log_fallbacks(false);

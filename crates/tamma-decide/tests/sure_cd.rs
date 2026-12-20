@@ -10,15 +10,12 @@ mod foreign_env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use tamma_decide::matrix::host_disk::{hermetic_env, HermeticEnv};
 use tamma_decide::matrix::{
     classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
 };
 
 /// A git checkout as the run's folder, with `README.md` committed and `build/` untracked.
 struct Repo {
-    /// The test's own environment: none of this process's variables (`foreign_env`).
-    _env: HermeticEnv,
     _tmp: tempfile::TempDir,
     root: PathBuf,
 }
@@ -45,15 +42,12 @@ impl Repo {
         git(&root, &["init", "-q", "-b", "main"]);
         git(&root, &["add", "README.md"]);
         git(&root, &["commit", "-qm", "base"]);
-        Self {
-            _env: hermetic_env(&[]),
-            _tmp: tmp,
-            root,
-        }
+        Self { _tmp: tmp, root }
     }
 
     fn classify(&self, command: &str) -> (String, u8) {
         let ctx = MatchContext::for_run(&self.root)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_project_root(&self.root)
             .with_log_fallbacks(false);
         let cls = classify_call_with_map(

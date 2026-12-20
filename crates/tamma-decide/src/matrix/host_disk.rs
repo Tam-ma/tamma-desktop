@@ -125,21 +125,6 @@ pub fn var_os(key: impl AsRef<OsStr>) -> Option<OsString> {
     std::env::var_os(key)
 }
 
-/// `std::env::var`; offline, nothing is set.
-pub fn var(key: impl AsRef<OsStr>) -> Result<String, std::env::VarError> {
-    if offline() {
-        return Err(std::env::VarError::NotPresent);
-    }
-    #[cfg(any(test, feature = "test-fixtures"))]
-    if let Some(found) = hermetic::lookup(key.as_ref()) {
-        return found
-            .ok_or(std::env::VarError::NotPresent)?
-            .into_string()
-            .map_err(std::env::VarError::NotUnicode);
-    }
-    std::env::var(key)
-}
-
 /// `std::env::vars_os`; offline, nothing is set.
 pub fn vars_os() -> Vec<(OsString, OsString)> {
     if offline() {
@@ -155,13 +140,11 @@ pub fn vars_os() -> Vec<(OsString, OsString)> {
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use hermetic::{hermetic_env, hermetic_env_os, HermeticEnv};
 
-/// A test's own environment for the classifier, in place of this process's.
-///
-/// The classifier reads the environment the agent's shell inherits: a script's own `T=1` is not
-/// local when `T` is set there, so that rule fails closed. A test run in a process whose
-/// environment held `T` (a CI job's `env:`, or on Windows `t`, which names the same variable)
-/// read its own sample commands differently. [`hermetic_env`] makes this thread's lookups see
-/// exactly the variables a test lists, and nothing of the process's.
+/// A test's own environment for what still reads this process's: the environment floor
+/// (`env_floor`), [`crate::matrix::MatchContext::default`]'s home and config folders, and
+/// [`crate::matrix::InheritedEnv::of_this_process`]. The classifier itself reads only the
+/// environment its context carries. [`hermetic_env`] makes this thread's lookups see exactly the
+/// variables a test lists, and nothing of the process's.
 #[cfg(any(test, feature = "test-fixtures"))]
 mod hermetic {
     use std::cell::{Cell, RefCell};
@@ -177,7 +160,7 @@ mod hermetic {
     }
 
     /// While alive, and while no guard made after it on this thread is alive, this thread's
-    /// [`super::var_os`], [`super::var`] and [`super::vars_os`] see exactly its variables.
+    /// [`super::var_os`] and [`super::vars_os`] see exactly its variables.
     /// Dropping it removes only its own variables, in any order: with no guard left alive the
     /// thread reads the process environment again. Bound to its thread: a classification it
     /// covers must run on the same thread.
@@ -211,13 +194,10 @@ mod hermetic {
         }
     }
 
-    /// Windows reads a variable's name in any case, as its environment does.
+    /// Windows reads a variable's name in any case, letter by letter beyond ASCII, as its
+    /// environment does.
     fn same_name(a: &OsStr, b: &OsStr) -> bool {
-        if cfg!(windows) {
-            a.eq_ignore_ascii_case(b)
-        } else {
-            a == b
-        }
+        crate::matrix::inherited_env::key(a) == crate::matrix::inherited_env::key(b)
     }
 
     /// Shows no values: an environment may hold secrets.
@@ -253,7 +233,7 @@ mod hermetic {
 
     #[cfg(test)]
     mod tests {
-        use super::super::{var, var_os, vars_os};
+        use super::super::{var_os, vars_os};
         use super::*;
 
         /// A variable these tests set in the process environment, in a child of their own: a
@@ -292,9 +272,7 @@ mod hermetic {
             {
                 let _outer = hermetic_env(&[("TAMMA_HERMETIC_A", "a")]);
                 assert_eq!(var_os("TAMMA_HERMETIC_A"), Some("a".into()));
-                assert_eq!(var("TAMMA_HERMETIC_A").as_deref(), Ok("a"));
                 assert_eq!(var_os(PROCESS), None);
-                assert_eq!(var(PROCESS), Err(std::env::VarError::NotPresent));
                 assert_eq!(vars_os(), [("TAMMA_HERMETIC_A".into(), "a".into())]);
                 {
                     let _inner = hermetic_env(&[]);
@@ -360,8 +338,23 @@ mod hermetic {
             );
         }
 
-        /// A name or value that is not UTF-8 is kept as it is; `var` reports the value as
-        /// `NotUnicode`, as `std::env::var` does.
+        /// Windows compares names letter by letter in upper case, beyond ASCII.
+        #[cfg(windows)]
+        #[test]
+        fn windows_folds_every_letter_of_a_name() {
+            let _env = hermetic_env(&[("É", "x")]);
+            assert_eq!(var_os("é"), Some("x".into()));
+        }
+
+        /// A guard prints no value: an environment may hold secrets.
+        #[test]
+        fn debug_shows_no_value() {
+            let env = hermetic_env(&[("K", "secret")]);
+            let shown = format!("{env:?}");
+            assert!(!shown.contains("secret"), "{shown}");
+        }
+
+        /// A name or value that is not UTF-8 is kept as it is.
         #[cfg(unix)]
         #[test]
         fn names_and_values_need_not_be_utf8() {
@@ -372,7 +365,7 @@ mod hermetic {
                 (OsString::from("V"), odd.clone()),
             ]);
             assert_eq!(var_os(&odd), Some(odd.clone()));
-            assert_eq!(var("V"), Err(std::env::VarError::NotUnicode(odd.clone())));
+            assert_eq!(var_os("V"), Some(odd.clone()));
             assert_eq!(vars_os().len(), 2);
         }
 

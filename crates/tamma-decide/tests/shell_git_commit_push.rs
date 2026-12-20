@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use tamma_decide::matrix::git_write::{GitWriteKind, GIT_COMMIT_SHELL, GIT_PUSH_SHELL};
 use tamma_decide::matrix::{
     classify_call_with_map, shell_git_writes, shipped_matrix, ActionMatrix, Classification,
-    CommandMap, LevelResolver, LevelSource, MatchContext, ShippedLevels, ToolCall,
+    CommandMap, InheritedEnv, LevelResolver, LevelSource, MatchContext, ShippedLevels, ToolCall,
 };
 
 struct Run {
@@ -42,7 +42,9 @@ fn run() -> Run {
 }
 
 fn ctx(run: &Run) -> MatchContext {
-    MatchContext::for_run(&run.worktree).with_cwd(&run.worktree)
+    MatchContext::for_run(&run.worktree)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+        .with_cwd(&run.worktree)
 }
 
 fn classify(ctx: &MatchContext, map: &CommandMap, command: &str) -> Classification {
@@ -244,7 +246,7 @@ fn other_git_work_is_unchanged() {
 }
 
 fn writes(cwd: &Path, cmd: &str) -> Vec<(GitWriteKind, Option<PathBuf>, bool)> {
-    shell_git_writes(cmd, cwd)
+    shell_git_writes(cmd, cwd, &InheritedEnv::empty_known())
         .unwrap()
         .into_iter()
         .map(|w| (w.kind, w.dir, w.after_other_work))
@@ -469,10 +471,15 @@ fn a_lowered_shell_push_to_a_path_outside_is_a_write_outside() {
 #[test]
 fn a_lowered_shell_push_with_no_run_folder_keeps_the_floor() {
     for (label, c) in [
-        ("no run folder", MatchContext::default()),
+        (
+            "no run folder",
+            MatchContext::default()
+                .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known()),
+        ),
         (
             "a missing run folder",
-            MatchContext::for_run("/tamma-test-missing/run"),
+            MatchContext::for_run("/tamma-test-missing/run")
+                .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known()),
         ),
     ] {
         let (id, lv) = low_push_level(&c, "git push net feature");
