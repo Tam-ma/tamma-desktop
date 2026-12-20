@@ -165,7 +165,10 @@ fn protocol_enum_names_match_the_strings_persisted_and_parsed_locally() {
         assert_eq!(serde_json::to_value(outcome).unwrap(), outcome.as_str());
         assert_eq!(ActionOutcome::parse(outcome.as_str()), Some(outcome));
     }
-    for role in variants!(Role: Planner, Implementer, Tester, Repairer, Reviewer, Orchestrator) {
+    for role in variants!(Role: Orchestrator, ProductOwner, Developer, Devops, Sre, Tester,
+        Architect, Reviewer, Pentester, TechWriter, UxDesigner, Researcher, Dba, ScrumMaster,
+        Support, Planner, Implementer, Repairer)
+    {
         assert_eq!(serde_json::to_value(role).unwrap(), role.as_str());
     }
     for child in variants!(ChildOutcome: Completed, Escalated, Halted) {
@@ -218,4 +221,97 @@ fn workflow_enum_values_decode_the_servers_spelling_and_encode_it_on_reply() {
     wire!(EvaluateKind { Ambiguity => "ambiguity", PlanCritique => "plan_critique", Gate => "gate" });
     wire!(AutonomyLevel { Supervised => "supervised", Guided => "guided", Autonomous => "autonomous" });
     wire!(GateVerdict { Pass => "pass", Revise => "revise", Escalate => "escalate" });
+}
+
+/// D15-1: the 15 canonical roles round-trip on the wire, each the same name as
+/// `tamma_core::roles::CanonicalRole`.
+#[test]
+fn all_fifteen_canonical_roles_round_trip_on_the_wire() {
+    use tamma_core::roles::CanonicalRole;
+    let canonical: Vec<Role> = Role::ALL_CANONICAL.to_vec();
+    assert_eq!(canonical.len(), 15);
+    for (role, core) in canonical.iter().zip(CanonicalRole::ALL) {
+        let wire = serde_json::to_value(role).unwrap();
+        assert_eq!(wire, core.as_str());
+        assert_eq!(serde_json::from_value::<Role>(wire).unwrap(), *role);
+        assert_eq!(role.canonical(), core);
+        assert!(!role.is_legacy());
+        assert_eq!(Role::from(core), *role);
+    }
+}
+
+/// D15-1: a v1/v2 run still names `planner`, `implementer` and `repairer`; each keeps its own
+/// wire name (the run's step semantics) and routes as its canonical role.
+#[test]
+fn v1_wire_roles_are_read_and_map_to_their_canonical_role() {
+    use tamma_core::roles::CanonicalRole;
+    for (name, role, canonical) in [
+        ("planner", Role::Planner, CanonicalRole::Architect),
+        ("implementer", Role::Implementer, CanonicalRole::Developer),
+        ("repairer", Role::Repairer, CanonicalRole::Developer),
+    ] {
+        let parsed: Role = serde_json::from_value(json!(name)).unwrap();
+        assert_eq!(parsed, role);
+        assert!(parsed.is_legacy());
+        assert_eq!(parsed.canonical(), canonical);
+        assert_eq!(serde_json::to_value(parsed).unwrap(), name);
+    }
+}
+
+/// D15-1: an active directive that names `triager` (or any unknown role) is refused, on the
+/// step's role and on a provider turn's role alike.
+#[test]
+fn an_active_directive_naming_triager_or_an_unknown_role_is_rejected() {
+    let directive = |role: &str, call_role: &str| {
+        json!({
+            "step_id": "s-1", "step_seq": 1, "stage_id": "triage", "pack_version": "p",
+            "workflow_version": "1", "role": role, "recommended_tier": "balanced",
+            "compiled_brief": "b", "acceptance_checks": [],
+            "exact_calls": [{"type": "provider_turn", "role": call_role, "tier": "balanced",
+                "allowed_tools": [], "max_turns": 1}],
+            "max_retries": 0, "directive_hash": "h", "expires_at_ms": 1, "watermark_id": "w"
+        })
+    };
+    assert!(
+        serde_json::from_value::<StepDirective>(directive("product_owner", "product_owner"))
+            .is_ok()
+    );
+    for bad in ["triager", "lead", "chat", "analyst", "security", "nobody"] {
+        assert!(
+            serde_json::from_value::<StepDirective>(directive(bad, "orchestrator")).is_err(),
+            "step role {bad} must be rejected"
+        );
+        assert!(
+            serde_json::from_value::<StepDirective>(directive("orchestrator", bad)).is_err(),
+            "turn role {bad} must be rejected"
+        );
+    }
+}
+
+/// D15-1: a step's receipt carries the role its AI turn was admitted as, and a step with no
+/// provider turn (bookkeeping) carries none. The field stays on this computer until D15-2
+/// widens every hop's allowlist.
+#[test]
+fn receipts_take_the_admitted_role_from_the_turn_and_none_for_bookkeeping() {
+    use tamma_brain_client::driver::{build_receipt, CallOutcome, CallStatus};
+    use tamma_brain_client::triage::build_desktop_triage_receipt;
+    use tamma_core::roles::CanonicalRole;
+    let turn = |role| CallOutcome {
+        status: CallStatus::Succeeded,
+        executed_role: role,
+        ..Default::default()
+    };
+    let ai = build_receipt(vec![turn(None), turn(Some(CanonicalRole::ProductOwner))]);
+    assert_eq!(ai.executed_role, Some(CanonicalRole::ProductOwner));
+    let bookkeeping = build_receipt(vec![turn(None)]);
+    assert_eq!(bookkeeping.executed_role, None);
+    let triage = build_desktop_triage_receipt(
+        "decision.draft",
+        vec![turn(Some(CanonicalRole::ProductOwner))],
+    );
+    assert_eq!(triage.executed_role, Some(CanonicalRole::ProductOwner));
+    for receipt in [ai, triage] {
+        let wire = serde_json::to_value(&receipt).unwrap();
+        assert!(wire.get("executed_role").is_none(), "{wire}");
+    }
 }

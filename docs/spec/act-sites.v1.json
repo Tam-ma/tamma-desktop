@@ -3574,7 +3574,9 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-providers/src/acp_catalog.rs",
       "function": "catalog",
       "kind": "fs_write",
@@ -4198,7 +4200,9 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-providers/src/hub.rs",
       "function": "save",
       "kind": "fs_write",
@@ -4254,7 +4258,9 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-providers/src/lease.rs",
       "function": "save",
       "kind": "fs_write",
@@ -4286,31 +4292,9 @@
     },
     {
       "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/persist.rs",
-      "function": "write_atomic",
-      "kind": "fs_write",
-      "site": "if let Err(e) = std::fs::rename(&tmp, path) {"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/persist.rs",
-      "function": "write_atomic",
-      "kind": "fs_write",
-      "site": "let _ = std::fs::remove_file(&tmp);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/persist.rs",
-      "function": "write_atomic",
-      "kind": "fs_write",
-      "site": "let mut opts = std::fs::OpenOptions::new();"
-    },
-    {
-      "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-providers/src/persist.rs",
       "function": "write_atomic",
       "kind": "fs_write",
@@ -4318,11 +4302,43 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-providers/src/persist.rs",
-      "function": "write_atomic",
+      "function": "write_bytes_atomic",
+      "kind": "fs_write",
+      "site": "let mut opts = std::fs::OpenOptions::new();"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-providers/src/persist.rs",
+      "function": "write_bytes_atomic",
       "kind": "fs_write",
       "site": "std::fs::create_dir_all(dir)?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-providers/src/persist.rs",
+      "function": "write_bytes_atomic",
+      "kind": "fs_write",
+      "site": "|a, b| std::fs::rename(a, b),"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-providers/src/persist.rs",
+      "function": "write_bytes_atomic",
+      "kind": "fs_write",
+      "site": "|t| std::fs::remove_file(t),"
     },
     {
       "count": 1,
@@ -6713,6 +6729,58 @@
     {
       "count": 1,
       "events": [
+        "DEVRUN.AGENT.RECONCILE_REQUIRED",
+        "DEVRUN.HANDOFF.STALE"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "<module>",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(dir)"
+    },
+    {
+      "count": 1,
+      "events": [
+        "DEVRUN.AGENT.RECONCILE_REQUIRED",
+        "DEVRUN.HANDOFF.STALE"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "<module>",
+      "kind": "fs_write",
+      "site": "std::fs::write(&dst, bytes)"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "apply_guarded_overlay_from_blobs",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(dir)"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "apply_guarded_overlay_from_blobs",
+      "kind": "fs_write",
+      "site": "std::fs::write(&dst, bytes)"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "apply_single_test_overlay",
+      "kind": "fs_write",
+      "site": "std::fs::write(&dst, overlaid)"
+    },
+    {
+      "count": 1,
+      "events": [
         "(event via helper)"
       ],
       "file": "crates/tamma-workflows/src/devruns/driver.rs",
@@ -6729,6 +6797,126 @@
       "function": "apply_test_overlay",
       "kind": "fs_write",
       "site": "std::fs::write(&dst, &bytes)"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "contain_scratch_symlinks",
+      "kind": "fs_write",
+      "site": "std::fs::remove_file(&path)?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "contain_scratch_symlinks",
+      "kind": "fs_write",
+      "site": "std::os::unix::fs::symlink(&safe_target, &path)?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "contain_scratch_symlinks",
+      "kind": "fs_write",
+      "site": "std::os::windows::fs::symlink_dir(&safe_target, &path)?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "contain_scratch_symlinks",
+      "kind": "fs_write",
+      "site": "std::os::windows::fs::symlink_file(&safe_target, &path)?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "copy_dependency_folders_with_cow",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_dir_all(&to);"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "copy_dependency_folders_with_cow",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(parent).map_err(|e| {"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "copy_dependency_folders_with_cow",
+      "kind": "fs_write",
+      "site": "std::fs::remove_dir_all(&to).map_err(|e| {"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "copy_dir_isolated",
+      "kind": "fs_write",
+      "site": "std::fs::copy(&src_path, &dst_path)?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "copy_dir_isolated",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(&dst)?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "copy_dir_isolated",
+      "kind": "fs_write",
+      "site": "std::os::unix::fs::symlink(&new_target, &dst_path)?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "copy_dir_isolated",
+      "kind": "fs_write",
+      "site": "std::os::windows::fs::symlink_dir(&new_target, &dst_path)?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "copy_dir_isolated",
+      "kind": "fs_write",
+      "site": "std::os::windows::fs::symlink_file(&new_target, &dst_path)?;"
     },
     {
       "count": 1,
@@ -6771,30 +6959,6 @@
       "function": "devruns_retry",
       "kind": "durable_state",
       "site": "tx.execute("
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/devruns/driver.rs",
-      "function": "link_dependency_folders",
-      "kind": "fs_write",
-      "site": "let linked = std::os::unix::fs::symlink(&from, &to);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/devruns/driver.rs",
-      "function": "link_dependency_folders",
-      "kind": "fs_write",
-      "site": "let linked = std::os::windows::fs::symlink_dir(&from, &to);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/devruns/driver.rs",
-      "function": "link_dependency_folders",
-      "kind": "fs_write",
-      "site": "std::fs::remove_dir_all(&to).map_err(|e| {"
     },
     {
       "count": 1,
@@ -6865,6 +7029,56 @@
       "function": "restore_red_tests",
       "kind": "fs_write",
       "site": "std::fs::write(&target, bytes)"
+    },
+    {
+      "count": 2,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "write_working_tree_entries",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(parent)"
+    },
+    {
+      "count": 3,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "write_working_tree_entries",
+      "kind": "fs_write",
+      "site": "std::fs::remove_file(&target)"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "write_working_tree_entries",
+      "kind": "fs_write",
+      "site": "std::fs::write(&target, bytes)"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "write_working_tree_entries",
+      "kind": "fs_write",
+      "site": "std::os::unix::fs::symlink(link_target, &target)"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "write_working_tree_entries",
+      "kind": "fs_write",
+      "site": "std::os::windows::fs::symlink_file(link_target, &target)"
     },
     {
       "count": 1,
@@ -6961,6 +7175,66 @@
       "function": "write_atomic_non_unix",
       "kind": "fs_write",
       "site": "let mut file = std::fs::OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/tracked_guard.rs",
+      "function": "restore_paths_from_baseline",
+      "kind": "fs_write",
+      "site": "&& std::fs::remove_file(&target).is_ok()"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/tracked_guard.rs",
+      "function": "restore_paths_from_baseline",
+      "kind": "fs_write",
+      "site": "if !trusted::is_symlink(&target) && std::fs::write(&target, &bytes).is_ok() {"
+    },
+    {
+      "count": 2,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/tracked_guard.rs",
+      "function": "restore_paths_from_baseline",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::create_dir_all(parent);"
+    },
+    {
+      "count": 2,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/tracked_guard.rs",
+      "function": "restore_paths_from_baseline",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(&target);"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/tracked_guard.rs",
+      "function": "restore_paths_from_baseline",
+      "kind": "fs_write",
+      "site": "let ok = std::os::unix::fs::symlink(&link_target, &target).is_ok();"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/tracked_guard.rs",
+      "function": "restore_paths_from_baseline",
+      "kind": "fs_write",
+      "site": "let ok = std::os::windows::fs::symlink_file(&link_target, &target).is_ok();"
     },
     {
       "count": 3,
@@ -7118,7 +7392,8 @@
         "WORKFLOW.RUN.REJECTED",
         "WORKFLOW.RUN.WAITING",
         "WORKFLOW.STAGE.COMPLETED",
-        "WORKFLOW.STAGE.FAILED"
+        "WORKFLOW.STAGE.FAILED",
+        "WORKFLOW.STAGE.RETRIED"
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "drive_step",
@@ -7126,7 +7401,7 @@
       "site": "let changed = tx.execute("
     },
     {
-      "count": 7,
+      "count": 8,
       "events": [
         "CHECKPOINT.CAPTURE.SUCCEEDED",
         "SUBTHREAD.SPAWN.RECORDED",
@@ -7136,7 +7411,8 @@
         "WORKFLOW.RUN.REJECTED",
         "WORKFLOW.RUN.WAITING",
         "WORKFLOW.STAGE.COMPLETED",
-        "WORKFLOW.STAGE.FAILED"
+        "WORKFLOW.STAGE.FAILED",
+        "WORKFLOW.STAGE.RETRIED"
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "drive_step",
@@ -7154,7 +7430,8 @@
         "WORKFLOW.RUN.REJECTED",
         "WORKFLOW.RUN.WAITING",
         "WORKFLOW.STAGE.COMPLETED",
-        "WORKFLOW.STAGE.FAILED"
+        "WORKFLOW.STAGE.FAILED",
+        "WORKFLOW.STAGE.RETRIED"
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "drive_step",
@@ -7172,7 +7449,8 @@
         "WORKFLOW.RUN.REJECTED",
         "WORKFLOW.RUN.WAITING",
         "WORKFLOW.STAGE.COMPLETED",
-        "WORKFLOW.STAGE.FAILED"
+        "WORKFLOW.STAGE.FAILED",
+        "WORKFLOW.STAGE.RETRIED"
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "drive_step",
@@ -7190,7 +7468,8 @@
         "WORKFLOW.RUN.REJECTED",
         "WORKFLOW.RUN.WAITING",
         "WORKFLOW.STAGE.COMPLETED",
-        "WORKFLOW.STAGE.FAILED"
+        "WORKFLOW.STAGE.FAILED",
+        "WORKFLOW.STAGE.RETRIED"
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "drive_step",
@@ -7208,7 +7487,8 @@
         "WORKFLOW.RUN.REJECTED",
         "WORKFLOW.RUN.WAITING",
         "WORKFLOW.STAGE.COMPLETED",
-        "WORKFLOW.STAGE.FAILED"
+        "WORKFLOW.STAGE.FAILED",
+        "WORKFLOW.STAGE.RETRIED"
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "drive_step",
@@ -8797,6 +9077,26 @@
       "events": [],
       "file": "crates/tamma-workflows/src/service.rs",
       "function": "receipt_store",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "ORC.MESSAGE.APPENDED"
+      ],
+      "file": "crates/tamma-workflows/src/status_answer.rs",
+      "function": "orc_chat_status_answer",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/status_fix_stale.rs",
+      "function": "status_fix_stale",
       "kind": "durable_state",
       "site": "tx.execute("
     },

@@ -339,6 +339,25 @@ level (`null` when the policy couldn't be read), `decision` `asked` (the person 
 preview in Tamma Desktop) or `auto` (the autonomy policy ran it), and `decidedBy` `tamma`. An
 item the gates keep (its run came back, an agent started) isn't acted on and records nothing.
 
+### `ACT.STATE.WRITTEN`
+
+One per write of one of Tamma's own state files, written in full and all or nothing
+(`crates/tamma-providers/src/persist.rs`, `write_bytes_atomic`: the provider hub's
+`providers/state.json` after every change, and the copy kept before an upgrade moves its role
+rankings). Tamma's own act, outside any turn: `workflowId`, `turnId` and `toolCallId` are
+`null`, and it carries no tag. The hub saves after every change, so the site marks the act as
+foldable: a burst of saves of one file is one event per window with `coalesced: n`.
+
+| field | meaning |
+|---|---|
+| `path` | The file, as an act event shows a path (`shown_path`: the home folder as `~`, other absolute paths redacted) |
+| `bytes` | How many bytes were to be written |
+| `status` | `ok` (the file now holds them), or `failed` (it was left as it was; the temporary file is removed, and when it cannot be, the write's error says so) |
+
+Gate fields: `actionId` `fs.write`, `level` its level in the shipped matrix, `decision` `auto`,
+`decidedBy` and `actor` `tamma` (stored small, as on Tamma's other own acts), and `coalesced` on
+a folded burst. The file's content is never in the event.
+
 ### Turn-level facts
 
 These carry `toolCallId: null` and no gate fields.

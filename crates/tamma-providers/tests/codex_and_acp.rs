@@ -143,6 +143,8 @@ struct MockLauncher {
     launches: Mutex<Vec<RpcLaunch>>,
     handles: Mutex<Vec<PeerThread>>,
     kills: Arc<AtomicUsize>,
+    /// What each launched peer prints on stderr, in launch order (none past the end).
+    stderr: Mutex<VecDeque<String>>,
 }
 
 impl std::fmt::Debug for MockLauncher {
@@ -155,6 +157,14 @@ impl MockLauncher {
     fn with(scripts: Vec<Script>) -> Arc<Self> {
         let l = MockLauncher::default();
         l.scripts.lock().unwrap().extend(scripts);
+        Arc::new(l)
+    }
+
+    /// [`MockLauncher::with`], each peer printing the matching `stderr` text.
+    fn with_stderr(scripts: Vec<Script>, stderr: Vec<String>) -> Arc<Self> {
+        let l = MockLauncher::default();
+        l.scripts.lock().unwrap().extend(scripts);
+        l.stderr.lock().unwrap().extend(stderr);
         Arc::new(l)
     }
 
@@ -209,7 +219,11 @@ impl RpcLauncher for MockLauncher {
                 finished: slot,
                 kills: self.kills.clone(),
             }),
-            None,
+            self.stderr
+                .lock()
+                .unwrap()
+                .pop_front()
+                .map(|text| std::thread::spawn(move || text)),
         ))
     }
 }
@@ -2911,6 +2925,9 @@ fn a_separate_antigravity_sign_in_fails_closed() {
 
 #[path = "codex_and_acp/acp_models.rs"]
 mod acp_models;
+
+#[path = "codex_and_acp/acp_stderr.rs"]
+mod acp_stderr;
 
 /// Each request's tool, and whether it mapped to no action (`tool:unknown`).
 type SeenTools = Arc<Mutex<Vec<(String, bool)>>>;

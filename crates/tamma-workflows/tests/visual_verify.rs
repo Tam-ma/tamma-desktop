@@ -22,6 +22,9 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+// The nextest group check shared with tamma-computer-use's Chrome tests.
+#[path = "../../tamma-computer-use/tests/chrome_test_group/mod.rs"]
+mod chrome_test_group;
 mod common;
 
 use std::io::{Read, Write};
@@ -31,6 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use chrome_test_group::assert_in_chrome_test_group;
 use common::{git, pending_task, respond, status, Harness};
 use serde_json::json;
 use tamma_computer_use::browser::{
@@ -385,9 +389,11 @@ const MISSING_SCRIPT_HTML: &str = r##"<!doctype html>
 /// Serializes real headless Chrome integration tests so parallel test threads do not launch
 /// multiple Chromium browser process trees simultaneously against a loaded CI runner.
 ///
-/// Note: this `static Mutex` serializes tests within a single `cargo test` binary process.
-/// Process-per-test runners such as `cargo nextest` need a test-group / max-threads limit.
+/// The `static Mutex` serializes tests within one `cargo test` process. nextest runs each test
+/// in its own process; there the `headless-chrome` test group (.config/nextest.toml) runs them
+/// one at a time, and this fails a caller whose name the group's filter does not select.
 fn acquire_chrome_test_lock() -> Option<MutexGuard<'static, ()>> {
+    assert_in_chrome_test_group();
     if !require_or_skip_chromium() {
         return None;
     }
@@ -2044,7 +2050,7 @@ fn headless_overflow_ancestors_catch_offscreen_controls_without_focusing_them() 
 /// A field marked `hidden` that a `label { display: block }` rule still shows (Tabby: the
 /// exchange rate stayed visible for USD) is a layout problem; one that stays hidden is not.
 #[test]
-fn an_element_marked_hidden_that_css_still_shows_is_a_layout_problem() {
+fn headless_an_element_marked_hidden_that_css_still_shows_is_a_layout_problem() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
     };
@@ -2149,7 +2155,7 @@ fn headless_type_updates_react_controlled_input() {
 /// with a stand-in whose message reads like a missing Chrome. The screen check must still open
 /// its own browser there, not skip as if Chrome were missing.
 #[test]
-fn a_daemon_runtime_without_a_headless_backend_still_runs_chrome() {
+fn headless_a_daemon_runtime_without_a_headless_backend_still_runs_chrome() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
     };
@@ -2252,7 +2258,7 @@ fn headless_failed_initial_navigate_cleans_up_chrome_and_ephemeral_profile() {
 }
 
 #[test]
-fn broken_layout_detected_feeds_review_and_blocks_completion() {
+fn headless_broken_layout_detected_feeds_review_and_blocks_completion() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
     };
@@ -2359,7 +2365,7 @@ fn broken_layout_detected_feeds_review_and_blocks_completion() {
 }
 
 #[test]
-fn console_error_detected_and_blocks_completion() {
+fn headless_console_error_detected_and_blocks_completion() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
     };
@@ -3080,6 +3086,15 @@ fn headless_sync_head_base_mutation_blocks_and_prior_base_does_not_false_positiv
 /// same-turn removal or `replaceState` supersedes it, even under Windows CI CPU contention.
 /// The spin is network-quiet, so pages that use it run their scenario through
 /// [`icon_scenario_script`].
+///
+/// It is still a timing assumption. On a Mac with a load average of 70 to 80, spin cases
+/// failed twice in three runs of the icon tests: once Chrome sent no `/favicon.ico` at all
+/// (`headless_base_reorder_and_replace_state_same_turn_icon_checks`, replaceState case), and
+/// once the request reached the server but no 404 was collected
+/// (`headless_roundtrip_replace_state_and_frozen_base_icon_checks`, case 12). A synchronous
+/// `XMLHttpRequest` that waits for the server to answer the icon is not a fix: it made
+/// `headless_base_target_and_detached_base_icon_checks` report the automatic probe's 404 as a
+/// declared icon's (2/2 runs, against 2/2 passes with the spin).
 const SAME_TURN_ICON_SPIN_JS: &str =
     "(() => { const t0 = performance.now(); while (performance.now() - t0 < 80) {} })()";
 
@@ -3103,11 +3118,16 @@ const SAME_TURN_ICON_SPIN_JS: &str =
 ///   returns at once when the path was already answered, so the page is not quiet in the turn
 ///   where the scenario changes its icons.
 ///
-/// Neither wait is unbounded: the backend's 1.5 s settle cap still bounds the whole chain. On a
-/// slow enough runner the `wait_for` fetch can return after that cap, so the check runs before
-/// the scenario has. A test that expects no findings would then pass without testing anything,
-/// so the script ends the scenario with a request for [`SCENARIO_DONE_PATH`], and such tests call
-/// [`assert_scenario_ran`].
+/// The backend holds collection for the rest. It waits (up to 5 s) for Chrome's first favicon
+/// request after `load` to finish, which is `wait_for` here, and its settle waits (up to 5 s
+/// past its 1.5 s cap) for any favicon request Chrome has already sent, so the scenario's icon
+/// 404 is collected even when it is answered after that cap. What stays bounded by the 1.5 s
+/// cap is the scenario's request being *sent*.
+///
+/// Neither wait is unbounded. On a slow enough runner the `wait_for` fetch can return after
+/// the backend's bound, so the check runs before the scenario has. A test that expects no
+/// findings would then pass without testing anything, so the script ends the scenario with a
+/// request for [`SCENARIO_DONE_PATH`], and such tests call [`assert_scenario_ran`].
 fn icon_scenario_script(wait_for: &str, scenario_js: &str, hold_until: &str) -> String {
     format!(
         "<script>window.addEventListener('load', () => {{ fetch('/__wait_path?p={hold_until}'); fetch('/__wait_path?p={wait_for}').then(() => {{ {scenario_js} fetch('{SCENARIO_DONE_PATH}'); fetch('/__wait_path?p={hold_until}'); }}); }});</script>"
@@ -3147,7 +3167,12 @@ struct SiteFixtureState {
     seen_in_visit: Vec<(u64, String)>,
     /// Visits whose request for the retry-delayed path completed (only set with a retry delay).
     delayed_done_in_visit: Vec<u64>,
+    /// Every request in arrival order, with the time it arrived.
+    arrivals: Vec<(String, std::time::Instant)>,
 }
+
+/// Requests in arrival order, with the time each arrived.
+type Arrivals = Vec<(String, std::time::Instant)>;
 
 /// Visit-tagged request history from [`run_headless_site_fixture_with_retry_delay`]:
 /// completed `(visit, path)` pairs in completion order, and the visits whose delayed request
@@ -3172,6 +3197,15 @@ fn run_headless_site_fixture(
     (vv, paths)
 }
 
+/// How the site fixture holds back its answer for one path.
+#[derive(Clone, Copy)]
+enum PathDelay {
+    /// Only once the path was already answered in an earlier visit (a workflow retry).
+    OnRetry(&'static str, Duration),
+    /// Every time the path is requested.
+    Always(&'static str, Duration),
+}
+
 fn run_headless_site_fixture_with_retry_delay(
     start_path: &'static str,
     pages: Vec<(&'static str, String)>,
@@ -3180,6 +3214,25 @@ fn run_headless_site_fixture_with_retry_delay(
     interactions: Option<serde_json::Value>,
     retry_path_delay: Option<(&'static str, Duration)>,
 ) -> (serde_json::Value, Vec<String>, VisitHistory) {
+    let (vv, paths, history, _) = run_headless_site_fixture_with_delay(
+        start_path,
+        pages,
+        issue_id,
+        ok_paths,
+        interactions,
+        retry_path_delay.map(|(path, delay)| PathDelay::OnRetry(path, delay)),
+    );
+    (vv, paths, history)
+}
+
+fn run_headless_site_fixture_with_delay(
+    start_path: &'static str,
+    pages: Vec<(&'static str, String)>,
+    issue_id: &str,
+    ok_paths: &'static [&'static str],
+    interactions: Option<serde_json::Value>,
+    path_delay: Option<PathDelay>,
+) -> (serde_json::Value, Vec<String>, VisitHistory, Arrivals) {
     let tiny_png: &'static [u8] = &[
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
         0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
@@ -3260,12 +3313,19 @@ fn run_headless_site_fixture_with_retry_delay(
                         let (req_visit, should_delay) = {
                             let (lock, cvar) = &*seen_conn;
                             let mut guard = lock.lock().unwrap();
+                            guard
+                                .arrivals
+                                .push((path.clone(), std::time::Instant::now()));
                             if is_html_page {
                                 guard.current_visit += 1;
                                 cvar.notify_all();
                             }
-                            let should_delay = retry_path_delay.and_then(|(dp, dur)| {
-                                (path == dp && guard.seen.iter().any(|p| p == dp)).then_some(dur)
+                            let should_delay = path_delay.and_then(|delay| match delay {
+                                PathDelay::OnRetry(dp, dur) => {
+                                    (path == dp && guard.seen.iter().any(|p| p == dp))
+                                        .then_some(dur)
+                                }
+                                PathDelay::Always(dp, dur) => (path == dp).then_some(dur),
                             });
                             (guard.current_visit, should_delay)
                         };
@@ -3349,7 +3409,7 @@ fn run_headless_site_fixture_with_retry_delay(
         state.seen_in_visit.clone(),
         state.delayed_done_in_visit.clone(),
     );
-    (vv, state.seen.clone(), history)
+    (vv, state.seen.clone(), history, state.arrivals.clone())
 }
 
 fn run_headless_custom_full(
@@ -3682,6 +3742,189 @@ fn headless_replace_state_before_transient_detached_and_late_icon_checks() {
         "late explicit /favicon.ico declaration after initial 404 must block: {vv_late}"
     );
     assert_eq!(vv_late["blocks_completion"], true, "{vv_late}");
+}
+
+/// The site fixture holds back its 404 for this declared icon longer than the backend's 1.5 s
+/// settle cap and well inside its wait for Chrome's first favicon request.
+const SLOW_ICON_404_DELAY: Duration = Duration::from_millis(2500);
+
+#[test]
+fn headless_declared_icon_404_answered_after_the_settle_cap_still_blocks() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    // Chrome fetches a page's icon only after `load`, and the request's answer can come later
+    // than the 80 ms quiet window or the 1.5 s cap that ends the settle wait. visual_verify must
+    // still wait for Chrome's favicon request to finish, so a broken icon's 404 is in the
+    // console it collects. The fixture answers the icon only after SLOW_ICON_404_DELAY.
+    let html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Slow Broken Icon</title><link rel=\"icon\" href=\"/slow-missing-icon.png\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Slow Broken Icon</h1><p>Its icon 404 arrives after the settle cap.</p></body></html>".to_owned();
+    let (vv, paths, _, _) = run_headless_site_fixture_with_delay(
+        "/",
+        vec![("/", html)],
+        "UI-SLOW-BROKEN-ICON",
+        &[],
+        None,
+        Some(PathDelay::Always(
+            "/slow-missing-icon.png",
+            SLOW_ICON_404_DELAY,
+        )),
+    );
+    assert!(
+        paths.iter().any(|p| p == "/slow-missing-icon.png"),
+        "Chrome should request the declared icon; seen={paths:?}, vv={vv}"
+    );
+    assert_eq!(
+        vv["passed"], false,
+        "a declared icon's 404 answered after the settle cap must still block: {vv}"
+    );
+    assert_eq!(vv["blocks_completion"], true, "{vv}");
+    assert!(
+        vv["findings"].as_array().unwrap().iter().any(|f| {
+            f["severity"] == "blocking"
+                && f["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("/slow-missing-icon.png")
+        }),
+        "blocking finding must name the slow icon's 404: {vv}"
+    );
+}
+
+#[test]
+fn headless_icon_a_script_adds_after_load_answered_after_the_settle_cap_still_blocks() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    // The icon tests change a page's icons once Chrome has fetched its first one
+    // ([`icon_scenario_script`]), so Chrome's request for the new icon starts after the
+    // backend's wait for that first fetch, inside the 1.5 s settle. Its answer can still come
+    // after that cap on a slow runner. Chrome has sent the request by then, so visual_verify
+    // must wait for it to finish before it reads the console.
+    let html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Late Broken Icon</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Late Broken Icon</h1><p>A script adds a broken icon after Chrome fetched the first one.</p></body></html>",
+        &icon_scenario_script(
+            "/ok.ico",
+            "const el = document.createElement('link'); el.rel = 'icon'; el.href = '/late-missing-icon.png'; document.head.append(el);",
+            "/late-missing-icon.png",
+        ),
+    );
+    let (vv, paths, _, arrivals) = run_headless_site_fixture_with_delay(
+        "/",
+        vec![("/", html)],
+        "UI-LATE-SLOW-BROKEN-ICON",
+        &["/ok.ico"],
+        None,
+        Some(PathDelay::Always(
+            "/late-missing-icon.png",
+            SLOW_ICON_404_DELAY,
+        )),
+    );
+    assert_scenario_ran(&paths, "late slow icon", &vv);
+    assert!(
+        paths.iter().any(|p| p == "/late-missing-icon.png"),
+        "Chrome should request the icon the script added; seen={paths:?}, vv={vv}"
+    );
+    // This test needs Chrome to send the added icon's request inside the 1.5 s settle that
+    // starts once the first icon is fetched: the settle waits only for a request Chrome has
+    // sent. Every `icon_scenario_script` test needs the same. The gap is reported, not
+    // asserted, so a failure caused by that bound is told apart from one in the wait.
+    let arrived = |path: &str| {
+        arrivals
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, at)| *at)
+            .unwrap_or_else(|| panic!("no request for {path}: {arrivals:?}"))
+    };
+    let sent_after = arrived("/late-missing-icon.png") - arrived("/ok.ico");
+    assert_eq!(
+        vv["passed"], false,
+        "an added icon's 404 answered after the settle cap must still block. Chrome requested \
+         the added icon {sent_after:?} after the first one; if that is more than about 1.5 s, \
+         the settle had ended before the request was sent: {vv}"
+    );
+    assert_eq!(vv["blocks_completion"], true, "{vv}");
+    assert!(
+        vv["findings"].as_array().unwrap().iter().any(|f| {
+            f["severity"] == "blocking"
+                && f["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("/late-missing-icon.png")
+        }),
+        "blocking finding must name the late icon's 404: {vv}"
+    );
+}
+
+/// Chrome sends no favicon request for later documents of an origin whose icon it already
+/// fetched, so a step that waits for one takes at least the backend's 5 s favicon cap. Each
+/// step below also screenshots, audits and reads the console; this limit leaves room for that
+/// on a slow runner and still fails a step that waited out the cap.
+const SAME_ORIGIN_STEP_LIMIT: Duration = Duration::from_millis(4000);
+
+#[test]
+fn headless_same_origin_navigation_and_click_do_not_wait_for_a_remembered_icon() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    let page = |title: &str, body: &str| {
+        format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{title}</title><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}a{{color:#0044cc}}</style></head><body><h1>{title}</h1>{body}</body></html>")
+    };
+    let (vv, paths, _, arrivals) = run_headless_site_fixture_with_delay(
+        "/",
+        vec![
+            (
+                "/",
+                page("Page 1 Loaded", "<p>First document of the origin.</p>"),
+            ),
+            (
+                "/page2",
+                page("Page 2 Loaded", "<a href=\"/page3\">Go Page 3</a>"),
+            ),
+            (
+                "/page3",
+                page("Page 3 Loaded", "<p>Reached by a click.</p>"),
+            ),
+            ("/page4", page("Page 4 Loaded", "<p>Last step.</p>")),
+        ],
+        "UI-SAME-ORIGIN-NO-ICON-WAIT",
+        &[],
+        Some(json!([
+            { "kind": "navigate", "target": "/page2", "expect_text": "Page 2 Loaded", "label": "nav-page2" },
+            { "kind": "click", "target": "Go Page 3", "expect_text": "Page 3 Loaded", "label": "clicked-page3" },
+            { "kind": "navigate", "target": "/page4", "expect_text": "Page 4 Loaded", "label": "nav-page4" }
+        ])),
+        None,
+    );
+    assert!(
+        paths.iter().any(|p| p == "/favicon.ico") && paths.iter().any(|p| p == "/page4"),
+        "the run must probe /favicon.ico on page 1 and reach /page4; seen={paths:?}, vv={vv}"
+    );
+    // The automatic probe's 404 on page 1 is expected and suppressed.
+    assert_eq!(vv["passed"], true, "{vv}");
+    assert_eq!(vv["checks"]["interactions"]["executed_count"], 3, "{vv}");
+
+    // Each step of the last attempt, timed by the server: from one page's request to the next.
+    // The step from /page2 to /page3 holds the navigation to /page2; the one from /page3 to
+    // /page4 holds the click to /page3.
+    let last = |path: &str| {
+        arrivals
+            .iter()
+            .rposition(|(p, _)| p == path)
+            .unwrap_or_else(|| panic!("no request for {path}: {arrivals:?}"))
+    };
+    let (page2, page3, page4) = (last("/page2"), last("/page3"), last("/page4"));
+    assert!(page2 < page3 && page3 < page4, "{arrivals:?}");
+    let navigate_step = arrivals[page3].1 - arrivals[page2].1;
+    let click_step = arrivals[page4].1 - arrivals[page3].1;
+    eprintln!("same-origin steps: navigate {navigate_step:?}, click {click_step:?}");
+    assert!(
+        navigate_step < SAME_ORIGIN_STEP_LIMIT,
+        "navigating to a second document of the origin took {navigate_step:?}"
+    );
+    assert!(
+        click_step < SAME_ORIGIN_STEP_LIMIT,
+        "clicking through to a third document of the origin took {click_step:?}"
+    );
 }
 
 #[test]
@@ -4389,7 +4632,7 @@ fn headless_declared_icon_navigating_away_before_collection_blocks() {
 }
 
 #[test]
-fn auto_detects_ui_asks_at_default_dial_and_respects_disabled_config() {
+fn headless_auto_detects_ui_asks_at_default_dial_and_respects_disabled_config() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
     };
@@ -4619,7 +4862,7 @@ fn rev580r4_static_screen_check(index: &str) -> serde_json::Value {
 /// Review of #580 (round 4): the preview server's token is the secret that keeps a command out,
 /// and the result of the screen check is stored with the workflow's outputs.
 #[test]
-fn rev580r4_the_screen_checks_result_does_not_hold_the_preview_token() {
+fn headless_rev580r4_the_screen_checks_result_does_not_hold_the_preview_token() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
     };
@@ -4641,7 +4884,7 @@ fn rev580r4_the_screen_checks_result_does_not_hold_the_preview_token() {
 /// own URL (`location.search`), and the port cookie, which the browser sends to every port of the
 /// host. Either way a command ends up holding what keeps it out of the preview server.
 #[test]
-fn rev580r4_the_page_under_test_cannot_hand_the_preview_token_to_a_command() {
+fn headless_rev580r4_the_page_under_test_cannot_hand_the_preview_token_to_a_command() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
     };
@@ -4747,7 +4990,7 @@ fn rev580r5_static_screen_check(files: &[(&str, &str)]) -> serde_json::Value {
 /// dedicated worker, a frame of the preview origin, a beacon, a WebSocket, and a request to the
 /// listener that the listener answers by sending the browser back to the preview origin.
 #[test]
-fn rev580r5_probe_the_page_cannot_get_the_preview_header_to_a_command() {
+fn headless_rev580r5_probe_the_page_cannot_get_the_preview_header_to_a_command() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
     };
@@ -4875,7 +5118,7 @@ fn captured_logs() -> Arc<Mutex<Vec<u8>>> {
 /// while a page of its origin opens and loads more from it in real Chrome. The origin here is the
 /// test's own, so the test knows the secret and sees that the browser sent it.
 #[test]
-fn the_preview_secret_never_reaches_a_log_while_its_page_opens() {
+fn headless_the_preview_secret_never_reaches_a_log_while_its_page_opens() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
     };
@@ -5208,7 +5451,9 @@ fn fake_broker_auto_detected_preview_approval_invalidated_when_manifest_or_lockf
         .expect("implement worktree_id");
     let wt_path = h.workspace.as_ref().unwrap().active_path(wt_id).unwrap();
 
-    // 1. Mutate package.json while approval #1 is pending.
+    // 1a. Mutate package.json uncommitted while approval #1 is pending: even though the isolated
+    //     preview checkout is still at v1, diverging from the working copy must invalidate bm1 and
+    //     open a fresh human-required approval instead of reusing bm1.
     let pkg_v2 = json!({
         "name": "rev-app",
         "scripts": {
@@ -5217,15 +5462,52 @@ fn fake_broker_auto_detected_preview_approval_invalidated_when_manifest_or_lockf
     });
     std::fs::write(wt_path.join("package.json"), pkg_v2.to_string()).unwrap();
 
-    // Approving task #1 (for v1) MUST NOT run v2: it must re-gate with a new bookmark/fingerprint.
-    let after1 = respond(&wf, &task1, "accept", json!({}));
+    // Approving task #1 (for v1) MUST NOT run v2: it must re-gate with a new bookmark.
+    let after_dirty = respond(&wf, &task1, "accept", json!({}));
     assert_eq!(
-        after1["workflow"]["status"], "waiting",
-        "mutated package.json must require fresh approval on resume: {after1}"
+        after_dirty["workflow"]["status"], "waiting",
+        "mutated working-copy package.json must require fresh approval on resume: {after_dirty}"
     );
     assert!(
         !marker_v2.exists(),
         "mutated script v2 must NOT execute under v1's stale approval"
+    );
+    let task_dirty = pending_task(&wf, &id);
+    assert_eq!(
+        task_dirty["action_key"], ACTION_PREVIEW_COMMAND,
+        "{task_dirty}"
+    );
+    let bm_dirty = task_dirty["bookmark_id"].as_str().unwrap().to_owned();
+    assert_ne!(
+        bm1, bm_dirty,
+        "working-copy divergence must create a new revision bookmark"
+    );
+    assert_eq!(
+        task_dirty["subject"]["checkout_differs_from_working_copy"],
+        json!(true)
+    );
+
+    // 1b. Commit v2 and advance `implement.head` so the isolated preview checkout itself now has
+    //     v2: approving the stale `task_dirty` must re-gate with a new fingerprint matching v2.
+    git(&wt_path, &["add", "-A"]);
+    git(&wt_path, &["commit", "-q", "--no-verify", "-m", "v2"]);
+    let head_v2 = git(&wt_path, &["rev-parse", "HEAD"]);
+    {
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        db.execute(
+            "UPDATE workflows SET outputs = json_set(outputs, '$.implement.head', ?2) WHERE workflow_id = ?1",
+            rusqlite::params![id, head_v2],
+        )
+        .unwrap();
+    }
+    let after1 = respond(&wf, &task_dirty, "accept", json!({}));
+    assert_eq!(
+        after1["workflow"]["status"], "waiting",
+        "committed v2 package.json must require fresh approval on resume: {after1}"
+    );
+    assert!(
+        !marker_v2.exists(),
+        "mutated script v2 must NOT execute under stale approval"
     );
     let task2 = pending_task(&wf, &id);
     assert_eq!(task2["action_key"], ACTION_PREVIEW_COMMAND, "{task2}");
@@ -5416,12 +5698,27 @@ fn fake_broker_auto_detected_preview_approval_binds_command_deciding_files_and_s
         .expect("implement worktree_id");
     let wt_path = h.workspace.as_ref().unwrap().active_path(wt_id).unwrap();
 
-    // 1. Mutate `./bin/dev.sh` (direct program executed by `start`) while approval #1 is pending.
+    // 1. Mutate `./bin/dev.sh` (direct program executed by `start`) and commit it to
+    //    `implement.head` (the isolated preview checkout) while approval #1 is pending.
     std::fs::write(
         wt_path.join("bin/dev.sh"),
         format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
     )
     .unwrap();
+    git(&wt_path, &["add", "-A"]);
+    git(
+        &wt_path,
+        &["commit", "-q", "--no-verify", "-m", "mutate dev.sh"],
+    );
+    let head_v2 = git(&wt_path, &["rev-parse", "HEAD"]);
+    {
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        db.execute(
+            "UPDATE workflows SET outputs = json_set(outputs, '$.implement.head', ?2) WHERE workflow_id = ?1",
+            rusqlite::params![id, head_v2],
+        )
+        .unwrap();
+    }
     let after1 = respond(&wf, &task1, "accept", json!({}));
     assert_eq!(
         after1["workflow"]["status"], "waiting",
@@ -5438,7 +5735,8 @@ fn fake_broker_auto_detected_preview_approval_binds_command_deciding_files_and_s
     assert_ne!(bm1, bm2, "./bin/dev.sh rewrite must open a new bookmark");
     assert_ne!(fp1, fp2, "./bin/dev.sh rewrite must change fingerprint");
 
-    // 2. Mutate `web/package.json` (reached via `cd web && npm run dev`) while approval #2 is pending.
+    // 2. Mutate `web/package.json` (reached via `cd web && npm run dev`) and commit it to
+    //    `implement.head` while approval #2 is pending.
     let web_pkg_v2 = json!({
         "name": "web",
         "devDependencies": { "vite": "^5.0.0" },
@@ -5447,6 +5745,26 @@ fn fake_broker_auto_detected_preview_approval_binds_command_deciding_files_and_s
         }
     });
     std::fs::write(wt_path.join("web/package.json"), web_pkg_v2.to_string()).unwrap();
+    git(&wt_path, &["add", "-A"]);
+    git(
+        &wt_path,
+        &[
+            "commit",
+            "-q",
+            "--no-verify",
+            "-m",
+            "mutate web/package.json",
+        ],
+    );
+    let head_v3 = git(&wt_path, &["rev-parse", "HEAD"]);
+    {
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        db.execute(
+            "UPDATE workflows SET outputs = json_set(outputs, '$.implement.head', ?2) WHERE workflow_id = ?1",
+            rusqlite::params![id, head_v3],
+        )
+        .unwrap();
+    }
     let after2 = respond(&wf, &task2, "accept", json!({}));
     assert_eq!(
         after2["workflow"]["status"], "waiting",

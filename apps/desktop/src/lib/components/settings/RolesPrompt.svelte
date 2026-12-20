@@ -17,7 +17,7 @@
   const view = $derived(rolesPrompt.view);
   /** The roles with no ranking, each with what would be saved for it. */
   const pending = $derived(view ? suggestedRankings(view) : []);
-  /** The suggestion is what would be saved (not an older order of one of the role's steps). */
+  /** Whether the suggestion is what would be saved (not the order already shown for the role). */
   const sameFirst = (a: readonly { instance_id: string; model: string }[], b: readonly { instance_id: string; model: string }[]) =>
     a[0]?.instance_id === b[0]?.instance_id && a[0]?.model === b[0]?.model;
   function cost(instanceId: string, model: string) {

@@ -74,7 +74,7 @@
             <span class="sr-only">{i18n.t("approvalMemory.decidedBy")}</span>
             <!-- The Orchestrator's own label (the Roles card's name for it), so its decisions read apart from yours. -->
             <span class="rounded px-1 font-medium {e.source === 'orchestrator' ? 'bg-info/10 text-info' : 'bg-surface-2 text-fg'}" title={e.decidedBy || undefined} data-testid="approval-memory-source">
-              {i18n.t(e.source === "orchestrator" ? "roles.chat" : "approvalMemory.byPerson")}
+              {i18n.t(e.source === "orchestrator" ? "roles.orchestrator" : "approvalMemory.byPerson")}
             </span>
             · {when(e.decidedAt)} · {projectName(e.projectId)}
             {#if e.sourceRequestId}

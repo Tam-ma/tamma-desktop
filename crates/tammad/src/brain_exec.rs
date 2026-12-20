@@ -19,7 +19,7 @@ use tamma_providers::driver::{ApprovalDecision, ApprovalRequest};
 use tamma_workflows::{engine::WorkflowRow, Workflows};
 
 use serde_json::{json, Value};
-use tamma_brain_client::protocol::{DocumentKind, ExactCall, Role};
+use tamma_brain_client::protocol::{CanonicalRole, DocumentKind, ExactCall, Role};
 use tamma_brain_client::{Artifact, CallOutcome, CallStatus, ExactCallExecutor, StepContext};
 use tamma_providers::driver::{valid_tool_name, MAX_ALLOWED_TOOLS};
 
@@ -310,7 +310,7 @@ impl DaemonExecutor {
         };
         let d = ctx.directive;
         // A triage turn decides labels, not work: it never records a plan for the run.
-        let plans = role == Role::Planner
+        let plans = role.canonical() == CanonicalRole::Architect
             && d.stage_id != "clarify"
             && !tamma_brain_client::is_desktop_triage_stage(&d.stage_id);
         // A planning step: the run's tasks are verified against the plan it saves. Recorded
@@ -379,7 +379,7 @@ impl DaemonExecutor {
                 input.push('\n');
             }
         }
-        if permissions.write || matches!(role, Role::Implementer | Role::Repairer) {
+        if permissions.write || role.canonical() == CanonicalRole::Developer {
             delivery.change = None;
             delivery.approved = false;
             delivery.verified = false;
@@ -458,6 +458,9 @@ Return a JSON object with:
         } else {
             Default::default()
         };
+        // The turn routes, ranks and records as the step's canonical role; `brain_role` keeps
+        // the name the Brain sent.
+        let routed = role.canonical().as_str();
         let spec = TurnSpec {
             stage_id: Some(d.stage_id.clone()),
             place: tamma_providers::hub::TurnPlace {
@@ -477,7 +480,7 @@ Return a JSON object with:
             workflow_id,
             input: input.to_string(),
             project_id: self.workflow.as_ref().map(|wf| wf.project_id.clone()),
-            role: Some(role.as_str().to_owned()),
+            role: Some(routed.to_owned()),
             // Usage totals roll up by the workflow run the completion card shows.
             run_id: Some(
                 self.workflow
@@ -485,11 +488,11 @@ Return a JSON object with:
                     .map(|wf| wf.workflow_id.clone())
                     .unwrap_or_else(|| ctx.run_id.to_string()),
             ),
-            agent_id: Some(format!("tamma-ai:{}", role.as_str())),
+            agent_id: Some(format!("tamma-ai:{routed}")),
             task_type: None,
             phase: Some(d.stage_id.clone()),
             // A neutral label: the hub would otherwise derive one from the brief.
-            task: Some(format!("tamma-ai {} step {}", role.as_str(), d.step_seq)),
+            task: Some(format!("tamma-ai {routed} step {}", d.step_seq)),
             estimated_input_tokens: None,
             max_output_tokens: None,
             checkpoint_id: None,
@@ -564,6 +567,10 @@ Return a JSON object with:
                             .as_bytes()
                             .to_vec(),
                     );
+                    // The role the hub admitted the turn's dispatch as (through any failover).
+                    let executed_role = v
+                        .get("executed_role")
+                        .and_then(|r| serde_json::from_value::<CanonicalRole>(r.clone()).ok());
                     let provider = v
                         .pointer("/selected/instance_id")
                         .and_then(Value::as_str)
@@ -660,6 +667,7 @@ Return a JSON object with:
                             bytes: output,
                             summary: format!("{} turn output", role.as_str()),
                         }],
+                        executed_role,
                         ..Default::default()
                     }
                 }
@@ -1477,12 +1485,23 @@ impl TurnPermissions {
         const TEST: (&str, &str) = ("tool:test_run", "Run project checks?");
         let mut p = Self::default();
         p.require(match role {
-            Role::Implementer | Role::Repairer => IMPLEMENT,
-            Role::Reviewer => ("agent-action:review-diff", "Review the project changes?"),
-            Role::Tester => TEST,
-            Role::Planner | Role::Orchestrator => {
-                ("agent-action:plan-work", "Plan the requested work?")
+            Role::Implementer | Role::Repairer | Role::Developer => IMPLEMENT,
+            Role::Reviewer | Role::Pentester => {
+                ("agent-action:review-diff", "Review the project changes?")
             }
+            Role::Tester => TEST,
+            Role::Planner
+            | Role::Architect
+            | Role::Orchestrator
+            | Role::ProductOwner
+            | Role::Devops
+            | Role::Sre
+            | Role::TechWriter
+            | Role::UxDesigner
+            | Role::Researcher
+            | Role::Dba
+            | Role::ScrumMaster
+            | Role::Support => ("agent-action:plan-work", "Plan the requested work?"),
         });
         // The Lite pack names tools `read_file` / `search` / `edit_file`; the full Brain's
         // Elsa cells name them `read` / `grep` / `glob` / `edit` / `write` / `bash`. Both map
@@ -1671,11 +1690,20 @@ fn brain_env_facts_note(
 
 fn document_kind(role: Role) -> DocumentKind {
     match role {
-        Role::Planner => DocumentKind::Plan,
-        Role::Implementer | Role::Repairer => DocumentKind::Patch,
-        Role::Reviewer => DocumentKind::Review,
+        Role::Planner | Role::Architect => DocumentKind::Plan,
+        Role::Implementer | Role::Repairer | Role::Developer => DocumentKind::Patch,
+        Role::Reviewer | Role::Pentester => DocumentKind::Review,
         Role::Tester => DocumentKind::TestReport,
-        Role::Orchestrator => DocumentKind::Summary,
+        Role::Orchestrator
+        | Role::ProductOwner
+        | Role::Devops
+        | Role::Sre
+        | Role::TechWriter
+        | Role::UxDesigner
+        | Role::Researcher
+        | Role::Dba
+        | Role::ScrumMaster
+        | Role::Support => DocumentKind::Summary,
     }
 }
 

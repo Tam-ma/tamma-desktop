@@ -35,6 +35,8 @@ export class TransportError extends Error {
   constructor(
     readonly code: string,
     message: string,
+    /** Allow-listed facts the shell passes on with some codes (e.g. the run a status check left). */
+    readonly details: Readonly<Record<string, unknown>> | null = null,
   ) {
     super(message);
     this.name = "TransportError";
@@ -53,8 +55,9 @@ export function plainErrorText(message: string): string {
 export function toTransportError(e: unknown): TransportError {
   if (e instanceof TransportError) return e;
   if (typeof e === "object" && e !== null && "code" in e && "message" in e) {
-    const { code, message } = e as { code: unknown; message: unknown };
-    return new TransportError(String(code), plainErrorText(String(message)));
+    const { code, message, details } = e as { code: unknown; message: unknown; details?: unknown };
+    const facts = typeof details === "object" && details !== null && !Array.isArray(details) ? (details as Record<string, unknown>) : null;
+    return new TransportError(String(code), plainErrorText(String(message)), facts);
   }
   return new TransportError("TRANSPORT.UNKNOWN", e instanceof Error ? e.message : String(e));
 }

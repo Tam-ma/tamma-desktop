@@ -138,7 +138,7 @@ async fn workflow_and_chat_send_zero_requests_without_consent_or_key() {
         client
             .call(
                 "orc.chat",
-                json!({"project_id":"shop","text":"How is the plan going?"}),
+                json!({"project_id":"shop","text":"Tell me about the plan."}),
             )
             .await
             .unwrap();
@@ -238,7 +238,7 @@ async fn workflow_and_chat_can_call_typesafe_with_consent_and_key_without_flag()
     client
         .call(
             "orc.chat",
-            json!({"project_id":"shop","text":"How is the plan going?"}),
+            json!({"project_id":"shop","text":"Tell me about the plan."}),
         )
         .await
         .unwrap();

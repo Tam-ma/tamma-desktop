@@ -134,6 +134,7 @@ cases! {
     OrcStartProposal "orc_start_proposal" => "orc.start_proposal", r#"{"project_id":"p1","proposal_id":"prop-1"}"#;
     WorkflowStatus "workflow_status" => "workflow.status", r#"{"workflow_id":"wf-5"}"#;
     WorkflowTiming "workflow_timing" => "workflow.timing", r#"{"workflow_id":"wf-5"}"#;
+    WorkflowStatusAnswer "workflow_status_answer" => "workflow.status_answer", r#"{"project_id":"p1"}"#;
     WorkflowResume "workflow_resume" => "workflow.resume", r#"{"workflow_id":"wf-1","force_retest":true,"wait":false}"#;
     OrcChat "orc_chat" => "orc.chat", r#"{"project_id":"p","text":"message","command_id":"web-id"}"#;
     OrcPeerSend "orc_peer_send" => "orc.peer.send", r#"{"from_project_id":"p1","to_project_id":"p2","text":"hi","message_id":"sent-id"}"#;

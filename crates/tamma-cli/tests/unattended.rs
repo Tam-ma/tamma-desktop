@@ -719,11 +719,12 @@ async fn setup_runs_while_open_and_answering_outlives_the_seal() {
     .await
     .unwrap();
     let v = expect(&step(&["ranking", "--accept-suggested"]).await, 0);
+    let roles = kit.call("provider.roles.get", json!({})).await.unwrap();
+    // Every role the tier's flows use, and only those.
     assert_eq!(
         v["saved"].as_array().unwrap().len(),
-        tamma_providers::roles::WORK_ROLES.len()
+        roles["roles"].as_array().unwrap().len()
     );
-    let roles = kit.call("provider.roles.get", json!({})).await.unwrap();
     assert_eq!(roles["needs_ranking"], false);
     let v = expect(&step(&["ranking", "--accept-suggested"]).await, 0);
     assert_eq!(v["saved"], json!([]));
@@ -805,7 +806,7 @@ async fn ordinary_folders_refuse_setup_and_answering() {
         ("brain.workflow_consent", json!({})),
         (
             "provider.roles.set",
-            json!({"roles": [{"role": "chat", "entries": [{"instance_id": "work", "model": "opus"}]}]}),
+            json!({"roles": [{"role": "orchestrator", "entries": [{"instance_id": "work", "model": "opus"}]}]}),
         ),
         (
             "task.respond",
@@ -1642,12 +1643,12 @@ async fn adding_an_account_and_ranking_leave_setup_open() {
         .await,
         0,
     );
-    assert_eq!(
-        v["saved"].as_array().unwrap().len(),
-        tamma_providers::roles::WORK_ROLES.len()
-    );
     assert!(calls().contains("codex login status"), "{}", calls());
     let roles = kit.call("provider.roles.get", json!({})).await.unwrap();
+    assert_eq!(
+        v["saved"].as_array().unwrap().len(),
+        roles["roles"].as_array().unwrap().len()
+    );
     assert_eq!(roles["needs_ranking"], false);
     assert!(roles["roles"].to_string().contains("codex-work"), "{roles}");
     assert!(!sealed(), "reading the roles sealed the folder");

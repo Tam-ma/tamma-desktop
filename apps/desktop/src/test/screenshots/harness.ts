@@ -11,6 +11,8 @@ import App from "../../App.svelte";
 import "../../app.css";
 import { i18n } from "../../lib/i18n/i18n.svelte";
 import { SETTINGS_SECTIONS } from "../../lib/settings/pages";
+import { overviewStatusFingerprint } from "../../lib/overview/model";
+import { statusAnswers } from "../../lib/overview/status-answer.svelte";
 import { approvalRecords } from "../../lib/stores/approval-records.svelte";
 import { daemon } from "../../lib/stores/daemon.svelte";
 import type { ChromePlatform, WindowController } from "../../lib/shell/window-chrome.svelte";
@@ -160,6 +162,7 @@ function applyScene(): void {
       { id: "D15-1", title: "15 canonical roles & tiered Settings", status: "done", priority: "high", milestoneId: "ms-d15", projectId: pid, source: "linear", url: "", assignee: "Developer", labels: [] },
       { id: "D15-26", title: "Live status-answer & right-pane overview", status: "in_progress", priority: "urgent", milestoneId: "ms-d15", projectId: pid, source: "linear", url: "", assignee: "Developer", labels: [] },
       { id: "D15-27", title: "Wave 7 real-run evidence review", status: "todo", priority: "medium", milestoneId: "ms-d15", projectId: pid, source: "linear", url: "", assignee: null, labels: [] },
+      { id: "D15-28", title: "Arabic copy pass for the Overview", status: "in_review", priority: "medium", milestoneId: "ms-d15", projectId: pid, source: "linear", url: "", assignee: "Layla", labels: [] },
     ];
     daemon.state.workflowRuns = {
       "wf-overview": {
@@ -183,6 +186,35 @@ function applyScene(): void {
       { id: "sub-tree", workflowId: "wf-overview", projectId: pid, agent: "developer", title: "Status tree", status: "running", lines: [] },
       { id: "sub-map", workflowId: "wf-overview", projectId: pid, agent: "tester", title: "RTL & a11y", status: "waiting", lines: [] },
     ];
+    // The Status section reads the status-answer flow's sourced claims for this state.
+    const wf = (id: string, cursor?: number) => `tamma://workflow/${id}${cursor ? `?cursor=${cursor}` : ""}`;
+    const claim = (bucket: string, statement: string, sourceId: string, link: string, waitingOn: string | null = null) => ({
+      bucket, entity_key: sourceId, statement, waiting_on: waitingOn, source_id: sourceId, source_link: link, state: "",
+    });
+    transport.setStatusAnswer({
+      claims: [
+        claim("waiting", "RTL & a11y — waiting on your approval", "thread:m-41", "tamma://inbox", "You"),
+        claim("waiting", "D15-26 Review — awaiting reviewer sign-off", "run:wf-overview", wf("wf-overview"), "the reviewer"),
+        claim("next", "D15-26 — running (Implement)", "event:184", wf("wf-overview", 184)),
+        claim("next", "D15-27 Wave 7 real-run evidence review — queued", "issue-link:thr-27", "tamma://inbox"),
+        claim("done", "D15-26 Plan — accepted", "event:171", wf("wf-overview", 171)),
+        claim("done", "D15-1 15 canonical roles & tiered Settings — merged", "issue-link:thr-1", "https://github.com/Tam-ma/tamma-desktop/pull/893"),
+      ],
+      stale_items: [
+        {
+          entity_key: "pr:893",
+          stale_source_id: "pr-893-body",
+          stale_link: "https://github.com/Tam-ma/tamma-desktop/pull/893",
+          stale_claim: "PR #893 body: status-answer goes in a separate PR",
+          live_source_id: "run:wf-overview",
+          live_link: wf("wf-overview"),
+          live_state: "running",
+          suggested_action: "Update the PR body: status-answer merged in #894.",
+        },
+      ],
+      notes: [],
+    });
+    void statusAnswers.refresh(pid, (op) => daemon.call(op), overviewStatusFingerprint(daemon.state, daemon.approvals, pid));
     ui.openRight("overview");
   }
   else if (scene === "empty" && daemon.scratch) daemon.selectProject(daemon.scratch.id);

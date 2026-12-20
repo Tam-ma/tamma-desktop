@@ -703,10 +703,14 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
         },
         crate::repo_hygiene::definition(),
         crate::git_commit_push::definition(),
+        crate::status_answer::definition(),
     ]
 }
 
 pub fn definition(id: &str) -> Option<WorkflowDefinition> {
+    if id == crate::status_answer::DEFINITION_ALIAS {
+        return Some(crate::status_answer::definition());
+    }
     if let Some(playbook @ ("issue-to-pr" | "bugfix-fast" | "parallel-feature")) =
         id.strip_prefix("tamma-ai.")
     {
@@ -969,6 +973,12 @@ enum ReviewForkAnswer {
 /// Result of one engine step.
 pub(crate) enum Step {
     RevisitImplementation,
+    /// Loop back to an earlier stage in the workflow graph (e.g. `status-answer` returning to
+    /// `gather` when the deterministic claim-source check fails).
+    RevisitStage {
+        target_index: usize,
+        output: Option<Value>,
+    },
     /// The workflow was cancelled, retried, or moved on while this step ran: emit nothing
     /// and stop driving this stale pass.
     Stale,
@@ -5645,6 +5655,50 @@ impl Workflows {
         let now = self.now();
         match step {
             Step::RevisitImplementation => Ok(None),
+            Step::RevisitStage {
+                target_index,
+                output,
+            } => {
+                self.tx(|tx| {
+                    let cur = load_workflow(tx, &wf.workflow_id)?;
+                    if cur.generation != wf.generation
+                        || cur.stage_index != wf.stage_index
+                        || cur.status != "running"
+                    {
+                        return Ok(());
+                    }
+                    let mut outputs = cur.outputs.clone();
+                    if let Some(Value::Object(map)) = output {
+                        for (k, v) in map {
+                            outputs.insert(k, v);
+                        }
+                    }
+                    let next_idx = target_index.min(cur.graph.len().saturating_sub(1));
+                    tx.execute(
+                        "UPDATE workflows SET stage_index = ?1, outputs = ?2, updated_at = ?3 WHERE workflow_id = ?4",
+                        params![
+                            i64::try_from(next_idx).unwrap_or(0),
+                            serde_json::to_string(&outputs)?,
+                            now,
+                            cur.workflow_id
+                        ],
+                    )?;
+                    ev(
+                        "WORKFLOW.STAGE.RETRIED",
+                        json!({
+                            "workflow_id": cur.workflow_id,
+                            "projectId": cur.project_id,
+                            "from_stage": stage.id(),
+                            "to_stage_index": next_idx,
+                        }),
+                    )
+                    .tag("workflowId", &cur.workflow_id)
+                    .tag("projectId", &cur.project_id)
+                    .emit(tx)?;
+                    Ok(())
+                })?;
+                Ok(None)
+            }
             Step::Stale => {
                 let cur = self.read(|c| load_workflow(c, &wf.workflow_id))?;
                 Ok(Some(cur.status))
@@ -9193,6 +9247,33 @@ impl Workflows {
             true,
             None,
             None,
+        )
+    }
+
+    /// Approval gate that always asks the user regardless of autonomy dial and binds the bookmark
+    /// to `fingerprint`, so any change in the governed checkout/command re-prompts.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn action_gate_human_required_at_revision(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        action_key: &str,
+        level: Option<u8>,
+        title: &str,
+        summary: &str,
+        subject: Value,
+        fingerprint: &str,
+    ) -> Result<Option<Step>> {
+        self.action_gate_inner(
+            wf,
+            stage_id,
+            action_key,
+            title,
+            Some(summary),
+            Some(subject),
+            true,
+            Some(format!("g{}:{fingerprint}", wf.generation)),
+            level,
         )
     }
 

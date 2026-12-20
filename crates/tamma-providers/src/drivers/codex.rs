@@ -481,6 +481,9 @@ pub(crate) struct RpcConn {
     /// A separate Antigravity account's folder, while this process has not yet shown (in its
     /// own log) that it signed in from that account's file. No prompt is sent until then.
     pub sign_in_proof: Option<crate::drivers::antigravity_layout::LogBaseline>,
+    /// Whose error shapes the peer's stderr is read with when it dies (ACP: Kimi Code's and
+    /// Antigravity's own).
+    pub stderr_cli: crate::drivers::harness::StderrCli,
     dead: bool,
 }
 
@@ -512,6 +515,7 @@ impl RpcConn {
             sessions: HashSet::new(),
             session_models: HashMap::new(),
             sign_in_proof: None,
+            stderr_cli: crate::drivers::harness::StderrCli::Shared,
             dead: false,
         }
     }
@@ -700,7 +704,7 @@ pub(crate) fn call_error(what: &str, e: CallError, conn: &mut RpcConn) -> Provid
                     format!("the harness exited during {what}"),
                 )
             } else {
-                classify_stderr(&stderr)
+                crate::drivers::harness::classify_cli_stderr(conn.stderr_cli, &stderr)
             };
             if pe.kind == ErrorKind::Unknown {
                 pe.kind = ErrorKind::Unavailable;

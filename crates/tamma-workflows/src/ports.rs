@@ -2819,6 +2819,51 @@ pub struct EffectRequest {
     pub merge_allowed: bool,
 }
 
+/// One small edit to a stale pull request, made by `status-answer`'s fix-stale step after the
+/// edit's action gate allowed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StaleEdit {
+    /// Replace one line of the description (`from`, found exactly once) with `to`.
+    PrBody {
+        repo: String,
+        number: u64,
+        from: String,
+        to: String,
+    },
+    /// Take the label `remove` off the pull request, and put `add` on it when given.
+    PrLabel {
+        repo: String,
+        number: u64,
+        remove: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        add: Option<String>,
+    },
+}
+
+impl StaleEdit {
+    /// The repository (`owner/name`) and pull request number the edit changes.
+    pub fn pull_request(&self) -> (&str, u64) {
+        match self {
+            Self::PrBody { repo, number, .. } | Self::PrLabel { repo, number, .. } => {
+                (repo, *number)
+            }
+        }
+    }
+}
+
+/// A [`StaleEdit`] with what the forge needs to make it once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleEditRequest {
+    /// Stable idempotency key: the same edit in the same run always has the same key.
+    pub effect_key: String,
+    pub project_id: String,
+    pub workflow_id: String,
+    #[serde(default)]
+    pub repo_path: Option<PathBuf>,
+    pub edit: StaleEdit,
+}
+
 /// Remote forge (Git push, pull requests, merges).
 pub trait Forge: Send + Sync + Debug {
     fn skip(&self, _req: &EffectRequest) -> Result<Option<Value>, PortError> {
@@ -2832,6 +2877,20 @@ pub trait Forge: Send + Sync + Debug {
     /// the fetched remote default branch.
     fn lands_remotely(&self, _project_id: &str, _repo: &std::path::Path) -> bool {
         false
+    }
+    /// Makes one stale-item edit, reading the pull request first: `{"changed": false}` when
+    /// it already says what the edit would make it say (an edit is never made twice).
+    fn edit_stale(&self, _req: &StaleEditRequest) -> Result<Value, PortError> {
+        Err(PortError::fatal(
+            "no forge connector here can edit a pull request",
+        ))
+    }
+    /// Whether Tamma opened the pull request `req` edits (the `pr.author` fact of
+    /// `forge.pr.edit`), as the forge connector recorded it.
+    fn pr_opened_by_tamma(&self, _req: &StaleEditRequest) -> Result<bool, PortError> {
+        Err(PortError::fatal(
+            "no forge connector here can tell who opened a pull request",
+        ))
     }
 }
 
@@ -2852,11 +2911,25 @@ impl Forge for NoForge {
     }
 }
 
+/// A [`RecordingForge`] pull request.
+#[derive(Debug, Clone, Default)]
+struct FakePr {
+    body: String,
+    labels: Vec<String>,
+    by_tamma: bool,
+}
+
 /// Idempotent in-memory forge that records every effect.
 #[derive(Debug, Default)]
 pub struct RecordingForge {
     done: Mutex<Vec<(EffectRequest, Value)>>,
     remote: std::sync::atomic::AtomicBool,
+    /// Pull requests a stale edit may change.
+    prs: Mutex<std::collections::BTreeMap<(String, u64), FakePr>>,
+    /// Stale edits by effect key, with their results.
+    stale_edits: Mutex<Vec<(StaleEditRequest, Value)>>,
+    /// Errors the next stale edits fail with, in order.
+    stale_failures: Mutex<VecDeque<PortError>>,
 }
 
 impl RecordingForge {
@@ -2873,6 +2946,35 @@ impl RecordingForge {
     /// Distinct effects performed, in order.
     pub fn performed(&self) -> Vec<(EffectRequest, Value)> {
         lock(&self.done).clone()
+    }
+
+    /// Adds a pull request that stale edits may change; `by_tamma` when Tamma opened it.
+    pub fn seed_pr(&self, repo: &str, number: u64, body: &str, labels: &[&str], by_tamma: bool) {
+        lock(&self.prs).insert(
+            (repo.to_owned(), number),
+            FakePr {
+                body: body.to_owned(),
+                labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+                by_tamma,
+            },
+        );
+    }
+
+    /// A seeded pull request's description and labels as they are now.
+    pub fn pr(&self, repo: &str, number: u64) -> Option<(String, Vec<String>)> {
+        lock(&self.prs)
+            .get(&(repo.to_owned(), number))
+            .map(|p| (p.body.clone(), p.labels.clone()))
+    }
+
+    /// The next stale edit fails with `error` (writing nothing).
+    pub fn fail_next_stale_edit(&self, error: PortError) {
+        lock(&self.stale_failures).push_back(error);
+    }
+
+    /// Distinct stale edits asked for (one per effect key), in order.
+    pub fn stale_edits(&self) -> Vec<(StaleEditRequest, Value)> {
+        lock(&self.stale_edits).clone()
     }
 }
 
@@ -2902,6 +3004,84 @@ impl Forge for RecordingForge {
 
     fn lands_remotely(&self, _project_id: &str, _repo: &std::path::Path) -> bool {
         self.remote.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn edit_stale(&self, req: &StaleEditRequest) -> Result<Value, PortError> {
+        let mut edits = lock(&self.stale_edits);
+        if let Some((_, v)) = edits.iter().find(|(r, _)| r.effect_key == req.effect_key) {
+            return Ok(v.clone());
+        }
+        if let Some(e) = lock(&self.stale_failures).pop_front() {
+            return Err(e);
+        }
+        let (repo, number) = req.edit.pull_request();
+        let mut prs = lock(&self.prs);
+        let Some(pr) = prs.get_mut(&(repo.to_owned(), number)) else {
+            return Err(PortError::fatal("no such pull request"));
+        };
+        let refused = |code: &str| PortError {
+            reason: Some(code.to_owned()),
+            ..PortError::fatal("refused")
+        };
+        let changed = match &req.edit {
+            StaleEdit::PrBody { from, to, .. } => {
+                if !pr.by_tamma {
+                    return Err(refused("FORGE.NOT_OWN_PR"));
+                }
+                // One whole line, exactly once (as the connector does).
+                let lines: Vec<&str> = pr.body.split('\n').collect();
+                let hits = lines
+                    .iter()
+                    .filter(|l| l.strip_suffix('\r').unwrap_or(l) == from)
+                    .count();
+                match hits {
+                    0 => false,
+                    1 => {
+                        pr.body = lines
+                            .iter()
+                            .map(|l| {
+                                let bare = l.strip_suffix('\r').unwrap_or(l);
+                                if bare == from {
+                                    format!("{to}{}", &l[bare.len()..])
+                                } else {
+                                    (*l).to_owned()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        true
+                    }
+                    _ => {
+                        return Err(PortError::fatal(
+                            "the line is in the description more than once",
+                        ))
+                    }
+                }
+            }
+            StaleEdit::PrLabel { remove, add, .. } => {
+                let had = pr.labels.len();
+                pr.labels.retain(|l| !l.eq_ignore_ascii_case(remove));
+                let mut changed = pr.labels.len() != had;
+                if let Some(add) = add
+                    .as_ref()
+                    .filter(|a| !pr.labels.iter().any(|l| l.eq_ignore_ascii_case(a)))
+                {
+                    pr.labels.push(add.clone());
+                    changed = true;
+                }
+                changed
+            }
+        };
+        let result = json!({"changed": changed});
+        edits.push((req.clone(), result.clone()));
+        Ok(result)
+    }
+
+    fn pr_opened_by_tamma(&self, req: &StaleEditRequest) -> Result<bool, PortError> {
+        let (repo, number) = req.edit.pull_request();
+        Ok(lock(&self.prs)
+            .get(&(repo.to_owned(), number))
+            .is_some_and(|p| p.by_tamma))
     }
 }
 
@@ -2972,8 +3152,21 @@ pub trait ChatModel: Send + Sync + Debug {
         req.model.clone()
     }
 
+    /// Runs a reply turn that can also be aborted early via a per-call cancel flag (used by
+    /// bounded-timeout callers so a cancel before registration only affects that one call).
+    fn reply_cancellable(
+        &self,
+        req: &ChatRequest,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ChatReply, PortError> {
+        self.reply(req)
+    }
+
     /// The turn `req` belongs to is over: drop what was kept for keys used only by it.
     fn forget_turn(&self, _req: &ChatRequest) {}
+
+    /// Requests cancellation of an in-flight turn for `req` (for example after a per-turn timeout).
+    fn cancel_turn(&self, _req: &ChatRequest) {}
 }
 
 /// Provider-backed chat: one `tamma-providers` turn with role `orchestrator`. A reply line that
@@ -2982,6 +3175,14 @@ pub trait ChatModel: Send + Sync + Debug {
 pub struct HubChat {
     turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
     hub: Arc<tamma_providers::ProviderHub>,
+    /// Live turns currently inside `HubChat::reply`, keyed by `workflow_id`. Entries exist ONLY
+    /// while a turn is live (removed on exit via RAII guard), so a late `cancel_turn` after
+    /// `forget_turn` can never leave a stale tombstone that poisons a future turn on the same key.
+    live_turns: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<String, Vec<Arc<std::sync::atomic::AtomicBool>>>,
+        >,
+    >,
 }
 
 impl HubChat {
@@ -2989,7 +3190,11 @@ impl HubChat {
         hub: Arc<tamma_providers::ProviderHub>,
         turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
     ) -> Self {
-        HubChat { hub, turns }
+        HubChat {
+            hub,
+            turns,
+            live_turns: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        }
     }
 }
 
@@ -3025,7 +3230,68 @@ impl ChatModel for HubChat {
         }
     }
 
+    fn cancel_turn(&self, req: &ChatRequest) {
+        if let Some(key) = req
+            .workflow_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            if let Some(flags) = self
+                .live_turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(key)
+            {
+                for flag in flags {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            self.turns.cancel_workflow(key);
+        }
+    }
+
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        self.reply_with_cancel(req, None)
+    }
+
+    fn reply_cancellable(
+        &self,
+        req: &ChatRequest,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ChatReply, PortError> {
+        self.reply_with_cancel(req, Some(cancel))
+    }
+}
+
+struct LiveTurnGuard {
+    live_turns: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<String, Vec<Arc<std::sync::atomic::AtomicBool>>>,
+        >,
+    >,
+    key: String,
+    flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for LiveTurnGuard {
+    fn drop(&mut self) {
+        let mut map = self.live_turns.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(flags) = map.get_mut(&self.key) {
+            flags.retain(|f| !Arc::ptr_eq(f, &self.flag));
+            if flags.is_empty() {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl HubChat {
+    fn reply_with_cancel(
+        &self,
+        req: &ChatRequest,
+        external_cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<ChatReply, PortError> {
         let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
             "workflow_id": req.workflow_id.clone().unwrap_or_else(|| chat_route(&req.project_id)),
             "input": req.prompt,
@@ -3053,29 +3319,58 @@ impl ChatModel for HubChat {
         if req.allowed_tools.is_some() {
             spec.allowed_tools = req.allowed_tools.clone();
         }
+        // Register a live-only cancel flag scoped to this invocation (never persisted after exit)
+        // and keep `sub_thread_id = None` so judge/help/peer/completion turn metadata stays intact.
+        let live_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _live_guard = req
+            .workflow_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(|k| {
+                self.live_turns
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .entry(k.to_owned())
+                    .or_default()
+                    .push(Arc::clone(&live_flag));
+                LiveTurnGuard {
+                    live_turns: Arc::clone(&self.live_turns),
+                    key: k.to_owned(),
+                    flag: Arc::clone(&live_flag),
+                }
+            });
+        let is_cancelled = || {
+            live_flag.load(std::sync::atomic::Ordering::SeqCst)
+                || external_cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+        };
         // A person's message never waits for, or is refused by, a turn already live on the
         // project's chat key (an earlier reply, a wake-up): it runs at once on a key of its own,
         // so a provider or model switch takes effect on this message.
-        let v = match self.turns.run_owned(&self.hub, spec.clone(), None, None) {
-            Err(e)
-                if req.workflow_id.is_none()
-                    && e.data.as_ref().and_then(|d| d["reason"].as_str())
-                        == Some(tamma_providers::hub::ROUTE_BUSY) =>
+        let v =
+            match self
+                .turns
+                .run_owned_unless(&self.hub, spec.clone(), None, None, &is_cancelled)
             {
-                spec.workflow_id = busy_message_key(req);
-                spec.model = self.pin_for(req, &spec.workflow_id);
-                self.turns.run_owned(&self.hub, spec, None, None)
+                Err(e)
+                    if req.workflow_id.is_none()
+                        && e.data.as_ref().and_then(|d| d["reason"].as_str())
+                            == Some(tamma_providers::hub::ROUTE_BUSY) =>
+                {
+                    spec.workflow_id = busy_message_key(req);
+                    spec.model = self.pin_for(req, &spec.workflow_id);
+                    self.turns.run_owned(&self.hub, spec, None, None)
+                }
+                other => other,
             }
-            other => other,
-        }
-        .map_err(|e| PortError {
-            reason: e
-                .data
-                .as_ref()
-                .and_then(|d| d["reason"].as_str())
-                .map(str::to_owned),
-            ..PortError::retryable(e.message)
-        })?;
+            .map_err(|e| PortError {
+                reason: e
+                    .data
+                    .as_ref()
+                    .and_then(|d| d["reason"].as_str())
+                    .map(str::to_owned),
+                ..PortError::retryable(e.message)
+            })?;
         if v["status"] != "completed" {
             return Err(incomplete_reply(&v));
         }

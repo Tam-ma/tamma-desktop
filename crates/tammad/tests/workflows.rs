@@ -1415,23 +1415,24 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
             }
         })
     };
+    // Canonical roles (D15-1): the implementing and the diagnosing stages both run as the
+    // developer and share its ranking.
     let mut chains = vec![
-        role_chains("analyst", "fixture", "model-clarity"),
-        role_chains("planner", "fixture", "model-plan"),
+        role_chains("product_owner", "fixture", "model-clarity"),
+        role_chains("architect", "fixture", "model-plan"),
         role_chains("tester", "fixture", "model-test-plan"),
-        role_chains("implementer", "fixture", "model-implement"),
+        role_chains("developer", "fixture", "model-implement"),
         role_chains("reviewer", "fixture-reviewer", "model-review"),
-        role_chains("debugger", "fixture", "model-debug"),
         role_chains("orchestrator", "fixture", "model-chat"),
     ];
     // Every other kind of work is ranked on the decoy: a stage that missed its own ranking
     // would show up as the decoy model.
-    for role in tamma_providers::roles::WORK_ROLES
+    for role in tamma_providers::roles::CanonicalRole::ALL
         .iter()
-        .flat_map(|w| w.routing_roles.iter())
+        .map(|r| r.as_str())
     {
         let id = format!("desktop-{role}");
-        if *role != "researcher" && !chains.iter().any(|c| c["id"] == id) {
+        if role != "researcher" && !chains.iter().any(|c| c["id"] == id) {
             chains.push(role_chains(role, "fixture", "decoy-default-sonnet"));
         }
     }
@@ -1564,7 +1565,7 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
         models_for("Implement the plan and make"),
         vec!["model-implement"]
     );
-    assert_eq!(models_for("Produce a `diagnosis`"), vec!["model-debug"]);
+    assert_eq!(models_for("Produce a `diagnosis`"), vec!["model-implement"]);
     assert_eq!(
         models_for("Fix the diagnosed verification failure"),
         vec!["model-implement"]
@@ -1599,7 +1600,7 @@ async fn chat_context_reflects_live_run_status_after_completion() {
     call(
         &mut c,
         "orc.chat",
-        json!({"text": "How is run 1 going?", "project_id": "shop"}),
+        json!({"text": "Look up run 1 for me.", "project_id": "shop"}),
     )
     .await;
     let during = &fx.chat.calls()[0].prompt;
@@ -2573,11 +2574,12 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
         "provider.roles.set",
         json!({
             "roles": [
-                {"role": "chat", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
+                {"role": "orchestrator", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
                 {"role": "architect", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
                 {"role": "reviewer", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
                 {"role": "developer", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
-                {"role": "lead", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
+                {"role": "product_owner", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
+                {"role": "researcher", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
             ],
             "expected_revision": 0,
         }),
@@ -2737,3 +2739,71 @@ mod watch_tools;
 
 #[path = "workflows/acceptance_answers.rs"]
 mod acceptance_answers;
+
+/// D15-26: Desktop's Overview reads its status from the `status-answer` flow, over RPC, without
+/// a chat message and without asking a model.
+#[tokio::test]
+async fn the_overview_status_comes_from_a_status_answer_run_and_never_touches_the_chat() {
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    let out = call(
+        &mut c,
+        "workflow.status_answer",
+        json!({"project_id": "example"}),
+    )
+    .await;
+    assert_eq!(out["status"], "completed", "{out}");
+    assert_eq!(out["project_id"], "example");
+    assert!(out["claims"].is_array(), "{out}");
+    assert!(out["stale_items"].is_array(), "{out}");
+    assert_eq!(out["computed_check_ok"], true, "{out}");
+    let run = call(
+        &mut c,
+        "workflow.status",
+        json!({"workflow_id": out["workflow_id"]}),
+    )
+    .await;
+    assert_eq!(run["definition_id"], "status-answer", "{run}");
+    let types = store_types(&mut c).await;
+    assert!(
+        types.iter().any(|t| t == "STATUS.ANSWER.COMPLETED"),
+        "{types:?}"
+    );
+    assert!(
+        !types.iter().any(|t| t == "ORC.MESSAGE.APPENDED"),
+        "{types:?}"
+    );
+    let err = call_err(&mut c, "workflow.status_answer", json!({})).await;
+    assert!(err.message.contains("project_id"), "{}", err.message);
+    daemon.shutdown().await;
+}
+
+/// A status check that stops part-way is an error naming the run, so the
+/// Overview can offer to open it instead of showing an empty answer.
+#[tokio::test]
+async fn an_overview_status_check_that_stops_part_way_names_its_run() {
+    let fx = Fx::new();
+    fx.faults.arm("workflow.stage.after_commit", 1);
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    let err = call_err(
+        &mut c,
+        "workflow.status_answer",
+        json!({"project_id": "example"}),
+    )
+    .await;
+    assert_eq!(stable(&err), Some("STATUS_ANSWER.INCOMPLETE"));
+    let data = err.data.clone().unwrap_or_default();
+    let id = data["workflow_id"].as_str().unwrap_or_default().to_owned();
+    assert!(!id.is_empty(), "the error names no run");
+    assert!(data["status"].is_string(), "the error names no run state");
+    let run = call(&mut c, "workflow.status", json!({"workflow_id": id})).await;
+    assert_eq!(run["definition_id"], "status-answer");
+    let types = store_types(&mut c).await;
+    assert!(
+        !types.iter().any(|t| t == "ORC.MESSAGE.APPENDED"),
+        "{types:?}"
+    );
+    daemon.shutdown().await;
+}
