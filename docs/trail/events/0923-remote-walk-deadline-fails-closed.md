@@ -36,15 +36,16 @@ Loops on the failing commit never reproduced it:
   counts every `url` and `pushurl` toward `MAX_GIT_CONFIG_ENTRIES` (10k), so the cap bounds the
   walk without timing. Before, 100k `url =` lines under one remote passed the cap. The count
   runs across every file read into the same tables (`config` and a linked worktree's
-  `config.worktree`), and tests pin it at exactly 10,000 (walked) and 10,001 (101).
+  `config.worktree`), and tests pin it at exactly 10,000 (walked) and 10,001 (101), for both
+  `url` and `pushurl`.
 - The same flake class was latent in sibling tests. With the default walk budget forced to 0
   (`TAMMA_TEST_WALK_BUDGET_MS=0`), 45 of 808 tamma-decide tests failed. The variable is read
   only with the `test-fixtures` feature, which crates turn on only in dev-dependencies, and a
   value that isn't a whole number of milliseconds panics rather than quietly testing at the
-  default. A CI
-  step checks the library without it and fails if a no-dev build turns it on. The
-  review-round tests 9 to 15 now give their walks 600 s, and CI runs them at 0 ms so a new one
-  fails on every run, not only on a slow runner.
+  default. A CI step checks the library without the feature, and fails if a no-dev build turns
+  it on; a positive control (the same query with dev-dependencies must show the feature) keeps
+  that check from passing blind. The review-round tests 9 to 15 now give their walks 600 s,
+  and CI runs them at 0 ms so a new one fails on every run, not only on a slow runner.
 - `cargo test --test a --test b` stops at the first failing binary. Mutation runs need
   `--no-fail-fast`, or the later binaries' results are silently missing.
 

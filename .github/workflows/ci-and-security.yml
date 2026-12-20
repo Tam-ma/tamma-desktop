@@ -318,8 +318,31 @@ jobs:
       - name: Shipped builds leave test fixtures out
         if: steps.check.outputs.has_cargo == 'true'
         run: |
+          shopt -s inherit_errexit
+          set -o pipefail
           cargo check --locked -p tamma-decide --lib
-          if cargo tree --locked --workspace -e no-dev -i tamma-decide -f '{p} {f}' | grep -n 'test-fixtures'; then
+          # The features cargo resolves for tamma-decide, with and without dev-dependencies.
+          # Assigned first, so a cargo failure fails the step instead of feeding grep nothing.
+          features() {
+            local tree
+            tree=$(cargo tree --locked --workspace --target all -e "$1" -i tamma-decide -f '{p} {f}') || exit 1
+            local root
+            root=$(printf '%s\n' "$tree" | grep -m1 '^tamma-decide ') || {
+              echo "::error::cargo tree -e $1 did not list tamma-decide"
+              printf '%s\n' "$tree"
+              exit 1
+            }
+            echo "-e $1: $root" >&2
+            printf '%s\n' "$root"
+          }
+          shipped=$(features no-dev)
+          all=$(features all)
+          # Positive control: with dev-dependencies the feature is on, so the check can see it.
+          if ! grep -q 'test-fixtures' <<<"$all"; then
+            echo "::error::positive control failed: -e all shows no test-fixtures, so the check below proves nothing"
+            exit 1
+          fi
+          if grep -q 'test-fixtures' <<<"$shipped"; then
             echo "::error::a shipped build enables tamma-decide's test-fixtures feature"
             exit 1
           fi

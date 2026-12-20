@@ -487,12 +487,14 @@ fn l4_oversized_git_config_fails_closed_fast() {
 /// get all the time they want.
 ///
 /// The repo has no remote of its own, so the count is exact: one remote (`origin`) plus the
-/// URL lines. 10,000 entries is still under the cap and is walked; 10,001 fails closed.
+/// URL lines. 10,000 entries is still under the cap and is walked; 10,001 fails closed, for
+/// `url` and for `pushurl`.
 #[test]
 fn l4_url_and_pushurl_values_count_toward_the_entry_cap() {
     for (tag, key, lines, want_over_cap) in [
         ("l4-url-at-cap", "url", 9_999usize, false),
         ("l4-url-over", "url", 10_000, true),
+        ("l4-pushurl-at-cap", "pushurl", 9_999, false),
         ("l4-pushurl-over", "pushurl", 10_000, true),
     ] {
         let tmp = Tmp::new(tag);
@@ -590,9 +592,9 @@ fn l4_entry_cap_counts_config_and_config_worktree_together() {
                     "{tag}: `{cmd}` got {id} ({lv}), want 101 (over the cap across both files)"
                 );
             } else {
-                assert!(
-                    lv < 101,
-                    "{tag}: `{cmd}` got {id} ({lv}), want it walked (under the cap)"
+                assert_eq!(
+                    lv, 3,
+                    "{tag}: `{cmd}` got {id} ({lv}), want 3 (walked, under the cap)"
                 );
             }
         }
