@@ -238,6 +238,11 @@ fn close(id: u64) -> Result<(), u64> {
     if installed.as_ref().is_some_and(|i| i.id == id) {
         *installed = None;
         s.any.store(false, Ordering::Release);
+        // A test's filter goes with its sink, never into a later one.
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            *lock(test_keep()) = None;
+        }
     }
     drop(installed);
     if complete {
@@ -646,7 +651,17 @@ mod tests {
         record(act("mine/a"));
         assert!(flush());
         drop(sink);
-        let (all, everything) = collect();
+        // A sink installed without `collect` (as the daemon's is) takes every act: the
+        // filter went with the test's sink.
+        let everything = Arc::new(Mutex::new(Vec::new()));
+        let into = everything.clone();
+        let all = install(
+            Arc::new(move |batch: Vec<OwnEvent>| {
+                lock(&into).extend(batch);
+                Ok(())
+            }),
+            |_| Some(1),
+        );
         record(act("theirs/b"));
         assert!(flush());
         drop(all);
