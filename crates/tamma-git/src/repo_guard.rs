@@ -708,12 +708,12 @@ mod tests {
         // Without `network` every transport is refused (an empty `GIT_ALLOW_PROTOCOL`); a push
         // check keeps the transports `SAFE_OPTIONS` allows.
         #[cfg(unix)]
-        for (checks, want) in [(&offline, "set"), (&online, "unset")] {
+        for (checks, want) in [(&offline, "[]"), (&online, "[unset]")] {
             let out = checks
                 .cmd(dir.path())
                 .args([
                     "-c",
-                    "alias.allowed=!printenv GIT_ALLOW_PROTOCOL >/dev/null && echo set || echo unset",
+                    "alias.allowed=!echo \"[${GIT_ALLOW_PROTOCOL-unset}]\"",
                     "allowed",
                 ])
                 .run()
