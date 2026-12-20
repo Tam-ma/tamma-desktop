@@ -10,12 +10,15 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod chrome_test_group;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrome_test_group::assert_in_chrome_test_group;
 use tamma_computer_use::browser::backend::TabTarget;
 use tamma_computer_use::browser::{
     find_chromium_binary, BrowserBackend, HeadlessChromiumBackend, ProfileHandle, ProfileKind,
@@ -202,6 +205,7 @@ fn browser() -> Option<(HeadlessChromiumBackend, String, tempfile::TempDir)> {
 fn browser_with(
     configure: impl FnOnce(HeadlessChromiumBackend) -> HeadlessChromiumBackend,
 ) -> Option<(HeadlessChromiumBackend, String, tempfile::TempDir)> {
+    assert_in_chrome_test_group();
     let Some(bin) = find_chromium_binary() else {
         assert!(
             std::env::var("TAMMA_REQUIRE_HEADLESS_CHROME").as_deref() != Ok("1"),
