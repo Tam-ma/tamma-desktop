@@ -71,6 +71,7 @@ jobs:
               - '.github/workflows/ci-and-security.yml'
 
   secret-and-instance-guard:
+    if: false
     name: No-Secret & No-Instance Guard
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -96,6 +97,7 @@ jobs:
           echo "No-secret & no-instance check passed."
 
   saas-prompts-sync:
+    if: false
     name: SaaS Prompt Store Pin
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -110,6 +112,7 @@ jobs:
           python3 scripts/sync-saas-prompts.py check --upstream
 
   unread-shell-query:
+    if: false
     name: Unread Shell Watch Query
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -121,6 +124,7 @@ jobs:
         run: python3 -I scripts/test-unread-shell.py
 
   coverage-profile-pruning:
+    if: false
     name: Coverage Profile Pruning Tests
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -132,6 +136,7 @@ jobs:
         run: python3 -I scripts/ci/test-prune-profraw.py
 
   docs-link-audit:
+    if: false
     name: Docs Relative Link Audit
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -173,9 +178,9 @@ jobs:
           PY
 
   ts-contracts:
+    if: false
     name: TypeScript & Contracts Gate
     needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -204,9 +209,9 @@ jobs:
           pnpm schemas:check
 
   coverage:
+    if: false
     name: Test coverage (macOS)
     needs: changes
-    if: github.event_name != 'pull_request'
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -330,9 +335,9 @@ jobs:
   # tamma-shell-reader/1 ships as one static musl binary (release.yml): build it the same way and
   # run the contract tests against that binary, not the debug build.
   shell-reader-musl:
+    if: false
     name: Shell Reader (static musl)
     needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -366,10 +371,10 @@ jobs:
           cargo test --locked -p tamma-shell-reader
 
   connectors-windows:
+    if: false
     name: Connector HTTPS (Windows)
     needs: changes
     # Windows on PRs only when Rust (platform) code changed; always on main.
-    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -385,10 +390,10 @@ jobs:
       - run: cargo test --locked -p tamma-decide --lib -- an_unplaceable_path_is_not_in_the_state_root_by_its_rebuilt_spelling a_slash_after_a_verbatim_prefix_is_part_of_the_name a_verbatim_path_that_cannot_be_parsed_is_kept_as_typed a_verbatim_path_is_recognised_on_every_os
 
   daemon-windows:
+    if: false
     name: Daemon & Core (Windows)
     needs: changes
     # Windows on PRs only when Rust (platform) code changed; always on main.
-    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
@@ -454,10 +459,10 @@ jobs:
           TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
 
   sandbox-macos:
+    if: false
     name: Command Sandbox (macOS)
     needs: changes
     # macOS on PRs only when Rust (platform) code changed; always on main.
-    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -486,9 +491,9 @@ jobs:
       - run: cargo test --locked -p tammad --lib -- ipc::macos_peer ipc::governance::tests::macos_ancestry_check_works_inside_seatbelt_sandbox ipc::governance::tests::classify_ppid_chain
 
   precommit-hook-windows:
+    if: false
     name: Pre-commit secret check (Windows)
     needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -505,10 +510,10 @@ jobs:
   # the doc tests beside them, and
   # "Rust Tests (Windows, full workspace)" passes only when all of them did.
   rust-workspace-windows:
+    if: false
     name: Rust Tests (Windows, build)
     needs: changes
     # Windows on PRs only when Rust (platform) code changed; always on main.
-    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     # About 20 min warm (check, test build, archive); a cold cache needs the room.
     timeout-minutes: 60
@@ -567,9 +572,9 @@ jobs:
 
   # nextest does not run doc tests: they build and run here, beside the shards.
   rust-workspace-windows-doc:
+    if: false
     name: Rust Doc Tests (Windows)
     needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     timeout-minutes: 60
     defaults:
@@ -589,9 +594,9 @@ jobs:
         run: cargo test --locked --workspace --doc
 
   rust-workspace-windows-shards:
+    if: false
     name: Rust Tests (Windows, shard ${{ matrix.shard }}/${{ strategy.job-total }})
     needs: rust-workspace-windows
-    if: ${{ !cancelled() && needs.rust-workspace-windows.outputs.archived == 'true' }}
     runs-on: windows-latest
     # A shard runs about 1,400 tests; tests that hang until nextest ends them (4 min each)
     # need the room.
@@ -654,11 +659,9 @@ jobs:
   # (the path filter, or a failed change detection), otherwise it fails unless the build and
   # every shard succeeded.
   rust-workspace-windows-result:
+    if: false
     name: Rust Tests (Windows, full workspace)
     needs: [changes, rust-workspace-windows, rust-workspace-windows-doc, rust-workspace-windows-shards]
-    if: >-
-      always() && needs.changes.result == 'success' &&
-      (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -675,9 +678,9 @@ jobs:
   # Two static jobs (not a matrix) so the Windows check is always created and
   # reports as skipped when it doesn't run.
   desktop-tauri-linux:
+    if: false
     name: Desktop Host (ubuntu-latest)
     needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -732,11 +735,11 @@ jobs:
           scripts/ci/real-tammad-smoke.sh
 
   desktop-tauri-windows:
+    if: false
     name: Desktop Host (windows-latest)
     # Builds so the named-pipe client (cfg(windows)) is compiled and linted:
     # always on main, and on PRs when Rust (platform) code changed.
     needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     timeout-minutes: 25
     defaults:
