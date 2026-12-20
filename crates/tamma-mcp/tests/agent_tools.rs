@@ -1084,11 +1084,12 @@ fn live_stage_turn_drives_mcp_server_from_agent_config_with_built_in_levels() {
                 "provider.roles.set",
                 json!({
                     "roles": [
-                        {"role": "chat", "entries": [{"instance_id": "mcp-stage-acct", "model": "stage-model"}]},
+                        {"role": "orchestrator", "entries": [{"instance_id": "mcp-stage-acct", "model": "stage-model"}]},
                         {"role": "architect", "entries": [{"instance_id": "mcp-stage-acct", "model": "stage-model"}]},
                         {"role": "reviewer", "entries": [{"instance_id": "mcp-stage-acct", "model": "stage-model"}]},
                         {"role": "developer", "entries": [{"instance_id": "mcp-stage-acct", "model": "stage-model"}]},
-                        {"role": "lead", "entries": [{"instance_id": "mcp-stage-acct", "model": "stage-model"}]},
+                        {"role": "product_owner", "entries": [{"instance_id": "mcp-stage-acct", "model": "stage-model"}]},
+                        {"role": "researcher", "entries": [{"instance_id": "mcp-stage-acct", "model": "stage-model"}]},
                     ],
                     "expected_revision": 0,
                 }),

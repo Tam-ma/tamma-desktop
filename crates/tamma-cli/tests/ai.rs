@@ -229,13 +229,13 @@ async fn tamma_ai_free_and_paid_flows() {
     assert_ne!(code(&unranked), 0);
     let said = String::from_utf8_lossy(&unranked.stderr);
     assert!(
-        said.contains("Settings → AI accounts → Roles") && said.contains("missing: chat"),
+        said.contains("Settings → AI accounts → Roles") && said.contains("missing: orchestrator"),
         "{said}"
     );
     assert_eq!(mock.request_count(), before_ranking);
-    let roles: Vec<Value> = tamma_providers::roles::WORK_ROLES
+    let roles: Vec<Value> = tamma_providers::roles::CanonicalRole::ALL
         .iter()
-        .map(|w| json!({"role": w.id, "entries": [{"instance_id": "work", "model": ""}]}))
+        .map(|r| json!({"role": r.as_str(), "entries": [{"instance_id": "work", "model": ""}]}))
         .collect();
     c.call("provider.roles.set", json!({"roles": roles}))
         .await

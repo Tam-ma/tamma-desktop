@@ -457,11 +457,11 @@ export function plainStageTitle(title: string | null): string | null {
 
 const WORKFLOW_STAGE_META: Record<string, { title: string; agent: string }> = {
   brief: { title: "Work brief", agent: "architect" },
-  research: { title: "Research", agent: "lead" },
-  ambiguity: { title: "Clarity check", agent: "lead" },
+  research: { title: "Research", agent: "researcher" },
+  ambiguity: { title: "Clarity check", agent: "product_owner" },
   plan: { title: "Plan", agent: "architect" },
-  epic: { title: "Write the epic", agent: "lead" },
-  stories: { title: "Write the stories", agent: "lead" },
+  epic: { title: "Write the epic", agent: "product_owner" },
+  stories: { title: "Write the stories", agent: "product_owner" },
   docs: { title: "Write the spec files", agent: "tamma" },
   ux_design: { title: "Design the interface", agent: "ux_designer" },
   test_spec: { title: "Plan tests", agent: "tester" },
@@ -471,37 +471,39 @@ const WORKFLOW_STAGE_META: Record<string, { title: string; agent: string }> = {
   push: { title: "Push changes", agent: "forge" },
   pr: { title: "Open pull request", agent: "forge" },
   merge: { title: "Merge", agent: "forge" },
-  triage: { title: "Triage", agent: "lead" },
+  triage: { title: "Triage", agent: "product_owner" },
 };
 
-/** Maps legacy raw routing role names on older sub-thread events to the owner's role name. */
+/**
+ * Maps older raw routing role names on sub-thread events to their canonical role (D15-1,
+ * mirrors `tamma_core::roles::legacy_roles`). `lead` stays as it is: the dock reads it as the
+ * run's lead agent (`isLeadSubThread`).
+ */
 function canonicalSubAgentRole(raw: string): string {
   const lower = raw.trim().toLowerCase();
   if (lower.startsWith("reviewer-")) return "reviewer";
   switch (lower) {
     case "orc":
-    case "orchestrator":
-      return "chat";
+    case "chat":
+      return "orchestrator";
     case "implementer":
     case "repairer":
     case "debugger":
-    case "devops":
     case "coder":
     case "senior_developer":
       return "developer";
     case "planner":
       return "architect";
-    case "researcher":
     case "analyst":
     case "triager":
-      return "lead";
+      return "product_owner";
     case "tech-writer":
-    case "tech_writer":
-      return "writer";
+    case "writer":
+      return "tech_writer";
     case "ux-designer":
       return "ux_designer";
     case "security":
-      return "reviewer";
+      return "pentester";
     case "qa":
     case "qa-lead":
       return "tester";
