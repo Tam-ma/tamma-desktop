@@ -25,7 +25,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -715,6 +715,8 @@ struct OsState {
     sys: sysinfo::System,
     /// When the last process scan ran: the start of the next CPU share's window.
     last_scan: Option<u64>,
+    /// When the CPUs' use was last refreshed: the start of the next machine share's window.
+    last_cpu: Option<u64>,
 }
 
 impl Default for OsLoad {
@@ -745,9 +747,21 @@ impl OsLoad {
 
 impl LoadSource for OsLoad {
     fn read(&self, volumes: &[(VolumeRole, PathBuf)], processes: ProcessAsk) -> LoadReading {
-        use sysinfo::{Disks, ProcessRefreshKind, ProcessesToUpdate};
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
         let top = processes.top;
         let mut state = crate::service::lock(&self.sys);
+        let now = (self.now)();
+        // A share over too short a window is noise; over one longer than the flow's, it says
+        // little about now: both are unknown, and the window starts again.
+        let in_window = |then: u64| {
+            (MIN_CPU_WINDOW_MS..=processes.cpu_window_ms).contains(&now.saturating_sub(then))
+        };
+        state.sys.refresh_cpu_usage();
+        let cpu_share = if state.last_cpu.replace(now).is_some_and(in_window) {
+            Ok(f64::from(state.sys.global_cpu_usage()))
+        } else {
+            Err(Unreadable::Failed)
+        };
         state.sys.refresh_memory();
         let total = state.sys.total_memory();
         let memory = if total > 0 {
@@ -766,12 +780,7 @@ impl LoadSource for OsLoad {
                 true,
                 ProcessRefreshKind::nothing().with_memory().with_cpu(),
             );
-            let now = (self.now)();
-            // A share over too short a window is noise; over one longer than the flow's, it
-            // says little about now: both are unknown, and the window starts again.
-            let measured = state.last_scan.replace(now).is_some_and(|then| {
-                (MIN_CPU_WINDOW_MS..=processes.cpu_window_ms).contains(&now.saturating_sub(then))
-            });
+            let measured = state.last_scan.replace(now).is_some_and(in_window);
             let all: Vec<BusyProcess> = state
                 .sys
                 .processes()
@@ -785,28 +794,16 @@ impl LoadSource for OsLoad {
             Ok(busiest(all, top))
         };
         drop(state);
-        let disks = Disks::new_with_refreshed_list();
-        let mounts: Vec<String> = disks
-            .list()
-            .iter()
-            .map(|d| d.mount_point().to_string_lossy().into_owned())
-            .collect();
+        // Only the volume holding each folder is read, never every mount (a network one can
+        // hang).
         let volumes = volumes
             .iter()
-            .map(|(role, path)| {
-                let found = mount_for(&path.to_string_lossy(), &mounts).and_then(|i| {
-                    disks.list().get(i).map(|d| VolumeFree {
-                        free_bytes: d.available_space(),
-                        total_bytes: d.total_space(),
-                    })
-                });
-                (*role, found.ok_or(Unreadable::Failed))
-            })
+            .map(|(role, path)| (*role, folder_volume(path).map_err(|_| Unreadable::Failed)))
             .collect();
         LoadReading {
             cpus: cpus(),
             // Windows has no load average (sysinfo gives zeros there).
-            cpu_share: Err(Unreadable::Failed),
+            cpu_share,
             load_1m: if cfg!(windows) {
                 Err(Unreadable::NotOnThisOs)
             } else {
@@ -817,6 +814,39 @@ impl LoadSource for OsLoad {
             busiest,
         }
     }
+}
+
+/// The size and free space (for this user) of the volume holding `path`, its links resolved
+/// first (a link's own folder may be on another volume than what it points at).
+fn folder_volume(path: &Path) -> std::io::Result<VolumeFree> {
+    let path = tamma_core::paths::canonicalize(path)?;
+    let (free_bytes, total_bytes) = volume_space(&path)?;
+    Ok(VolumeFree {
+        free_bytes,
+        total_bytes,
+    })
+}
+
+/// `(free for this user, total)` bytes of the volume holding `path`.
+#[cfg(unix)]
+fn volume_space(path: &Path) -> std::io::Result<(u64, u64)> {
+    let st = rustix::fs::statvfs(path)?;
+    // Block counts are in fragment-size units; a system that leaves that 0 means the block size.
+    let unit = if st.f_frsize == 0 {
+        st.f_bsize
+    } else {
+        st.f_frsize
+    };
+    Ok((
+        st.f_bavail.saturating_mul(unit),
+        st.f_blocks.saturating_mul(unit),
+    ))
+}
+
+/// `(free for this user, total)` bytes of the volume holding `path`.
+#[cfg(windows)]
+fn volume_space(path: &Path) -> std::io::Result<(u64, u64)> {
+    tamma_providers::volume_space::of(path)
 }
 
 /// The `top` busiest by CPU and the `top` busiest by memory, merged (memory first).
@@ -840,34 +870,6 @@ pub fn busiest(mut all: Vec<BusyProcess>, top: usize) -> Vec<BusyProcess> {
         }
     }
     picked
-}
-
-/// Which of `mounts` holds `path` most closely, comparing paths as text so Windows paths
-/// (`C:\Users\…`, `\\?\C:\…`, any letter case) map the same on every OS.
-pub fn mount_for(path: &str, mounts: &[String]) -> Option<usize> {
-    fn norm(p: &str) -> String {
-        let p = p.replace('\\', "/");
-        let p = p.strip_prefix("//?/").unwrap_or(&p).to_owned();
-        let windows = p.as_bytes().get(1) == Some(&b':');
-        let p = if windows { p.to_lowercase() } else { p };
-        match p.trim_end_matches('/') {
-            "" => "/".to_owned(),
-            t if windows && t.len() == 2 => format!("{t}/"),
-            t => t.to_owned(),
-        }
-    }
-    let path = norm(path);
-    mounts
-        .iter()
-        .enumerate()
-        .filter_map(|(i, m)| {
-            let m = norm(m);
-            let holds = path == m
-                || (path.starts_with(&m) && (m.ends_with('/') || path[m.len()..].starts_with('/')));
-            holds.then_some((i, m.len()))
-        })
-        .max_by_key(|(_, len)| *len)
-        .map(|(i, _)| i)
 }
 
 /// How a reading stands against the limits: the limits crossed, the limits whose input is
@@ -917,12 +919,17 @@ pub fn judge(reading: &LoadReading, limits: &JudgeParams, running: Running) -> J
             j.over.push(Limit::HeavyKind(kind));
         }
     }
-    match reading.load_1m {
-        Ok(load) if load > limits.max_load_per_cpu * f64::from(reading.cpus.max(1)) => {
+    // The load average where the OS has one; else (Windows) how busy all CPUs were.
+    match (reading.load_1m, reading.cpu_share) {
+        (Ok(load), _) if load > limits.max_load_per_cpu * f64::from(reading.cpus.max(1)) => {
             j.over.push(Limit::Of(Measure::Cpu));
         }
-        Ok(_) => {}
-        Err(_) => j.unknown.push(Measure::Cpu),
+        (Ok(_), _) => {}
+        (Err(_), Ok(share)) if share > limits.max_cpu_percent => {
+            j.over.push(Limit::Of(Measure::Cpu));
+        }
+        (Err(_), Ok(_)) => {}
+        (Err(_), Err(_)) => j.unknown.push(Measure::Cpu),
     }
     match reading.memory {
         Ok(m) if m.available_bytes < limits.min_free_memory_mb.saturating_mul(MB) => {
@@ -1031,11 +1038,14 @@ impl GateState {
 /// The volumes (with none for a folder not known) and the process count a gate reading is of.
 type GateKey = (Vec<(VolumeRole, Option<PathBuf>)>, ProcessAsk);
 
-/// The processes a gate reading lists: it judges none.
-const GATE_TOP: ProcessAsk = ProcessAsk {
-    top: 0,
-    cpu_window_ms: MIN_CPU_WINDOW_MS,
-};
+/// What a gate reading asks of processes: it lists none (it judges no process), and measures
+/// how busy the CPUs were over the flow's window at most.
+fn gate_processes(cpu_window_ms: u64) -> ProcessAsk {
+    ProcessAsk {
+        top: 0,
+        cpu_window_ms,
+    }
+}
 
 /// What the gate applies now: the check's limits, or, without a check, only the code's disk
 /// floor.
@@ -1545,13 +1555,13 @@ impl Workflows {
         if lookup_failed {
             self.gate_event(&asking, "lookup_failed", &Judged::default(), 0);
         }
-        let key: GateKey = (paths, GATE_TOP);
         let started = self.clock_ms();
         // Without a loaded check the gate holds nothing: only the code's disk floor applies.
         let flow = match &policy {
             Policy::Flow(flow) => flow,
-            Policy::Off(_) => return self.disk_floor_only(&gate, &asking, &key.0, started),
+            Policy::Off(_) => return self.disk_floor_only(&gate, &asking, &paths, started),
         };
+        let key: GateKey = (paths, gate_processes(flow.read.cpu_window_ms));
         let limits = flow.judge;
         let full = started.saturating_add(ms(limits.queue_wait_ms));
         let recheck = ms(limits.recheck_ms);
@@ -1766,7 +1776,7 @@ impl Workflows {
             &gate.reader,
             &gate.source,
             volumes,
-            GATE_TOP,
+            gate_processes(MIN_CPU_WINDOW_MS),
             until,
             &closed,
         );
@@ -2530,26 +2540,6 @@ mod tests {
         // On a first read no share is known: memory alone ranks.
         let first = vec![p(1, 10, None), p(2, 900, None)];
         assert_eq!(pids(busiest(first, 1)), [2]);
-    }
-
-    #[test]
-    fn a_path_maps_to_the_mount_holding_it_on_any_os() {
-        let mounts: Vec<String> = ["C:\\", "D:\\", "D:\\Work", "/", "/Volumes/Big"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        assert_eq!(mount_for("C:\\Projects\\shop", &mounts), Some(0));
-        assert_eq!(mount_for("d:\\work\\shop", &mounts), Some(2), "any case");
-        assert_eq!(
-            mount_for("D:\\Workshop", &mounts),
-            Some(1),
-            "whole names only"
-        );
-        assert_eq!(mount_for("\\\\?\\D:\\Work\\shop", &mounts), Some(2));
-        assert_eq!(mount_for("D:", &mounts), Some(1));
-        assert_eq!(mount_for("/Volumes/Big/wt", &mounts), Some(4));
-        assert_eq!(mount_for("/opt/shop", &mounts), Some(3));
-        assert_eq!(mount_for("E:\\x", &mounts[..2]), None);
     }
 
     static CLOCK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);

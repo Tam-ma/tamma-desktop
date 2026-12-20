@@ -95,6 +95,8 @@ pub mod turn_usage;
 pub mod turns;
 pub mod usage;
 #[cfg(windows)]
+pub mod volume_space;
+#[cfg(windows)]
 mod win_elevation;
 
 pub use error::HubError;
