@@ -256,7 +256,13 @@ async fn a_steps_approvals_read_the_environment_the_agent_was_launched_with() {
             directive: &directive,
             cancel: &cancel,
         };
-        tokio::task::block_in_place(|| exec.execute(&ctx, &call));
+        let out = tokio::task::block_in_place(|| exec.execute(&ctx, &call));
+        eprintln!(
+            "DIAG934 step {run_id}: outcome={out:?} requests={} counters={:?} decisions={:?}",
+            w.account.requests().len(),
+            w.account.counters(),
+            w.account.decisions()
+        );
         w.account
             .decisions()
             .pop()

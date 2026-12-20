@@ -1085,9 +1085,24 @@ async fn a_pending_handshake_denial_on_a_held_call_is_written_before_it_is_answe
         allowed_tools: vec!["Read".into(), "Edit".into()],
     };
 
+    for c in [CheckConfinement::Unsandboxed, CheckConfinement::Sandboxed] {
+        let p = tamma_providers::approvals::ReadPolicy {
+            sandbox_verified: c == CheckConfinement::Sandboxed,
+            ..policy.clone()
+        };
+        eprintln!(
+            "DIAG934 {c:?}: gate={:?} env={:?}",
+            shell_gate(&p, Some(&run.wt), &request, c),
+            p.shell_env()
+        );
+    }
     let gate = ApprovalGate::new();
     let (decision, _) =
         handler(Arc::downgrade(&run.w.wf)).decide_outside_allowlist(&request, &violation, &gate);
+    eprintln!(
+        "DIAG934 decision={decision:?} row={:?}",
+        run.w.wf.lookup_held_tool_decision(gate.decision_key())
+    );
     assert!(!decision.is_allow(), "{decision:?}");
     match run
         .w
