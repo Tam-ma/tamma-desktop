@@ -266,9 +266,18 @@ fn active_wait(a: &ActiveWait) -> ReqWait {
     }
 }
 
-/// The server's decision in the runtime's terms.
+/// The server's decision in the runtime's terms. Like a dev run's, the requirements runtime
+/// takes only a step's stage and role, so a step it cannot run as asked halts the run here as
+/// `unsupported_step` (see `brain_exec::runtime_cannot_run`).
 pub(crate) fn decision(d: Decision) -> ReqDecision {
     match d {
+        Decision::Execute(step) if crate::brain_exec::runtime_cannot_run(&step) => {
+            ReqDecision::Halt {
+                code: "unsupported_step".into(),
+                message: "Tamma AI asked for a step this version of Tamma Desktop can't run yet."
+                    .into(),
+            }
+        }
         Decision::Execute(step) => ReqDecision::Execute {
             stage_id: step.stage_id.clone(),
             step_seq: step.step_seq,
@@ -525,6 +534,38 @@ mod tests {
                 "requirements": {"verdict": "clarify", "cause_unknown": true,
                     "questions": [{"id": "r1q1", "text": "q-0123", "options": ["option 1"]}]}})
         );
+    }
+
+    /// A requirements step with a v3 limit, a v3 call field or a v3-only call halts as
+    /// `unsupported_step`; a plain step runs.
+    #[test]
+    fn a_requirements_step_the_runtime_cannot_run_halts_as_unsupported() {
+        use crate::brain_exec::test_step;
+        use tamma_brain_client::protocol::ExactCall;
+        let unsupported = |d: ReqDecision| matches!(d, ReqDecision::Halt { ref code, .. } if code == "unsupported_step");
+        let mut limited = test_step("assess", vec![]);
+        limited.v3.poll_interval_ms = Some(1_000);
+        let probe: ExactCall =
+            serde_json::from_value(json!({"type": "project_probe", "probes": ["git_status"]}))
+                .unwrap();
+        let based = ExactCall::GitAction {
+            action_key: "status".into(),
+            allow_detached: Some(true),
+            base_ref: None,
+        };
+        assert!(unsupported(decision(Decision::Execute(limited))));
+        assert!(unsupported(decision(Decision::Execute(test_step(
+            "assess",
+            vec![probe]
+        )))));
+        assert!(unsupported(decision(Decision::Execute(test_step(
+            "assess",
+            vec![based]
+        )))));
+        assert!(matches!(
+            decision(Decision::Execute(test_step("assess", vec![]))),
+            ReqDecision::Execute { .. }
+        ));
     }
 
     #[test]

@@ -108,18 +108,11 @@ pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
 /// The server's decision in the runtime's terms. A directive's brief goes to the runtime,
 /// which keeps it in memory only. A step this computer cannot run as asked halts the run
 /// here as `unsupported_step`, on every step of a debug or coding run (an issue cycle's
-/// coding child included): a step with a v3 limit or policy, or with an exact call that
-/// carries a v3 call field (see `brain_exec::carries_unhonoured_v3_fields`). The runtime only
-/// takes the brief, so the step would otherwise run without them.
+/// coding child included; see `brain_exec::runtime_cannot_run`). The runtime only takes the
+/// brief, so the step would otherwise run without what it asked for.
 pub(crate) fn decision(d: Decision) -> DevDecision {
     match d {
-        Decision::Execute(step)
-            if tamma_brain_client::driver::step_has_unhonoured_v3_fields(&step.v3)
-                || step
-                    .exact_calls
-                    .iter()
-                    .any(crate::brain_exec::carries_unhonoured_v3_fields) =>
-        {
+        Decision::Execute(step) if crate::brain_exec::runtime_cannot_run(&step) => {
             DevDecision::Halt {
                 code: "unsupported_step".into(),
                 message: "Tamma AI asked for a step this version of Tamma Desktop can't run yet."
@@ -618,43 +611,35 @@ mod tests {
     /// `unsupported_step`: the runtime takes only the brief. A plain step still runs.
     #[test]
     fn a_step_with_v3_fields_the_runtime_would_drop_halts_as_unsupported() {
-        use tamma_brain_client::protocol::{ModelTier, Role, StepDirective};
-        let step = |calls: Vec<ExactCall>| StepDirective {
-            step_id: "implement-1".into(),
-            step_seq: 1,
-            stage_id: "implement".into(),
-            pack_version: "p@1".into(),
-            workflow_version: "1".into(),
-            role: Role::Implementer,
-            recommended_tier: ModelTier::Balanced,
-            compiled_brief: "Implement.".into(),
-            acceptance_checks: vec![],
-            exact_calls: calls,
-            max_retries: 0,
-            directive_hash: "0".repeat(64),
-            expires_at_ms: 0,
-            watermark_id: String::new(),
-            v3: Default::default(),
-        };
+        use crate::brain_exec::test_step;
         let push = |base_ref: Option<&str>| ExactCall::GitAction {
             action_key: "push".into(),
             allow_detached: None,
             base_ref: base_ref.map(str::to_owned),
         };
-        let mut limited = step(vec![]);
+        let mut limited = test_step("implement", vec![]);
         limited.v3.timeout_ms = Some(60_000);
-        assert_eq!(
-            named(&decision(Decision::Execute(limited))),
-            "halt:unsupported_step"
-        );
-        assert_eq!(
-            named(&decision(Decision::Execute(step(vec![push(Some(
-                "origin/release"
-            ))])))),
-            "halt:unsupported_step"
-        );
+        let v3_only: Vec<ExactCall> = serde_json::from_value(json!([
+            {"type": "project_probe", "probes": ["git_status"]},
+            {"type": "hygiene_action", "action": "propose"},
+            {"type": "done_facts", "checks": ["tests"]},
+            {"type": "tracker_action", "action": "close_issue"},
+        ]))
+        .unwrap();
+        let mut refused = vec![
+            limited,
+            test_step("implement", vec![push(Some("origin/release"))]),
+        ];
+        refused.extend(v3_only.into_iter().map(|c| test_step("implement", vec![c])));
+        assert_eq!(refused.len(), 6);
+        for step in refused {
+            assert_eq!(
+                named(&decision(Decision::Execute(step))),
+                "halt:unsupported_step"
+            );
+        }
         assert!(matches!(
-            decision(Decision::Execute(step(vec![push(None)]))),
+            decision(Decision::Execute(test_step("implement", vec![push(None)]))),
             DevDecision::Execute { .. }
         ));
     }
@@ -1005,7 +990,11 @@ mod tests {
             _: Option<&str>,
             _: u64,
         ) -> (String, serde_json::Value) {
-            unreachable!("the cell asks no question")
+            // The cell asks no question; an answer would end the run.
+            (
+                "done".into(),
+                json!({"kind": "halt", "body": {"code": "cancelled", "message": "stopped"}}),
+            )
         }
         fn active(&self, _: &str, state: &str) -> serde_json::Value {
             json!({"stage_id": state, "round": 0})
@@ -1096,8 +1085,6 @@ mod tests {
         }
     }
 
-    /// A dev-run start is v2 (it does not negotiate v3 yet), so it must open on a step: one that
-    /// opens on a question is refused, and nothing is run or sent after it.
     /// A dev-run start stays v2 (it does not negotiate v3 yet), so the service's
     /// `check_v2_start` refuses a start answered with a well-formed question `decision`
     /// instead of a step: nothing runs and no step is reported.

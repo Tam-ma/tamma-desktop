@@ -139,6 +139,13 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
     /// change withdraws it, as it does for a call that does not succeed.
     fn step_refused(&self) {}
 
+    /// Whether a child this executor takes ([`Self::takes_child`]) carries a first step it
+    /// cannot run as asked (calls it would drop). Every child of a fan-out is checked, with
+    /// the step-level v3 fields, before any child starts.
+    fn refuses_child(&self, _child: &SubWorkflowSpawn) -> bool {
+        false
+    }
+
     /// Whether this executor drives a whole child run of `workflow_id` itself
     /// (`desktop-coding` under an issue cycle: Desktop measures what the flow trusts).
     fn takes_child(&self, _workflow_id: &str) -> bool {
@@ -1061,9 +1068,11 @@ impl RemoteRunDriver {
             )));
         }
         // A child the executor runs itself never passes through `execute_step`, so its first
-        // step's v3 limits are refused here, before any child starts.
+        // step's v3 limits, and any call the executor would drop, are refused here, before any
+        // child starts.
         if spawn.children.iter().any(|c| {
-            self.exec.takes_child(&c.workflow_id) && step_has_unhonoured_v3_fields(&c.directive.v3)
+            self.exec.takes_child(&c.workflow_id)
+                && (step_has_unhonoured_v3_fields(&c.directive.v3) || self.exec.refuses_child(c))
         }) {
             return Err(BrainClientError::UnsupportedStep);
         }

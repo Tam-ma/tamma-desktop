@@ -72,6 +72,13 @@ keeps both main's local-only `executed_role` and #912's flattened `v3` facts.
   stages. A stage named `push` with only a default turn showed why.
 - Clippy `err_expect`: write `.expect_err(..)`, never `.err().expect(..)`. CI caught it because
   that round wasn't compiled locally.
+- A refusal in a child runtime must come back up as a refusal. The devruns runtime closed the
+  `unsupported_step` halt into an ordinary halt, which the parent read as "needs revision"
+  and then went on. The child now returns `DEVRUN.CHILD.UNSUPPORTED_STEP`, and tammad maps it
+  back to `UnsupportedStep`. Every runtime that drops exact calls (dev runs, coding children,
+  requirements) shares one `runtime_cannot_run` check, and v3-only call kinds are covered too.
+- A compile-only `cargo check` / `clippy` before pushing costs little CPU and saves a CI round
+  trip.
 
 ## Keep doing
 Run coverage on the added lines and a mutation pass on the key behaviours before calling

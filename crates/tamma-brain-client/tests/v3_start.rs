@@ -26,12 +26,18 @@ const MARKER: &str = "SENTINEL-V3-START";
 #[derive(Default)]
 struct Counting {
     calls: Mutex<Vec<String>>,
+    /// How many whole steps the driver refused (`step_refused`).
+    refused: Mutex<u32>,
 }
 
 impl ExactCallExecutor for Counting {
     fn execute(&self, _ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
         self.calls.lock().unwrap().push(call.kind().to_owned());
         CallOutcome::default()
+    }
+
+    fn step_refused(&self) {
+        *self.refused.lock().unwrap() += 1;
     }
 }
 
@@ -447,8 +453,10 @@ async fn a_step_with_a_v3_time_limit_is_refused_before_its_default_turn_runs() {
         .find(|(p, _)| p == "/v1/workflows/next-step")
         .expect("the step's receipt")
         .1;
-    // Nothing ran, not even the default turn: the step reports `blocked`, `unsupported`.
+    // Nothing ran, not even the default turn: the step reports `blocked`, `unsupported`, and
+    // the executor heard once that the step was refused.
     assert!(exec.calls.lock().unwrap().is_empty());
+    assert_eq!(*exec.refused.lock().unwrap(), 1);
     assert_eq!(sent["receipt"]["status"], "blocked", "{sent}");
     assert!(sent["receipt"]["notes"]
         .as_str()
@@ -559,4 +567,55 @@ async fn an_unsupported_push_is_not_delivered_by_any_later_step_and_the_run_ends
         .into_iter()
         .any(|e| e["kind"] == "run.awaiting_human" && e["stage_id"] == "push");
     assert!(escalated, "{:?}", s.mock.events(&run_id));
+}
+
+/// Takes the fan-out's `implement.child.v1` children itself, refuses the second one's first
+/// step (as Desktop refuses calls its child runtime would drop), and records every child it
+/// is handed.
+#[derive(Default)]
+struct RefusesSecondChild {
+    ran: Mutex<Vec<String>>,
+}
+
+impl ExactCallExecutor for RefusesSecondChild {
+    fn execute(&self, _ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+        CallOutcome::default()
+    }
+
+    fn takes_child(&self, workflow_id: &str) -> bool {
+        workflow_id == "implement.child.v1"
+    }
+
+    fn refuses_child(&self, child: &tamma_brain_client::protocol::SubWorkflowSpawn) -> bool {
+        child.child_run_id.ends_with("-child-2")
+    }
+
+    fn run_child(
+        &self,
+        _parent_run_id: &str,
+        child: tamma_brain_client::protocol::SubWorkflowSpawn,
+        _cancel: &tokio_util::sync::CancellationToken,
+    ) -> tamma_brain_client::BrainResult<tamma_brain_client::ChildRun> {
+        self.ran.lock().unwrap().push(child.child_run_id);
+        Err(tamma_brain_client::BrainClientError::Protocol(
+            "this fixture only records children".into(),
+        ))
+    }
+}
+
+/// Every child of a fan-out is checked before any starts: with the second child refused, the
+/// first never runs either, and the parent fails as unsupported.
+#[tokio::test]
+async fn a_refused_second_child_stops_the_fan_out_before_the_first_runs() {
+    let s = seat(false).await;
+    let exec = Arc::new(RefusesSecondChild::default());
+    let v = s
+        .svc
+        .run_in_context(start("feature.v1"), context(), exec.clone())
+        .await
+        .unwrap();
+    let done = finished(&s.svc, v["run_id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(done["last_error_code"], "BRAIN.UNSUPPORTED_STEP", "{done}");
+    assert!(exec.ran.lock().unwrap().is_empty());
 }

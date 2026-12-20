@@ -1301,6 +1301,27 @@ impl DaemonExecutor {
     }
 
     /// Drives an issue cycle's `desktop-coding` child through the coding driver here.
+    /// What a coding child that did not finish here tells its parent. A child halted on a
+    /// later step it could not run as asked (`DEVRUN.CHILD.UNSUPPORTED_STEP`) fails the parent
+    /// as `UnsupportedStep` and withdraws the change's approval; anything else is a protocol
+    /// failure under the child's code.
+    fn child_failed(
+        &self,
+        e: &tamma_workflows::WorkflowError,
+    ) -> tamma_brain_client::BrainClientError {
+        use tamma_brain_client::BrainClientError;
+        match e.stable_code() {
+            Some("DEVRUN.CHILD.UNSUPPORTED_STEP") => {
+                self.step_refused();
+                BrainClientError::UnsupportedStep
+            }
+            code => BrainClientError::Protocol(format!(
+                "coding child: {}",
+                code.unwrap_or("DEVRUN.CHILD.FAILED")
+            )),
+        }
+    }
+
     fn run_coding_child(
         &self,
         child: tamma_brain_client::protocol::SubWorkflowSpawn,
@@ -1308,17 +1329,6 @@ impl DaemonExecutor {
     ) -> tamma_brain_client::BrainResult<tamma_brain_client::ChildRun> {
         use tamma_brain_client::protocol::ChildOutcome;
         use tamma_brain_client::BrainClientError;
-        // The child runtime takes only the first step's brief, so a call field it would drop
-        // refuses the child before it starts (the driver's `fan_out` refuses the step-level
-        // fields; `brain_devruns::decision` refuses both on every later step).
-        if child
-            .directive
-            .exact_calls
-            .iter()
-            .any(carries_unhonoured_v3_fields)
-        {
-            return Err(BrainClientError::UnsupportedStep);
-        }
         let (Some(w), Some(work)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
             return Err(BrainClientError::NoWorkspace);
         };
@@ -1385,12 +1395,7 @@ impl DaemonExecutor {
             h.abort();
         }
         drop(directive);
-        let (status, token) = ran.map_err(|e| {
-            BrainClientError::Protocol(format!(
-                "coding child: {}",
-                e.stable_code().unwrap_or("DEVRUN.CHILD.FAILED")
-            ))
-        })?;
+        let (status, token) = ran.map_err(|e| self.child_failed(&e))?;
         let outcome = match status.as_str() {
             "completed" => ChildOutcome::Completed,
             "escalated" => ChildOutcome::Escalated,
@@ -1415,6 +1420,12 @@ impl ExactCallExecutor for DaemonExecutor {
         }
         let delivery = self.delivery.lock().ok()?;
         delivery.done_checks.as_ref().map(|n| n.to_string())
+    }
+
+    /// A coding child whose first step the child runtime cannot run as asked (see
+    /// [`runtime_cannot_run`]); the driver checks every child before any starts.
+    fn refuses_child(&self, child: &tamma_brain_client::protocol::SubWorkflowSpawn) -> bool {
+        runtime_cannot_run(&child.directive)
     }
 
     /// A step refused whole (v3 limits) withdraws the change's approval, as a call refused
@@ -2004,6 +2015,51 @@ pub(crate) fn carries_unhonoured_v3_fields(call: &ExactCall) -> bool {
         } => base_ref.is_some() || allow_detached.is_some(),
         ExactCall::VerifyGate { checks, .. } => !checks.is_empty(),
         _ => false,
+    }
+}
+
+/// Whether the devruns runtime (debug and coding runs, an issue cycle's coding child
+/// included, and the requirements runtime) cannot run `step` as asked. That runtime takes
+/// only a step's brief and drops its exact calls, so it refuses a step with a v3 step limit or
+/// policy, a call with a v3 call field, or a v3-only call kind (`project_probe`,
+/// `hygiene_action`, `done_facts`, `tracker_action`). Such a step halts its run as
+/// `unsupported_step` rather than run without them.
+pub(crate) fn runtime_cannot_run(step: &tamma_brain_client::protocol::StepDirective) -> bool {
+    tamma_brain_client::driver::step_has_unhonoured_v3_fields(&step.v3)
+        || step.exact_calls.iter().any(|c| {
+            carries_unhonoured_v3_fields(c)
+                || matches!(
+                    c,
+                    ExactCall::ProjectProbe { .. }
+                        | ExactCall::HygieneAction { .. }
+                        | ExactCall::DoneFacts { .. }
+                        | ExactCall::TrackerAction { .. }
+                )
+        })
+}
+
+/// A directive for tests: one step of `stage` with `calls`.
+#[cfg(test)]
+pub(crate) fn test_step(
+    stage: &str,
+    calls: Vec<ExactCall>,
+) -> tamma_brain_client::protocol::StepDirective {
+    tamma_brain_client::protocol::StepDirective {
+        step_id: format!("{stage}-1"),
+        step_seq: 1,
+        stage_id: stage.into(),
+        pack_version: "p@1".into(),
+        workflow_version: "1".into(),
+        role: Role::Implementer,
+        recommended_tier: tamma_brain_client::protocol::ModelTier::Balanced,
+        compiled_brief: format!("Run {stage}."),
+        acceptance_checks: vec![],
+        exact_calls: calls,
+        max_retries: 0,
+        directive_hash: "0".repeat(64),
+        expires_at_ms: 0,
+        watermark_id: String::new(),
+        v3: Default::default(),
     }
 }
 

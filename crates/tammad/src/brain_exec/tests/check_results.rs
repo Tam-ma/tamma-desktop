@@ -155,10 +155,12 @@ fn an_unattached_executor_cannot_supply_a_coding_child_completion_proof() {
     assert_eq!(shown.stable_code(), Some("TAMMA_AI.NO_WORKSPACE"));
 }
 
-/// A coding child whose first step carries a v3 call field is refused before it starts (the
-/// child runtime would drop the field), and a run that stopped as unsupported shows why.
+/// A coding child whose first step carries a v3 call field the child runtime would drop is
+/// refused (the driver asks before any child starts). A child halted on a later step it
+/// cannot run fails its parent as `UnsupportedStep` and withdraws the change's approval; any
+/// other child failure stays a protocol error. A run that stopped as unsupported shows why.
 #[test]
-fn a_coding_child_with_v3_call_fields_is_refused_and_the_stop_is_explained() {
+fn coding_children_the_runtime_cannot_run_are_refused_and_the_stop_is_explained() {
     let exec = DaemonExecutor::new(
         None,
         None,
@@ -167,18 +169,37 @@ fn a_coding_child_with_v3_call_fields_is_refused_and_the_stop_is_explained() {
         tamma_core::agent_pids::AgentPidRegistry::new(),
     );
     let mut child = coding_child("implement");
+    assert!(!exec.refuses_child(&child));
     child.directive.exact_calls = vec![ExactCall::GitAction {
         action_key: "push".into(),
         allow_detached: None,
         base_ref: Some("origin/release".into()),
     }];
-    let err = exec
-        .run_child("parent", child, &CancellationToken::new())
-        .unwrap_err();
-    assert!(
-        matches!(err, tamma_brain_client::BrainClientError::UnsupportedStep),
-        "{err:?}"
+    assert!(exec.refuses_child(&child));
+
+    exec.delivery.lock().unwrap().approved = true;
+    let later = tamma_workflows::WorkflowError::coded(
+        tamma_core::ErrorCode::InvalidRequest,
+        "DEVRUN.CHILD.UNSUPPORTED_STEP",
+        "m",
     );
+    assert!(matches!(
+        exec.child_failed(&later),
+        tamma_brain_client::BrainClientError::UnsupportedStep
+    ));
+    assert!(!exec.delivery.lock().unwrap().approved);
+    exec.delivery.lock().unwrap().approved = true;
+    let lost = tamma_workflows::WorkflowError::coded(
+        tamma_core::ErrorCode::Conflict,
+        "DEVRUN.CHILD.LOST",
+        "m",
+    );
+    assert!(matches!(
+        exec.child_failed(&lost),
+        tamma_brain_client::BrainClientError::Protocol(ref m) if m.contains("DEVRUN.CHILD.LOST")
+    ));
+    assert!(exec.delivery.lock().unwrap().approved);
+
     // A run that ended as unsupported is shown with that reason, not as plain "Tamma AI".
     let shown = workflow_error_code("BRAIN.UNSUPPORTED_STEP");
     assert_eq!(shown.stable_code(), Some("TAMMA_AI.UNSUPPORTED_STEP"));
