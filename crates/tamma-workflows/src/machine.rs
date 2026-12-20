@@ -211,15 +211,6 @@ impl ReadParams {
                 .clamp(CEILINGS.min_read_timeout_ms, CEILINGS.read_timeout_ms),
         }
     }
-
-    /// What the gate reads with when the flow is off.
-    fn ceilings() -> Self {
-        Self {
-            top_processes: 0,
-            volumes: vec![VolumeRole::TammaHome, VolumeRole::Project],
-            read_timeout_ms: CEILINGS.read_timeout_ms,
-        }
-    }
 }
 
 /// The heavy steps the gate counts.
@@ -268,6 +259,9 @@ pub struct KindLimit {
     pub max: u32,
 }
 
+/// The volumes the gate reads when it has no check: the code's disk floor holds on both.
+const FLOOR_VOLUMES: [VolumeRole; 2] = [VolumeRole::TammaHome, VolumeRole::Project];
+
 /// A step asking the gate for a place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeavyStep<'a> {
@@ -275,6 +269,18 @@ pub enum HeavyStep<'a> {
     /// A project check of this family (`tests`, `lint`, `build`): the flow's `checks` say
     /// which kind it counts as.
     Check(&'a str),
+}
+
+impl HeavyStep<'_> {
+    /// The kind a step counts as without a check to map its family: its own, or a build (the
+    /// heaviest when nothing says otherwise). Only named in events: without a check nothing is
+    /// counted.
+    fn without_flow(self) -> HeavyKind {
+        match self {
+            Self::Kind(kind) => kind,
+            Self::Check(_) => HeavyKind::Build,
+        }
+    }
 }
 
 impl From<HeavyKind> for HeavyStep<'_> {
@@ -459,39 +465,6 @@ impl JudgeParams {
                 ..self.on_timeout
             },
             ..*self
-        }
-    }
-
-    /// The limits the gate applies when the flow is off: the code's own bounds.
-    pub fn ceilings() -> Self {
-        let kind = KindLimit {
-            max: CEILINGS.max_heavy_of_kind,
-        };
-        Self {
-            max_load_per_cpu: CEILINGS.max_load_per_cpu,
-            min_free_memory_mb: CEILINGS.min_free_memory_mb,
-            min_free_disk_mb: CEILINGS.min_free_disk_mb,
-            max_heavy_steps: CEILINGS.max_heavy_steps,
-            heavy: HeavyLimits {
-                test_run: kind,
-                build: kind,
-                mutation_run: kind,
-                browser: kind,
-            },
-            checks: CheckKinds::default(),
-            queue_wait_ms: CEILINGS.queue_wait_ms,
-            recheck_ms: CEILINGS.recheck_ms,
-            on_unknown: UnknownRules {
-                cpu: OnUnknown::Proceed,
-                memory: OnUnknown::Proceed,
-                disk: OnUnknown::Proceed,
-            },
-            on_timeout: TimeoutRules {
-                cpu: OnTimeout::Proceed,
-                memory: OnTimeout::Proceed,
-                disk: OnTimeout::Fail,
-                heavy_steps: OnTimeout::Proceed,
-            },
         }
     }
 
@@ -945,8 +918,11 @@ pub struct LoadGate {
     state: Mutex<GateState>,
     changed: Condvar,
     reader: Reader,
-    /// That the gate applies only the code's limits was said; unset once the flow is there.
+    /// That the gate applies only the code's disk floor was said; unset once the flow is there.
     said_off: AtomicBool,
+    /// The volumes whose free space the disk floor could not read, said once each until a read
+    /// of it works again.
+    disk_unknown: Mutex<BTreeSet<VolumeRole>>,
 }
 
 impl std::fmt::Debug for LoadGate {
@@ -981,16 +957,21 @@ type GateKey = (Vec<(VolumeRole, Option<PathBuf>)>, usize);
 /// The processes a gate reading lists: it judges none.
 const GATE_TOP: usize = 0;
 
-/// The limits the gate applies now.
-struct Policy {
+/// What the gate applies now: the check's limits, or, without a check, only the code's disk
+/// floor.
+enum Policy {
+    Flow(FlowLimits),
+    /// Why there is no check.
+    Off(Off),
+}
+
+/// The loaded check's limits.
+struct FlowLimits {
     read: ReadParams,
     judge: JudgeParams,
     /// The flow a hold starts for the asking project's leftovers, when the check says so.
     stop_on_hold: Option<StopFlow>,
-    /// The flow's version; `None` when the gate applies the ceilings.
-    version: Option<String>,
-    /// Why the flow's own limits are not used.
-    off: Option<Off>,
+    version: String,
 }
 
 /// Why the gate has no flow.
@@ -1053,39 +1034,31 @@ impl LoadGate {
             changed: Condvar::new(),
             reader: Reader::default(),
             said_off: AtomicBool::new(false),
+            disk_unknown: Mutex::default(),
         }
     }
 
-    /// The limits of the check in `flows`; the code's own when it is not there.
+    /// The limits of the check in `flows`, or why there are none.
     fn policy(flows: &Loaded) -> Policy {
-        let ceilings = |off: Off| Policy {
-            read: ReadParams::ceilings(),
-            judge: JudgeParams::ceilings(),
-            // With the flow off, the gate only waits: it stops nothing on its own.
-            stop_on_hold: None,
-            version: None,
-            off: Some(off),
-        };
         if let Some(broken) = flows.broken(CHECK_FLOW) {
-            return ceilings(Off::Broken(broken.reason.clone()));
+            return Policy::Off(Off::Broken(broken.reason.clone()));
         }
         let Some(flow) = flows.flow(CHECK_FLOW) else {
-            return ceilings(Off::Missing);
+            return Policy::Off(Off::Missing);
         };
         match (
             stage_params::<ReadParams>(&flow.stages, READ.id),
             stage_params::<JudgeParams>(&flow.stages, JUDGE.id),
         ) {
-            (Some(read), Some(judge)) => Policy {
+            (Some(read), Some(judge)) => Policy::Flow(FlowLimits {
                 read: read.clamped(),
                 judge: judge.clamped(),
                 stop_on_hold: StopFlow::of(flow)
                     .filter(|(_, ask)| ask.stop_on.iter().any(|t| t == trigger::HEAVY_HOLD))
                     .map(|(stop, _)| stop),
-                version: Some(flow.version.to_string()),
-                off: None,
-            },
-            _ => ceilings(Off::Broken("no load.read or load.judge step".into())),
+                version: flow.version.to_string(),
+            }),
+            _ => Policy::Off(Off::Broken("no load.read or load.judge step".into())),
         }
     }
 
@@ -1419,14 +1392,17 @@ impl Workflows {
             return Ok(HeavyPermit::free());
         }
         let policy = LoadGate::policy(&self.shared_flows());
-        let kind = policy.judge.kind_of(step.into());
-        match &policy.off {
-            None => gate.said_off.store(false, Ordering::SeqCst),
-            Some(_) if gate.said_off.swap(true, Ordering::SeqCst) => {}
-            Some(Off::Missing) => {
+        let kind = match &policy {
+            Policy::Flow(flow) => flow.judge.kind_of(step.into()),
+            Policy::Off(_) => step.into().without_flow(),
+        };
+        match &policy {
+            Policy::Flow(_) => gate.said_off.store(false, Ordering::SeqCst),
+            Policy::Off(_) if gate.said_off.swap(true, Ordering::SeqCst) => {}
+            Policy::Off(Off::Missing) => {
                 self.say_flow_unavailable(CHECK_FLOW, None, HEAVY_STEP, UNAVAILABLE)?;
             }
-            Some(Off::Broken(reason)) => self.tx(|tx| {
+            Policy::Off(Off::Broken(reason)) => self.tx(|tx| {
                 ev(
                     DISABLED_EVENT,
                     json!({
@@ -1459,10 +1435,17 @@ impl Workflows {
             run,
             project: project.as_deref(),
             kind,
-            version: policy.version.as_deref(),
+            version: match &policy {
+                Policy::Flow(flow) => Some(flow.version.as_str()),
+                Policy::Off(_) => None,
+            },
+        };
+        let volumes: &[VolumeRole] = match &policy {
+            Policy::Flow(flow) => &flow.read.volumes,
+            Policy::Off(_) => &FLOOR_VOLUMES,
         };
         let mut paths = Vec::new();
-        for role in &policy.read.volumes {
+        for role in volumes {
             match (role, project.as_deref()) {
                 (VolumeRole::TammaHome, _) => paths.push((*role, Some(self.cfg.dir.clone()))),
                 (VolumeRole::Project, Some(p)) => match self.hygiene_folder(p) {
@@ -1485,12 +1468,13 @@ impl Workflows {
             self.gate_event(&asking, "lookup_failed", &Judged::default(), 0);
         }
         let key: GateKey = (paths, GATE_TOP);
-        let limits = policy.judge;
         let started = self.clock_ms();
         // Without a loaded check the gate holds nothing: only the code's disk floor applies.
-        if policy.off.is_some() {
-            return self.disk_floor_only(&gate, &asking, &key.0, started);
-        }
+        let flow = match &policy {
+            Policy::Flow(flow) => flow,
+            Policy::Off(_) => return self.disk_floor_only(&gate, &asking, &key.0, started),
+        };
+        let limits = flow.judge;
         let full = started.saturating_add(ms(limits.queue_wait_ms));
         let recheck = ms(limits.recheck_ms);
         let cancelled = || run.is_some_and(|r| !self.run_is_live(r).unwrap_or(true));
@@ -1552,7 +1536,7 @@ impl Workflows {
                 None => {
                     drop(state);
                     // The read waits no longer than the queue does, and at least its floor.
-                    let until = now.saturating_add(ms(policy.read.read_timeout_ms)).min(
+                    let until = now.saturating_add(ms(flow.read.read_timeout_ms)).min(
                         deadline
                             .unwrap_or(full)
                             .max(now.saturating_add(ms(CEILINGS.min_read_timeout_ms))),
@@ -1629,7 +1613,7 @@ impl Workflows {
             if held.is_none() {
                 drop(state);
                 self.gate_event(&asking, "held", &judged, now - started);
-                if let (Some(flow), Some(p)) = (&policy.stop_on_hold, asking.project) {
+                if let (Some(flow), Some(p)) = (&flow.stop_on_hold, asking.project) {
                     self.stop_leftovers_on_hold(&asking, flow, p, &judged, now - started);
                 }
                 held = Some(judged);
@@ -1694,6 +1678,22 @@ impl Workflows {
             &closed,
         );
         let floor = CEILINGS.min_free_disk_mb.saturating_mul(1024 * 1024);
+        // A volume the floor cannot read lets the step go, never silently.
+        for (role, free) in &reading.volumes {
+            let first = {
+                let mut said = crate::service::lock(&gate.disk_unknown);
+                match free {
+                    Ok(_) => {
+                        said.remove(role);
+                        None
+                    }
+                    Err(why) => said.insert(*role).then_some(*why),
+                }
+            };
+            if let Some(why) = first {
+                self.say_disk_unknown(asking, *role, why);
+            }
+        }
         if reading
             .volumes
             .iter()
@@ -1715,6 +1715,36 @@ impl Workflows {
             ));
         }
         Ok(HeavyPermit::free())
+    }
+
+    /// [`DISK_UNKNOWN_EVENT`]: the volume's role and why, never its path.
+    fn say_disk_unknown(&self, asking: &Asking<'_>, role: VolumeRole, why: Unreadable) {
+        let sent = self.tx(|tx| {
+            let mut e = ev(
+                DISK_UNKNOWN_EVENT,
+                json!({
+                    "flowId": CHECK_FLOW,
+                    "projectId": asking.project,
+                    "workflowId": asking.run,
+                    "step": asking.kind,
+                    "volume": role,
+                    "reason": why,
+                }),
+            );
+            if let Some(p) = asking.project {
+                e = e.tag("projectId", p);
+            }
+            if let Some(r) = asking.run {
+                e = e.tag("workflowId", r);
+            }
+            e.emit(tx)
+        });
+        if let Err(e) = sent {
+            tracing::warn!(
+                code = e.stable_code().unwrap_or("internal"),
+                "unreadable disk not recorded"
+            );
+        }
     }
 
     /// A step that leaves the queue without a place: says so, and fails the step.
