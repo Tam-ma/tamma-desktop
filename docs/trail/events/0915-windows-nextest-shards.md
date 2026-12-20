@@ -63,4 +63,9 @@ a shard has moved past 60% of its limit. If one has, add a shard (the matrix is 
 place the count is set) or fix the slowest tests.
 
 ## Open
+No one has measured a build with a cold cache. Warm builds take 18–26 min, which is at most 43%
+of the build job's limit. The build job and the doc-test job share one rust-cache key
+(`shared-key: rust-workspace-windows`), and only the build job saves it. Changing to that
+key makes the next run's build start cold once.
+
 The 15 slowest Windows tests are listed in #915's description. None of them is fixed here.

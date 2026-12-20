@@ -15,6 +15,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # The one cargo-nextest version: the Windows build job archives with it and the shards run
+  # the archive with it.
+  NEXTEST_VERSION: 0.9.154
+
 jobs:
   # On PRs, decides which heavy jobs run. Pushes to main skip the filter and run
   # everything. Gated jobs are skipped (reported as passing), never removed, so
@@ -518,7 +523,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # One cache for this job and the doc tests (rust-workspace-windows-doc): a second
+      # multi-GB Windows cache would crowd the repository's 10 GB cache limit.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-workspace-windows
       # Every target that does not build on Windows, in one pass.
       - name: Build all tests
         run: cargo check --locked --workspace --all-targets --keep-going
@@ -529,12 +538,12 @@ jobs:
         continue-on-error: true
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest@0.9.154
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
       - name: Install cargo-nextest (second try)
         if: steps.nextest.outcome == 'failure'
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest@0.9.154
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
       # A test build leaves the uniffi cdylib only in target/debug/deps; building the library
       # puts it at target/debug, where the archive (.config/nextest.toml) picks it up for
       # tamma-saqr-ffi's bindings tests.
@@ -572,7 +581,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # The build job's cache, read only: the doc job finishes first, and a cache it saved
+      # under the shared key would hold only doc-test builds and keep the build job's from
+      # being saved.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-workspace-windows
+          save-if: false
       - name: Doc tests
         run: cargo test --locked --workspace --doc
 
@@ -615,12 +630,12 @@ jobs:
         continue-on-error: true
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest@0.9.154
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
       - name: Install cargo-nextest (second try)
         if: steps.nextest.outcome == 'failure'
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest@0.9.154
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
       - uses: actions/download-artifact@v4
         with:
           name: nextest-archive-windows
