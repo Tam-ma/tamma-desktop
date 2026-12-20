@@ -444,7 +444,7 @@ impl Workflows {
             let Some(project) = chat_project(tx)?.filter(|_| !said) else {
                 return Ok(false);
             };
-            let text = "I couldn't download Tamma's flows yet, so anything that needs one can't start. Check your internet connection; I'll keep trying.";
+            let text = "I couldn't download Tamma's flows yet, so anything that needs one can't start. I'll keep trying. If this computer is offline, connect it to the internet once.";
             let orc_id = ensure_orc(tx, &project, &now)?;
             let id = record_message(
                 tx,

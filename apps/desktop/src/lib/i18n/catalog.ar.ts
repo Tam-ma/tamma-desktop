@@ -577,7 +577,7 @@ export const ar: Record<MessageKey, string> = {
   "providerHealth.reason.restrictions_unenforced": "لا يفرض قيود الخطوات",
   "providerHealth.openUsage": "الاستخدام والحدود",
   "providerHealth.openSettings": "إعدادات المزوّدين",
-  "flows.missing": "لم أتمكن بعد من تنزيل تعريفات سير العمل في Tamma، لذلك لا يمكن بدء أي شيء يحتاج إليها. تحقق من اتصالك بالإنترنت، وسأواصل المحاولة.",
+  "flows.missing": "لم أتمكن بعد من تنزيل تعريفات سير العمل في Tamma، لذلك لا يمكن بدء أي شيء يحتاج إليها. سأواصل المحاولة. إذا كان هذا الجهاز غير متصل بالإنترنت، فصِله به مرة واحدة.",
   "providerHealth.chat.outUntil": "نفد {account} حتى {time}",
   "providerHealth.chat.out": "نفد استخدام {account}",
   "providerHealth.chat.sign_in": "يحتاج {account} إلى تسجيل الدخول",

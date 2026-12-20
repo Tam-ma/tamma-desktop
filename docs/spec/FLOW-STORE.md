@@ -54,6 +54,10 @@ older one, and logged once. If none is left, the flow is off.
 A version that is not here yet, or whose bytes are not the ones the index lists, is not passed
 over: its flow waits for the next download, and the other flows are not affected.
 
+File hashes are checked when the set is loaded: at start and on every check. Runs start from that
+verified copy in memory, so a file changed on disk is found at the next load or check, not when a
+run starts, and never reaches a run.
+
 A run keeps its steps, and the version and sha256 it started with. A version that lists flows in
 `requires.flows` does not load yet, because no action starts one.
 
