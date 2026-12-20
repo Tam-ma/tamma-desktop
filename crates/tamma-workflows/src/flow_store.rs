@@ -467,7 +467,7 @@ impl Notice {
     fn text(self) -> &'static str {
         match self {
             Notice::Missing => "I couldn't download Tamma's flows yet, so anything that needs one can't start. I'll keep trying. If this computer is offline, connect it to the internet once.",
-            Notice::Unusable => "Tamma's flows are here, but this version of Tamma can't use them, so anything that needs one can't start. Update Tamma to use them.",
+            Notice::Unusable => "I downloaded Tamma's flows, but this version of Tamma can't use them, so anything that needs one can't start. Please update Tamma.",
         }
     }
 }
@@ -488,21 +488,21 @@ impl Chosen {
 }
 
 impl Workflows {
-    /// Tells the person `notice` once, in the chat they last wrote in. Returns whether it was
-    /// said now: not when it was before, also before a restart, nor while nobody has chatted
-    /// (the next check tries again).
+    /// Tells the person `notice`, in the chat they last wrote in, once until
+    /// [`Self::flows_usable`]. Returns whether it was said now: not when it was before, also
+    /// before a restart, nor while nobody has chatted (the next check tries again).
     pub fn say_flows(&self, notice: Notice) -> Result<bool, WorkflowError> {
         let (kind, text) = (notice.kind(), notice.text());
         let now = self.now();
         self.tx(|tx| {
-            let said: bool = tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM orc_messages WHERE kind = ?1)",
-                [kind],
-                |r| r.get(0),
-            )?;
+            let said = crate::db::meta(tx, kind)?.is_some();
             let Some(project) = chat_project(tx)?.filter(|_| !said) else {
                 return Ok(false);
             };
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+                [kind, &now],
+            )?;
             let orc_id = ensure_orc(tx, &project, &now)?;
             let id = record_message(
                 tx,
@@ -526,6 +526,16 @@ impl Workflows {
             .tag("orcId", &orc_id)
             .emit(tx)?;
             Ok(true)
+        })
+    }
+
+    /// A flow can run: what was said of there being none is over, so a later notice is told
+    /// again.
+    pub fn flows_usable(&self) -> Result<(), WorkflowError> {
+        self.tx(|tx| {
+            let both = [Notice::Missing.kind(), Notice::Unusable.kind()];
+            tx.execute("DELETE FROM meta WHERE key IN (?1, ?2)", both)?;
+            Ok(())
         })
     }
 }

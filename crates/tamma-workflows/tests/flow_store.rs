@@ -833,7 +833,7 @@ fn a_start_says_why_there_is_no_flow_and_a_run_keeps_its_version_and_hash() {
 }
 
 #[test]
-fn each_notice_is_said_once_in_the_chat_the_person_uses() {
+fn each_notice_is_said_once_until_a_flow_can_run_again() {
     let h = Harness::new();
     let wf = h.open();
     let both = [Notice::Missing, Notice::Unusable];
@@ -858,14 +858,24 @@ fn each_notice_is_said_once_in_the_chat_the_person_uses() {
     for notice in both {
         assert!(!again.say_flows(notice).unwrap(), "also after a restart");
     }
+    // A flow ran in between, also when that was before a restart: each is told again, once.
+    again.flows_usable().unwrap();
+    drop(again);
+    let later = h.open();
+    for notice in both {
+        assert!(later.say_flows(notice).unwrap());
+        assert!(!later.say_flows(notice).unwrap());
+    }
     let said = h.events_of("ORC.MESSAGE.APPENDED");
     for (kind, part) in [
         ("flows.missing", "I couldn't download"),
-        ("flows.unusable", "Update Tamma"),
+        ("flows.unusable", "Please update Tamma."),
     ] {
         let said: Vec<_> = said.iter().filter(|m| m["kind"] == kind).collect();
-        assert_eq!(said.len(), 1, "{kind}");
-        assert_eq!(said[0]["projectId"], "proj");
-        assert!(said[0]["text"].as_str().unwrap().contains(part), "{kind}");
+        assert_eq!(said.len(), 2, "{kind}");
+        for message in said {
+            assert_eq!(message["projectId"], "proj");
+            assert!(message["text"].as_str().unwrap().contains(part), "{kind}");
+        }
     }
 }

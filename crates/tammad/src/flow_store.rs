@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tamma_workflows::flow_store::{
-    built_in_keys, Chosen, FlowStore, Notice, Refused, TrustedKey, CHANNELS,
+    built_in_keys, Chosen, FlowStore, Refused, TrustedKey, CHANNELS,
 };
 use tamma_workflows::flow_tooling::{MAX_INDEX_BYTES, MAX_VERSION_BYTES};
 use tamma_workflows::Workflows;
@@ -314,9 +314,7 @@ impl Flows {
             let mut chosen = self.publish().await;
             let next = chosen.wanted.iter().position(|w| !tried.contains(w));
             let Some(next) = next else {
-                if let Some(notice) = chosen.notice() {
-                    self.say(notice).await;
-                }
+                self.tell(&chosen).await;
                 if good {
                     self.prune(chosen).await;
                 }
@@ -397,10 +395,17 @@ impl Flows {
         }
     }
 
-    async fn say(&self, notice: Notice) {
-        let workflows = self.workflows.clone();
-        if let Err(e) = blocking(move || workflows.say_flows(notice)).await {
-            tracing::warn!(error = %e, "the person was not told that no flow can run");
+    /// Tells the person why no flow can run, once until one can.
+    async fn tell(&self, chosen: &Chosen) {
+        let (workflows, notice) = (self.workflows.clone(), chosen.notice());
+        let usable = !chosen.loaded.flows.is_empty();
+        let told = blocking(move || match notice {
+            Some(notice) => workflows.say_flows(notice).map(drop),
+            None if usable => workflows.flows_usable(),
+            None => Ok(()),
+        });
+        if let Err(e) = told.await {
+            tracing::warn!(error = %e, "whether the flows can run was not told");
         }
     }
 

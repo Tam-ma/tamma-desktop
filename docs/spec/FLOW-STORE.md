@@ -82,7 +82,8 @@ A run keeps its steps, and the version and sha256 it started with. A version tha
 | `flow_unavailable` | The store has no such flow |
 
 A failed check goes to the log only. With no flow to run at all, the Orchestrator also says why,
-once each, in the chat the person last used:
+in the chat the person last used. Each message is said once, also across restarts, until a check
+finds a flow that can run; after that it is said again when it is true again:
 
 | Message | When |
 |---|---|

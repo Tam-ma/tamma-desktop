@@ -546,9 +546,25 @@ async fn a_person_with_no_flows_is_told_why_and_only_then() {
     server.put("index.json", 500, None, b"");
     assert!(!flows.check().await);
     assert_eq!(told(), ["flows.unusable"]);
+    // A store with no flows does not end it; a flow that can run does, and it is told anew.
+    for (seq, versions, engine, count) in [
+        (3, &[][..], ">=1", 1),
+        (4, &["1.0.0"][..], ">=2", 1),
+        (5, &["1.0.0"][..], ">=1", 1),
+        (6, &["1.0.0"][..], ">=2", 2),
+    ] {
+        let (index, _) = p.publish_for(seq, versions, engine);
+        server.put("index.json", 200, None, &index);
+        assert!(flows.check().await, "{seq}");
+        assert_eq!(told(), vec!["flows.unusable"; count], "{seq}");
+    }
     let flows = open("empty").await.unwrap();
+    server.put("index.json", 500, None, b"");
     assert!(!flows.check().await);
-    assert_eq!(told(), ["flows.unusable", "flows.missing"]);
+    assert_eq!(
+        told(),
+        ["flows.unusable", "flows.unusable", "flows.missing"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

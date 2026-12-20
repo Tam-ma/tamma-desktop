@@ -537,7 +537,7 @@ export const en = {
   "providerHealth.openUsage": "Usage & limits",
   "providerHealth.openSettings": "Provider settings",
   "flows.missing": "I couldn't download Tamma's flows yet, so anything that needs one can't start. I'll keep trying. If this computer is offline, connect it to the internet once.",
-  "flows.unusable": "Tamma's flows are here, but this version of Tamma can't use them, so anything that needs one can't start. Update Tamma to use them.",
+  "flows.unusable": "I downloaded Tamma's flows, but this version of Tamma can't use them, so anything that needs one can't start. Please update Tamma.",
   "providerHealth.chat.outUntil": "{account} is out until {time}",
   "providerHealth.chat.out": "{account} is out of usage",
   "providerHealth.chat.sign_in": "{account} needs sign-in",
