@@ -260,13 +260,16 @@ impl Fx {
 }
 
 /// The made-up worktree flow, with `child_repos` set to `value` (`project`: a child may work
-/// in another repository the project recorded).
+/// in another repository the project recorded), reading a checkout's setup command from the
+/// repository the work is in.
 pub fn flow_with_child_repos(value: &str) -> tamma_workflows::worktree_flow::Plan {
     let mut flow: Value = serde_json::from_str(include_str!(
         "../../../tamma-workflows/tests/fixtures/sample-flows/sample.worktrees.make/1.0.0.json"
     ))
     .unwrap();
     flow["stages"][0]["params"]["child_repos"] = json!(value);
+    // A child in another repository runs that repository's setup.
+    flow["stages"][2]["params"]["setup_from"] = json!("repository");
     tamma_workflows::worktree_flow::Plan::from_definition(
         "sample.worktrees.make",
         &flow.to_string(),

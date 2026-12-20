@@ -138,6 +138,21 @@ fn still_there(path: &str, root: &Path) -> bool {
     live_path(path, root).is_some()
 }
 
+/// The project folder and its repository list as stored, read without touching the disk.
+pub(crate) fn listed(
+    db: &rusqlite::Connection,
+    project_id: &str,
+) -> Result<(Option<String>, Vec<ProjectRepo>)> {
+    let root = db
+        .query_row(
+            "SELECT path FROM projects WHERE id = ?1",
+            [project_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok((root, load(db, project_id)?))
+}
+
 /// `path` canonicalized again, while it is still a Git checkout inside `root`.
 pub(crate) fn live_path(path: &str, root: &Path) -> Option<PathBuf> {
     canonicalize(path)
@@ -159,15 +174,6 @@ pub(crate) fn live_repos(
         .filter_map(|r| live_path(&r.path, &root).map(|p| (r.repo_id, p)))
         .collect();
     Ok((root, live))
-}
-
-/// Where the project's active repositories are now (none for a project with no list).
-pub(crate) fn live_folders(db: &rusqlite::Connection, project_id: &str) -> Result<Vec<PathBuf>> {
-    if load(db, project_id)?.is_empty() {
-        return Ok(Vec::new());
-    }
-    let (_, live) = live_repos(db, project_id)?;
-    Ok(live.into_iter().map(|(_, folder)| folder).collect())
 }
 
 /// The stored folder of the project's active repository `repo_id`, and the project folder it

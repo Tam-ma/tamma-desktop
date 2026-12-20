@@ -306,10 +306,12 @@ Cross-project delivery needs both the cross-project setting and the governance d
 
 ### Which setting wins
 
-For these two settings, the first of these that applies decides:
+For these two settings, the first of these that applies decides. This order is a ruling of the project's supervisor:
 
 1. **What you chose for this one project on this computer.** It is a deliberate choice about that project, so it wins even when a repository or the switch in Settings says otherwise. Set it with `config.set_local`, giving the project's folder as `repo_path` and `"scope": "runtime"`. Tamma keeps it outside the repository. Settings has no control for it.
-2. **A `false` in any of the project's repositories,** the project folder included. It is read from that repository's `.tamma/local.toml`. It counts even when the agent works in another repository of the project. A repository that says nothing doesn't block. A `.tamma/local.toml` that can't be read counts as `false` too, because it may hold one; the refusal names the file so you can fix it. So does a repository the agent works in that is gone.
+2. **A `false` in any of the project's repositories,** the project folder included. It is read from that repository's `.tamma/local.toml`. It counts even when the agent works in another repository of the project. A repository that says nothing doesn't block. A `.tamma/local.toml` that can't be read counts as `false` too, because it may hold one; the refusal names the file so you can fix it. That includes a `.tamma` folder or file that is a link, a folder where the file should be, a `.tamma` folder Tamma can't open, a file Tamma's settings loader warns about, and an `agents` or `agents.messaging` that isn't a table (such as `agents = false`). A missing file says nothing. A repository the agent works in that is gone counts as `false` too.
+
+The only repositories consulted are those of the sender's own project: a cross-project message is not checked against the receiving project's repositories.
 3. **The switch in Settings → Agents,** which applies to every project on this computer.
 4. **The project folder's `true`,** then the default. A `true` in `.tamma/local.toml` is never your choice in the sense of step 1: an agent can write that file.
 

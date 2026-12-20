@@ -56,6 +56,9 @@ pub const FAULT_POINTS: &[&str] = &[
     // Between the worktree flow's check of a recorded repository and the checkout made from
     // it (a callback point: see [`Faults::on`]).
     "checkout.after_recheck",
+    // After agent messaging is worked out for a thread and before the transaction that relies
+    // on it (a callback point: see [`Faults::on`]).
+    "messaging.after_read",
 ];
 
 /// A callback run when its fault point is passed.
@@ -625,6 +628,7 @@ mod fault_points {
             "checkout.before",
             "checkout.after_recheck",
             "drive.before_turn",
+            "messaging.after_read",
         ] {
             assert!(
                 found.iter().any(|f| f == point),

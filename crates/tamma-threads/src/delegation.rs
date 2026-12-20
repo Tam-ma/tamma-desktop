@@ -1018,12 +1018,9 @@ impl Threads {
                 made.map(|record| (record, None))
             }
             (Some(plan), Ok((source, recorded_under))) => {
-                // The setup command comes from the repository checked out: another repository
-                // of the project, or the project folder's config whatever the base checkout.
-                let setup_root = match recorded_under {
-                    Some(_) => source.clone(),
-                    None => row.repo_path.clone().unwrap_or_else(|| source.clone()),
-                };
+                // Where the setup command is read from is the flow's (`setup_from`): the
+                // project folder is the one the parent works in.
+                let setup_root = row.repo_path.clone().unwrap_or_else(|| source.clone());
                 let checkout = tamma_workflows::worktree_flow::Checkout {
                     trigger: tamma_workflows::worktree_flow::THREAD_CHECKOUT,
                     owner: &row.thread_id,

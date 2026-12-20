@@ -10,11 +10,18 @@
 //! * `worktree.reuse` adopts the checkout already registered for the same work;
 //! * `worktree.create` makes one: from `base_ref` when the caller names none, from the fetched
 //!   remote as the caller's setting says (`start_from_origin`), with its setup command read
-//!   from the project folder or from the checkout it starts from (`setup_from`).
+//!   from the project folder, the repository the work is in, or the checkout it starts from
+//!   (`setup_from`).
 //!
 //! The app ships no definition and nothing uses the flow yet: a host that hands threads no plan
-//! (`ThreadsConfig::worktree_flow`) keeps the checkout code it has. A repository folder read from the project's list is never trusted
-//! as stored: it is canonicalized again and must still be inside the project folder, at use.
+//! (`ThreadsConfig::worktree_flow`) keeps the checkout code it has. A repository folder read
+//! from the project's list is never trusted as stored: it is canonicalized again and must still
+//! be inside the project folder, at use.
+//!
+//! Two things stay in code as safety floors, whatever a flow says: a checkout's branch is
+//! `tamma/…` with a `-g<generation>` suffix for a run's later generations (cleanup recognises
+//! Tamma's own branches by them), and its folder is `<repository id prefix>/<work id>`, so no
+//! name a person or an agent chose becomes part of a path.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -70,10 +77,21 @@ pub enum StartFrom {
 #[serde(rename_all = "snake_case")]
 pub enum SetupFrom {
     /// The project folder the caller names, else the repository the checkout starts from.
+    /// Work in another repository of the project is refused: its setup is that repository's,
+    /// which a flow asks for with `repository`.
     ProjectFolder,
+    /// The repository the work is in: a repository read from the project's list, else the
+    /// project folder the caller names.
+    Repository,
     /// The checkout it starts from.
     Source,
 }
+
+/// Why work in another repository of the project is refused by a flow that reads the setup
+/// command from the project folder.
+const SETUP_FROM_PROJECT_FOLDER: &str = "the worktree flow reads the setup command from the \
+    project folder (setup_from: project_folder), but this work is in another repository of the \
+    project; a flow for such work says setup_from: repository";
 
 /// `worktree.create`'s parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +250,9 @@ impl Plan {
                 c.trigger
             )));
         }
+        if c.recorded_under.is_some() && self.create.setup_from == SetupFrom::ProjectFolder {
+            return Err(GitError::Conflict(SETUP_FROM_PROJECT_FOLDER.into()));
+        }
         let source = match c.recorded_under {
             Some(root) => recheck(c.source, root)?,
             None => c.source.to_owned(),
@@ -261,8 +282,13 @@ impl Plan {
                     StartFrom::Never => false,
                 },
         };
+        // `check` refused work in another repository under `project_folder`.
         let setup_root = match (c.revision, self.create.setup_from) {
             (None, SetupFrom::ProjectFolder) => c.project_folder,
+            (None, SetupFrom::Repository) => match c.recorded_under {
+                Some(_) => Some(checked.source.as_path()),
+                None => c.project_folder,
+            },
             _ => None,
         };
         let record = ws.create_with(

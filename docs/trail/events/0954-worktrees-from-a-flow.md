@@ -68,6 +68,23 @@ both. `messaging_off` reads each repository's own setting and answers with the r
 refusal names the repository. Only what Tamma keeps for the project counts as the person's
 choice: `.tamma/local.toml` sits in the repository, where an agent can write it.
 
+The review of ebf1e65a3 found the "no" could still slip through: a `.tamma/local.toml` that is
+a link, a folder, inside a `.tamma` that cannot be opened, or that says `agents = false`, was
+read as "says nothing", because the settings loader only warns about those or skips them. The
+messaging check now reads the file itself and counts anything it cannot read as settings as a
+no; only a missing file says nothing. It also reads the files before the transaction and
+checks inside it that the repository list and the settings it read are unchanged, refusing the
+message if they moved.
+
+A repository a thread works in that was taken off the list, or whose folder went away, made
+`begin_attempt` return an error before anything was written, so the thread hung with its
+message queued. It now fails the thread with the reason, like a blocked resume.
+
+`setup_from: project_folder` silently meant the other repository's folder for a child working
+there. Now it refuses such a child, and a flow says `setup_from: repository` for it. The
+branch name prefix, generation suffix and folder layout stay in code as safety floors; the
+checkout mode moves to the flow in #954b (#995).
+
 On Windows no checkout inside the folder could be made at all. The pinned Git got its
 directories as `\\?\C:\...` (what `std::fs::canonicalize` gives), and Git joins names to them with
 `/`, which is no separator in such a path, so it could not read `HEAD`. Paths handed to Git are in
