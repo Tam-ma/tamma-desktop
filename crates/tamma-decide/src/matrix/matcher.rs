@@ -173,7 +173,40 @@ struct PathEvalState {
     total_tree_walk_entries: usize,
     /// When the walks of this classification must stop, together: set by the first walk to
     /// `ctx.walk_budget` from then.
-    walk_deadline: Option<std::time::Instant>,
+    walk_deadline: Option<WalkDeadline>,
+}
+
+/// When a classification's walks must stop, together ([`MatchContext::walk_deadline_from_now`]).
+#[derive(Debug, Clone)]
+struct WalkDeadline {
+    at: std::time::Instant,
+    /// Test fixtures only ([`MatchContext::with_walk_deadline_after_checks`]): how many more
+    /// checks pass before the deadline does, whatever the clock says. Not in shipped builds.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    checks_left: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl WalkDeadline {
+    /// A deadline at `at`, read from the clock.
+    fn at(at: std::time::Instant) -> Self {
+        Self {
+            at,
+            #[cfg(any(test, feature = "test-fixtures"))]
+            checks_left: None,
+        }
+    }
+
+    /// Whether the deadline has passed. In a shipped build, exactly `now >= at`.
+    fn passed(&self) -> bool {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        if let Some(left) = &self.checks_left {
+            use std::sync::atomic::Ordering::SeqCst;
+            return left
+                .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                .is_err();
+        }
+        std::time::Instant::now() >= self.at
+    }
 }
 
 impl PathEvalState {
@@ -320,6 +353,10 @@ pub struct MatchContext {
     /// Test builds only: a shipped build always uses `MAX_WALK_DURATION`.
     #[cfg(any(test, feature = "test-fixtures"))]
     walk_budget: std::time::Duration,
+    /// Test fixtures only: the walk deadline passes after this many checks of it
+    /// ([`Self::with_walk_deadline_after_checks`]).
+    #[cfg(any(test, feature = "test-fixtures"))]
+    walk_deadline_checks: Option<usize>,
     /// Optional tighter walk cap for latency-bounded paths (e.g. held tool-call rules gate).
     /// Can only shorten the walk budget; never exceeds `MAX_WALK_DURATION`.
     walk_cap: Option<std::time::Duration>,
@@ -403,6 +440,8 @@ impl Default for MatchContext {
             tree_walk_entry_cap: MAX_TREE_WALK_ENTRIES,
             #[cfg(any(test, feature = "test-fixtures"))]
             walk_budget: MAX_WALK_DURATION,
+            #[cfg(any(test, feature = "test-fixtures"))]
+            walk_deadline_checks: None,
             walk_cap: None,
             out_of_time: Arc::new(std::sync::OnceLock::new()),
         }
@@ -484,6 +523,16 @@ impl MatchContext {
         self
     }
 
+    /// Tests that reach a check's time-out inside its loop: each classification's walk
+    /// deadline passes after `checks` checks of it, whatever the clock says, so a test picks
+    /// which check stops. Not in shipped builds (the `test-fixtures` feature).
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[doc(hidden)]
+    pub fn with_walk_deadline_after_checks(mut self, checks: usize) -> Self {
+        self.walk_deadline_checks = Some(checks);
+        self
+    }
+
     /// Tightens the recursive walk deadline for latency-bounded paths (e.g. the 100 ms
     /// held-call rules gate). Can only shorten the budget; never exceeds `MAX_WALK_DURATION`.
     pub fn with_walk_cap(mut self, cap: std::time::Duration) -> Self {
@@ -493,23 +542,29 @@ impl MatchContext {
 
     /// The deadline for walks that start now.
     #[cfg(any(test, feature = "test-fixtures"))]
-    fn walk_deadline_from_now(&self) -> std::time::Instant {
+    fn walk_deadline_from_now(&self) -> WalkDeadline {
         let now = std::time::Instant::now();
         let budget = match self.walk_cap {
             Some(cap) => self.walk_budget.min(cap),
             None => self.walk_budget,
         };
-        now.checked_add(budget)
-            .unwrap_or_else(|| now + MAX_WALK_DURATION)
+        WalkDeadline {
+            at: now
+                .checked_add(budget)
+                .unwrap_or_else(|| now + MAX_WALK_DURATION),
+            checks_left: self
+                .walk_deadline_checks
+                .map(|n| Arc::new(std::sync::atomic::AtomicUsize::new(n))),
+        }
     }
 
     /// The deadline for walks that start now.
     #[cfg(not(any(test, feature = "test-fixtures")))]
-    fn walk_deadline_from_now(&self) -> std::time::Instant {
+    fn walk_deadline_from_now(&self) -> WalkDeadline {
         let budget = self
             .walk_cap
             .map_or(MAX_WALK_DURATION, |cap| cap.min(MAX_WALK_DURATION));
-        std::time::Instant::now() + budget
+        WalkDeadline::at(std::time::Instant::now() + budget)
     }
 
     /// Returns a fresh working clone with canonicalized existing roots and a clean per-call cache/budget.
@@ -562,8 +617,8 @@ impl MatchContext {
     /// Whether `deadline` has passed, recording `check` as stopped by it when it has. Call it
     /// only where the check stops because the deadline passed.
     #[must_use]
-    fn note_if_past(&self, deadline: std::time::Instant, check: OutOfTime) -> bool {
-        let past = std::time::Instant::now() >= deadline;
+    fn note_if_past(&self, deadline: &WalkDeadline, check: OutOfTime) -> bool {
+        let past = deadline.passed();
         if past {
             self.note_out_of_time(check);
         }
@@ -12258,8 +12313,9 @@ fn walk_for_escaping_symlinks(
     };
 
     let walk_deadline = ctx.eval_state.lock().ok().map(|mut s| {
-        *s.walk_deadline
+        s.walk_deadline
             .get_or_insert_with(|| ctx.walk_deadline_from_now())
+            .clone()
     });
 
     let mut seen_roots: BTreeSet<PathBuf> = BTreeSet::new();
@@ -12325,7 +12381,7 @@ fn walk_for_escaping_symlinks(
                     // and no escape found yet (that one stands whatever the clock says).
                     let timed_out = !over_count
                         && (visited_entries & 255) == 0
-                        && walk_deadline.is_some_and(|d| std::time::Instant::now() >= d);
+                        && walk_deadline.as_ref().is_some_and(WalkDeadline::passed);
                     if timed_out && root_outcome == SymlinkWalkOutcome::Clean {
                         ctx.note_out_of_time(OutOfTime::LinkWalk);
                     }
@@ -12632,14 +12688,15 @@ fn walk_single_root_for_sensitive_files(
         .lock()
         .ok()
         .map(|mut s| {
-            let deadline = *s
+            let deadline = s
                 .walk_deadline
-                .get_or_insert_with(|| ctx.walk_deadline_from_now());
+                .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone();
             (s.total_tree_walk_entries, deadline)
         })
         .unwrap_or_else(|| (0, ctx.walk_deadline_from_now()));
 
-    if prior_entries >= entry_cap || ctx.note_if_past(walk_deadline, OutOfTime::FolderWalk) {
+    if prior_entries >= entry_cap || ctx.note_if_past(&walk_deadline, OutOfTime::FolderWalk) {
         if let Ok(mut s) = ctx.eval_state.lock() {
             s.tree_walk_cache.insert(
                 (root_key, follow_links, skip_dotfiles),
@@ -12667,7 +12724,7 @@ fn walk_single_root_for_sensitive_files(
             // Time is noted only when it alone stops the walk, not past the entry cap.
             let timed_out = !over_count
                 && (local_entries & 63) == 0
-                && ctx.note_if_past(walk_deadline, OutOfTime::FolderWalk);
+                && ctx.note_if_past(&walk_deadline, OutOfTime::FolderWalk);
             if over_count || timed_out {
                 outcome = TreeWalkOutcome::OverBudget;
                 break 'bfs;
@@ -17611,12 +17668,13 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
         .lock()
         .ok()
         .map(|mut s| {
-            *s.walk_deadline
+            s.walk_deadline
                 .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone()
         })
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
-    if ctx.note_if_past(walk_deadline, OutOfTime::GitRefsRead) {
+    if ctx.note_if_past(&walk_deadline, OutOfTime::GitRefsRead) {
         if let Ok(mut s) = ctx.eval_state.lock() {
             s.git_packed_refs_cache
                 .insert(repo.common_dir.clone(), None);
@@ -17635,7 +17693,7 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
                 let mut refs = HashSet::new();
                 for (line_idx, line) in content.lines().enumerate() {
                     if (line_idx & 1023) == 0
-                        && ctx.note_if_past(walk_deadline, OutOfTime::GitRefsRead)
+                        && ctx.note_if_past(&walk_deadline, OutOfTime::GitRefsRead)
                     {
                         return None;
                     }
@@ -17681,7 +17739,7 @@ fn parse_git_config_into(
     remotes: &mut BTreeMap<String, (Vec<String>, Vec<String>)>,
     instead_of: &mut Vec<(String, String)>,
     push_instead_of: &mut Vec<(String, String)>,
-    walk_deadline: std::time::Instant,
+    walk_deadline: &WalkDeadline,
 ) -> GitConfigRead {
     const MAX_GIT_CONFIG_LINE_BYTES: usize = 64 * 1024;
 
@@ -17694,7 +17752,7 @@ fn parse_git_config_into(
     if path == Path::new("/dev/null") {
         return GitConfigRead::Clean;
     }
-    if std::time::Instant::now() >= walk_deadline {
+    if walk_deadline.passed() {
         return GitConfigRead::TimedOut;
     }
     let meta = match super::host_disk::metadata(path) {
@@ -17728,7 +17786,7 @@ fn parse_git_config_into(
     let mut pending = String::new();
     let mut continuing = false;
     for (phys_idx, phys) in content.lines().enumerate() {
-        if (phys_idx & 1023) == 0 && std::time::Instant::now() >= walk_deadline {
+        if (phys_idx & 1023) == 0 && walk_deadline.passed() {
             return GitConfigRead::TimedOut;
         }
         if !continuing {
@@ -17768,7 +17826,7 @@ fn parse_git_config_into(
 
     let mut section = Section::None;
     for (line_idx, line) in logical_lines.iter().enumerate() {
-        if (line_idx & 1023) == 0 && std::time::Instant::now() >= walk_deadline {
+        if (line_idx & 1023) == 0 && walk_deadline.passed() {
             return GitConfigRead::TimedOut;
         }
         let mut rem = line.trim();
@@ -17949,8 +18007,9 @@ fn load_global_git_url_rules(
         .lock()
         .ok()
         .map(|mut s| {
-            *s.walk_deadline
+            s.walk_deadline
                 .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone()
         })
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
@@ -18033,7 +18092,7 @@ fn load_global_git_url_rules(
                 &mut dummy_remotes,
                 &mut rules.instead_of,
                 &mut rules.push_instead_of,
-                walk_deadline,
+                &walk_deadline,
             )
             .failed_closed_in(ctx)
             {
@@ -18120,8 +18179,9 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
         .lock()
         .ok()
         .map(|mut s| {
-            *s.walk_deadline
+            s.walk_deadline
                 .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone()
         })
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
@@ -18133,7 +18193,7 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
         &mut cfg.remotes,
         &mut cfg.instead_of,
         &mut cfg.push_instead_of,
-        walk_deadline,
+        &walk_deadline,
     )
     .failed_closed_in(ctx)
     {
@@ -18148,7 +18208,7 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
             &mut cfg.remotes,
             &mut cfg.instead_of,
             &mut cfg.push_instead_of,
-            walk_deadline,
+            &walk_deadline,
         )
         .failed_closed_in(ctx)
     {
@@ -18215,7 +18275,7 @@ fn evaluate_configured_remote_url_risk(
         .eval_state
         .lock()
         .ok()
-        .and_then(|s| s.walk_deadline)
+        .and_then(|s| s.walk_deadline.clone())
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
     let mut worst = if cfg.failed_closed || global_rules.failed_closed {
@@ -18262,7 +18322,7 @@ fn evaluate_configured_remote_url_risk(
         }
     } else {
         for (idx, (urls, pushurls)) in cfg.remotes.values().enumerate() {
-            if (idx & 255) == 0 && ctx.note_if_past(walk_deadline, OutOfTime::GitConfigRead) {
+            if (idx & 255) == 0 && ctx.note_if_past(&walk_deadline, OutOfTime::GitConfigRead) {
                 return worse_remote_url_risk(worst, RemoteUrlRisk::InsideProjectOrLocal);
             }
             for u in urls {
@@ -18368,11 +18428,12 @@ fn repo_index_check_sensitive(repo: &GitRepoInfo, ctx: &MatchContext) -> IndexCh
         .lock()
         .ok()
         .map(|mut s| {
-            *s.walk_deadline
+            s.walk_deadline
                 .get_or_insert_with(|| ctx.walk_deadline_from_now())
+                .clone()
         })
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
-    let outcome = scan_git_index_for_sensitive_paths(&repo.git_dir.join("index"), walk_deadline);
+    let outcome = scan_git_index_for_sensitive_paths(&repo.git_dir.join("index"), &walk_deadline);
     if outcome == IndexCheckOutcome::TimedOut {
         ctx.note_out_of_time(OutOfTime::GitIndexCheck);
     }
@@ -18385,12 +18446,12 @@ fn repo_index_check_sensitive(repo: &GitRepoInfo, ctx: &MatchContext) -> IndexCh
 
 fn scan_git_index_for_sensitive_paths(
     index_path: &Path,
-    walk_deadline: std::time::Instant,
+    walk_deadline: &WalkDeadline,
 ) -> IndexCheckOutcome {
     const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
     const MAX_INDEX_ENTRIES: u32 = 200_000;
 
-    if std::time::Instant::now() >= walk_deadline {
+    if walk_deadline.passed() {
         return IndexCheckOutcome::TimedOut;
     }
 
@@ -18423,7 +18484,7 @@ fn scan_git_index_for_sensitive_paths(
     let mut prev_path: Vec<u8> = Vec::new();
 
     for entry_idx in 0..count {
-        if (entry_idx & 255) == 0 && std::time::Instant::now() >= walk_deadline {
+        if (entry_idx & 255) == 0 && walk_deadline.passed() {
             return IndexCheckOutcome::TimedOut;
         }
         let Some(fixed_end) = offset.checked_add(62) else {
@@ -18530,8 +18591,8 @@ fn scan_git_index_for_sensitive_paths(
     }
     let ext_limit = data.len() - 20;
     while offset < ext_limit {
-        if std::time::Instant::now() >= walk_deadline {
-            return IndexCheckOutcome::MayContainSensitive;
+        if walk_deadline.passed() {
+            return IndexCheckOutcome::TimedOut;
         }
         let Some(hdr_end) = offset.checked_add(8) else {
             return IndexCheckOutcome::MayContainSensitive;
@@ -23215,6 +23276,221 @@ mod out_of_time_tests {
         let ctx = late(&root);
         let repo = resolve_git_repo_for_dir(&root, &ctx).unwrap();
         assert!(load_repo_git_config_remotes(&repo, &ctx).failed_closed);
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitConfigRead));
+    }
+
+    // Inside each check's loop: a deadline that passes after a set number of checks of it
+    // (`with_walk_deadline_after_checks`) picks which check stops, whatever the clock says.
+
+    /// A deadline that passes after `checks` checks of it.
+    fn after_checks(checks: usize) -> WalkDeadline {
+        WalkDeadline {
+            at: std::time::Instant::now() + std::time::Duration::from_secs(3600),
+            checks_left: Some(Arc::new(std::sync::atomic::AtomicUsize::new(checks))),
+        }
+    }
+
+    /// A run's context whose walk deadline passes after `checks` checks of it.
+    fn tripping_after(root: &Path, checks: usize) -> MatchContext {
+        MatchContext::for_run(root)
+            .with_cwd(root)
+            .with_walk_deadline_after_checks(checks)
+            .prepare_for_classification()
+    }
+
+    /// How many checks of its walk deadline `ctx`'s classification made, of `given` (fewer
+    /// than `given`).
+    fn checks_made(ctx: &MatchContext, given: usize) -> usize {
+        let state = ctx.eval_state.lock().unwrap();
+        let left = state
+            .walk_deadline
+            .as_ref()
+            .unwrap()
+            .checks_left
+            .as_ref()
+            .unwrap();
+        given - left.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_deadline_without_a_count_reads_the_clock() {
+        assert!(!WalkDeadline::at(
+            std::time::Instant::now() + std::time::Duration::from_secs(3600)
+        )
+        .passed());
+        assert!(WalkDeadline::at(std::time::Instant::now()).passed());
+        let counted = after_checks(2);
+        assert!(!counted.passed() && !counted.passed());
+        assert!(counted.passed() && counted.passed());
+    }
+
+    #[test]
+    fn the_index_scan_says_time_ran_out_inside_its_entry_and_extension_loops() {
+        let (_tmp, root) = repo();
+        // `write-tree` adds the TREE extension after the entries.
+        git(&root, &["write-tree"]);
+        let index = root.join(".git/index");
+        // Checks: on entry, at entry 0, then once per extension.
+        assert_eq!(
+            scan_git_index_for_sensitive_paths(&index, &after_checks(100)),
+            IndexCheckOutcome::Clean
+        );
+        assert_eq!(
+            scan_git_index_for_sensitive_paths(&index, &after_checks(1)),
+            IndexCheckOutcome::TimedOut
+        );
+        assert_eq!(
+            scan_git_index_for_sensitive_paths(&index, &after_checks(2)),
+            IndexCheckOutcome::TimedOut
+        );
+    }
+
+    #[test]
+    fn the_config_read_says_time_ran_out_inside_its_line_loops() {
+        let (_tmp, root) = repo();
+        let config = root.join(".git/config");
+        let read = |checks: usize| {
+            parse_git_config_into(
+                &config,
+                true,
+                true,
+                &mut BTreeMap::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &after_checks(checks),
+            )
+        };
+        // Checks: on entry, at physical line 0, at logical line 0.
+        assert_eq!(read(100), GitConfigRead::Clean);
+        assert_eq!(read(1), GitConfigRead::TimedOut, "the physical-line loop");
+        assert_eq!(read(2), GitConfigRead::TimedOut, "the logical-line loop");
+    }
+
+    #[test]
+    fn the_refs_read_says_time_ran_out_inside_its_line_loop() {
+        let (_tmp, root) = repo();
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        );
+        git(&root, &["pack-refs", "--all"]);
+        let ctx = tripping_after(&root, 1000);
+        let repo = resolve_git_repo_for_dir(&root, &ctx).unwrap();
+        assert!(load_repo_packed_refs(&repo, &ctx).is_some_and(|refs| !refs.is_empty()));
+        assert_eq!(checks_made(&ctx, 1000), 2, "on entry and at line 0");
+
+        let ctx = tripping_after(&root, 1);
+        let repo = resolve_git_repo_for_dir(&root, &ctx).unwrap();
+        assert!(load_repo_packed_refs(&repo, &ctx).is_none());
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitRefsRead));
+    }
+
+    #[test]
+    fn the_folder_walk_says_time_ran_out_inside_its_loop_and_not_at_its_entry_cap() {
+        let (_tmp, root) = repo();
+        let dir = root.join("many");
+        std::fs::create_dir(&dir).unwrap();
+        // The walk looks at the clock every 64 entries.
+        for i in 0..70 {
+            std::fs::write(dir.join(format!("f{i}")), "").unwrap();
+        }
+        let walk = |ctx: &MatchContext| {
+            walk_single_root_for_sensitive_files(
+                crate::matrix::shipped_matrix(),
+                ctx,
+                &dir,
+                dir.clone(),
+                false,
+                false,
+                &ShippedLevels,
+            )
+        };
+        let ctx = tripping_after(&root, 1000);
+        assert_eq!(walk(&ctx), TreeWalkOutcome::Clean);
+        assert_eq!(checks_made(&ctx, 1000), 2, "on entry and at entry 64");
+
+        let ctx = tripping_after(&root, 1);
+        assert_eq!(walk(&ctx), TreeWalkOutcome::OverBudget);
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::FolderWalk));
+
+        // Stopped by the entry cap at entry 64, where the deadline would pass too: the cap is
+        // why, not time.
+        let ctx = MatchContext::for_run(&root)
+            .with_cwd(&root)
+            .with_tree_walk_entry_cap(63)
+            .with_walk_deadline_after_checks(1)
+            .prepare_for_classification();
+        assert_eq!(walk(&ctx), TreeWalkOutcome::OverBudget);
+        assert_eq!(ctx.out_of_time(), None);
+    }
+
+    #[test]
+    fn the_link_walk_does_not_blame_time_once_it_found_an_escape() {
+        let (_tmp, root) = repo();
+        let outside = tempfile::tempdir().unwrap();
+        let dir = root.join("many");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        // The escape is in the first folder the walk reads; the walk looks at the clock every
+        // 256 entries, all of them in `sub`, read after it.
+        let link = dir.join("out");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(outside.path(), &link).unwrap();
+        for i in 0..300 {
+            std::fs::write(dir.join("sub").join(format!("f{i}")), "").unwrap();
+        }
+        let walk = |ctx: &MatchContext| {
+            walk_for_escaping_symlinks(
+                crate::matrix::shipped_matrix(),
+                ctx,
+                &[dir.to_string_lossy().into_owned()],
+                false,
+                &ShippedLevels,
+            )
+        };
+        let with_time = tripping_after(&root, usize::MAX);
+        let found = walk(&with_time).expect("the escape was not found");
+        assert!(
+            found.level > 1 && found.level < ALWAYS_HUMAN,
+            "the escape stops the walk at once ({}); this test needs one it walks on past",
+            found.level
+        );
+        assert_eq!(with_time.out_of_time(), None);
+
+        // The deadline passes at entry 256, after the escape: the escape is why, not time.
+        let late = tripping_after(&root, 0);
+        assert_eq!(walk(&late).map(|c| c.level), Some(found.level));
+        assert_eq!(late.out_of_time(), None);
+    }
+
+    #[test]
+    fn the_remote_check_says_time_ran_out_inside_its_remote_loop() {
+        let (_tmp, root) = repo();
+        git(
+            &root,
+            &["remote", "add", "origin", "https://example.invalid/sample"],
+        );
+        let risk = |ctx: &MatchContext| {
+            let repo = resolve_git_repo_for_dir(&root, ctx).unwrap();
+            evaluate_configured_remote_url_risk(&repo, None, false, &[], ctx)
+        };
+        let ctx = tripping_after(&root, 1000);
+        assert_eq!(risk(&ctx), RemoteUrlRisk::SafeNetwork);
+        assert_eq!(ctx.out_of_time(), None);
+        // The remote loop's check is the last one the call makes: stop only that one.
+        let made = checks_made(&ctx, 1000);
+        let ctx = tripping_after(&root, made - 1);
+        assert_eq!(risk(&ctx), RemoteUrlRisk::InsideProjectOrLocal);
         assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitConfigRead));
     }
 
