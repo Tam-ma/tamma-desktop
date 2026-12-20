@@ -61,6 +61,8 @@ pub const NOT_RECORDED_EVENT: &str = "PROJECT.PROCESS.NOT_RECORDED";
 pub const STOPPED_EVENT: &str = "PROJECT.PROCESS.STOPPED";
 /// Recorded by `processes.report`: what the run did, in counts.
 pub const REPORT_EVENT: &str = "PROJECT.PROCESSES.STOPPED";
+/// A record whose process stayed unverifiable past the flow's age, closed unsignalled.
+pub const AGED_OUT_EVENT: &str = "PROJECT.PROCESS.AGED_OUT";
 /// The trigger a run's end starts the flow with.
 pub const RUN_ENDED: &str = "run-ended";
 
@@ -74,6 +76,8 @@ pub struct Ceilings {
     pub total_stop_ms: u64,
     /// How many times one step lists again for records a run that ended meanwhile left open.
     pub passes: u32,
+    /// The longest a record may stay open while its process cannot be verified.
+    pub unverifiable_max_age_ms: u64,
 }
 
 pub const CEILINGS: Ceilings = Ceilings {
@@ -82,10 +86,15 @@ pub const CEILINGS: Ceilings = Ceilings {
     kill_confirm_ms: 5_000,
     total_stop_ms: 40_000,
     passes: 3,
+    unverifiable_max_age_ms: 7 * 24 * 3_600_000,
 };
 
 /// The shortest wait between asking a process to end and ending it: a flow cannot skip it.
 pub const MIN_GRACE_MS: u64 = 100;
+
+/// The youngest an unverifiable record may be closed at: a read the OS fails once never
+/// drops a record.
+pub const MIN_UNVERIFIABLE_AGE_MS: u64 = 3_600_000;
 
 /// `processes.list`'s parameters. Only records whose run has ended are listed: a live run
 /// keeps its own.
@@ -115,6 +124,9 @@ pub struct StopParams {
     pub kill_after_grace: bool,
     /// How long to wait for the kill to show.
     pub kill_confirm_ms: u64,
+    /// A record whose process this step cannot verify (the OS cannot say whether it is still
+    /// the one Tamma started) is closed, unsignalled, once it is this old.
+    pub unverifiable_max_age_ms: u64,
 }
 
 impl StopParams {
@@ -122,6 +134,9 @@ impl StopParams {
         Self {
             grace_ms: self.grace_ms.clamp(MIN_GRACE_MS, CEILINGS.grace_ms),
             kill_confirm_ms: self.kill_confirm_ms.min(CEILINGS.kill_confirm_ms),
+            unverifiable_max_age_ms: self
+                .unverifiable_max_age_ms
+                .clamp(MIN_UNVERIFIABLE_AGE_MS, CEILINGS.unverifiable_max_age_ms),
             ..*self
         }
     }
@@ -1035,6 +1050,7 @@ impl Workflows {
                 "grace_ms": ask.grace_ms,
                 "kill_after_grace": ask.kill_after_grace,
                 "kill_confirm_ms": ask.kill_confirm_ms,
+                "unverifiable_max_age_ms": ask.unverifiable_max_age_ms,
             },
         })))
     }
@@ -1125,7 +1141,10 @@ impl Workflows {
                 Check::Signal(_) => (row, signalled.next().unwrap_or(Stopped::StillRunning)),
             })
             .collect();
-        let now = self.now();
+        let now_ms = self.now_ms();
+        let now = crate::service::rfc3339_ms(now_ms);
+        let max_age = i64::try_from(ask.unverifiable_max_age_ms).unwrap_or(i64::MAX);
+        let recorded_by = crate::service::rfc3339_ms(now_ms.saturating_sub(max_age));
         self.tx(|tx| {
             for (row, how) in &outcomes {
                 if let Some(end) = how.end() {
@@ -1141,6 +1160,23 @@ impl Workflows {
                     .tag("projectId", &wf.project_id)
                     .tag("workflowId", &wf.workflow_id)
                     .emit(tx)?;
+                // Unverifiable for longer than the flow allows: the record is closed, the
+                // process left as it is. Timestamps are UTC RFC 3339, so text order is time
+                // order.
+                if *how == Stopped::Unverifiable
+                    && tx.execute(
+                        "UPDATE recorded_processes SET ended_at = ?2, end_reason = 'aged_out'
+                         WHERE id = ?1 AND ended_at IS NULL AND recorded_at <= ?3",
+                        params![row.id, now, recorded_by],
+                    )? == 1
+                {
+                    let mut p = payload(row);
+                    p["maxAgeMs"] = json!(ask.unverifiable_max_age_ms);
+                    ev(AGED_OUT_EVENT, p)
+                        .tag("projectId", &wf.project_id)
+                        .tag("workflowId", &wf.workflow_id)
+                        .emit(tx)?;
+                }
             }
             Ok(())
         })?;
@@ -1361,6 +1397,7 @@ mod tests {
         grace_ms: 5_000,
         kill_after_grace: true,
         kill_confirm_ms: 2_000,
+        unverifiable_max_age_ms: 86_400_000,
     };
 
     fn row(pid: u32, start: u64, group: bool) -> RecordedRow {
@@ -1598,6 +1635,7 @@ mod tests {
                 grace_ms: 600,
                 kill_after_grace: true,
                 kill_confirm_ms: 5_000,
+                ..ASK
             },
             &mut budget,
             &mut |_| true,
@@ -1630,6 +1668,7 @@ mod tests {
                 grace_ms: 30_000,
                 kill_after_grace: true,
                 kill_confirm_ms: 5_000,
+                ..ASK
             },
             &mut StopBudget::new(1_000),
             &mut |_| panic!("no kill is intended"),
@@ -1705,13 +1744,25 @@ mod tests {
             grace_ms: u64::MAX,
             kill_after_grace: true,
             kill_confirm_ms: u64::MAX,
+            unverifiable_max_age_ms: u64::MAX,
         }
         .clamped();
         assert_eq!(ask.grace_ms, CEILINGS.grace_ms);
         assert_eq!(ask.kill_confirm_ms, CEILINGS.kill_confirm_ms);
+        assert_eq!(
+            ask.unverifiable_max_age_ms,
+            CEILINGS.unverifiable_max_age_ms
+        );
         // No grace at all is not a stop that asks first: the floor holds.
         let ask = StopParams { grace_ms: 0, ..ASK }.clamped();
         assert_eq!(ask.grace_ms, MIN_GRACE_MS);
+        // A record is never dropped on one failed read.
+        let ask = StopParams {
+            unverifiable_max_age_ms: 0,
+            ..ASK
+        }
+        .clamped();
+        assert_eq!(ask.unverifiable_max_age_ms, MIN_UNVERIFIABLE_AGE_MS);
         let list = ListParams {
             kinds: vec![ProcessKind::Preview],
             max_processes: u32::MAX,

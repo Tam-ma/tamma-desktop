@@ -14,8 +14,9 @@ use common::Harness;
 use serde_json::{json, Value};
 use tamma_core::long_lived::{recording, started, RecordSink, Recorded, Spawned};
 use tamma_workflows::processes::{
-    ProcessControl, ProcessKind, ProcessOwner, Seen, Signal, Target, CLOSED_EVENT,
-    NOT_RECORDED_EVENT, RECORDED_EVENT, REPORT_EVENT, STOPPED_EVENT, STOPPING_EVENT, STOP_FLOW,
+    ProcessControl, ProcessKind, ProcessOwner, Seen, Signal, Target, AGED_OUT_EVENT, CEILINGS,
+    CLOSED_EVENT, NOT_RECORDED_EVENT, RECORDED_EVENT, REPORT_EVENT, STOPPED_EVENT, STOPPING_EVENT,
+    STOP_FLOW,
 };
 use tamma_workflows::shared_flows::load;
 use tamma_workflows::Workflows;
@@ -376,6 +377,7 @@ fn a_flow_asking_for_more_than_the_ceilings_gets_the_ceilings() {
     def["stages"][0]["params"]["max_processes"] = json!(100_000);
     def["stages"][1]["params"]["grace_ms"] = json!(3_600_000);
     def["stages"][1]["params"]["kill_confirm_ms"] = json!(3_600_000);
+    def["stages"][1]["params"]["unverifiable_max_age_ms"] = json!(u64::MAX);
     let run = run_with(&wf, &def);
     let outputs = &run["outputs"];
     assert_eq!(
@@ -384,6 +386,10 @@ fn a_flow_asking_for_more_than_the_ceilings_gets_the_ceilings() {
     );
     assert_eq!(outputs["stop"]["applied"]["grace_ms"], 30_000);
     assert_eq!(outputs["stop"]["applied"]["kill_confirm_ms"], 5_000);
+    assert_eq!(
+        outputs["stop"]["applied"]["unverifiable_max_age_ms"],
+        CEILINGS.unverifiable_max_age_ms
+    );
 }
 
 #[test]
@@ -627,4 +633,49 @@ mod os {
         assert!(OsProcesses.wait_gone(child.id(), start, Duration::from_secs(30)));
         child.wait().unwrap();
     }
+}
+
+/// A record whose process the OS cannot verify stays open (nothing is signalled on a guess)
+/// until it is as old as the flow allows; then it is closed, unsignalled, and that is said.
+#[test]
+fn an_unverifiable_record_is_closed_unsignalled_once_it_is_the_flows_age() {
+    for (age, def) in [
+        (86_400_000, shipped()),
+        (7_200_000, {
+            let mut def = shipped();
+            def["stages"][1]["params"]["unverifiable_max_age_ms"] = json!(7_200_000);
+            def
+        }),
+    ] {
+        let h = Harness::new();
+        let wf = open(&h);
+        let os = Os::with(&[(4242, Seen::Alive(111))]);
+        wf.set_process_control(os.clone());
+        let id = left_behind(&h, &wf, "proj", 4242);
+        os.seen.lock().unwrap().insert(4242, Seen::Unknown);
+
+        h.clock.advance(age - 1);
+        run_with(&wf, &def);
+        assert_eq!(row_end(&h, id), None, "{age}");
+        assert!(h.events_of(AGED_OUT_EVENT).is_empty(), "{age}");
+
+        h.clock.advance(1);
+        run_with(&wf, &def);
+        assert_eq!(row_end(&h, id).as_deref(), Some("aged_out"), "{age}");
+        let aged = h.events_of(AGED_OUT_EVENT);
+        assert_eq!(aged.len(), 1, "{age}");
+        assert_eq!(aged[0]["recordId"], id);
+        assert_eq!(aged[0]["maxAgeMs"], age);
+        assert_eq!(aged[0]["flowId"], STOP_FLOW);
+        assert!(os.sent().is_empty(), "{age}");
+    }
+}
+
+/// The stop flow is written for this engine.
+#[test]
+fn the_stop_flow_requires_this_engine() {
+    assert_eq!(
+        shipped()["requires"]["engine"],
+        format!(">={}", tamma_workflows::shared_flows::ENGINE_API_VERSION)
+    );
 }

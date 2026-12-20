@@ -33,7 +33,8 @@
       "params": {
         "grace_ms": 5000,
         "kill_after_grace": true,
-        "kill_confirm_ms": 2000
+        "kill_confirm_ms": 2000,
+        "unverifiable_max_age_ms": 86400000
       }
     },
     {
