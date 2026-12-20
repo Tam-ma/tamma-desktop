@@ -98,8 +98,10 @@ still fails closed, and the hook check then keeps its old text test.
   (`${NAME}value`) never reached the npm check, because the normalizer had already replaced it.
 - `includeIf "gitdir:"` matches the git dir as `--git-dir`/`GIT_DIR` wrote it, then resolved.
   The written path is part of the repo's identity for the caches, as the common dir is.
-- The push-side raises (outside remote, and offline) were deleted, closing #940: every raw
-  push is 101 before them, so they could only change the action id.
+- Round 7 deleted the push-side raises (outside remote, and offline) as unobservable: every raw
+  push is 101 as shipped. Round 8 put them back as one floor. An account may lower
+  `git.push.shell` (it isn't locked), and then only the floor keeps an outside push at 101.
+  "Unobservable" has to hold under every resolver, not only the shipped levels.
 
 ## Open
 - #933: the hook check says "no hook" when the command's folder is unknown or has no repo.
@@ -111,6 +113,17 @@ still fails closed, and the hook check then keeps its old text test.
   `$PWD` spells it too; the folder walk keeps only the resolved git dir.
 - The host environment still reaches `GIT_DIR`/`GIT_COMMON_DIR` after `env -i`, `env -u` or
   `unset`: #934 reads the context's environment instead.
+- `env A+=b` and `sudo A+=b` set a variable named `A+` there, but Tamma reads them as an
+  append to `A`. That can only raise a score (the value is unread), so it stays.
+- Round 8 lessons:
+  - A context with no folder (`cwd` unset) runs at the run root. A chain that ends at
+    `ctx.cwd` falls through to whatever overrode it (here the work tree). End each folder
+    chain at the run root, and test the no-`cd` form, not only `cd`/`-C`.
+  - Read a gitfile as strictly as git. A looser read follows files git refuses; a refused
+    gitfile leaves the repo unknown, so the remote check fails closed. The folder walk stays
+    loose: made strict, it would climb past a broken `.git` file into a repo git never uses.
+  - A value Tamma can't read is unknown in every check that reads it: `npm_config_location=$X`
+    may be `global`, as `npm_config_global=$X` may be on.
 - Includes set through `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS` still fail closed.
 - `hasconfig:remote.*.url:` fails closed; following it needs every config's remotes first.
 - #923 merges this in and raises the fail-closed score to 101.

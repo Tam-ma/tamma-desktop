@@ -1175,3 +1175,79 @@ fn include_if_gitdir_matches_a_git_dir_as_written() {
         }
     }
 }
+
+/// A context that names no folder (`cwd` unset) runs git at the run root. There too a work tree
+/// doesn't move where git finds the repo, and a relative `GIT_DIR` is placed from the run root,
+/// not from the work tree. The run's `origin` is a folder outside, so each fetch is a write
+/// outside; read from the work tree's own repo (network `origin`) it would not be.
+#[test]
+fn a_work_tree_with_no_folder_keeps_the_run_repo() {
+    let f = Fixture::new("work-tree-no-cwd");
+    let remote = f.outside.join("up");
+    std::fs::create_dir_all(&remote).unwrap();
+    git(
+        &f.repo,
+        &["remote", "set-url", "origin", remote.to_str().unwrap()],
+    );
+    repo_with_origin(&f.repo.join("vendor/lib"), "https://example.com/lib.git");
+    let mut c = f.ctx();
+    c.cwd = None;
+    for cmd in [
+        "git --work-tree=vendor/lib fetch origin",
+        "git --work-tree vendor/lib fetch origin",
+        "git -c core.worktree=vendor/lib fetch origin",
+        "GIT_DIR=.git git --work-tree=vendor/lib fetch origin",
+    ] {
+        let (id, lv) = level(&c, cmd);
+        assert!(lv >= 101, "`{cmd}`: got {id} ({lv})");
+    }
+}
+
+/// A `--git-dir`/`GIT_DIR` naming a file git refuses as a gitfile (`read_gitfile_gently`: over
+/// its size limit, not starting `gitdir: `, more than one path, or a path that is no folder)
+/// leaves the repo, and so the remotes, unknown: the fetch fails closed. Control: a well-formed
+/// gitfile to a repo with a network `origin` stays below 101.
+#[test]
+fn a_named_gitfile_git_refuses_fails_closed() {
+    let f = Fixture::new("bad-gitfile");
+    let scratch = f.home.parent().unwrap().join("scratch");
+    let own = scratch.join("own");
+    let real = scratch.join("real");
+    repo_with_origin(&own, "https://example.com/own.git");
+    repo_with_origin(&real, "https://example.com/real.git");
+    std::fs::write(real.join("f"), "x").unwrap();
+    let target = "../../../real/.git";
+    let gitfiles = [
+        ("ok", format!("gitdir: {target}\n")),
+        ("no-space", format!("gitdir:{target}\n")),
+        ("two-lines", format!("gitdir: {target}\nmore\n")),
+        ("line-before", format!("x\ngitdir: {target}\n")),
+        (
+            "too-large",
+            format!("gitdir: {target}{}", "\n".repeat(5000)),
+        ),
+        ("missing", "gitdir: ../../../nope/.git\n".to_owned()),
+        ("a-file", "gitdir: ../../../real/f\n".to_owned()),
+    ];
+    for (name, body) in &gitfiles {
+        let d = own.join("vendor").join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(".git"), body).unwrap();
+    }
+    let c = f.ctx().with_scratch_root(&scratch);
+    let o = own.display();
+    let (id, lv) = level(
+        &c,
+        &format!("cd '{o}' && git --git-dir=vendor/ok/.git fetch origin"),
+    );
+    assert!(lv < 101, "control: a well-formed gitfile: {id} ({lv})");
+    for (name, _) in gitfiles.iter().skip(1) {
+        for cmd in [
+            format!("cd '{o}' && git --git-dir=vendor/{name}/.git fetch origin"),
+            format!("cd '{o}' && GIT_DIR=vendor/{name}/.git git fetch origin"),
+        ] {
+            let (id, lv) = level(&c, &cmd);
+            assert!(lv >= 101, "`{cmd}`: got {id} ({lv})");
+        }
+    }
+}

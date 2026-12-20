@@ -676,6 +676,7 @@ fn a_missing_cli_installs_into_the_run_folder_never_globally() {
         "npm_config_location+=bal npm i wrangler",
         "export npm_config_location+=global && npm i wrangler",
         "export npm_config_location+=bal && npm i wrangler",
+        "npm_config_location=\"$LOC\" npm i wrangler",
     ] {
         let cls = bash(&run, &ctx, global);
         assert_eq!(

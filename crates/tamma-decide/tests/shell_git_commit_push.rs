@@ -359,3 +359,63 @@ fn the_default_branch_escalation_still_holds_under_a_lowered_shell_push() {
         ("git.push.default", 97)
     );
 }
+
+/// An account may lower `git.push.shell`, but not the floor under a push that writes outside the
+/// project: a push to a configured remote that is a folder outside, or one whose remotes can't
+/// be known (set by an earlier part, a gitfile git refuses, or `GIT_DIR` from a sourced file in
+/// a folder with no repo), stays a write outside. Control: a push to a network remote takes
+/// the lowered level.
+#[test]
+fn a_lowered_shell_push_keeps_the_outside_floor() {
+    let run = run();
+    let wt = &run.worktree;
+    let outside = run._tmp.path().join("outside-remote");
+    let scratch = run._tmp.path().join("scratch");
+    let plain = scratch.join("plain");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&plain).unwrap();
+    for args in [
+        &["remote", "add", "origin", outside.to_str().unwrap()][..],
+        &["remote", "add", "net", "https://example.com/net.git"][..],
+    ] {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(wt)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+    }
+    std::fs::write(wt.join("bad.git"), "not a gitfile\n").unwrap();
+    let g = wt.join(".git");
+    std::fs::write(
+        wt.join("env.sh"),
+        format!("export GIT_DIR='{}'\n", g.display()),
+    )
+    .unwrap();
+    let c = ctx(&run).with_scratch_root(&scratch);
+    let level = |command: &str| {
+        let cls = classify_call_with_map(
+            shipped_matrix(),
+            &c,
+            &ToolCall::Bash {
+                command: command.into(),
+            },
+            CommandMap::builtin_ref(),
+            &LowShellPush,
+        );
+        (cls.action_id, cls.level)
+    };
+    let (id, lv) = level("git push net feature");
+    assert!(lv < 101, "control: a network remote: {id} ({lv})");
+    let p = plain.display();
+    for cmd in [
+        "git push origin feature".to_owned(),
+        "git -C app push origin feature".to_owned(),
+        "export GIT_DIR=x; git push net feature".to_owned(),
+        "git --git-dir=bad.git push net feature".to_owned(),
+        format!("source ./env.sh && cd '{p}' && git push origin feature"),
+    ] {
+        let (id, lv) = level(&cmd);
+        assert!(lv >= 101, "`{cmd}`: got {id} ({lv})");
+    }
+}

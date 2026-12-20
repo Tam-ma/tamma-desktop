@@ -10462,8 +10462,9 @@ struct PeeledGit {
     explicit_dir_in_read_root: bool,
     /// The git dir `--git-dir` names, placed, when it is not outside (the last one given).
     git_dir: Option<PathBuf>,
-    /// The folder git looks for the repo from: where `-C` leads, else where the command runs.
-    /// A work tree (`cwd_override`) doesn't move it.
+    /// The folder git looks for the repo from: where `-C` leads, else where the command runs
+    /// (the run root when the context names no folder). A work tree (`cwd_override`) doesn't
+    /// move it.
     discovery_dir: Option<PathBuf>,
     no_optional_locks: bool,
     inline_scripts: Vec<String>,
@@ -10880,7 +10881,9 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
     }
     PeeledGit {
         argv: out,
-        discovery_dir: chdir.or_else(|| ctx.cwd.clone()),
+        discovery_dir: chdir
+            .or_else(|| ctx.cwd.clone())
+            .or_else(|| ctx.run_root.clone()),
         cwd_override,
         git_dir_outside,
         explicit_dir_outside,
@@ -15221,21 +15224,14 @@ fn classify_bash_segment_inner(
                 .skip(2)
                 .take_while(|a| a.as_str() != "--")
                 .any(|a| a == "--all");
-        // Offline the run's configured remotes are unknown: any may lead outside the project.
-        // So are they after an earlier part set `GIT_DIR` or `GIT_COMMON_DIR`.
-        if super::host_disk::offline() || eff_ctx.git_dirs_tainted {
+        let dirs = CommandGitDirs::of(peeled_git.as_ref(), &stripped.env_assignments, eff_ctx);
+        if git_remotes_unknown(&dirs, eff_ctx) {
             git_remote_disqualified = true;
             git_remote_outside_project = true;
         }
         if let Some(run_root) = eff_ctx.run_root.as_deref() {
             if super::host_disk::exists(run_root) {
-                // Raise only: with no repo of its own (`GIT_DIR` from a sourced file Tamma can't
-                // read), the run's remotes are still checked.
-                let dirs =
-                    CommandGitDirs::of(peeled_git.as_ref(), &stripped.env_assignments, eff_ctx);
-                if let Some(repo) = git_repo_for_command(eff_ctx, run_root, &dirs).or_else(|| {
-                    resolve_git_repo_for_dir(run_root, eff_ctx).map(|r| dirs.apply(r, eff_ctx))
-                }) {
+                if let Some(repo) = git_repo_for_remote_floor(eff_ctx, run_root, &dirs) {
                     let mut worst_risk = RemoteUrlRisk::SafeNetwork;
                     if remotes.is_empty() || has_all_flag {
                         worst_risk = evaluate_configured_remote_url_risk(
@@ -15644,6 +15640,39 @@ fn classify_bash_segment_inner(
     // Raise-only remote URL / local-path checks for `git push` (outside project -> 101).
     if cmd0 == "git" && argv.get(1).map(String::as_str) == Some("push") {
         let push = parse_git_push_args(argv);
+        // `git.push.shell` is 101 as shipped, but an account may lower it. A push whose remote
+        // leads outside the project, or whose remotes can't be known, stays a write outside
+        // whatever the push is set to: an override loosens the push, never this floor.
+        let dirs = CommandGitDirs::of(peeled_git.as_ref(), &stripped.env_assignments, eff_ctx);
+        let outside = git_remotes_unknown(&dirs, eff_ctx)
+            || eff_ctx
+                .run_root
+                .as_deref()
+                .filter(|r| super::host_disk::exists(r))
+                .and_then(|run_root| git_repo_for_remote_floor(eff_ctx, run_root, &dirs))
+                .is_some_and(|repo| {
+                    evaluate_configured_remote_url_risk(
+                        &repo,
+                        push.remote,
+                        true,
+                        &stripped.env_assignments,
+                        eff_ctx,
+                    ) == RemoteUrlRisk::OutsideProject
+                });
+        if outside {
+            if let Some(act) = matrix.action_by_id("fs.write.outside") {
+                consider(build_classification(
+                    matrix,
+                    act,
+                    resolver,
+                    MatchedBy::Rule,
+                    0,
+                    1,
+                    stripped.elevated,
+                    stripped.opaque,
+                ));
+            }
+        }
         for remote in [push.remote, push.repo_opt].into_iter().flatten() {
             let treat_as_local = !is_verified_configured_git_remote(remote, eff_ctx);
             if treat_as_local {
@@ -17211,13 +17240,12 @@ fn npm_env_value_off(v: &str) -> bool {
 }
 
 /// Whether an environment assignment makes npm install for the whole computer. A location
-/// Tamma can't read (an append, `npm_config_location+=bal`) may be `global`.
+/// Tamma can't read (`npm_config_location="$LOC"`, or an append, which reads as
+/// [`super::normalize::UNREAD_VALUE`]) may be `global`, as such a `npm_config_global` may be on.
 fn npm_env_global(key: &str, value: &str) -> bool {
     match key.to_ascii_lowercase().as_str() {
         "npm_config_global" => !npm_env_value_off(value),
-        "npm_config_location" => {
-            value.eq_ignore_ascii_case("global") || value.contains(super::normalize::UNREAD_VALUE)
-        }
+        "npm_config_location" => value.eq_ignore_ascii_case("global") || value.contains('$'),
         _ => false,
     }
 }
@@ -17310,6 +17338,25 @@ fn git_repo_for_command(
     Some(dirs.apply(repo, ctx))
 }
 
+/// Whether the remotes a git network command reads can't be known, so the remote check fails
+/// closed: offline (the run's configured remotes are not read), after an earlier part set
+/// `GIT_DIR` or `GIT_COMMON_DIR`, or when the git dir named is a gitfile git refuses.
+fn git_remotes_unknown(dirs: &CommandGitDirs, ctx: &MatchContext) -> bool {
+    super::host_disk::offline() || ctx.git_dirs_tainted || dirs.unusable
+}
+
+/// The repo whose remotes a check that only raises reads: the command's
+/// ([`git_repo_for_command`]), else the run's. With no repo of its own (`GIT_DIR` from a sourced
+/// file Tamma can't read) git may still use the run's.
+fn git_repo_for_remote_floor(
+    ctx: &MatchContext,
+    run_root: &Path,
+    dirs: &CommandGitDirs,
+) -> Option<GitRepoInfo> {
+    git_repo_for_command(ctx, run_root, dirs)
+        .or_else(|| resolve_git_repo_for_dir(run_root, ctx).map(|r| dirs.apply(r, ctx)))
+}
+
 /// What a command's line says about the repo git uses: the git dir it names (`--git-dir`, which
 /// git turns into `GIT_DIR`, so it wins; else `GIT_DIR`), and `GIT_COMMON_DIR`, which moves
 /// the common dir (and so the repo `config`) whichever way git found the git dir. Both are
@@ -17322,6 +17369,9 @@ struct CommandGitDirs {
     common_dir: Option<PathBuf>,
     /// Where git looks for the repo: [`PeeledGit::discovery_dir`]; else the command's folder.
     discovery_dir: Option<PathBuf>,
+    /// The git dir named is a file git refuses as a gitfile ([`named_gitfile_target`]): the
+    /// remotes git would read can't be known.
+    unusable: bool,
 }
 
 impl CommandGitDirs {
@@ -17336,12 +17386,17 @@ impl CommandGitDirs {
             let rp = resolve_logical_path_for_ctx(&raw, base, ctx);
             (!rp.unplaceable).then_some(rp.path)
         };
+        let git_dir = peeled
+            .and_then(|pg| pg.git_dir.clone())
+            .or_else(|| place("GIT_DIR"));
+        let unusable = git_dir.as_deref().is_some_and(|gd| {
+            super::host_disk::is_file(gd) && named_gitfile_target(gd, ctx).is_none()
+        });
         Self {
-            git_dir: peeled
-                .and_then(|pg| pg.git_dir.clone())
-                .or_else(|| place("GIT_DIR")),
+            git_dir,
             common_dir: place("GIT_COMMON_DIR"),
             discovery_dir,
+            unusable,
         }
     }
 
@@ -17369,7 +17424,7 @@ fn git_repo_at_git_dir(gd: &Path, ctx: &MatchContext) -> Option<GitRepoInfo> {
         (git_dir, written)
     } else {
         // git matches `includeIf "gitdir:"` against the folder a gitfile names, resolved.
-        (gitfile_target(gd, ctx)?, None)
+        (named_gitfile_target(gd, ctx)?, None)
     };
     Some(GitRepoInfo {
         common_dir: git_common_dir_of(&git_dir, ctx),
@@ -17378,8 +17433,44 @@ fn git_repo_at_git_dir(gd: &Path, ctx: &MatchContext) -> Option<GitRepoInfo> {
     })
 }
 
-/// The git dir a gitfile names (`gitdir: <path>`, a relative path read from the file's folder),
-/// resolved. `None` when it is no file, or names none.
+/// The most of a gitfile read. git refuses a larger one (`READ_GITFILE_ERR_TOO_LARGE` in
+/// setup.c, at `PATH_MAX * 4`, 4 KiB on macOS); a larger file is no repo here either.
+const MAX_GITFILE_BYTES: u64 = 4096;
+
+/// The git dir a gitfile named by `--git-dir` or `GIT_DIR` leads to, read as strictly as git
+/// reads it (`read_gitfile_gently`): at most [`MAX_GITFILE_BYTES`], starting `gitdir: `, the
+/// rest one path (trailing line ends dropped) naming a folder. `None` otherwise: git stops with
+/// "not a git repository", and the remote check fails closed ([`CommandGitDirs::unusable`]).
+fn named_gitfile_target(file: &Path, ctx: &MatchContext) -> Option<PathBuf> {
+    if super::host_disk::metadata(file).ok()?.len() > MAX_GITFILE_BYTES {
+        return None;
+    }
+    let content = super::host_disk::read_to_string(file).ok()?;
+    let raw = content
+        .strip_prefix("gitdir: ")?
+        .trim_end_matches(['\n', '\r']);
+    if raw.is_empty() || raw.contains(['\n', '\r']) {
+        return None;
+    }
+    let p = Path::new(raw);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        file.parent()?.join(p)
+    };
+    if !super::host_disk::is_dir(&joined) {
+        return None;
+    }
+    Some(
+        ctx.cached_canonicalize(&joined)
+            .unwrap_or_else(|| normalize_path(&joined)),
+    )
+}
+
+/// The git dir a `.git` file met on the folder walk names (`gitdir: <path>`, a relative path
+/// read from the file's folder), resolved. `None` when it can't be read or names none. Looser
+/// than git ([`named_gitfile_target`]): made strict, the walk would go on past a broken `.git`
+/// file to a repo above it, which git never uses.
 fn gitfile_target(file: &Path, ctx: &MatchContext) -> Option<PathBuf> {
     let content = super::host_disk::read_to_string(file).ok()?;
     let raw = content
