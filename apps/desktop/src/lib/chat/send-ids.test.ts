@@ -8,7 +8,7 @@ it("keeps one id for the same content until it is acknowledged, per slot", () =>
   expect(ids.idFor("blog", "hello")).not.toBe(first);
   expect(ids.idFor("shop", "hello!")).not.toBe(first);
   const second = ids.idFor("shop", "hello!");
-  ids.acknowledged("shop");
+  ids.forget("shop");
   expect(ids.idFor("shop", "hello!")).not.toBe(second);
 });
 
@@ -18,7 +18,7 @@ it("keeps an unacknowledged id across an app restart, and never the words", () =
   expect(JSON.stringify({ ...localStorage })).not.toContain("deploy");
   const restarted = new SendIds(localStorage);
   expect(restarted.idFor("shop", "deploy to production")).toBe(id);
-  restarted.acknowledged("shop");
+  restarted.forget("shop");
   expect(new SendIds(localStorage).idFor("shop", "deploy to production")).not.toBe(id);
 });
 

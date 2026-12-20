@@ -2254,22 +2254,36 @@ mod tests {
         let mut config = DaemonConfig::new(root);
         config.schedule_tick = None;
         let daemon = crate::start(config).await.unwrap();
+        // Only this test's own calls count: the daemon's startup recovery reads the queues too,
+        // on a thread of its own and at a moment of its own.
+        thread_local! {
+            static OURS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
         let tick = |state: Arc<ServerState>| async move {
-            tokio::task::spawn_blocking(move || limits_tick(&state))
-                .await
-                .unwrap()
+            tokio::task::spawn_blocking(move || {
+                OURS.set(true);
+                let ticked = limits_tick(&state);
+                OURS.set(false);
+                ticked
+            })
+            .await
+            .unwrap()
         };
         // The person's own waiting messages are not unprompted work: every tick looks at them.
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let workflows = daemon.state.workflows.clone().unwrap();
         let count = reads.clone();
         workflows.set_chat_queue_runner(Arc::new(move |_| {
-            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if OURS.get() {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
         }));
         let hello = serde_json::json!({"project_id": "proj", "text": "hello"});
+        OURS.set(true);
         workflows
             .orc_queue_enqueue(hello, "local:test", None, true)
             .unwrap();
+        OURS.set(false);
         let reads = || reads.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(reads(), 1);
         assert_eq!(tick(daemon.state.clone()).await, LimitsTick::ReadsOnly);

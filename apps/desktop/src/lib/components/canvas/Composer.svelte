@@ -246,6 +246,8 @@
   function onInput(value: string): void {
     if (!projectId) return;
     ui.setDraft(projectId, value);
+    // Emptied: what was sent from it unanswered is given up, and the same words later are new.
+    if (!value.trim()) sendIds.forget(projectId);
     menuDismissed = false;
     menuIndex = 0;
   }

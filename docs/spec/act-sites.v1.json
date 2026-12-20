@@ -8684,7 +8684,9 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "ORC.QUEUE.CHANGED"
+      ],
       "file": "crates/tamma-workflows/src/orc/queue.rs",
       "function": "unpause",
       "kind": "durable_state",

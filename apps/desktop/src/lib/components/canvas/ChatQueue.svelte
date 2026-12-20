@@ -114,11 +114,11 @@
   }
 
   function startEdit(item: QueuedMessage): void {
-    ui.queueEdits[projectId] = { queueId: item.queueId, original: item.text, text: item.text, files: item.attachments };
+    // What was on screen with the queue the person clicked in: the change answers nothing that
+    // came after, nor what came while they type.
+    const seen = daemon.queueSeen[projectId];
+    ui.queueEdits[projectId] = { queueId: item.queueId, original: item.text, text: item.text, files: item.attachments, ...(seen ? { seen } : {}) };
     error = null;
-    // What the person has seen as they begin: the change answers nothing that comes while they type.
-    const begun = ui.queueEdits[projectId];
-    daemon.loadQueue(projectId).then((seen) => { if (seen && begun) begun.seen = seen; }, () => {});
     void focusOn("[data-testid=chat-queue-edit-input]");
   }
 
@@ -157,6 +157,7 @@
   }
 
   function discardEdit(): void {
+    sendIds.forget(`${projectId}:edit`);
     typing = false;
     error = null;
     delete ui.queueEdits[projectId];

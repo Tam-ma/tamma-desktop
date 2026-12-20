@@ -1166,17 +1166,19 @@ export class DaemonStore {
   /** Projects whose queue is paused. */
   chatPauses = $state<Record<string, QueuePause>>({});
 
-  /**
-   * Reads `projectId`'s queue again (after a send, or an `ORC.QUEUE.CHANGED` event). Returns
-   * what the daemon says there is to see in the chat now, for an edit that begins.
-   */
-  async loadQueue(projectId: string): Promise<string | null> {
+  /** What there was to see in each project's chat when its queue was last read, for an edit that begins. */
+  queueSeen: Record<string, string> = {};
+
+  /** Reads `projectId`'s queue again (after a send, or an `ORC.QUEUE.CHANGED` event). */
+  async loadQueue(projectId: string): Promise<void> {
     const raw = obj(await this.call({ op: "orc_queue_list", project_id: projectId }));
     this.chatQueues[projectId] = parseQueue(raw);
     const failure = sOrNull(raw["paused"]);
     if (failure) this.chatPauses[projectId] = { failure, resumesItself: raw["resumes_itself"] === true };
     else delete this.chatPauses[projectId];
-    return sOrNull(raw["seen"]);
+    const seen = sOrNull(raw["seen"]);
+    if (seen) this.queueSeen[projectId] = seen;
+    else delete this.queueSeen[projectId];
   }
 
   /**
@@ -1212,8 +1214,8 @@ export class DaemonStore {
   }
 
   /**
-   * Changes a message still waiting; refused once Tamma has picked it up. `seen` is what
-   * {@link loadQueue} said when the person began to change it.
+   * Changes a message still waiting; refused once Tamma has picked it up. `seen` is
+   * {@link queueSeen} when the person began to change it.
    */
   async editQueued(projectId: string, queueId: string, text: string, seen?: string): Promise<void> {
     await this.call({ op: "orc_queue_edit", project_id: projectId, queue_id: queueId, text, ...(seen ? { seen } : {}) });

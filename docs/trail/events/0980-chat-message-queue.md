@@ -58,8 +58,20 @@ Nine of twelve UI and draft tests failed with main's `Composer.svelte` and `ui.s
   Otherwise Send clears the box and nothing is queued.
 - Store failure codes, not the daemon's English text: the Arabic window showed English, and a
   stopped reply read as a provider failure.
-- A reply that started a run and then failed must not start the same work again on Send again. The
-  queue keeps the run it started and refuses a second start while that run is open.
+- A reply that started a run and then failed must not start the same work again on Send again.
+  Finding that run from the turn's record leaves a gap: the run commits first, and a daemon that
+  dies before the record lets the same work start twice. The run carries the queued message's id
+  (`input.queued_message`), written in the start's own transaction, and so does a start card that
+  waits for the person. A card counts like an open run.
+- A pause lifted with no event leaves the app's banner up, and pressing Try now leaves no record.
+  Every change to the queue's state needs its event, the pause included.
+- A client-side retry id outlives the person's intent. A "yes" whose answer was lost must not make
+  the same "yes" months later count as already sent. Drop the id when the draft is emptied, and
+  let it expire after a few minutes.
+- A stamp of what the person saw must come from the screen they acted on. Reading it after the
+  click can include a question that arrived in between.
+- A test that counts calls to a shared hook races the daemon's startup recovery, which calls the
+  same hook on its own thread. Count only the calls made on the test's own threads.
 - The screenshots showed what tests did not: an English reason in the Arabic window, and a list of
   up to 50 messages with no height limit.
 - `chrome-headless-shell --screenshot --virtual-time-budget` can save a half-painted frame: no side

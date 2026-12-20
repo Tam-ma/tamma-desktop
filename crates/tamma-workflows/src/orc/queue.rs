@@ -127,7 +127,6 @@ CREATE TABLE IF NOT EXISTS chat_queue (
     state TEXT NOT NULL,
     turn_id TEXT,
     failure TEXT,
-    started_run TEXT,
     seen_seq INTEGER NOT NULL,
     seen_waits TEXT NOT NULL,
     created_at TEXT NOT NULL,
@@ -191,20 +190,36 @@ struct Picked {
     written: Written,
     /// The run an earlier reply to this message started, though it failed to finish.
     started_run: Option<String>,
+    /// An earlier reply to this message proposed work on a card that still waits.
+    proposed: bool,
 }
 
-/// The run a reply to the message of this `chat_queue` row started, while it is not over.
+/// The run a reply to the message of this `chat_queue` row started, while it is not over. The
+/// run itself carries the message's id (`input.queued_message`, written with the run), so a
+/// daemon that died between the start and the turn's record of it still finds it.
 const OPEN_RUN: &str = "(SELECT w.workflow_id FROM workflows w
-    WHERE w.workflow_id = chat_queue.started_run
-      AND w.status IN ('running', 'waiting', 'escalated'))";
+    WHERE json_extract(w.params, '$.input.queued_message') = chat_queue.queue_id
+      AND w.status IN ('running', 'waiting', 'escalated')
+    ORDER BY w.created_at DESC LIMIT 1)";
+
+/// Whether a reply to the message of this `chat_queue` row proposed work on a start card that
+/// still waits for the person (or is being approved): the card carries the message's id too.
+const OPEN_CARD: &str = "EXISTS(SELECT 1 FROM orc_messages m
+    WHERE m.project_id = chat_queue.project_id AND m.kind = 'start.proposal'
+      AND m.state IN ('recorded', 'approving')
+      AND json_extract(m.body, '$.input.queued_message') = chat_queue.queue_id)";
 
 /// What a turn knows about the queued message it reads.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Queued<'a> {
+    /// The message's id: a run or card this turn makes carries it.
+    pub queue_id: &'a str,
     pub written: &'a Written,
     /// The run an earlier reply to it started, while that run is not over: the same work never
     /// starts beside it.
     pub started_run: Option<&'a str>,
+    /// An earlier reply to it proposed work on a card that still waits: never a second card.
+    pub proposed: bool,
 }
 
 /// Projects whose queue is being read now → "more came meanwhile".
@@ -299,13 +314,21 @@ fn person_only() -> WorkflowError {
     )
 }
 
-/// Takes the pause off `project`'s queue.
+/// Takes the pause off `project`'s queue, and tells the app so that its banner goes.
 fn unpause(tx: &Connection, project: &str) -> Result<()> {
-    tx.execute(
+    let lifted = tx.execute(
         "DELETE FROM chat_queue_paused WHERE project_id = ?1",
         [project],
     )?;
-    Ok(())
+    if lifted == 0 {
+        return Ok(());
+    }
+    ev(
+        "ORC.QUEUE.CHANGED",
+        json!({"projectId": project, "state": "resumed"}),
+    )
+    .tag("projectId", project)
+    .emit(tx)
 }
 
 /// Why `project`'s queue is paused, and whether it goes on by itself once an account is back.
@@ -731,7 +754,8 @@ impl Workflows {
                 .query_row(
                     &format!(
                         "SELECT queue_id, turn_id, command_id, text, attachments, model, options,
-                            author, person, root_path, seen_seq, seen_waits, {OPEN_RUN}
+                            author, person, root_path, seen_seq, seen_waits, {OPEN_RUN},
+                            {OPEN_CARD}
                          FROM chat_queue WHERE project_id = ?1
                            AND (state = 'picked' OR (state = 'waiting' AND NOT ?2))
                          ORDER BY state = 'waiting', seq LIMIT 1"
@@ -762,6 +786,7 @@ impl Workflows {
                                         .unwrap_or_default(),
                                 },
                                 started_run: r.get(12)?,
+                                proposed: r.get(13)?,
                             },
                         ))
                     },
@@ -828,8 +853,10 @@ impl Workflows {
                     root,
                     m.person,
                     Some(Queued {
+                        queue_id: &m.queue_id,
                         written: &m.written,
                         started_run: m.started_run.as_deref(),
+                        proposed: m.proposed,
                     }),
                 )
             }))
@@ -888,16 +915,9 @@ impl Workflows {
             tx.execute(
                 "UPDATE chat_queue SET state = ?2, failure = ?3, updated_at = ?4,
                     text = CASE ?2 WHEN 'done' THEN '' ELSE text END,
-                    attachments = CASE ?2 WHEN 'done' THEN NULL ELSE attachments END,
-                    started_run = COALESCE((
-                        SELECT json_extract(body, '$.workflow_id') FROM orc_messages
-                        WHERE correlation_id = ?5 AND project_id = ?6 AND kind = 'tool.result'
-                          AND json_extract(body, '$.status') = 'completed'
-                          AND json_extract(body, '$.tool') IN ('workflow.start', 'issue.work')
-                          AND json_extract(body, '$.workflow_id') IS NOT NULL
-                        ORDER BY seq DESC LIMIT 1), started_run)
+                    attachments = CASE ?2 WHEN 'done' THEN NULL ELSE attachments END
                  WHERE queue_id = ?1 AND state = 'picked'",
-                params![m.queue_id, state, failure, now, m.turn_id, m.project],
+                params![m.queue_id, state, failure, now],
             )?;
             if let Some(resumes_itself) = resumes_itself {
                 tx.execute(

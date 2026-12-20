@@ -2,6 +2,12 @@ import { toTransportError } from "../ipc/transport";
 
 const STORAGE_KEY = "tamma.desktop.send-ids.v1";
 
+/**
+ * How long an unanswered id stands for the same words. A press after a lost answer comes within
+ * minutes; the same short words much later ("yes") are a new message, never a replay of the old.
+ */
+const KEEP_MS = 15 * 60_000;
+
 /** The daemon says the id no longer stands for this message: it was removed, or is another one. */
 const SPENT: readonly string[] = ["CHAT.QUEUE.REMOVED", "CHAT.QUEUE.COMMAND_REUSED"];
 
@@ -22,20 +28,25 @@ function print(content: string): string {
 /**
  * One command id per message until the daemon has acknowledged it (#976 A): a second press
  * after a lost acknowledgement is the same message, which the daemon stores once. Other words,
- * files or model are another message. Kept across an app restart, like the draft it belongs to.
+ * files or model are another message. Kept across an app restart, like the draft it belongs to,
+ * for {@link KEEP_MS} at most, and dropped when the draft is emptied.
  */
 export class SendIds {
   readonly #storage: Storage | null;
-  readonly #open: Map<string, { content: string; id: string }>;
+  readonly #now: () => number;
+  readonly #open: Map<string, { content: string; id: string; at: number }>;
 
-  constructor(storage: Storage | null = null) {
+  constructor(storage: Storage | null = null, now: () => number = Date.now) {
     this.#storage = storage;
+    this.#now = now;
     this.#open = new Map();
     try {
       const raw: unknown = JSON.parse(storage?.getItem(STORAGE_KEY) ?? "[]");
       for (const entry of Array.isArray(raw) ? raw : []) {
-        const [slot, content, id] = Array.isArray(entry) ? entry : [];
-        if (typeof slot === "string" && typeof content === "string" && typeof id === "string") this.#open.set(slot, { content, id });
+        const [slot, content, id, at] = Array.isArray(entry) ? entry : [];
+        if (typeof slot === "string" && typeof content === "string" && typeof id === "string" && typeof at === "number") {
+          this.#open.set(slot, { content, id, at });
+        }
       }
     } catch {
       // Nothing readable is kept: the next press is a new message.
@@ -46,15 +57,16 @@ export class SendIds {
   idFor(slot: string, content: string): string {
     const printed = print(content);
     const open = this.#open.get(slot);
-    if (open?.content === printed) return open.id;
+    const now = this.#now();
+    if (open?.content === printed && now - open.at < KEEP_MS) return open.id;
     const id = crypto.randomUUID();
-    this.#open.set(slot, { content: printed, id });
+    this.#open.set(slot, { content: printed, id, at: now });
     this.#keep();
     return id;
   }
 
-  /** The daemon has it: the same words again are a new message. */
-  acknowledged(slot: string): void {
+  /** The daemon has it, or the person emptied the draft: the same words again are a new message. */
+  forget(slot: string): void {
     this.#open.delete(slot);
     this.#keep();
   }
@@ -68,15 +80,15 @@ export class SendIds {
       await run(this.idFor(slot, content));
     } catch (cause) {
       if (!SPENT.includes(toTransportError(cause).code)) throw cause;
-      this.acknowledged(slot);
+      this.forget(slot);
       await run(this.idFor(slot, content));
     }
-    this.acknowledged(slot);
+    this.forget(slot);
   }
 
   #keep(): void {
     try {
-      this.#storage?.setItem(STORAGE_KEY, JSON.stringify([...this.#open].map(([slot, o]) => [slot, o.content, o.id])));
+      this.#storage?.setItem(STORAGE_KEY, JSON.stringify([...this.#open].map(([slot, o]) => [slot, o.content, o.id, o.at])));
     } catch {
       // No room: the ids live as long as the app does.
     }

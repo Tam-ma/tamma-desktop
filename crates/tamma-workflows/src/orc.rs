@@ -2817,8 +2817,9 @@ impl Workflows {
             original_request,
             asked_from,
             new_request,
-            written,
+            queued,
         } = start;
+        let written = queued.map(|q| q.written);
         if call.tool == JEV_DECIDE {
             return self.orc_jev_decide(project, call, chat, root);
         }
@@ -2971,6 +2972,12 @@ impl Workflows {
                             .join("\n\n"),
                     };
                     args["input"]["original_request"] = json!(request);
+                    // The run, or the card that proposes it, carries the queued message it
+                    // answers: sending that message again finds it, even when the daemon died
+                    // before the turn recorded the start.
+                    if let Some(q) = queued {
+                        args["input"]["queued_message"] = json!(q.queue_id);
+                    }
                     if messages.is_empty() {
                         if let Some(input) = args["input"].as_object_mut() {
                             input.remove("request_messages");
@@ -4335,6 +4342,8 @@ impl Workflows {
                     t.queued.and_then(|q| q.started_run),
                 ) {
                     json!({"tool":call.tool,"status":"denied","reason":format!("An earlier reply to this message already started run {run}, and it is still open. Nothing new started. Read it with workflow.status and tell the person where it stands.")})
+                } else if starts_work(&call.tool) && t.queued.is_some_and(|q| q.proposed) {
+                    json!({"tool":call.tool,"status":"denied","reason":"An earlier reply to this message already proposed this work on a card that still waits for the person. Nothing new was proposed. Tell the person the card is there for them to approve or dismiss."})
                 } else if starts_work(&call.tool) && tool_results.iter().any(started_or_proposed) {
                     json!({"tool":call.tool,"status":"denied","reason":"Work has already been started or proposed for this message."})
                 } else if call.tool == CHAT_ASK {
@@ -4368,7 +4377,7 @@ impl Workflows {
                             original_request: t_wake.original_request.as_deref(),
                             asked_from: t_wake.asked_from.as_deref(),
                             new_request: t_wake.new_request,
-                            written: t.queued.map(|q| q.written),
+                            queued: t.queued,
                         },
                         root.as_ref(),
                     )
@@ -4382,6 +4391,7 @@ impl Workflows {
                 let asked = r["tool"] == CHAT_ASK && r["status"] == "completed";
                 only_asked &= asked;
                 if !asked {
+                    self.cfg.faults.hit("orc.tool.before_record")?;
                     self.tx(|tx| {
                     let ty = match r["status"].as_str() {
                         Some("completed") => "ORC.TOOL.COMPLETED",
@@ -4790,8 +4800,9 @@ struct StartFrom<'a> {
     /// The person said this message is a new request: an open requirements run on the
     /// thread does not refuse the start (#529).
     new_request: bool,
-    /// What the person could see when they wrote the queued message this turn reads.
-    written: Option<&'a queue::Written>,
+    /// The queued message this turn reads: what the person could see when they wrote it, and
+    /// its id, which a run or card the turn makes carries.
+    queued: Option<queue::Queued<'a>>,
 }
 
 /// The tools a Tamma turn starts work with: a flow, or an issue it takes on.
