@@ -89,6 +89,11 @@ Shepherd rulings on the re-review at `e1b77291a`:
    every candidate. This reverses an expectation of the first round: `without(["GIT_DIR"])`
    now leaves `git_dir` set.
 8. The commit/push guard reads the turn's environment (TAM-127, in part).
+9. The shared harmless list takes named output-only and transport-only variables so a
+   terminal with tracing or a company CA can still commit: `GIT_TRACE`, `GIT_TRACE2`, the
+   `GIT_TRACE_…`/`GIT_TRACE2_…` families, `GIT_CURL_VERBOSE`, `GIT_SSL_CAINFO`,
+   `GIT_SSL_CAPATH` and `GIT_LFS_…`. `GIT_SSL_NO_VERIFY`, `GIT_SSL_CERT` and `GIT_SSL_KEY` stay
+   fail-closed. A family matches only with its trailing `_`, so `GIT_TRACEX_DIR` still blocks.
 
 ## What we learned
 - The map's own examples were checked against tammad's environment. With `line` set, the

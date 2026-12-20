@@ -27,7 +27,16 @@ const MAX_LISTING_BYTES: usize = 16 * 1024;
 /// config or set of git programs (`GIT_DIR`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_KEY_0`,
 /// `GIT_EXEC_PATH`, …), so the listing isn't known. The one list for both readers of it: the
 /// tracked listing and the shell commit/push guard ([`git_env_set`]). The launcher sets
-/// `GIT_PAGER` itself and passes no other `GIT_…` name through.
+/// `GIT_PAGER` itself and passes no other `GIT_…` name through; a name here can come only from
+/// tammad's own environment, such as a developer's terminal.
+///
+/// Added by shepherd ruling, so a terminal with tracing or a company CA can still commit:
+/// - `GIT_CURL_VERBOSE` only prints the HTTP exchange.
+/// - `GIT_SSL_CAINFO` and `GIT_SSL_CAPATH` add certificates to trust when talking to the
+///   remote a command already names; they choose no repository, index, config or program.
+///   `GIT_SSL_NO_VERIFY` (turns the check off) and `GIT_SSL_CERT`/`GIT_SSL_KEY` (client
+///   identity) are not here: they stay fail-closed.
+/// - The trace families ([`GIT_ENV_HARMLESS_PREFIXES`]).
 const GIT_ENV_HARMLESS: &[&str] = &[
     "GIT_EDITOR",
     "GIT_SEQUENCE_EDITOR",
@@ -44,7 +53,20 @@ const GIT_ENV_HARMLESS: &[&str] = &[
     "GIT_COMMITTER_DATE",
     "GIT_MERGE_AUTOEDIT",
     "GIT_OPTIONAL_LOCKS",
+    "GIT_TRACE",
+    "GIT_TRACE2",
+    "GIT_CURL_VERBOSE",
+    "GIT_SSL_CAINFO",
+    "GIT_SSL_CAPATH",
 ];
+
+/// Families of harmless names, matched by prefix (each ends in `_`, so `GIT_TRACEX_DIR` is not
+/// one of them):
+/// - `GIT_TRACE_…` and `GIT_TRACE2_…` say where git writes diagnostics and what goes into them.
+///   They change no repository, index, work tree, config or program git uses.
+/// - `GIT_LFS_…` is read by git-lfs, not by git: it changes how large files are fetched or
+///   shown, not what git lists or records.
+const GIT_ENV_HARMLESS_PREFIXES: &[&str] = &["GIT_TRACE_", "GIT_TRACE2_", "GIT_LFS_"];
 
 /// Whether a `GIT_…` variable not in [`GIT_ENV_HARMLESS`] is set in `env`, the environment the
 /// agent's shell inherits.
@@ -52,7 +74,11 @@ pub(crate) fn git_env_set(env: &InheritedEnv) -> bool {
     // Names come upper-cased on Windows, where `git_dir` is `GIT_DIR`.
     env.any_name(|k| {
         let k = k.to_string_lossy();
-        k.starts_with("GIT_") && !GIT_ENV_HARMLESS.contains(&k.as_ref())
+        k.starts_with("GIT_")
+            && !GIT_ENV_HARMLESS.contains(&k.as_ref())
+            && !GIT_ENV_HARMLESS_PREFIXES
+                .iter()
+                .any(|p| k.len() > p.len() && k.starts_with(p))
     })
 }
 
@@ -335,6 +361,59 @@ fn regular_file_under(dir: &Path, rel: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Names added to the harmless list by shepherd ruling: each family by a few members.
+    const HARMLESS_ADDED: &[&str] = &[
+        "GIT_TRACE",
+        "GIT_TRACE_PACKET",
+        "GIT_TRACE_SETUP",
+        "GIT_TRACE_PERFORMANCE",
+        "GIT_TRACE_CURL",
+        "GIT_TRACE_REDACT",
+        "GIT_TRACE2",
+        "GIT_TRACE2_EVENT",
+        "GIT_TRACE2_PERF",
+        "GIT_TRACE2_CONFIG_PARAMS",
+        "GIT_CURL_VERBOSE",
+        "GIT_SSL_CAINFO",
+        "GIT_SSL_CAPATH",
+        "GIT_LFS_SKIP_SMUDGE",
+        "GIT_LFS_PROGRESS",
+    ];
+
+    /// Names that stay fail-closed: transport security and client identity, and near misses of
+    /// the names and families above.
+    const STILL_BLOCKS: &[&str] = &[
+        "GIT_SSL_NO_VERIFY",
+        "GIT_SSL_CERT",
+        "GIT_SSL_KEY",
+        "GIT_TRACEX_DIR",
+        "GIT_TRACE2X",
+        "GIT_TRACES",
+        "GIT_CURL_VERBOSE_DIR",
+        "GIT_SSL_CAINFO_DIR",
+        "GIT_LFS",
+        "GIT_LFSX_DIR",
+        "GIT_DIR",
+    ];
+
+    /// The guard and the listing read one list: each added name is harmless to it, each near
+    /// miss is not.
+    #[test]
+    fn the_shared_list_takes_output_and_transport_names_only() {
+        for name in HARMLESS_ADDED {
+            assert!(
+                !git_env_set(&InheritedEnv::from_vars([(*name, "1")])),
+                "{name}"
+            );
+        }
+        for name in STILL_BLOCKS {
+            assert!(
+                git_env_set(&InheritedEnv::from_vars([(*name, "1")])),
+                "{name}"
+            );
+        }
+    }
+
     use super::*;
 
     /// An index file of `entries` (name, mode, extended flag), version `version`, with the
@@ -460,6 +539,14 @@ mod tests {
         let inherited = |name: &str| InheritedEnv::from_vars([(name, "0")]);
         assert_eq!(tracked_files(&repo, &inherited("GIT_DIR")), None);
         assert!(tracked_files(&repo, &inherited("GIT_OPTIONAL_LOCKS")).is_some());
+        // Output-only or transport-only names (a shepherd ruling) don't change the listing.
+        for name in HARMLESS_ADDED {
+            assert!(tracked_files(&repo, &inherited(name)).is_some(), "{name}");
+        }
+        // Their near misses, and the transport names left out, still do.
+        for name in STILL_BLOCKS {
+            assert_eq!(tracked_files(&repo, &inherited(name)), None, "{name}");
+        }
         // Windows reads a name in any case: `git_dir` is `GIT_DIR` there.
         assert_eq!(
             tracked_files(&repo, &inherited("git_dir")).is_none(),

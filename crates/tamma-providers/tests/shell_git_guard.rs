@@ -717,3 +717,56 @@ fn the_default_turn_environment_allows_an_ordinary_commit_and_push() {
         Err(Blocked::Unreadable)
     ));
 }
+
+/// Output-only and transport-only `GIT_…` names (a shepherd ruling) in the agent's environment
+/// don't block an ordinary commit or push; transport security, client identity and near
+/// misses of those names still do.
+#[test]
+fn trace_and_ca_variables_do_not_block_but_their_near_misses_do() {
+    let r = repo();
+    std::fs::write(r.dir.join("app.js"), "2\n").unwrap();
+    git(&r.dir, &["add", "app.js"]);
+    for name in [
+        "GIT_TRACE",
+        "GIT_TRACE_PACKET",
+        "GIT_TRACE_SETUP",
+        "GIT_TRACE_PERFORMANCE",
+        "GIT_TRACE_CURL",
+        "GIT_TRACE2",
+        "GIT_TRACE2_EVENT",
+        "GIT_TRACE2_PERF",
+        "GIT_CURL_VERBOSE",
+        "GIT_SSL_CAINFO",
+        "GIT_SSL_CAPATH",
+        "GIT_LFS_SKIP_SMUDGE",
+    ] {
+        let env = InheritedEnv::from_vars([(name, "1")]);
+        assert!(
+            guard_check("git commit -m x", Some(&r.dir), &env).is_ok(),
+            "{name}"
+        );
+        assert!(
+            guard_check("git push origin feature", Some(&r.dir), &env).is_ok(),
+            "{name}"
+        );
+    }
+    for name in [
+        "GIT_SSL_NO_VERIFY",
+        "GIT_SSL_CERT",
+        "GIT_SSL_KEY",
+        "GIT_TRACEX_DIR",
+        "GIT_TRACE2X",
+        "GIT_LFS",
+    ] {
+        let env = InheritedEnv::from_vars([(name, "1")]);
+        for command in ["git commit -m x", "git push origin feature"] {
+            assert!(
+                matches!(
+                    guard_check(command, Some(&r.dir), &env),
+                    Err(Blocked::Unreadable)
+                ),
+                "{name}: {command}"
+            );
+        }
+    }
+}
