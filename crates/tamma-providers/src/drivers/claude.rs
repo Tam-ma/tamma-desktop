@@ -90,11 +90,15 @@ pub(crate) trait PeerProcess: Send {
     }
 }
 
+/// One stdout line and when Tamma received it: a cancel deadline is judged by when the peer's
+/// answer arrived, not by when the driver got round to reading it.
+pub(crate) type StampedLine = (Instant, String);
+
 /// A running peer: writable stdin, a channel of stdout lines (disconnect = EOF), process control
 /// and a bounded stderr capture.
 pub(crate) struct Peer {
     stdin: Option<Box<dyn Write + Send>>,
-    lines: mpsc::Receiver<String>,
+    lines: mpsc::Receiver<StampedLine>,
     process: Box<dyn PeerProcess>,
     stderr: Option<std::thread::JoinHandle<String>>,
 }
@@ -102,7 +106,7 @@ pub(crate) struct Peer {
 impl Peer {
     pub(crate) fn from_parts(
         stdin: Box<dyn Write + Send>,
-        lines: mpsc::Receiver<String>,
+        lines: mpsc::Receiver<StampedLine>,
         process: Box<dyn PeerProcess>,
         stderr: Option<std::thread::JoinHandle<String>>,
     ) -> Self {
@@ -202,7 +206,7 @@ fn skip_line(reader: &mut impl BufRead) -> bool {
 }
 
 /// Splits a reader into frames on a background thread. Oversized lines are dropped.
-fn spawn_line_reader(r: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+fn spawn_line_reader(r: impl Read + Send + 'static) -> mpsc::Receiver<StampedLine> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut reader = BufReader::new(r);
@@ -222,7 +226,8 @@ fn spawn_line_reader(r: impl Read + Send + 'static) -> mpsc::Receiver<String> {
                 }
                 continue;
             }
-            if tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() {
+            let line = String::from_utf8_lossy(&buf).into_owned();
+            if tx.send((Instant::now(), line)).is_err() {
                 break;
             }
         }
@@ -1510,28 +1515,23 @@ fn drive_inner(
     // Every result's tokens so far, failed ones included: reported as a running total, as
     // every driver reports usage, so a turn that fails after a result still has them all.
     let mut spent = crate::driver::TokenUsage::default();
-    let mut interrupted_at: Option<Instant> = None;
+    let mut interrupted = false;
+    // When a cancelled peer is killed: `cancel_grace` after the interrupt for it to answer,
+    // then, once it has answered, `exit_grace` after the answer for it to close stdout.
+    let mut kill_at: Option<Instant> = None;
     let mut interrupt_seq = 0_u64;
     // A `rate_limit_event` that said `rejected`: the plan ran out during this turn.
     let mut rejection: Option<LimitRejection> = None;
 
     'frames: loop {
         let now = Instant::now();
-        if exec.cancel.is_cancelled() && interrupted_at.is_none() {
+        if exec.cancel.is_cancelled() && !interrupted {
             interrupt_seq += 1;
             peer.send(&wire.interrupt_frame(interrupt_seq));
-            interrupted_at = Some(now);
-        }
-        if let Some(at) = interrupted_at {
-            if now.duration_since(at) >= limits.cancel_grace {
-                peer.process.kill();
-                return Err(attach_claude_partial(
-                    cancelled(),
-                    outcome.take(),
-                    &mut st,
-                    launched_model,
-                ));
-            }
+            interrupted = true;
+            // A cancel that comes after the result was read keeps this deadline: normally no
+            // further result is coming, so the peer has `cancel_grace` to close stdout.
+            kill_at = Some(now + limits.cancel_grace);
         }
         if exec.working_time(now, started) >= limits.turn_timeout {
             peer.process.kill();
@@ -1542,15 +1542,33 @@ fn drive_inner(
                 launched_model,
             ));
         }
-        if outcome.is_none() && interrupted_at.is_none() && peer.stdin_open() {
+        if outcome.is_none() && !interrupted && peer.stdin_open() {
             while let Some(text) = exec.try_steer() {
                 peer.send(&wire.user_frame(&text));
             }
         }
-        let line = match peer.lines.recv_timeout(POLL) {
-            Ok(l) => l,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+        let wait = kill_at.map_or(POLL, |at| at.saturating_duration_since(now).min(POLL));
+        let received = match peer.lines.recv_timeout(wait) {
+            Ok(stamped) => Some(stamped),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        // Only what the peer sent before the deadline counts: time the driver spent on its
+        // own work (a slow sink, classifying a result) is never held against the peer. So the
+        // kill comes once the backlog that arrived before the deadline has been read; a long
+        // backlog delays it, at most until the `turn_timeout` check above.
+        let heard_at = received.as_ref().map_or_else(Instant::now, |(at, _)| *at);
+        if kill_at.is_some_and(|at| heard_at >= at) {
+            peer.process.kill();
+            return Err(attach_claude_partial(
+                cancelled(),
+                outcome.take(),
+                &mut st,
+                launched_model,
+            ));
+        }
+        let Some((arrived, line)) = received else {
+            continue;
         };
         let trimmed = line.trim();
         if !trimmed.starts_with('{') {
@@ -1570,7 +1588,7 @@ fn drive_inner(
                 Inbound::Approval(req) => {
                     exec.sink
                         .on_event(TurnEvent::ApprovalRequested(req.clone()));
-                    let decision = if interrupted_at.is_some() {
+                    let decision = if interrupted {
                         ApprovalDecision::deny("the turn is being cancelled")
                     } else {
                         crate::tool_allowlist::decide(exec, allowed_tools, None, &req)
@@ -1666,6 +1684,10 @@ fn drive_inner(
                     });
                     // Ending input lets the harness finish any queued input and exit.
                     peer.close_stdin();
+                    if interrupted {
+                        // It answered the interrupt: from now on only its exit is bounded.
+                        kill_at = Some(arrived + limits.exit_grace);
+                    }
                 }
                 Inbound::Legacy(v) => legacy = Some(v),
                 Inbound::Fatal(e) => {
@@ -1690,7 +1712,7 @@ fn drive_inner(
         peer.process.kill();
     }
     let stderr = peer.take_stderr();
-    if interrupted_at.is_some() {
+    if interrupted {
         return Err(attach_claude_partial(
             cancelled(),
             outcome.take(),
@@ -2128,7 +2150,7 @@ fn read_usage(peer: &mut Peer) -> Result<crate::usage::UsageSnapshot, ProviderEr
     }
     let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline {
-        let line = peer
+        let (_, line) = peer
             .lines
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|_| failure())?;
