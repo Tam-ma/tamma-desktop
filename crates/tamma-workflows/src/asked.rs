@@ -1663,22 +1663,19 @@ fn quoted(text: &str, any_shape: bool) -> Vec<String> {
 /// multiplication expressions (`amount * rate`) are not globs.
 fn is_wildcard_glob(text: &str) -> bool {
     let t = text.trim();
-    if !t.contains('*') || t.chars().any(char::is_whitespace) {
-        return false;
-    }
     if let Some(ext) = t.strip_prefix("*.") {
         return !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric());
     }
-    if let Some(stem) = t.strip_suffix('*') {
-        let Some(sep) = stem.bytes().last() else {
-            return false;
-        };
-        if matches!(sep, b'.' | b'/' | b':' | b'_' | b'-') && stem.len() >= 2 {
-            let prev = stem.as_bytes()[stem.len() - 2];
-            return prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-');
+    let Some(stem) = t.strip_suffix('*') else {
+        return false;
+    };
+    // A separator right before the `*`, after a word character: `notify.*`, `/api/*`, `room-*`.
+    match stem.as_bytes() {
+        [.., prev, sep] if matches!(sep, b'.' | b'/' | b':' | b'_' | b'-') => {
+            prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-')
         }
+        _ => false,
     }
-    false
 }
 
 /// Whether `text` is a pattern for many strings, not one: an ellipsis ("…" or "...") after a
@@ -2488,12 +2485,8 @@ fn is_repo_file_path(exact: &str) -> bool {
         "yaml", "yml", "md", "csv", "sql", "sh", "txt", "xml", "env", "log", "lock", "ini", "cfg",
         "conf", "out", "err",
     ];
-    if exact.is_empty()
-        || exact.starts_with('/')
-        || exact.contains("://")
-        || exact.chars().any(char::is_whitespace)
-        || !exact.contains('/')
-    {
+    // A leading `/`, a URL (`https://…`) or a space fails the segment check below.
+    if !exact.contains('/') {
         return false;
     }
     let segments: Vec<&str> = exact.split('/').collect();
@@ -5201,6 +5194,27 @@ mod tests {
         assert!(is_repo_file_path("data/support/migration-2026-11-03.log"));
         assert!(!is_repo_file_path("/api/rooms.json"));
         assert!(!is_repo_file_path("report.csv"));
+        // Each glob shape and each near miss.
+        assert!(is_pattern("room-*"));
+        assert!(is_pattern(" notify.* "));
+        assert!(is_pattern("snake_*"));
+        assert!(!is_pattern("*"));
+        assert!(!is_pattern("*."));
+        assert!(!is_pattern("*.c-s"));
+        assert!(!is_pattern("-*"));
+        assert!(!is_pattern("a.-*"));
+        assert!(!is_pattern("a*b"));
+        // Each path shape and each near miss.
+        assert!(is_repo_file_path("src/App.TSX"));
+        assert!(is_repo_file_path("node_modules/@scope/pkg.json"));
+        assert!(!is_repo_file_path(""));
+        assert!(!is_repo_file_path("https://example.com/a.js"));
+        assert!(!is_repo_file_path("src/my file.js"));
+        assert!(!is_repo_file_path("src//a.js"));
+        assert!(!is_repo_file_path("src/a$.js"));
+        assert!(!is_repo_file_path("src/Makefile"));
+        assert!(!is_repo_file_path("src/.js"));
+        assert!(!is_repo_file_path("assets/logo.png"));
 
         let ledger = build(&[
             message(
