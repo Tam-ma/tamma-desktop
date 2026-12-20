@@ -1573,9 +1573,11 @@ fn an_inherited_cdpath_leaves_dot_folders_where_they_are() {
     }
 }
 
-/// The desktop's case (a shepherd ruling): the desktop has `GIT_CONFIG_GLOBAL=/dev/null`, the
-/// agent's launch environment lacks it, so the shell may read `~/.gitconfig` after all and its
-/// `pushInsteadOf` rewrite counts.
+/// The desktop's case (a shepherd ruling): the desktop has `GIT_CONFIG_GLOBAL` pointing at an
+/// empty config (`/dev/null` there), the agent's launch environment lacks it, so the shell may
+/// read `~/.gitconfig` after all and its `pushInsteadOf` rewrite counts. The empty config is a
+/// file the test makes: `/dev/null` names no file on Windows, and a path Tamma can't place
+/// fails closed there.
 #[test]
 fn a_value_only_the_desktop_has_is_weighed_with_its_absence() {
     let dir = tempfile::tempdir().unwrap();
@@ -1585,6 +1587,8 @@ fn a_value_only_the_desktop_has_is_weighed_with_its_absence() {
         "[url \"https://example.invalid/team/\"]\npushInsteadOf = team:\n",
     )
     .unwrap();
+    let empty = home.join("empty.cfg");
+    std::fs::write(&empty, "").unwrap();
     let no_system = [("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned())];
     let rules = |env| {
         let ctx = super::MatchContext::for_run(&home)
@@ -1599,14 +1603,14 @@ fn a_value_only_the_desktop_has_is_weighed_with_its_absence() {
     assert_eq!(
         rules(super::InheritedEnv::launched(
             [("HOME", home.as_os_str())],
-            [("GIT_CONFIG_GLOBAL", std::ffi::OsStr::new("/dev/null"))],
+            [("GIT_CONFIG_GLOBAL", empty.as_os_str())],
         )),
         rewrite
     );
     assert_eq!(
         rules(super::InheritedEnv::from_vars([(
-            "GIT_CONFIG_GLOBAL",
-            "/dev/null"
+            std::ffi::OsStr::new("GIT_CONFIG_GLOBAL"),
+            empty.as_os_str()
         )])),
         []
     );
@@ -1699,6 +1703,11 @@ fn a_variable_env_removes_is_not_read_for_the_command() {
         "[url \"https://example.invalid/team/\"]\ninsteadOf = team:\n",
     )
     .unwrap();
+    // Quoted for the shell: unquoted, a Windows path's `\` would be read as escapes, as the
+    // shell reads them.
+    let quoted = shlex::try_quote(config.to_str().unwrap())
+        .unwrap()
+        .into_owned();
     let config = config.to_str().unwrap().to_owned();
     let shell = super::InheritedEnv::from_vars([
         ("GIT_CONFIG_GLOBAL", config.as_str()),
@@ -1730,14 +1739,14 @@ fn a_variable_env_removes_is_not_read_for_the_command() {
         "env --ignore-environment git fetch team:x",
         "env -0iv git fetch team:x",
         "env -iu GIT_CONFIG_GLOBAL git fetch team:x",
-        &format!("GIT_CONFIG_GLOBAL={config} env -i git fetch team:x"),
-        &format!("GIT_CONFIG_GLOBAL={config} env -u GIT_CONFIG_GLOBAL git fetch team:x"),
+        &format!("GIT_CONFIG_GLOBAL={quoted} env -i git fetch team:x"),
+        &format!("GIT_CONFIG_GLOBAL={quoted} env -u GIT_CONFIG_GLOBAL git fetch team:x"),
     ] {
         assert!(!rules(line), "{line}");
     }
     for line in [
-        format!("env -i GIT_CONFIG_GLOBAL={config} git fetch team:x"),
-        format!("env -u GIT_CONFIG_GLOBAL GIT_CONFIG_GLOBAL={config} git fetch team:x"),
+        format!("env -i GIT_CONFIG_GLOBAL={quoted} git fetch team:x"),
+        format!("env -u GIT_CONFIG_GLOBAL GIT_CONFIG_GLOBAL={quoted} git fetch team:x"),
     ] {
         assert!(rules(&line), "{line}");
     }

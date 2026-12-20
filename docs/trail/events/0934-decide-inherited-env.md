@@ -142,6 +142,12 @@ Shepherd rulings on the re-review at `e1b77291a`:
 - Read a list's role before reasoning from it: `FORBIDDEN_EXACT` in `launch_env.rs` names
   what an account override may not set, which looked like a pass-through list in review.
 
+- Two tests failed only on Windows, both test bugs. A shell line that embeds a run-time path
+  must quote it (`shlex::try_quote`): unquoted, `C:\Users\…` loses its backslashes, as a POSIX
+  shell or Git Bash reads it, and Tamma reads it the same way. And `/dev/null` is no file
+  there: Tamma can't place it, so the rule fails closed, stricter than Git for Windows, which
+  reads it as `NUL`. A test that means "an empty config" makes an empty file.
+
 ## Keep doing
 - Classify with the command map in a rule's test, and check the two sides differ before
   trusting either level.
