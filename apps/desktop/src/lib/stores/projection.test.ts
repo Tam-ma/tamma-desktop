@@ -292,6 +292,55 @@ describe("live projection", () => {
     }
   });
 
+  it("clears the project's line at the end of a hold only when the line still says that hold", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    const line = () => s.projects.find((p) => p.id === "shop")?.currentTask;
+    const gate = (outcome: string, over: string[] = []) =>
+      applyStoredEvents(s, [ev("MACHINE.LOAD.HELD", { workflowId: "wf-1", projectId: "shop", step: "build", outcome, over })], false, fx);
+    applyStoredEvents(s, [ev("WORKFLOW.RUN.STARTED", { workflow_id: "wf-1", project_id: "shop", status: "running" })], false, fx);
+    // An end with no hold before it leaves the line alone.
+    applyStoredEvents(s, [ev("PROJECT.REGISTRATION.RECORDED", { projectId: "shop", currentTask: "Sorting the rows" })], false, fx);
+    gate("queued");
+    gate("released");
+    expect(line()).toBe("Sorting the rows");
+    // A line something else wrote during the hold survives its end.
+    gate("held", ["memory"]);
+    expect(line()).toBe("Waiting: this computer is busy (memory)");
+    applyStoredEvents(s, [ev("PROJECT.REGISTRATION.RECORDED", { projectId: "shop", currentTask: "Sorting the rows" })], false, fx);
+    gate("released");
+    expect(line()).toBe("Sorting the rows");
+  });
+
+  it("clears the hold's line in whatever language it was shown in", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    applyStoredEvents(s, [ev("WORKFLOW.RUN.STARTED", { workflow_id: "wf-1", project_id: "shop", status: "running" })], false, fx);
+    applyStoredEvents(s, [ev("MACHINE.LOAD.HELD", { workflowId: "wf-1", projectId: "shop", outcome: "held", over: ["disk"] })], false, fx);
+    expect(s.projects.find((p) => p.id === "shop")?.currentTask).toMatch(/busy/);
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    try {
+      applyStoredEvents(s, [ev("MACHINE.LOAD.HELD", { workflowId: "wf-1", projectId: "shop", outcome: "released", over: [] })], false, fx);
+      expect(s.projects.find((p) => p.id === "shop")?.currentTask).toBe("");
+    } finally {
+      i18n.setLocale("en");
+      i18n.setExperimental([]);
+    }
+  });
+
+  it("forgets the hold when the run ends", () => {
+    for (const end of ["WORKFLOW.RUN.COMPLETED", "WORKFLOW.RUN.FAILED", "WORKFLOW.RUN.CANCELLED"]) {
+      const s = live();
+      const fx: Effect[] = [];
+      applyStoredEvents(s, [ev("WORKFLOW.RUN.STARTED", { workflow_id: "wf-1", project_id: "shop", status: "running" })], false, fx);
+      applyStoredEvents(s, [ev("MACHINE.LOAD.HELD", { workflowId: "wf-1", projectId: "shop", outcome: "held", over: ["cpu"] })], false, fx);
+      applyStoredEvents(s, [ev(end, { workflow_id: "wf-1", project_id: "shop" })], false, fx);
+      expect(s.workflowRuns["wf-1"]!.waitingForMachine, end).toBeUndefined();
+      expect(s.projects.find((p) => p.id === "shop")?.currentTask, end).not.toMatch(/busy/);
+    }
+  });
+
   it("says the held step in Arabic too", () => {
     const s = live();
     const fx: Effect[] = [];
