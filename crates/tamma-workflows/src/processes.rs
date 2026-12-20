@@ -978,6 +978,9 @@ fn gone_within(
             || control.wait_group_gone(row.pid, deadline.saturating_duration_since(Instant::now())))
 }
 
+/// A recorded process and how it is to be stopped.
+pub type StopTarget<'a> = (&'a RecordedRow, Target);
+
 /// Stops a batch of processes [`check`] cleared: asks each one (`TERM`), waits once for all of
 /// them, then ends those still running (`KILL`) when the flow says so and enough of `budget`
 /// is left to see the kill land. Right before each signal the target is looked at again
@@ -988,11 +991,11 @@ fn gone_within(
 /// A group counts as stopped only once no process of it runs. The waits come out of `budget`.
 pub fn stop_batch(
     control: &dyn ProcessControl,
-    batch: &[(&RecordedRow, Target)],
+    batch: &[StopTarget<'_>],
     ask: &StopParams,
     budget: &mut StopBudget,
     run_ended: &dyn Fn(&RecordedRow) -> bool,
-    intend: &mut dyn FnMut(&[(&RecordedRow, Target)], Signal) -> bool,
+    intend: &mut dyn FnMut(&[StopTarget<'_>], Signal) -> bool,
 ) -> Vec<Stopped> {
     let ask = ask.clamped();
     let mut out: Vec<Option<Stopped>> = vec![None; batch.len()];
@@ -1053,7 +1056,7 @@ pub fn stop_batch(
     }
     // The intent first, for every target a kill would reach: one whose intent cannot be
     // written is not sent.
-    let to_kill: Vec<(&RecordedRow, Target)> = batch
+    let to_kill: Vec<StopTarget<'_>> = batch
         .iter()
         .zip(&planned)
         .filter(|(_, p)| **p)
@@ -1525,7 +1528,7 @@ impl Workflows {
                 "ownerWorkflowId": row.workflow_id,
             })
         };
-        let batch: Vec<(&RecordedRow, Target)> = rows
+        let batch: Vec<StopTarget<'_>> = rows
             .iter()
             .filter_map(|(row, check)| match check {
                 Check::Signal(target) => Some((row, *target)),
@@ -1533,7 +1536,7 @@ impl Workflows {
             })
             .collect();
         // The intent before each signal ([`stop_batch`]): one that cannot be written is not sent.
-        let mut intend = |targets: &[(&RecordedRow, Target)], signal: Signal| {
+        let mut intend = |targets: &[StopTarget<'_>], signal: Signal| {
             let written = self.tx(|tx| {
                 for (row, target) in targets {
                     let mut p = payload(row);
