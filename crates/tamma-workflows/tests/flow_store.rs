@@ -333,7 +333,12 @@ fn a_crash_between_the_two_writes_leaves_the_older_index_in_use() {
 
 #[test]
 fn a_missing_or_damaged_mark_is_taken_from_the_saved_index() {
-    for damage in [None, Some("{"), Some("{\"seq\": 1}")] {
+    for damage in [
+        None,
+        Some("{"),
+        Some("{\"seq\": 1}"),
+        Some("{\"seq\": 1, \"sha256\": \"0\"}"),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let p = Publisher::with(&[(ONE, "1.0.0")]);
         open(root.path(), &p).take_index(&p.index(), None).unwrap();
@@ -391,6 +396,9 @@ fn an_etag_is_used_only_with_the_index_it_came_with() {
     assert_eq!(store.etag(), None);
     store.take_index(&p.index(), Some("\"e1\"")).unwrap();
     assert_eq!(open(root.path(), &p).etag().as_deref(), Some("\"e1\""));
+    // With keys that no longer sign it, the saved index is not usable, so neither is its ETag.
+    let other = Publisher::new();
+    assert_eq!(open(root.path(), &other).etag(), None);
     // The next index came without one.
     let mut next = Publisher::with(&[(ONE, "1.0.1")]).seq(6);
     next.keys.clone_from(&p.keys);
@@ -414,6 +422,16 @@ fn bytes_other_than_the_index_lists_hold_back_only_their_flow_and_never_an_older
             Err(Refused::WrongBytes)
         );
     }
+    // The right bytes under another size than the index says are not what it lists.
+    let mut q = Publisher::with(&[(ONE, "1.1.0")]);
+    q.payload["flows"][ONE]["versions"]["1.1.0"]["size"] = json!(good.len() + 1);
+    let other = tempfile::tempdir().unwrap();
+    let mut sized = open(other.path(), &q);
+    sized.take_index(&q.index(), None).unwrap();
+    assert_eq!(
+        sized.take_version(&sized.choose().wanted[0], good),
+        Err(Refused::WrongBytes)
+    );
     fetch(&store, &p);
     // Changed on disk later, the same.
     let file = saved(root.path()).join("flows/sample.one/1.1.0.json");
@@ -560,12 +578,16 @@ fn an_unusable_entry_is_only_that_flow() {
             "{what}"
         );
     }
-    // An id with no dot is not one here.
-    let root = tempfile::tempdir().unwrap();
-    let p = Publisher::with(&[("sample-note", "1.0.0"), (TWO, "1.0.0")]);
-    let mut store = open(root.path(), &p);
-    store.take_index(&p.index(), None).unwrap();
-    assert_eq!(versions(&fetch(&store, &p)), ["sample.two@1.0.0"]);
+    // An id that is not one here is never asked for, nor joined to a path.
+    for id in ["sample-note", "../../sample.x", "/sample.x"] {
+        let root = tempfile::tempdir().unwrap();
+        let p = Publisher::with(&[(id, "1.0.0"), (TWO, "1.0.0")]);
+        let mut store = open(root.path(), &p);
+        store.take_index(&p.index(), None).unwrap();
+        let wanted = store.choose().wanted;
+        let wanted: Vec<_> = wanted.iter().map(|w| w.path()).collect();
+        assert_eq!(wanted, ["flows/sample.two/1.0.0.json"], "{id}");
+    }
 }
 
 #[test]

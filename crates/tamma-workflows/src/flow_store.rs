@@ -530,7 +530,8 @@ fn json_bytes(value: &impl Serialize) -> Result<Vec<u8>, Refused> {
     serde_json::to_vec_pretty(value).map_err(|e| Refused::from(std::io::Error::from(e)))
 }
 
-/// A file of at most `cap` bytes; a larger, missing or unreadable one is `None`.
+/// The first `cap` bytes of a file and one more, so a larger file is never read whole and never
+/// passes as one of `cap` bytes. A missing or unreadable one is `None`.
 fn read_capped(path: &Path, cap: usize) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -538,7 +539,7 @@ fn read_capped(path: &Path, cap: usize) -> Option<Vec<u8>> {
         .take(cap as u64 + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    (bytes.len() <= cap).then_some(bytes)
+    Some(bytes)
 }
 
 /// Writes all of `bytes` or nothing, and has them on disk before returning.

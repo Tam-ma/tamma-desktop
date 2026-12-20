@@ -30,6 +30,8 @@ struct Server {
     address: String,
     files: Arc<Mutex<BTreeMap<String, Reply>>>,
     requests: Arc<Mutex<Vec<String>>>,
+    /// A file to damage as the next request comes.
+    damage: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl Server {
@@ -39,8 +41,10 @@ impl Server {
             address: format!("http://{}/production/", listener.local_addr().unwrap()),
             files: Arc::default(),
             requests: Arc::default(),
+            damage: Arc::default(),
         };
         let (files, requests) = (server.files.clone(), server.requests.clone());
+        let damage = server.damage.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -48,6 +52,9 @@ impl Server {
                 let mut byte = [0];
                 while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
                     head.push(byte[0]);
+                }
+                if let Some(file) = lock(&damage).take() {
+                    std::fs::write(file, b"{").unwrap();
                 }
                 let head = String::from_utf8(head).unwrap();
                 let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
@@ -218,10 +225,19 @@ async fn a_check_sends_only_what_it_must_and_an_unchanged_index_costs_one_reques
     // With no usable saved index there is no condition, also when it is damaged meanwhile.
     let saved = std::fs::read_dir(dir.path().join("flows")).unwrap().next();
     let saved = saved.unwrap().unwrap().path().join("index.json");
-    std::fs::write(saved, b"{").unwrap();
+    std::fs::write(&saved, b"{").unwrap();
     assert!(flows.check().await);
     let last = lock(&server.requests).last().cloned().unwrap();
     assert!(!last.to_lowercase().contains("if-none-match"), "{last}");
+    assert_eq!(running(&wf), ["1.0.0"]);
+    server.asked();
+
+    // Damaged between the question and "unchanged": the index is fetched whole.
+    *lock(&server.damage) = Some(saved);
+    assert!(flows.check().await);
+    let heads = lock(&server.requests).clone();
+    let asks = |head: &String| head.to_lowercase().contains("if-none-match");
+    assert_eq!(heads.iter().map(asks).collect::<Vec<_>>(), [true, false]);
     assert_eq!(running(&wf), ["1.0.0"]);
 }
 
@@ -261,6 +277,63 @@ async fn a_failed_check_keeps_the_saved_flows_and_none_means_none() {
         assert!(!flows.check().await, "{status}");
         assert_eq!(running(&wf), ["1.0.0"], "{status}");
     }
+    // An error answer is refused also when its body is a good index.
+    let (newer, _) = p.publish(4, &["1.0.0", "1.1.0"]);
+    server.put("index.json", 500, None, &newer);
+    assert!(!flows.check().await);
+    assert_eq!(running(&wf), ["1.0.0"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_over_its_size_limit_is_not_read_to_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    server.put("index.json", 200, None, b"12345");
+    std::fs::write(dir.path().join("index.json"), b"12345").unwrap();
+    let http = reqwest::Client::new();
+    let web = Source::parse(&server.address).unwrap().0;
+    for source in [web, Source::Folder(dir.path().to_owned())] {
+        let bytes = b"12345".to_vec();
+        let whole = Answer::File { bytes, etag: None };
+        assert_eq!(source.get(&http, "index.json", 5, None).await, Ok(whole));
+        let over = source.get(&http, "index.json", 4, None).await;
+        assert_eq!(over, Err("it is larger than 4 bytes".to_owned()));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_check_is_told_only_when_there_are_no_flows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, p) = (Server::start(), Publisher::new());
+    let wf = workflows(dir.path());
+    let db = dir.path().join("state/workflows/workflows.sqlite");
+    let db = rusqlite::Connection::open(db).unwrap();
+    db.execute(
+        "INSERT INTO orc_messages
+           (message_id, channel, direction, project_id, kind, body, state, created_at)
+         VALUES ('m', 'chat', 'inbound', 'proj', 'user', '{}', 'done', '2026-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    let told = || {
+        let count = "SELECT COUNT(*) FROM orc_messages WHERE kind = 'flows.missing'";
+        db.query_row(count, [], |r| r.get::<_, u32>(0)).unwrap()
+    };
+    let (index, files) = p.publish(1, &["1.0.0"]);
+    server.put("index.json", 200, None, &index);
+    for (path, bytes) in &files {
+        server.put(path, 200, None, bytes);
+    }
+    let config = p.config(&server.address);
+    let open = |saved: &str| Flows::open(&config, dir.path().join(saved), wf.clone());
+    let flows = open("flows").await.unwrap();
+    assert!(flows.check().await);
+    server.put("index.json", 500, None, b"");
+    assert!(!flows.check().await);
+    assert_eq!(told(), 0, "the saved flows still run");
+    let flows = open("empty").await.unwrap();
+    assert!(!flows.check().await);
+    assert_eq!(told(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
