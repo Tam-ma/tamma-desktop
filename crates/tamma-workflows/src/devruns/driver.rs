@@ -2675,7 +2675,7 @@ impl Workflows {
                         )
                     },
                 )
-                .map_err(|e| ("load_gate", e.to_string()))?;
+                .map_err(|e| (gate_refusal(&e), e.to_string()))?;
             if !ran(&out) {
                 return Err((
                     "did_not_start",
@@ -2913,6 +2913,8 @@ impl Workflows {
             saved_blobs: saved_blobs.clone(),
         };
 
+        // Set when the load gate turned a run away because Tamma is shutting down.
+        let shutting_down = std::cell::Cell::new(false);
         let run_one =
             |work_path: &Path| -> std::result::Result<crate::ports::CommandOutcome, String> {
                 if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
@@ -2933,7 +2935,12 @@ impl Workflows {
                             )
                         },
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| {
+                        if gate_refusal(&e) == SHUTTING_DOWN {
+                            shutting_down.set(true);
+                        }
+                        e.to_string()
+                    })?;
                 if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
                     return Err("run cancelled".into());
                 }
@@ -3073,6 +3080,10 @@ impl Workflows {
             }
         }
 
+        // A run the shutdown turned away decides nothing: the step runs after the restart.
+        if shutting_down.get() {
+            return BaseVerify::ShuttingDown;
+        }
         res
     }
 
@@ -3088,10 +3099,12 @@ impl Workflows {
         git: Option<&tamma_git::Git>,
         base: &str,
         cmd: Option<&Vec<String>>,
-    ) -> trusted::BaselineRerun {
+    ) -> Result<trusted::BaselineRerun> {
         match self.run_at(root, run_id, step_seq, git, base, None, cmd, |_, _| ()) {
-            Ok((out, _, ())) => trusted::BaselineRerun::from_outcome(&out),
-            Err((reason, detail)) => trusted::BaselineRerun::Skipped { reason, detail },
+            Ok((out, _, ())) => Ok(trusted::BaselineRerun::from_outcome(&out)),
+            // Shutting down: the step is left for the restart, not judged without the run.
+            Err((SHUTTING_DOWN, _)) => Err(crate::machine::shutting_down()),
+            Err((reason, detail)) => Ok(trusted::BaselineRerun::Skipped { reason, detail }),
         }
     }
 
@@ -4430,12 +4443,13 @@ impl Workflows {
                             facts.test_command.as_ref(),
                         )
                     } else {
-                        trusted::BaselineRerun::Skipped {
+                        Ok(trusted::BaselineRerun::Skipped {
                             reason: "changed_before_red",
                             detail: "the worktree had changes before red that the base commit does not hold".into(),
-                        }
+                        })
                     }
-                });
+                })
+                .transpose()?;
                 let red_input = trusted::RedInput {
                     baseline_rerun: rerun.as_ref(),
                     ..red_input
@@ -4921,6 +4935,9 @@ impl Workflows {
                                     );
                                     c.red_tests_sha256 = None;
                                 }
+                            }
+                            BaseVerify::ShuttingDown => {
+                                return Err(crate::machine::shutting_down());
                             }
                             BaseVerify::Unavailable(why) => {
                                 let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
@@ -5409,6 +5426,8 @@ impl Workflows {
 
         let (red_out, inspected) = match run_result {
             Ok((out, _, inspected)) => (out, inspected),
+            // Shutting down: nothing is recorded; the step runs after the restart.
+            Err((SHUTTING_DOWN, _)) => return Err(crate::machine::shutting_down()),
             Err((reason, detail)) => {
                 facts.red_refused = None;
                 facts.notes = Some(clip(
@@ -5490,25 +5509,27 @@ impl Workflows {
             trusted::RedCounts::RerunNeeded { old_failing, .. } => old_failing.clone(),
             _ => Vec::new(),
         };
-        let rerun = matches!(rc, trusted::RedCounts::RerunNeeded { .. }).then(|| {
-            if facts.dirty_before.is_empty() {
-                self.baseline_rerun(
-                    root,
-                    run_id,
-                    step_seq,
-                    git,
-                    &base,
-                    facts.test_command.as_ref(),
-                )
-            } else {
-                trusted::BaselineRerun::Skipped {
-                    reason: "changed_before_red",
-                    detail:
-                        "the worktree had changes before red that the base commit does not hold"
-                            .into(),
+        let rerun = matches!(rc, trusted::RedCounts::RerunNeeded { .. })
+            .then(|| {
+                if facts.dirty_before.is_empty() {
+                    self.baseline_rerun(
+                        root,
+                        run_id,
+                        step_seq,
+                        git,
+                        &base,
+                        facts.test_command.as_ref(),
+                    )
+                } else {
+                    Ok(trusted::BaselineRerun::Skipped {
+                        reason: "changed_before_red",
+                        detail:
+                            "the worktree had changes before red that the base commit does not hold"
+                                .into(),
+                    })
                 }
-            }
-        });
+            })
+            .transpose()?;
         let red_input = trusted::RedInput {
             baseline_rerun: rerun.as_ref(),
             ..red_input
@@ -5905,6 +5926,7 @@ impl Workflows {
                         c.head_red_tests_sha256 = None;
                     }
                 }
+                BaseVerify::ShuttingDown => return Err(crate::machine::shutting_down()),
                 BaseVerify::Unavailable(why) => {
                     let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
                     let _ = tracked_guard::restore_paths_from_baseline(
@@ -8608,6 +8630,23 @@ enum BaseVerify {
     Confirmed,
     Refused(String),
     Unavailable(String),
+    /// The load gate turned the run away because Tamma is shutting down: nothing is judged;
+    /// the step runs after the restart.
+    ShuttingDown,
+}
+
+/// How a run the load gate turned away is told apart in [`Workflows::run_at`]'s reasons: Tamma
+/// is shutting down, and the step is left for the restart.
+const SHUTTING_DOWN: &str = "shutting_down";
+
+/// The reason a heavy step the load gate did not let run gives: [`SHUTTING_DOWN`] for one the
+/// shutdown turned away, `load_gate` otherwise.
+fn gate_refusal(e: &WorkflowError) -> &'static str {
+    if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) {
+        SHUTTING_DOWN
+    } else {
+        "load_gate"
+    }
 }
 
 /// Overlays modified guarded test/helper files from `root` onto a scratch checkout of `base`.

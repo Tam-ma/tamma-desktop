@@ -1284,6 +1284,19 @@ impl Workflows {
         *crate::service::lock(&self.load_gate) = Some(Arc::new(LoadGate::new(source)));
     }
 
+    /// Shutting down (the gate is closed): a step whose check could not run is left for the
+    /// restart ([`shutting_down`]), never recorded as failed or skipped. `Ok` otherwise.
+    pub(crate) fn unless_shutting_down(&self) -> Result<()> {
+        let closed = crate::service::lock(&self.load_gate)
+            .as_ref()
+            .is_some_and(|gate| crate::service::lock(&gate.state).closed);
+        if closed {
+            Err(shutting_down())
+        } else {
+            Ok(())
+        }
+    }
+
     /// Shutting down: every step queued at the gate leaves the queue now, and none is let in.
     pub fn close_load_gate(&self) {
         if let Some(gate) = crate::service::lock(&self.load_gate).clone() {
@@ -1647,11 +1660,8 @@ impl Workflows {
                         .join(", ")
                 ),
             ),
-            "closed" => (
-                tamma_core::ErrorCode::ShuttingDown,
-                "MACHINE.LOAD.CLOSED",
-                "Tamma is shutting down".to_owned(),
-            ),
+            // The same as any step the shutdown stops: left for the restart, never failed.
+            "closed" => return Err(shutting_down()),
             _ => (
                 tamma_core::ErrorCode::Conflict,
                 "MACHINE.LOAD.CANCELLED",
@@ -2031,6 +2041,16 @@ impl Workflows {
             "unknown": judged["unknown"],
         })))
     }
+}
+
+/// What a heavy step the gate turned away at shutdown gets: [`crate::ports::DAEMON_STOPPING`],
+/// on which every driver leaves the step for the restart.
+pub(crate) fn shutting_down() -> WorkflowError {
+    WorkflowError::coded(
+        tamma_core::ErrorCode::ShuttingDown,
+        crate::ports::DAEMON_STOPPING,
+        "Tamma is stopping; the step runs again after the restart.",
+    )
 }
 
 #[cfg(test)]

@@ -8374,6 +8374,10 @@ impl Workflows {
                 clean,
             )
         })();
+        // A check the shutdown kept from running is not a failed one: left for the restart.
+        if tests.is_err() {
+            self.unless_shutting_down()?;
+        }
         let outcome = crate::done_gates::evaluate(&crate::done_gates::Inputs {
             landed: true,
             tests_passed: tests.is_ok(),
@@ -9361,6 +9365,7 @@ impl Workflows {
                 Some(&wf.workflow_id),
                 crate::machine::HeavyKind::MutationRun,
             )
+            // At shutdown the run is left for the restart ([`Self::unless_shutting_down`]).
             .map_err(|e| e.to_string())?;
         let mut run = || self.cfg.ports.runner.run(dir, test, mutation_timeout);
         // The runs are made once: an earlier check's verdict holds while the literal's file
@@ -10410,6 +10415,10 @@ impl Workflows {
                 ctx.texts.push(doc.clone());
             }
             let (base, mut base_tests) = self.base_evidence(wf, cheap_checks_ok, &ctx);
+            // A check the shutdown kept from running is not a failed one: left for the restart.
+            if base_tests.is_err() {
+                self.unless_shutting_down()?;
+            }
             let implementation = change_output(wf);
             let pr = self.verified_pr(wf);
             landed = base.landed_local || base.pr_open || base.pr_merged;
