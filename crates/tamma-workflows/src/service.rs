@@ -355,6 +355,9 @@ pub struct WorkflowState {
     /// Held while a shared flow's start checks for a run and starts one: two triggers at once
     /// start one run.
     pub(crate) shared_flow_starts: Mutex<()>,
+    /// The shared flow definitions the host provided ([`Self::set_shared_flows`]): none until
+    /// it does, and the app ships none of its own.
+    pub(crate) shared_flows: Mutex<Arc<crate::shared_flows::Loaded>>,
     /// The shared flows (id, version) already reported off by this process: said once each.
     pub(crate) shared_flows_reported_off:
         Mutex<std::collections::BTreeSet<(String, Option<String>)>>,
@@ -470,6 +473,7 @@ impl Workflows {
             project_repos: Mutex::new(None),
             repo_registry: Mutex::new(None),
             shared_flow_starts: Mutex::new(()),
+            shared_flows: Mutex::default(),
             shared_flows_reported_off: Mutex::default(),
             project_host: Mutex::new(None),
             kicker: Mutex::new(None),

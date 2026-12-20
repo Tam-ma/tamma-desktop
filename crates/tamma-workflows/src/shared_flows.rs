@@ -1,30 +1,33 @@
 //! Shared local flows: small, mostly mechanical flows that behave the same on every tier.
 //!
-//! Each one is a declarative definition shipped with the app, one file per version
-//! (`flows/<id>/<major.minor.patch>.json`): its id and version, the engine it needs, the
-//! triggers that start it (with their rules), and its steps. A step names one
-//! primitive action and the parameters the flow gives it. Code provides only the primitives
-//! ([`PRIMITIVES`]); every primitive enforces its own floors (caps, deadlines, path safety,
-//! locks), and a flow can ask for less than a floor, never more. On Lite and Full, Tamma AI and
-//! the Lite pack call a shared flow as one step by its id and read its facts back; they never
-//! re-implement it. The definitions change only with an app release, and every event a step
-//! records carries the flow's id and version.
+//! Each one is a declarative definition, one file per version
+//! (`<id>/<major.minor.patch>.json`): its id and version, the engine it needs, the triggers
+//! that start it (with their rules), and its steps. A step names one primitive action and the
+//! parameters the flow gives it. Code provides only the primitives ([`PRIMITIVES`]); every
+//! primitive enforces its own floors (caps, deadlines, path safety, locks), and a flow can ask
+//! for less than a floor, never more. On Lite and Full, Tamma AI and the Lite pack call a
+//! shared flow as one step by its id and read its facts back; they never re-implement it.
+//! Every event a step records carries the flow's id and version.
+//!
+//! The app ships no definition. The host provides them ([`Workflows::set_shared_flows`],
+//! from a folder [`load_dir`] reads); with none for a flow, a start says the flow is
+//! unavailable and runs nothing.
 //!
 //! The first shared flow is `project.repos.discover`: find the project's repositories
 //! (`repos.find`), record them (`repos.record`), and report what changed (`repos.report`).
 //!
-//! Loading: each definition is checked when the app loads it (its id, a version of 1 or more,
-//! at least one trigger, known primitives, and parameters each primitive takes). One that
-//! fails is off by itself, with its reason; the other flows still run. The definition format
-//! is `flows/shared-flow.schema.json`.
+//! Loading: each definition is checked when it loads (its id, a version of 1 or more, at
+//! least one trigger, known primitives, and parameters each primitive takes). One that fails
+//! is off by itself, with its reason; the other flows still run. The definition format is
+//! `flows/shared-flow.schema.json`.
 //!
 //! Privacy: repository paths, remote addresses and names (which come from folder names) stay
 //! in local tables (`repos_found` here, the project's repository list on the host). Run
 //! outputs and events carry counts, the bounds that applied and repository identities only.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -41,7 +44,7 @@ pub const REPOS_DISCOVER: &str = "project.repos.discover";
 pub const REPOS_EVENT: &str = "PROJECT.REPOS.DISCOVERED";
 /// Recorded by `repos.find`: counts and the bounds that applied.
 pub const FOUND_EVENT: &str = "PROJECT.REPOS.FOUND";
-/// Recorded when a start asks for a shipped flow whose definition did not load.
+/// Recorded when a start asks for a provided flow whose definition did not load.
 /// About a definition, not a run or a project: a family the store keeps no read model of.
 pub const DISABLED_EVENT: &str = "SHARED_FLOW.DEFINITION.DISABLED";
 
@@ -52,13 +55,6 @@ pub const PINNED_VERSION: &str = "flow_version";
 /// kind, an event shape or the definition schema. A definition names the lowest it needs
 /// (`requires.engine`), and a newer one than this engine is refused.
 pub const ENGINE_API_VERSION: u32 = 1;
-
-/// Every shared flow the app ships, as `(id, definition)`: each version is its own file,
-/// `flows/<id>/<major.minor.patch>.json`, never changed once shipped.
-const SHIPPED: &[(&str, &str)] = &[(
-    REPOS_DISCOVER,
-    include_str!("../flows/project.repos.discover/1.0.0.json"),
-)];
 
 /// A flow's version, `major.minor.patch`: patch a fix, minor a compatible addition, major a
 /// change to its contract (inputs, outputs, outcomes or step ids).
@@ -293,6 +289,65 @@ impl Loaded {
     pub fn broken(&self, id: &str) -> Option<&Broken> {
         self.broken.iter().find(|b| b.id == id)
     }
+
+    /// Whether `id` names a flow here, loaded or not: only `workflow.shared.run` starts one.
+    pub fn knows(&self, id: &str) -> bool {
+        self.flow(id).is_some() || self.broken(id).is_some()
+    }
+}
+
+/// Loads the definitions in `dir`, one file per version: `<dir>/<id>/<major.minor.patch>.json`.
+/// Other entries are not definitions and are passed over; a folder that is not there holds
+/// none. A file that cannot be read, or whose name is not the version it holds, is set aside
+/// with its reason like any other bad definition.
+pub fn load_dir(dir: &Path) -> Loaded {
+    let mut files: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .flat_map(|entry| {
+            let id = entry.file_name().to_string_lossy().into_owned();
+            std::fs::read_dir(entry.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(move |file| (id.clone(), file.path()))
+        })
+        .filter(|(_, path)| path.extension().is_some_and(|e| e == "json"))
+        .collect();
+    files.sort();
+    let mut loaded = Loaded::default();
+    for (id, path) in files {
+        let named = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            loaded.broken.push(Broken {
+                id,
+                version: Some(named),
+                reason: "the definition cannot be read".into(),
+            });
+            continue;
+        };
+        let one = load(&[(&id, &text)]);
+        loaded.broken.extend(one.broken);
+        for flow in one.flows {
+            let version = flow.version.to_string();
+            if version == named {
+                loaded.flows.push(flow);
+            } else {
+                loaded.broken.push(Broken {
+                    id: id.clone(),
+                    reason: format!("the file {named}.json holds version {version}"),
+                    version: Some(version),
+                });
+            }
+        }
+    }
+    loaded
 }
 
 /// Loads `files` (`(id, definition)`), checking each one; a bad one is set aside with its
@@ -422,32 +477,6 @@ fn check_params(action: &str, params: &Value) -> Result<&'static Primitive> {
             "no primitive action named {other}"
         ))),
     }
-}
-
-/// The shipped definitions, checked once.
-pub fn loaded() -> &'static Loaded {
-    static LOADED: OnceLock<Loaded> = OnceLock::new();
-    LOADED.get_or_init(|| load(SHIPPED))
-}
-
-/// The shipped flows that loaded.
-pub fn shipped() -> &'static [SharedFlow] {
-    &loaded().flows
-}
-
-pub fn shared_flow(id: &str) -> Option<&'static SharedFlow> {
-    loaded().flow(id)
-}
-
-/// Whether `id` names a shipped shared flow, loaded or not: only `workflow.shared.run`
-/// starts one.
-pub fn is_shared_flow(id: &str) -> bool {
-    SHIPPED.iter().any(|(shipped, _)| *shipped == id)
-}
-
-/// The shared flows as workflow definitions, for the catalog.
-pub fn definitions() -> Vec<WorkflowDefinition> {
-    shipped().iter().map(SharedFlow::definition).collect()
 }
 
 /// How `repos.record` treats a recorded repository a search no longer finds.
@@ -784,7 +813,19 @@ impl Workflows {
     /// start says why. Two triggers at once start one run. An unknown or removed project
     /// starts nothing.
     pub fn shared_flow_run(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.shared_flow_run_in(loaded(), raw, principal)
+        let flows = self.shared_flows();
+        self.shared_flow_run_in(&flows, raw, principal)
+    }
+
+    /// Makes `flows` the shared flow definitions starts use, in place of any before: the app
+    /// ships none, so until the host provides them every start says the flow is unavailable.
+    pub fn set_shared_flows(&self, flows: Loaded) {
+        *crate::service::lock(&self.shared_flows) = Arc::new(flows);
+    }
+
+    /// The shared flow definitions the host provided.
+    pub fn shared_flows(&self) -> Arc<Loaded> {
+        crate::service::lock(&self.shared_flows).clone()
     }
 
     /// [`Self::shared_flow_run`] over the definitions in `flows`.
@@ -809,9 +850,16 @@ impl Workflows {
                 format!("The shared flow {} is off: {}", off.id, off.reason),
             ));
         }
-        let flow = flows
-            .flow(flow_id)
-            .ok_or_else(|| WorkflowError::invalid("unknown shared flow"))?;
+        // No definition provided: nothing runs, and the answer says so (never an error, so a
+        // project opening or a person's "Scan again" shows it as a plain line).
+        let Some(flow) = flows.flow(flow_id) else {
+            return Ok(json!({
+                "flow_id": flow_id,
+                "skipped": true,
+                "reason": "flow_unavailable",
+                "workflow_id": null,
+            }));
+        };
         let project_id = raw["project_id"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
@@ -885,6 +933,7 @@ impl Workflows {
                 let started = self.start_shared_flow(
                     json!({
                         "definition_id": flow.id,
+                        "title": flow.title,
                         "project_id": project_id,
                         "repo_path": folder.to_string_lossy(),
                         // The run pins the version it starts with.
@@ -893,6 +942,7 @@ impl Workflows {
                         "wait": false,
                     }),
                     principal,
+                    flow.definition(),
                 )?;
                 serde_json::from_value::<String>(started["workflow_id"].clone())?
             }
@@ -909,17 +959,31 @@ impl Workflows {
 mod tests {
     use super::*;
 
+    /// A made-up flow for these tests (the app ships no definition).
+    const SAMPLE_ID: &str = "sample.repos.scan";
+    const SAMPLE: &str =
+        include_str!("../tests/fixtures/sample-flows/sample.repos.scan/1.0.0.json");
+
+    fn sample() -> SharedFlow {
+        load(&[(SAMPLE_ID, SAMPLE)])
+            .flow(SAMPLE_ID)
+            .unwrap()
+            .clone()
+    }
+
     #[test]
-    fn every_shipped_flow_loads() {
-        let loaded = load(SHIPPED);
+    fn the_sample_flow_loads_and_is_known_by_its_id() {
+        let loaded = load(&[(SAMPLE_ID, SAMPLE)]);
         assert!(loaded.broken.is_empty(), "{:?}", loaded.broken);
-        assert_eq!(loaded.flows.len(), SHIPPED.len());
-        assert!(SHIPPED.iter().all(|(id, _)| is_shared_flow(id)));
-        assert!(!is_shared_flow("work"));
+        assert_eq!(loaded.flows.len(), 1);
+        assert!(loaded.knows(SAMPLE_ID));
+        assert!(!loaded.knows("work"));
+        // One that did not load is known too: a plain start still refuses it.
+        assert!(load(&[("broken.flow", "{")]).knows("broken.flow"));
     }
 
     fn discover_with(edit: impl FnOnce(&mut Value)) -> String {
-        let mut flow: Value = serde_json::from_str(SHIPPED[0].1).unwrap();
+        let mut flow: Value = serde_json::from_str(SAMPLE).unwrap();
         edit(&mut flow);
         flow.to_string()
     }
@@ -944,10 +1008,10 @@ mod tests {
             ("bad-json", "{\"id\": ", "does not parse"),
         ];
         for (id, text, why) in cases {
-            // Each one under its own id, beside the good shipped flow.
-            let text = text.replace(REPOS_DISCOVER, id);
-            let loaded = load(&[(id, &text), SHIPPED[0]]);
-            assert!(loaded.flow(REPOS_DISCOVER).is_some(), "{id}");
+            // Each one under its own id, beside the good sample flow.
+            let text = text.replace(SAMPLE_ID, id);
+            let loaded = load(&[(id, &text), (SAMPLE_ID, SAMPLE)]);
+            assert!(loaded.flow(SAMPLE_ID).is_some(), "{id}");
             assert!(loaded.flow(id).is_none(), "{id}");
             let off = loaded.broken(id).unwrap();
             assert!(off.reason.contains(why), "{id}: {}", off.reason);
@@ -955,9 +1019,9 @@ mod tests {
     }
 
     fn reason(text: &str) -> String {
-        let loaded = load(&[(REPOS_DISCOVER, text)]);
-        assert!(loaded.flow(REPOS_DISCOVER).is_none(), "{text}");
-        loaded.broken(REPOS_DISCOVER).unwrap().reason.clone()
+        let loaded = load(&[(SAMPLE_ID, text)]);
+        assert!(loaded.flow(SAMPLE_ID).is_none(), "{text}");
+        loaded.broken(SAMPLE_ID).unwrap().reason.clone()
     }
 
     #[test]
@@ -986,11 +1050,8 @@ mod tests {
         }
         for good in ["0.1.0", "1.0.0", "10.20.30"] {
             let text = discover_with(|f| f["version"] = json!(good));
-            let loaded = load(&[(REPOS_DISCOVER, &text)]);
-            assert_eq!(
-                loaded.flow(REPOS_DISCOVER).unwrap().version.to_string(),
-                good
-            );
+            let loaded = load(&[(SAMPLE_ID, &text)]);
+            assert_eq!(loaded.flow(SAMPLE_ID).unwrap().version.to_string(), good);
         }
     }
 
@@ -1030,7 +1091,7 @@ mod tests {
         let newer = reason(&discover_with(|f| f["requires"]["engine"] = json!(">=2")));
         assert_eq!(
             newer,
-            "project.repos.discover 1.0.0 needs engine >=2; this engine is 1"
+            "sample.repos.scan 1.0.0 needs engine >=2; this engine is 1"
         );
         // Said for that reason even when it uses what this engine cannot read.
         let unknown = reason(&discover_with(|f| {
@@ -1040,7 +1101,7 @@ mod tests {
         }));
         assert_eq!(
             unknown,
-            "project.repos.discover 1.0.0 needs engine >=3; this engine is 1"
+            "sample.repos.scan 1.0.0 needs engine >=3; this engine is 1"
         );
     }
 
@@ -1048,43 +1109,41 @@ mod tests {
     fn new_runs_use_the_highest_version_that_loaded() {
         let version = |v: &str| discover_with(|f| f["version"] = json!(v));
         let (a, b, c) = (version("1.2.0"), version("1.10.0"), version("1.9.3"));
-        let loaded = load(&[
-            (REPOS_DISCOVER, &a),
-            (REPOS_DISCOVER, &b),
-            (REPOS_DISCOVER, &c),
-        ]);
+        let loaded = load(&[(SAMPLE_ID, &a), (SAMPLE_ID, &b), (SAMPLE_ID, &c)]);
         assert!(loaded.broken.is_empty());
         assert_eq!(
-            loaded.flow(REPOS_DISCOVER).unwrap().version.to_string(),
+            loaded.flow(SAMPLE_ID).unwrap().version.to_string(),
             "1.10.0"
         );
     }
 
     #[test]
-    fn discovery_carries_the_flows_defaults_not_the_codes_caps() {
-        let flow = shared_flow(REPOS_DISCOVER).unwrap();
+    fn discovery_carries_the_flows_parameters_not_the_codes_caps() {
+        let flow = sample();
         assert_eq!(flow.version.to_string(), "1.0.0");
         let StageDef::Action { params, .. } = &flow.stages[0] else {
             unreachable!()
         };
         let find: tamma_git::repos::FindParams = params_of("repos.find", params).unwrap();
-        assert_eq!(find.max_depth, 3);
+        assert_eq!(find.max_depth, 2);
         assert_eq!(find.roots, ["."]);
         assert!(find.skip.iter().any(|s| s == "node_modules"));
         assert!(!find.descend_into_repos);
         assert_eq!(find.skip_case, tamma_git::repos::SkipCase::Platform);
-        // The defaults sit under the code's floors, so they apply as written.
+        // The parameters sit under the code's floors, so they apply as written.
         assert_eq!(find.clamped_to(tamma_git::repos::FLOORS), find);
         assert_eq!(
             flow.triggers["project-opened"].skip_if_completed_within_secs,
-            Some(600)
+            Some(300)
         );
         assert!(flow.triggers.contains_key("project-added"));
     }
 
     #[test]
-    fn a_shared_flow_is_in_the_catalog_and_runs_without_accounts() {
-        let def = crate::engine::definition(REPOS_DISCOVER).unwrap();
+    fn a_shared_flow_runs_without_accounts_and_is_not_in_the_built_in_catalog() {
+        // Only `workflow.shared.run` starts it, from the definitions the host provided.
+        assert!(crate::engine::definition(SAMPLE_ID).is_none());
+        let def = sample().definition();
         assert!(def.local_only());
         assert!(!def.writes_repo());
         let ids: Vec<&str> = def.stages.iter().map(StageDef::id).collect();
@@ -1096,7 +1155,7 @@ mod tests {
 
     #[test]
     fn a_run_counts_as_recent_by_the_outcomes_its_trigger_lists() {
-        let flow = shared_flow(REPOS_DISCOVER).unwrap();
+        let flow = &sample();
         let opened = &flow.triggers["project-opened"];
         let listed: Vec<&str> = opened
             .outcomes
