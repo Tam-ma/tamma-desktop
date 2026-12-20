@@ -47,7 +47,7 @@ ended, so a row with a thread is now a leftover only when the thread runtime say
 gone or closed. A held step whose project has leftovers starts `project.processes.stop` once per
 hold when the flow lists `heavy-hold`. A failed lookup of the run's project or folder, and a
 read that panics, leave values unknown instead of failing the step. Tamma's own folder is always
-read, tickets leave the line through a guard, a CPU share needs a 200 ms window, recorded rows
+read, tickets leave the line through a guard, a CPU share is measured over at least 200 ms (sysinfo's shortest interval), recorded rows
 are read newest first and capped per project, and the brain's project checks are heavy steps
 too. The engine API stays at 2: #965, #966 and #967 ship in the same release.
 
@@ -74,6 +74,16 @@ under 256 MB fails the step after the wait; a read gets at least a second. An ag
 to the project the turn registry names, so another project's chat or dev-run turn shows as
 another project's.
 
+The re-review found a shutdown or a cancel during the gate's read lost to the cut-short reading
+(the step ran, or was said to have an unreadable disk). Now either wins, with or without a flow,
+and nothing of the read is kept. With no CPU sample in the flow's window (the first read, or
+after an idle gap) the OS takes a second sample 200 ms later instead of reporting unknown, so
+the flow's `on_unknown.cpu` no longer applies to a first read. The disk floor asks for no CPU
+and never pauses, and a process scan is timed after that pause. A step Tamma stopping turned
+away leaves its brain run `interrupted`, as a hard stop does, never `cancelled` as a person's
+cancel reads. Each shutdown arm (re-run at baseline, base verification in coding and in a
+session, red's run on commit A, each completion sweep) has a test that stops a run inside it.
+
 ## What we learned
 A cached reading needs its key: what was read belongs with when it was read.
 
@@ -96,7 +106,15 @@ count relaxed once stays open for every later step.
 
 FIFO across kinds is head-of-line blocking: order within a kind, let a kind with room pass.
 
+A source that closes the gate while it is read for the Nth heavy step tests each shutdown arm:
+the run is stopped inside the arm, with no hook in the code under test.
+
+A check that the gate is closed must come after any wait as well as before it: a shutdown that
+lands during a slow read otherwise loses to the read's cut-short answer.
+
 ## Open
+- Brain runs are not resumed locally: an `interrupted` run stays so, and on the Brain side
+  the run stays open with no receipt.
 - Asking for the reading in chat or from the status bar (`status-request`), and for the stop
   (`person-request`): #966b. Until then the gate reads the check's limits and nothing in the app
   starts a run of it.
