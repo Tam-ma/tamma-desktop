@@ -8968,8 +8968,9 @@ mod tests {
     /// checkout's own, unguarded git), the read of the missing base blob still runs no
     /// `uploadpack`: `GuardedRead` itself sets `GIT_NO_LAZY_FETCH`. The same read with plain git
     /// does run it, so the fixture is one that fetches. The read past the settings check needs a
-    /// git confirmed to honour the variable ([`tamma_git::repo_guard::lazy_fetch_guard_available`]); on
-    /// any other that part prints SKIPPED, and the refusal and the control still run.
+    /// git confirmed to honour the variable
+    /// ([`tamma_git::repo_guard::lazy_fetch_guard_available`]); on any other that part prints
+    /// SKIPPED, and the refusal and the control still run.
     #[cfg(unix)]
     #[test]
     fn a_missing_object_is_never_fetched_even_past_the_settings_check() {

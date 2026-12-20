@@ -121,6 +121,9 @@ Round 7 (re-check of round 6):
 Re-review of round 7 (no blockers): the probe's answer was recorded by the first call,
 whatever it was and whichever git it asked. It is now kept per git program, and only for a git
 that answered. The probe is also asserted on a real git, and the fake gits check argument order.
+The event was renamed from `REPO_GUARD.LAZY_FETCH_GUARD_UNAVAILABLE` to
+`REPO_GUARD.LAZY_FETCH_GUARD_UNCONFIRMED`: a git without the option may still honour the
+variable. The check that offline checks set `GIT_ALLOW_PROTOCOL` empty now runs on Windows too.
 
 ## What we learned
 - Git reads a bare boolean key (`promisor` with no `=`) as true, and
@@ -179,14 +182,7 @@ that answered. The probe is also asserted on a real git, and the fake gits check
   in the test repo) before changing code.
 
 ## Open
-- Main's preview worktree setup runs `git status` without `repo_guard`
-  (`tamma_git::deps::worktree_has_manifest_or_lockfile_diff`), so a checkout's own
-  `filter.<x>.clean` runs before the preview-command approval. The probe in #922 saw it run.
-  Main's manifest scan (`git ls-files` in `RepoManifestCache`) also runs without
-  `SAFE_OPTIONS`. Both need their own PR (#936, #937).
-- `VisualPreviewWorktree::create` runs `git worktree add` with plain git, so a partial
-  clone could fetch through its own transport settings. The git-guard PR (#936, #937)
-  fixes it.
+- See #936 and #937.
 - Fingerprint gaps that predate #922: a file over 4 MiB is hashed by its length only, and
   an unreadable file hashes the same on both sides. Both need their own PR.
 - `process_parsed_segment` still follows `.npmrc` references from nested PM config files

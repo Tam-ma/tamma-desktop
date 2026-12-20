@@ -417,27 +417,21 @@ pub fn lazy_fetch_guard_available(git: &Git, dir: &Path) -> bool {
 type Probed = Mutex<HashSet<(PathBuf, String)>>;
 
 /// The event to record when `git` cannot confirm that it honours `GIT_NO_LAZY_FETCH`: lazy
-/// fetching is then known to be kept off only by refusing partial clones. At most once for each
-/// git program in `probed`; a probe that gave no answer records nothing and is asked again.
+/// fetching is then kept off, as far as can be confirmed, only by refusing partial clones. At
+/// most once for each git program in `probed`; a probe that gave no answer records nothing and
+/// is asked again. The lock is held across the probe, so two callers never both note it.
 fn lazy_fetch_guard_note(probed: &Probed, git: &Git, dir: &Path) -> Option<&'static str> {
     let program = (git.binary().to_owned(), git.version().to_owned());
-    if probed
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&program)
-    {
+    let mut probed = probed.lock().unwrap_or_else(|e| e.into_inner());
+    if probed.contains(&program) {
         return None;
     }
     let found = lazy_fetch_guard(git, dir);
     if found == LazyFetchGuard::NotProbed {
         return None;
     }
-    let first = probed
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(program);
-    (first && found == LazyFetchGuard::Unconfirmed)
-        .then_some("REPO_GUARD.LAZY_FETCH_GUARD_UNCONFIRMED")
+    probed.insert(program);
+    (found == LazyFetchGuard::Unconfirmed).then_some("REPO_GUARD.LAZY_FETCH_GUARD_UNCONFIRMED")
 }
 
 /// Records [`lazy_fetch_guard_note`], once per git program.
@@ -598,17 +592,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Strict about the order: `--no-lazy-fetch version` ends the command line (the option
         // after `version` is an argument of `version`, not git's).
-        let fake = |name: &str, on_flag: &str| {
+        let fake_version = |name: &str, version: &str, on_flag: &str| {
             let path = dir.path().join(name);
             tamma_core::spawn_retry::write_executable(
                 &path,
                 format!(
-                    "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'git version 2.50.0'; exit 0; fi\nwhile [ $# -gt 2 ]; do shift; done\nif [ \"$1 $2\" != '--no-lazy-fetch version' ]; then exit 64; fi\n{on_flag}\n"
+                    "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'git version {version}'; exit 0; fi\nwhile [ $# -gt 2 ]; do shift; done\nif [ \"$1 $2\" != '--no-lazy-fetch version' ]; then exit 64; fi\n{on_flag}\n"
                 ),
             )
             .unwrap();
             Git::with_binary(path).unwrap()
         };
+        let fake = |name: &str, on_flag: &str| fake_version(name, "2.50.0", on_flag);
         let refuses = "echo 'unknown option: --no-lazy-fetch' >&2; exit 129";
         let old = fake("old-git", refuses);
         let other_old = fake("other-old-git", refuses);
@@ -630,6 +625,10 @@ mod tests {
         assert_eq!(note(&old, dir.path()), event);
         assert_eq!(note(&old, dir.path()), None);
         assert_eq!(note(&other_old, dir.path()), event);
+        // The same path holding another version is another git program: noted afresh.
+        let upgraded = fake_version("old-git", "2.50.1", refuses);
+        assert_eq!(note(&upgraded, dir.path()), event);
+        assert_eq!(note(&upgraded, dir.path()), None);
     }
 
     /// The probe says yes on a real git that has the option (2.45.0 or later).
