@@ -8,7 +8,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::*;
 use serde_json::{json, Value};
@@ -143,18 +143,65 @@ async fn all_events(c: &mut Client) -> String {
     out
 }
 
+/// Tells a stalled daemon from a slow one, for waits on a chain of daemon steps (a proposal
+/// approved, a workflow run, a child provider turn). Such a wait gives up only when the event
+/// store's head has not moved for [`WAIT`], never on a total time for the whole chain: on a
+/// loaded CI runner every step is slower and the chain can take several times `WAIT`, while a
+/// broken chain stops writing events and still fails within `WAIT` of its last step.
+struct Progress {
+    head: Value,
+    moved: Instant,
+}
+
+impl Progress {
+    async fn new(c: &mut Client) -> Self {
+        Self {
+            head: store_head(c).await,
+            moved: Instant::now(),
+        }
+    }
+
+    /// Whether the daemon has written no event for `WAIT`.
+    async fn stalled(&mut self, c: &mut Client) -> bool {
+        let head = store_head(c).await;
+        if head != self.head {
+            self.head = head;
+            self.moved = Instant::now();
+        }
+        self.moved.elapsed() >= WAIT
+    }
+
+    /// Panics, naming `what` the test was waiting for, once the daemon has written no event
+    /// for `WAIT`.
+    async fn ensure_moving(&mut self, c: &mut Client, what: &str) {
+        assert!(
+            !self.stalled(c).await,
+            "{what}: the daemon wrote no event for {WAIT:?}"
+        );
+    }
+}
+
+/// The sequence number of the newest committed event.
+async fn store_head(c: &mut Client) -> Value {
+    let page = c
+        .call("events.replay", json!({"after_seq": "0", "limit": 1}))
+        .await
+        .unwrap();
+    page["head"].clone()
+}
+
 /// Waits until the journal contains `needle`. Workflow events reach the store from the
 /// outbox only after their transaction commits, so a terminal `workflow.status` can be
 /// read a moment before the event that explains it lands: sampling the journal once races
 /// that flush.
 async fn wait_for_events(c: &mut Client, needle: &str) {
-    tokio::time::timeout(WAIT, async {
-        while !all_events(c).await.contains(needle) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("`{needle}` never reached the event store"));
+    let mut progress = Progress::new(c).await;
+    while !all_events(c).await.contains(needle) {
+        progress
+            .ensure_moving(c, &format!("`{needle}` never reached the event store"))
+            .await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 fn start_params(wait: bool) -> Value {
@@ -940,19 +987,9 @@ async fn chat_approval_starts_a_cloud_playbook_in_the_project_dock() {
     let approval = json!({"project_id":"shop","proposal_id":proposal["proposal_id"]});
     let run = c.call("orc.approve_start", approval.clone()).await.unwrap();
     let query = json!({"workflow_id":run["workflow_id"]});
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let s = c.call("workflow.status", query.clone()).await.unwrap();
-            if s["status"] != "running" {
-                assert_eq!(s["completion_check"]["verdict"], "not_finished");
-                common::assert_ended(&s);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let s = terminal(&mut c, query.clone()).await;
+    assert_eq!(s["completion_check"]["verdict"], "not_finished");
+    common::assert_ended(&s);
     assert_eq!(
         c.call("orc.approve_start", approval).await.unwrap()["workflow_id"],
         run["workflow_id"]
@@ -1046,17 +1083,15 @@ async fn approved(c: &mut Client, proposal: &Value) -> Value {
 }
 
 async fn terminal(c: &mut Client, query: Value) -> Value {
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let s = c.call("workflow.status", query.clone()).await.unwrap();
-            if s["status"] != "running" {
-                return s;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut progress = Progress::new(c).await;
+    loop {
+        let s = c.call("workflow.status", query.clone()).await.unwrap();
+        if s["status"] != "running" {
+            return s;
         }
-    })
-    .await
-    .unwrap()
+        progress.ensure_moving(c, "the workflow never ended").await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1173,22 +1208,22 @@ async fn cloud_implementation_requires_its_own_policy_approval() {
         .await
         .unwrap();
     let q = approved(&mut c, &p).await;
-    let task = tokio::time::timeout(WAIT, async {
-        loop {
-            let inbox = c.call("task.inbox", q.clone()).await.unwrap();
-            if let Some(t) = inbox["tasks"].as_array().unwrap().first() {
-                break t.clone();
-            }
-            let s = c.call("workflow.status", q.clone()).await.unwrap();
-            assert_eq!(
-                s["status"], "running",
-                "implementation ran without an approval"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut progress = Progress::new(&mut c).await;
+    let task = loop {
+        let inbox = c.call("task.inbox", q.clone()).await.unwrap();
+        if let Some(t) = inbox["tasks"].as_array().unwrap().first() {
+            break t.clone();
         }
-    })
-    .await
-    .unwrap();
+        let s = c.call("workflow.status", q.clone()).await.unwrap();
+        assert_eq!(
+            s["status"], "running",
+            "implementation ran without an approval"
+        );
+        progress
+            .ensure_moving(&mut c, "no approval task appeared")
+            .await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     assert_eq!(task["action_key"], "agent-action:implement-task");
     assert!(mock.receipts().is_empty());
     c.call("task.respond",json!({"task_id":task["task_id"],"expected_revision":task["revision"],"response":"reject","command_id":"reject-cloud-action"})).await.unwrap();
@@ -1232,33 +1267,47 @@ async fn cloud_cancel_stops_active_child_provider_turn() {
         .await
         .unwrap();
     let q = approved(&mut c, &p).await;
-    let started = tokio::time::timeout(WAIT, async {
-        while factory.account("child").requests().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    // The chain from approval to the child's turn is several daemon steps; on a loaded runner
+    // it can outlast any fixed budget, so this gives up only when the workflow ends without
+    // the child or the daemon stops writing events.
+    let mut progress = Progress::new(&mut c).await;
+    let not_started = loop {
+        if !factory.account("child").requests().is_empty() {
+            break None;
         }
-    })
-    .await;
+        let s = c.call("workflow.status", q.clone()).await.unwrap();
+        if s["status"] != "running" {
+            break Some(format!("the workflow ended first: {s}"));
+        }
+        if progress.stalled(&mut c).await {
+            break Some(format!("the daemon wrote no event for {WAIT:?}"));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     // The scripted child waits for steering; a non-interactive turn would already have exited.
     tokio::time::sleep(Duration::from_millis(100)).await;
     let cancelled = c.call("workflow.cancel", q).await;
-    assert!(started.is_ok(), "child never started");
+    assert!(
+        not_started.is_none(),
+        "child never started: {not_started:?}"
+    );
     cancelled.unwrap();
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let runs = c.call("brain.run.list", json!({})).await.unwrap();
-            if runs["runs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|r| r["depth"] == 0 && r["status"] == "cancelled" && r["active"] == false)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut progress = Progress::new(&mut c).await;
+    loop {
+        let runs = c.call("brain.run.list", json!({})).await.unwrap();
+        if runs["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["depth"] == 0 && r["status"] == "cancelled" && r["active"] == false)
+        {
+            break;
         }
-    })
-    .await
-    .unwrap();
+        progress
+            .ensure_moving(&mut c, "the run never ended cancelled")
+            .await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(
         mock.count("/v1/workflows/next-step"),
         1,
@@ -1821,13 +1870,13 @@ async fn a_standalone_run_asks_for_the_test_command_once_and_starts_once_the_per
         .await
         .unwrap();
     assert_eq!(project["value"]["test_command"], candidates[0], "{project}");
-    tokio::time::timeout(WAIT, async {
-        while starts(&mock) < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the waiting runs never started");
+    let mut progress = Progress::new(&mut c).await;
+    while starts(&mock) < 2 {
+        progress
+            .ensure_moving(&mut c, "the waiting runs never started")
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     // Never asked again: the next run starts at once.
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
@@ -1851,16 +1900,16 @@ async fn an_edited_test_command_is_stored_and_a_waiting_run_goes_on() {
             .await
             .unwrap()
     });
-    let card = tokio::time::timeout(WAIT, async {
-        loop {
-            if let Some(card) = test_command_cards(&mut c).await.pop() {
-                break card;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut progress = Progress::new(&mut c).await;
+    let card = loop {
+        if let Some(card) = test_command_cards(&mut c).await.pop() {
+            break card;
         }
-    })
-    .await
-    .unwrap();
+        progress
+            .ensure_moving(&mut c, "no test-command card appeared")
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(starts(&mock), 0);
     let r = respond(
         &mut c,
