@@ -746,6 +746,31 @@ describe("Overview status from status-answer, tasks by person and role (D15-26 g
     expect(model.byRole.find((g) => g.actor === "Assignee")!.tasks.map((t) => t.tag)).toEqual(["Layla", "You"]);
   });
 
+  it("an assignee named for a former role reads as Tamma's agent in its canonical role; team aliases stay people", () => {
+    project();
+    const task = (id: string, assignee: string) => ({
+      id, title: `Task ${id}`, status: "in_progress" as const, priority: "medium" as const, milestoneId: null, projectId: "p1",
+      source: "linear" as const, url: "", assignee, labels: [],
+    });
+    daemon.state.tasks = [
+      // Former kinds of work: "Writer" is the tech writer now; "Lead" stood for two roles and names none.
+      task("W", "Writer"), task("T", "tech-writer"), task("L", "Lead"),
+      // New canonical roles: an unambiguous one is the agent; a team's shared alias is a person.
+      task("P", "Product Owner"), task("S", "Support"), task("O", "DevOps"), task("R", "SRE"), task("B", "DBA"),
+    ];
+    daemon.state.workflowRuns = { "wf-work": run("wf-work", "adl.feature") };
+    // A sub-thread still named for the former role joins the same role group.
+    daemon.state.subThreads = [{ id: "s-w", workflowId: "wf-docs", projectId: "p1", agent: "writer", title: "Docs", status: "running", lines: [] }];
+    const model = buildOverviewModel({ state: daemon.state, approvals: [], lawhEnabled: false });
+    const people = model.byUser.filter((g) => g.kind === "person").map((g) => g.actor).sort();
+    expect(people).toEqual(["DBA", "DevOps", "Lead", "SRE", "Support"]);
+    const agent = model.byUser.find((g) => g.actor === "Tamma")!;
+    expect(agent.tasks.map((t) => t.tag).sort()).toEqual(["Orchestrator", "Product owner", "Tech writer", "Tech writer", "Tech writer"]);
+    // One group per canonical role, however the tracker wrote it; the run with no sub-thread is the Orchestrator's.
+    const roles = model.byRole.filter((g) => g.kind === "agent").map((g) => [g.actor, g.tasks.length]);
+    expect(roles.sort()).toEqual([["Orchestrator", 1], ["Product owner", 1], ["Tech writer", 3]]);
+  });
+
   it("isolates mixed-direction titles in Arabic, in attributes as well as in text", async () => {
     project();
     i18n.setExperimental(["arabic"]);

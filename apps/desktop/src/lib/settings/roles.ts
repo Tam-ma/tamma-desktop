@@ -100,6 +100,22 @@ export function isRole(id: unknown): id is RoleId {
   return typeof id === "string" && (ROLE_IDS as readonly string[]).includes(id);
 }
 
+/**
+ * The Roles page's former kinds of work that stand for exactly one canonical role, as
+ * `tamma_core::roles::LEGACY` maps them. `lead` stood for two (product owner and researcher),
+ * so it names none.
+ */
+const FORMER_ROLES: Readonly<Record<string, RoleId>> = { chat: "orchestrator", writer: "tech_writer" };
+
+/**
+ * The one canonical role a name stands for, however it is written ("Tech writer", "tech-writer"
+ * and "tech_writer" are one), including the former names above. Null for any other name.
+ */
+export function canonicalRoleOf(name: string): RoleId | null {
+  const id = name.trim().toLowerCase().replace(/[\s_-]+/g, "_");
+  return isRole(id) ? id : (FORMER_ROLES[id] ?? null);
+}
+
 /** Reads `provider.roles.get`. Only the roles it lists are shown (unknown names are dropped), in the fixed order. */
 export function parseRolesView(raw: unknown): RolesView {
   const o = obj(raw);

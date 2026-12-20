@@ -38,6 +38,13 @@ folded. The baseline had been edited by hand, so it did not match what the guard
 standing at the copy's name let the upgrade run with no copy kept; the hub now refuses to
 open when it cannot write the copy.
 
+After main gained #909, the branch no longer built: the Overview imported `isWorkRole` from
+the settings roles, which this PR renamed to `isRole`. The Overview now reads roles through
+`canonicalRoleOf`, which maps the former names "Writer" and "Chat" to their canonical roles.
+A tracker assignee named for a role is Tamma's agent, except "Support", "DevOps", "SRE" and
+"DBA", which teams often give a shared human account, and "Lead", which stood for two roles.
+Those stay people.
+
 ## What we learned
 
 The act-sites baseline is keyed by function name and line text. Moving code into a new
@@ -59,6 +66,10 @@ Put the status in the key, and test both the key and the status by mutating each
 Never edit `act-sites.v1.json` by hand. The guard also counts sites in functions that call a
 recording helper, so a hand edit misses sites the guard marks "(event via helper)". Bless
 it, run `scripts/act-sites-table.py`, and diff the result.
+
+A rename that compiles on its own branch can still break code that lands on main meanwhile.
+Before renaming a shared export, grep main for its users, and decide what each one means
+under the new names instead of adding an alias.
 
 A read-only providers folder cannot test a failed hub write: opening the hub sets that
 folder back to 0700. Put a non-empty folder where the file goes instead. A check for "the
