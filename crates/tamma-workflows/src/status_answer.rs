@@ -3625,6 +3625,69 @@ mod tests {
         }
     }
 
+    /// A stale PR label `fix_stale` edits (or asks about) when `edit`; one it only flags
+    /// otherwise.
+    fn stale(n: u64, edit: bool) -> StaleSourceFinding {
+        StaleSourceFinding {
+            entity_key: format!("pr:{n}"),
+            stale_source_id: format!("label:{n}"),
+            stale_link: format!("https://example.invalid/pr/{n}"),
+            stale_claim: "in progress".into(),
+            live_source_id: format!("run:{n}"),
+            live_link: format!("tamma://run/{n}"),
+            live_state: "done".into(),
+            suggested_action: "update the label".into(),
+            stale_state: "in progress".into(),
+            target: edit.then(|| StaleTarget::PrLabel {
+                repo: "acme/shop".into(),
+                number: n,
+                label: "in-progress".into(),
+                live_label: Some("done".into()),
+            }),
+        }
+    }
+
+    /// #967 review, item 3: the stale list names every item `fix_stale` will edit or ask about,
+    /// whatever the flow's limit, and counts the flagged ones it leaves out.
+    #[test]
+    fn the_stale_list_names_every_item_to_be_edited_and_counts_the_rest() {
+        let limits = AnswerParams {
+            max_claims_per_section: 1,
+            ..AnswerParams::CEILINGS
+        };
+        let mut status = many_claims(1, 10);
+        status.stale_items = vec![
+            stale(1, false),
+            stale(2, true),
+            stale(3, false),
+            stale(4, true),
+            stale(5, true),
+        ];
+        let out = render_answer(&status, "status?", &limits);
+        for n in [2, 4, 5] {
+            assert!(
+                out.contains(&format!("https://example.invalid/pr/{n}")),
+                "{n}: {out}"
+            );
+        }
+        for n in [1, 3] {
+            assert!(
+                !out.contains(&format!("https://example.invalid/pr/{n} ")),
+                "{n}: {out}"
+            );
+        }
+        assert!(out.contains("- …and 2 more only flagged"), "{out}");
+        // With room, the flagged ones are listed too, and nothing is counted.
+        let all = render_answer(&status, "status?", &AnswerParams::CEILINGS);
+        for n in 1..=5 {
+            assert!(
+                all.contains(&format!("https://example.invalid/pr/{n}")),
+                "{n}: {all}"
+            );
+        }
+        assert!(!all.contains("only flagged"), "{all}");
+    }
+
     #[test]
     fn the_answer_lists_and_cuts_claims_as_the_flow_asks_and_never_cuts_a_link() {
         let limits = AnswerParams {
