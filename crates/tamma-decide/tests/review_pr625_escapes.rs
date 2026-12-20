@@ -249,8 +249,8 @@ fn a_relative_cd_with_cdpath_set_is_unknown() {
     std::fs::create_dir_all(l.home.join("inner")).unwrap();
     let home = l.home.to_string_lossy().into_owned();
     for line in [
-        format!("CDPATH={home}; cd inner && cat notes.txt"),
-        format!("export CDPATH={home}; cd inner && cat notes.txt"),
+        format!("CDPATH='{home}'; cd inner && cat notes.txt"),
+        format!("export CDPATH='{home}'; cd inner && cat notes.txt"),
     ] {
         let c = l.classify(&line, true);
         assert!(

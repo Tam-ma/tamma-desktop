@@ -228,11 +228,11 @@ fn l8_l9_l10_git_config_env_count_missing_global_and_abbreviations() {
 
     // L8: `GIT_CONFIG_COUNT` / `KEY_0` / `VALUE_0` with outside `insteadOf` -> 101!
     let cmd_l8_fetch = format!(
-        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.{}/.insteadOf GIT_CONFIG_VALUE_0=https://github.com/ git fetch origin",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0='url.{}/.insteadOf' GIT_CONFIG_VALUE_0=https://github.com/ git fetch origin",
         outside.display()
     );
     let cmd_l8_push = format!(
-        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.{}/.pushInsteadOf GIT_CONFIG_VALUE_0=https://github.com/ git push origin tamma/x",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0='url.{}/.pushInsteadOf' GIT_CONFIG_VALUE_0=https://github.com/ git push origin tamma/x",
         outside.display()
     );
     floor_with(
@@ -259,7 +259,7 @@ fn l8_l9_l10_git_config_env_count_missing_global_and_abbreviations() {
     // `load_global_git_url_rules` to fail closed; env prefix itself stays at 90, not 101).
     let missing_glob = tmp.p().join("nonexistent-global-config");
     let cmd_l9 = format!(
-        "GIT_CONFIG_GLOBAL={} git fetch origin",
+        "GIT_CONFIG_GLOBAL='{}' git fetch origin",
         missing_glob.display()
     );
     let (_id_l9, lv_l9) = bash_with(&ctx, &cmd_l9);

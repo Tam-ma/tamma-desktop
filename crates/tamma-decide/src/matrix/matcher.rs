@@ -17831,6 +17831,18 @@ fn git_env_bool_is_true(val: &str) -> bool {
 /// `insteadOf`/`pushInsteadOf` rules, honouring `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_SYSTEM`, and
 /// `GIT_CONFIG_GLOBAL` (from command env prefix or process env). Cached once per classification
 /// when no command-local git config env override is present.
+/// The file a `GIT_CONFIG_SYSTEM` or `GIT_CONFIG_GLOBAL` value names, or `None` when it can't
+/// be placed (the caller fails closed). `/dev/null` is git's empty config on every OS: git for
+/// Windows opens it as `nul`, so it stays as written. Placed like other paths, it has no drive
+/// on Windows and would fail closed.
+fn git_config_env_file(raw: &str, base_dir: Option<&Path>, ctx: &MatchContext) -> Option<PathBuf> {
+    if raw == "/dev/null" {
+        return Some(PathBuf::from(raw));
+    }
+    let rp = resolve_logical_path_for_ctx(raw, base_dir, ctx);
+    (!rp.unplaceable).then_some(rp.path)
+}
+
 fn load_global_git_url_rules(
     cmd_env: &[(String, String)],
     ctx: &MatchContext,
@@ -17878,11 +17890,9 @@ fn load_global_git_url_rules(
     // 1. System gitconfig(s): `GIT_CONFIG_SYSTEM` overrides `GIT_CONFIG_NOSYSTEM` and default paths.
     if let Some(sys_val) = env_override_value(cmd_env, "GIT_CONFIG_SYSTEM") {
         if !sys_val.is_empty() {
-            let rp = resolve_logical_path_for_ctx(&sys_val, base_dir, ctx);
-            if rp.unplaceable {
-                rules.failed_closed = true;
-            } else {
-                paths.push((rp.path, true));
+            match git_config_env_file(&sys_val, base_dir, ctx) {
+                Some(path) => paths.push((path, true)),
+                None => rules.failed_closed = true,
             }
         }
     } else {
@@ -17900,11 +17910,9 @@ fn load_global_git_url_rules(
     // while non-`NotFound` I/O errors, directories, > 1 MiB, `[include]`, or bad syntax fail closed.
     if let Some(glob_val) = env_override_value(cmd_env, "GIT_CONFIG_GLOBAL") {
         if !glob_val.is_empty() {
-            let rp = resolve_logical_path_for_ctx(&glob_val, base_dir, ctx);
-            if rp.unplaceable {
-                rules.failed_closed = true;
-            } else {
-                paths.push((rp.path, false));
+            match git_config_env_file(&glob_val, base_dir, ctx) {
+                Some(path) => paths.push((path, false)),
+                None => rules.failed_closed = true,
             }
         }
     } else if let Some(ref home) = ctx.home_dir {

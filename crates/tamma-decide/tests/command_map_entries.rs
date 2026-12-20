@@ -318,7 +318,7 @@ fn everyday_entries_round15_overraises_and_confirming_review_followups() {
     let dir_as_global = repo.parent().expect("parent").join("global-cfg-dir");
     std::fs::create_dir_all(&dir_as_global).expect("mkdir dir_as_global");
     let cmd_dir_global = format!(
-        "GIT_CONFIG_GLOBAL={} git fetch origin",
+        "GIT_CONFIG_GLOBAL='{}' git fetch origin",
         dir_as_global.display()
     );
     let res = check_shell_command(matrix, &map, &ctx, &cmd_dir_global);
@@ -445,11 +445,11 @@ fn state_root_writes_and_deletes_are_locked_at_101_even_at_dial_100() {
 
     // 2. Shell redirect, touch, cp, rm targeting StateRoot -> `fs.write.agent_permissions` (101).
     for cmd in [
-        format!("echo forged > {}", cache_file.display()),
-        format!("touch {}", cache_file.display()),
-        format!("rm -f {}", db_file.display()),
-        format!("rm -rf {}", state_root.display()),
-        format!("cp src/main.rs {}", cache_file.display()),
+        format!("echo forged > '{}'", cache_file.display()),
+        format!("touch '{}'", cache_file.display()),
+        format!("rm -f '{}'", db_file.display()),
+        format!("rm -rf '{}'", state_root.display()),
+        format!("cp src/main.rs '{}'", cache_file.display()),
     ] {
         let res = check_shell_command(matrix, &map, &ctx, &cmd);
         assert_eq!(
@@ -521,7 +521,7 @@ fn command_shape_redacts_secrets_paths_cwd_and_nonconforming_options() {
 
     // End-to-end check on an unmapped command carrying secrets, paths, and weird flags.
     let secret_cmd = format!(
-        "curl --token=sk-live-999999 -pMySecretPassword --sk-live-01234567890123456789012345678901234567890 --bad_opt=1 https://secret.internal/api {}/src/main.rs /home/alice/.ssh/id_rsa",
+        "curl --token=sk-live-999999 -pMySecretPassword --sk-live-01234567890123456789012345678901234567890 --bad_opt=1 https://secret.internal/api '{}/src/main.rs' /home/alice/.ssh/id_rsa",
         repo.display()
     );
     let res = check_shell_command(matrix, &map, &ctx, &secret_cmd);
