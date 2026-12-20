@@ -1,10 +1,14 @@
 //! Round-7 positive simple-subset gate (A'), fail-closed option allowlists (B1–B5),
 //! sed bracket/backup and awk in-place fixes (C1–C3), and over-raise baselines (D).
 #![allow(clippy::disallowed_types)]
+#[path = "support/foreign_env.rs"]
+mod foreign_env;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
+use tamma_decide::matrix::host_disk::hermetic_env;
 use tamma_decide::matrix::{
     classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
 };
@@ -20,6 +24,8 @@ fn classify_fixture(
     ctx: &MatchContext,
     call: &ToolCall,
 ) -> tamma_decide::matrix::Classification {
+    // The test's own environment: none of this process's variables (`foreign_env`).
+    let _env = hermetic_env(&[]);
     classify_call_with_map(matrix, ctx, call, fixture_map(), &ShippedLevels)
 }
 
@@ -684,4 +690,11 @@ fn d_over_raise_fixes_and_benign_baselines() {
             "benign baseline `{cmd}` over-raised to {gid} ({glv})"
         );
     }
+}
+
+/// Every other test here reads the same with every single-letter name set in this process's
+/// environment, as a CI job's `env:` may set `T`.
+#[test]
+fn the_tests_read_the_same_with_short_names_set() {
+    foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");
 }
