@@ -212,7 +212,9 @@ fn stop(wf: &Workflows, trigger: &str) -> Value {
 /// thread of its own, and a drive of a run another thread drives waits for that one. Looks
 /// again until no stop run is going (a run's end may start another).
 fn settle_stops(h: &Harness, wf: &Workflows) {
-    // A stop run that never settles fails the test instead of hanging it.
+    // A stop run that never settles fails the test instead of hanging it. Looked at between
+    // drives only: a drive that blocks inside the loop is not bounded by it (enough for a
+    // test helper).
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
         assert!(
@@ -807,6 +809,8 @@ fn a_stop_run_no_thread_can_drive_is_failed_and_not_joined() {
     assert_eq!(row_end(&h, id), None);
 
     after.set_stop_spawner_for_tests(None);
+    // `run-gone` has no run row, so its drive fails; the run counts as ended and its end
+    // starts the stop.
     after.drive("run-gone").unwrap_err();
     settle_stops(&h, &after);
     assert_eq!(
@@ -1495,14 +1499,19 @@ mod os {
     /// #965 review 2: a record that names this process's own group, its leader seen as ended,
     /// is refused: the group-by-id path never reaches the daemon's group.
     ///
-    /// #965 review 3: the test runs again in a helper process that leads a fresh process group
-    /// and plays the daemon, so code without the floor signals only the helper's group (the
-    /// helper ends, and the test fails), never the test runner's.
+    /// #965 review 3: the test runs again in a helper process that plays the daemon, in a fresh
+    /// process group a sleeper leads, so code without the floor signals only that group (the
+    /// helper ends, and the test fails), never the test runner's. The record names the group,
+    /// not the helper, so the check reaches the group-by-id floor rather than the one on the
+    /// daemon's own process.
     #[test]
     fn a_record_naming_the_daemons_own_group_is_refused_on_this_computer() {
         if std::env::var_os(OWN_GROUP_HELPER).is_some() {
             return refuse_own_group();
         }
+        // A fresh group led by a sleeper; the helper joins it without leading it, so the
+        // record names a group the daemon is in but whose id is not the daemon's own id.
+        let mut leader = sleeper();
         let out = Command::new(std::env::current_exe().unwrap())
             .args([
                 OWN_GROUP_TEST,
@@ -1513,19 +1522,26 @@ mod os {
             ])
             .env(OWN_GROUP_HELPER, "1")
             .stdin(Stdio::null())
-            .process_group(0)
-            .output()
-            .unwrap();
+            .process_group(i32::try_from(leader.id()).unwrap())
+            .output();
+        let _ = leader.kill();
+        leader.wait().unwrap();
+        let out = out.unwrap();
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "{:?}\n{said}", out.status);
         // The helper ran this one test, not none.
         assert!(said.contains("1 passed"), "{said}");
     }
 
-    /// The body of the test above, in the helper: its own group is the "daemon's".
+    /// The body of the test above, in the helper: its group, which the sleeper leads, is the
+    /// "daemon's"; the record names it, its leader seen as ended.
     fn refuse_own_group() {
         let own = u32::try_from(nix::unistd::getpgrp().as_raw()).unwrap();
-        assert_eq!(own, std::process::id(), "the helper leads a fresh group");
+        assert_ne!(
+            own,
+            std::process::id(),
+            "the helper is in a group it does not lead"
+        );
         let h = Harness::new();
         let wf = open(&h);
         wf.set_process_control(Arc::new(LeaderGone { gone: own }));
