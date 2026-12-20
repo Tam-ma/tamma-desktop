@@ -19,6 +19,8 @@
 //!   settings), for `git-commit-push`.
 //! * [`hook_setup`] — the project's hooks, and whether an agent changed them.
 //! * [`init`] — `git init` in a folder the person asked to make a repository (never on its own).
+//! * [`repos`] — `repos.find`, the bounded search for a project's repositories (flow parameters,
+//!   code floors).
 #![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod attribution;
@@ -34,6 +36,7 @@ pub mod reconcile;
 pub mod registry;
 pub mod repo_guard;
 pub mod repo_lock;
+pub mod repos;
 pub mod restore;
 pub mod runner;
 pub mod secret_guard;

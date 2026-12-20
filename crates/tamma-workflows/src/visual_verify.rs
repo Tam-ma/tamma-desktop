@@ -1058,6 +1058,11 @@ pub struct PreviewProcessGuard {
     child: Child,
     pid: u32,
     _pid_guard: tamma_core::agent_pids::AgentPidGuard,
+    /// Its process id and start time, read right after it started.
+    anchor: Option<tamma_providers::run_ports::ProcessAnchor>,
+    /// Its row in the recorded-process registry: dropped after the group is ended, which
+    /// closes the row. A row left open (a crash) is what `project.processes.stop` stops.
+    recorded: Option<crate::processes::RecordedProcess>,
 }
 
 impl PreviewProcessGuard {
@@ -1068,11 +1073,31 @@ impl PreviewProcessGuard {
             child,
             pid,
             _pid_guard,
+            anchor: None,
+            recorded: None,
         }
     }
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// Records this preview for `wf`'s project (on Unix it leads its own process group).
+    /// Without a start time nothing is recorded.
+    fn record(
+        &mut self,
+        workflows: &crate::Workflows,
+        wf: &crate::engine::WorkflowRow,
+    ) -> Result<()> {
+        if let Some(anchor) = self.anchor {
+            self.recorded = workflows.record_process(
+                crate::processes::ProcessOwner::of_run(wf),
+                crate::processes::ProcessKind::Preview,
+                anchor,
+                cfg!(unix),
+            )?;
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -6415,7 +6440,7 @@ impl Workflows {
         )?;
 
         // Start or locate the app under test in `preview_root` (the exact checkout governed above).
-        let (target_url, app_guard) = match resolve_app_under_test(
+        let (target_url, mut app_guard) = match resolve_app_under_test(
             preview_url,
             preview_commands,
             preview_root,
@@ -6463,6 +6488,11 @@ impl Workflows {
         // - an external URL where the user explicitly opted in (`allow_interactive_flow: true`,
         //   which also forced a human consent gate above, and respecting `allow_remote_interactions`), OR
         // - a local static HTML page served read-only on loopback by Tamma.
+        // A preview Tamma started is recorded for its project, so a crash cannot leave it
+        // running unseen: `project.processes.stop` finds it by its id and start time.
+        if let AppUnderTest::PreviewProcess(preview) = &mut app_guard {
+            preview.record(self, wf)?;
+        }
         let fell_back_to_static = matches!(app_guard, AppUnderTest::StaticServer { .. })
             && (!asked.trim().is_empty() || !design.is_empty());
         let allow_interactive_flow =
@@ -9842,6 +9872,7 @@ fn start_preview_command_with_probe(
     // any further work and any early return/timeout kills the whole group and unregisters it.
     let mut guard = PreviewProcessGuard::new(child, agent_pids);
     let anchor = tamma_providers::run_ports::ProcessAnchor::capture_with(guard.pid(), probe);
+    guard.anchor = Some(anchor);
 
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     if let Some(stdout) = guard.child.stdout.take() {

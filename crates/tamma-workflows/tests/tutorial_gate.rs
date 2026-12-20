@@ -60,7 +60,8 @@ fn nothing_runs_by_itself_until_the_tutorial_is_finished() {
     assert_eq!(dial["value"], 100);
     assert_eq!(dial["effective_value"], 0);
     assert_eq!(dial["automation_paused_for_tutorial"], true);
-    // Only the plain reads (level 0, owner's rule: reads are level 0 and never ask) run.
+    // Only level-0 actions run: the plain reads (owner's rule: reads are level 0 and never
+    // ask) and Tamma's own bookkeeping listed below.
     let mut reads = Vec::new();
     for desc in &shipped_catalog().descriptors {
         if desc.shipped_min_autonomy == 0 {
@@ -77,7 +78,12 @@ fn nothing_runs_by_itself_until_the_tutorial_is_finished() {
     }
     reads.sort_unstable();
     // The plain reads, and Tamma's own wrappers for the person's added MCP servers, whose
-    // tool call is decided on its own as `mcp__<server>__<tool>`.
+    // tool call is decided on its own as `mcp__<server>__<tool>`. One write is here too:
+    // `project.repos.record` is Tamma's own bookkeeping (owner ruling on #947). It writes only
+    // Tamma's own rows for one project, never a file or a repository, and every path it keeps
+    // is re-checked against the project root, so it never asks, before the tutorial or after.
+    // A second: `process.stop.recorded` stops only a process Tamma started and recorded, matched
+    // by its id and start time (owner dial on #958: stopping Tamma's own never asks).
     assert_eq!(
         reads,
         [
@@ -85,7 +91,11 @@ fn nothing_runs_by_itself_until_the_tutorial_is_finished() {
             "git.read",
             "mcp.server.start",
             "mcp.servers.call",
-            "mcp.servers.read"
+            "mcp.servers.read",
+            "process.stop.recorded",
+            "project.processes.list",
+            "project.repos.find",
+            "project.repos.record"
         ]
     );
     // Actions that can wait for a person wait (pause), rather than failing.

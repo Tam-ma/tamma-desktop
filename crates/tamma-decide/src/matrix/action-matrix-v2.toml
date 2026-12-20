@@ -1370,6 +1370,62 @@ aliases  = ["tool:git.init"]
 note     = "New. Tamma never makes a repository on its own; this is the person's request (the project_create `git` option, New project's checkbox, Make this a Git repo). In a shell, only a plain `git init` in the run's own folder (no template, separate git dir or bare repository) is this action, through the command map."
 
 [[action]]
+id       = "project.repos.find"
+level    = 0
+about    = "Look for the Git repositories in a project's folder and its subfolders: folder names, default branch and remote only, no file opened."
+examples = ["the project.repos.discover flow finds web and api under the project folder"]
+match    = []
+judged   = true                 # picked by the shared flow project.repos.discover
+traits   = { group = "platform-automation", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "tamma"
+verb     = ["read"]
+where    = ["in"]
+aliases  = ["platform-task:project.repos.find"]
+note     = "New. A read: level 0. The search keeps its own floors (depth, entry and time caps, no links followed, never outside the project folder) whatever the flow asks."
+
+[[action]]
+id       = "project.repos.record"
+level    = 0
+about    = "Record in Tamma's own list which Git repositories a project holds, as the project.repos.discover flow found them. No file or repository changes."
+examples = ["the project.repos.discover flow records web and api as the project's repositories"]
+match    = []
+judged   = true                 # picked by the shared flow project.repos.discover
+traits   = { group = "platform-automation", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+aliases  = ["effect:project.repos.record"]
+note     = "New. Tamma's own bookkeeping, like the repository check's records: level 0, so it never asks, before the tutorial or after (owner ruling on #947). It changes only Tamma's list, never a file; a repository the person took out stays out. The person's own add and remove are person-only requests, not this action."
+
+[[action]]
+id       = "project.processes.list"
+level    = 0
+about    = "List the processes Tamma recorded for a project's runs (preview and dev servers, test runners, browsers, emulators, daemons): kinds and counts, nothing changes."
+examples = ["the project.processes.stop flow lists the preview server a crashed run left open"]
+match    = []
+judged   = true                 # picked by the shared flow project.processes.stop
+traits   = { group = "platform-automation", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "tamma"
+verb     = ["read"]
+where    = ["in"]
+aliases  = ["platform-task:project.processes.list"]
+note     = "New. A read of Tamma's own registry: level 0."
+
+[[action]]
+id       = "process.stop.recorded"
+level    = 0
+about    = "Stop a process Tamma itself started for a project's run and recorded, matched by its process id and start time: asked to end first, ended only after the flow's wait."
+examples = ["the project.processes.stop flow stops the preview server a crashed run left running"]
+match    = []
+judged   = true                 # picked by the shared flow project.processes.stop
+traits   = { group = "platform-automation", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["delete"]
+where    = ["tamma"]
+aliases  = ["effect:process.stop.recorded"]
+note     = "New. Tamma's own recorded processes only (owner dial on #958: stopping them never asks, so level 0). The id and start time must both match the record right before each signal, so a reused id is never touched; a process Tamma did not record has no way to be named. Not process.stop.own (an agent's KillShell/TaskStop, 25) nor process.kill.other (85)."
+
+[[action]]
 id       = "watch.cancel"
 level    = 25
 about    = "Cancel one of the project's watchers or wake-ups."

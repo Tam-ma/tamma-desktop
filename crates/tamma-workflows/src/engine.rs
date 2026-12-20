@@ -307,6 +307,14 @@ pub enum StageDef {
         stage_id: String,
         op: crate::repo_hygiene::LocalOp,
     },
+    /// A step of a shared local flow (see [`crate::shared_flows`]): one primitive action with
+    /// the parameters the flow definition gives it. The action enforces its own floors.
+    Action {
+        stage_id: String,
+        action: String,
+        #[serde(default)]
+        params: Value,
+    },
 }
 
 impl StageDef {
@@ -317,7 +325,8 @@ impl StageDef {
             StageDef::Implement { stage_id, .. }
             | StageDef::VisualVerify { stage_id, .. }
             | StageDef::Effect { stage_id, .. }
-            | StageDef::Local { stage_id, .. } => stage_id,
+            | StageDef::Local { stage_id, .. }
+            | StageDef::Action { stage_id, .. } => stage_id,
         }
     }
 
@@ -326,6 +335,9 @@ impl StageDef {
         match self {
             StageDef::Lifecycle { .. } => false,
             StageDef::Local { op, .. } => op.mutating(),
+            StageDef::Action { action, .. } => {
+                crate::shared_flows::primitive(action).is_none_or(|p| p.mutating)
+            }
             _ => true,
         }
     }
@@ -342,6 +354,8 @@ impl StageDef {
             StageDef::VisualVerify { .. } => crate::visual_verify::ACTION_VISUAL_VERIFY.into(),
             StageDef::Effect { action_key, .. } => action_key.clone(),
             StageDef::Local { op, .. } => op.action_key().into(),
+            StageDef::Action { action, .. } => crate::shared_flows::primitive(action)
+                .map_or_else(|| format!("shared-flow:{action}"), |p| p.action_key.into()),
         }
     }
 
@@ -375,7 +389,7 @@ impl StageDef {
             }
             StageDef::VisualVerify { .. } => crate::visual_verify::VISUAL_VERIFY_EXECUTOR.into(),
             StageDef::Effect { .. } => "forge".into(),
-            StageDef::Local { .. } => "Tamma".into(),
+            StageDef::Local { .. } | StageDef::Action { .. } => "Tamma".into(),
         }
     }
 }
@@ -433,7 +447,7 @@ impl WorkflowDefinition {
                         add(r, &mut roles);
                     }
                 }
-                StageDef::Effect { .. } | StageDef::Local { .. } => {}
+                StageDef::Effect { .. } | StageDef::Local { .. } | StageDef::Action { .. } => {}
             }
         }
         // The design step for interface work joins a run before code is written.
@@ -445,7 +459,10 @@ impl WorkflowDefinition {
 }
 
 pub(crate) fn local_only(stages: &[StageDef]) -> bool {
-    !stages.is_empty() && stages.iter().all(|s| matches!(s, StageDef::Local { .. }))
+    !stages.is_empty()
+        && stages
+            .iter()
+            .all(|s| matches!(s, StageDef::Local { .. } | StageDef::Action { .. }))
 }
 
 /// A versioned catalog entry.
@@ -705,6 +722,9 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
         crate::git_commit_push::definition(),
         crate::status_answer::definition(),
     ]
+    .into_iter()
+    .chain(crate::shared_flows::definitions())
+    .collect()
 }
 
 pub fn definition(id: &str) -> Option<WorkflowDefinition> {
@@ -2146,9 +2166,10 @@ fn stage_actor(stage: &StageDef) -> (&'static str, Option<&str>) {
         // developer), each named on its own turns, so the stage names none.
         StageDef::Implement { .. } => ("agent", None),
         StageDef::Cloud { .. } => ("cloud", None),
-        StageDef::VisualVerify { .. } | StageDef::Effect { .. } | StageDef::Local { .. } => {
-            ("tamma", None)
-        }
+        StageDef::VisualVerify { .. }
+        | StageDef::Effect { .. }
+        | StageDef::Local { .. }
+        | StageDef::Action { .. } => ("tamma", None),
     }
 }
 
@@ -2445,11 +2466,16 @@ impl Workflows {
 
     /// `workflow.start`.
     pub fn workflow_start(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, false, None)
+        self.start_workflow(raw, principal, false, None, false)
     }
 
     pub(crate) fn start_with_approved_lint(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, true, None)
+        self.start_workflow(raw, principal, true, None, false)
+    }
+
+    /// Starts a shared flow; [`crate::Workflows::shared_flow_run`] is its only caller.
+    pub(crate) fn start_shared_flow(&self, raw: Value, principal: &str) -> Result<Value> {
+        self.start_workflow(raw, principal, false, None, true)
     }
 
     /// A start a Tamma turn makes on its own (#529): refused, in the start's own transaction,
@@ -2461,7 +2487,7 @@ impl Workflows {
         principal: &str,
         thread: &str,
     ) -> Result<Value> {
-        self.start_workflow(raw, principal, true, Some(thread))
+        self.start_workflow(raw, principal, true, Some(thread), false)
     }
 
     /// [`Self::workflow_start`] refused the same way while `thread` has an open requirements
@@ -2472,7 +2498,7 @@ impl Workflows {
         principal: &str,
         thread: &str,
     ) -> Result<Value> {
-        self.start_workflow(raw, principal, false, Some(thread))
+        self.start_workflow(raw, principal, false, Some(thread), false)
     }
 
     fn start_workflow(
@@ -2481,8 +2507,18 @@ impl Workflows {
         principal: &str,
         approved_proposal: bool,
         unless_open_on: Option<&str>,
+        shared_flow: bool,
     ) -> Result<Value> {
         let mut p: StartParams = parse(raw)?;
+        // A shared flow starts only through `workflow.shared.run`, which checks its trigger and
+        // its rule; no other start (a person's, a turn's, a schedule's) can run one.
+        if crate::shared_flows::is_shared_flow(&p.definition_id) != shared_flow {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                "WORKFLOW.SHARED_FLOW.START",
+                "A shared flow starts only through workflow.shared.run.",
+            ));
+        }
         p.context = p.context.map(|context| context.sanitize_and_bound());
         // The chat's settled questions come only from the Orchestrator's own read of the
         // person's messages (an approved or automated start). A direct start's caller (a CLI,
@@ -2899,6 +2935,7 @@ impl Workflows {
                             StageDef::VisualVerify { .. } => "visual_verify",
                             StageDef::Effect { .. } => "effect",
                             StageDef::Local { .. } => "local",
+                            StageDef::Action { .. } => "action",
                         },
                         "action_key": s.action_key(),
                         "state": state,
@@ -3547,6 +3584,8 @@ impl Workflows {
         // removal until the driver exits.
         self.wait_for_drivers_to_exit(&p.workflow_id, std::time::Duration::from_secs(2));
         self.cancel_cleanup(&p.workflow_id);
+        // The run's own guards have ended what they hold by now; what is still open is left.
+        self.stop_left_processes(&p.workflow_id);
         if let Some(err) = cloud_err {
             return Err(err);
         }
@@ -3580,8 +3619,20 @@ impl Workflows {
     }
 
     /// Drives a workflow until it waits, finishes or fails. Single driver per workflow: a
-    /// concurrent call requests another pass and waits for the active driver.
+    /// concurrent call requests another pass and waits for the active driver. A run that
+    /// ended leaving processes it recorded open starts `project.processes.stop`.
     pub fn drive(&self, workflow_id: &str) -> Result<String> {
+        let status = self.drive_until_settled(workflow_id)?;
+        if !matches!(
+            status.as_str(),
+            "running" | "waiting" | "escalated" | "pending"
+        ) {
+            self.stop_left_processes(workflow_id);
+        }
+        Ok(status)
+    }
+
+    fn drive_until_settled(&self, workflow_id: &str) -> Result<String> {
         if workflow_id.starts_with(crate::requirements::driver::RUN_PREFIX) {
             return self.requirements_drive(workflow_id);
         }
@@ -5378,7 +5429,14 @@ impl Workflows {
         // A local step runs no model and changes nothing without its own approval step.
         let gated = match gated {
             None if matches!(stage, StageDef::Local { .. }) => None,
-            None => self.tutorial_hold(wf, stage.id())?,
+            // A shared flow's step runs no model either; a mutating one asks through its
+            // action's own gate.
+            None => match &stage {
+                StageDef::Action {
+                    stage_id, action, ..
+                } => self.shared_flow_gate(wf, stage_id, action)?,
+                _ => self.tutorial_hold(wf, stage.id())?,
+            },
             held => held,
         };
         // Open points in the approved requirements: the person answers them before planning,
@@ -5650,6 +5708,11 @@ impl Workflows {
                     self.run_effect(wf, stage_id, action_key)?
                 }
                 StageDef::Local { stage_id, op } => self.run_local(wf, stage_id, *op)?,
+                StageDef::Action {
+                    stage_id,
+                    action,
+                    params,
+                } => self.run_shared_action(wf, stage_id, action, params)?,
             }
         };
         let now = self.now();
@@ -8415,6 +8478,7 @@ impl Workflows {
             None => self.read(|c| crate::policy::decide(c, action_key))?,
             Some(level) => self.read(|c| crate::policy::decide_at_level(c, action_key, level))?,
         };
+        let force_human = force_human || self.asked_for_tests(action_key);
         if force_human && resolved.decision == Decision::Automated {
             resolved.decision = Decision::Human;
             resolved.always_escalate = true;
