@@ -3521,8 +3521,9 @@ mod tests {
 
     #[test]
     fn max_gather_loops_counts_the_loop_backs_and_stops_at_the_ceiling() {
-        // 0 gathers once and never loops back; above the ceiling is the ceiling.
-        for (asked, gathers) in [(0, 1), (1, 2), (MAX_LOOP_BACKS, 3), (5, 3)] {
+        // 0 gathers once and never loops back; the ceiling loops back that often and stops (a
+        // flow asking for more is refused when it loads).
+        for (asked, gathers) in [(0, 1), (1, 2), (MAX_LOOP_BACKS, 3)] {
             let dir = tempfile::tempdir().unwrap();
             let wfs = open_wfs(&dir);
             let text = edited(|f| f["stages"][3]["params"]["max_gather_loops"] = json!(asked));
@@ -3889,7 +3890,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flow_asking_for_more_rows_of_any_source_than_its_ceiling_reads_the_ceiling() {
+    fn a_flow_asking_for_the_ceiling_of_any_source_reads_the_ceiling_and_says_so() {
         // (parameter, ceiling, what the note calls the rows, seeds ceiling + 1 rows)
         let cases: [(&str, usize, &str, &str); 3] = [
             (
@@ -3935,7 +3936,8 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            let text = edited(|f| f["stages"][1]["params"][param] = json!(1_000_000));
+            // A flow asking for more is refused when it loads.
+            let text = edited(|f| f["stages"][1]["params"][param] = json!(ceiling));
             let id = start(&wfs, &text, json!({"question": OVERVIEW_QUESTION}));
             let row = finish(&wfs, &id);
             let notes = row.outputs["read"]["notes"].to_string();

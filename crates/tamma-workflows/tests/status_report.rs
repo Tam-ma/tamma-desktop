@@ -434,7 +434,8 @@ fn a_secret_in_a_thread_note_never_reaches_the_reply() {
             .to_string()],
     )
     .unwrap();
-    let out = ask(&wf, "Is the login fix done?");
+    // "thread" makes the question read thread notes.
+    let out = ask(&wf, "Is the login fix done in the thread?");
     assert_eq!(out["status"], "completed", "{out}");
     let id = out["workflow_id"].as_str().unwrap();
     // The run read the note, token and all: its stored outputs hold it, so the reply's
