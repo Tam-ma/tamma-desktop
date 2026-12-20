@@ -110,6 +110,10 @@ pub struct WorkspaceConfig {
     /// before the repository lock and the check made again under it.
     #[doc(hidden)]
     pub before_locked_inside_check: Option<TestHook>,
+    /// Tests only: runs after the first inside-the-folder check, just before the origin fetch
+    /// is decided (checkouts made with `inside` only).
+    #[doc(hidden)]
+    pub before_origin_fetch: Option<TestHook>,
     /// Tests only: runs under the lock, after every check, just before `git worktree add`
     /// (checkouts made with `inside` only).
     #[doc(hidden)]
@@ -126,6 +130,7 @@ impl WorkspaceConfig {
             max_diff_rows_per_file: 50_000,
             fail_point: None,
             before_locked_inside_check: None,
+            before_origin_fetch: None,
             before_worktree_add: None,
         }
     }

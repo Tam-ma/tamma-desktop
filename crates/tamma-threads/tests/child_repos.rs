@@ -659,3 +659,109 @@ fn work_in_a_repository_stops_at_its_lower_turn_budget() {
     let row = thread(&t, &child)["thread"].clone();
     assert_eq!(row["work_state"], "failed", "{row}");
 }
+
+#[test]
+fn work_in_a_repository_whose_folder_is_gone_does_not_resume() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    let child = child_in_api(&t, &parent, &api, false);
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    std::fs::remove_dir_all(&api).unwrap();
+    // Its rules cannot be read from a folder that is not there: never the defaults instead.
+    assert!(!t.resume_one(&child).unwrap());
+    let blocked = fx.events_of("THREAD.RESUME.BLOCKED");
+    assert_eq!(blocked.len(), 1, "{blocked:?}");
+    assert_eq!(
+        blocked[0]["reason"],
+        "the repository it works in changed and needs a look first"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn work_in_a_repository_swapped_for_a_link_does_not_resume() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    let child = child_in_api(&t, &parent, &api, false);
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    // The link leads to a repository outside the project folder, with no rules of its own.
+    let outside = fx.base.join("outside");
+    committed_repo(&outside, "other.rs");
+    std::fs::remove_dir_all(&api).unwrap();
+    std::os::unix::fs::symlink(&outside, &api).unwrap();
+    assert!(!t.resume_one(&child).unwrap());
+    let blocked = fx.events_of("THREAD.RESUME.BLOCKED");
+    assert_eq!(blocked.len(), 1, "{blocked:?}");
+    assert_eq!(
+        blocked[0]["reason"],
+        "the repository it works in changed and needs a look first"
+    );
+}
+
+#[test]
+fn work_whose_role_a_repository_now_defines_differently_stops() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    let parked = child_in_api(&t, &parent, &api, false);
+    let queued = child_in_api(&t, &parent, &api, false);
+    for child in [&parked, &queued] {
+        ok(&t, "thread.drive", json!({"thread_id": child}));
+    }
+    // After admission, `api` gives the role another definition (a turn budget the project's
+    // definition does not have).
+    ok(
+        &t,
+        "config.set_local",
+        json!({"repo_path": api, "path": "roles.implementer.max_turns", "value": 50}),
+    );
+    assert!(!t.resume_one(&parked).unwrap());
+    let blocked = fx.events_of("THREAD.RESUME.BLOCKED");
+    assert_eq!(blocked.len(), 1, "{blocked:?}");
+    assert_eq!(
+        blocked[0]["reason"],
+        "the project and the repository it works in define its role differently"
+    );
+    // A person's next message does not run it either.
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": queued, "text": "One more"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": queued}));
+    let row = thread(&t, &queued)["thread"].clone();
+    assert_eq!(row["work_state"], "failed", "{row}");
+    assert!(
+        row["last_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("define its role differently")),
+        "{row}"
+    );
+}
+
+#[test]
+fn a_repository_cap_below_the_floor_is_named_in_the_refusal() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    let parent_level = thread(&t, &parent)["thread"]["autonomy_level"]
+        .as_u64()
+        .unwrap();
+    assert!(parent_level > 50, "{parent_level}");
+    // The project folder's floor is 51; `api` allows at most 50.
+    governance_file(&fx.repo, "min_autonomy = 51\n");
+    ok(
+        &t,
+        "config.set_local",
+        json!({"repo_path": api, "path": "config.autonomy", "value": 50}),
+    );
+    governance_file(&api, "max_autonomy = 50\n");
+    let refused = t
+        .call("thread.delegate", "test", delegate(&parent, &api))
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("at most 50"), "{refused}");
+    assert!(refused.contains("51"), "{refused}");
+}

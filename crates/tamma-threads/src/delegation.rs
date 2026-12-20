@@ -1730,3 +1730,18 @@ fn parent_checkout_ready(parent: &ThreadRow) -> Result<()> {
 pub(crate) fn starts_from_origin(row: &ThreadRow) -> bool {
     row.parent_thread_id.is_none() && row.base_ref.is_none()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_decision_nobody_knows_counts_as_the_strictest() {
+        assert_eq!(stricter("automated", "human"), "human");
+        assert_eq!(stricter("denied", "human"), "denied");
+        for unknown in ["", "allowed", "DENIED", "maybe"] {
+            assert_eq!(stricter("automated", unknown), "denied", "{unknown}");
+            assert_eq!(stricter(unknown, "human"), "denied", "{unknown}");
+        }
+    }
+}

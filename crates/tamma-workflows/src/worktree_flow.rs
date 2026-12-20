@@ -364,6 +364,15 @@ mod tests {
     }
 
     #[test]
+    fn a_definition_that_still_says_what_to_do_with_a_registered_checkout_is_refused() {
+        // `worktree.reuse` takes no parameter: it always adopts the work's own checkout.
+        let mut flow = shipped_text();
+        flow["stages"][1]["params"] = json!({"registered": "adopt"});
+        let why = plan_of(&flow).unwrap_err();
+        assert!(why.contains("registered"), "{why}");
+    }
+
+    #[test]
     fn a_worktree_step_belongs_only_in_an_inline_flow() {
         let mut flow = shipped_text();
         flow["runs"] = json!("workflow");

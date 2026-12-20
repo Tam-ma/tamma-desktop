@@ -385,6 +385,27 @@ fn a_flow_whose_definition_did_not_load_is_off_and_says_why() {
 }
 
 #[test]
+fn the_format_schema_refuses_a_parameter_the_reuse_step_does_not_take() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("flows");
+    let read = |path: &Path| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let schema = read(&dir.join("shared-flow.schema.json"));
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let mut flow = read(&dir.join("run.worktrees.prepare/1.0.0.json"));
+    assert!(validator.is_valid(&flow));
+    let reuse = flow["stages"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s["action"] == "worktree.reuse")
+        .unwrap();
+    // An older definition's `registered` is refused, never silently ignored.
+    reuse["params"] = json!({"registered": "adopt"});
+    assert!(!validator.is_valid(&flow));
+}
+
+#[test]
 fn every_shipped_definition_matches_the_format_schema_and_its_file() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("flows");
     let read = |path: &Path| -> serde_json::Value {

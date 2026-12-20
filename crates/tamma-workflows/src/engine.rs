@@ -11173,6 +11173,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_runs_checkout_is_reused_each_time_the_run_asks_for_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let repo = base.join("project");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        let run = |args: &[&str]| git.cmd(&repo).args(args).run().unwrap();
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("f.txt"), "x").unwrap();
+        run(&["add", "-A"]);
+        run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--no-verify",
+            "-m",
+            "init",
+        ]);
+        let ws =
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(base.join("worktrees")))
+                .unwrap();
+        let wf = WorkflowRow {
+            workflow_id: "wf-twice".into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "ISSUE-1".into(),
+            project_id: "proj".into(),
+            correlation_id: "corr".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: json!({"repo_path": repo}),
+            graph: Vec::new(),
+            accepted: Default::default(),
+            outputs: Map::new(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: "2026-12-20T00:00:00.000Z".into(),
+            updated_at: "2026-12-20T00:00:00.000Z".into(),
+        };
+        let plan = crate::worktree_flow::Plan::shipped().unwrap();
+        // Every step of a run that needs its checkout asks again: the same one each time.
+        let first = checkout_with(&plan, &ws, &wf, &repo, &|| false).unwrap();
+        for _ in 0..2 {
+            let again = checkout_with(&plan, &ws, &wf, &repo, &|| false).unwrap();
+            assert_eq!(again.worktree_id, first.worktree_id);
+            assert_eq!(again.worktree_path, first.worktree_path);
+        }
+    }
+
+    #[test]
     fn stage_actor_says_who_does_the_work() {
         let effect = StageDef::Effect {
             stage_id: "push".into(),

@@ -34,16 +34,22 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn committed_repo(dir: &Path) {
+    committed_repo_with(dir, "f.txt");
+}
+
+/// A repository whose one commit adds `file`.
+fn committed_repo_with(dir: &Path, file: &str) {
     std::fs::create_dir_all(dir).unwrap();
     git(dir, &["init", "-q", "-b", "main"]);
     git(dir, &["config", "commit.gpgsign", "false"]);
-    std::fs::write(dir.join("f.txt"), "x\n").unwrap();
+    std::fs::write(dir.join(file), "x\n").unwrap();
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-q", "--no-verify", "-m", "init"]);
 }
 
 struct Fx {
     _tmp: tempfile::TempDir,
+    base: PathBuf,
     project: PathBuf,
     outside: PathBuf,
     ws: Workspace,
@@ -65,6 +71,14 @@ impl Fx {
         hook: impl FnOnce(&Path, &Path) -> Option<TestHook>,
         add: impl FnOnce(&Path, &Path) -> Option<TestHook>,
     ) -> Fx {
+        Fx::with_config(|config, project, outside| {
+            config.before_locked_inside_check = hook(project, outside);
+            config.before_worktree_add = add(project, outside);
+        })
+    }
+
+    /// A workspace whose config `edit(config, project, outside)` sets (its test hooks).
+    fn with_config(edit: impl FnOnce(&mut WorkspaceConfig, &Path, &Path)) -> Fx {
         let tmp = tempfile::tempdir().unwrap();
         let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let project = base.join("project");
@@ -72,11 +86,11 @@ impl Fx {
         std::fs::create_dir_all(&project).unwrap();
         committed_repo(&outside);
         let mut config = WorkspaceConfig::new(base.join("worktrees"));
-        config.before_locked_inside_check = hook(&project, &outside);
-        config.before_worktree_add = add(&project, &outside);
+        edit(&mut config, &project, &outside);
         let ws = Workspace::open(config).unwrap();
         Fx {
             _tmp: tmp,
+            base,
             project,
             outside,
             ws,
@@ -84,12 +98,20 @@ impl Fx {
     }
 
     fn create(&self, repo: &Path) -> tamma_git::Result<tamma_git::WorktreeRecord> {
+        self.create_from(repo, false)
+    }
+
+    fn create_from(
+        &self,
+        repo: &Path,
+        start_from_origin: bool,
+    ) -> tamma_git::Result<tamma_git::WorktreeRecord> {
         let req = CreateRequest {
             repo_path: repo.to_owned(),
             workflow_id: "t1".into(),
             base_ref: "HEAD".into(),
             mode: CheckoutMode::Branch,
-            start_from_origin: false,
+            start_from_origin,
         };
         self.ws.create_with(
             &req,
@@ -260,4 +282,116 @@ fn a_git_directory_swapped_for_one_whose_repository_is_outside_is_refused_under_
         "{refused:?}"
     );
     fx.outside_untouched();
+}
+
+/// The outside repository's refs and objects, to compare before and after.
+fn refs_and_objects(repo: &Path) -> (String, String) {
+    (
+        git(repo, &["for-each-ref"]),
+        git(repo, &["count-objects", "-v"]),
+    )
+}
+
+/// Makes `<project>/api/.git` a real folder whose `commondir` names the outside repository.
+fn swap_git_dir_for_one_naming_outside(api: &Path, outside: &Path) {
+    let dot_git = api.join(".git");
+    std::fs::remove_dir_all(&dot_git).unwrap();
+    std::fs::create_dir_all(&dot_git).unwrap();
+    std::fs::write(dot_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        dot_git.join("commondir"),
+        format!("{}\n", outside.join(".git").to_string_lossy()),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_git_directory_swapped_before_the_origin_fetch_never_lets_the_fetch_write_outside() {
+    // After the first check and before the fetch, `.git` names the outside repository (which
+    // has the same remote). Git looking for the repository again would fetch into it.
+    let fx = Fx::with_config(|config, project, outside| {
+        let (api, outside) = (project.join("api"), outside.to_owned());
+        config.before_origin_fetch = Some(TestHook(std::sync::Arc::new(move || {
+            swap_git_dir_for_one_naming_outside(&api, &outside);
+        })));
+    });
+    let upstream = fx.base.join("upstream");
+    committed_repo_with(&upstream, "upstream.txt");
+    let upstream = upstream.to_string_lossy().into_owned();
+    git(&fx.outside, &["remote", "add", "origin", &upstream]);
+    let api = fx.project.join("api");
+    committed_repo(&api);
+    git(&api, &["remote", "add", "origin", &upstream]);
+    let before = refs_and_objects(&fx.outside);
+    let refused = fx.create_from(&api, true);
+    assert!(
+        matches!(refused, Err(GitError::UnsafePath(_))),
+        "{refused:?}"
+    );
+    assert_eq!(refs_and_objects(&fx.outside), before);
+    assert!(!fx.outside.join(".git/FETCH_HEAD").exists());
+    fx.outside_untouched();
+}
+
+#[test]
+fn a_commondir_file_written_into_the_git_directory_just_before_the_add_is_refused() {
+    // The `.git` folder stays the same folder (its identity pin still holds), but a
+    // `commondir` file now names the outside repository: Git reading it would add the
+    // checkout and its branch there.
+    let fx = Fx::with_config(|config, project, outside| {
+        let (api, common) = (project.join("api"), outside.join(".git"));
+        config.before_worktree_add = Some(TestHook(std::sync::Arc::new(move || {
+            std::fs::write(
+                api.join(".git/commondir"),
+                format!("{}\n", common.to_string_lossy()),
+            )
+            .unwrap();
+        })));
+    });
+    // A clone shares the outside repository's commit, so Git could check it out there.
+    let outside = fx.outside.to_string_lossy().into_owned();
+    git(&fx.project, &["clone", "-q", &outside, "api"]);
+    let refused = fx.create(&fx.project.join("api"));
+    assert!(
+        matches!(refused, Err(GitError::UnsafePath(_))),
+        "{refused:?}"
+    );
+    fx.outside_untouched();
+}
+
+#[test]
+fn a_git_directory_outside_is_refused_by_the_first_check_before_any_fetch() {
+    // `linked` is inside, and its common directory (`api`'s) is inside, but its own Git
+    // directory is an admin folder outside: refused before the fetch, not only under the lock.
+    let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = fired.clone();
+    let fx = Fx::with_config(move |config, _, _| {
+        config.before_origin_fetch = Some(TestHook(std::sync::Arc::new(move || {
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        })));
+    });
+    let api = fx.project.join("api");
+    committed_repo(&api);
+    let head = git(&api, &["rev-parse", "HEAD"]);
+    let admin = fx.base.join("admin");
+    std::fs::create_dir_all(&admin).unwrap();
+    std::fs::write(admin.join("HEAD"), format!("{head}\n")).unwrap();
+    std::fs::write(
+        admin.join("commondir"),
+        format!("{}\n", api.join(".git").to_string_lossy()),
+    )
+    .unwrap();
+    let linked = fx.project.join("linked");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::fs::write(
+        linked.join(".git"),
+        format!("gitdir: {}\n", admin.to_string_lossy()),
+    )
+    .unwrap();
+    let refused = fx.create(&linked);
+    assert!(
+        matches!(refused, Err(GitError::UnsafePath(_))),
+        "{refused:?}"
+    );
+    assert!(!fired.load(std::sync::atomic::Ordering::SeqCst));
 }

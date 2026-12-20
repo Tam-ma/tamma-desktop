@@ -694,6 +694,9 @@ impl Workspace {
                 .iter()
                 .any(|w| same_path(&w.worktree_path, &repo.toplevel))
         });
+        if let (Some(hook), Some(_)) = (&self.config.before_origin_fetch, inside) {
+            (hook.0)();
+        }
         // Network I/O happens before the repository lock is taken.
         let origin = if req.start_from_origin && !stacked && revision.is_none() {
             self.fetch_origin_default(&repo.toplevel)

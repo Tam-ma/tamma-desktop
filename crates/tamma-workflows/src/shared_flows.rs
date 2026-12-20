@@ -985,6 +985,24 @@ mod tests {
     }
 
     #[test]
+    fn a_primitive_that_says_it_changes_nothing_where_the_matrix_says_otherwise_is_refused() {
+        // A sample primitive: the read step's action, said to change something.
+        let writes = Primitive {
+            mutating: true,
+            ..WORKTREE_PRIMITIVES[0]
+        };
+        assert!(in_the_matrix(&writes)
+            .unwrap_err()
+            .contains("worktree.status goes through worktree.status, which"));
+        // And the other way: a write said to change nothing.
+        let reads = Primitive {
+            mutating: false,
+            ..WORKTREE_PRIMITIVES[2]
+        };
+        assert!(in_the_matrix(&reads).is_err());
+    }
+
+    #[test]
     fn every_primitive_is_a_shipped_matrix_action_at_its_level() {
         for p in PRIMITIVES.iter().chain(&WORKTREE_PRIMITIVES) {
             assert_eq!(in_the_matrix(p), Ok(()));

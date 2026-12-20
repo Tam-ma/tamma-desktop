@@ -741,3 +741,94 @@ fn a_token_with_a_blank_stored_identity_never_widens_what_the_agent_may_reach() 
     assert_eq!(h.t.agent_session_info(&token).unwrap().attempt_id, attempt);
     h.end(join);
 }
+
+/// Governance that allows everything (the repositories' own settings decide).
+#[derive(Debug)]
+struct AllowAll;
+impl Governance for AllowAll {
+    fn decide(&self, _key: &str) -> &'static str {
+        "automated"
+    }
+}
+
+/// A child thread working in `api`, a repository the project recorded besides its folder.
+fn child_in_api(h: &Harness) -> (String, std::path::PathBuf) {
+    let api = h.fx.repo.join("api");
+    std::fs::create_dir_all(&api).unwrap();
+    common::git(&api, &["init", "-q", "-b", "main"]);
+    for (k, v) in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ] {
+        common::git(&api, &["config", k, v]);
+    }
+    std::fs::write(api.join("api.rs"), "x\n").unwrap();
+    common::git(&api, &["add", "-A"]);
+    common::git(&api, &["commit", "-q", "--no-verify", "-m", "init"]);
+    let project = ok(&h.t, "project.add", json!({"path": h.fx.repo}))["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(
+        &h.t,
+        "project.repos.add",
+        json!({"project_id": project, "path": api}),
+    );
+    let parent = ok(
+        &h.t,
+        "thread.create",
+        json!({"title": "Ship", "role": "orc", "project_id": project, "repo_path": h.fx.repo_str(), "workspace_mode": "shared"}),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let d = ok(
+        &h.t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "developer", "task": "Fix the API", "repo_path": api, "one_shot": false}),
+    );
+    let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
+    (child, api)
+}
+
+#[test]
+fn a_repository_that_turns_agent_messaging_off_gives_work_in_it_no_token() {
+    let h = Harness::with(Arc::new(AllowAll));
+    let (child, api) = child_in_api(&h);
+    ok(
+        &h.t,
+        "config.set_local",
+        json!({"repo_path": api, "path": "agents.messaging.enabled", "value": false}),
+    );
+    let (join, req) = h.start(&child);
+    assert!(req.agent_token.is_none());
+    h.end(join);
+}
+
+#[test]
+fn a_cross_project_message_needs_every_repository_the_sender_works_under_to_allow_it() {
+    let h = Harness::with(Arc::new(AllowAll));
+    let (child, api) = child_in_api(&h);
+    let target = h.root("another-project");
+    // Allowed everywhere (the global layer).
+    ok(
+        &h.t,
+        "config.set_local",
+        json!({"path": "agents.messaging.cross_project", "value": true}),
+    );
+    let (join, req) = h.start(&child);
+    let token = req.agent_token.unwrap().expose().to_owned();
+    ok(&h.t, "thread.send", message(&target, &token));
+    // `api`, where the sender works, says no: refused, whatever the project says.
+    ok(
+        &h.t,
+        "config.set_local",
+        json!({"repo_path": api, "path": "agents.messaging.cross_project", "value": false}),
+    );
+    assert_eq!(
+        common::err_code(&h.t, "thread.send", message(&target, &token)),
+        "AGENT_MESSAGING_DISABLED"
+    );
+    h.end(join);
+}
