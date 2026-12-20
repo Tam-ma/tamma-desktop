@@ -18325,7 +18325,7 @@ fn load_global_git_url_rules(
     });
     let base_dir = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
     // DIAG934 (scratch only): names of the env, never values or paths; frames without locations.
-    if std::env::var_os("TAMMA_DIAG_934").is_some() {
+    if super::host_disk::var_os("TAMMA_DIAG_934").is_some() {
         let bt = std::backtrace::Backtrace::force_capture().to_string();
         let frames: Vec<&str> = bt
             .lines()
