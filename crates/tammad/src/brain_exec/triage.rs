@@ -368,7 +368,7 @@ impl DaemonExecutor {
         ctx: &StepContext<'_>,
         role: Role,
         allowed_tools: &[String],
-        max_turns: u16,
+        max_turns: Option<u16>,
         delivery: &mut Delivery,
     ) -> CallOutcome {
         let stage = ctx.directive.stage_id.as_str();
@@ -463,7 +463,7 @@ impl DaemonExecutor {
         ctx: &StepContext<'_>,
         role: Role,
         allowed_tools: &[String],
-        max_turns: u16,
+        max_turns: Option<u16>,
         delivery: &mut Delivery,
     ) -> CallOutcome {
         let (Some(target), Some(w)) = (&self.triage, self.workflows.upgrade()) else {

@@ -175,6 +175,7 @@ fn default_caps() -> Capabilities {
         quiet_health: true,
         enforces_tool_allowlist: true,
         tool_allowlist_empty_only: false,
+        tool_allowlist_requires_read: false,
         enforces_max_turns: true,
         supports_command_sandbox: false,
         notes: vec!["deterministic scripted shim".into()],
@@ -420,7 +421,7 @@ fn wait_steer(exec: &TurnExecutionContext) -> Result<String, ProviderError> {
 /// (recorded, so tests can prove nothing ran).
 fn check_restrictions(caps: &Capabilities, req: &TurnRequest) -> Result<(), ProviderError> {
     crate::driver::validate_restrictions(req.allowed_tools.as_deref(), req.max_turns)?;
-    if caps.satisfies(req.allowed_tools.as_deref(), req.max_turns) {
+    if caps.satisfies(req.allowed_tools.as_deref()) {
         Ok(())
     } else {
         req.reject_restricted("scripted (non-enforcing)")
@@ -689,9 +690,10 @@ impl ScriptedDriver {
             let mut s = self.account.lock();
             s.requests.push(req.clone());
             check_restrictions(&s.capabilities, req)?;
-            // A tool call costs one model turn and the final answer another.
+            // A tool call costs one model turn and the final answer another (enforced only when
+            // the scripted account declares native `enforces_max_turns`).
             let needed = if script.approval_tool.is_some() { 2 } else { 1 };
-            if req.max_turns.is_some_and(|m| m < needed) {
+            if s.capabilities.enforces_max_turns && req.max_turns.is_some_and(|m| m < needed) {
                 return Err(ProviderError::new(
                     ErrorKind::Unknown,
                     "scripted: the turn budget ran out (max turns reached)",
@@ -739,11 +741,12 @@ impl ScriptedDriver {
                 tool_set: script.tool_set,
             };
             sink.on_event(TurnEvent::ApprovalRequested(approval.clone()));
-            let decision = if req.tool_permitted(tool) {
-                exec.decide(&approval)
-            } else {
-                crate::driver::ApprovalDecision::deny("the tool is not in this turn's allowlist")
-            };
+            let decision = crate::tool_allowlist::decide(
+                exec,
+                req.allowed_tools.as_deref(),
+                ctx.cwd.as_deref(),
+                &approval,
+            );
             self.account.lock().decisions.push(decision.clone());
             let (out, is_error) = match &decision {
                 crate::driver::ApprovalDecision::Deny { reason } => {

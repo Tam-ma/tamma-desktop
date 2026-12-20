@@ -64,7 +64,7 @@ impl PeerProcess for MockProcess {
 /// The mock harness side of the conversation.
 struct MockPeer {
     rx: mpsc::Receiver<Value>,
-    tx: mpsc::Sender<String>,
+    tx: mpsc::Sender<StampedLine>,
 }
 
 impl MockPeer {
@@ -73,7 +73,7 @@ impl MockPeer {
     }
 
     fn emit(&self, v: Value) {
-        let _ = self.tx.send(format!("{v}\n"));
+        let _ = self.tx.send((Instant::now(), format!("{v}\n")));
     }
 
     /// Waits until the driver closes stdin.
@@ -297,29 +297,103 @@ fn stream_json_fails_closed_without_handler_and_answers_questions_and_unknown_co
         TurnEvent::UserQuestionRequested(q) if q.questions[0]["question"] == "Which db?")));
 }
 
+/// Limits whose cancel grace outlasts any scheduling stall, for tests where the peer answers.
+fn patient_limits() -> SessionLimits {
+    SessionLimits {
+        cancel_grace: WAIT,
+        ..limits()
+    }
+}
+
 #[test]
 fn stream_json_cancel_sends_interrupt_then_reports_cancelled() {
     let (peer, killed) = mock(|m| {
         m.recv();
-        m.emit(
-            json!({"type": "stream_event", "event": {"type": "content_block_delta",
-            "delta": {"type": "text_delta", "text": "working"}}}),
-        );
+        m.emit(text_delta("working"));
         let f = m.recv();
         assert_eq!(f["type"], "control_request");
         assert_eq!(f["request"]["subtype"], "interrupt");
-        m.emit(
-            json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
-            "result": ""}),
-        );
+        m.emit(cancelled_result());
         m.wait_eof();
+    });
+    let exec = cancel_on_first_delta();
+    let wire = StreamJsonWire;
+    let e = drive_session(
+        peer,
+        &wire,
+        &[wire.user_frame("go")],
+        &exec,
+        patient_limits(),
+    )
+    .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Cancelled);
+    assert!(
+        !killed.load(Ordering::SeqCst),
+        "graceful interrupt, no kill"
+    );
+}
+
+/// A peer whose answer is in before the interrupt goes out (the sink cancels on the first
+/// delta and holds the driver until the mock has written its result) but that takes longer
+/// than the cancel grace to exit is not killed: once it has answered, only `exit_grace` bounds
+/// its exit. Nothing here races the grace except the slow exit itself.
+#[test]
+fn stream_json_cancel_spares_a_peer_that_answered_but_exits_slowly() {
+    let grace = limits().cancel_grace;
+    let answered = Arc::new(std::sync::Barrier::new(2));
+    let peer_side = answered.clone();
+    let (peer, killed) = mock(move |m| {
+        m.recv();
+        m.emit(text_delta("working"));
+        m.emit(cancelled_result());
+        peer_side.wait();
+        assert_eq!(m.recv()["request"]["subtype"], "interrupt");
+        m.wait_eof();
+        // Still flushing its session after stdin closed: stdout stays open past the grace.
+        std::thread::sleep(grace * 2);
     });
     let control = TurnControl::new();
     let trigger = control.clone();
     let exec = TurnExecutionContext::new(Arc::new(FnSink(move |e: TurnEvent| {
         if matches!(e, TurnEvent::TextDelta { .. }) {
             trigger.cancel();
+            answered.wait();
         }
+    })))
+    .with_control(control);
+    let wire = StreamJsonWire;
+    let e = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, limits()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Cancelled);
+    assert!(!killed.load(Ordering::SeqCst), "it answered in time");
+}
+
+/// The driver itself is late (a slow sink holds its thread past the grace) while the peer's
+/// answer has been waiting since before the interrupt went out: the answer counts, and nothing
+/// is killed. The real case is a cold `classify_text` on the cancelled result, ~200 ms in a
+/// fresh debug test process.
+#[test]
+fn stream_json_cancel_counts_an_answer_that_arrived_while_the_driver_was_busy() {
+    let grace = limits().cancel_grace;
+    let answered = Arc::new(std::sync::Barrier::new(2));
+    let peer_side = answered.clone();
+    let (peer, killed) = mock(move |m| {
+        m.recv();
+        m.emit(text_delta("working"));
+        m.emit(text_delta("stall"));
+        m.emit(cancelled_result());
+        peer_side.wait();
+        assert_eq!(m.recv()["request"]["subtype"], "interrupt");
+        m.wait_eof();
+    });
+    let control = TurnControl::new();
+    let trigger = control.clone();
+    let exec = TurnExecutionContext::new(Arc::new(FnSink(move |e: TurnEvent| match e {
+        TurnEvent::TextDelta { text } if text == "working" => {
+            trigger.cancel();
+            answered.wait();
+        }
+        TurnEvent::TextDelta { text } if text == "stall" => std::thread::sleep(grace * 2),
+        _ => {}
     })))
     .with_control(control);
     let wire = StreamJsonWire;
@@ -327,8 +401,169 @@ fn stream_json_cancel_sends_interrupt_then_reports_cancelled() {
     assert_eq!(e.kind, ErrorKind::Cancelled);
     assert!(
         !killed.load(Ordering::SeqCst),
-        "graceful interrupt, no kill"
+        "the answer was in before the deadline"
     );
+}
+
+/// A peer that answers the interrupt but then holds stdout open is still killed, by
+/// `exit_grace` counted from its answer. The long cancel grace means only that bound can kill.
+#[test]
+fn stream_json_cancel_kills_a_peer_that_answered_but_never_exits_after_exit_grace() {
+    let exit_grace = Duration::from_millis(200);
+    let answered_at = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let peer_side = answered_at.clone();
+    let (peer, killed) = mock(move |m| {
+        m.recv();
+        m.emit(text_delta("working"));
+        assert_eq!(m.recv()["request"]["subtype"], "interrupt");
+        *peer_side.lock().unwrap() = Some(Instant::now());
+        m.emit(cancelled_result());
+        m.wait_eof();
+        // Never closes stdout while the driver waits.
+        std::thread::sleep(WAIT * 2);
+    });
+    let exec = cancel_on_first_delta();
+    let limits = SessionLimits {
+        exit_grace,
+        ..patient_limits()
+    };
+    let wire = StreamJsonWire;
+    let e = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, limits).unwrap_err();
+    let returned = Instant::now();
+    assert_eq!(e.kind, ErrorKind::Cancelled);
+    assert!(
+        killed.load(Ordering::SeqCst),
+        "a peer that never exits is killed"
+    );
+    let answered = answered_at.lock().unwrap().expect("the peer answered");
+    let after_answer = returned - answered;
+    assert!(
+        after_answer >= exit_grace,
+        "killed {after_answer:?} after the answer"
+    );
+    // The cancel grace is `WAIT`: a kill it caused would come about `WAIT` after the answer.
+    assert!(
+        after_answer < WAIT / 2,
+        "killed by exit_grace, not by the cancel grace"
+    );
+}
+
+/// A cancel that arrives after the result was read (stdin already closed) keeps the
+/// `cancel_grace` deadline: a peer that then holds stdout open is killed by it.
+#[test]
+fn stream_json_cancel_after_the_result_kills_a_peer_that_holds_stdout_at_cancel_grace() {
+    let (peer, killed) = mock(|m| {
+        m.recv();
+        m.emit(ok_result("done"));
+        m.wait_eof();
+        // Never closes stdout while the driver waits.
+        std::thread::sleep(WAIT * 2);
+    });
+    let control = TurnControl::new();
+    let trigger = control.clone();
+    let cancelled_at = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let seen = cancelled_at.clone();
+    // The result's usage reaches the sink while the result is handled: the cancel comes after
+    // it was read, and the interrupt goes out with stdin already closed.
+    let exec = TurnExecutionContext::new(Arc::new(FnSink(move |e: TurnEvent| {
+        if matches!(e, TurnEvent::UsageUpdated(_)) {
+            *seen.lock().unwrap() = Some(Instant::now());
+            trigger.cancel();
+        }
+    })))
+    .with_control(control);
+    let limits = SessionLimits {
+        exit_grace: WAIT,
+        ..limits()
+    };
+    let wire = StreamJsonWire;
+    let e = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, limits).unwrap_err();
+    let returned = Instant::now();
+    assert_eq!(e.kind, ErrorKind::Cancelled);
+    assert!(
+        killed.load(Ordering::SeqCst),
+        "a peer that holds stdout is killed"
+    );
+    let cancelled = cancelled_at.lock().unwrap().expect("the result was read");
+    let after_cancel = returned - cancelled;
+    assert!(
+        after_cancel >= limits.cancel_grace,
+        "killed {after_cancel:?} after the cancel"
+    );
+    assert!(
+        after_cancel < WAIT / 2,
+        "killed by the cancel grace, not by exit_grace"
+    );
+}
+
+/// The real stdout reader stamps a line when it reads it, not when the driver takes it. The
+/// test takes the line `HELD` after the read; a stamp up to `HELD - SLACK` late still passes, so
+/// only a reader that stamps later than that (or before the read) fails.
+#[test]
+fn line_reader_stamps_a_line_when_it_arrives() {
+    const HELD: Duration = Duration::from_millis(1500);
+    const SLACK: Duration = Duration::from_millis(500);
+    struct SlowOnce {
+        yielded_at: Arc<std::sync::Mutex<Option<Instant>>>,
+        done: bool,
+    }
+    impl Read for SlowOnce {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.done {
+                return Ok(0);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            let line = b"{\"type\":\"result\"}\n";
+            buf[..line.len()].copy_from_slice(line);
+            self.done = true;
+            *self.yielded_at.lock().unwrap() = Some(Instant::now());
+            Ok(line.len())
+        }
+    }
+    let yielded_at = Arc::new(std::sync::Mutex::new(None));
+    let lines = spawn_line_reader(SlowOnce {
+        yielded_at: yielded_at.clone(),
+        done: false,
+    });
+    let deadline = Instant::now() + WAIT;
+    let yielded = loop {
+        if let Some(at) = *yielded_at.lock().unwrap() {
+            break at;
+        }
+        assert!(Instant::now() < deadline, "the reader never read");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    std::thread::sleep(HELD);
+    let (stamp, line) = lines.recv_timeout(WAIT).expect("a line");
+    let taken = Instant::now();
+    assert_eq!(line, "{\"type\":\"result\"}\n");
+    assert!(yielded <= stamp, "stamped before the read returned");
+    assert!(
+        stamp + (HELD - SLACK) <= taken,
+        "stamped {:?} after the read, when taken",
+        stamp - yielded
+    );
+}
+
+/// A context whose turn is cancelled when the first text delta reaches the sink.
+fn cancel_on_first_delta() -> TurnExecutionContext {
+    let control = TurnControl::new();
+    let trigger = control.clone();
+    TurnExecutionContext::new(Arc::new(FnSink(move |e: TurnEvent| {
+        if matches!(e, TurnEvent::TextDelta { .. }) {
+            trigger.cancel();
+        }
+    })))
+    .with_control(control)
+}
+
+fn text_delta(text: &str) -> Value {
+    json!({"type": "stream_event", "event": {"type": "content_block_delta",
+        "delta": {"type": "text_delta", "text": text}}})
+}
+
+fn cancelled_result() -> Value {
+    json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "result": ""})
 }
 
 #[test]
@@ -941,7 +1176,7 @@ fn stream_json_argv_carries_exact_tool_and_turn_restrictions() {
     ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
     let caps = ClaudeDriver::new().capabilities(&ctx);
     assert!(caps.enforces_tool_allowlist && caps.enforces_max_turns);
-    assert!(caps.satisfies(Some(&["Read".to_owned()]), Some(3)));
+    assert!(caps.satisfies(Some(&["Read".to_owned()])));
 
     let launch = ClaudeDriver::new()
         .prepare(&ctx, &restricted(Some(&["Read", "Grep"]), Some(3)))
@@ -1343,9 +1578,12 @@ fn session_gate_denies_tools_outside_the_allowlist_without_asking() {
         m.emit(can_use_tool("r1", "Bash"));
         let a = m.recv();
         assert_eq!(a["response"]["response"]["behavior"], "deny");
-        assert_eq!(
-            a["response"]["response"]["message"],
-            "the tool is not in this turn's allowlist"
+        let msg = a["response"]["response"]["message"]
+            .as_str()
+            .expect("denial carries reason");
+        assert!(
+            msg.contains("Bash") && msg.contains("not in this step's allowed tools"),
+            "unexpected denial reason: {msg}"
         );
         m.emit(can_use_tool("r2", "Read"));
         let b = m.recv();
@@ -1376,6 +1614,75 @@ fn session_gate_denies_tools_outside_the_allowlist_without_asking() {
         asked.load(Ordering::SeqCst),
         1,
         "only the allowlisted tool reaches the operator"
+    );
+}
+
+/// A held decider that records every call routed to it and allows them.
+#[derive(Default)]
+struct RecordingHeldDecider {
+    plain: AtomicUsize,
+    held: std::sync::Mutex<Vec<String>>,
+}
+
+impl crate::driver::ApprovalHandler for RecordingHeldDecider {
+    fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
+        self.plain.fetch_add(1, Ordering::SeqCst);
+        ApprovalDecision::AllowOnce
+    }
+
+    fn decide_outside_allowlist(
+        &self,
+        _req: &ApprovalRequest,
+        violation: &crate::tool_allowlist::AllowlistViolation,
+        _gate: &crate::driver::ApprovalGate,
+    ) -> (ApprovalDecision, bool) {
+        self.held.lock().unwrap().push(violation.tool_name.clone());
+        (ApprovalDecision::AllowOnce, true)
+    }
+}
+
+/// A Claude call outside the step's allowlist is routed to the held decider (the Orchestrator's
+/// rules) and its answer is what Claude gets; an allowlisted call takes the plain path. `Edit`
+/// in the allowlist does not let `Write` through: `Write` is held.
+#[test]
+fn session_gate_routes_calls_outside_the_allowlist_to_the_held_decider() {
+    let (peer, _) = mock(|m| {
+        m.recv();
+        for (id, tool) in [("r1", "Bash"), ("r2", "Write"), ("r3", "Edit")] {
+            m.emit(can_use_tool(id, tool));
+            let a = m.recv();
+            assert_eq!(
+                a["response"]["response"]["behavior"], "allow",
+                "{tool}: {a}"
+            );
+        }
+        m.emit(ok_result("done"));
+        m.wait_eof();
+    });
+    let decider = Arc::new(RecordingHeldDecider::default());
+    let (_sink, exec) = collecting();
+    let exec = exec.with_approvals(decider.clone());
+    let wire = StreamJsonWire;
+    let allow = vec!["Read".to_owned(), "Edit".to_owned()];
+    drive_session_restricted(
+        peer,
+        &wire,
+        &[wire.user_frame("go")],
+        &exec,
+        limits(),
+        Some(&allow),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        *decider.held.lock().unwrap(),
+        vec!["Bash".to_owned(), "Write".to_owned()],
+        "the calls outside the allowlist reach the held decider, in order"
+    );
+    assert_eq!(
+        decider.plain.load(Ordering::SeqCst),
+        1,
+        "the allowlisted Edit takes the plain path"
     );
 }
 

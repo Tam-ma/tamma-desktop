@@ -82,6 +82,8 @@ pub trait RpcProcess: Send {
 /// The sandbox Codex uses on a person's own Codex folder (normal sign-in or a chosen folder), for
 /// a Codex without permission profiles.
 pub(crate) const SHARED_FOLDER_SANDBOX: &str = "workspace-write";
+/// The native read-only sandbox Codex uses for non-writing restricted steps (defense in depth).
+pub(crate) const READ_ONLY_SANDBOX: &str = "read-only";
 
 /// The permission profile Tamma selects on a person's own Codex folder: Codex's `:workspace`
 /// (writes only inside the project) plus network, so the agent can start the app on a local port
@@ -1522,6 +1524,193 @@ enum Acquire {
     NoAppServer(ProviderError),
 }
 
+/// Codex built-in tool features that execute without an app-server approval RPC and must be
+/// disabled on every tool-restricted turn (`allowed_tools.is_some()`).
+const RESTRICTED_DISABLED_CODEX_FEATURES: &[&str] = &[
+    "features.multi_agent",
+    "features.multi_agent_v2",
+    "features.apps",
+    "features.browser_use",
+    "features.computer_use",
+    "features.image_generation",
+    "features.plugins",
+    "features.in_app_browser",
+    "features.js_repl",
+];
+
+/// Collects all MCP server names present in a Codex app-server `config/read` response
+/// (`result.config.mcp_servers` and every layer's `config.mcp_servers`). Fails closed if
+/// `result.config` is missing or not a JSON object.
+fn mcp_server_names_from_config_read(v: &Value) -> Result<Vec<String>, ProviderError> {
+    let Some(cfg) = v.get("config").and_then(Value::as_object) else {
+        return Err(ProviderError::unsupported(
+            "Codex config/read returned no config object; failing closed on restricted turn",
+        ));
+    };
+    let mut names = std::collections::BTreeSet::new();
+    if let Some(tbl) = cfg.get("mcp_servers").and_then(Value::as_object) {
+        for name in tbl.keys() {
+            names.insert(name.clone());
+        }
+    }
+    if let Some(layers) = v.get("layers").and_then(Value::as_array) {
+        for layer in layers {
+            if let Some(tbl) = layer
+                .pointer("/config/mcp_servers")
+                .and_then(Value::as_object)
+            {
+                for name in tbl.keys() {
+                    names.insert(name.clone());
+                }
+            }
+        }
+    }
+    Ok(names.into_iter().collect())
+}
+
+/// Paginates `mcpServerStatus/list` for `thread_id` BEFORE `turn/start` on a restricted turn and
+/// fails closed unless every reported server is `runtimeStatus == "disabled"` with no exposed
+/// tools (or the list is empty). Rejects RPC errors, missing `data`, repeated cursors, or
+/// truncated pagination.
+fn verify_thread_has_no_enabled_mcp(
+    conn: &mut RpcConn,
+    thread_id: &str,
+    timeout: Duration,
+    cancel: &TurnControl,
+) -> Result<(), ProviderError> {
+    const MAX_MCP_STATUS_PAGES: usize = 64;
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = std::collections::HashSet::new();
+
+    for _ in 0..MAX_MCP_STATUS_PAGES {
+        let mut params = json!({"threadId": thread_id});
+        if let Some(c) = &cursor {
+            params["cursor"] = json!(c);
+        }
+        let v = conn
+            .call("mcpServerStatus/list", params, timeout, cancel)
+            .map_err(|e| match e {
+                CallError::Cancelled => cancelled(),
+                other => ProviderError::unsupported(format!(
+                    "Codex restricted turn could not verify thread MCP servers via mcpServerStatus/list ({other:?}); failing closed before turn/start"
+                )),
+            })?;
+        let Some(entries) = v.get("data").and_then(Value::as_array) else {
+            return Err(ProviderError::unsupported(
+                "Codex mcpServerStatus/list returned no `data` array; failing closed before turn/start",
+            ));
+        };
+        for entry in entries {
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("<unnamed>");
+            let status = entry.get("runtimeStatus").and_then(Value::as_str);
+            let has_tools = entry
+                .get("tools")
+                .and_then(Value::as_object)
+                .is_some_and(|t| !t.is_empty());
+            if status != Some("disabled") || has_tools {
+                return Err(ProviderError::unsupported(format!(
+                    "Codex restricted turn has active/unverified MCP server `{name}` \
+                     (runtimeStatus={status:?}, has_tools={has_tools}); failing closed before turn/start"
+                )));
+            }
+        }
+        match v.get("nextCursor") {
+            None | Some(Value::Null) => return Ok(()),
+            Some(Value::String(next)) if next.is_empty() => return Ok(()),
+            Some(Value::String(next)) => {
+                if !seen_cursors.insert(next.clone()) {
+                    return Err(ProviderError::unsupported(
+                        "Codex mcpServerStatus/list returned a repeated pagination cursor; failing closed",
+                    ));
+                }
+                cursor = Some(next.clone());
+            }
+            Some(_) => {
+                return Err(ProviderError::unsupported(
+                    "Codex mcpServerStatus/list returned a non-string nextCursor; failing closed",
+                ));
+            }
+        }
+    }
+    Err(ProviderError::unsupported(
+        "Codex mcpServerStatus/list exceeded pagination cap without finishing; failing closed",
+    ))
+}
+
+/// Encodes the JSON-RPC response body for one of Codex's three approval request methods per
+/// Codex's generated protocol schemas:
+/// - `item/commandExecution/requestApproval` -> `CommandExecutionRequestApprovalResponse` (`{"decision": ...}`)
+/// - `item/fileChange/requestApproval` -> `FileChangeRequestApprovalResponse` (`{"decision": ...}`)
+/// - `item/permissions/requestApproval` -> `PermissionsRequestApprovalResponse` (`{"permissions": ..., "scope": "turn"}`)
+fn codex_approval_response(method: &str, params: &Value, decision: &ApprovalDecision) -> Value {
+    match method {
+        "item/permissions/requestApproval" => {
+            let permissions = if decision.is_allow() {
+                params
+                    .get("permissions")
+                    .filter(|v| v.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({}))
+            } else {
+                json!({})
+            };
+            json!({
+                "permissions": permissions,
+                "scope": "turn",
+            })
+        }
+        _ => json!({"decision": codex_decision(decision)}),
+    }
+}
+
+/// Reads user-configured `[mcp_servers.<name>]` keys from the Codex home's `config.toml` so a
+/// restricted turn can disable every server explicitly (`mcp_servers.<name>.enabled = false`).
+/// Returns `Err` if `config.toml` exists but cannot be read or parsed (fail closed).
+fn codex_home_mcp_server_names(ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
+    let codex_home = ctx
+        .env
+        .get("CODEX_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            ctx.env
+                .get("HOME")
+                .filter(|s| !s.is_empty())
+                .map(|h| PathBuf::from(h).join(".codex"))
+        });
+    let Some(home) = codex_home else {
+        return Ok(Vec::new());
+    };
+    let path = home.join("config.toml");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(ProviderError::new(
+                ErrorKind::Unsupported,
+                format!("cannot read Codex config.toml to disable MCP servers on a restricted turn: {e}"),
+            ));
+        }
+    };
+    let parsed: toml::Value = toml::from_str(&raw).map_err(|e| {
+        ProviderError::new(
+            ErrorKind::Unsupported,
+            format!(
+                "cannot parse Codex config.toml to disable MCP servers on a restricted turn: {e}"
+            ),
+        )
+    })?;
+    let names = parsed
+        .get("mcp_servers")
+        .and_then(toml::Value::as_table)
+        .map(|tbl| tbl.keys().cloned().collect())
+        .unwrap_or_default();
+    Ok(names)
+}
+
 impl CodexDriver {
     pub fn new() -> Self {
         CodexDriver {
@@ -1647,20 +1836,81 @@ impl CodexDriver {
         self.pool.put(slot, conn);
     }
 
+    #[cfg(test)]
     pub(crate) fn thread_params(
         ctx: &DriverContext,
         model: &str,
         servers: &[McpServerSpec],
         options: Option<&TurnOptions>,
         no_native_agents: bool,
+        allowed_tools: Option<&[String]>,
     ) -> Value {
-        let mut p = json!({ "model": (!model.is_empty()).then_some(model), "approvalPolicy": Self::approval_policy(&ctx.instance) });
+        Self::thread_params_with_disabled_mcp(
+            ctx,
+            model,
+            servers,
+            options,
+            no_native_agents,
+            allowed_tools,
+            &[],
+        )
+    }
+
+    pub(crate) fn thread_params_with_disabled_mcp(
+        ctx: &DriverContext,
+        model: &str,
+        servers: &[McpServerSpec],
+        options: Option<&TurnOptions>,
+        no_native_agents: bool,
+        allowed_tools: Option<&[String]>,
+        disabled_user_mcp: &[String],
+    ) -> Value {
+        let restricted = allowed_tools.is_some();
+        // Only enter native `read-only` sandbox when the step permits neither writes nor shell
+        // execution (`plan`, `review`). `readRun` steps (e.g. running tests) need the workspace
+        // sandbox so build caches/test outputs succeed while Desktop's gate blocks disallowed edits.
+        let strictly_read_only =
+            allowed_tools.is_some_and(crate::tool_allowlist::is_strictly_read_only);
+        // Restricted turns always use `"untrusted"` approvalPolicy and route approvals directly
+        // to the client (`approvalsReviewer: "user"`, never `auto_review`).
+        let approval_policy = if restricted {
+            "untrusted".to_owned()
+        } else {
+            Self::approval_policy(&ctx.instance)
+        };
+        let mut p = json!({
+            "model": (!model.is_empty()).then_some(model),
+            "approvalPolicy": approval_policy,
+        });
+        if restricted {
+            p["approvalsReviewer"] = json!("user");
+        }
         if let Some(cwd) = &ctx.cwd {
             p["cwd"] = json!(cwd.to_string_lossy());
         }
-        let mut config = codex_mcp_config(servers);
+        // On a restricted turn, never inject MCP servers (Codex `mcpToolCall` runs without an
+        // app-server approval RPC) and disable web search, sub-agents, apps, and user-configured
+        // MCP servers from `CODEX_HOME/config.toml`.
+        let mut config = if restricted {
+            Map::new()
+        } else {
+            codex_mcp_config(servers)
+        };
+        if restricted {
+            config.insert("web_search".into(), json!("disabled"));
+            for feature in RESTRICTED_DISABLED_CODEX_FEATURES {
+                config.insert((*feature).into(), json!(false));
+            }
+            for name in disabled_user_mcp {
+                config.insert(format!("mcp_servers.{name}.enabled"), json!(false));
+            }
+        }
         let shared_folder = ctx.instance.account_home != crate::registry::AccountHome::Isolated;
-        if !ctx.sandbox_write_roots.is_empty() {
+        if strictly_read_only {
+            // Native read-only sandbox (defense in depth): never start a strictly read-only step
+            // with `workspace-write` or the shared-folder `:workspace` profile, write roots or not.
+            p["sandbox"] = json!(READ_ONLY_SANDBOX);
+        } else if !ctx.sandbox_write_roots.is_empty() {
             // `TAMMA_SANDBOX_WRITE_ROOTS`: the plain `workspace-write` sandbox with the roots as
             // its writable roots (see [`write_roots_config`]). On the person's own Codex folder
             // it keeps the network Tamma's profile gives (package installs, local ports).
@@ -1713,12 +1963,51 @@ impl CodexDriver {
         servers: &[McpServerSpec],
         exec: &TurnExecutionContext,
     ) -> Result<(String, Option<String>), ProviderError> {
-        let mut params = Self::thread_params(
+        let disabled_user_mcp = if req.allowed_tools.is_some() {
+            // Read the effective Codex config (including trusted project `.codex/config.toml`
+            // and system/user layers) for the real turn `cwd` via `config/read` before starting
+            // the thread. Fail closed if `config/read` fails so no project-level ungated MCP
+            // server can slip through.
+            let mut read_params = json!({"includeLayers": true});
+            if let Some(cwd) = &ctx.cwd {
+                read_params["cwd"] = json!(cwd.to_string_lossy());
+            }
+            let effective = conn
+                .call(
+                    "config/read",
+                    read_params,
+                    self.limits.request_timeout,
+                    &exec.cancel,
+                )
+                .map_err(|e| {
+                    let inner = call_error("config/read", e, conn);
+                    ProviderError::new(
+                        ErrorKind::Unsupported,
+                        format!(
+                            "cannot read effective Codex config to disable ungated MCP servers on a restricted turn: {}",
+                            inner.message
+                        ),
+                    )
+                })?;
+            let mut all = std::collections::BTreeSet::new();
+            for name in mcp_server_names_from_config_read(&effective)? {
+                all.insert(name);
+            }
+            for name in codex_home_mcp_server_names(ctx)? {
+                all.insert(name);
+            }
+            all.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        let mut params = Self::thread_params_with_disabled_mcp(
             ctx,
             model,
             servers,
             req.options.as_ref(),
             req.no_native_agents,
+            req.allowed_tools.as_deref(),
+            &disabled_user_mcp,
         );
         let method = match req.native_thread_id.as_deref() {
             Some(id) => {
@@ -1765,6 +2054,9 @@ impl CodexDriver {
                 )
                 .uncertain()
             })?;
+        if req.allowed_tools.is_some() {
+            verify_thread_has_no_enabled_mcp(conn, id, self.limits.request_timeout, &exec.cancel)?;
+        }
         // The model the thread actually runs (the account default when none was asked for).
         let model = str_at(&v, "model")
             .and_then(|m| safe_token("model", m).ok())
@@ -1807,6 +2099,16 @@ impl CodexDriver {
         });
         if let Some(cwd) = &ctx.cwd {
             turn_params["cwd"] = json!(cwd);
+        }
+        if let Some(tools) = req.allowed_tools.as_deref() {
+            turn_params["approvalPolicy"] = json!("untrusted");
+            turn_params["approvalsReviewer"] = json!("user");
+            if crate::tool_allowlist::is_strictly_read_only(tools) {
+                turn_params["sandboxPolicy"] = json!({
+                    "type": "readOnly",
+                    "networkAccess": false,
+                });
+            }
         }
         let turn = match conn.call(
             "turn/start",
@@ -1935,7 +2237,17 @@ impl CodexDriver {
                     if !st.foreign(&params) {
                         st.saw_activity = true;
                     }
-                    self.answer_request(conn, &st, &id, &method, &params, interrupted_at, exec);
+                    self.answer_request(
+                        conn,
+                        &st,
+                        &id,
+                        &method,
+                        &params,
+                        interrupted_at,
+                        exec,
+                        req.allowed_tools.as_deref(),
+                        ctx.cwd.as_deref(),
+                    );
                 }
                 // Responses to steer / interrupt requests carry nothing the turn needs.
                 Frame::Response { .. } => {}
@@ -1958,6 +2270,8 @@ impl CodexDriver {
         params: &Value,
         interrupted_at: Option<Instant>,
         exec: &TurnExecutionContext,
+        allowed_tools: Option<&[String]>,
+        cwd: Option<&Path>,
     ) {
         match method {
             m if approval_tool(m).is_some() => {
@@ -1990,9 +2304,9 @@ impl CodexDriver {
                 let decision = if interrupted_at.is_some() || st.foreign(params) {
                     ApprovalDecision::deny("the turn is being cancelled")
                 } else {
-                    exec.decide(&req)
+                    crate::tool_allowlist::decide(exec, allowed_tools, cwd, &req)
                 };
-                conn.respond(id, json!({"decision": codex_decision(&decision)}));
+                conn.respond(id, codex_approval_response(method, params, &decision));
             }
             "item/tool/requestUserInput" => {
                 exec.sink
@@ -2031,12 +2345,21 @@ impl CodexDriver {
                 "forking requires a native session to fork from",
             ));
         }
+        if let Some(tools) = req.allowed_tools.as_deref() {
+            if !crate::tool_allowlist::allows_full_read_set(tools) {
+                return Err(ProviderError::unsupported(
+                    "Codex app-server requires the full read/grep/glob set on restricted turns (built-in safe read/search commands run without approval)",
+                ));
+            }
+        }
         validate_servers(&merge_servers(&ctx.mcp_servers, &req.mcp_servers))?;
         for attempt in 0..2 {
             let mut conn = match self.acquire(ctx, &exec.cancel)? {
                 Acquire::Ready(c) => c,
                 Acquire::NoAppServer(_)
-                    if transport == CodexTransport::Auto && !req.fork_session =>
+                    if transport == CodexTransport::Auto
+                        && !req.fork_session
+                        && req.allowed_tools.is_none() =>
                 {
                     return self.run_exec(ctx, req, exec);
                 }
@@ -2491,7 +2814,7 @@ impl ProviderDriver for CodexDriver {
     }
 
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
-        let mut caps = match CodexTransport::from_config(&ctx.instance.config) {
+        match CodexTransport::from_config(&ctx.instance.config) {
             Ok(CodexTransport::Exec) => {
                 let mut c = Capabilities::none(Protocol::CliStructured);
                 c.structured_turns = true;
@@ -2499,7 +2822,7 @@ impl ProviderDriver for CodexDriver {
                 c.handoff_injection = true;
                 c.cancellation = true;
                 c.notes.push(
-                    "transport: codex exec --json (native resume/fork/rollback need app-server)"
+                    "transport: codex exec --json (no approval channel: tool-restricted turns fail closed)"
                         .into(),
                 );
                 c
@@ -2515,11 +2838,18 @@ impl ProviderDriver for CodexDriver {
                 c.cancellation = true;
                 c.usage_probe = true;
                 c.model_discovery = true;
+                c.enforces_tool_allowlist = true;
+                c.tool_allowlist_requires_read = true;
                 c.notes.push(if t == CodexTransport::Auto {
-                    "transport: persistent codex app-server (exec fallback when unavailable)".into()
+                    "transport: persistent codex app-server (exec fallback when unavailable and unrestricted)"
+                        .into()
                 } else {
                     "transport: persistent codex app-server".into()
                 });
+                c.notes.push(
+                    "tool allowlist enforced via app-server approvals (approvalsReviewer=user, MCP/web_search/collab/apps disabled, read-only sandbox on strictly read-only steps; zero-read allowlists fail closed)"
+                        .into(),
+                );
                 c
             }
             Err(e) => {
@@ -2527,10 +2857,7 @@ impl ProviderDriver for CodexDriver {
                 c.notes.push(e.message);
                 c
             }
-        };
-        caps.notes
-            .push("no native tool allowlist / turn budget: restricted turns fail closed".into());
-        caps
+        }
     }
 
     fn health(&self, ctx: &DriverContext) -> HealthReport {
@@ -2609,10 +2936,9 @@ impl ProviderDriver for CodexDriver {
         req: &TurnRequest,
         exec: &TurnExecutionContext,
     ) -> Result<TurnOutcome, ProviderError> {
-        // Codex runs its own tools (shell, apply_patch, reads inside the sandbox) and exposes no
-        // tool allowlist or agentic step budget on `app-server` or `exec`: approval policies
-        // only gate some effects, so a restricted turn fails closed before anything starts.
-        if let Err(e) = req.reject_restricted("the Codex driver") {
+        if let Err(e) =
+            crate::driver::validate_restrictions(req.allowed_tools.as_deref(), req.max_turns)
+        {
             return finish_turn(exec, Err(e));
         }
         if exec.cancel.is_cancelled() {
@@ -2625,7 +2951,10 @@ impl ProviderDriver for CodexDriver {
             );
         }
         let result = CodexTransport::from_config(&ctx.instance.config).and_then(|t| match t {
-            CodexTransport::Exec => self.run_exec(ctx, req, exec),
+            CodexTransport::Exec => {
+                req.reject_restricted("the Codex exec transport")?;
+                self.run_exec(ctx, req, exec)
+            }
             t => self.run_app_server(ctx, req, exec, t),
         });
         finish_turn(exec, result)
@@ -2735,7 +3064,7 @@ mod shared_folder_tests {
             AccountHome::Custom("/home/dev/.codex-work".into()),
         ] {
             let (_tmp, ctx) = ctx(home.clone());
-            let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
+            let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false, None);
             let config = &p["config"];
             assert_eq!(
                 config["default_permissions"], SHARED_FOLDER_PROFILE,
@@ -2750,7 +3079,7 @@ mod shared_folder_tests {
         }
         // A separate sign-in keeps the settings Tamma gave it.
         let (_tmp, ctx) = ctx(AccountHome::Isolated);
-        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false, None);
         assert!(
             p.get("sandbox").is_none() && p.get("config").is_none(),
             "{p}"
@@ -2770,7 +3099,7 @@ mod shared_folder_tests {
             let shared = home != AccountHome::Isolated;
             let (_tmp, mut ctx) = ctx(home.clone());
             ctx.sandbox_write_roots = roots.clone();
-            let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
+            let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false, None);
             assert_eq!(p["sandbox"], "workspace-write", "{home:?}: {p}");
             let config = &p["config"];
             assert_eq!(
@@ -2845,7 +3174,7 @@ mod shared_folder_tests {
     #[test]
     fn a_codex_without_permission_profiles_gets_the_plain_sandbox() {
         let (_tmp, ctx) = ctx(AccountHome::System);
-        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, true);
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, true, None);
         assert!(uses_shared_folder_profile(&p));
         let legacy = legacy_sandbox(p);
         assert_eq!(legacy["sandbox"], SHARED_FOLDER_SANDBOX, "{legacy}");
@@ -2861,17 +3190,17 @@ mod shared_folder_tests {
         // Other settings stay.
         assert_eq!(legacy["config"]["features.multi_agent"], false, "{legacy}");
         // With nothing else set, no empty `config` is sent.
-        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false, None);
         assert!(legacy_sandbox(p).get("config").is_none());
     }
 
     #[test]
     fn an_orchestrator_turn_turns_codex_sub_agents_off() {
         let (_tmp, ctx) = ctx(AccountHome::Isolated);
-        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, true);
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, true, None);
         assert_eq!(p["config"]["features.multi_agent"], false, "{p}");
         assert_eq!(p["config"]["features.multi_agent_v2"], false, "{p}");
-        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false, None);
         assert!(p.get("config").is_none(), "{p}");
     }
 

@@ -37,6 +37,8 @@ SUBSYSTEMS = [
      "none needed: these writes are the event store (an event cannot record its own append); blob eviction keeps the event and reads the blob as Expired"),
     ("crates/tamma-context/", "The context store (store B): segments, index, blobs, quarantine",
      "none needed: Tamma's own context store files, not an agent act; the turn whose output lands here is recorded on store A"),
+    ("crates/tamma-workflows/src/held_record.rs", "Held-call records: an automatic allow's record journaled before the answer, written after it; parked records; terminal denial rows",
+     "DECISION.AUDIT.MADE (and DECISION.TARGET.MISSED over the 100 ms target) when the writer commits the record; ACT.STATE.WRITTEN (`file`: `journal` or `parked`) for each append to the journal or the parked-record file; DECISION.HELD.DENIED with each terminal denial row. Gaps, by design: the journal's truncation once its records are written (`written`) and its rewrite at start (`rewrite_journal`) only drop records the store already holds or rewrite the same records, and the writer's `probe` row and the rows written with a DECISION.AUDIT.MADE (`upsert_held_tool_decision`) carry no decision of their own (see ACT-EVENTS.md)"),
     ("crates/tamma-workflows/src/db.rs", "Workflow read models written with their events",
      "the workflow events written in the same transaction (WORKFLOW.*, DOCUMENT.*)"),
     ("crates/tamma-workflows/src/devruns", "Dev runs: build, test and serve processes, reports",

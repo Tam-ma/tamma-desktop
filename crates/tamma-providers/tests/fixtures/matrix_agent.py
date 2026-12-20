@@ -74,8 +74,17 @@ else:
             else:
                 result = {"data": [{"id": "fixture/first"}], "nextCursor": "page-two"}
         elif method == "session/new":
-            result = {"sessionId": session}
-        elif method == "session/set_model":
+            result = {
+                "sessionId": session,
+                "modes": {
+                    "currentModeId": "default",
+                    "availableModes": [
+                        {"id": "default", "name": "Default"},
+                        {"id": "plan", "name": "Plan"},
+                    ],
+                },
+            }
+        elif method in ("session/set_model", "session/set_mode"):
             result = {}
         elif method == "session/prompt":
             notify("session/update", {"sessionId": session, "update": {"sessionUpdate": "agent_message_chunk",
@@ -87,6 +96,10 @@ else:
                    "itemId": "item-1", "delta": reply})
             notify("turn/completed", {"threadId": session, "turn": {"id": "turn-1", "status": "completed"}})
             continue
+        elif method == "config/read":
+            result = {"config": {}, "layers": []}
+        elif method == "mcpServerStatus/list":
+            result = {"data": [], "nextCursor": None}
         elif method in ("authenticate", "thread/rollback", "thread/resume", "thread/start"):
             result = {"thread": {"id": "fixture-session"}}
         else:
