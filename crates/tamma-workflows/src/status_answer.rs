@@ -3773,6 +3773,25 @@ mod tests {
         assert!(!all.contains("only flagged"), "{all}");
     }
 
+    /// #967 re-review nit: the stale list keeps the order the items were gathered in, edited
+    /// and flagged alike.
+    #[test]
+    fn the_stale_list_keeps_the_gathered_order() {
+        let mut status = many_claims(1, 10);
+        status.stale_items = vec![
+            stale(1, false),
+            stale(2, true),
+            stale(3, false),
+            stale(4, true),
+        ];
+        let out = render_answer(&status, "status?", &AnswerParams::CEILINGS);
+        let at = |n: usize| {
+            out.find(&format!("https://example.invalid/pr/{n}"))
+                .unwrap_or_else(|| panic!("{n}: {out}"))
+        };
+        assert!(at(1) < at(2) && at(2) < at(3) && at(3) < at(4), "{out}");
+    }
+
     #[test]
     fn the_answer_lists_and_cuts_claims_as_the_flow_asks_and_never_cuts_a_link() {
         let limits = AnswerParams {
