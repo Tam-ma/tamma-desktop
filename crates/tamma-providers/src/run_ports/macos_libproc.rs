@@ -134,6 +134,57 @@ pub(super) fn process_info(pid: u32) -> Option<ProcessInfo> {
     })
 }
 
+/// `SZOMB` in `<sys/proc.h>`: a process that has ended and waits for its parent to collect it.
+const SZOMB: u32 = 5;
+
+/// Whether `pid` is a zombie: `proc_pidinfo(PROC_PIDTBSDINFO)` answers for a zombie too, with
+/// `pbi_status` `SZOMB`. `None` when the OS does not answer.
+pub(super) fn is_zombie(pid: u32) -> Option<bool> {
+    let pid_i = i32::try_from(pid).ok().filter(|p| *p > 0)?;
+    let mut bsd = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let bsd_sz = size_of::<libc::proc_bsdinfo>() as c_int;
+    // SAFETY: `bsd` is valid writable memory of size `bsd_sz` for `PROC_PIDTBSDINFO`.
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid_i,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            bsd.as_mut_ptr().cast::<c_void>(),
+            bsd_sz,
+        )
+    };
+    if ret < bsd_sz {
+        return None;
+    }
+    // SAFETY: `proc_pidinfo` initialized the full `proc_bsdinfo` struct.
+    let bsd = unsafe { bsd.assume_init() };
+    Some(bsd.pbi_status == SZOMB)
+}
+
+/// This boot's id: the kernel's boot time (`kern.boottime`), as `seconds.microseconds`.
+/// `None` when it cannot be read.
+pub(super) fn boot_id() -> Option<String> {
+    let mut boot = MaybeUninit::<libc::timeval>::zeroed();
+    let mut size = size_of::<libc::timeval>();
+    // SAFETY: the name is a NUL-terminated C string; `boot` is writable memory of `size` bytes
+    // and `size` is updated with the bytes written.
+    let ret = unsafe {
+        libc::sysctlbyname(
+            c"kern.boottime".as_ptr(),
+            boot.as_mut_ptr().cast::<c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ret != 0 || size != size_of::<libc::timeval>() {
+        return None;
+    }
+    // SAFETY: `sysctlbyname` wrote the full `timeval`.
+    let boot = unsafe { boot.assume_init() };
+    (boot.tv_sec > 0).then(|| format!("{}.{:06}", boot.tv_sec, boot.tv_usec))
+}
+
 /// How many times a listing is read before giving up while every read fills its buffer.
 const LIST_ATTEMPTS: usize = 8;
 /// Extra PIDs on top of the size query, for processes that start before the read.

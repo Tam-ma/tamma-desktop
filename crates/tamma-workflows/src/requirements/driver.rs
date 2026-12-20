@@ -1068,7 +1068,7 @@ impl Workflows {
     pub(crate) fn kick_requirements(&self, run_id: &str) {
         if self.has_kicker() {
             self.kick(run_id);
-        } else if let Err(e) = self.requirements_drive(run_id) {
+        } else if let Err(e) = self.drive(run_id) {
             tracing::warn!(run_id, error = %e, "requirements drive failed");
         }
     }

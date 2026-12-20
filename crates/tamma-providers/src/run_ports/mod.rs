@@ -220,6 +220,42 @@ pub trait ListenerProbe: std::fmt::Debug + Send + Sync {
     }
 }
 
+/// Whether `pid` is a zombie: it has ended and waits for its parent to collect it, so it runs
+/// no code and holds its id only until then. `None` when the OS cannot say (Windows).
+pub fn process_is_zombie(pid: u32) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_libproc::is_zombie(pid)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_procfs::is_zombie(pid)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// An id of this boot of the machine: a process id and start time recorded under another boot
+/// never name a process now. Linux: `/proc/sys/kernel/random/boot_id`; macOS: the kernel's
+/// boot time. `None` when it cannot be read (Windows).
+pub fn boot_id() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_libproc::boot_id()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_procfs::boot_id()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
 /// Production OS probe:
 /// - macOS: Darwin `libproc` (300 ms), falling back to `/usr/sbin/lsof` (2 s) on error/EPERM;
 /// - Linux: `/proc` (300 ms), falling back to `/usr/sbin/lsof` (2 s) on error/EPERM;
@@ -1054,6 +1090,11 @@ mod tests {
             linux_procfs::parse_proc_stat(stat),
             Some((1010, ProcStartTime(987654)))
         );
+        // The state after the last `)`: a `Z` in the name is not a zombie; a `Z` state is.
+        assert_eq!(linux_procfs::parse_proc_stat_zombie(stat), Some(false));
+        let zombie = "4243 (Z (Z) Z) Z 1010 4243 1010 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 987655";
+        assert_eq!(linux_procfs::parse_proc_stat_zombie(zombie), Some(true));
+        assert_eq!(linux_procfs::parse_proc_stat_zombie("no paren"), None);
 
         let status = "Name:\tnode\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n";
         assert_eq!(linux_procfs::parse_proc_status_uid(status), Some(1000));

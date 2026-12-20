@@ -2592,10 +2592,12 @@ impl ProcessRunner {
             }
         }
         cmd.env(tamma_core::AGENT_SESSION_ENV, "1");
-        let mut child = match cmd.spawn_retrying() {
-            Ok(c) => c,
-            Err(e) => return not_run(format!("spawn failed: {e}")),
-        };
+        // Recorded for the run right after it starts; the record closes once it is collected.
+        let (mut child, _recorded) =
+            match cmd.spawn_retrying_long_lived(tamma_core::long_lived::LongLived::TestRunner) {
+                Ok(c) => c,
+                Err(e) => return not_run(format!("spawn failed: {e}")),
+            };
         let stdout = child
             .stdout
             .take()
@@ -2634,6 +2636,13 @@ impl ProcessRunner {
         cmd.current_dir(cwd).stderr(Stdio::piped());
         // The command starts only after the probe reported that every limit applied.
         let (child, stdout, _confined) = cmd.spawn()?.into_parts();
+        // Recorded for the run right after it starts, leading its own process group (the
+        // sandbox starts every check in a new one); the record closes once it is collected.
+        let _recorded = tamma_core::long_lived::started(
+            tamma_core::long_lived::LongLived::TestRunner,
+            child.id(),
+            true,
+        );
         Ok(self.collect(
             child,
             Some(Box::new(stdout) as Box<dyn Read + Send>),

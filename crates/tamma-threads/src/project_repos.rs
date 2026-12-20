@@ -321,7 +321,7 @@ impl Threads {
                     json!({
                         "projectId": project_id,
                         "by": "flow",
-                        "flow": stamp.flow,
+                        "flowId": stamp.flow_id,
                         "flowVersion": stamp.flow_version,
                         "workflowId": stamp.workflow_id,
                         "trigger": stamp.trigger,

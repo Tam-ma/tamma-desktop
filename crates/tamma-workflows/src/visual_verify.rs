@@ -1058,46 +1058,29 @@ pub struct PreviewProcessGuard {
     child: Child,
     pid: u32,
     _pid_guard: tamma_core::agent_pids::AgentPidGuard,
-    /// Its process id and start time, read right after it started.
-    anchor: Option<tamma_providers::run_ports::ProcessAnchor>,
-    /// Its row in the recorded-process registry: dropped after the group is ended, which
-    /// closes the row. A row left open (a crash) is what `project.processes.stop` stops.
-    recorded: Option<crate::processes::RecordedProcess>,
+    /// Its record for the run: dropped after the group is ended, which closes it. A record
+    /// left open (a crash) is what `project.processes.stop` stops.
+    _recorded: tamma_core::long_lived::Recorded,
 }
 
 impl PreviewProcessGuard {
-    fn new(child: Child, agent_pids: &tamma_core::agent_pids::AgentPidRegistry) -> Self {
+    fn new(
+        child: Child,
+        agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
+        recorded: tamma_core::long_lived::Recorded,
+    ) -> Self {
         let pid = child.id();
         let _pid_guard = agent_pids.register(pid);
         PreviewProcessGuard {
             child,
             pid,
             _pid_guard,
-            anchor: None,
-            recorded: None,
+            _recorded: recorded,
         }
     }
 
     pub fn pid(&self) -> u32 {
         self.pid
-    }
-
-    /// Records this preview for `wf`'s project (on Unix it leads its own process group).
-    /// Without a start time nothing is recorded.
-    fn record(
-        &mut self,
-        workflows: &crate::Workflows,
-        wf: &crate::engine::WorkflowRow,
-    ) -> Result<()> {
-        if let Some(anchor) = self.anchor {
-            self.recorded = workflows.record_process(
-                crate::processes::ProcessOwner::of_run(wf),
-                crate::processes::ProcessKind::Preview,
-                anchor,
-                cfg!(unix),
-            )?;
-        }
-        Ok(())
     }
 
     #[cfg(unix)]
@@ -6440,19 +6423,12 @@ impl Workflows {
         )?;
 
         // Start or locate the app under test in `preview_root` (the exact checkout governed above).
-        // Starting the app and the browser is heavy: the load gate may hold it first.
-        let (target_url, mut app_guard) = match self.heavy_step(
-            Some(wf),
-            crate::machine::HeavyKind::Browser,
-            || {
-                resolve_app_under_test(
-                    preview_url,
-                    preview_commands,
-                    preview_root,
-                    static_dir,
-                    &self.cfg.ports.agent_pids,
-                )
-            },
+        let (target_url, app_guard) = match resolve_app_under_test(
+            preview_url,
+            preview_commands,
+            preview_root,
+            static_dir,
+            &self.cfg.ports.agent_pids,
         ) {
             Ok(pair) => pair,
             Err(AppResolveError::NoApp(reason)) => {
@@ -6495,11 +6471,6 @@ impl Workflows {
         // - an external URL where the user explicitly opted in (`allow_interactive_flow: true`,
         //   which also forced a human consent gate above, and respecting `allow_remote_interactions`), OR
         // - a local static HTML page served read-only on loopback by Tamma.
-        // A preview Tamma started is recorded for its project, so a crash cannot leave it
-        // running unseen: `project.processes.stop` finds it by its id and start time.
-        if let AppUnderTest::PreviewProcess(preview) = &mut app_guard {
-            preview.record(self, wf)?;
-        }
         let fell_back_to_static = matches!(app_guard, AppUnderTest::StaticServer { .. })
             && (!asked.trim().is_empty() || !design.is_empty());
         let allow_interactive_flow =
@@ -9871,15 +9842,16 @@ fn start_preview_command_with_probe(
         cmd.env("HOST", "127.0.0.1");
     }
     cmd.env(tamma_core::AGENT_SESSION_ENV, "1");
-    let child = cmd
-        .spawn_retrying()
+    // Recorded for the run right after it starts (`project.processes.stop` finds it by its id
+    // and start time if a crash leaves it running).
+    let (child, recorded) = cmd
+        .spawn_retrying_long_lived(tamma_core::long_lived::LongLived::Preview)
         .map_err(|e| format!("failed to start preview_command: {e}"))?;
 
     // Wrap immediately in PreviewProcessGuard so the PID is registered in `agent_pids` before
     // any further work and any early return/timeout kills the whole group and unregisters it.
-    let mut guard = PreviewProcessGuard::new(child, agent_pids);
+    let mut guard = PreviewProcessGuard::new(child, agent_pids, recorded);
     let anchor = tamma_providers::run_ports::ProcessAnchor::capture_with(guard.pid(), probe);
-    guard.anchor = Some(anchor);
 
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     if let Some(stdout) = guard.child.stdout.take() {
