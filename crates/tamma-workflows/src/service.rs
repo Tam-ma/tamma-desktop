@@ -376,6 +376,9 @@ pub struct WorkflowState {
     /// in a shipped build.
     #[cfg(feature = "test-fixtures")]
     asked_actions_for_tests: Mutex<std::collections::HashSet<String>>,
+    /// Test harnesses only: what starts a stop run's driver ([`crate::processes::StopSpawner`]).
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) stop_spawner_for_tests: Mutex<Option<crate::processes::StopSpawner>>,
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
     /// The folder of a project that is still registered (no fallback to past runs).
     pub(crate) registered_project: Mutex<Option<ProjectFolder>>,
@@ -521,6 +524,8 @@ impl Workflows {
             blocked_actions_for_tests: Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "test-fixtures")]
             asked_actions_for_tests: Mutex::default(),
+            #[cfg(feature = "test-fixtures")]
+            stop_spawner_for_tests: Mutex::default(),
             project_config: Mutex::new(None),
             test_command_store: Mutex::new(None),
             role_prompts: Mutex::new(None),
