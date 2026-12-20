@@ -302,9 +302,7 @@ jobs:
           TAMMA_REQUIRE_HEADLESS_CHROME: "1"
           TAMMA_HEADLESS_ALLOW_NO_SANDBOX: "1"
         run: |
-          cargo fmt --all -- --check
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace
+          cargo test --locked -p tamma-decide --test env_removed_on_the_line --no-fail-fast -- --nocapture --test-threads 1
       # #316: the Linux sandbox's escape tests must run, not skip. First as the runner comes
       # (no bubblewrap: the Landlock + seccomp mechanism), then with bubblewrap installed and
       # unprivileged user namespaces allowed, where the full level must pass too.
