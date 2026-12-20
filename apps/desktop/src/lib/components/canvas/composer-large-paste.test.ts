@@ -91,7 +91,7 @@ describe("Composer large-paste to file attachment", () => {
 
   it("allows sending attachment-only messages and restores staged files if send fails", async () => {
     let rejectSend: ((err: unknown) => void) | null = null;
-    const sendSpy = vi.spyOn(daemon, "sendOrc").mockImplementation(
+    const sendSpy = vi.spyOn(daemon, "enqueueChat").mockImplementation(
       () => new Promise((_, reject) => { rejectSend = reject; }),
     );
     render(Composer);

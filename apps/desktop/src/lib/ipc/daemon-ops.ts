@@ -87,6 +87,19 @@ export type DaemonOp =
       model?: ChatModelPick;
       options?: TurnOptions;
     }
+  | {
+      op: "orc_queue_enqueue";
+      project_id: string;
+      text: string;
+      attachments?: { name: string; content: string; mime_type?: string }[];
+      command_id?: string;
+      model?: ChatModelPick;
+      options?: TurnOptions;
+    }
+  | { op: "orc_queue_edit"; project_id: string; queue_id: string; text: string }
+  | { op: "orc_queue_remove"; project_id: string; queue_id: string }
+  | { op: "orc_queue_send_again"; project_id: string; queue_id: string }
+  | { op: "orc_queue_list"; project_id: string }
   | { op: "orc_approve_start"; project_id: string; proposal_id: string; test_command?: string; lint_command?: string }
   | { op: "orc_dismiss_start"; project_id: string; proposal_id: string }
   | { op: "orc_start_proposal"; project_id: string; proposal_id: string }

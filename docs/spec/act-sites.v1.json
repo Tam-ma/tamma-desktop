@@ -6444,6 +6444,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/db.rs",
+      "function": "migrate_20",
+      "kind": "durable_state",
+      "site": "tx.execute_batch(crate::orc::queue::SCHEMA)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
       "function": "migrate_3",
       "kind": "durable_state",
       "site": "tx.execute_batch("
@@ -6927,6 +6935,7 @@
       "count": 1,
       "events": [
         "DEVRUN.RUN.ANSWERED",
+        "RED.EDIT.RESOLVED",
         "REVIEW.LOOP.RESOLVED"
       ],
       "file": "crates/tamma-workflows/src/devruns/driver.rs",
@@ -8518,6 +8527,66 @@
       "function": "save_outbound",
       "kind": "durable_state",
       "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/orc/queue.rs",
+      "function": "chat_queue_next",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/orc/queue.rs",
+      "function": "chat_queue_settle",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/orc/queue.rs",
+      "function": "orc_queue_edit",
+      "kind": "durable_state",
+      "site": "let n = tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/orc/queue.rs",
+      "function": "orc_queue_enqueue",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/orc/queue.rs",
+      "function": "orc_queue_remove",
+      "kind": "durable_state",
+      "site": "let n = tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/orc/queue.rs",
+      "function": "orc_queue_send_again",
+      "kind": "durable_state",
+      "site": "let n = tx.execute("
     },
     {
       "count": 1,

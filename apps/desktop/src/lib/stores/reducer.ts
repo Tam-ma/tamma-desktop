@@ -22,6 +22,7 @@ import {
   type ClonePhase,
   type Milestone,
   type ModelTier,
+  type MessageAttachment,
   type OrcItem,
   type PolicyChange,
   type PreviewState,
@@ -97,6 +98,7 @@ export type Effect =
   | { type: "requirements.refresh"; projectId: string }
   /** A debug or coding run changed: reload the runs (and the thread's cards). */
   | { type: "devruns.refresh"; projectId: string }
+  | { type: "chatQueue.refresh"; projectId: string }
   /** A Tamma AI run announced a human wait (`tamma_ai.waiting`): fetch open waits immediately. */
   | { type: "brain.waits.refresh" }
   /** A metadata-only peer event arrived; hydrate message text via `orc_peer_messages`. */
@@ -109,6 +111,8 @@ export interface DaemonState {
   projects: Project[];
   activeProjectId: string | null;
   threads: Record<string, OrcItem[]>;
+  /** The files this window sent, in full, by the message's command id: events carry a preview. */
+  sentFiles: Record<string, MessageAttachment[]>;
   subThreads: SubThread[];
   /** Projected local workflow runs keyed by `workflow_id`. */
   workflowRuns: Record<string, WorkflowRunState>;
@@ -186,6 +190,7 @@ export function initialDaemonState(): DaemonState {
     projects: [],
     activeProjectId: null,
     threads: {},
+    sentFiles: {},
     subThreads: [],
     workflowRuns: {},
     repoHygiene: {},

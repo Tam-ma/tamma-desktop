@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 19;
+pub const SCHEMA_VERSION: i64 = 20;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -739,6 +739,12 @@ fn migrate_19(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Schema 20: the project chat's message queue ([`crate::orc::queue`]).
+fn migrate_20(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(crate::orc::queue::SCHEMA)?;
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
@@ -759,6 +765,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (17, migrate_17),
     (18, migrate_18),
     (19, migrate_19),
+    (20, migrate_20),
 ];
 
 /// Opens (creating if needed) and migrates the database.

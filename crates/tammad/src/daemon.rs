@@ -728,6 +728,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         health_notices.attach(hub, wf);
     }
     if let Some(wf) = &server_state.workflows {
+        read_chat_queues(wf, shutdown.clone(), server_state.chat_queues.clone());
         // Sub-agents' tool approvals are recorded by their project's Tamma (agent channel).
         server_state
             .turns
@@ -1406,6 +1407,30 @@ fn open_net_digests(
         tracing::warn!("secret-scan HMACs: cannot start the loader; kept in memory only");
     }
     digests
+}
+
+/// Reads each project's chat queue on a blocking thread of its own, so Send returns at once and
+/// one project's reply never holds another's. Once `shutdown` is asked for, nothing more is
+/// picked up; the drain waits for the messages being read to settle (`readers`).
+fn read_chat_queues(
+    wf: &Arc<tamma_workflows::Workflows>,
+    shutdown: CancellationToken,
+    readers: TaskTracker,
+) {
+    wf.set_chat_queue_stopping(Arc::new(move || shutdown.is_cancelled()));
+    let handle = tokio::runtime::Handle::current();
+    let weak = Arc::downgrade(wf);
+    wf.set_chat_queue_runner(Arc::new(move |project_id: String| {
+        let weak = weak.clone();
+        let read = move || {
+            if let Some(wf) = weak.upgrade() {
+                if let Err(e) = wf.orc_queue_drain(&project_id) {
+                    tracing::warn!(project_id, error = %e, "chat queue drain failed");
+                }
+            }
+        };
+        readers.spawn_blocking_on(read, &handle);
+    }));
 }
 
 /// Opens the workflow runtime (documents, lifecycle, orchestrator, governance, schedules). A
@@ -2106,6 +2131,14 @@ async fn serve(
         .is_err()
     {
         tracing::warn!("drain timeout elapsed; closing remaining connections");
+    }
+    // The chat messages whose replies just ended are recorded as cut off before the stores close.
+    state.chat_queues.close();
+    if tokio::time::timeout(config.drain_timeout, state.chat_queues.wait())
+        .await
+        .is_err()
+    {
+        tracing::warn!("a chat reply is still running at shutdown; it shows as cut off next time");
     }
     if let Some(g) = state.github.clone() {
         g.shutdown(config.drain_timeout).await;

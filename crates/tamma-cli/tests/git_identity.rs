@@ -120,7 +120,13 @@ async fn identity_is_checked_before_chat_workflow_and_cli_spend() {
     let chat = json!({"text":"Fix the tests.","project_id":project,"command_id":"chat-start"});
     let start =
         json!({"definition_id":"adl.issue-to-pr","project_id":project,"command_id":"start"});
-    for (method, args) in [("workflow.start", &start), ("orc.chat", &chat)] {
+    // A queued message is refused at Send the same way, before anything is stored (#976).
+    let queued = json!({"text":"Fix the tests.","project_id":project,"command_id":"queue-start"});
+    for (method, args) in [
+        ("workflow.start", &start),
+        ("orc.chat", &chat),
+        ("orc.queue.enqueue", &queued),
+    ] {
         let error = client.call(method, args.clone()).await.unwrap_err();
         let rpc = error.rpc().unwrap();
         assert_eq!(rpc.data.as_ref().unwrap()["code"], CODE);
@@ -140,6 +146,11 @@ async fn identity_is_checked_before_chat_workflow_and_cli_spend() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains(FIX));
     assert!(fake_provider::calls(home.path()).is_empty());
+    let waiting = client
+        .call("orc.queue.list", json!({"project_id": project}))
+        .await
+        .unwrap();
+    assert_eq!(waiting["items"], json!([]), "{waiting}");
 
     git(&["config", "--global", "user.name", "Developer"]);
     assert!(client.call("workflow.start", start.clone()).await.is_err());

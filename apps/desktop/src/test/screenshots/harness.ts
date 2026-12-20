@@ -135,6 +135,21 @@ function approvalRecordsScene(): void {
   void daemon.request("daemon_call", { op: { op: "daemon_health_check" } }).then((answer) => approvalRecords.applyHealth(answer));
 }
 
+/** `chat-queue` (#976): Tamma is reading one message, two wait, and one was cut off when Tamma stopped. */
+function chatQueueScene(): void {
+  const projectId = daemon.state.activeProjectId;
+  if (!projectId) return;
+  transport.chatQueue = [
+    { queue_id: "scene-q1", text: "Add the export button to the report page", state: "interrupted", attachments: [], reason: "Tamma stopped before it finished answering this message. Send it again to have it read." },
+    { queue_id: "scene-q2", text: "Check the failing test on the settings page", state: "picked", attachments: [] },
+    { queue_id: "scene-q3", text: "Also update the changelog", state: "waiting", attachments: [] },
+    { queue_id: "scene-q4", text: "Here is the stack trace from the last run", state: "waiting", attachments: ["pasted-1.txt"] },
+  ];
+  daemon.chatSessions = { ...daemon.chatSessions, [projectId]: "scene-turn" };
+  ui.setDraft(projectId, "And rename the save button");
+  void daemon.loadQueue(projectId);
+}
+
 function applyScene(): void {
   if (scene.startsWith("settings-")) {
     // settings-<section> or settings-<section>-<page>, e.g. settings-ai-accounts-fallback.
@@ -223,6 +238,7 @@ function applyScene(): void {
   else if (scene === "provider-health-open") providerHealthScene("open");
   else if (scene === "provider-health-ok") providerHealthScene("ok");
   else if (scene === "approval-records") approvalRecordsScene();
+  else if (scene === "chat-queue") chatQueueScene();
 }
 
 // Let the fixture stream land before switching scene, then signal readiness.

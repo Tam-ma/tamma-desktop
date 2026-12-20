@@ -24,7 +24,7 @@ afterEach(() => {
 });
 
 it("opens, dismisses and picks the local usage command from the keyboard without sending a chat message", async () => {
-  const send = vi.spyOn(daemon, "sendOrc");
+  const send = vi.spyOn(daemon, "enqueueChat");
   render(Composer);
   const box = screen.getByTestId("composer-input");
   await fireEvent.click(screen.getByTestId("composer-commands"));
@@ -63,7 +63,7 @@ it("registers an unlinked computer after consent and sends the person's current 
     device_registered: false,
   });
   const call = vi.spyOn(daemon, "call").mockResolvedValue({});
-  const send = vi.spyOn(daemon, "sendOrc").mockResolvedValue(null);
+  const send = vi.spyOn(daemon, "enqueueChat").mockResolvedValue(undefined);
   render(Composer);
   const box = screen.getByTestId("composer-input");
   await fireEvent.input(box, { target: { value: "  Prepare a release note  " } });
@@ -72,7 +72,7 @@ it("registers an unlinked computer after consent and sends the person's current 
   await fireEvent.click(await screen.findByTestId("composer-accept-send"));
   expect(call).toHaveBeenCalledWith({ op: "brain_workflow_consent" });
   expect(call).toHaveBeenCalledWith({ op: "brain_device_register", label: "Tamma Desktop" });
-  await waitFor(() => expect(send).toHaveBeenCalledWith("Prepare a release note", expect.any(String), null));
+  await waitFor(() => expect(send).toHaveBeenCalledWith("Prepare a release note", expect.any(String), null, [], "repo"));
   expect(box).toHaveValue("");
 });
 

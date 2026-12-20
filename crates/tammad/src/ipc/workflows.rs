@@ -83,6 +83,8 @@ pub(super) fn call(
         "workflow.bookmarks" => wf.workflow_bookmarks(raw),
         "workflow.status_answer" => wf.workflow_status_answer(raw, principal),
         "orc.chat" => wf.orc_chat(raw, principal),
+        "orc.queue.enqueue" => wf.orc_queue_enqueue(raw, principal, None, false),
+        "orc.queue.list" => wf.orc_queue_list(raw),
         "orc.steer_mirror" => wf.orc_steer_mirror(raw),
         "orc.approve_start" => wf.orc_approve_start(raw, principal),
         "orc.dismiss_start" => wf.orc_dismiss_start(raw),
@@ -727,7 +729,7 @@ pub(crate) async fn dispatch(
     // never an agent), the same client `unattended_answer_allowed` lets answer cards and press
     // Start. Only then does a chat message count as the person's own words (`person: true`).
     let chat_person = desktop
-        || (method == "orc.chat"
+        || ((method == "orc.chat" || method.starts_with("orc.queue."))
             && state.unattended_origin
             && peer.principal.as_str().starts_with("local-uid:")
             && !is_agent);
@@ -778,6 +780,17 @@ pub(crate) async fn dispatch(
                 .governance_dial_request(raw, &principal, desktop_connected)
                 .map_err(rpc_error);
         }
+        // The person's queued words: only they change them, by the same rule as for sending.
+        match method.as_str() {
+            "orc.queue.edit" => return wf.orc_queue_edit(raw, chat_person).map_err(rpc_error),
+            "orc.queue.remove" => {
+                return wf.orc_queue_remove(raw, chat_person).map_err(rpc_error);
+            }
+            "orc.queue.send_again" => {
+                return wf.orc_queue_send_again(raw, chat_person).map_err(rpc_error);
+            }
+            _ => {}
+        }
         let mut raw = raw;
         if let Some(threads) = threads {
             let project = raw["project_id"].as_str().unwrap_or("default");
@@ -787,6 +800,14 @@ pub(crate) async fn dispatch(
                     .map_err(|e| RpcError::new(e.code, e.message))?;
                 return wf
                     .orc_project_chat_from(raw, &principal, root, chat_person)
+                    .map_err(rpc_error);
+            } else if method == "orc.queue.enqueue" {
+                // Stored with what `orc.chat` takes from the session, for the turn that reads it.
+                let root = threads
+                    .ensure_project_root(project, &principal)
+                    .map_err(|e| RpcError::new(e.code, e.message))?;
+                return wf
+                    .orc_queue_enqueue(raw, &principal, root, chat_person)
                     .map_err(rpc_error);
             } else if matches!(
                 method.as_str(),

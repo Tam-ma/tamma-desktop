@@ -308,6 +308,36 @@ pub enum DaemonOp {
         #[serde(default)]
         options: Option<ChatTurnOptions>,
     },
+    /// A chat message stored in the project's queue at once; Tamma reads it next.
+    OrcQueueEnqueue {
+        command_id: Option<String>,
+        project_id: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        attachments: Vec<ChatAttachment>,
+        #[serde(default)]
+        model: Option<ChatModelPick>,
+        #[serde(default)]
+        options: Option<ChatTurnOptions>,
+    },
+    OrcQueueEdit {
+        project_id: String,
+        queue_id: String,
+        #[serde(default)]
+        text: String,
+    },
+    OrcQueueRemove {
+        project_id: String,
+        queue_id: String,
+    },
+    OrcQueueSendAgain {
+        project_id: String,
+        queue_id: String,
+    },
+    OrcQueueList {
+        project_id: String,
+    },
     OrcPeerSend {
         message_id: Option<String>,
         from_project_id: String,
@@ -2236,6 +2266,43 @@ fn text(field: &str, v: &str, max: usize) -> Result<String, CommandError> {
     Ok(v.to_owned())
 }
 
+/// A chat message's text: 0 to 8000 characters, no NUL.
+fn message_or_empty(input: &str) -> Result<String, CommandError> {
+    let trimmed = input.trim();
+    if trimmed.chars().count() > 8000 || trimmed.contains('\0') {
+        return Err(bad("Message must contain 0 to 8000 characters"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// The fields of one chat message (`orc.chat`, `orc.queue.enqueue`): text (which may be
+/// empty only beside files), files, command id, and the person's pick for its turn.
+fn chat_message(
+    m: &mut Map<String, Value>,
+    project_id: &str,
+    text: &str,
+    attachments: &[ChatAttachment],
+    command_id: &Option<String>,
+    model: &Option<ChatModelPick>,
+    options: &Option<ChatTurnOptions>,
+) -> Result<(), CommandError> {
+    m.insert("project_id".into(), json!(id("project_id", project_id)?));
+    let validated_attachments = chat_attachments(attachments)?;
+    if validated_attachments.is_some() {
+        m.insert("text".into(), json!(message_or_empty(text)?));
+    } else {
+        m.insert("text".into(), message(text)?);
+    }
+    put(m, "attachments", validated_attachments);
+    m.insert(
+        "command_id".into(),
+        json!(opt_id("command_id", command_id)?.unwrap_or_else(new_command_id)),
+    );
+    put(m, "model", chat_pick(model)?);
+    put(m, "options", chat_options(options)?);
+    Ok(())
+}
+
 fn message(input: &str) -> Result<Value, CommandError> {
     let input = input.trim();
     if input.is_empty() || input.chars().count() > 8000 || input.contains('\0') {
@@ -2521,25 +2588,66 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             model,
             options,
         } => {
-            m.insert("project_id".into(), json!(id("project_id", project_id)?));
-            let validated_attachments = chat_attachments(attachments)?;
-            if validated_attachments.is_some() {
-                let trimmed = text.trim();
-                if trimmed.chars().count() > 8000 || trimmed.contains('\0') {
-                    return Err(bad("Message must contain 0 to 8000 characters"));
-                }
-                m.insert("text".into(), json!(trimmed));
-            } else {
-                m.insert("text".into(), message(text)?);
-            }
-            put(&mut m, "attachments", validated_attachments);
-            m.insert(
-                "command_id".into(),
-                json!(opt_id("command_id", command_id)?.unwrap_or_else(new_command_id)),
-            );
-            put(&mut m, "model", chat_pick(model)?);
-            put(&mut m, "options", chat_options(options)?);
+            chat_message(
+                &mut m,
+                project_id,
+                text,
+                attachments,
+                command_id,
+                model,
+                options,
+            )?;
             "orc.chat"
+        }
+        DaemonOp::OrcQueueEnqueue {
+            project_id,
+            text,
+            attachments,
+            command_id,
+            model,
+            options,
+        } => {
+            chat_message(
+                &mut m,
+                project_id,
+                text,
+                attachments,
+                command_id,
+                model,
+                options,
+            )?;
+            "orc.queue.enqueue"
+        }
+        DaemonOp::OrcQueueEdit {
+            project_id,
+            queue_id,
+            text,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("queue_id".into(), json!(id("queue_id", queue_id)?));
+            // A message with files may be left without text; the daemon checks which it is.
+            m.insert("text".into(), json!(message_or_empty(text)?));
+            "orc.queue.edit"
+        }
+        DaemonOp::OrcQueueRemove {
+            project_id,
+            queue_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("queue_id".into(), json!(id("queue_id", queue_id)?));
+            "orc.queue.remove"
+        }
+        DaemonOp::OrcQueueSendAgain {
+            project_id,
+            queue_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("queue_id".into(), json!(id("queue_id", queue_id)?));
+            "orc.queue.send_again"
+        }
+        DaemonOp::OrcQueueList { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "orc.queue.list"
         }
         DaemonOp::OrcPeerSend {
             message_id,
@@ -5082,7 +5190,7 @@ where
 
 /// Daemon error families surfaced to the UI for account, connector, governance, pairing and
 /// role-ranking guidance.
-const SURFACED_CODE_FAMILIES: [&str; 16] = [
+const SURFACED_CODE_FAMILIES: [&str; 17] = [
     // A folder's refusal (inside a repository, a hidden folder, …), shown in the UI's language.
     "PROJECT.",
     "ROLES.",
@@ -5090,6 +5198,8 @@ const SURFACED_CODE_FAMILIES: [&str; 16] = [
     "WORKFLOW.",
     "CELL.",
     "BRAIN.",
+    // Why a chat message, or a change to a waiting one, was refused, shown in the UI's language.
+    "CHAT.",
     "CONNECTOR.",
     "GOVERNANCE.",
     "PAIRING.",
