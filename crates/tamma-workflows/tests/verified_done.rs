@@ -2038,6 +2038,49 @@ fn wait_for_formula(h: &Harness, wf: &Workflows, repo: &Path) -> String {
     id
 }
 
+/// #966 review: the mutation sweep of a completion check that the load gate turned away at
+/// shutdown is not a failed check: the run is left as it is, and checked after the restart.
+#[test]
+fn a_sweep_the_gate_turned_away_at_shutdown_is_checked_after_the_restart() {
+    let (h, repo) = sort_run();
+    let wf = open(&h);
+    wf.set_load_gate(Arc::new(common::CalmMachine));
+    wf.close_load_gate();
+    let requirements = seed_requirements(
+        &h,
+        "# Requirements\n\n## Acceptance criteria\n\n- AC-1: Show exactly '=B4*C4' and '=B2*C2' after sorting.\n",
+    );
+    let stopped = start(
+        &h,
+        &wf,
+        &repo,
+        Start {
+            requirements: Some(requirements),
+            ..Start::default()
+        },
+    );
+    let id = id_of(&stopped);
+    assert_eq!(stopped["status"], "running", "{stopped}");
+    assert!(failed(&stopped).is_empty(), "{stopped}");
+    let kept: Option<String> = db(&h)
+        .query_row(
+            "SELECT json_extract(outputs, '$.done_evidence') FROM workflows WHERE workflow_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, None, "nothing was checked");
+    drop(wf);
+
+    let wf = open(&h);
+    wf.recover().unwrap();
+    let held = status(&wf, &id);
+    assert_eq!(held["status"], "escalated", "{held}");
+    assert_eq!(failed(&held), ["exact_strings"]);
+    let proofs = &evidence(&h, &id)["exact_proofs"];
+    assert_eq!(proofs[1]["verdict"], "proven", "{proofs}");
+}
+
 #[test]
 fn the_same_input_formula_carries_after_the_asked_item_fix() {
     let (h, repo) = sort_run();

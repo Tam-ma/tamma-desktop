@@ -782,3 +782,38 @@ pub fn sample_check() -> Value {
         ]
     })
 }
+
+/// A machine the load gate reads as calm, with room on every volume it asks for.
+#[derive(Debug)]
+pub struct CalmMachine;
+
+impl tamma_workflows::machine::LoadSource for CalmMachine {
+    fn read(
+        &self,
+        volumes: &[(tamma_workflows::machine::VolumeRole, PathBuf)],
+        _top: usize,
+    ) -> tamma_workflows::machine::LoadReading {
+        const MB: u64 = 1024 * 1024;
+        tamma_workflows::machine::LoadReading {
+            cpus: 8,
+            load_1m: Ok(1.0),
+            memory: Ok(tamma_workflows::machine::Memory {
+                total_bytes: 16_384 * MB,
+                available_bytes: 8_192 * MB,
+            }),
+            volumes: volumes
+                .iter()
+                .map(|(role, _)| {
+                    (
+                        *role,
+                        Ok(tamma_workflows::machine::VolumeFree {
+                            free_bytes: 100_000 * MB,
+                            total_bytes: 500_000 * MB,
+                        }),
+                    )
+                })
+                .collect(),
+            busiest: Ok(Vec::new()),
+        }
+    }
+}

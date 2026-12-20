@@ -3000,6 +3000,43 @@ fn a_turn_ended_by_the_shutdown_is_not_counted_or_run_again_until_the_restart() 
     assert_ne!(get(&wf, &id)["stage"], "design");
 }
 
+/// #966 review: a test run the load gate turned away because Tamma is shutting down is not
+/// a failed or skipped step: the run stays as it is, nothing is recorded, and the step runs
+/// after the restart.
+#[test]
+fn a_step_the_gate_turned_away_at_shutdown_runs_after_the_restart() {
+    let f = fx();
+    let wf = f.open();
+    wf.set_load_gate(Arc::new(CalmMachine));
+    wf.close_load_gate();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after red
+    let id = start_coding(&f, &wf);
+    assert_eq!(wf.devrun_drive(&id).unwrap(), "active");
+    assert!(
+        f.runner.calls.lock().unwrap().is_empty(),
+        "the gate let a test run in"
+    );
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert!(
+        !r.to_string().contains("shutting down"),
+        "the refusal was recorded: {r}"
+    );
+    drop(wf);
+
+    let wf = f.open();
+    wf.devruns_resume(json!({})).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert!(!f.runner.calls.lock().unwrap().is_empty());
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    // Counted from the runs after the restart: 2 of 6 failed after red.
+    assert_eq!(r["summary"]["tests_written"], 2, "{r}");
+}
+
 #[test]
 fn no_step_starts_once_tamma_is_stopping() {
     let f = fx();

@@ -961,12 +961,19 @@ fn a_cancelled_run_and_a_shutdown_leave_the_queue_at_once() {
     };
     wait_for_nth(&h, "held", 2);
     wf.close_load_gate();
+    // The same as any step the shutdown stops: left for the restart, never failed.
     let err = step.join().unwrap().unwrap_err();
-    assert_eq!(err.stable_code(), Some("MACHINE.LOAD.CLOSED"));
+    assert_eq!(
+        err.stable_code(),
+        Some(tamma_workflows::ports::DAEMON_STOPPING)
+    );
     wait_for(&h, "closed");
     // Nothing more is let in.
     let err = wf.heavy_step(None, HeavyKind::TestRun, || 1).unwrap_err();
-    assert_eq!(err.stable_code(), Some("MACHINE.LOAD.CLOSED"));
+    assert_eq!(
+        err.stable_code(),
+        Some(tamma_workflows::ports::DAEMON_STOPPING)
+    );
 }
 
 #[test]
