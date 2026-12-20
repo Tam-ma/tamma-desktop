@@ -17,14 +17,14 @@
 //! as stored: it is canonicalized again and must still be inside the project folder, at use.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tamma_git::{GitError, Workspace, WorktreeRecord};
 
 use crate::engine::StageDef;
-use crate::shared_flows::{loaded, Runs, SharedFlow};
+use crate::shared_flows::{load, loaded, Runs, SharedFlow};
 
 /// The worktree flow.
 pub const WORKTREES_PREPARE: &str = "run.worktrees.prepare";
@@ -109,7 +109,7 @@ pub struct Plan {
 }
 
 /// One checkout the flow is asked for.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Checkout<'a> {
     pub trigger: &'a str,
     /// The run or thread the checkout is for.
@@ -123,10 +123,39 @@ pub struct Checkout<'a> {
     pub project_folder: Option<&'a Path>,
     /// The base the caller asked for.
     pub base_ref: Option<&'a str>,
-    /// The caller's own start-from-origin setting.
-    pub origin_setting: bool,
+    /// The caller's own start-from-origin setting. It may ask the forge, so it is asked only
+    /// when the flow follows the setting and a new checkout is made.
+    pub origin_setting: &'a dyn Fn() -> bool,
     /// A new generation's verified commit (`generation`, commit id), for a run's remediation.
     pub revision: Option<(i64, &'a str)>,
+}
+
+impl std::fmt::Debug for Checkout<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Checkout")
+            .field("trigger", &self.trigger)
+            .field("owner", &self.owner)
+            .field("source", &self.source)
+            .field("recorded_under", &self.recorded_under)
+            .field("project_folder", &self.project_folder)
+            .field("base_ref", &self.base_ref)
+            .field("revision", &self.revision)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A checkout that passed [`Plan::check`], and the folder its steps use: canonical when it was
+/// read from the project's list. Only `check` makes one, so no step runs on an unchecked folder.
+#[derive(Debug, Clone)]
+pub struct Checked {
+    source: PathBuf,
+}
+
+impl Checked {
+    /// The folder the steps use.
+    pub fn source(&self) -> &Path {
+        &self.source
+    }
 }
 
 /// The checkout the flow gave, and whether it was already there.
@@ -165,8 +194,16 @@ impl Plan {
         Plan::from_flow(flow).map_err(|e| off(&e))
     }
 
+    /// The plan a definition of the flow describes, checked by the same loader as the shipped
+    /// one, so a definition the loader refuses gives no plan. Tests use it to run the flow
+    /// with other parameters.
+    pub fn from_definition(text: &str) -> Result<Plan, String> {
+        let loaded = load(&[(WORKTREES_PREPARE, text)]);
+        Plan::from_flow(loaded.get(WORKTREES_PREPARE)?)
+    }
+
     /// The plan `flow` describes.
-    pub fn from_flow(flow: &SharedFlow) -> Result<Plan, String> {
+    fn from_flow(flow: &SharedFlow) -> Result<Plan, String> {
         if flow.runs != Runs::Inline {
             return Err("the worktree flow runs inline".into());
         }
@@ -182,34 +219,47 @@ impl Plan {
 
     /// Runs the flow for one checkout: the registered one, or a new one.
     pub fn prepare(&self, ws: &Workspace, c: &Checkout<'_>) -> tamma_git::Result<Prepared> {
-        self.check(c)?;
+        let checked = self.check(c)?;
+        self.prepare_checked(ws, c, &checked)
+    }
+
+    /// [`Self::prepare`] after [`Self::check`], for a caller that reads the checked folder
+    /// between the two.
+    pub fn prepare_checked(
+        &self,
+        ws: &Workspace,
+        c: &Checkout<'_>,
+        checked: &Checked,
+    ) -> tamma_git::Result<Prepared> {
         // `worktree.status`: an earlier attempt may have made it before a restart. A list that
         // cannot be read finds none, and the create below says what is wrong. A new generation
         // is always a new checkout (its previous one was removed first).
         let registered = ws
-            .list(Some(c.source))
+            .list(Some(checked.source()))
             .ok()
             .filter(|_| c.revision.is_none())
             .and_then(|l| l.into_iter().find(|w| w.workflow_id == c.owner));
         match registered {
             Some(record) => self.reuse(c, record),
-            None => self.create(ws, c),
+            None => self.create(ws, c, checked),
         }
     }
 
     /// The checks before any step: the trigger is one the flow runs on, and a folder read from
-    /// the project's list is still inside the project folder.
-    pub fn check(&self, c: &Checkout<'_>) -> tamma_git::Result<()> {
+    /// the project's list is still inside the project folder. Run it before any Git read of
+    /// the folder; the steps then use the canonical folder it gives.
+    pub fn check(&self, c: &Checkout<'_>) -> tamma_git::Result<Checked> {
         if !self.triggers.contains(c.trigger) {
             return Err(GitError::Conflict(format!(
                 "the worktree flow does not run on {}",
                 c.trigger
             )));
         }
-        match c.recorded_under {
-            Some(root) => recheck(c.source, root),
-            None => Ok(()),
-        }
+        let source = match c.recorded_under {
+            Some(root) => recheck(c.source, root)?,
+            None => c.source.to_owned(),
+        };
+        Ok(Checked { source })
     }
 
     /// `worktree.reuse`: the checkout already registered for the work.
@@ -227,27 +277,39 @@ impl Plan {
     }
 
     /// `worktree.create`: a new checkout. A new generation's checkout starts from its verified
-    /// commit, never from the remote, whatever the flow says.
-    pub fn create(&self, ws: &Workspace, c: &Checkout<'_>) -> tamma_git::Result<Prepared> {
+    /// commit, never from the remote, whatever the flow says. A folder read from the project's
+    /// list is checked again by Git's own view of it (top folder and Git directory), before the
+    /// fetch and under the repository lock.
+    pub fn create(
+        &self,
+        ws: &Workspace,
+        c: &Checkout<'_>,
+        checked: &Checked,
+    ) -> tamma_git::Result<Prepared> {
         let req = tamma_git::CreateRequest {
-            repo_path: c.source.to_owned(),
+            repo_path: checked.source.clone(),
             workflow_id: c.owner.to_owned(),
             base_ref: c.base_ref.unwrap_or(&self.create.base_ref).to_owned(),
             mode: tamma_git::CheckoutMode::Branch,
             start_from_origin: c.revision.is_none()
                 && match self.create.start_from_origin {
-                    StartFrom::Setting => c.origin_setting,
+                    StartFrom::Setting => (c.origin_setting)(),
                     StartFrom::Always => true,
                     StartFrom::Never => false,
                 },
         };
-        let record = match (c.revision, self.create.setup_from, c.project_folder) {
-            (Some((generation, revision)), ..) => ws.create_revision(&req, generation, revision)?,
-            (None, SetupFrom::ProjectFolder, Some(folder)) => {
-                ws.create_with_setup_root(&req, folder)?
-            }
-            (None, ..) => ws.create(&req)?,
+        let setup_root = match (c.revision, self.create.setup_from) {
+            (None, SetupFrom::ProjectFolder) => c.project_folder,
+            _ => None,
         };
+        let record = ws.create_with(
+            &req,
+            tamma_git::CreateOptions {
+                inside: c.recorded_under,
+                revision: c.revision,
+                setup_root,
+            },
+        )?;
         Ok(Prepared {
             record,
             reused: false,
@@ -257,14 +319,14 @@ impl Plan {
 
 /// `source` canonicalized again, refused unless it is still inside `root` (a folder swapped
 /// for a link that leads elsewhere is refused).
-fn recheck(source: &Path, root: &Path) -> tamma_git::Result<()> {
+fn recheck(source: &Path, root: &Path) -> tamma_git::Result<PathBuf> {
     let refuse = || {
         GitError::UnsafePath("a recorded repository is no longer inside the project folder".into())
     };
     let root = tamma_core::paths::canonicalize(root).map_err(|_| refuse())?;
     let real = tamma_core::paths::canonicalize(source).map_err(|_| refuse())?;
     if real.starts_with(&root) {
-        Ok(())
+        Ok(real)
     } else {
         Err(refuse())
     }
@@ -281,12 +343,7 @@ mod tests {
     }
 
     fn plan_of(flow: &Value) -> Result<Plan, String> {
-        let text = flow.to_string();
-        let loaded = load(&[(WORKTREES_PREPARE, &text)]);
-        match loaded.flow(WORKTREES_PREPARE) {
-            Some(f) => Plan::from_flow(f),
-            None => Err(loaded.broken[0].reason.clone()),
-        }
+        Plan::from_definition(&flow.to_string())
     }
 
     #[test]
@@ -338,7 +395,7 @@ mod tests {
             recorded_under: root,
             project_folder: None,
             base_ref: None,
-            origin_setting: false,
+            origin_setting: &|| false,
             revision: None,
         }
     }
@@ -437,5 +494,189 @@ mod tests {
         let mut flow = shipped_text();
         flow["stages"][2]["params"]["start_from_origin"] = json!("sometimes");
         assert!(plan_of(&flow).unwrap_err().contains("worktree.create"));
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let git = tamma_git::Git::system().unwrap();
+        git.cmd(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .run()
+            .unwrap()
+            .text()
+    }
+
+    /// `upstream` with one commit, `project` cloned from it, then a second commit on
+    /// `upstream` only (what a fetch brings), and a tag `first` in `project` at its one commit
+    /// under a second local commit.
+    struct Clone {
+        _tmp: tempfile::TempDir,
+        base: PathBuf,
+        project: PathBuf,
+        local_head: String,
+        first: String,
+        upstream_head: String,
+    }
+
+    fn clone_behind_upstream() -> Clone {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let upstream = repo_with_commit(&base, "upstream");
+        git_in(&base, &["clone", "-q", "upstream", "project"]);
+        let project = base.join("project");
+        let first = git_in(&project, &["rev-parse", "HEAD"]);
+        git_in(&project, &["tag", "first"]);
+        git_in(&project, &["commit", "-q", "--allow-empty", "-m", "local"]);
+        git_in(
+            &upstream,
+            &["commit", "-q", "--allow-empty", "-m", "upstream"],
+        );
+        Clone {
+            local_head: git_in(&project, &["rev-parse", "HEAD"]),
+            upstream_head: git_in(&upstream, &["rev-parse", "HEAD"]),
+            first,
+            base,
+            project,
+            _tmp: tmp,
+        }
+    }
+
+    /// A workspace whose setup hook records the folder each setup is read from.
+    fn recording_workspace(
+        base: &Path,
+    ) -> (
+        std::sync::Arc<Workspace>,
+        std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    ) {
+        let ws = std::sync::Arc::new(workspace(base));
+        let roots = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = roots.clone();
+        ws.set_setup_hooks(
+            std::sync::Arc::new(move |root: &Path| {
+                seen.lock().unwrap().push(root.to_owned());
+                tamma_git::SetupPlan::NoScript
+            }),
+            std::sync::Arc::new(|_, _| {}),
+        );
+        (ws, roots)
+    }
+
+    fn head_of(record: &WorktreeRecord) -> String {
+        git_in(&record.worktree_path, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn where_a_new_checkout_starts_is_the_flows() {
+        let fx = clone_behind_upstream();
+        let (ws, _) = recording_workspace(&fx.base);
+        let count = std::cell::Cell::new(0);
+        let asked = &count;
+        let setting = |on: bool| {
+            move || {
+                asked.set(asked.get() + 1);
+                on
+            }
+        };
+        let plan_with = |start: &str| {
+            let mut flow = shipped_text();
+            flow["stages"][2]["params"]["start_from_origin"] = json!(start);
+            plan_of(&flow).unwrap()
+        };
+        let made = |plan: &Plan, owner: &str, origin: &dyn Fn() -> bool| {
+            let c = Checkout {
+                owner,
+                origin_setting: origin,
+                ..checkout(THREAD_CHECKOUT, &fx.project, None)
+            };
+            head_of(&plan.prepare(&ws, &c).unwrap().record)
+        };
+
+        // The shipped flow follows the setting, and asks it once.
+        let shipped = Plan::shipped().unwrap();
+        assert_eq!(made(&shipped, "s-off", &setting(false)), fx.local_head);
+        assert_eq!(made(&shipped, "s-on", &setting(true)), fx.upstream_head);
+        assert_eq!(asked.get(), 2);
+        // `always` and `never` decide without asking: the setting may ask the forge.
+        assert_eq!(
+            made(&plan_with("always"), "always", &setting(false)),
+            fx.upstream_head
+        );
+        assert_eq!(
+            made(&plan_with("never"), "never", &setting(true)),
+            fx.local_head
+        );
+        assert_eq!(asked.get(), 2);
+        // A checkout already registered is reused without asking.
+        assert_eq!(made(&shipped, "s-off", &setting(true)), fx.local_head);
+        assert_eq!(asked.get(), 2);
+    }
+
+    #[test]
+    fn a_new_generation_never_asks_where_to_start() {
+        let fx = clone_behind_upstream();
+        let (ws, _) = recording_workspace(&fx.base);
+        let asked = std::cell::Cell::new(0);
+        let origin = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let c = Checkout {
+            base_ref: Some("refs/heads/main"),
+            origin_setting: &origin,
+            revision: Some((2, &fx.first)),
+            ..checkout(WORKFLOW_CHECKOUT, &fx.project, None)
+        };
+        let record = Plan::shipped().unwrap().prepare(&ws, &c).unwrap().record;
+        assert_eq!(head_of(&record), fx.first);
+        assert_eq!(asked.get(), 0);
+    }
+
+    #[test]
+    fn the_base_when_none_is_named_is_the_flows() {
+        let fx = clone_behind_upstream();
+        let (ws, _) = recording_workspace(&fx.base);
+        let shipped = Plan::shipped().unwrap();
+        let c = checkout(THREAD_CHECKOUT, &fx.project, None);
+        assert_eq!(
+            head_of(&shipped.prepare(&ws, &c).unwrap().record),
+            fx.local_head
+        );
+        let mut flow = shipped_text();
+        flow["stages"][2]["params"]["base_ref"] = json!("first");
+        let plan = plan_of(&flow).unwrap();
+        let c = Checkout {
+            owner: "t2",
+            ..checkout(THREAD_CHECKOUT, &fx.project, None)
+        };
+        assert_eq!(head_of(&plan.prepare(&ws, &c).unwrap().record), fx.first);
+        // A base the caller names wins over the flow's.
+        let c = Checkout {
+            owner: "t3",
+            base_ref: Some("HEAD"),
+            ..checkout(THREAD_CHECKOUT, &fx.project, None)
+        };
+        assert_eq!(
+            head_of(&plan.prepare(&ws, &c).unwrap().record),
+            fx.local_head
+        );
+    }
+
+    #[test]
+    fn where_the_setup_command_is_read_is_the_flows() {
+        let fx = clone_behind_upstream();
+        let (ws, roots) = recording_workspace(&fx.base);
+        let folder = fx.base.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let c = Checkout {
+            project_folder: Some(&folder),
+            ..checkout(THREAD_CHECKOUT, &fx.project, None)
+        };
+        Plan::shipped().unwrap().prepare(&ws, &c).unwrap();
+        let mut flow = shipped_text();
+        flow["stages"][2]["params"]["setup_from"] = json!("source");
+        let c = Checkout { owner: "t2", ..c };
+        plan_of(&flow).unwrap().prepare(&ws, &c).unwrap();
+        assert_eq!(*roots.lock().unwrap(), [folder, fx.project.clone()]);
     }
 }

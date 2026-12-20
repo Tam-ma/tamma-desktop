@@ -113,18 +113,51 @@ fn a_repository_the_project_did_not_record_is_refused() {
     );
 }
 
-/// Delegates with the checkout held back (a crash before it), runs `between`, then lets the
-/// restart make it, and returns the child.
-fn checkout_after(fx: &Fx, between: impl FnOnce(&tamma_threads::Threads, &str, &Path)) -> Value {
+/// Delegates with the checkout held back (a crash before it), runs `between` (given the
+/// project, `api` and the child), then lets the restart make it, and returns the child.
+fn checkout_after(
+    fx: &Fx,
+    between: impl FnOnce(&tamma_threads::Threads, &str, &Path, &str),
+) -> Value {
+    checkout_after_restart(fx, None, between)
+}
+
+/// [`checkout_after`], with the restart running the worktree flow `flow` (`None`: shipped).
+fn checkout_after_restart(
+    fx: &Fx,
+    flow: Option<tamma_workflows::worktree_flow::Plan>,
+    between: impl FnOnce(&tamma_threads::Threads, &str, &Path, &str),
+) -> Value {
     let t = fx.threads();
     let (project, parent, api) = project_with_api(fx, &t);
     fx.faults.arm("checkout.before", 1);
     let d = ok(&t, "thread.delegate", delegate(&parent, &api));
     let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
     assert_eq!(thread(&t, &child)["thread"]["workspace_state"], "pending");
-    between(&t, &project, &api);
+    between(&t, &project, &api, &child);
+    drop(t);
+    let mut cfg = fx.config();
+    cfg.worktree_flow = flow;
+    let t = tamma_threads::Threads::open(cfg, fx.sink()).unwrap();
     t.recover().unwrap();
     thread(&t, &child)
+}
+
+/// The shipped worktree flow with `child_repos` set to `value`.
+fn flow_with_child_repos(value: &str) -> tamma_workflows::worktree_flow::Plan {
+    let mut flow: Value = serde_json::from_str(include_str!(
+        "../../tamma-workflows/flows/run.worktrees.prepare.json"
+    ))
+    .unwrap();
+    flow["stages"][0]["params"]["child_repos"] = json!(value);
+    tamma_workflows::worktree_flow::Plan::from_definition(&flow.to_string()).unwrap()
+}
+
+/// No branch Tamma made and no worktree entry in the repository at `dir`.
+fn untouched(fx: &Fx, dir: &Path) {
+    assert_eq!(git(dir, &["branch", "--list", "tamma/*"]).trim(), "");
+    assert!(!dir.join(".git/worktrees").exists());
+    assert!(fx.workspace.list(Some(dir)).unwrap().is_empty());
 }
 
 #[cfg(unix)]
@@ -133,7 +166,7 @@ fn a_recorded_repository_swapped_for_a_link_to_outside_is_refused_at_use() {
     let fx = Fx::new();
     let outside = fx.base.join("outside");
     committed_repo(&outside, "secret.rs");
-    let got = checkout_after(&fx, |_, _, api| {
+    let got = checkout_after(&fx, |_, _, api, _| {
         std::fs::remove_dir_all(api).unwrap();
         std::os::unix::fs::symlink(&outside, api).unwrap();
     });
@@ -150,7 +183,7 @@ fn a_recorded_repository_swapped_for_a_link_to_outside_is_refused_at_use() {
 #[test]
 fn a_repository_taken_off_the_list_before_the_checkout_is_refused() {
     let fx = Fx::new();
-    let got = checkout_after(&fx, |t, project, _| {
+    let got = checkout_after(&fx, |t, project, _, _| {
         ok(
             t,
             "project.repos.remove",
@@ -167,8 +200,158 @@ fn a_repository_taken_off_the_list_before_the_checkout_is_refused() {
 #[test]
 fn a_checkout_held_back_by_a_crash_is_made_by_the_restart() {
     let fx = Fx::new();
-    let got = checkout_after(&fx, |_, _, _| {});
+    let got = checkout_after(&fx, |_, _, _, _| {});
     assert_eq!(got["thread"]["workspace_state"], "ready", "{got}");
     let wt = PathBuf::from(got["thread"]["worktree_path"].as_str().unwrap());
     assert!(wt.join("api.rs").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_recorded_repository_swapped_after_the_check_is_refused_by_the_checkout() {
+    let fx = Fx::new();
+    let outside = fx.base.join("outside");
+    committed_repo(&outside, "secret.rs");
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    // Between the flow's check and the checkout, the folder becomes a link to outside.
+    let (swap, to) = (api.clone(), outside.clone());
+    fx.faults.on(
+        "checkout.after_recheck",
+        std::sync::Arc::new(move || {
+            if swap.is_dir() && !swap.is_symlink() {
+                std::fs::remove_dir_all(&swap).unwrap();
+                std::os::unix::fs::symlink(&to, &swap).unwrap();
+            }
+        }),
+    );
+    let d = ok(&t, "thread.delegate", delegate(&parent, &api));
+    assert_eq!(d["thread"]["workspace_state"], "failed", "{d}");
+    let child = d["thread"]["thread_id"].as_str().unwrap();
+    assert!(
+        thread(&t, child)
+            .to_string()
+            .contains("not inside the project folder"),
+        "{d}"
+    );
+    untouched(&fx, &outside);
+}
+
+#[test]
+fn a_child_admitted_to_another_repository_is_refused_once_the_flow_keeps_it_home() {
+    let fx = Fx::new();
+    let got = checkout_after_restart(&fx, Some(flow_with_child_repos("parent")), |_, _, _, _| {});
+    assert_eq!(got["thread"]["workspace_state"], "failed", "{got}");
+    assert!(got["thread"]["worktree_path"].is_null(), "{got}");
+    assert!(got.to_string().contains("THREAD.SCOPE_MISMATCH"), "{got}");
+}
+
+#[test]
+fn a_flow_that_keeps_children_home_refuses_another_repository_at_admission() {
+    let fx = Fx::new();
+    let mut cfg = fx.config();
+    cfg.worktree_flow = Some(flow_with_child_repos("parent"));
+    let t = tamma_threads::Threads::open(cfg, fx.sink()).unwrap();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    assert_eq!(
+        err_code(&t, "thread.delegate", delegate(&parent, &api)),
+        "THREAD.SCOPE_MISMATCH"
+    );
+    let d = ok(&t, "thread.delegate", delegate(&parent, &fx.repo));
+    assert_eq!(d["thread"]["workspace_state"], "ready", "{d}");
+}
+
+#[test]
+fn a_child_in_another_repository_is_governed_by_that_repository() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    ok(
+        &t,
+        "config.set_local",
+        json!({"repo_path": api, "path": "governance.denied_actions", "value": ["agent-action:delegate.developer"]}),
+    );
+    assert_eq!(
+        err_code(&t, "thread.delegate", delegate(&parent, &api)),
+        "GOVERNANCE.DENIED"
+    );
+    // The project folder's own rules are unchanged.
+    ok(&t, "thread.delegate", delegate(&parent, &fx.repo));
+}
+
+#[test]
+fn a_child_in_another_repository_runs_that_repositorys_setup() {
+    let fx = Fx::new();
+    let roots = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+    let seen = roots.clone();
+    fx.workspace.set_setup_hooks(
+        std::sync::Arc::new(move |root: &Path| {
+            seen.lock().unwrap().push(root.to_owned());
+            tamma_git::SetupPlan::NoScript
+        }),
+        std::sync::Arc::new(|_, _| {}),
+    );
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    let d = ok(&t, "thread.delegate", delegate(&parent, &api));
+    assert_eq!(d["thread"]["workspace_state"], "ready", "{d}");
+    let api = tamma_core::paths::canonicalize(&api).unwrap();
+    assert_eq!(*roots.lock().unwrap(), [api]);
+}
+
+#[test]
+fn a_checkout_a_crashed_attempt_left_registered_is_adopted() {
+    let fx = Fx::new();
+    let mut made = None;
+    let got = checkout_after(&fx, |_, _, api, child| {
+        let rec = fx
+            .workspace
+            .create(&tamma_git::CreateRequest {
+                repo_path: api.to_owned(),
+                workflow_id: child.to_owned(),
+                base_ref: "HEAD".into(),
+                mode: tamma_git::CheckoutMode::Branch,
+                start_from_origin: false,
+            })
+            .unwrap();
+        made = Some(rec.worktree_path);
+    });
+    assert_eq!(got["thread"]["workspace_state"], "ready", "{got}");
+    let made = made.unwrap();
+    assert_eq!(
+        got["thread"]["worktree_path"].as_str().unwrap(),
+        made.to_string_lossy()
+    );
+    let ready = fx
+        .events_of("THREAD.WORKSPACE.READY")
+        .into_iter()
+        .find(|e| e["threadId"] == got["thread"]["thread_id"])
+        .unwrap();
+    assert_eq!(ready["reused"], true);
+}
+
+#[test]
+fn a_child_in_another_repository_never_goes_without_a_checkout() {
+    let fx = Fx::new();
+    let agents = fx.home.join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("scout.toml"),
+        "display_name = \"Scout\"\ndescription = \"Looks around.\"\nprompt_template = \"roles/reviewer\"\nrouting_role = \"developer\"\ndefault_workspace_mode = \"scratch\"\n",
+    )
+    .unwrap();
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    let scout = |repo: &Path| {
+        let mut d = delegate(&parent, repo);
+        d["role"] = json!("scout");
+        d
+    };
+    // A role that works without a folder keeps it: there is no repository to carry.
+    assert_eq!(
+        err_code(&t, "thread.delegate", scout(&api)),
+        "THREAD.WORKSPACE_UNAVAILABLE"
+    );
+    let home = ok(&t, "thread.delegate", scout(&fx.repo));
+    assert_eq!(home["thread"]["workspace_mode"], "scratch", "{home}");
 }

@@ -186,6 +186,33 @@ pub struct CreateRequest {
     pub start_from_origin: bool,
 }
 
+/// How [`Workspace::create_with`] makes a checkout.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CreateOptions<'a> {
+    /// The folder the repository must be inside: its top folder and its Git directory.
+    pub inside: Option<&'a Path>,
+    /// A new generation (`generation`, verified commit id), as [`Workspace::create_revision`].
+    pub revision: Option<(i64, &'a str)>,
+    /// The folder the setup command is read from; the checkout's own repository when `None`.
+    pub setup_root: Option<&'a Path>,
+}
+
+/// Refuses a repository whose top folder or Git directory is not inside `root`. A folder
+/// swapped for a link, or a `.git` file pointing elsewhere, is seen here: the identity is what
+/// Git resolved, canonicalized again.
+fn repository_inside(repo: &RepoIdentity, root: &Path) -> Result<()> {
+    let refuse = || GitError::UnsafePath("the repository is not inside the project folder".into());
+    let canonical = |p: &Path| tamma_core::paths::canonicalize(p).map_err(|_| refuse());
+    let root = canonical(root)?;
+    if canonical(&repo.toplevel)?.starts_with(&root)
+        && canonical(&repo.common_dir)?.starts_with(&root)
+    {
+        Ok(())
+    } else {
+        Err(refuse())
+    }
+}
+
 /// `worktree.remove` options.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RemoveOptions {
@@ -248,6 +275,26 @@ impl Workspace {
     ) -> Result<WorktreeRecord> {
         let (rec, _) = self.create_checkout(req, &req.workflow_id, None)?;
         self.start_setup(rec, setup_root)
+    }
+
+    /// The one entry point for a checkout made by the worktree flow: [`Self::create`],
+    /// [`Self::create_revision`] or [`Self::create_with_setup_root`] as `opts` say, and, when
+    /// `opts.inside` is set, refused with [`GitError::UnsafePath`] unless the repository's top
+    /// folder and its Git directory are both inside that folder (canonical, checked on the
+    /// identity Git reports, before the origin fetch and again under the repository lock,
+    /// before any write).
+    pub fn create_with(
+        &self,
+        req: &CreateRequest,
+        opts: CreateOptions<'_>,
+    ) -> Result<WorktreeRecord> {
+        let name = match opts.revision {
+            Some((generation, _)) => format!("{}-g{generation}", req.workflow_id),
+            None => req.workflow_id.clone(),
+        };
+        let (rec, project_root) =
+            self.create_checkout_inside(req, &name, opts.revision.map(|r| r.1), opts.inside)?;
+        self.start_setup(rec, opts.setup_root.unwrap_or(&project_root))
     }
 
     /// Lands `new` on the local branch `base` without writing in any checkout. When no working
@@ -554,8 +601,21 @@ impl Workspace {
         name: &str,
         revision: Option<&str>,
     ) -> Result<(WorktreeRecord, PathBuf)> {
+        self.create_checkout_inside(req, name, revision, None)
+    }
+
+    fn create_checkout_inside(
+        &self,
+        req: &CreateRequest,
+        name: &str,
+        revision: Option<&str>,
+        inside: Option<&Path>,
+    ) -> Result<(WorktreeRecord, PathBuf)> {
         validate_workflow_id(&req.workflow_id)?;
         let repo = RepoIdentity::discover(&self.git, &req.repo_path)?;
+        if let Some(root) = inside {
+            repository_inside(&repo, root)?;
+        }
         let stacked = self.read(|m| {
             m.worktrees
                 .iter()
@@ -568,6 +628,11 @@ impl Workspace {
             None
         };
         let _guard = self.locks.lock(&repo);
+        // Again under the lock: a folder swapped for a link while origin was fetched is refused
+        // before any branch or worktree is written.
+        if let Some(root) = inside {
+            repository_inside(&repo, root)?;
+        }
 
         if let Some(existing) = self.read(|m| {
             m.worktrees

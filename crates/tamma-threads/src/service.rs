@@ -51,12 +51,29 @@ pub const FAULT_POINTS: &[&str] = &[
     "wake.before_process",
     // Commit an attempt intent but "crash" before the provider turn runs.
     "drive.before_turn",
+    // Commit a child's checkout intent but "crash" before the checkout is made.
+    "checkout.before",
+    // Between the worktree flow's check of a recorded repository and the checkout made from
+    // it (a callback point: see [`Faults::on`]).
+    "checkout.after_recheck",
 ];
 
-/// Armed fault points (each hit consumes one arm).
-#[derive(Debug, Default)]
+/// A callback run when its fault point is passed.
+pub type FaultHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Armed fault points (each hit consumes one arm), and callbacks run at a point.
+#[derive(Default)]
 pub struct Faults {
     armed: Mutex<HashMap<String, u32>>,
+    hooks: Mutex<HashMap<String, FaultHook>>,
+}
+
+impl std::fmt::Debug for Faults {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Faults")
+            .field("armed", &self.armed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Faults {
@@ -69,6 +86,27 @@ impl Faults {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(point.to_owned(), times);
+    }
+
+    /// Runs `hook` each time `point` is passed (tests: something changes at that moment).
+    pub fn on(&self, point: &str, hook: FaultHook) {
+        self.hooks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(point.to_owned(), hook);
+    }
+
+    /// Passes `point`: runs its callback, if a test set one.
+    pub(crate) fn pass(&self, point: &str) {
+        let hook = self
+            .hooks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(point)
+            .cloned();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     pub(crate) fn hit(&self, point: &str) -> bool {
@@ -103,6 +141,10 @@ pub struct ThreadsConfig {
     /// Trusted exporter keys for `tamma-local-export-v1` archives.
     pub trusted_import_keys: Vec<TrustedKey>,
     pub faults: Arc<Faults>,
+    /// The worktree flow's plan; `None` is the shipped one. A plan comes only from
+    /// `Plan::shipped` or `Plan::from_definition`, so it passed the flow loader (tests run
+    /// the flow with other parameters this way).
+    pub worktree_flow: Option<tamma_workflows::worktree_flow::Plan>,
 }
 
 impl std::fmt::Debug for ThreadsConfig {
@@ -126,6 +168,7 @@ impl ThreadsConfig {
             auto_drive: true,
             trusted_import_keys: Vec::new(),
             faults: Faults::new(),
+            worktree_flow: None,
         }
     }
 
@@ -543,3 +586,45 @@ pub(crate) fn receipt_store(
 #[cfg(test)]
 #[path = "../tests/unit/interrupted_operations.rs"]
 mod interrupted_operations;
+
+#[cfg(test)]
+mod fault_points {
+    use super::FAULT_POINTS;
+
+    /// Every point the code hits or passes is listed, so a test harness can find it.
+    #[test]
+    fn every_fault_point_in_the_code_is_listed() {
+        let sources = [
+            include_str!("delegation.rs"),
+            include_str!("tree.rs"),
+            include_str!("service.rs"),
+        ];
+        let mut found = Vec::new();
+        for source in sources {
+            for call in [".hit(\"", ".pass(\""] {
+                for (at, _) in source.match_indices(call) {
+                    let rest = &source[at + call.len()..];
+                    if let Some(end) = rest.find('"') {
+                        found.push(rest[..end].to_owned());
+                    }
+                }
+            }
+        }
+        for point in [
+            "checkout.before",
+            "checkout.after_recheck",
+            "drive.before_turn",
+        ] {
+            assert!(
+                found.iter().any(|f| f == point),
+                "{point} is not in the code"
+            );
+        }
+        for point in &found {
+            assert!(
+                FAULT_POINTS.contains(&point.as_str()),
+                "{point} is not listed"
+            );
+        }
+    }
+}

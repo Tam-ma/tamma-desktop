@@ -283,6 +283,28 @@ fn a_shared_flow_never_starts_through_a_plain_workflow_start() {
 }
 
 #[test]
+fn a_flow_that_runs_inside_a_checkout_is_never_started_by_itself() {
+    let h = harness();
+    let wf = h.open();
+    for trigger in ["workflow-checkout", "thread-checkout"] {
+        let refused = wf
+            .shared_flow_run(
+                json!({"flow_id": "run.worktrees.prepare", "project_id": "proj", "trigger": trigger}),
+                "local:test",
+            )
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("runs inside a checkout"),
+            "{refused}"
+        );
+    }
+    assert!(wf.workflow_list(json!({})).unwrap()["workflows"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn a_flow_whose_definition_did_not_load_is_off_and_says_why() {
     let h = harness();
     let wf = h.open();

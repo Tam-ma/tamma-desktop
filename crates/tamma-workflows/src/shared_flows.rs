@@ -119,7 +119,9 @@ pub struct Primitive {
     pub title: &'static str,
 }
 
-/// Every primitive a shared flow can call.
+/// Every primitive a flow that runs as its own run can call, with the gate its step goes
+/// through. The worktree primitives are not here: they run inside a checkout step
+/// ([`crate::worktree_flow`]), under that step's own gate, never as a step of a run.
 pub const PRIMITIVES: &[Primitive] = &[
     Primitive {
         id: "repos.find",
@@ -139,25 +141,10 @@ pub const PRIMITIVES: &[Primitive] = &[
         mutating: false,
         title: "Report the project's repositories",
     },
-    Primitive {
-        id: "worktree.status",
-        action_key: "platform-task:worktree.status",
-        mutating: false,
-        title: "Look at the checkouts a run already has",
-    },
-    Primitive {
-        id: "worktree.reuse",
-        action_key: "effect:worktree.create",
-        mutating: false,
-        title: "Use the checkout a run already has",
-    },
-    Primitive {
-        id: "worktree.create",
-        action_key: "effect:worktree.create",
-        mutating: true,
-        title: "Make a checkout for the run?",
-    },
 ];
+
+/// The steps of an inline (worktree) flow, in the order they run; it names every one.
+const WORKTREE_STEPS: [&str; 3] = ["worktree.status", "worktree.reuse", "worktree.create"];
 
 pub fn primitive(id: &str) -> Option<&'static Primitive> {
     PRIMITIVES.iter().find(|p| p.id == id)
@@ -230,6 +217,8 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
         return Err("the flow has no trigger".into());
     }
     let mut ids = std::collections::BTreeSet::new();
+    let mut named = std::collections::BTreeSet::new();
+    let mut last: Option<(usize, &str)> = None;
     for stage in &flow.stages {
         let StageDef::Action {
             stage_id,
@@ -242,30 +231,51 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
         if !ids.insert(stage_id.as_str()) {
             return Err(format!("step {stage_id} is named twice"));
         }
-        check_params(flow.runs, action, params).map_err(|e| format!("step {stage_id}: {e}"))?;
+        let at =
+            check_params(flow.runs, action, params).map_err(|e| format!("step {stage_id}: {e}"))?;
+        if !named.insert(action.as_str()) {
+            return Err(format!(
+                "step {stage_id}: {action} is already a step of this flow"
+            ));
+        }
+        if let Some((before, previous)) = last {
+            if at < before {
+                return Err(format!(
+                    "step {stage_id}: {action} runs before {previous}, so it must come first"
+                ));
+            }
+        }
+        last = Some((at, action));
     }
     if flow.stages.is_empty() {
         return Err("the flow has no step".into());
+    }
+    if flow.runs == Runs::Inline {
+        if let Some(missing) = WORKTREE_STEPS.iter().find(|a| !named.contains(**a)) {
+            return Err(format!("the flow has no {missing} step"));
+        }
     }
     Ok(flow)
 }
 
 /// Whether `params` are what the primitive `action` takes, in a flow that runs as `runs`. A
 /// worktree primitive runs only inside a checkout (an inline flow); the others only in a run.
-fn check_params(runs: Runs, action: &str, params: &Value) -> Result<()> {
+/// Gives the step's place in its flow: a flow's steps run in this order (find, record,
+/// report; status, reuse, create).
+fn check_params(runs: Runs, action: &str, params: &Value) -> Result<usize> {
     use crate::worktree_flow as wt;
     match (runs, action) {
         (Runs::Workflow, "repos.find") => {
-            params_of::<tamma_git::repos::FindParams>(action, params).map(drop)
+            params_of::<tamma_git::repos::FindParams>(action, params).map(|_| 0)
         }
-        (Runs::Workflow, "repos.record") => params_of::<RecordParams>(action, params).map(drop),
-        (Runs::Workflow, "repos.report") => params_of::<ReportParams>(action, params).map(drop),
+        (Runs::Workflow, "repos.record") => params_of::<RecordParams>(action, params).map(|_| 1),
+        (Runs::Workflow, "repos.report") => params_of::<ReportParams>(action, params).map(|_| 2),
         (Runs::Inline, "worktree.status") => {
-            params_of::<wt::StatusParams>(action, params).map(drop)
+            params_of::<wt::StatusParams>(action, params).map(|_| 0)
         }
-        (Runs::Inline, "worktree.reuse") => params_of::<wt::ReuseParams>(action, params).map(drop),
+        (Runs::Inline, "worktree.reuse") => params_of::<wt::ReuseParams>(action, params).map(|_| 1),
         (Runs::Inline, "worktree.create") => {
-            params_of::<wt::CreateParams>(action, params).map(drop)
+            params_of::<wt::CreateParams>(action, params).map(|_| 2)
         }
         (runs, other) => Err(WorkflowError::invalid(format!(
             "no primitive action named {other} in a flow that runs {}",
@@ -922,6 +932,79 @@ mod tests {
             .descriptors
             .iter()
             .all(|d| d.key != step.action_key()));
+    }
+
+    #[test]
+    fn a_step_repeated_or_out_of_order_is_refused_by_name() {
+        let worktrees: Value =
+            serde_json::from_str(include_str!("../flows/run.worktrees.prepare.json")).unwrap();
+        let worktrees_with = |edit: &dyn Fn(&mut Vec<Value>)| {
+            let mut flow = worktrees.clone();
+            edit(flow["stages"].as_array_mut().unwrap());
+            flow.to_string()
+        };
+        let renamed = |mut step: Value, id: &str| {
+            step["stage_id"] = json!(id);
+            step
+        };
+        let find_twice = discover_with(|f| {
+            let again = renamed(f["stages"][0].clone(), "find_again");
+            f["stages"].as_array_mut().unwrap().insert(1, again);
+        });
+        let report_first = discover_with(|f| f["stages"].as_array_mut().unwrap().swap(0, 2));
+        let create_twice = worktrees_with(&|s| {
+            let again = renamed(s[2].clone(), "create_again");
+            s.push(again);
+        });
+        let create_first = worktrees_with(&|s| s.swap(0, 2));
+        let no_status = worktrees_with(&|s| {
+            s.remove(0);
+        });
+        let step =
+            |flow: &Value, i: usize| flow["stages"][i]["stage_id"].as_str().unwrap().to_owned();
+        let discover: Value = serde_json::from_str(SHIPPED[0].1).unwrap();
+        let cases = [
+            (
+                REPOS_DISCOVER,
+                find_twice,
+                "step find_again: repos.find is already a step".to_owned(),
+            ),
+            (
+                REPOS_DISCOVER,
+                report_first,
+                format!(
+                    "step {}: repos.record runs before repos.report",
+                    step(&discover, 1)
+                ),
+            ),
+            (
+                crate::worktree_flow::WORKTREES_PREPARE,
+                create_twice,
+                "step create_again: worktree.create is already a step".to_owned(),
+            ),
+            (
+                crate::worktree_flow::WORKTREES_PREPARE,
+                create_first,
+                format!(
+                    "step {}: worktree.reuse runs before worktree.create",
+                    step(&worktrees, 1)
+                ),
+            ),
+            (
+                crate::worktree_flow::WORKTREES_PREPARE,
+                no_status,
+                "the flow has no worktree.status step".to_owned(),
+            ),
+        ];
+        for (id, text, why) in cases {
+            let off = load(&[(id, &text)]);
+            assert!(off.flow(id).is_none(), "{why}");
+            assert!(
+                off.broken(id).unwrap().reason.contains(&why),
+                "{why}: {:?}",
+                off.broken
+            );
+        }
     }
 
     #[test]

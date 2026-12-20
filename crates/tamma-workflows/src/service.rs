@@ -344,6 +344,9 @@ pub struct WorkflowState {
     blocked_actions_for_tests: Mutex<std::collections::HashSet<String>>,
     /// Test harnesses only: actions whose gate asks the person whatever the policy says.
     asked_actions_for_tests: Mutex<std::collections::HashSet<String>>,
+    /// The worktree flow's plan in place of the shipped one (the crate's tests set one made by
+    /// `Plan::from_definition`, so it passed the flow loader).
+    pub(crate) worktree_plan_for_tests: Mutex<Option<crate::worktree_flow::Plan>>,
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
     /// The folder of a project that is still registered (no fallback to past runs).
     pub(crate) registered_project: Mutex<Option<ProjectFolder>>,
@@ -458,6 +461,7 @@ impl Workflows {
             #[cfg(feature = "test-fixtures")]
             blocked_actions_for_tests: Mutex::new(std::collections::HashSet::new()),
             asked_actions_for_tests: Mutex::default(),
+            worktree_plan_for_tests: Mutex::default(),
             project_config: Mutex::new(None),
             test_command_store: Mutex::new(None),
             role_prompts: Mutex::new(None),
@@ -712,6 +716,14 @@ impl Workflows {
     #[cfg(feature = "test-fixtures")]
     pub fn ask_person_for_tests(&self, action_key: &str) {
         lock(&self.asked_actions_for_tests).insert(action_key.to_owned());
+    }
+
+    /// The worktree flow's plan: the shipped one, unless a test harness set another.
+    pub(crate) fn worktree_plan(&self) -> tamma_git::Result<crate::worktree_flow::Plan> {
+        match lock(&self.worktree_plan_for_tests).clone() {
+            Some(plan) => Ok(plan),
+            None => crate::worktree_flow::Plan::shipped(),
+        }
     }
 
     /// Whether a test harness made the gate for `action_key` ask the person.

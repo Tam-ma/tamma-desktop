@@ -405,9 +405,9 @@ impl Workflows {
         // The run's own worktree (never the person's checkout) tells where the files go: the
         // question shows the exact paths before anything is written.
         let git_err = WorkflowError::from_git;
-        let rec =
-            crate::engine::workflow_checkout(&ws, wf, repo, || self.start_from_origin(wf, repo))
-                .map_err(git_err)?;
+        let rec = self
+            .workflow_checkout(&ws, wf, repo, || self.start_from_origin(wf, repo))
+            .map_err(git_err)?;
         let root = ws.active_path(&rec.worktree_id).map_err(git_err)?;
         let base_branch = crate::engine::checkout_base_branch(&ws, repo, &rec).map_err(git_err)?;
         let commit = spec_commit(&layout(&root), &epic, &stories);
