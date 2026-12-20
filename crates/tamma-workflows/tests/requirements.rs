@@ -2218,6 +2218,48 @@ fn a_waiting_yes_never_approves_through_the_orchestrator_what_it_was_asked_later
     }
 }
 
+/// The question is in view when the "yes" is written, but the Orchestrator asks it again in chat
+/// before that "yes" is read: the last time it was asked counts, and the waiting "yes" was
+/// written before it.
+#[test]
+fn a_waiting_yes_never_approves_a_question_the_orchestrator_asked_again_after_it() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 50);
+    let (work, run) = held_approval(&h, &model, &wf, &[]);
+    set_dial(&wf, 100);
+    tamma_says(&h, "", vec![ask("Approve these requirements?")]);
+    let (wake, _) = ask_wakes(&h).remove(0);
+    wf.orc_wake("proj", &wake).unwrap();
+    queue_message(&wf, "yes");
+    tamma_says(
+        &h,
+        "",
+        vec![ask("Approve these requirements, with CSV only?")],
+    );
+    person_says(&wf, "Only CSV, please.");
+
+    tamma_says(
+        &h,
+        "Approving.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "approve"}),
+        }],
+    );
+    tamma_says(&h, "Done.", vec![]);
+    wf.orc_queue_drain("proj").unwrap();
+    let prompts: Vec<String> = h.chat.calls().into_iter().map(|c| c.prompt).collect();
+    let r = get(&wf, &run);
+    assert!(
+        prompts.iter().any(|p| p.contains("before that question")),
+        "{r}\n{prompts:#?}"
+    );
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["stage"], "approve", "{r}");
+}
+
 /// What the Orchestrator may answer by itself it still may, whatever message its turn reads:
 /// nobody has asked the person about it.
 #[test]

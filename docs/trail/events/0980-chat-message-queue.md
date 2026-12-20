@@ -90,6 +90,12 @@ Nine of twelve UI and draft tests failed with main's `Composer.svelte` and `ui.s
 - `chrome-headless-shell --screenshot --virtual-time-budget` can save a half-painted frame: no side
   padding, black text on dark, Send greyed out, while the live DOM was right. Drive the page over
   the debug port and capture after it settles; read computed styles before blaming the code.
+- A floor made of two checks needs a test for each check alone. The local mutation run found
+  that `written_before` (the question was in view, and it was not asked again since) had no test
+  that failed with either half removed: every scenario tripped both. The waits half alone is
+  reachable only through a devrun card, because the requirements run holds a chat message itself.
+- When you write a mutation that skips a call, check that the call really is skipped:
+  `x.is_empty() || f()` still calls `f()` whenever `x` is not empty.
 
 ## Open
 - Stop acting at once, and asking which run: #976 B. Steering a run, and removing the
