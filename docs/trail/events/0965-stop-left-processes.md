@@ -93,7 +93,18 @@ a zombie, or another start time is gone.
 Run liveness differs per engine (`workflows` statuses, `dev_runs` and `requirements_runs`
 `active`); a check that knows only one engine calls a live dev run ended.
 
+A group whose leader ended is not a stopped group: a member that ignores `TERM` runs on with
+its record closed. Count a group stopped only when no process of it runs (`proc_listpids`
+with `PROC_PGRP_ONLY` on macOS, `/proc/*/stat` on Linux; zombies only wait to be collected),
+and reach it by the group's id, which nothing else can take while it has a member.
+
+Whether a run ended is a read that goes stale: read it with the record right before the
+signal and again before the kill, not only when the list picked the record. A stop must
+never run on the caller's thread: its waits hold up the call that ended the run.
+
 ## Open
+- Records left by an earlier daemon instance whose run row still says running (review 2,
+  item 4): proposal with the shepherd.
 - Windows records nothing yet: no start time or boot id (#969).
 - PTY terminals and MCP servers are owned by their own registries, not by a run.
 - `load-leftovers` from `machine.load.check` (#959), a person asking for the stop (#966b), and

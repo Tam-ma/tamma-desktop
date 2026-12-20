@@ -164,6 +164,40 @@ pub(super) fn is_zombie(pid: u32) -> Option<bool> {
     Some(bsd.pbi_status == SZOMB)
 }
 
+/// `PROC_PGRP_ONLY` in `<libproc.h>`: `proc_listpids` lists the members of one process group.
+const PROC_PGRP_ONLY: u32 = 2;
+
+/// Whether process group `group` has a member that is not a zombie. The listing counts bytes,
+/// and a read that fills the buffer is read again with one twice as big. A member that ends
+/// before it is looked at counts as running, so the answer never says gone too early. `None`
+/// when the OS does not answer.
+pub(super) fn group_has_live_member(group: u32) -> Option<bool> {
+    let mut capacity = 64usize;
+    for _ in 0..LIST_ATTEMPTS {
+        let mut pids = vec![0i32; capacity];
+        // SAFETY: `pids` is valid writable memory of `byte_len(&pids)` bytes.
+        let ret = unsafe {
+            libc::proc_listpids(
+                PROC_PGRP_ONLY,
+                group,
+                pids.as_mut_ptr().cast::<c_void>(),
+                byte_len(&pids),
+            )
+        };
+        let n = usize::try_from(ret).ok()? / size_of::<i32>();
+        if n < capacity {
+            return Some(
+                pids[..n]
+                    .iter()
+                    .filter_map(|p| u32::try_from(*p).ok().filter(|p| *p > 0))
+                    .any(|p| is_zombie(p) != Some(true)),
+            );
+        }
+        capacity *= 2;
+    }
+    None
+}
+
 /// This boot's id: the kernel's boot time (`kern.boottime`), as `seconds.microseconds`.
 /// `None` when it cannot be read.
 pub(super) fn boot_id() -> Option<String> {

@@ -238,6 +238,25 @@ pub fn process_is_zombie(pid: u32) -> Option<bool> {
     }
 }
 
+/// Whether process group `group` still has a process that runs: a member that is not a zombie.
+/// A zombie runs no code, so a group of zombies only waits to be collected. `None` when the OS
+/// cannot say (Windows, or the process list could not be read).
+pub fn process_group_has_live_member(group: u32) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_libproc::group_has_live_member(group)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_procfs::group_has_live_member(group)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = group;
+        None
+    }
+}
+
 /// An id of this boot of the machine: a process id and start time recorded under another boot
 /// never name a process now. Linux: `/proc/sys/kernel/random/boot_id`; macOS: the kernel's
 /// boot time. `None` when it cannot be read (Windows).
