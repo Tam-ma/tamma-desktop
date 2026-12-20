@@ -3108,13 +3108,13 @@ fn decide_tool_call_with_preclassified(
                     ));
                     (action, Some(level), "Run this project command?")
                 }
-                None => match held(&*classified) {
+                None => match held(&classified) {
                     Some(action) => (
                         action,
                         Some(tamma_decide::decision::ALWAYS_HUMAN),
                         OUT_OF_TIME_HOLD_TITLE,
                     ),
-                    None => return refused(&*classified),
+                    None => return refused(&classified),
                 },
             }
         }
@@ -3126,13 +3126,13 @@ fn decide_tool_call_with_preclassified(
                 request,
                 Some(&*classified_all),
             ) {
-                None => match held(&*classified_all) {
+                None => match held(&classified_all) {
                     Some(action) => (
                         action,
                         Some(tamma_decide::decision::ALWAYS_HUMAN),
                         OUT_OF_TIME_HOLD_TITLE,
                     ),
-                    None => return refused(&*classified_all),
+                    None => return refused(&classified_all),
                 },
                 Some(classified) => match tool {
                     "Write" | "Edit" | "MultiEdit" => (
