@@ -6273,9 +6273,9 @@ impl Workflows {
                     }
                     let handoff = w.reason_code.as_deref() == Some(coding::NEEDS_DEBUG);
                     // Only an edit Tamma's own guard checked and passed may be approved: any other
-                    // (refused, or never checked) may only be restored.
-                    if fresh
-                        && kind == Kind::Coding
+                    // (refused, or never checked) may only be restored. Checked on every wait, the
+                    // same one again included.
+                    if kind == Kind::Coding
                         && coding::is_red_edit_decision(w.reason_code.as_deref())
                         && !local_coding_state(&row)
                             .and_then(|s| s.unreasoned_red_tests_sha256)

@@ -13751,4 +13751,19 @@ fn an_edit_verify_made_may_only_be_restored() {
     );
     assert!(refused.is_err(), "{refused:?}");
     assert_eq!(get(&wf, &id)["wait"]["reason_code"], "red_tests_edited");
+    // Coming back to the same wait (a restart) offers no approval either.
+    let wait_id = r["wait"]["wait_id"].clone();
+    drop(wf);
+    let wf = f.open();
+    wf.devruns_resume(json!({})).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["wait_id"], wait_id, "{r}");
+    let options: Vec<&str> = r["wait"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(options, ["restore_red_tests", "abort"], "{r}");
 }
