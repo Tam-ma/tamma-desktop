@@ -383,7 +383,27 @@ pub(crate) async fn dispatch(
                     host.settings_changed.notify_one();
                 }
             }
-            // A new project gets a repository check (`project-added`), in the background.
+            // A new project: the shared flow that finds its repositories and the repository
+            // check (`project-added`) both start in the background, side by side; neither
+            // waits for the other.
+            if let (Ok(added), true, Some(wf)) = (&r, is_add, state.workflows.clone()) {
+                let discover = serde_json::json!({
+                    "flow_id": tamma_workflows::shared_flows::REPOS_DISCOVER,
+                    "project_id": added["project_id"],
+                    "trigger": "project-added",
+                    "wait": true,
+                });
+                let principal = principal_for_check.clone();
+                let wf = wf.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = wf.shared_flow_run(discover, &principal) {
+                        tracing::warn!(
+                            code = e.stable_code().unwrap_or("internal"),
+                            "repository discovery did not start"
+                        );
+                    }
+                });
+            }
             if let (Ok(added), true, Some(wf)) = (&r, is_add, state.workflows.clone()) {
                 let start = serde_json::json!({
                     "project_id": added["project_id"],
