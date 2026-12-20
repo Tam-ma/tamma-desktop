@@ -72,7 +72,7 @@ it("registers an unlinked computer after consent and sends the person's current 
   await fireEvent.click(await screen.findByTestId("composer-accept-send"));
   expect(call).toHaveBeenCalledWith({ op: "brain_workflow_consent" });
   expect(call).toHaveBeenCalledWith({ op: "brain_device_register", label: "Tamma Desktop" });
-  await waitFor(() => expect(send).toHaveBeenCalledWith("Prepare a release note", expect.any(String), null, []));
+  await waitFor(() => expect(send).toHaveBeenCalledWith("Prepare a release note", expect.any(String), null, [], "repo"));
   expect(box).toHaveValue("");
 });
 

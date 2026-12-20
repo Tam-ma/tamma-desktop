@@ -5190,7 +5190,7 @@ where
 
 /// Daemon error families surfaced to the UI for account, connector, governance, pairing and
 /// role-ranking guidance.
-const SURFACED_CODE_FAMILIES: [&str; 16] = [
+const SURFACED_CODE_FAMILIES: [&str; 17] = [
     // A folder's refusal (inside a repository, a hidden folder, …), shown in the UI's language.
     "PROJECT.",
     "ROLES.",
@@ -5198,6 +5198,8 @@ const SURFACED_CODE_FAMILIES: [&str; 16] = [
     "WORKFLOW.",
     "CELL.",
     "BRAIN.",
+    // Why a chat message, or a change to a waiting one, was refused, shown in the UI's language.
+    "CHAT.",
     "CONNECTOR.",
     "GOVERNANCE.",
     "PAIRING.",

@@ -135,12 +135,12 @@ function approvalRecordsScene(): void {
   void daemon.request("daemon_call", { op: { op: "daemon_health_check" } }).then((answer) => approvalRecords.applyHealth(answer));
 }
 
-/** `chat-queue` (#976): Tamma is reading one message, two wait, and a restart cut one off. */
+/** `chat-queue` (#976): Tamma is reading one message, two wait, and one was cut off when Tamma stopped. */
 function chatQueueScene(): void {
   const projectId = daemon.state.activeProjectId;
   if (!projectId) return;
   transport.chatQueue = [
-    { queue_id: "scene-q1", text: "Add the export button to the report page", state: "interrupted", attachments: [], reason: "Tamma restarted while it was answering this message. Send it again to have it read." },
+    { queue_id: "scene-q1", text: "Add the export button to the report page", state: "interrupted", attachments: [], reason: "Tamma stopped before it finished answering this message. Send it again to have it read." },
     { queue_id: "scene-q2", text: "Check the failing test on the settings page", state: "picked", attachments: [] },
     { queue_id: "scene-q3", text: "Also update the changelog", state: "waiting", attachments: [] },
     { queue_id: "scene-q4", text: "Here is the stack trace from the last run", state: "waiting", attachments: ["pasted-1.txt"] },

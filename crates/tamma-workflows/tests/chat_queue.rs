@@ -1,8 +1,8 @@
 //! #976 A: the project chat's message queue. Today Send is off while the Orchestrator replies
 //! (the Composer's `sending || session` guard), and a daemon restart mid-reply leaves the
 //! message unanswered with nothing to show for it. Here every message is stored at once, kept
-//! in order, editable and removable until it is picked up, read together in the next turn, and
-//! kept across a restart; a turn a restart cut off is shown, never run a second time.
+//! in order, editable and removable until it is picked up, read in a turn of its own, and kept
+//! across a restart or a stop; a turn that was cut off is shown, never run a second time.
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -146,6 +146,30 @@ fn enqueue(wf: &Workflows, text: &str) -> Value {
     .unwrap()
 }
 
+/// The queue as a daemon that went away leaves it: a message picked up stays picked up, since
+/// no later write to it lands.
+struct Gone(rusqlite::Connection);
+
+impl Gone {
+    fn after_pick_up(h: &Harness) -> Self {
+        let db = db(h);
+        db.execute_batch(
+            "CREATE TRIGGER gone BEFORE UPDATE OF state ON chat_queue WHEN OLD.state = 'picked'
+             BEGIN SELECT RAISE(ABORT, 'the daemon is gone'); END;",
+        )
+        .unwrap();
+        Gone(db)
+    }
+
+    fn back(self) {
+        self.0.execute_batch("DROP TRIGGER gone;").unwrap();
+    }
+}
+
+fn db(h: &Harness) -> rusqlite::Connection {
+    rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap()
+}
+
 fn items(wf: &Workflows) -> Vec<Value> {
     wf.orc_queue_list(json!({"project_id": "proj"})).unwrap()["items"]
         .as_array()
@@ -166,7 +190,7 @@ fn states(wf: &Workflows) -> Vec<(String, String)> {
 }
 
 #[test]
-fn messages_sent_during_a_reply_wait_in_order_and_are_read_together_next() {
+fn messages_sent_during_a_reply_wait_and_each_gets_its_own_turn_in_order() {
     let h = Harness::new();
     let (chat, gate) = Gate::new(1);
     let wf = open_with(&h, chat.clone());
@@ -194,14 +218,15 @@ fn messages_sent_during_a_reply_wait_in_order_and_are_read_together_next() {
 
     gate.release.send(()).unwrap();
     runner.join();
-    // Two turns: the first message, then both that piled up, read together.
+    // One turn each, in the order they were sent: joined, two messages could mean something
+    // neither of them says ("approve" and "thanks").
     assert_eq!(
         chat.texts(),
-        ["First question", "Also check the docs\n\nAnd the changelog"]
+        ["First question", "Also check the docs", "And the changelog"]
     );
     assert!(items(&wf).is_empty(), "{:?}", items(&wf));
     let submitted = h.events_of("ORC.MESSAGE.SUBMITTED");
-    assert_eq!(submitted.len(), 2, "{submitted:?}");
+    assert_eq!(submitted.len(), 3, "{submitted:?}");
     // Queue events carry ids and state only, never the person's text.
     let changes = h.events_of("ORC.QUEUE.CHANGED");
     assert_eq!(changes.len(), 9, "{changes:?}");
@@ -228,34 +253,53 @@ fn a_waiting_message_can_be_edited_or_removed_until_it_is_picked_up() {
 
     // The picked-up message is no longer the person's to change.
     let e = wf
-        .orc_queue_edit(json!({"project_id": "proj", "queue_id": first["queue_id"], "text": "x"}))
+        .orc_queue_edit(
+            json!({"project_id": "proj", "queue_id": first["queue_id"], "text": "x"}),
+            true,
+        )
         .unwrap_err();
     assert!(e.message.contains("picked it up"), "{}", e.message);
     let e = wf
-        .orc_queue_remove(json!({"project_id": "proj", "queue_id": first["queue_id"]}))
+        .orc_queue_remove(
+            json!({"project_id": "proj", "queue_id": first["queue_id"]}),
+            true,
+        )
         .unwrap_err();
     assert!(e.message.contains("picked it up"), "{}", e.message);
 
     wf.orc_queue_edit(
         json!({"project_id": "proj", "queue_id": second["queue_id"], "text": "Use version 3"}),
+        true,
     )
     .unwrap();
-    wf.orc_queue_remove(json!({"project_id": "proj", "queue_id": third["queue_id"]}))
-        .unwrap();
+    wf.orc_queue_remove(
+        json!({"project_id": "proj", "queue_id": third["queue_id"]}),
+        true,
+    )
+    .unwrap();
     // An empty edit is refused, like an empty message.
     assert!(wf
-        .orc_queue_edit(json!({"project_id": "proj", "queue_id": second["queue_id"], "text": "  "}))
+        .orc_queue_edit(
+            json!({"project_id": "proj", "queue_id": second["queue_id"], "text": "  "}),
+            true
+        )
         .is_err());
 
     gate.release.send(()).unwrap();
     runner.join();
     assert_eq!(chat.texts(), ["Start the release", "Use version 3"]);
     let e = wf
-        .orc_queue_edit(json!({"project_id": "proj", "queue_id": second["queue_id"], "text": "y"}))
+        .orc_queue_edit(
+            json!({"project_id": "proj", "queue_id": second["queue_id"], "text": "y"}),
+            true,
+        )
         .unwrap_err();
     assert!(e.message.contains("read it"), "{}", e.message);
     let e = wf
-        .orc_queue_remove(json!({"project_id": "proj", "queue_id": "no-such-message"}))
+        .orc_queue_remove(
+            json!({"project_id": "proj", "queue_id": "no-such-message"}),
+            true,
+        )
         .unwrap_err();
     assert!(e.message.contains("No queued message"), "{}", e.message);
     runner.release();
@@ -279,6 +323,7 @@ fn an_edit_racing_the_pick_up_has_exactly_one_winner() {
         barrier.wait();
         let edit = wf.orc_queue_edit(
             json!({"project_id": "proj", "queue_id": queued["queue_id"], "text": "edited"}),
+            true,
         );
         drain.join().unwrap();
         // Whatever won, the turn read exactly what the queue said it would.
@@ -315,7 +360,7 @@ fn waiting_messages_survive_a_restart_and_are_read_after_it() {
     let wf = open_with(&h, chat.clone());
     let report = wf.recover().unwrap();
     assert_eq!(report["chat_queues_resumed"], 1, "{report}");
-    assert_eq!(chat.texts(), ["Rename the save button\n\nAnd its label"]);
+    assert_eq!(chat.texts(), ["Rename the save button", "And its label"]);
     assert!(items(&wf).is_empty());
 }
 
@@ -373,10 +418,13 @@ fn a_restart_mid_reply_never_runs_the_turn_again_and_shows_it_for_the_person() {
     let h = Harness::new();
     {
         let wf = open_with(&h, StartsATriage::new(true));
-        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // The daemon is gone mid-reply: nothing after that is written to the queue.
+        let gone = Gone::after_pick_up(&h);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             enqueue(&wf, TRIAGE);
         }));
-        assert!(died.is_err());
+        assert_eq!(states(&wf), [(TRIAGE.to_owned(), "picked".to_owned())]);
+        gone.back();
     }
     let started = || h.events_of("WORKFLOW.RUN.STARTED").len();
     assert_eq!(started(), 1);
@@ -404,14 +452,20 @@ fn a_restart_mid_reply_never_runs_the_turn_again_and_shows_it_for_the_person() {
         .contains("Send it again"));
 
     // Sending it again is the person's choice: a new turn of its own.
-    wf.orc_queue_send_again(json!({"project_id": "proj", "queue_id": listed[0]["queue_id"]}))
-        .unwrap();
+    wf.orc_queue_send_again(
+        json!({"project_id": "proj", "queue_id": listed[0]["queue_id"]}),
+        true,
+    )
+    .unwrap();
     assert!(read_message() >= 1);
     assert_eq!(submitted(), 2);
     assert!(items(&wf).is_empty());
     assert_eq!(started(), 2);
     let e = wf
-        .orc_queue_send_again(json!({"project_id": "proj", "queue_id": listed[0]["queue_id"]}))
+        .orc_queue_send_again(
+            json!({"project_id": "proj", "queue_id": listed[0]["queue_id"]}),
+            true,
+        )
         .unwrap_err();
     assert!(e.message.contains("could not read"), "{}", e.message);
 }
@@ -422,12 +476,7 @@ fn a_restart_after_the_reply_finished_replays_it_without_a_second_turn() {
     let (chat, _gate) = Gate::new(0);
     let wf = open_with(&h, chat.clone());
     // The daemon stops after the turn's receipt but before the queue settles: that write fails.
-    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER stop_before_settling BEFORE UPDATE OF state ON chat_queue_batches
-         BEGIN SELECT RAISE(ABORT, 'the daemon stopped'); END;",
-    )
-    .unwrap();
+    let gone = Gone::after_pick_up(&h);
     let queued = wf
         .orc_queue_enqueue(
             json!({"project_id": "proj", "text": "hello", "command_id": "cmd-1"}),
@@ -438,8 +487,7 @@ fn a_restart_after_the_reply_finished_replays_it_without_a_second_turn() {
         .unwrap();
     assert_eq!(chat.texts(), ["hello"]);
     assert_eq!(states(&wf), [("hello".to_owned(), "picked".to_owned())]);
-    db.execute_batch("DROP TRIGGER stop_before_settling;")
-        .unwrap();
+    gone.back();
     drop(wf);
     let wf = open_with(&h, chat.clone());
     wf.recover().unwrap();
@@ -503,23 +551,6 @@ fn the_queue_refuses_what_it_cannot_hold_and_never_drops_a_message() {
             true
         )
         .is_err());
-    // A batch stops at the chat's own limit for one message, and at a change of author.
-    let half = "y".repeat(tamma_workflows::orc::MAX_TEXT_CHARS / 2);
-    for (who, text) in [
-        ("local:test", &half),
-        ("local:test", &half),
-        ("local:b", &half),
-    ] {
-        wf.orc_queue_enqueue(
-            json!({"project_id": "third", "text": text}),
-            who,
-            None,
-            true,
-        )
-        .unwrap();
-    }
-    assert_eq!(wf.orc_queue_drain("third").unwrap(), 3);
-    assert_eq!(chat.texts().len(), 3);
     runner.release();
 }
 
@@ -551,10 +582,16 @@ fn a_message_tamma_could_not_read_shows_why_and_can_be_sent_again() {
     assert!(chat.texts().is_empty());
 
     std::fs::remove_file(&blocked).unwrap();
-    wf.orc_queue_edit(json!({"project_id": "proj", "queue_id": queued["queue_id"], "text": ""}))
-        .unwrap();
-    wf.orc_queue_send_again(json!({"project_id": "proj", "queue_id": queued["queue_id"]}))
-        .unwrap();
+    wf.orc_queue_edit(
+        json!({"project_id": "proj", "queue_id": queued["queue_id"], "text": ""}),
+        true,
+    )
+    .unwrap();
+    wf.orc_queue_send_again(
+        json!({"project_id": "proj", "queue_id": queued["queue_id"]}),
+        true,
+    )
+    .unwrap();
     wf.orc_queue_drain("proj").unwrap();
     assert_eq!(chat.texts().len(), 1);
     assert!(items(&wf).is_empty());
@@ -599,19 +636,394 @@ fn the_queue_keeps_no_text_or_files_of_a_read_or_removed_message() {
     };
     let removed = send("take this back");
     send("read this");
-    wf.orc_queue_remove(json!({"project_id": "proj", "queue_id": removed["queue_id"]}))
-        .unwrap();
+    wf.orc_queue_remove(
+        json!({"project_id": "proj", "queue_id": removed["queue_id"]}),
+        true,
+    )
+    .unwrap();
     wf.orc_queue_drain("proj").unwrap();
-    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let db = db(&h);
     let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
     assert_eq!(count("SELECT COUNT(*) FROM chat_queue"), 2);
     assert_eq!(
         count("SELECT COUNT(*) FROM chat_queue WHERE text != '' OR attachments IS NOT NULL"),
         0
     );
-    assert_eq!(
-        count("SELECT COUNT(*) FROM chat_queue_batches WHERE raw != ''"),
-        0
+    runner.release();
+}
+
+/// Answers each turn with the next of `replies` (an error, or a panic), then "Noted.", and
+/// keeps what each turn read and the model it was sent to.
+#[derive(Debug, Default)]
+struct Scripted {
+    replies: Mutex<Vec<Turn>>,
+    read: Mutex<Vec<(String, Option<String>)>>,
+    prompts: Mutex<Vec<String>>,
+}
+
+#[derive(Debug)]
+enum Turn {
+    Fails(PortError),
+    Panics,
+}
+
+impl Scripted {
+    /// `replies`, the last one first.
+    fn new(replies: Vec<Turn>) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(replies),
+            read: Mutex::default(),
+            prompts: Mutex::default(),
+        })
+    }
+
+    fn texts(&self) -> Vec<String> {
+        let read = self.read.lock().unwrap();
+        read.iter().map(|(text, _)| text.clone()).collect()
+    }
+}
+
+impl ChatModel for Scripted {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let model = req.model.as_ref().map(|m| m.model.clone());
+        self.read.lock().unwrap().push((req.text.clone(), model));
+        self.prompts.lock().unwrap().push(req.prompt.clone());
+        let next = self.replies.lock().unwrap().pop();
+        match next {
+            Some(Turn::Fails(e)) => return Err(e),
+            Some(Turn::Panics) => panic!("the reply broke"),
+            None => {}
+        }
+        Ok(ChatReply {
+            models: Default::default(),
+            text: "Noted.".into(),
+            tool_calls: vec![],
+            provider_instance_id: None,
+            output_tokens: 1,
+        })
+    }
+}
+
+/// What a provider turn answers once the daemon is stopping: the live one is ended, and a new
+/// one is refused.
+fn stopping() -> Turn {
+    let mut e = PortError::retryable("Tamma is stopping.");
+    e.reason = Some(tamma_providers::turns::DAEMON_STOPPING.to_owned());
+    Turn::Fails(e)
+}
+
+fn pair(text: &str, state: &str) -> (String, String) {
+    (text.to_owned(), state.to_owned())
+}
+
+#[test]
+fn a_graceful_stop_keeps_every_waiting_message_and_shows_the_cut_off_one() {
+    let h = Harness::new();
+    {
+        let chat = Scripted::new(vec![stopping(), stopping(), stopping()]);
+        let wf = open_with(&h, chat.clone());
+        let runner = Runner::default();
+        runner.install(&wf, false);
+        for text in ["Being read", "Waits first", "Waits second"] {
+            enqueue(&wf, text);
+        }
+        wf.orc_queue_drain("proj").unwrap();
+        assert_eq!(chat.texts(), ["Being read"], "nothing new is picked up");
+        assert_eq!(
+            states(&wf),
+            [
+                pair("Being read", "interrupted"),
+                pair("Waits first", "waiting"),
+                pair("Waits second", "waiting"),
+            ]
+        );
+        runner.release();
+    }
+    let chat = Scripted::new(vec![]);
+    let wf = open_with(&h, chat.clone());
+    wf.recover().unwrap();
+    assert_eq!(chat.texts(), ["Waits first", "Waits second"]);
+    let left = items(&wf);
+    assert_eq!(states(&wf), [pair("Being read", "interrupted")]);
+    assert!(
+        left[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Send it again"),
+        "{left:?}"
     );
+}
+
+#[test]
+fn a_message_whose_reply_failed_keeps_its_text_and_files_and_says_why() {
+    let h = Harness::new();
+    let chat = Scripted::new(vec![Turn::Fails(PortError::retryable(
+        "The provider did not answer.",
+    ))]);
+    let wf = open_with(&h, chat.clone());
+    let runner = Runner::default();
+    runner.install(&wf, false);
+    let failed = wf
+        .orc_queue_enqueue(
+            json!({"project_id": "proj", "text": "See the log",
+                   "attachments": [{"name": "pasted-1.txt", "content": "line 1\n"}]}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap();
+    enqueue(&wf, "And this");
+    wf.orc_queue_drain("proj").unwrap();
+    // The next message still gets its turn.
+    assert_eq!(chat.texts().len(), 2);
+    let left = items(&wf);
+    assert_eq!(states(&wf), [pair("See the log", "failed")]);
+    assert_eq!(left[0]["attachments"], json!(["pasted-1.txt"]));
+    let reason = left[0]["reason"].as_str().unwrap();
+    assert!(reason.contains("did not answer"), "{reason}");
+
+    wf.orc_queue_send_again(
+        json!({"project_id": "proj", "queue_id": failed["queue_id"]}),
+        true,
+    )
+    .unwrap();
+    wf.orc_queue_drain("proj").unwrap();
+    assert!(chat.texts()[2].contains("pasted-1.txt"), "{chat:?}");
+    assert!(items(&wf).is_empty());
+    runner.release();
+}
+
+#[test]
+fn each_message_is_read_with_its_own_model_pick_and_its_own_files() {
+    let h = Harness::new();
+    let chat = Scripted::new(vec![]);
+    let wf = open_with(&h, chat.clone());
+    let runner = Runner::default();
+    runner.install(&wf, false);
+    let send = |text: &str, more: Value| {
+        let mut raw = json!({"project_id": "proj", "text": text});
+        for (k, v) in more.as_object().unwrap() {
+            raw[k] = v.clone();
+        }
+        wf.orc_queue_enqueue(raw, "local:test", None, true).unwrap();
+    };
+    let pick = |model: &str| json!({"instance_id": "acct", "model": model});
+    let file = json!([{"name": "pasted-1.txt", "content": "line 1\n"}]);
+    send("one", json!({"model": pick("large"), "attachments": file}));
+    send("two", json!({"model": pick("small")}));
+    send("three", json!({}));
+    wf.orc_queue_drain("proj").unwrap();
+    let read = chat.read.lock().unwrap().clone();
+    let models: Vec<Option<&str>> = read.iter().map(|(_, m)| m.as_deref()).collect();
+    assert_eq!(models, [Some("large"), Some("small"), None], "{read:?}");
+    assert!(read[0].0.contains("pasted-1.txt"), "{read:?}");
+    assert_eq!(read[1].0, "two");
+    assert_eq!(read[2].0, "three");
+    runner.release();
+}
+
+#[test]
+fn a_reply_that_breaks_frees_the_queue_and_shows_its_message() {
+    let h = Harness::new();
+    let chat = Scripted::new(vec![Turn::Panics]);
+    let wf = open_with(&h, chat.clone());
+    let runner = Runner::default();
+    runner.install(&wf, false);
+    enqueue(&wf, "Breaks");
+    enqueue(&wf, "Waits");
+    let drained = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wf.orc_queue_drain("proj").unwrap()
+    }));
+    assert_eq!(drained.ok(), Some(2), "the queue goes on after it");
+    assert_eq!(chat.texts(), ["Breaks", "Waits"]);
+    assert_eq!(states(&wf), [pair("Breaks", "interrupted")]);
+    runner.release();
+}
+
+#[test]
+fn a_write_that_fails_after_the_reply_neither_sticks_nor_forgets_what_came_meanwhile() {
+    let settle = "orc.queue.settle";
+    let h = Harness::new();
+    let (chat, gate) = Gate::new(1);
+    let wf = open_with(&h, chat.clone());
+    let runner = Runner::default();
+    runner.install(&wf, false);
+    // A passing failure is tried again.
+    h.faults.arm(settle, 1);
+    gate.release.send(()).unwrap();
+    enqueue(&wf, "Zeroth");
+    assert_eq!(wf.orc_queue_drain("proj").unwrap(), 1);
+    assert_eq!(h.faults.remaining(settle), 0, "the write was tried again");
+    assert!(items(&wf).is_empty(), "{:?}", items(&wf));
+    gate.began.recv_timeout(WAIT).unwrap();
+
+    // One that outlasts the tries ends the reader, unless more came while it read.
+    *chat.hold.lock().unwrap() = 1;
+    enqueue(&wf, "First");
+    let reader = {
+        let wf = wf.clone();
+        std::thread::spawn(move || wf.orc_queue_drain("proj"))
+    };
+    gate.began.recv_timeout(WAIT).unwrap();
+    enqueue(&wf, "Second");
+    assert_eq!(wf.orc_queue_drain("proj").unwrap(), 0, "one reader");
+    h.faults
+        .arm(settle, tamma_workflows::orc::queue::SETTLE_TRIES);
+    gate.release.send(()).unwrap();
+    reader.join().unwrap().unwrap();
+    assert_eq!(h.faults.remaining(settle), 0);
+    assert_eq!(chat.texts(), ["Zeroth", "First", "Second"]);
+    assert!(items(&wf).is_empty(), "{:?}", items(&wf));
+    runner.release();
+}
+
+#[test]
+fn one_command_id_is_one_message_however_often_it_arrives() {
+    let h = Harness::new();
+    let chat = Scripted::new(vec![Turn::Fails(PortError::retryable("No answer."))]);
+    let wf = open_with(&h, chat.clone());
+    let runner = Runner::default();
+    runner.install(&wf, false);
+    let send = |text: &str| {
+        wf.orc_queue_enqueue(
+            json!({"project_id": "proj", "text": text, "command_id": "cmd-1"}),
+            "local:test",
+            None,
+            true,
+        )
+    };
+    let first = send("Rename the button").unwrap();
+    // The same id with other text is another message: refused, never answered as if stored.
+    let e = send("Rename the label").unwrap_err();
+    assert_eq!(e.stable_code(), Some("CHAT.QUEUE.COMMAND_REUSED"), "{e}");
+    // Changing the waiting message does not make the late retry a new one.
+    let queue_id = first["queue_id"].clone();
+    wf.orc_queue_edit(
+        json!({"project_id": "proj", "queue_id": queue_id, "text": "Rename both"}),
+        true,
+    )
+    .unwrap();
+    assert_eq!(send("Rename the button").unwrap()["queue_id"], queue_id);
+    wf.orc_queue_drain("proj").unwrap();
+    assert_eq!(states(&wf), [pair("Rename both", "failed")]);
+    wf.orc_queue_send_again(json!({"project_id": "proj", "queue_id": queue_id}), true)
+        .unwrap();
+    // Nor does sending it again.
+    let late = send("Rename the button").unwrap();
+    assert_eq!(late["queue_id"], queue_id, "{late}");
+    assert_eq!(late["replayed"], true);
+    wf.orc_queue_drain("proj").unwrap();
+    assert_eq!(chat.texts(), ["Rename both", "Rename both"]);
+    assert_eq!(send("Rename the button").unwrap()["replayed"], true);
+    assert!(items(&wf).is_empty());
+    runner.release();
+}
+
+#[test]
+fn every_refusal_has_a_code_the_message_box_can_explain() {
+    let h = Harness::new();
+    let (chat, gate) = Gate::new(1);
+    let wf = open_with(&h, chat);
+    let runner = Runner::default();
+    runner.install(&wf, true);
+    let picked = enqueue(&wf, "Picked up");
+    gate.began.recv_timeout(WAIT).unwrap();
+    let waiting = enqueue(&wf, "Waiting");
+    let removed = enqueue(&wf, "Removed");
+    let id = |v: &Value| json!({"project_id": "proj", "queue_id": v["queue_id"]});
+    let edit = |v: &Value, text: &str| {
+        let mut raw = id(v);
+        raw["text"] = json!(text);
+        wf.orc_queue_edit(raw, true).unwrap_err()
+    };
+    wf.orc_queue_remove(id(&removed), true).unwrap();
+    let long = "x".repeat(tamma_workflows::orc::MAX_TEXT_CHARS + 1);
+    let refused = [
+        (edit(&picked, "x"), "CHAT.QUEUE.PICKED"),
+        (
+            wf.orc_queue_remove(id(&picked), true).unwrap_err(),
+            "CHAT.QUEUE.PICKED",
+        ),
+        (edit(&removed, "x"), "CHAT.QUEUE.REMOVED"),
+        (edit(&waiting, &long), "CHAT.TEXT.TOO_LONG"),
+        (
+            wf.orc_queue_enqueue(
+                json!({"project_id": "proj", "text": long}),
+                "local:test",
+                None,
+                true,
+            )
+            .unwrap_err(),
+            "CHAT.TEXT.TOO_LONG",
+        ),
+    ];
+    for (e, code) in refused {
+        assert_eq!(e.stable_code(), Some(code), "{e}");
+    }
+    for n in 1..tamma_workflows::orc::queue::MAX_WAITING {
+        enqueue(&wf, &format!("message {n}"));
+    }
+    let e = wf
+        .orc_queue_enqueue(
+            json!({"project_id": "proj", "text": "one more"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap_err();
+    assert_eq!(e.stable_code(), Some("CHAT.QUEUE.FULL"), "{e}");
+    gate.release.send(()).unwrap();
+    runner.join();
+    assert_eq!(edit(&picked, "x").stable_code(), Some("CHAT.QUEUE.READ"));
+    runner.release();
+}
+
+/// Tamma's own question is answered by its model, so the model must know that a waiting "ok"
+/// came before it.
+#[test]
+fn a_turn_says_when_its_message_was_written_before_tammas_latest_words() {
+    let h = Harness::new();
+    let chat = Scripted::new(vec![]);
+    let wf = open_with(&h, chat.clone());
+    let runner = Runner::default();
+    runner.install(&wf, false);
+    enqueue(&wf, "Deploy it?");
+    enqueue(&wf, "ok");
+    wf.orc_queue_drain("proj").unwrap();
+    enqueue(&wf, "yes");
+    wf.orc_queue_drain("proj").unwrap();
+    let prompts = chat.prompts.lock().unwrap().clone();
+    let says = |n: usize| prompts[n].contains("does not answer, approve or confirm anything");
+    assert_eq!([says(0), says(1), says(2)], [false, true, false]);
+    assert!(prompts[2].contains("User: yes"), "{}", prompts[2]);
+    runner.release();
+}
+
+/// The same for the messages Tamma handles without a chat turn: an issue it could not take on,
+/// and a status check that did not finish.
+#[test]
+fn a_request_tamma_could_not_carry_out_keeps_its_text() {
+    let h = Harness::new();
+    let chat = Scripted::new(vec![]);
+    let wf = open_with(&h, chat.clone());
+    let runner = Runner::default();
+    runner.install(&wf, false);
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    // No issue source is connected here.
+    enqueue(&wf, "work on issue #12");
+    wf.orc_queue_drain("proj").unwrap();
+    h.faults.arm("workflow.stage.after_commit", 1);
+    enqueue(&wf, "What's waiting on me?");
+    wf.orc_queue_drain("proj").unwrap();
+    assert_eq!(h.faults.remaining("workflow.stage.after_commit"), 0);
+    assert_eq!(
+        states(&wf),
+        [
+            pair("work on issue #12", "failed"),
+            pair("What's waiting on me?", "failed"),
+        ]
+    );
+    assert!(chat.texts().is_empty(), "{chat:?}");
     runner.release();
 }

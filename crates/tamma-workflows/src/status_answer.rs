@@ -2709,7 +2709,8 @@ impl Workflows {
         // the run, rather than pretending nothing was recorded.
         let driven = self.drive(&workflow_id);
         let wf = self.read(|c| crate::engine::load_workflow(c, &workflow_id))?;
-        let reply = match wf.outputs.get("answer").and_then(|v| v["reply"].as_str()) {
+        let answer = wf.outputs.get("answer").and_then(|v| v["reply"].as_str());
+        let reply = match answer {
             Some(reply) => reply.to_owned(),
             None => {
                 if let Err(e) = &driven {
@@ -2766,7 +2767,7 @@ impl Workflows {
             .tag("orcId", orc_id)
             .emit(tx)?;
 
-            let response = json!({
+            let mut response = json!({
                 "message_id": message_id,
                 "reply_id": reply_id,
                 "reply": reply,
@@ -2775,6 +2776,9 @@ impl Workflows {
                 "stale_flagged": stale_count,
                 "replayed": false,
             });
+            if answer.is_none() {
+                response["unavailable"] = json!(true);
+            }
             if let Some(cid) = command_id {
                 let (digest, _) = receipt_lookup(tx, "orc.chat", cid, normalized)?;
                 receipt_store(tx, "orc.chat", cid, &digest, &response)?;
