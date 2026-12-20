@@ -81,6 +81,12 @@ impl tamma_workflows::processes::ProcessControl for Processes {
     fn group_started_since(&self, _group: u32, _start: u64) -> Option<bool> {
         Some(true)
     }
+    fn session_of(&self, _pid: u32) -> Option<u32> {
+        Some(1)
+    }
+    fn group_in_session(&self, _group: u32, session: u32) -> Option<bool> {
+        Some(session == 1)
+    }
 }
 
 /// A machine whose load cannot be read: a heavy step goes on, and says the value was unknown.

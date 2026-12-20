@@ -33,6 +33,8 @@ use tamma_workflows::shared_flows::{
 use tamma_workflows::Workflows;
 
 const MB: u64 = 1024 * 1024;
+/// The session every fake process is in.
+const SESSION: u32 = 1;
 /// Process ids no size or count in an output could spell.
 const RECORDED: u32 = 4_191_917;
 const AGENT: u32 = 4_191_919;
@@ -239,6 +241,12 @@ impl ProcessControl for Os {
     }
     fn group_started_since(&self, _group: u32, _start: u64) -> Option<bool> {
         Some(true)
+    }
+    fn session_of(&self, _pid: u32) -> Option<u32> {
+        Some(SESSION)
+    }
+    fn group_in_session(&self, _group: u32, session: u32) -> Option<bool> {
+        Some(session == SESSION)
     }
 }
 

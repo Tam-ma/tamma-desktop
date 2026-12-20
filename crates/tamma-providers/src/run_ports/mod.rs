@@ -1370,6 +1370,19 @@ n*:4001
             ),
             Some(vec![12])
         );
+        // #965 review 3: nor is one whose read says `ESRCH` (it was exiting), which Rust does
+        // not map to `NotFound`.
+        #[cfg(unix)]
+        assert_eq!(
+            linux_procfs::live_group_members(
+                [
+                    Err(Error::from_raw_os_error(nix::errno::Errno::ESRCH as i32)),
+                    ok(line(12, "R", 7))
+                ],
+                7
+            ),
+            Some(vec![12])
+        );
         // A listing or read error, or a line that does not parse: the OS did not say.
         assert_eq!(
             linux_procfs::live_group_members(

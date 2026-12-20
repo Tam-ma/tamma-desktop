@@ -31,6 +31,8 @@ struct Os {
     sent: Mutex<Vec<(Target, Signal)>>,
     /// Runs when a `TERM` is sent, with the process id.
     on_term: Mutex<Option<Hook>>,
+    /// Runs each time a process is looked at, with its id, before the answer is read.
+    on_seen: Mutex<Option<Hook>>,
     /// The OS gives no boot id.
     no_boot: std::sync::atomic::AtomicBool,
     /// Processes go on after a `TERM`.
@@ -60,8 +62,14 @@ impl Os {
     }
 }
 
+/// The session every scripted process is in.
+const SESSION: u32 = 1;
+
 impl ProcessControl for Os {
     fn seen(&self, pid: u32) -> Seen {
+        if let Some(hook) = self.on_seen.lock().unwrap().as_mut() {
+            hook(pid);
+        }
         self.seen
             .lock()
             .unwrap()
@@ -126,6 +134,12 @@ impl ProcessControl for Os {
     }
     fn group_started_since(&self, _group: u32, _start: u64) -> Option<bool> {
         Some(true)
+    }
+    fn session_of(&self, _pid: u32) -> Option<u32> {
+        Some(SESSION)
+    }
+    fn group_in_session(&self, _group: u32, session: u32) -> Option<bool> {
+        Some(session == SESSION)
     }
 }
 
@@ -198,7 +212,15 @@ fn stop(wf: &Workflows, trigger: &str) -> Value {
 /// thread of its own, and a drive of a run another thread drives waits for that one. Looks
 /// again until no stop run is going (a run's end may start another).
 fn settle_stops(h: &Harness, wf: &Workflows) {
+    // A stop run that never settles fails the test instead of hanging it. Looked at between
+    // drives only: a drive that blocks inside the loop is not bounded by it (enough for a
+    // test helper).
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stop runs did not settle"
+        );
         let going: Vec<String> = db(h)
             .prepare(
                 "SELECT workflow_id FROM workflows
@@ -658,6 +680,164 @@ fn kept_records_of_every_pass_count_once() {
     stop(&wf, "person-request");
     let report = &h.events_of(REPORT_EVENT)[0];
     assert_eq!(report["keptLive"], 2, "{report}");
+}
+
+/// #965 review 3: a record kept at the list, picked by a later pass once its run ended, then
+/// kept again because the run came back before its `TERM`, counts once.
+#[test]
+fn a_record_kept_then_picked_then_kept_again_counts_once() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (h, _repo) = Harness::new().with_git();
+    let wf = open(&h);
+    let os = Os::with(&[(4242, Seen::Alive(111)), (5353, Seen::Alive(222))]);
+    wf.set_process_control(os.clone());
+    let live = live_run(&wf);
+    std::mem::forget(recording(wf.run_recorder(&live), || {
+        started(ProcessKind::Preview, 5353, true)
+    }));
+    left_behind(&h, &wf, "proj", 4242);
+    let armed = Arc::new(AtomicBool::new(false));
+    // The live run ends while the left process is asked to stop...
+    let (path, run, arm) = (
+        h.config().dir.join("workflows.sqlite"),
+        live.clone(),
+        armed.clone(),
+    );
+    *os.on_term.lock().unwrap() = Some(Box::new(move |pid| {
+        if pid == 4242 {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute(
+                    "UPDATE workflows SET status = 'completed' WHERE workflow_id = ?1",
+                    [&run],
+                )
+                .unwrap();
+            arm.store(true, Ordering::SeqCst);
+        }
+    }));
+    // ...and comes back once the next pass picked its process, before its `TERM`.
+    let (path, run) = (h.config().dir.join("workflows.sqlite"), live.clone());
+    *os.on_seen.lock().unwrap() = Some(Box::new(move |pid| {
+        if pid == 5353 && armed.swap(false, Ordering::SeqCst) {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute(
+                    "UPDATE workflows SET status = 'running' WHERE workflow_id = ?1",
+                    [&run],
+                )
+                .unwrap();
+        }
+    }));
+
+    stop(&wf, "person-request");
+    // Only the left process was asked; it leads the group Tamma made for it.
+    let left = Target {
+        pid: 4242,
+        group: true,
+    };
+    assert_eq!(os.sent(), [(left, Signal::Term)]);
+    let report = &h.events_of(REPORT_EVENT)[0];
+    assert_eq!(report["keptLive"], 1, "{report}");
+}
+
+/// #965 review 3: the run read fails between the list and the `TERM` (here at the look at the
+/// process the check before the stop makes). The run counts as live: nothing is sent, and no
+/// `STOPPING` says otherwise. The code before review 2 sent the `TERM`.
+#[test]
+fn a_run_read_that_fails_before_the_term_sends_nothing() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let os = Os::with(&[(4242, Seen::Alive(111))]);
+    wf.set_process_control(os.clone());
+    let id = left_behind(&h, &wf, "proj", 4242);
+    let path = h.config().dir.join("workflows.sqlite");
+    let mut armed = true;
+    *os.on_seen.lock().unwrap() = Some(Box::new(move |_| {
+        if std::mem::take(&mut armed) {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch("DROP TABLE dev_runs;")
+                .unwrap();
+        }
+    }));
+    let mut once = sample();
+    once["stages"][1]["params"]["max_passes"] = json!(1);
+
+    run_with(&wf, &once);
+    assert!(os.sent().is_empty(), "{:?}", os.sent());
+    assert_eq!(h.events_of(STOPPED_EVENT)[0]["outcome"], "kept_live");
+    assert!(h.events_of(STOPPING_EVENT).is_empty());
+    assert_eq!(row_end(&h, id), None);
+}
+
+/// The ids of every run of the stop flow, oldest first.
+fn stop_runs(h: &Harness) -> Vec<String> {
+    db(h)
+        .prepare("SELECT workflow_id FROM workflows WHERE definition_id = ?1 ORDER BY rowid")
+        .unwrap()
+        .query_map([STOP_FLOW], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// #965 review 3: when no thread can be started to drive a stop run, the run is failed and the
+/// start sweep's mark cleared, so a later trigger starts a run of its own rather than joining
+/// one nobody drives.
+#[test]
+fn a_stop_run_no_thread_can_drive_is_failed_and_not_joined() {
+    let (h, _repo) = Harness::new().with_git();
+    let before = open(&h);
+    let os = Os::with(&[(4242, Seen::Alive(111))]);
+    before.set_process_control(os.clone());
+    let id = left_behind(&h, &before, "proj", 4242);
+    drop(before);
+
+    let after = open(&h);
+    after.set_process_control(os.clone());
+    let cannot_start = |_: Box<dyn FnOnce() + Send>| -> std::io::Result<()> {
+        Err(std::io::ErrorKind::WouldBlock.into())
+    };
+    after.set_stop_spawner_for_tests(Some(Arc::new(cannot_start)));
+    after.ask_person_for_tests("effect:project.repos.record");
+    after.recover().unwrap();
+    let runs = stop_runs(&h);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(common::status(&after, &runs[0])["status"], "failed");
+    assert!(!after.start_sweep_marked_for_tests("proj"));
+    assert!(os.sent().is_empty(), "{:?}", os.sent());
+    assert_eq!(row_end(&h, id), None);
+
+    after.set_stop_spawner_for_tests(None);
+    // `run-gone` has no run row, so its drive fails; the run counts as ended and its end
+    // starts the stop.
+    after.drive("run-gone").unwrap_err();
+    settle_stops(&h, &after);
+    assert_eq!(
+        stop_runs(&h).len(),
+        2,
+        "a run of its own, not the failed one"
+    );
+    assert_eq!(row_end(&h, id).as_deref(), Some("stopped"));
+}
+
+/// #965 review 3: a record keeps the session its process was in, which the group-by-id path
+/// checks every running process of the group against.
+#[test]
+fn a_record_keeps_the_session_its_process_was_in() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let os = Os::with(&[(4242, Seen::Alive(111))]);
+    wf.set_process_control(os.clone());
+    let id = left_behind(&h, &wf, "proj", 4242);
+    let session: Option<i64> = db(&h)
+        .query_row(
+            "SELECT session_id FROM recorded_processes WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(session, Some(i64::from(SESSION)));
 }
 
 /// #965 review: with no host driver, the stop a run's end starts runs on a thread of its own.
@@ -1135,6 +1315,12 @@ mod os {
         fn group_started_since(&self, group: u32, start: u64) -> Option<bool> {
             OsProcesses.group_started_since(group, start)
         }
+        fn session_of(&self, pid: u32) -> Option<u32> {
+            OsProcesses.session_of(pid)
+        }
+        fn group_in_session(&self, group: u32, session: u32) -> Option<bool> {
+            OsProcesses.group_in_session(group, session)
+        }
     }
 
     #[test]
@@ -1296,29 +1482,123 @@ mod os {
         fn group_started_since(&self, group: u32, start: u64) -> Option<bool> {
             OsProcesses.group_started_since(group, start)
         }
+        fn session_of(&self, pid: u32) -> Option<u32> {
+            OsProcesses.session_of(pid)
+        }
+        fn group_in_session(&self, group: u32, session: u32) -> Option<bool> {
+            OsProcesses.group_in_session(group, session)
+        }
     }
+
+    /// Set in the helper process [`a_record_naming_the_daemons_own_group_is_refused_on_this_computer`]
+    /// runs itself in.
+    const OWN_GROUP_HELPER: &str = "TAMMA_TEST_OWN_GROUP_HELPER";
+    const OWN_GROUP_TEST: &str =
+        "os::a_record_naming_the_daemons_own_group_is_refused_on_this_computer";
 
     /// #965 review 2: a record that names this process's own group, its leader seen as ended,
     /// is refused: the group-by-id path never reaches the daemon's group.
+    ///
+    /// #965 review 3: the test runs again in a helper process that plays the daemon, in a fresh
+    /// process group a sleeper leads, so code without the floor signals only that group (the
+    /// helper ends, and the test fails), never the test runner's. The record names the group,
+    /// not the helper, so the check reaches the group-by-id floor rather than the one on the
+    /// daemon's own process.
     #[test]
     fn a_record_naming_the_daemons_own_group_is_refused_on_this_computer() {
+        if std::env::var_os(OWN_GROUP_HELPER).is_some() {
+            return refuse_own_group();
+        }
+        // A fresh group led by a sleeper; the helper joins it without leading it, so the
+        // record names a group the daemon is in but whose id is not the daemon's own id.
+        let mut leader = sleeper();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                OWN_GROUP_TEST,
+                "--exact",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env(OWN_GROUP_HELPER, "1")
+            .stdin(Stdio::null())
+            .process_group(i32::try_from(leader.id()).unwrap())
+            .output();
+        let _ = leader.kill();
+        leader.wait().unwrap();
+        let out = out.unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{:?}\n{said}", out.status);
+        // The helper ran this one test, not none.
+        assert!(said.contains("1 passed"), "{said}");
+    }
+
+    /// The body of the test above, in the helper: its group, which the sleeper leads, is the
+    /// "daemon's"; the record names it, its leader seen as ended.
+    fn refuse_own_group() {
+        let own = u32::try_from(nix::unistd::getpgrp().as_raw()).unwrap();
+        assert_ne!(
+            own,
+            std::process::id(),
+            "the helper is in a group it does not lead"
+        );
         let h = Harness::new();
         let wf = open(&h);
-        let own = u32::try_from(nix::unistd::getpgrp().as_raw()).unwrap();
         wf.set_process_control(Arc::new(LeaderGone { gone: own }));
         db(&h)
             .execute(
                 "INSERT INTO recorded_processes
                    (project_id, workflow_id, kind, pid, start_time, boot_id, process_group,
-                    recorded_at)
-                 VALUES ('proj', 'run-gone', 'preview', ?1, 1, ?2, 1, 'now')",
-                rusqlite::params![own, OsProcesses.boot_id().unwrap()],
+                    recorded_at, session_id)
+                 VALUES ('proj', 'run-gone', 'preview', ?1, 1, ?2, 1, 'now', ?3)",
+                rusqlite::params![
+                    own,
+                    OsProcesses.boot_id().unwrap(),
+                    OsProcesses.session_of(own)
+                ],
             )
             .unwrap();
 
         stop(&wf, "person-request");
         assert_eq!(h.events_of(STOPPED_EVENT)[0]["outcome"], "refused");
         assert!(h.events_of(STOPPING_EVENT).is_empty());
+    }
+
+    /// #965 review 3: this computer says the session of a process, and whether every running
+    /// process of a group is in a session.
+    #[test]
+    fn this_computer_says_a_processs_session_and_a_groups() {
+        use std::io::BufRead;
+        let own = OsProcesses.session_of(std::process::id()).unwrap();
+        let mut child = sleeper();
+        assert_eq!(OsProcesses.session_of(child.id()), Some(own));
+        assert_eq!(OsProcesses.group_in_session(child.id(), own), Some(true));
+        // A process that made a session of its own (and with it a group), as a `setsid`
+        // launcher does; it says so once it has.
+        let mut other = Command::new("perl")
+            .args([
+                "-e",
+                "use POSIX; POSIX::setsid() or die; $| = 1; print qq(ok\\n); sleep 600",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(other.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "ok\n");
+        assert_eq!(OsProcesses.session_of(other.id()), Some(other.id()));
+        assert_eq!(OsProcesses.group_in_session(other.id(), own), Some(false));
+        assert_eq!(
+            OsProcesses.group_in_session(other.id(), other.id()),
+            Some(true)
+        );
+        for c in [&mut child, &mut other] {
+            c.kill().unwrap();
+            c.wait().unwrap();
+        }
     }
 
     #[cfg(target_os = "linux")]

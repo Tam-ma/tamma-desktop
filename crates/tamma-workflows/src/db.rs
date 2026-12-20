@@ -804,7 +804,8 @@ fn migrate_22(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
             ended_at TEXT,
             end_reason TEXT,
             unverifiable_since TEXT,
-            instance_id TEXT
+            instance_id TEXT,
+            session_id INTEGER
         );
         CREATE INDEX IF NOT EXISTS recorded_processes_open
             ON recorded_processes (project_id) WHERE ended_at IS NULL;
@@ -1032,6 +1033,7 @@ mod tests {
             "process_group",
             "unverifiable_since",
             "instance_id",
+            "session_id",
         ] {
             assert!(
                 has_column(&conn, "recorded_processes", column).unwrap(),
