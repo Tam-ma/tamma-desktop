@@ -97,6 +97,7 @@ export type Effect =
   | { type: "requirements.refresh"; projectId: string }
   /** A debug or coding run changed: reload the runs (and the thread's cards). */
   | { type: "devruns.refresh"; projectId: string }
+  | { type: "chatQueue.refresh"; projectId: string }
   /** A Tamma AI run announced a human wait (`tamma_ai.waiting`): fetch open waits immediately. */
   | { type: "brain.waits.refresh" }
   /** A metadata-only peer event arrived; hydrate message text via `orc_peer_messages`. */

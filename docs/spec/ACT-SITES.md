@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 506 | 439 |
 | network | 122 | 122 |
-| durable_state | 692 | 281 |
-| **all** | **1323** | **842** |
+| durable_state | 701 | 282 |
+| **all** | **1332** | **843** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -177,7 +177,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `db.rs` | `backup_once`: 1 durable_state; `migrate_1`: 1 durable_state; `migrate_10`: 1 durable_state; `migrate_11`: 1 durable_state; `migrate_12`: 1 durable_state; `migrate_13`: 1 durable_state; `migrate_14`: 1 durable_state; `migrate_15`: 1 durable_state; `migrate_16`: 1 durable_state; `migrate_17`: 1 durable_state; `migrate_18`: 1 durable_state; `migrate_19`: 1 durable_state; `migrate_2`: 2 durable_state; `migrate_3`: 1 durable_state; `migrate_4`: 1 durable_state; `migrate_5`: 1 durable_state; `migrate_6`: 1 durable_state; `migrate_7`: 1 durable_state; `migrate_8`: 1 durable_state; `migrate_9`: 1 durable_state; `open`: 1 durable_state; `set_version`: 1 durable_state; `split_orc_state`: 4 durable_state | none [ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
+| `db.rs` | `backup_once`: 1 durable_state; `migrate_1`: 1 durable_state; `migrate_10`: 1 durable_state; `migrate_11`: 1 durable_state; `migrate_12`: 1 durable_state; `migrate_13`: 1 durable_state; `migrate_14`: 1 durable_state; `migrate_15`: 1 durable_state; `migrate_16`: 1 durable_state; `migrate_17`: 1 durable_state; `migrate_18`: 1 durable_state; `migrate_19`: 1 durable_state; `migrate_2`: 2 durable_state; `migrate_20`: 1 durable_state; `migrate_3`: 1 durable_state; `migrate_4`: 1 durable_state; `migrate_5`: 1 durable_state; `migrate_6`: 1 durable_state; `migrate_7`: 1 durable_state; `migrate_8`: 1 durable_state; `migrate_9`: 1 durable_state; `open`: 1 durable_state; `set_version`: 1 durable_state; `split_orc_state`: 4 durable_state | none [ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
 
 ## Dev runs: build, test and serve processes, reports
 
@@ -220,6 +220,7 @@ acts **Tamma itself** performs outside a turn.
 | `orc/agent.rs` | `record`: 1 durable_state | none |
 | `orc/asks.rs` | `answer_escalation`: 1 durable_state | LAWH.DECISION.LOCKED, TASK.GATE.RESOLVED |
 | `orc/peer.rs` | `dispatch_outbound_peer`: 1 durable_state; `orc_peer_receive`: 1 durable_state; `orc_peer_send`: 2 durable_state; `record_and_deliver_reply`: 1 durable_state; `save_inbound`: 1 durable_state; `save_outbound`: 1 durable_state | (event via helper) [ORC.PEER.APPROVAL_REQUIRED, ORC.PEER.QUEUED, ORC.PEER.RECEIVED, ORC.PEER.REJECTED, ORC.PEER.REPLIED, ORC.PEER.SENT, …] |
+| `orc/queue.rs` | `chat_queue_next`: 2 durable_state; `chat_queue_run`: 2 durable_state; `orc_queue_edit`: 1 durable_state; `orc_queue_enqueue`: 1 durable_state; `orc_queue_remove`: 1 durable_state; `orc_queue_send_again`: 1 durable_state | (event via helper) [ORC.QUEUE.CHANGED] |
 | `orc/subthreads.rs` | `finish_side_quest`: 1 durable_state | (event via helper) [ORC.CONTEXT.READ, ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
 | `policy.rs` | `close_stranded_level_requests`: 1 durable_state; `drop_custom_levels`: 2 durable_state; `governance_action_override_set`: 1 durable_state; `governance_dial_request`: 1 durable_state; `store_policy`: 1 durable_state | POLICY.ACTION_OVERRIDE.CHANGED, POLICY.CUSTOM_LEVELS.DROPPED, POLICY.DIAL.OUT_OF_RANGE, POLICY.OVERRIDE.ACK_REQUIRED, POLICY.OVERRIDE.BELOW_MIN_LEVEL, POLICY.OVERRIDE.LOCKED, POLICY.OVERRIDE.NOT_ALLOWED, POLICY.OVERRIDE.OUT_OF_RANGE, POLICY.OVERRIDE.UNKNOWN_ACTION, TASK.GATE.CANCELLED [POLICY.AUTONOMY.CHANGED, POLICY.GENERATION.CONFLICT, POLICY.TUTORIAL.COMPLETED] |
 | `ports.rs` | `implement`: 2 fs_write | none |

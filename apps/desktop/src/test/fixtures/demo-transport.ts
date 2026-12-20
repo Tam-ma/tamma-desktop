@@ -174,6 +174,11 @@ export class DemoTransport implements Transport {
             return {value:this.state.autonomy, policy_generation:this.seq};
           }
           if (op.op === "orc_chat") return this.orcSend({ projectId: op.project_id, text: op.text, commandId: op.command_id });
+          if (op.op === "orc_queue_enqueue") {
+            this.orcSend({ projectId: op.project_id, text: op.text, commandId: op.command_id });
+            return { project_id: op.project_id, queue_id: this.id("queue"), state: "waiting" };
+          }
+          if (op.op === "orc_queue_list") return { project_id: op.project_id, items: this.chatQueue };
           if (op.op === "thread_send") return { message_id: this.id("msg"), outcome: "queued" };
           if (op.op === "orc_steer_mirror") return this.steer({ subThreadId: op.sub_thread_id, text: op.text });
           return this.ops.handle(op);
@@ -204,6 +209,9 @@ export class DemoTransport implements Transport {
   setStatusAnswer(answer: Record<string, unknown> | null): void {
     this.ops.statusAnswer = answer;
   }
+
+  /** What `orc.queue.list` answers (the demo reads every message at once, so it is empty). */
+  chatQueue: Record<string, unknown>[] = [];
 
   /** Delivers one engine event as if tammad sent it (screenshot harness scenes). */
   inject(event: DaemonEvent): void {

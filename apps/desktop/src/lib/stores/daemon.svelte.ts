@@ -81,6 +81,35 @@ import { lawhAccess } from "../lawh/access.svelte";
 
 export type ConnectionPhase = "idle" | "connecting" | "connected" | "error";
 
+/** One message in a project's chat queue (`orc.queue.list`). */
+export interface QueuedMessage {
+  queueId: string;
+  commandId: string | null;
+  text: string;
+  attachments: string[];
+  state: "waiting" | "picked" | "failed" | "interrupted";
+  reason: string | null;
+}
+
+const QUEUE_STATES: readonly QueuedMessage["state"][] = ["waiting", "picked", "failed", "interrupted"];
+
+export function parseQueue(raw: Record<string, unknown>): QueuedMessage[] {
+  return arr(raw["items"]).flatMap((value): QueuedMessage[] => {
+    const item = obj(value);
+    const queueId = sOrNull(item["queue_id"]);
+    const state = QUEUE_STATES.find((st) => st === item["state"]);
+    if (!queueId || !state) return [];
+    return [{
+      queueId,
+      commandId: sOrNull(item["command_id"]),
+      text: s(item["text"]),
+      attachments: arr(item["attachments"]).filter((n): n is string => typeof n === "string"),
+      state,
+      reason: sOrNull(item["reason"]),
+    }];
+  });
+}
+
 export interface ConnectionState {
   phase: ConnectionPhase;
   source: ConnectionInfo["source"] | null;
@@ -1148,6 +1177,65 @@ export class DaemonStore {
     return typeof result["reply"] === "string" ? result["reply"] : null;
   }
 
+  /** Each project's chat queue as the daemon has it: waiting, being read, or not read. */
+  chatQueues = $state<Record<string, QueuedMessage[]>>({});
+
+  /** Reads `projectId`'s queue again (after a send, or an `ORC.QUEUE.CHANGED` event). */
+  async loadQueue(projectId: string): Promise<void> {
+    const raw = obj(await this.call({ op: "orc_queue_list", project_id: projectId }));
+    this.chatQueues[projectId] = parseQueue(raw);
+  }
+
+  /**
+   * Stores one chat message in the open project's queue at once; Tamma reads it next, after
+   * any reply it is giving. `pick` is the account, model and options chosen in the message box.
+   */
+  async enqueueChat(
+    text: string,
+    commandId: string,
+    pick?: ChatModelPick | null,
+    attachments?: readonly DraftAttachment[] | null,
+  ): Promise<void> {
+    const project_id = this.chatProjectId;
+    if (!project_id) throw new Error(i18n.t("chat.select"));
+    const staged = attachments && attachments.length > 0 ? attachments : null;
+    const options = pickOptions(pick);
+    await this.call({
+      op: "orc_queue_enqueue",
+      project_id,
+      text,
+      command_id: commandId,
+      ...(staged ? { attachments: staged.map((a) => ({ name: a.name, content: a.content, mime_type: a.mimeType })) } : {}),
+      ...(pick ? { model: { instance_id: pick.instance_id, model: pick.model }, ...(options ? { options } : {}) } : {}),
+    });
+    this.wakeWatch?.();
+    await this.loadQueue(project_id).catch(() => {});
+  }
+
+  /** Changes a message still waiting; refused once Tamma has picked it up. */
+  async editQueued(projectId: string, queueId: string, text: string): Promise<void> {
+    await this.call({ op: "orc_queue_edit", project_id: projectId, queue_id: queueId, text });
+    await this.loadQueue(projectId).catch(() => {});
+  }
+
+  /** Takes back a message still waiting, or dismisses one Tamma could not read. */
+  async removeQueued(projectId: string, queueId: string): Promise<void> {
+    await this.call({ op: "orc_queue_remove", project_id: projectId, queue_id: queueId });
+    await this.loadQueue(projectId).catch(() => {});
+  }
+
+  /** A message Tamma could not read waits again, as the person chose. */
+  async sendQueuedAgain(projectId: string, queueId: string): Promise<void> {
+    await this.call({ op: "orc_queue_send_again", project_id: projectId, queue_id: queueId });
+    this.wakeWatch?.();
+    await this.loadQueue(projectId).catch(() => {});
+  }
+
+  /** A reply is on its way in `projectId`: a direct send, or a queued message being read. */
+  private chatBusy(projectId: string): boolean {
+    return Boolean(this.chatInFlight[projectId]) || (this.chatQueues[projectId]?.some((m) => m.state === "picked") ?? false);
+  }
+
   private async liveTurns() {
     const raw = obj(await this.request("daemon_call", { op: { op: "provider_turn_list" } }));
     return Array.isArray(raw["turns"]) ? raw["turns"].map(obj).filter(t => t["status"] === "running" && typeof t["turn_id"] === "string") : [];
@@ -1212,7 +1300,8 @@ export class DaemonStore {
     const schedule = () => {
       if (stopped) return;
       clearTimeout(timer);
-      const activeChat = Object.keys(this.chatSessions).length > 0 || Object.keys(this.chatInFlight).length > 0;
+      const activeChat = Object.keys(this.chatSessions).length > 0 || Object.keys(this.chatInFlight).length > 0
+        || Object.keys(this.chatQueues).some((project) => this.chatBusy(project));
       timer = setTimeout(() => void refresh(), Math.min(activeChat ? 40 : 500, nextApprovalCheck));
     };
     const refresh = async () => {
@@ -1232,7 +1321,7 @@ export class DaemonStore {
           if (!prev) continue;
           const activeTurn = this.chatSessions[project];
           if (activeTurn !== prev.turn) {
-            if (this.chatInFlight[project]) {
+            if (this.chatBusy(project)) {
               if (!drainedTurns.has(prev.turn)) {
                 drainedTurns.add(prev.turn);
                 drainTurns.push({ project, turn: prev.turn, after: prev.after });

@@ -1549,6 +1549,20 @@ async fn open_workflows(
                     }
                 });
             }));
+            // Each project's chat queue is read on a blocking thread of its own, so Send returns
+            // at once and one project's reply never holds another's.
+            let queue_handle = tokio::runtime::Handle::current();
+            let queue_weak = Arc::downgrade(&wf);
+            wf.set_chat_queue_runner(Arc::new(move |project_id: String| {
+                let weak = queue_weak.clone();
+                queue_handle.spawn_blocking(move || {
+                    if let Some(wf) = weak.upgrade() {
+                        if let Err(e) = wf.orc_queue_drain(&project_id) {
+                            tracing::warn!(project_id, error = %e, "chat queue drain failed");
+                        }
+                    }
+                });
+            }));
             let wake_handle = tokio::runtime::Handle::current();
             let wake_weak = Arc::downgrade(&wf);
             wf.set_peer_waker(Arc::new(move |project_id: String, message_id: String| {

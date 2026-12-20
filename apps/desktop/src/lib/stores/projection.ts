@@ -112,7 +112,7 @@ export const PROJECTED_TYPES = [
   "ORC.PEER.TIMED_OUT",
   "ORC.PEER.REJECTED",
   "ORC.TOOL.COMPLETED", "ORC.TOOL.APPROVAL_REQUIRED", "ORC.TOOL.DENIED", "ORC.TOOL.FAILED",
-  "ORC.WORK.NOT_STARTED", "ORC.START.DISMISSED",
+  "ORC.WORK.NOT_STARTED", "ORC.START.DISMISSED", "ORC.QUEUE.CHANGED",
   "ORC.BUILTIN_TOOL.COMPLETED", "ORC.TRIGGER.RECEIVED", "ORC.TRIGGER.INTERRUPTED",
   "ORC.FOCUS.REQUESTED",
   "SUBTHREAD.SPAWN.RECORDED",
@@ -1578,6 +1578,12 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const projectId = str(p, "projectId") ?? tag(ev, "projectId");
       if (projectId) effects.push({ type: "devruns.refresh", projectId });
       followCodingRun(state, ev, p);
+      return;
+    }
+    case "ORC.QUEUE.CHANGED": {
+      // Ids and state only: the queue itself is read from tammad.
+      const projectId = str(p, "projectId") ?? tag(ev, "projectId");
+      if (projectId) effects.push({ type: "chatQueue.refresh", projectId });
       return;
     }
     case "ORC.MESSAGE.SUBMITTED":

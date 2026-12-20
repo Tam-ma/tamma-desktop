@@ -347,7 +347,7 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         }
         // A person's pick of the account, model or options for one turn (the message box, a
         // live switch). The ranking is still checked; only Desktop may make the pick.
-        "orc.chat" | "provider.turn.run" if names_turn_pick(raw) => {
+        "orc.chat" | "orc.queue.enqueue" | "provider.turn.run" if names_turn_pick(raw) => {
             Some("choose the account or model for a turn")
         }
         "thread.switch_provider" => Some("choose which account does a thread's next turn"),
@@ -393,6 +393,10 @@ pub(crate) fn request_only_action(method: &str) -> Option<&'static str> {
         // `tamma_ask_orchestrator` (`orc.tool.orc.ask` / `orc.agent.request`), never impersonate
         // the person or post into another project's chat.
         "orc.chat" => Some("send chat messages as the person"),
+        // The person's own waiting messages: only they send, change or take one back.
+        "orc.queue.enqueue" | "orc.queue.send_again" => Some("send chat messages as the person"),
+        "orc.queue.edit" | "orc.queue.remove" => Some("change the person's waiting chat messages"),
+        "orc.queue.list" => Some("read the person's waiting chat messages"),
         "workflow.start" => Some("start work directly"),
         // The Overview's status check starts a (read-only) `status-answer` run: the person's
         // Desktop asks for it, an agent asks its Orchestrator instead.

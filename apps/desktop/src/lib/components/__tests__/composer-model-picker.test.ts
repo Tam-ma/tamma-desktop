@@ -80,7 +80,8 @@ function mockDaemon(): void {
       case "provider_account_list": return ACCOUNTS as never;
       case "routing_order_get": return { chain: { id: "desktop-orchestrator", scope: { role: op.role }, entries: GLOBAL } } as never;
       case "brain_status": return { enabled: false } as never;
-      case "orc_chat": return { reply: "ok" } as never;
+      case "orc_queue_enqueue": return { queue_id: "q-1", state: "waiting" } as never;
+      case "orc_queue_list": return { items: [] } as never;
       default: return {} as never;
     }
   });
@@ -95,7 +96,7 @@ async function openPicker(): Promise<HTMLElement> {
 }
 const searchBox = (picker: HTMLElement) => within(picker).getByPlaceholderText("Search models");
 const modelButtons = (picker: HTMLElement) => within(picker).getAllByTestId("model-picker-model");
-const chatSends = () => sent.filter((op) => op.op === "orc_chat");
+const chatSends = () => sent.filter((op) => op.op === "orc_queue_enqueue");
 const pickers = (props: { projectId?: string | null; fallbackLabel?: string } = {}) =>
   render(ComposerModelPicker, { projectId: props.projectId ?? "shop", fallbackLabel: props.fallbackLabel ?? "Choose a provider", ...props });
 

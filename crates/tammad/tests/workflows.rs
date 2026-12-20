@@ -559,6 +559,37 @@ async fn ac4_resident_orc_survives_restart_and_mirrors_steers_silently() {
     daemon.shutdown().await;
 }
 
+/// #976 A: a queued chat message is stored at once and read by the daemon's own runner, off
+/// the request path; the queue then empties and the store has its changes.
+#[tokio::test]
+async fn a_queued_chat_message_is_read_off_the_request_path() {
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    let queued = call(
+        &mut c,
+        "orc.queue.enqueue",
+        json!({"text": "hello queue", "project_id": "proj", "command_id": "queue-1"}),
+    )
+    .await;
+    assert_eq!(queued["state"], "waiting", "{queued}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let list = call(&mut c, "orc.queue.list", json!({"project_id": "proj"})).await;
+        if list["items"].as_array().unwrap().is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "still queued: {list}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let calls = fx.chat.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].text, "hello queue");
+    let types = store_types(&mut c).await;
+    assert!(types.iter().any(|t| t == "ORC.QUEUE.CHANGED"), "{types:?}");
+    daemon.shutdown().await;
+}
+
 #[tokio::test]
 async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     use tamma_workflows::ports::{ChatReply, ToolCall};

@@ -1,7 +1,9 @@
 <!--
   Main message box (visual system §5.3): docked to the bottom of the conversation
-  column, edge to edge across the centre pane under one top divider, and grows with its text. The draft clears on send. The local message and the
-  durable event share a command id.
+  column, edge to edge across the centre pane under one top divider, and grows with its text.
+  Send stores the message in the project's queue at once (#976 A), whatever Tamma is doing and
+  in whichever project: the draft clears once it is stored, and the queue above the box shows it
+  waiting until Tamma reads it. Drafts are kept across a restart.
 
   Typing `/` opens the local command menu. `/usage-limits` is never sent: it
   opens an inline limits card above the box that closes when dismissed or on
@@ -17,6 +19,7 @@
   import Icon from "../primitives/Icon.svelte";
   import LimitsSnapshot from "../usage/LimitsSnapshot.svelte";
   import ComposerModelPicker from "./ComposerModelPicker.svelte";
+  import ChatQueue from "./ChatQueue.svelte";
   import { findModel } from "../../chat/model-picker";
   import {
     MAX_PASTED_ATTACHMENTS,
@@ -43,7 +46,12 @@
   const draft = $derived(ui.draftFor(projectId));
   const attachments = $derived(ui.attachmentsFor(projectId));
   let previewAttachmentId = $state<string | null>(null);
-  let sending = $state(false);
+  // Per project: a send in one project never holds another's.
+  let sendingFor = $state<Record<string, boolean>>({});
+  const sending = $derived(projectId ? sendingFor[projectId] === true : false);
+  const queued = $derived(projectId ? (daemon.chatQueues[projectId] ?? []) : []);
+  const draftCut = $derived(ui.draftCutFor(projectId));
+  const restoredCut = $derived(projectId ? ui.draftCut[projectId] === true : false);
   let error = $state<string | null>(null);
   let menuIndex = $state(0);
   let menuDismissed = $state(false);
@@ -76,6 +84,10 @@
   $effect(() => {
     void draft;
     fit();
+  });
+  $effect(() => {
+    const pid = projectId;
+    if (pid) void daemon.loadQueue(pid).catch(() => {});
   });
   // Text re-wraps when the column changes width (pane drag, window resize), so re-measure then.
   $effect(() => {
@@ -155,10 +167,10 @@
     const pid = projectId;
     const text = draft.trim();
     const staged = [...attachments];
-    if (!pid || (!text && staged.length === 0) || sending || session) return;
+    if (!pid || (!text && staged.length === 0) || sendingFor[pid]) return;
     if (staged.length === 0 && runLocal(text.toLowerCase())) return;
     ui.usageCard = false;
-    sending = true;
+    sendingFor[pid] = true;
     error = null;
     try {
       await tammaAi.refresh();
@@ -179,22 +191,17 @@
       }
       consentFor = null;
       if (projectId !== pid || draft.trim() !== text || ui.attachmentsFor(pid).length !== staged.length) return;
-      ui.setDraft(pid, "");
-      ui.setAttachments(pid, []);
-      previewAttachmentId = null;
-      if (staged.length > 0) {
-        await daemon.sendOrc(text, crypto.randomUUID(), modelPick, staged);
-      } else {
-        await daemon.sendOrc(text, crypto.randomUUID(), modelPick);
-      }
+      await daemon.enqueueChat(text, crypto.randomUUID(), modelPick, staged);
+      // Stored: the draft goes, unless the person has already typed on.
+      if (ui.draftFor(pid).trim() === text) ui.setDraft(pid, "");
+      if (ui.attachmentsFor(pid).length === staged.length) ui.setAttachments(pid, []);
+      if (projectId === pid) previewAttachmentId = null;
     } catch (cause) {
-      if (!ui.draftFor(pid) && text) ui.setDraft(pid, text);
-      if (ui.attachmentsFor(pid).length === 0 && staged.length > 0) ui.setAttachments(pid, staged);
       // No account is chosen for Chat yet: ask who does the work instead of showing an error.
       if (rolesPrompt.handle(cause, pid)) return;
       error = startFailureMessage(cause, i18n.t("chat.uncertain"));
     } finally {
-      sending = false;
+      delete sendingFor[pid];
     }
   }
 
@@ -249,7 +256,7 @@
   }}
   aria-label={i18n.t("chat.message")}
 >
-  {#if (consentFor && consentFor === projectId && tammaAi.status?.enabled && !tammaAi.status.workflowConsent) || ui.usageCard}
+  {#if (consentFor && consentFor === projectId && tammaAi.status?.enabled && !tammaAi.status.workflowConsent) || ui.usageCard || (projectId && queued.length > 0)}
     <!-- Cards opened from the box sit above its divider, on the pane's 24 px gutters, and push the thread up rather than cover it. -->
     <div class="flex flex-col gap-2 px-6 pb-2" data-testid="composer-notices">
       {#if consentFor && consentFor === projectId && tammaAi.status?.enabled && !tammaAi.status.workflowConsent}
@@ -258,6 +265,7 @@
           <button class="btn btn-sm mt-2" type="button" disabled={sending || !hasPayload} onclick={() => void send(true)} data-testid="composer-accept-send">{i18n.t("tammaAi.acceptSend")}</button>
         </section>
       {/if}
+      {#if projectId && queued.length > 0}{#key projectId}<ChatQueue {projectId} />{/key}{/if}
       {#if ui.usageCard}
         <section class="card p-3" aria-label="Usage limits snapshot" data-testid="usage-limits-card">
           <div class="mb-2 flex items-center gap-2">
@@ -351,7 +359,8 @@
       <div class="flex items-center gap-1 pb-2 text-2xs text-muted">
         <button type="button" class="icon-btn" aria-label="Commands" title={draft ? "Clear the message to use a command" : "Commands · type /"} disabled={!projectId || draft.length > 0 || attachments.length > 0} onclick={openCommands} data-testid="composer-commands"><Icon name="slash" size={15} /></button>
         <ComposerModelPicker {projectId} fallbackLabel={providerLabel || i18n.t("chat.chooseProvider")} disabled={!projectId || sending} />
-        {#if error}<span class="ms-1 min-w-0 truncate text-danger" role="alert">{error}</span>{/if}
+        {#if error}<span class="ms-1 min-w-0 truncate text-danger" role="alert">{error}</span>
+        {:else if draftCut}<span class="ms-1 min-w-0 truncate text-warn" role="status" data-testid="composer-draft-cut">{i18n.t(restoredCut ? "chat.draft.cut" : "chat.draft.overCap")}</span>{/if}
         <span class="ms-auto hidden shrink-0 sm:inline"><span class="kbd">{SEND_HINT}</span> to send</span>
         {#if session}<button class="btn btn-sm ms-1.5 shrink-0 !rounded-full" type="button" onclick={cancel} data-testid="composer-stop"><Icon name="stop" size={11} />{i18n.t("chat.stop")}</button>{/if}
         <button
@@ -361,7 +370,7 @@
           aria-busy={sending}
           data-testid="composer-send"
           title="{i18n.t("chat.send")} · {SEND_HINT}"
-          disabled={!hasPayload || sending || !!session || !projectId}
+          disabled={!hasPayload || sending || !projectId}
         ><Icon name="arrowUp" size={16} stroke={2.25} /></button>
       </div>
   </div>

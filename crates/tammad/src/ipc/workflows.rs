@@ -83,6 +83,11 @@ pub(super) fn call(
         "workflow.bookmarks" => wf.workflow_bookmarks(raw),
         "workflow.status_answer" => wf.workflow_status_answer(raw, principal),
         "orc.chat" => wf.orc_chat(raw, principal),
+        "orc.queue.enqueue" => wf.orc_queue_enqueue(raw, principal, None, false),
+        "orc.queue.edit" => wf.orc_queue_edit(raw),
+        "orc.queue.remove" => wf.orc_queue_remove(raw),
+        "orc.queue.send_again" => wf.orc_queue_send_again(raw),
+        "orc.queue.list" => wf.orc_queue_list(raw),
         "orc.steer_mirror" => wf.orc_steer_mirror(raw),
         "orc.approve_start" => wf.orc_approve_start(raw, principal),
         "orc.dismiss_start" => wf.orc_dismiss_start(raw),
@@ -727,7 +732,7 @@ pub(crate) async fn dispatch(
     // never an agent), the same client `unattended_answer_allowed` lets answer cards and press
     // Start. Only then does a chat message count as the person's own words (`person: true`).
     let chat_person = desktop
-        || (method == "orc.chat"
+        || (matches!(method.as_str(), "orc.chat" | "orc.queue.enqueue")
             && state.unattended_origin
             && peer.principal.as_str().starts_with("local-uid:")
             && !is_agent);
@@ -787,6 +792,14 @@ pub(crate) async fn dispatch(
                     .map_err(|e| RpcError::new(e.code, e.message))?;
                 return wf
                     .orc_project_chat_from(raw, &principal, root, chat_person)
+                    .map_err(rpc_error);
+            } else if method == "orc.queue.enqueue" {
+                // Stored with what `orc.chat` takes from the session, for the turn that reads it.
+                let root = threads
+                    .ensure_project_root(project, &principal)
+                    .map_err(|e| RpcError::new(e.code, e.message))?;
+                return wf
+                    .orc_queue_enqueue(raw, &principal, root, chat_person)
                     .map_err(rpc_error);
             } else if matches!(
                 method.as_str(),

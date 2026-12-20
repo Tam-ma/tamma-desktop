@@ -73,7 +73,8 @@ pub(crate) fn require_rankings(
 ) -> Result<(), RpcError> {
     // Injected workflow ports (not the accounts) do this work.
     let only: Option<&[&str]> = match method {
-        "orc.chat" => Some(&["orchestrator"]),
+        // A queued message is read by the same Chat: refused at Send, not later in the queue.
+        "orc.chat" | "orc.queue.enqueue" | "orc.queue.send_again" => Some(&["orchestrator"]),
         _ => return Ok(()),
     };
     if !state.workflows_use_accounts {

@@ -10,6 +10,7 @@ import type { HandoffReceipt } from "../shell/handoff";
 import type { PolicyChange } from "../ipc/types";
 import type { ChatModelPick } from "../ipc/daemon-ops";
 import type { DraftAttachment } from "../chat/pasted-attachments";
+import { boundDraft, loadDrafts, saveDrafts, type StoredDraft } from "../chat/drafts";
 import type { RightTab } from "./reducer";
 
 import { resolveSettingsTarget, type LegacySettingsSection, type SettingsSectionId } from "../settings/pages";
@@ -216,8 +217,11 @@ export class UiStore {
   /** Element focused before a modal surface opened (restored on Escape / close). */
   private lastFocus: HTMLElement | null = null;
 
-  /** Composer drafts per project; only cleared on a committed receipt. */
+  /** Composer drafts per project; cleared once the message is in the queue. Kept across a restart. */
   drafts = $state<Record<string, string>>({});
+
+  /** Projects whose stored draft did not fit the message floors and was cut (see `chat/drafts`). */
+  draftCut = $state<Record<string, boolean>>({});
 
   /** Pasted text file attachments staged in the composer, per project. */
   draftAttachments = $state<Record<string, DraftAttachment[]>>({});
@@ -239,6 +243,28 @@ export class UiStore {
   constructor(private readonly storage: Storage | null = safeStorage()) {
     this.keys = new KeybindingRegistry(storage);
     this.load();
+    for (const [project, draft] of Object.entries(loadDrafts(storage))) {
+      this.drafts[project] = draft.text;
+      if (draft.attachments.length) this.draftAttachments[project] = draft.attachments;
+      if (draft.cut) this.draftCut[project] = true;
+    }
+  }
+
+  /** Writes every project's draft, bounded, so it survives the app closing. */
+  private saveDrafts(): void {
+    const all: Record<string, StoredDraft> = {};
+    for (const project of new Set([...Object.keys(this.drafts), ...Object.keys(this.draftAttachments)])) {
+      const bounded = boundDraft(this.drafts[project] ?? "", this.draftAttachments[project] ?? []);
+      all[project] = { ...bounded, cut: bounded.cut || this.draftCut[project] === true };
+    }
+    saveDrafts(this.storage, all);
+  }
+
+  /** Whether part of this project's draft will not be kept if the app closes, or was not. */
+  draftCutFor(projectId: string | null): boolean {
+    if (!projectId) return false;
+    if (this.draftCut[projectId]) return true;
+    return boundDraft(this.drafts[projectId] ?? "", this.draftAttachments[projectId] ?? []).cut;
   }
 
   /** Current label for a shortcut on this platform (reactive). */
@@ -608,6 +634,8 @@ export class UiStore {
 
   setDraft(projectId: string, text: string): void {
     this.drafts[projectId] = text;
+    delete this.draftCut[projectId];
+    this.saveDrafts();
   }
 
   attachmentsFor(projectId: string | null): DraftAttachment[] {
@@ -617,10 +645,12 @@ export class UiStore {
   setAttachments(projectId: string, attachments: DraftAttachment[]): void {
     if (attachments.length) this.draftAttachments[projectId] = attachments;
     else delete this.draftAttachments[projectId];
+    this.saveDrafts();
   }
 
   addAttachment(projectId: string, attachment: DraftAttachment): void {
     this.draftAttachments[projectId] = [...(this.draftAttachments[projectId] ?? []), attachment];
+    this.saveDrafts();
   }
 
   removeAttachment(projectId: string, id: string): void {

@@ -365,6 +365,11 @@ pub struct WorkflowState {
     /// Runs the Orchestrator's background threads (installed by the host; `None` = a side task
     /// runs inside the turn that asked for it).
     pub(crate) side_quest_runner: Mutex<Option<crate::orc::subthreads::SideQuestRunner>>,
+    /// Reads a project's chat queue off the request path (installed by the host; `None` = the
+    /// call that filled the queue reads it).
+    pub(crate) chat_queue_runner: Mutex<Option<crate::orc::queue::ChatQueueRunner>>,
+    /// Projects whose chat queue is being read now → "more came meanwhile".
+    pub(crate) chat_queue_draining: crate::orc::queue::Draining,
     /// The issue sources behind `issue.*` and alert watchers (installed by the host).
     pub(crate) issues: Mutex<Option<Arc<crate::issue_sources::IssueSources>>>,
     pub(crate) limits: Mutex<Option<Arc<dyn crate::tools::LimitsSource>>>,
@@ -462,6 +467,8 @@ impl Workflows {
             waker: Mutex::new(None),
             ask_wakes: Mutex::new(Vec::new()),
             side_quest_runner: Mutex::new(None),
+            chat_queue_runner: Mutex::new(None),
+            chat_queue_draining: Mutex::new(HashMap::new()),
             issues: Mutex::new(None),
             limits: Mutex::new(None),
             thread_switch: Mutex::new(None),
@@ -1038,6 +1045,7 @@ impl Workflows {
         let help_answered = self.recover_help_answers()?;
         let side_quests_interrupted = self.side_quest_recover()?;
         let wakes = self.watch_recover()?;
+        let chat_queues = self.chat_queue_recover()?;
         let mut resumed = Vec::new();
         let requirements = if self.cfg.resume_on_recover {
             match self.requirements_resume(serde_json::json!({})) {
@@ -1099,6 +1107,7 @@ impl Workflows {
             "help_answered": help_answered,
             "side_quests_interrupted": side_quests_interrupted,
             "wakes_redelivered": wakes,
+            "chat_queues_resumed": chat_queues,
             "resumed": resumed,
             "requirements_open": requirements,
             "devruns_open": devruns,
