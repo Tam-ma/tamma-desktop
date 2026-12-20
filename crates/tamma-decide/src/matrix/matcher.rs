@@ -16,6 +16,7 @@ use super::command_map::{
     MapRejectionReason, SegmentMapOutcome,
 };
 use super::git_write::{GitWriteKind, ShellGitWrite};
+use super::inherited_env::InheritedEnv;
 use super::plat_path;
 use super::{
     is_r3_fallback_action, log_fallback_hit, ActionAffects, ActionCost, ActionMatrix, ActionScope,
@@ -85,11 +86,11 @@ struct GitConfigRemotes {
     instead_of: Vec<(String, String)>,
     /// `(prefix_to_replace, replacement_base)` from `[url "<base>"] pushInsteadOf = <prefix>`.
     push_instead_of: Vec<(String, String)>,
-    /// L3/L4: Set when a config file could not be read/parsed cleanly, contained `[include]`/
-    /// `[includeIf]`, exceeded `MAX_GIT_CONFIG_BYTES` (1 MiB) or `MAX_GIT_CONFIG_ENTRIES` (10k
-    /// remotes, `url`/`pushurl` values and rewrite rules together),
-    /// or hit the 150ms walk deadline -> fail closed: scored as a remote outside the project
-    /// (101).
+    /// L3/L4: Set when a config file, or a file it includes, could not be read/parsed cleanly or
+    /// followed (a cycle, more than 10 levels, `hasconfig:`), exceeded `MAX_GIT_CONFIG_BYTES`
+    /// (1 MiB) or `MAX_GIT_CONFIG_ENTRIES` (10k remotes, `url`/`pushurl` values, rewrite rules and
+    /// include paths together), or hit the 150ms walk deadline -> fail closed: scored as a remote
+    /// outside the project (101).
     failed_closed: bool,
 }
 
@@ -132,8 +133,12 @@ struct PathEvalState {
     /// listed), so a glob the classification judges several times lists its directory once.
     glob_match_cache: HashMap<(PathBuf, String), Option<Arc<Vec<std::ffi::OsString>>>>,
     symlink_walk_cache: HashMap<PathBuf, SymlinkWalkOutcome>,
-    git_remotes_cache: HashMap<PathBuf, GitConfigRemotes>,
-    git_global_url_rules_cache: Option<GitGlobalUrlRules>,
+    git_remotes_cache: HashMap<GitRepoInfo, GitConfigRemotes>,
+    /// Keyed by the repo the rules were read for (`includeIf "gitdir:"` depends on its git dir, as
+    /// resolved and as written), with the environment and folder they were read for: `env -i`,
+    /// `unset` and `cd` change them within one line, so a later command may read other files.
+    git_global_url_rules_cache:
+        HashMap<GitRepoInfo, (InheritedEnv, Option<PathBuf>, GitGlobalUrlRules)>,
     git_packed_refs_cache: HashMap<PathBuf, Option<Arc<HashSet<String>>>>,
     git_index_check_cache: HashMap<PathBuf, IndexCheckOutcome>,
     /// The rules each path matches ([`path_rules_matched`]).
@@ -222,6 +227,10 @@ pub struct MatchContext {
     pub oldpwd: Option<PathBuf>,
     pub home_dir: Option<PathBuf>,
     pub xdg_config_home: Option<PathBuf>,
+    /// The environment the agent's shell inherits ([`InheritedEnv`]); unknown unless the caller
+    /// gives it ([`Self::with_inherited_env`]), so every rule that reads it fails closed. The
+    /// classifier reads no other.
+    pub inherited_env: InheritedEnv,
     pub test_commands: Vec<Vec<String>>,
     pub preview_commands: Vec<Vec<String>>,
     /// Exact loopback `(address / family, port)` targets verified as exclusively owned by this
@@ -265,6 +274,11 @@ pub struct MatchContext {
     /// The line spells [`super::normalize::PROCESS_PIPE`]'s name itself: no word is taken for a
     /// process substitution's pipe. Set for the whole line.
     pub(crate) pipe_name_spelled: bool,
+    /// The line as written runs its parts one after another in this shell: plain commands, no
+    /// group, subshell, loop, condition or background. The parts are read from a flattened line
+    /// that no longer shows these, so whether `unset NAME` reaches a later part
+    /// ([`shell_unset_names`]) is told from the line as written. Set for the whole line.
+    pub(crate) line_runs_in_one_shell: bool,
     pub facts: FactSet,
     pub log_fallbacks: bool,
     /// The project's approved, warned and blocked hosts and this computer's secret HMACs, for
@@ -283,6 +297,9 @@ pub struct MatchContext {
     cwd_untrusted: bool,
     /// Set when an earlier segment in the same compound command assigned to `HOME`.
     home_tainted: bool,
+    /// Set when an earlier segment in the same compound command assigned to `GIT_DIR` or
+    /// `GIT_COMMON_DIR`: the repo, and so the remotes, a later git uses aren't known.
+    git_dirs_tainted: bool,
     /// Per-classification path-expansion budget and `canonicalize`/`symlink_metadata` cache.
     eval_state: Arc<Mutex<PathEvalState>>,
     /// Pre-canonicalization `run_root` spelling passed to [`Self::for_run`], preserved so
@@ -301,6 +318,9 @@ pub struct MatchContext {
     /// Test builds only: a shipped build always uses `MAX_WALK_DURATION`.
     #[cfg(any(test, feature = "test-fixtures"))]
     walk_budget: std::time::Duration,
+    /// Optional tighter walk cap for latency-bounded paths (e.g. held tool-call rules gate).
+    /// Can only shorten the walk budget; never exceeds `MAX_WALK_DURATION`.
+    walk_cap: Option<std::time::Duration>,
 }
 
 impl Default for MatchContext {
@@ -315,6 +335,7 @@ impl Default for MatchContext {
             oldpwd: None,
             home_dir: default_home_dir().map(canonicalize_if_exists),
             xdg_config_home: default_xdg_config_home().map(canonicalize_if_exists),
+            inherited_env: InheritedEnv::unknown(),
             test_commands: Vec::new(),
             preview_commands: Vec::new(),
             run_listeners: Vec::new(),
@@ -329,6 +350,7 @@ impl Default for MatchContext {
             run_commits: Vec::new(),
             sure_first_cd: None,
             pipe_name_spelled: false,
+            line_runs_in_one_shell: false,
             facts: FactSet::new(),
             log_fallbacks: true,
             net: crate::netscan::NetPolicy::default(),
@@ -337,6 +359,7 @@ impl Default for MatchContext {
             npm_global_env: false,
             cwd_untrusted: false,
             home_tainted: false,
+            git_dirs_tainted: false,
             eval_state: Arc::new(Mutex::new(PathEvalState::default())),
             raw_run_root: None,
             raw_scratch_root: None,
@@ -346,6 +369,7 @@ impl Default for MatchContext {
             tree_walk_entry_cap: MAX_TREE_WALK_ENTRIES,
             #[cfg(any(test, feature = "test-fixtures"))]
             walk_budget: test_default_walk_budget(),
+            walk_cap: None,
         }
     }
 }
@@ -356,7 +380,12 @@ impl Default for MatchContext {
 /// of only on a slow runner. Not in shipped builds.
 #[cfg(any(test, feature = "test-fixtures"))]
 fn test_default_walk_budget() -> std::time::Duration {
-    walk_budget_from_env_value(super::host_disk::var("TAMMA_TEST_WALK_BUDGET_MS"))
+    walk_budget_from_env_value(
+        match super::host_disk::var_os("TAMMA_TEST_WALK_BUDGET_MS") {
+            None => Err(std::env::VarError::NotPresent),
+            Some(v) => v.into_string().map_err(std::env::VarError::NotUnicode),
+        },
+    )
 }
 
 /// Reads a `TAMMA_TEST_WALK_BUDGET_MS` value. Unset means `MAX_WALK_DURATION`. Any other value
@@ -418,6 +447,12 @@ impl MatchContext {
         self
     }
 
+    /// The environment the agent's shell inherits ([`Self::inherited_env`]).
+    pub fn with_inherited_env(mut self, env: InheritedEnv) -> Self {
+        self.inherited_env = env;
+        self
+    }
+
     /// The shell session's known `$OLDPWD` ([`Self::oldpwd`]). Only an absolute folder is kept.
     pub fn with_oldpwd(mut self, oldpwd: Option<impl Into<PathBuf>>) -> Self {
         self.oldpwd = oldpwd
@@ -451,18 +486,32 @@ impl MatchContext {
         self
     }
 
+    /// Tightens the recursive walk deadline for latency-bounded paths (e.g. the 100 ms
+    /// held-call rules gate). Can only shorten the budget; never exceeds `MAX_WALK_DURATION`.
+    pub fn with_walk_cap(mut self, cap: std::time::Duration) -> Self {
+        self.walk_cap = Some(cap.min(MAX_WALK_DURATION));
+        self
+    }
+
     /// The deadline for walks that start now.
     #[cfg(any(test, feature = "test-fixtures"))]
     fn walk_deadline_from_now(&self) -> std::time::Instant {
         let now = std::time::Instant::now();
-        now.checked_add(self.walk_budget)
+        let budget = match self.walk_cap {
+            Some(cap) => self.walk_budget.min(cap),
+            None => self.walk_budget,
+        };
+        now.checked_add(budget)
             .unwrap_or_else(|| now + MAX_WALK_DURATION)
     }
 
     /// The deadline for walks that start now.
     #[cfg(not(any(test, feature = "test-fixtures")))]
     fn walk_deadline_from_now(&self) -> std::time::Instant {
-        std::time::Instant::now() + MAX_WALK_DURATION
+        let budget = self
+            .walk_cap
+            .map_or(MAX_WALK_DURATION, |cap| cap.min(MAX_WALK_DURATION));
+        std::time::Instant::now() + budget
     }
 
     /// Returns a fresh working clone with canonicalized existing roots and a clean per-call cache/budget.
@@ -3920,6 +3969,132 @@ fn classify_edit(
     best.expect("every path alternative yields a classification")
 }
 
+/// For each part of a line of plain commands, the variables an earlier `unset` surely removed
+/// before it runs, in this shell:
+/// - an `unset` that runs whatever came before it (first, or after `;`) removes them for every
+///   later part;
+/// - one after `&&` may not have run: it removes them only for the parts chained after it by
+///   `&&`, up to the next `;`;
+/// - a later part that names the variable again (`export X=…`, `X=…`, `read X`) may set it: the
+///   removal ends there;
+/// - a later part that may set a variable by a name the line doesn't spell (one of the
+///   normalizer's [`FOLDER_OPAQUE`](super::normalize::FOLDER_OPAQUE) commands, such as `eval`,
+///   `source`, `.`, `read` or `mapfile`; `export` of a name that isn't literal; `printf -v`)
+///   ends every removal there;
+/// - any `||` or pipe on the line, or a word anywhere on it that may make `unset` fail or not be
+///   the builtin (`readonly`, `declare`/`typeset`/`local` with their options, `enable`,
+///   `builtin`, `command`), and nothing is removed.
+fn names_surely_unset_before(parts: &[(String, SegmentSep)]) -> Vec<Vec<String>> {
+    let mut out = vec![Vec::new(); parts.len()];
+    let words = |p: &str| shlex::split(p).unwrap_or_default();
+    // As the normalizer names a command: the last path element (`/usr/bin/env` is `env`).
+    let base = |w: &str| w.rsplit(['/', '\\']).next().unwrap_or(w).to_owned();
+    if parts
+        .iter()
+        .any(|(_, sep)| matches!(sep, SegmentSep::Or | SegmentSep::Pipe))
+        || parts.iter().any(|(p, _)| {
+            words(p).iter().any(|w| {
+                matches!(
+                    base(w).as_str(),
+                    "readonly" | "declare" | "typeset" | "local" | "enable" | "builtin" | "command"
+                )
+            })
+        })
+    {
+        return out;
+    }
+    // Whether a part may set a variable whose name the line doesn't spell.
+    let sets_unspelled = |p: &str| {
+        let ws = words(p);
+        ws.iter().enumerate().any(|(i, w)| match base(w).as_str() {
+            "export" => ws[i + 1..].iter().any(|a| {
+                let name = a.split_once('=').map_or(a.as_str(), |(n, _)| n);
+                !(name.starts_with('-') && !a.contains('$'))
+                    && !(!name.is_empty()
+                        && !name.starts_with(|c: char| c.is_ascii_digit())
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            }),
+            "printf" => ws[i + 1..].iter().any(|a| a.starts_with("-v")),
+            "unset" => false,
+            b => super::normalize::FOLDER_OPAQUE.contains(&b),
+        })
+    };
+    let mut sure: Vec<String> = Vec::new();
+    let mut chain: Vec<String> = Vec::new();
+    for i in 1..parts.len() {
+        let (prev, prev_sep) = (&parts[i - 1].0, parts[i - 1].1);
+        let sep = parts[i].1;
+        match shell_unset_names(prev) {
+            Some(names) if matches!(prev_sep, SegmentSep::Start | SegmentSep::Semi) => {
+                sure.extend(names);
+            }
+            Some(names) if sep == SegmentSep::And => chain.extend(names),
+            Some(_) => {}
+            None if sets_unspelled(prev) => {
+                sure.clear();
+                chain.clear();
+            }
+            None => {
+                sure.retain(|n| !prev.contains(n.as_str()));
+                chain.retain(|n| !prev.contains(n.as_str()));
+            }
+        }
+        if sep == SegmentSep::Semi {
+            chain.clear();
+        }
+        out[i] = sure.iter().chain(&chain).cloned().collect();
+    }
+    out
+}
+
+/// The variables a plain `unset [-v] NAME…` part removes; `None` for anything else (`unset -f`,
+/// `unset -n`, a name that is not one, or another command).
+fn shell_unset_names(part: &str) -> Option<Vec<String>> {
+    let words = shlex::split(part)?;
+    let (first, rest) = words.split_first()?;
+    if first != "unset" {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut options = true;
+    for w in rest {
+        if options && w == "--" {
+            options = false;
+        } else if options && w == "-v" {
+        } else if !w.is_empty()
+            && !w.starts_with(|c: char| c.is_ascii_digit())
+            && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            options = false;
+            names.push(w.clone());
+        } else {
+            return None;
+        }
+    }
+    (!names.is_empty()).then_some(names)
+}
+
+/// What the command `stripped` inherits from a shell with `env`, when its `env -i` / `env -u`
+/// changes it; `None` when it inherits the shell's whole.
+fn command_inherited_env(stripped: &StrippedCommand, env: &InheritedEnv) -> Option<InheritedEnv> {
+    if !stripped.env_cleared && stripped.env_unset.is_empty() {
+        return None;
+    }
+    let base = if stripped.env_cleared {
+        InheritedEnv::empty_known()
+    } else {
+        env.clone()
+    };
+    Some(base.without(&stripped.env_unset))
+}
+
+/// `env -u NAME`: the command neither inherits `name` nor keeps the line's earlier `NAME=val`.
+fn env_unset_name(assignments: &mut Vec<(String, String)>, unset: &mut Vec<String>, name: &str) {
+    // As spelled: the shell's names are case-sensitive (`env -u git_dir` leaves `GIT_DIR`).
+    assignments.retain(|(k, _)| k != name);
+    unset.push(name.to_owned());
+}
+
 /// Wrapper-stripping result for a single shell command segment.
 struct StrippedCommand {
     argv: Vec<String>,
@@ -3928,6 +4103,10 @@ struct StrippedCommand {
     opaque_inner_script: Option<String>,
     extra_scripts: Vec<String>,
     env_assignments: Vec<(String, String)>,
+    /// `env -i` (`-`, `--ignore-environment`): the command inherits nothing from the shell.
+    env_cleared: bool,
+    /// `env -u NAME` (`--unset`): names the command does not inherit from the shell.
+    env_unset: Vec<String>,
     saw_nohup: bool,
     stripped_wrapper: bool,
     chdir_override: Option<String>,
@@ -3960,13 +4139,26 @@ fn npm_exec_offline_args(argv: &[String], at: usize) -> Option<usize> {
     None
 }
 
+/// A `NAME=value` word, or a `NAME+=value` one, which appends to the variable: its value is
+/// then unknown ([`super::normalize::UNREAD_VALUE`]), as the normalizer reads an append it
+/// can't work out. (It works out the ones it can; those never get here.)
 fn split_env_assignment(word: &str) -> Option<(&str, &str)> {
-    let (name, val) = word.split_once('=')?;
-    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        Some((name, val))
-    } else {
-        None
+    let (lhs, val) = word.split_once('=')?;
+    let (name, append) = match lhs.strip_suffix('+') {
+        Some(name) => (name, true),
+        None => (lhs, false),
+    };
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
     }
+    Some((
+        name,
+        if append {
+            super::normalize::UNREAD_VALUE
+        } else {
+            val
+        },
+    ))
 }
 
 fn is_env_assignment(word: &str) -> bool {
@@ -4279,6 +4471,8 @@ fn strip_wrappers_argv(
             opaque_inner_script: None,
             extra_scripts: Vec::new(),
             env_assignments: Vec::new(),
+            env_cleared: false,
+            env_unset: Vec::new(),
             saw_nohup: false,
             stripped_wrapper: false,
             chdir_override: None,
@@ -4296,6 +4490,8 @@ fn strip_wrappers_argv(
     let mut saw_nohup = false;
     let mut stripped_wrapper = false;
     let mut env_assignments: Vec<(String, String)> = Vec::new();
+    let mut env_cleared = false;
+    let mut env_unset: Vec<String> = Vec::new();
     let mut extra_scripts: Vec<String> = Vec::new();
     let mut wrapper_opaque = false;
     let mut chdir_override: Option<String> = None;
@@ -4452,8 +4648,50 @@ fn strip_wrappers_argv(
                     if flag.starts_with("-P") && flag.len() > 2 {
                         continue;
                     }
-                    if matches!(flag, "-u" | "--unset") && probe < argv.len() {
-                        probe += 1;
+                    // `env` unsets before it sets its own `NAME=val`: `-i` drops what the shell
+                    // and the line's earlier assignments gave, `-u NAME` that one name.
+                    if matches!(flag, "-" | "--ignore-environment") {
+                        env_assignments.clear();
+                        env_unset.clear();
+                        env_cleared = true;
+                        continue;
+                    }
+                    if let Some(name) = flag.strip_prefix("--unset=") {
+                        env_unset_name(&mut env_assignments, &mut env_unset, name);
+                        continue;
+                    }
+                    if flag == "--unset" {
+                        if let Some(name) = argv.get(probe) {
+                            env_unset_name(&mut env_assignments, &mut env_unset, name);
+                            probe += 1;
+                        }
+                        continue;
+                    }
+                    // A cluster of short options (`-i`, `-0v`, `-iu NAME`, `-uNAME`).
+                    if let Some(cluster) = flag.strip_prefix('-').filter(|c| !c.starts_with('-')) {
+                        for (at, c) in cluster.char_indices() {
+                            match c {
+                                'i' => {
+                                    env_assignments.clear();
+                                    env_unset.clear();
+                                    env_cleared = true;
+                                }
+                                '0' | 'v' => {}
+                                'u' => {
+                                    let rest = &cluster[at + 1..];
+                                    if !rest.is_empty() {
+                                        env_unset_name(&mut env_assignments, &mut env_unset, rest);
+                                    } else if let Some(name) = argv.get(probe) {
+                                        env_unset_name(&mut env_assignments, &mut env_unset, name);
+                                        probe += 1;
+                                    }
+                                    break;
+                                }
+                                // An option this reader does not take apart: what it leaves set
+                                // is unknown, so nothing more is removed.
+                                _ => break,
+                            }
+                        }
                     }
                 }
                 if saw_env_option {
@@ -4615,6 +4853,8 @@ fn strip_wrappers_argv(
         opaque_inner_script,
         extra_scripts,
         env_assignments,
+        env_cleared,
+        env_unset,
         saw_nohup,
         stripped_wrapper,
         chdir_override,
@@ -6278,6 +6518,7 @@ fn classify_bash(
         ctx.scratch_root.as_deref(),
         start_cwd,
         ctx.oldpwd.as_deref(),
+        &ctx.inherited_env,
     ) {
         super::normalize::Split::Unread(super::normalize::Why::Syntax(error)) => {
             return unreadable(
@@ -6319,6 +6560,11 @@ fn classify_bash(
     let joined = flat.as_ref().map(|f| f.joined());
     let mut whole_ctx = ctx.clone();
     whole_ctx.pipe_name_spelled |= super::normalize::spells_process_pipe(command);
+    // A `bash -c '…'` the normalizer flattened in place runs in a shell of its own: an `unset`
+    // there would look like this shell's.
+    whole_ctx.line_runs_in_one_shell = is_in_simple_subset(command)
+        && !split_shell_segments(command).1
+        && !flat.as_ref().is_some_and(|f| f.nested_shell);
     whole_ctx.sure_first_cd = flat
         .as_ref()
         .and_then(|f| f.sure_cd.as_deref())
@@ -6562,12 +6808,12 @@ fn classify_bash(
 
 /// The words of each command a shell request runs, as the part-by-part pass reads them
 /// (wrappers like `bash -c '…'` and `( … )` opened, redirects left out). `None` when the text
-/// cannot be split into parts.
-pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
+/// cannot be split into parts. `env` is the environment the agent's shell inherits.
+pub fn shell_part_argvs(command: &str, env: &InheritedEnv) -> Option<Vec<Vec<String>>> {
     if command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
     }
-    let flat = super::normalize::flatten(command, None, None)?;
+    let flat = super::normalize::flatten(command, None, None, env)?;
     Some(
         flat.parts
             .iter()
@@ -6590,12 +6836,13 @@ pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
 /// `/dev/null`: it is no file (the commands inside are parts of their own), and its `/dev/fd`
 /// spelling would read as a path through `/proc` on Linux, where `/dev/fd` is a link to
 /// `/proc/self/fd`. A line that spells the pipe's name itself keeps it, as it keeps
-/// `/dev/fd/63` or `/proc/self/fd/63` written out.
-pub fn shell_flat_text(command: &str) -> Option<String> {
+/// `/dev/fd/63` or `/proc/self/fd/63` written out. `env` is the environment the agent's shell
+/// inherits.
+pub fn shell_flat_text(command: &str, env: &InheritedEnv) -> Option<String> {
     if command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
     }
-    let joined = super::normalize::flatten(command, None, None)?.joined();
+    let joined = super::normalize::flatten(command, None, None, env)?.joined();
     Some(if super::normalize::spells_process_pipe(command) {
         joined
     } else {
@@ -6645,12 +6892,16 @@ pub fn shell_net_parts(command: &str, ctx: &MatchContext) -> Vec<crate::netscan:
         ctx.scratch_root.as_deref(),
         start,
         ctx.oldpwd.as_deref(),
+        &ctx.inherited_env,
     ) else {
         return Vec::new();
     };
     let matrix = super::shipped_matrix();
-    let rc =
-        crate::netscan::RcPaths::for_home(ctx.home_dir.as_deref(), ctx.xdg_config_home.as_deref());
+    let rc = crate::netscan::RcPaths::for_home(
+        ctx.home_dir.as_deref(),
+        ctx.xdg_config_home.as_deref(),
+        &ctx.inherited_env,
+    );
     flat.parts
         .iter()
         .filter_map(|p| {
@@ -6679,6 +6930,7 @@ pub fn shell_net_effects(command: &str, ctx: &MatchContext) -> Option<NetEffects
         ctx.scratch_root.as_deref(),
         start,
         ctx.oldpwd.as_deref(),
+        &ctx.inherited_env,
     )?;
     let matrix = super::shipped_matrix();
     let mut effects = NetEffects::default();
@@ -6940,12 +7192,17 @@ pub struct ShellPart {
 /// The commands a shell script runs, flattened as the matcher reads them before classifying
 /// (wrappers like `bash -c '…'` opened, loops and branches unrolled, heredoc bodies dropped).
 /// `cwd` is where the script starts. `None` when the text cannot be read part by part (it is
-/// then `unknown` to the matcher too).
-pub fn shell_parts(command: &str, cwd: Option<&Path>) -> Option<Vec<ShellPart>> {
+/// then `unknown` to the matcher too). `env` is the environment the agent's shell inherits.
+pub fn shell_parts(
+    command: &str,
+    cwd: Option<&Path>,
+    env: &InheritedEnv,
+) -> Option<Vec<ShellPart>> {
     if command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
     }
-    let super::normalize::Split::Parts(flat) = super::normalize::split(command, None, cwd) else {
+    let super::normalize::Split::Parts(flat) = super::normalize::split(command, None, cwd, env)
+    else {
         return None;
     };
     Some(
@@ -6985,12 +7242,16 @@ pub fn join_shell_parts<'a>(parts: impl IntoIterator<Item = (&'static str, &'a s
 /// #315's backslash check): the command with each heredoc that is only data taken out, so a
 /// body written to a file is never read as commands. A heredoc a program reads (`python3 -`,
 /// `bash`, `cat <<EOF | sh`) stays. `None` when the part-by-part pass does not read the
-/// command: the caller reads it as written, failing closed.
-pub fn shell_without_data_heredocs(command: &str) -> Option<super::DataHeredocs> {
+/// command: the caller reads it as written, failing closed. `env` is the environment the agent's
+/// shell inherits.
+pub fn shell_without_data_heredocs(
+    command: &str,
+    env: &InheritedEnv,
+) -> Option<super::DataHeredocs> {
     if command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
     }
-    super::normalize::without_data_heredocs(command)
+    super::normalize::without_data_heredocs(command, env)
 }
 
 /// The command as a plain list of simple commands (`;`, `&&`, `||`, `|`), as the part-by-part
@@ -7005,14 +7266,20 @@ pub fn shell_plain_list(command: &str) -> Option<Vec<super::PlainStage>> {
 /// Every commit or push a shell command makes, and the folder each runs in (`cd`, `git -C` and
 /// `env -C` followed from `cwd`), for the check that runs before a shell commit or push a
 /// person allowed. Wrappers (`bash -c '…'`, `eval`, `xargs`, `env -S`) are opened. `None` when
-/// the command can't be split into parts: the caller fails closed.
-pub fn shell_git_writes(command: &str, cwd: &Path) -> Option<Vec<ShellGitWrite>> {
+/// the command can't be split into parts: the caller fails closed. `env` is the environment the
+/// agent's shell inherits.
+pub fn shell_git_writes(
+    command: &str,
+    cwd: &Path,
+    env: &InheritedEnv,
+) -> Option<Vec<ShellGitWrite>> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut out = Vec::new();
         let mut other_work = false;
         collect_shell_git_writes(
             command,
             Some(cwd.to_path_buf()),
+            env,
             0,
             &mut other_work,
             &mut out,
@@ -7026,6 +7293,7 @@ pub fn shell_git_writes(command: &str, cwd: &Path) -> Option<Vec<ShellGitWrite>>
 fn collect_shell_git_writes(
     command: &str,
     cwd: Option<PathBuf>,
+    env: &InheritedEnv,
     depth: usize,
     other_work: &mut bool,
     out: &mut Vec<ShellGitWrite>,
@@ -7038,7 +7306,7 @@ fn collect_shell_git_writes(
         return None;
     }
     let matrix = super::shipped_matrix();
-    let flat = super::normalize::flatten(command, None, cwd.as_deref())?;
+    let flat = super::normalize::flatten(command, None, cwd.as_deref(), env)?;
     // A flattened cd can come from a conditional, subshell or nested shell. Only the same
     // literal cd in a simple, top-level list can set the directory for later commands.
     let literal_cds = flat
@@ -7053,7 +7321,9 @@ fn collect_shell_git_writes(
                     .iter()
                     .all(|stage| matches!(stage.sep, "" | ";" | "&&"))
         });
-    let mut here = cwd;
+    // A `GIT_…` variable the shell inherits may send every git command at another repository,
+    // index or config: no commit or push in the line is known to write here.
+    let mut here = cwd.filter(|_| !super::tracked::git_env_set(env));
     for (index, p) in flat.parts.iter().enumerate() {
         if let Some(dir) = literal_cd_target(&p.text) {
             let top_level = literal_cds.as_ref().is_some_and(|stages| {
@@ -7138,7 +7408,7 @@ fn collect_shell_git_writes(
             .iter()
             .chain(stripped.extra_scripts.iter())
         {
-            collect_shell_git_writes(inner, dir.clone(), depth + 1, other_work, out)?;
+            collect_shell_git_writes(inner, dir.clone(), env, depth + 1, other_work, out)?;
         }
         let Some(git_words) = git_argv(&stripped.argv) else {
             if (is_shell_binary(wrapper) || matches!(wrapper, "xargs" | "eval"))
@@ -7222,9 +7492,9 @@ fn runs_git_hooks(form_id: &str) -> bool {
 }
 
 /// Whether git here may run a hook: an executable hook in the repository's `hooks` folder, a
-/// `.husky` folder in the run, or config that sets `core.hooksPath` or includes other files
-/// (repository, global or system config, or `GIT_CONFIG_*` in the environment). Anything Tamma
-/// cannot read counts as a hook. No repository: git runs nothing.
+/// `.husky` folder in the run, or config that sets `core.hooksPath`, in a file it includes too
+/// (repository, global or system config), or `GIT_CONFIG_*` in the environment. Anything Tamma
+/// cannot read or follow counts as a hook. No repository: git runs nothing.
 fn git_hooks_present(ctx: &MatchContext) -> bool {
     // Offline the run's repository is unknown: anything Tamma cannot read counts as a hook.
     if super::host_disk::offline() {
@@ -7286,57 +7556,127 @@ fn git_hooks_present(ctx: &MatchContext) -> bool {
             }
         }
     }
+    let env = &ctx.inherited_env;
     if ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]
         .iter()
-        .any(|k| super::host_disk::var_os(k).is_some())
+        .any(|k| env.may_be_set(k))
     {
         return true;
     }
-    let env_path = |k: &str| {
-        super::host_disk::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
+    // Every file any value the shell may see points git at (`None`: the variable unset or
+    // empty). Nothing known: a hook may run.
+    let paths = |k: &str| -> Option<Vec<Option<PathBuf>>> {
+        Some(
+            env.candidates(k)?
+                .into_iter()
+                .map(|v| v.filter(|v| !v.is_empty()).map(PathBuf::from))
+                .collect(),
+        )
     };
-    let home = ctx.home_dir.clone().or_else(|| env_path("HOME"));
+    let homes = match &ctx.home_dir {
+        Some(h) => Some(vec![Some(h.clone())]),
+        None => paths("HOME"),
+    };
+    let (Some(globals), Some(xdgs), Some(homes), Some(no_system), Some(systems)) = (
+        paths("GIT_CONFIG_GLOBAL"),
+        paths("XDG_CONFIG_HOME"),
+        homes,
+        env.candidates("GIT_CONFIG_NOSYSTEM"),
+        paths("GIT_CONFIG_SYSTEM"),
+    ) else {
+        return true;
+    };
     let mut files = vec![
         repo.common_dir.join("config"),
         repo.common_dir.join("config.worktree"),
         repo.git_dir.join("config.worktree"),
     ];
-    match env_path("GIT_CONFIG_GLOBAL") {
-        Some(g) => files.push(g),
-        None => {
-            if let Some(h) = &home {
-                files.push(h.join(".gitconfig"));
-            }
-            match (env_path("XDG_CONFIG_HOME"), &home) {
-                (Some(x), _) => files.push(x.join("git/config")),
-                (None, Some(h)) => files.push(h.join(".config/git/config")),
-                (None, None) => {}
+    for global in &globals {
+        match global {
+            Some(g) => files.push(g.clone()),
+            None => {
+                for home in homes.iter().flatten() {
+                    files.push(home.join(".gitconfig"));
+                }
+                for xdg in &xdgs {
+                    match xdg {
+                        Some(x) => files.push(x.join("git/config")),
+                        None => files
+                            .extend(homes.iter().flatten().map(|h| h.join(".config/git/config"))),
+                    }
+                }
             }
         }
     }
-    if super::host_disk::var_os("GIT_CONFIG_NOSYSTEM").is_none() {
-        match env_path("GIT_CONFIG_SYSTEM") {
-            Some(s) => files.push(s),
-            None => files.extend(
-                [
-                    "/etc/gitconfig",
-                    "/usr/local/etc/gitconfig",
-                    "/opt/homebrew/etc/gitconfig",
-                ]
-                .map(PathBuf::from),
-            ),
+    // System config counts unless every value the shell may see sets `GIT_CONFIG_NOSYSTEM`.
+    if no_system.contains(&None) {
+        for system in &systems {
+            match system {
+                Some(s) => files.push(s.clone()),
+                None => files.extend(
+                    [
+                        "/etc/gitconfig",
+                        "/usr/local/etc/gitconfig",
+                        "/opt/homebrew/etc/gitconfig",
+                    ]
+                    .map(PathBuf::from),
+                ),
+            }
         }
     }
-    files.iter().any(|f| match super::host_disk::read(f) {
+    let walk_deadline = ctx
+        .eval_state
+        .lock()
+        .ok()
+        .map(|mut s| {
+            *s.walk_deadline
+                .get_or_insert_with(|| ctx.walk_deadline_from_now())
+        })
+        .unwrap_or_else(|| ctx.walk_deadline_from_now());
+    // `~/` in an include is the shell's home: each it may have is weighed.
+    files.iter().any(|f| {
+        homes
+            .iter()
+            .any(|h| git_config_may_set_hooks_path(f, &repo, ctx, h.as_deref(), walk_deadline))
+    })
+}
+
+/// Whether the config at `path`, or a file it includes, may set `core.hooksPath`. Includes are
+/// followed as git follows them ([`GitConfigIncludes`]), so an include that only adds other
+/// settings is not a hook. A config whose includes cannot be followed, or that includes a file
+/// the agent may write first ([`git_config_includes_writable`]), is judged by its own text, as
+/// before: any include counts.
+fn git_config_may_set_hooks_path(
+    path: &Path,
+    repo: &GitRepoInfo,
+    ctx: &MatchContext,
+    home: Option<&Path>,
+    walk_deadline: std::time::Instant,
+) -> bool {
+    let mut includes = GitConfigIncludes::for_repo(repo, ctx, walk_deadline);
+    includes.home = home;
+    let failed = parse_git_config_into(
+        path,
+        false,
+        false,
+        &mut BTreeMap::new(),
+        &mut Vec::new(),
+        &mut Vec::new(),
+        walk_deadline,
+        &mut includes,
+    );
+    let says_hooks = |f: &Path, or_include: bool| match super::host_disk::read(f) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(_) => !super::host_disk::is_dir(f),
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-            text.contains("hookspath") || text.contains("include")
+            text.contains("hookspath") || (or_include && text.contains("include"))
         }
-    })
+    };
+    if failed || git_config_includes_writable(&includes, ctx) {
+        return says_hooks(path, true);
+    }
+    includes.read.iter().any(|f| says_hooks(f, false))
 }
 
 /// Actions a shell part reaches the network with: package installs (which also run install
@@ -8647,7 +8987,7 @@ fn classify_bash_within(
         );
     }
 
-    let (segments, _saw_background_amp) = split_shell_segments(effective_cmd);
+    let (segments, saw_background_amp) = split_shell_segments(effective_cmd);
     if segments.len() > MAX_BASH_SEGMENTS {
         return oversize(matrix, resolver, "more than 256 commands");
     }
@@ -8773,9 +9113,22 @@ fn classify_bash_within(
         .iter()
         .all(|(_, sep)| matches!(sep, SegmentSep::Start | SegmentSep::And | SegmentSep::Pipe));
     let mut cd_count: usize = 0;
+    // `unset NAME` removes the name for the parts after it only where it surely ran in this
+    // shell: a line of plain commands (no group, subshell, loop, condition or background) run
+    // one after the other (`;`, `&&`).
+    let unset_before = if ctx.line_runs_in_one_shell
+        && in_simple_subset
+        && !saw_background_amp
+        && fn_defs.is_empty()
+    {
+        names_surely_unset_before(&prepared_segments)
+    } else {
+        vec![Vec::new(); prepared_segments.len()]
+    };
 
     for (seg_idx, (seg_clean, sep_before)) in prepared_segments.iter().enumerate() {
         let is_pipe_rhs = *sep_before == SegmentSep::Pipe;
+        current_ctx.inherited_env = ctx.inherited_env.without(&unset_before[seg_idx]);
         let mut s1_floor: Option<Classification> = None;
 
         // Track `cd` / `pushd` / `popd` (including env prefixes, `env cd`, `--`, `-`, `~-`,
@@ -9826,7 +10179,8 @@ fn is_s1_commit_or_verified_push_segment(
             active_cwds.iter().all(|cand_cwd| {
                 let mut probe = current_ctx.clone();
                 probe.cwd = cand_cwd.clone();
-                is_verified_configured_git_remote(remote, &probe)
+                let dirs = CommandGitDirs::of(None, &stripped.env_assignments, &probe);
+                is_run_repo_push_remote(remote, &probe, &dirs, &stripped.env_assignments)
             })
         }
         _ => false,
@@ -9882,11 +10236,19 @@ fn record_segment_side_effects<F: FnMut(Classification)>(
     // `declare`/`typeset`/`local`, or `printf -v`) taints the cwd/home model for all later
     // segments so `$PWD/...` or `~/...` deletes/writes escalate to 101 rather than staying at 85.
     let mut taint_var = |name: &str| {
-        if matches!(name, "PWD" | "OLDPWD" | "CDPATH") {
+        if ["PWD", "OLDPWD", "CDPATH"]
+            .iter()
+            .any(|n| super::inherited_env::same_name(name, n))
+        {
             current_ctx.pwd_tainted = true;
             current_ctx.cwd = Some(PathBuf::from("/__tamma_outside_unknown__"));
-        } else if name == "HOME" {
+        } else if super::inherited_env::same_name(name, "HOME") {
             current_ctx.home_tainted = true;
+        } else if ["GIT_DIR", "GIT_COMMON_DIR"]
+            .iter()
+            .any(|n| super::inherited_env::same_name(name, n))
+        {
+            current_ctx.git_dirs_tainted = true;
         }
     };
     for (k, _) in &stripped.env_assignments {
@@ -9978,6 +10340,12 @@ struct DirChangeResult {
     input_targets: Vec<String>,
 }
 
+/// Whether `cd` goes to `target` without looking in `$CDPATH`: `.`, `..` and folders that start
+/// with one (the normalizer's rule).
+fn cdpath_skips(target: &str) -> bool {
+    target == "." || target == ".." || target.starts_with("./") || target.starts_with("../")
+}
+
 /// Tracks `cd`, `pushd`, `popd`, `builtin cd`, `command cd`, `env cd`, `VAR=val cd`, `cd -- <dir>`,
 /// `cd -`, `cd ~-` across compound shell segments. Returns `Some(DirChangeResult)` if this segment
 /// was a directory-change statement.
@@ -9994,11 +10362,12 @@ fn try_apply_dir_change(
     }
     let mut i = 0usize;
     let mut stripped_envs: Vec<(String, String)> = Vec::new();
-    let mut cdpath_non_empty = false;
+    // A relative folder is looked up in an inherited `CDPATH` first: the `cd` may land outside.
+    let mut cdpath_non_empty = current_ctx.inherited_env.may_be_non_empty("CDPATH");
     while i < tokens.len() {
         if let Some((k, v)) = split_env_assignment(&tokens[i]) {
             if i + 1 < tokens.len() {
-                if k == "CDPATH" && !v.is_empty() {
+                if super::inherited_env::same_name(k, "CDPATH") && !v.is_empty() {
                     cdpath_non_empty = true;
                 }
                 stripped_envs.push((k.to_owned(), v.to_owned()));
@@ -10014,7 +10383,7 @@ fn try_apply_dir_change(
                     && (tokens[probe].starts_with('-') || is_env_assignment(&tokens[probe]))
                 {
                     if let Some((k, v)) = split_env_assignment(&tokens[probe]) {
-                        if k == "CDPATH" && !v.is_empty() {
+                        if super::inherited_env::same_name(k, "CDPATH") && !v.is_empty() {
                             cdpath_non_empty = true;
                         }
                         env_pairs.push((k.to_owned(), v.to_owned()));
@@ -10151,7 +10520,7 @@ fn try_apply_dir_change(
         || target == "~+"
         || target.starts_with("~-/")
         || target.starts_with('+')
-        || ((cdpath_non_empty || current_ctx.pwd_tainted)
+        || (((cdpath_non_empty && !cdpath_skips(target)) || current_ctx.pwd_tainted)
             && !target.starts_with('/')
             && !target.starts_with('~'))
     {
@@ -10425,6 +10794,12 @@ struct PeeledGit {
     git_dir_outside: bool,
     explicit_dir_outside: bool,
     explicit_dir_in_read_root: bool,
+    /// The git dir `--git-dir` names, placed, when it is not outside (the last one given).
+    git_dir: Option<PathBuf>,
+    /// The folder git looks for the repo from: where `-C` leads, else where the command runs
+    /// (the run root when the context names no folder). A work tree (`cwd_override`) doesn't
+    /// move it.
+    discovery_dir: Option<PathBuf>,
     no_optional_locks: bool,
     inline_scripts: Vec<String>,
     dangerous_config: bool,
@@ -10556,10 +10931,18 @@ fn inspect_git_config_override(
 /// config overrides so `-c` can never hide code execution.
 fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
     let mut out = vec!["git".to_owned()];
-    let mut cwd_override: Option<PathBuf> = None;
     let mut git_dir_outside = false;
     let mut explicit_dir_outside = false;
     let mut explicit_dir_in_read_root = false;
+    let mut git_dir: Option<PathBuf> = None;
+    // `--git-dir` as written (the last one wins). git places it from the folder it is in after
+    // every `-C`, so it is placed once the options are read.
+    let mut git_dir_raw: Option<&str> = None;
+    // The folder the `-C` options lead to (`--work-tree` doesn't move git).
+    let mut chdir: Option<PathBuf> = None;
+    // `--work-tree` as written, each one: git places it from the folder it is in after every
+    // `-C`, like `--git-dir`.
+    let mut work_trees_raw: Vec<&str> = Vec::new();
     let mut no_optional_locks = false;
     let mut inline_scripts = Vec::new();
     let mut worktree_overrides = Vec::new();
@@ -10569,9 +10952,12 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
 
     let check_dir_outside =
         |dir: &str, base_cwd: Option<&Path>, ctx: &MatchContext| -> (PathBuf, bool) {
-            let mut outside = false;
+            let resolved = resolve_logical_paths_ctx(dir, base_cwd, ctx);
+            // Nothing resolved (the path budget ran out): the folder is unknown, so outside,
+            // as `check_chdir` reads it.
+            let mut outside = resolved.is_empty();
             let mut chosen = PathBuf::from("/__tamma_outside_unknown__");
-            for r in resolve_logical_paths_ctx(dir, base_cwd, ctx) {
+            for r in resolved {
                 let sc = infer_path_scope(&r, ctx);
                 if r.unplaceable || matches!(sc, Some("outside") | Some("project")) {
                     outside = true;
@@ -10684,17 +11070,9 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
         if arg == "--git-dir" {
             // H12: `--git-dir` redirects git to an agent-controlled repo/config (same as `GIT_DIR` -> 90).
             dangerous_config = true;
-            if let Some(dir) = argv.get(i + 1) {
-                let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
-                let (_, is_out) = check_dir_outside(dir, cwd, ctx);
-                if is_out {
-                    git_dir_outside = true;
-                    explicit_dir_outside = true;
-                } else {
-                    hook_config = true;
-                }
-            } else {
-                hook_config = true;
+            match argv.get(i + 1) {
+                Some(dir) => git_dir_raw = Some(dir),
+                None => hook_config = true,
             }
             i += 2;
             continue;
@@ -10702,14 +11080,7 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
         if let Some(dir) = arg.strip_prefix("--git-dir=") {
             // H12: `--git-dir=` redirects git to an agent-controlled repo/config -> 90.
             dangerous_config = true;
-            let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
-            let (_, is_out) = check_dir_outside(dir, cwd, ctx);
-            if is_out {
-                git_dir_outside = true;
-                explicit_dir_outside = true;
-            } else {
-                hook_config = true;
-            }
+            git_dir_raw = Some(dir);
             i += 1;
             continue;
         }
@@ -10720,17 +11091,9 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
             if arg == "--work-tree" {
                 // H12: `--work-tree` overrides the repository working tree -> 90 (or 101 if outside + mutating).
                 dangerous_config = true;
-                if let Some(dir) = argv.get(i + 1) {
-                    let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
-                    let (p, is_out) = check_dir_outside(dir, cwd, ctx);
-                    cwd_override = Some(p);
-                    if is_out {
-                        explicit_dir_outside = true;
-                    } else {
-                        hook_config = true;
-                    }
-                } else {
-                    hook_config = true;
+                match argv.get(i + 1) {
+                    Some(dir) => work_trees_raw.push(dir),
+                    None => hook_config = true,
                 }
             } else if matches!(arg, "--namespace" | "--attr-source" | "--super-prefix") {
                 dangerous_config = true;
@@ -10740,12 +11103,12 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
         }
         if arg == "-C" {
             if let Some(dir) = argv.get(i + 1) {
-                let cwd = cwd_override
+                let cwd = chdir
                     .as_deref()
                     .or(ctx.cwd.as_deref())
                     .or(ctx.run_root.as_deref());
                 let (p, scope) = check_chdir(dir, cwd, ctx);
-                cwd_override = Some(p);
+                chdir = Some(p);
                 match scope {
                     GitChdirScope::Run => {}
                     GitChdirScope::ReadRoot => explicit_dir_in_read_root = true,
@@ -10760,14 +11123,7 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
         if let Some(dir) = arg.strip_prefix("--work-tree=") {
             // H12: `--work-tree=` overrides the repository working tree -> 90 (or 101 if outside + mutating).
             dangerous_config = true;
-            let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
-            let (p, is_out) = check_dir_outside(dir, cwd, ctx);
-            cwd_override = Some(p);
-            if is_out {
-                explicit_dir_outside = true;
-            } else {
-                hook_config = true;
-            }
+            work_trees_raw.push(dir);
             i += 1;
             continue;
         }
@@ -10808,6 +11164,31 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
         // Unknown git global option: stop peeling so it isn't silently discarded.
         break;
     }
+    // The folder the command's paths are read from: where `-C` leads, then the work tree.
+    let mut cwd_override = chdir.clone();
+    let git_cwd = chdir
+        .as_deref()
+        .or(ctx.cwd.as_deref())
+        .or(ctx.run_root.as_deref());
+    if let Some(dir) = git_dir_raw {
+        let (p, is_out) = check_dir_outside(dir, git_cwd, ctx);
+        if is_out {
+            git_dir_outside = true;
+            explicit_dir_outside = true;
+        } else {
+            hook_config = true;
+            git_dir = Some(p);
+        }
+    }
+    for dir in work_trees_raw {
+        let (p, is_out) = check_dir_outside(dir, git_cwd, ctx);
+        cwd_override = Some(p);
+        if is_out {
+            explicit_dir_outside = true;
+        } else {
+            hook_config = true;
+        }
+    }
     for wt in &worktree_overrides {
         let cwd = cwd_override
             .as_deref()
@@ -10837,10 +11218,14 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
     }
     PeeledGit {
         argv: out,
+        discovery_dir: chdir
+            .or_else(|| ctx.cwd.clone())
+            .or_else(|| ctx.run_root.clone()),
         cwd_override,
         git_dir_outside,
         explicit_dir_outside,
         explicit_dir_in_read_root,
+        git_dir,
         no_optional_locks,
         inline_scripts,
         dangerous_config,
@@ -12580,8 +12965,7 @@ fn walk_single_root_for_sensitive_files(
         for entry in entries.flatten() {
             local_entries += 1;
             let over_count = prior_entries.saturating_add(local_entries) > entry_cap;
-            let timed_out =
-                (local_entries & 255) == 0 && std::time::Instant::now() >= walk_deadline;
+            let timed_out = (local_entries & 63) == 0 && std::time::Instant::now() >= walk_deadline;
             if over_count || timed_out {
                 outcome = TreeWalkOutcome::OverBudget;
                 break 'bfs;
@@ -12993,7 +13377,7 @@ fn walk_recursive_search_targets(
     let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
     let home_norm = ctx.home_dir.as_deref().map(normalize_path);
     let rg_inspects_hidden = cmd0 != "rg"
-        || super::host_disk::var_os("RIPGREP_CONFIG_PATH").is_some_and(|v| !v.is_empty())
+        || ctx.inherited_env.may_be_non_empty("RIPGREP_CONFIG_PATH")
         || argv
             .iter()
             .skip(1)
@@ -13028,7 +13412,6 @@ fn walk_recursive_search_targets(
                             || short_flag_contains(a, 'g')))
             });
     let skip_dotfiles = cmd0 == "rg" && !rg_inspects_hidden;
-    let mut saw_over_budget = false;
     let mut saw_search_sensitive = false;
     let mut seen_roots: BTreeSet<PathBuf> = BTreeSet::new();
 
@@ -13114,17 +13497,17 @@ fn walk_recursive_search_targets(
                     }
                 }
                 TreeWalkOutcome::OverBudget => {
-                    if in_rr {
-                        return Some(unknown_classification(1));
-                    }
-                    saw_over_budget = true;
+                    // An incomplete sensitive-file walk could have missed a secret file (e.g.
+                    // `.env` in an archive or recursive search target); fail closed at
+                    // ALWAYS_HUMAN (101), never downgrade to a lower fallback level (85/90).
+                    return Some(unknown_classification(1));
                 }
                 TreeWalkOutcome::Clean => {}
             }
         }
     }
 
-    if saw_search_sensitive || saw_over_budget {
+    if saw_search_sensitive {
         return Some(bash_fallback(matrix, ctx, resolver, elevated, true, 0, 1));
     }
     None
@@ -14213,6 +14596,8 @@ struct MatcherFormHost<'a> {
     is_pipe_rhs: bool,
     has_redirections: bool,
     is_push: bool,
+    /// The repo and folder the command's line gives git ([`CommandGitDirs::of`]).
+    git_dirs: CommandGitDirs,
 }
 
 impl MatcherFormHost<'_> {
@@ -14398,39 +14783,13 @@ impl FormValidationHost for MatcherFormHost<'_> {
             }
             ArgKind::BranchName => super::command_map::is_branch_name(value),
             ArgKind::CheckoutTarget => super::command_map::is_checkout_target(value),
-            ArgKind::RemoteName => {
-                if !is_plain_git_remote_name(value) {
-                    return false;
-                }
-                // Offline the run's remotes and folders are unknown: a name may be a local path.
-                if super::host_disk::offline() {
-                    return false;
-                }
-                let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
-                    return true;
-                };
-                if !super::host_disk::exists(run_root) {
-                    return true;
-                }
-                let cwd = self.eff_ctx.cwd.as_deref().unwrap_or(run_root);
-                if cwd_has_local_repo_path(cwd, value, self.eff_ctx) {
-                    return false;
-                }
-                let Some(repo) = resolve_git_repo_for_dir(run_root, self.eff_ctx) else {
-                    return false;
-                };
-                let cfg = load_repo_git_config_remotes(&repo, self.eff_ctx);
-                if !cfg.remotes.contains_key(value) {
-                    return false;
-                }
-                evaluate_configured_remote_url_risk(
-                    &repo,
-                    Some(value),
-                    self.is_push,
-                    self.cmd_env,
-                    self.eff_ctx,
-                ) == RemoteUrlRisk::SafeNetwork
-            }
+            ArgKind::RemoteName => is_verified_configured_git_remote_for(
+                value,
+                self.is_push,
+                &git_cwd_ctx(self.eff_ctx, &self.git_dirs),
+                &self.git_dirs,
+                self.cmd_env,
+            ),
             ArgKind::StashRef => {
                 value == "stash"
                     || (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
@@ -14508,7 +14867,9 @@ impl FormValidationHost for MatcherFormHost<'_> {
             ArgKind::InlineData => !value.starts_with('@'),
             ArgKind::CurlWriteOut => super::local_hosts::curl_write_out_is_safe(value),
             ArgKind::CurlUrlencodeData => super::local_hosts::curl_urlencode_data_is_safe(value),
-            ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
+            ArgKind::LocalVarName => {
+                super::normalize::assignment_is_local(value, &self.eff_ctx.inherited_env)
+            }
             ArgKind::InertEnvAssignment => super::command_map::inert_env_assignment(value),
             ArgKind::TestOperand => !value.starts_with('-'),
         }
@@ -14585,12 +14946,12 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 .is_none()
             }
             FormGuard::RejectRecursiveSecretWalkRgDotfiles => {
-                if self
-                    .cmd_env
-                    .iter()
-                    .any(|(k, v)| k == "RIPGREP_CONFIG_PATH" && !v.is_empty())
-                    || super::host_disk::var_os("RIPGREP_CONFIG_PATH")
-                        .is_some_and(|v| !v.is_empty())
+                if self.cmd_env.iter().any(|(k, v)| {
+                    super::inherited_env::same_name(k, "RIPGREP_CONFIG_PATH") && !v.is_empty()
+                }) || self
+                    .eff_ctx
+                    .inherited_env
+                    .may_be_non_empty("RIPGREP_CONFIG_PATH")
                 {
                     return false;
                 }
@@ -14896,6 +15257,14 @@ fn classify_bash_segment_inner(
         *unknown = Unknown::Nothing;
     }
 
+    // `env -i` / `env -u NAME`: the command inherits nothing, or not those names, from the shell.
+    let env_cleared_ctx_owned = command_inherited_env(&stripped, &ctx.inherited_env).map(|env| {
+        let mut c = ctx.clone();
+        c.inherited_env = env;
+        c
+    });
+    let ctx = env_cleared_ctx_owned.as_ref().unwrap_or(ctx);
+
     // Apply `env -C DIR` / `env --chdir DIR` override before git global option peeling and all
     // path resolution so `env -C ~ rm -rf Documents` / `env -C ~ sed -i 1d .zshrc` resolve in DIR.
     let env_chdir_ctx_owned = stripped.chdir_override.as_deref().map(|dir| {
@@ -14954,6 +15323,7 @@ fn classify_bash_segment_inner(
             && super::local_hosts::curlrc_has_dangerous_directives(
                 eff_ctx.home_dir.as_deref(),
                 eff_ctx.xdg_config_home.as_deref(),
+                &eff_ctx.inherited_env,
             )
         {
             ha.unclassifiable = true;
@@ -14963,6 +15333,7 @@ fn classify_bash_segment_inner(
             && super::local_hosts::wgetrc_has_dangerous_directives(
                 eff_ctx.home_dir.as_deref(),
                 eff_ctx.xdg_config_home.as_deref(),
+                &eff_ctx.inherited_env,
             )
         {
             ha.unclassifiable = true;
@@ -15107,7 +15478,19 @@ fn classify_bash_segment_inner(
             }
         }
     }
-    infer_bash_facts(cmd0, argv, eff_ctx, &mut facts);
+    let fact_dirs = if cmd0 == "git" {
+        CommandGitDirs::of(peeled_git.as_ref(), &stripped.env_assignments, eff_ctx)
+    } else {
+        CommandGitDirs::default()
+    };
+    infer_bash_facts(
+        cmd0,
+        argv,
+        eff_ctx,
+        &fact_dirs,
+        &stripped.env_assignments,
+        &mut facts,
+    );
     // A signal sent inside a sandbox that confines signals reaches only this command's own
     // processes ([`signals_confined`]).
     if matches!(cmd0, "kill" | "pkill")
@@ -15174,14 +15557,14 @@ fn classify_bash_segment_inner(
                 .skip(2)
                 .take_while(|a| a.as_str() != "--")
                 .any(|a| a == "--all");
-        // Offline the run's configured remotes are unknown: any may lead outside the project.
-        if super::host_disk::offline() {
+        let dirs = CommandGitDirs::of(peeled_git.as_ref(), &stripped.env_assignments, eff_ctx);
+        if git_remotes_unknown(&dirs, eff_ctx) {
             git_remote_disqualified = true;
             git_remote_outside_project = true;
         }
         if let Some(run_root) = eff_ctx.run_root.as_deref() {
             if super::host_disk::exists(run_root) {
-                if let Some(repo) = resolve_git_repo_for_dir(run_root, eff_ctx) {
+                if let Some(repo) = git_repo_for_remote_floor(eff_ctx, run_root, &dirs) {
                     let mut worst_risk = RemoteUrlRisk::SafeNetwork;
                     if remotes.is_empty() || has_all_flag {
                         worst_risk = evaluate_configured_remote_url_risk(
@@ -15276,6 +15659,7 @@ fn classify_bash_segment_inner(
             let rc = crate::netscan::RcPaths::for_home(
                 eff_ctx.home_dir.as_deref(),
                 eff_ctx.xdg_config_home.as_deref(),
+                &eff_ctx.inherited_env,
             );
             crate::netscan::scan(argv, &eff_ctx.net, &rc)
         })
@@ -15372,6 +15756,11 @@ fn classify_bash_segment_inner(
             is_pipe_rhs,
             has_redirections,
             is_push: cmd0 == "git" && argv.get(1).map(String::as_str) == Some("push"),
+            git_dirs: if cmd0 == "git" {
+                CommandGitDirs::of(peeled_git.as_ref(), &stripped.env_assignments, eff_ctx)
+            } else {
+                CommandGitDirs::default()
+            },
         };
         match map.match_segment(cmd0, argv, &host) {
             SegmentMapOutcome::Matched(hit) => {
@@ -15587,13 +15976,35 @@ fn classify_bash_segment_inner(
         }
     }
 
-    // Raise-only remote URL / local-path checks for `git push` (outside project -> 101).
+    // Raise-only remote URL / local-path checks for `git push` (outside project -> 101). They
+    // are applied after the rules below, so a push's own action at the same level (a raw push,
+    // a forced push, a remote branch deletion) keeps its name.
+    let mut push_raises: Vec<Classification> = Vec::new();
     if cmd0 == "git" && argv.get(1).map(String::as_str) == Some("push") {
         let push = parse_git_push_args(argv);
-        // Offline the run's configured remotes are unknown: the push may write outside.
-        if super::host_disk::offline() {
+        // `git.push.shell` is 101 as shipped, but an account may lower it. A push whose remote
+        // leads outside the project, or whose remotes can't be known, stays a write outside
+        // whatever the push is set to: an override loosens the push, never below
+        // `fs.write.outside`'s own level.
+        // (A raw push is 101 as shipped, and a tie keeps `git.push.shell`: `push_raises`.)
+        let dirs = CommandGitDirs::of(peeled_git.as_ref(), &stripped.env_assignments, eff_ctx);
+        let outside = git_remotes_unknown(&dirs, eff_ctx)
+            || eff_ctx
+                .run_root
+                .as_deref()
+                .and_then(|run_root| git_repo_for_remote_floor(eff_ctx, run_root, &dirs))
+                .is_some_and(|repo| {
+                    evaluate_configured_remote_url_risk(
+                        &repo,
+                        push.remote,
+                        true,
+                        &stripped.env_assignments,
+                        eff_ctx,
+                    ) == RemoteUrlRisk::OutsideProject
+                });
+        if outside {
             if let Some(act) = matrix.action_by_id("fs.write.outside") {
-                consider(build_classification(
+                push_raises.push(build_classification(
                     matrix,
                     act,
                     resolver,
@@ -15605,35 +16016,17 @@ fn classify_bash_segment_inner(
                 ));
             }
         }
-        if let Some(run_root) = eff_ctx.run_root.as_deref() {
-            if super::host_disk::exists(run_root) {
-                if let Some(repo) = resolve_git_repo_for_dir(run_root, eff_ctx) {
-                    if evaluate_configured_remote_url_risk(
-                        &repo,
-                        push.remote,
-                        true,
-                        &stripped.env_assignments,
-                        eff_ctx,
-                    ) == RemoteUrlRisk::OutsideProject
-                    {
-                        if let Some(act) = matrix.action_by_id("fs.write.outside") {
-                            consider(build_classification(
-                                matrix,
-                                act,
-                                resolver,
-                                MatchedBy::Rule,
-                                0,
-                                1,
-                                stripped.elevated,
-                                stripped.opaque,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
+        // A remote that is no configured name is a path, read from where git runs (after `-C`;
+        // a work tree doesn't move it).
+        let git_ctx = git_cwd_ctx(eff_ctx, &dirs);
         for remote in [push.remote, push.repo_opt].into_iter().flatten() {
-            let treat_as_local = !is_verified_configured_git_remote(remote, eff_ctx);
+            let treat_as_local = !is_verified_configured_git_remote_for(
+                remote,
+                true,
+                &git_ctx,
+                &dirs,
+                &stripped.env_assignments,
+            );
             if treat_as_local {
                 let local_candidate = git_remote_as_local_path(remote).or_else(|| {
                     if !remote.contains("://") && !remote.contains(':') {
@@ -15643,13 +16036,13 @@ fn classify_bash_segment_inner(
                     }
                 });
                 if let Some(local_path) = local_candidate {
-                    let mut wcls = classify_edit(matrix, eff_ctx, local_path, resolver);
+                    let mut wcls = classify_edit(matrix, &git_ctx, local_path, resolver);
                     if stripped.elevated {
                         wcls.elevated = true;
                         wcls.traits.insert(ActionTrait::Elevated);
                     }
                     if wcls.level >= 85 {
-                        consider(wcls);
+                        push_raises.push(wcls);
                     }
                 }
             }
@@ -15678,8 +16071,16 @@ fn classify_bash_segment_inner(
             }
         }
         let sub = argv[1].as_str();
+        let dirs = CommandGitDirs::of(peeled_git.as_ref(), &stripped.env_assignments, eff_ctx);
+        let git_ctx = git_cwd_ctx(eff_ctx, &dirs);
         for remote in extract_git_remote_operands(sub, argv) {
-            if !is_verified_configured_git_remote_for(remote, false, eff_ctx) {
+            if !is_verified_configured_git_remote_for(
+                remote,
+                false,
+                &git_ctx,
+                &dirs,
+                &stripped.env_assignments,
+            ) {
                 let local_candidate = git_remote_as_local_path(remote).or_else(|| {
                     if !remote.contains("://") && !remote.contains(':') {
                         Some(remote)
@@ -15688,7 +16089,7 @@ fn classify_bash_segment_inner(
                     }
                 });
                 if let Some(local_path) = local_candidate {
-                    let mut wcls = classify_edit(matrix, eff_ctx, local_path, resolver);
+                    let mut wcls = classify_edit(matrix, &git_ctx, local_path, resolver);
                     if stripped.elevated {
                         wcls.elevated = true;
                         wcls.traits.insert(ActionTrait::Elevated);
@@ -17016,6 +17417,9 @@ fn classify_bash_segment_inner(
             stripped.opaque,
         ));
     }
+    for raise in push_raises {
+        consider(raise);
+    }
 
     // Add credential and caller-info rules to the destination and method checks above.
     // Keep the action for a file rule at the same level, except for a network refusal.
@@ -17198,11 +17602,13 @@ fn npm_env_value_off(v: &str) -> bool {
     matches!(v, "" | "false" | "0" | "null")
 }
 
-/// Whether an environment assignment makes npm install for the whole computer.
+/// Whether an environment assignment makes npm install for the whole computer. A location
+/// Tamma can't read (`npm_config_location="$LOC"`, or an append, which reads as
+/// [`super::normalize::UNREAD_VALUE`]) may be `global`, as such a `npm_config_global` may be on.
 fn npm_env_global(key: &str, value: &str) -> bool {
     match key.to_ascii_lowercase().as_str() {
         "npm_config_global" => !npm_env_value_off(value),
-        "npm_config_location" => value.eq_ignore_ascii_case("global"),
+        "npm_config_location" => value.eq_ignore_ascii_case("global") || value.contains('$'),
         _ => false,
     }
 }
@@ -17263,10 +17669,264 @@ fn refspec_targets_tamma_run_branch(refspec: &str) -> bool {
 }
 
 /// Resolved git repository metadata (without spawning any external `git` subprocess).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct GitRepoInfo {
     git_dir: PathBuf,
     common_dir: PathBuf,
+    /// The git dir as `--git-dir` or `GIT_DIR` wrote it (placed), when that differs from
+    /// `git_dir`: `includeIf "gitdir:"` matches it too.
+    written_git_dir: Option<PathBuf>,
+}
+
+/// The repository a git command uses, in git's order: the git dir it names (`--git-dir` or
+/// `GIT_DIR`), else the one around its folder, with `GIT_COMMON_DIR` applied (after `cd`, `git -C` or
+/// `env -C`). `None` when there is none, an unknown folder (`cd "$X"`) included. The fetch
+/// check, which only raises a score, falls back to the run's repo then; checks that lower one
+/// don't.
+fn git_repo_for_command(
+    ctx: &MatchContext,
+    run_root: &Path,
+    dirs: &CommandGitDirs,
+) -> Option<GitRepoInfo> {
+    let repo = match &dirs.git_dir {
+        Some(gd) => git_repo_at_git_dir(gd, ctx),
+        None => resolve_git_repo_for_dir(
+            dirs.discovery_dir
+                .as_deref()
+                .or(ctx.cwd.as_deref())
+                .unwrap_or(run_root),
+            ctx,
+        ),
+    }?;
+    Some(dirs.apply(repo, ctx))
+}
+
+/// Whether the remotes a git network command reads can't be known, so the remote check fails
+/// closed: offline, or with no run folder on disk (the run's configured remotes are not read),
+/// after an earlier part set `GIT_DIR` or `GIT_COMMON_DIR`, or when the line names a git dir
+/// or common dir Tamma can't open ([`CommandGitDirs::unusable`]).
+fn git_remotes_unknown(dirs: &CommandGitDirs, ctx: &MatchContext) -> bool {
+    super::host_disk::offline()
+        || !ctx
+            .run_root
+            .as_deref()
+            .is_some_and(super::host_disk::exists)
+        || ctx.git_dirs_tainted
+        || dirs.unusable
+}
+
+/// `ctx` with its folder set to where git runs ([`CommandGitDirs::discovery_dir`]): a remote that
+/// is a path is read from there, not from the work tree.
+fn git_cwd_ctx<'a>(
+    ctx: &'a MatchContext,
+    dirs: &CommandGitDirs,
+) -> std::borrow::Cow<'a, MatchContext> {
+    match &dirs.discovery_dir {
+        Some(d) if ctx.cwd.as_ref() != Some(d) => {
+            let mut c = ctx.clone();
+            c.cwd = Some(d.clone());
+            std::borrow::Cow::Owned(c)
+        }
+        _ => std::borrow::Cow::Borrowed(ctx),
+    }
+}
+
+/// The repo whose remotes a check that only raises reads: the command's
+/// ([`git_repo_for_command`]), else the run's. With no repo of its own (`GIT_DIR` from a sourced
+/// file Tamma can't read) git may still use the run's.
+fn git_repo_for_remote_floor(
+    ctx: &MatchContext,
+    run_root: &Path,
+    dirs: &CommandGitDirs,
+) -> Option<GitRepoInfo> {
+    git_repo_for_command(ctx, run_root, dirs)
+        .or_else(|| resolve_git_repo_for_dir(run_root, ctx).map(|r| dirs.apply(r, ctx)))
+}
+
+/// What a command's line says about the repo git uses: the git dir it names (`--git-dir`, which
+/// git turns into `GIT_DIR`, so it wins; else `GIT_DIR`), and `GIT_COMMON_DIR`, which moves
+/// the common dir (and so the repo `config`) whichever way git found the git dir. Both are
+/// read from the line or the environment and placed from the folder git runs in (after `-C`;
+/// a work tree doesn't move it), where git looks for the repo when none is named. A value that
+/// can't be placed is left out: the outside check already raises it.
+#[derive(Default)]
+struct CommandGitDirs {
+    git_dir: Option<PathBuf>,
+    common_dir: Option<PathBuf>,
+    /// Where git looks for the repo: [`PeeledGit::discovery_dir`]; else the command's folder.
+    discovery_dir: Option<PathBuf>,
+    /// The line names a git dir or common dir Tamma can't open: a `--git-dir` outside the
+    /// project, a `GIT_DIR`/`GIT_COMMON_DIR` it can't place (`$X`) or can't tell (the shell's
+    /// environment is unknown, or may hold more than one value), or a file git refuses as a
+    /// gitfile ([`named_gitfile_target`]). The repo, and so the remotes, git would read can't be
+    /// known: falling back to the folder's own repo would read another one.
+    unusable: bool,
+}
+
+impl CommandGitDirs {
+    fn of(peeled: Option<&PeeledGit>, cmd_env: &[(String, String)], ctx: &MatchContext) -> Self {
+        let discovery_dir = peeled.and_then(|pg| pg.discovery_dir.clone());
+        let base = discovery_dir
+            .as_deref()
+            .or(ctx.cwd.as_deref())
+            .or(ctx.run_root.as_deref());
+        // The folder `key` names (`None`: unset or empty) and whether that can be told. It can't
+        // when nothing is known of the shell's environment, when the shell may see more than one
+        // value, or for a value Tamma can't resolve (`GIT_DIR=$X`).
+        let named = |key: &str| -> (Option<PathBuf>, bool) {
+            let Some(values) = env_override_values(cmd_env, key, &ctx.inherited_env) else {
+                return (None, false);
+            };
+            let mut values: Vec<_> = values
+                .into_iter()
+                .map(|v| v.filter(|v| !v.is_empty()))
+                .collect();
+            values.dedup();
+            match values.as_slice() {
+                [None] => (None, true),
+                [Some(raw)] => {
+                    let rp = resolve_logical_path_for_ctx(raw, base, ctx);
+                    if rp.unplaceable {
+                        (None, false)
+                    } else {
+                        (Some(rp.path), true)
+                    }
+                }
+                _ => (None, false),
+            }
+        };
+        // `--git-dir` outside the project is dropped from `git_dir`; git still uses it.
+        let flag_outside = peeled.is_some_and(|pg| pg.git_dir_outside);
+        let (git_dir, git_dir_told) = match peeled.and_then(|pg| pg.git_dir.clone()) {
+            Some(flag) => (Some(flag), true),
+            None => named("GIT_DIR"),
+        };
+        let (common_dir, common_dir_told) = named("GIT_COMMON_DIR");
+        let unusable = flag_outside
+            || !git_dir_told
+            || !common_dir_told
+            || git_dir.as_deref().is_some_and(|gd| {
+                super::host_disk::is_file(gd) && named_gitfile_target(gd, ctx).is_none()
+            });
+        Self {
+            git_dir,
+            common_dir,
+            discovery_dir,
+            unusable,
+        }
+    }
+
+    /// `repo` with `GIT_COMMON_DIR` applied.
+    fn apply(&self, mut repo: GitRepoInfo, ctx: &MatchContext) -> GitRepoInfo {
+        if let Some(c) = &self.common_dir {
+            repo.common_dir = ctx
+                .cached_canonicalize(c)
+                .unwrap_or_else(|| normalize_path(c));
+        }
+        repo
+    }
+}
+
+/// The repository whose git dir is `gd`, as git opens it for `GIT_DIR`: a folder, or a gitfile
+/// (`gitdir: <path>`) naming one. Its common dir is the one its `commondir` file names (a linked
+/// worktree), else itself. `None` when it is neither.
+fn git_repo_at_git_dir(gd: &Path, ctx: &MatchContext) -> Option<GitRepoInfo> {
+    let (git_dir, written_git_dir) = if super::host_disk::is_dir(gd) {
+        let written = normalize_path(gd);
+        let git_dir = ctx
+            .cached_canonicalize(gd)
+            .unwrap_or_else(|| written.clone());
+        let written = (written != git_dir).then_some(written);
+        (git_dir, written)
+    } else {
+        // git matches `includeIf "gitdir:"` against the folder a gitfile names, resolved.
+        (named_gitfile_target(gd, ctx)?, None)
+    };
+    Some(GitRepoInfo {
+        common_dir: git_common_dir_of(&git_dir, ctx),
+        git_dir,
+        written_git_dir,
+    })
+}
+
+/// The most of a gitfile read: a conservative cap, well under git's own limit (1 MiB,
+/// `READ_GITFILE_ERR_TOO_LARGE` in setup.c). A larger file fails closed.
+const MAX_GITFILE_BYTES: u64 = 4096;
+
+/// The git dir a gitfile named by `--git-dir` or `GIT_DIR` leads to. It fails closed wherever
+/// git refuses the file (`read_gitfile_gently`): it must start `gitdir: ` and the rest be one
+/// path (trailing line ends dropped) naming a folder, within [`MAX_GITFILE_BYTES`]. `None`
+/// otherwise, and the remote check fails closed ([`CommandGitDirs::unusable`]). Unlike git it
+/// doesn't check that the folder is a repo (`is_git_directory`): #946.
+fn named_gitfile_target(file: &Path, ctx: &MatchContext) -> Option<PathBuf> {
+    if super::host_disk::metadata(file).ok()?.len() > MAX_GITFILE_BYTES {
+        return None;
+    }
+    let content = super::host_disk::read_to_string(file).ok()?;
+    let raw = content
+        .strip_prefix("gitdir: ")?
+        .trim_end_matches(['\n', '\r']);
+    if raw.is_empty() || raw.contains(['\n', '\r']) {
+        return None;
+    }
+    let p = Path::new(raw);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        file.parent()?.join(p)
+    };
+    if !super::host_disk::is_dir(&joined) {
+        return None;
+    }
+    Some(
+        ctx.cached_canonicalize(&joined)
+            .unwrap_or_else(|| normalize_path(&joined)),
+    )
+}
+
+/// The git dir a `.git` file met on the folder walk names (`gitdir: <path>`, a relative path
+/// read from the file's folder), resolved. `None` when it can't be read or names none. Looser
+/// than git ([`named_gitfile_target`]): made strict, the walk would go on past a broken `.git`
+/// file to a repo above it, which git never uses.
+fn gitfile_target(file: &Path, ctx: &MatchContext) -> Option<PathBuf> {
+    let content = super::host_disk::read_to_string(file).ok()?;
+    let raw = content
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("gitdir:"))?;
+    let p = Path::new(raw.trim());
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        file.parent()?.join(p)
+    };
+    Some(
+        ctx.cached_canonicalize(&joined)
+            .unwrap_or_else(|| normalize_path(&joined)),
+    )
+}
+
+/// The common dir of git dir `gd`: what its `commondir` file names, else `gd` itself.
+fn git_common_dir_of(gd: &Path, ctx: &MatchContext) -> PathBuf {
+    super::host_disk::read_to_string(gd.join("commondir"))
+        .ok()
+        .and_then(|c| {
+            let t = c.trim();
+            if t.is_empty() {
+                None
+            } else {
+                let cp = Path::new(t);
+                let joined = if cp.is_absolute() {
+                    cp.to_path_buf()
+                } else {
+                    gd.join(cp)
+                };
+                Some(
+                    ctx.cached_canonicalize(&joined)
+                        .unwrap_or_else(|| normalize_path(&joined)),
+                )
+            }
+        })
+        .unwrap_or_else(|| gd.to_path_buf())
 }
 
 /// Locates the git repository (`git_dir` and `common_dir`, handling both `.git/` directories,
@@ -17315,48 +17975,16 @@ fn resolve_git_repo_for_dir_uncached(start: &Path, ctx: &MatchContext) -> Option
                 return Some(GitRepoInfo {
                     common_dir: gd.clone(),
                     git_dir: gd,
+                    written_git_dir: None,
                 });
             }
             if meta.is_file() {
-                if let Ok(content) = super::host_disk::read_to_string(&dot_git) {
-                    if let Some(raw_gd) = content
-                        .lines()
-                        .find_map(|l| l.trim().strip_prefix("gitdir:"))
-                    {
-                        let p = Path::new(raw_gd.trim());
-                        let gd_joined = if p.is_absolute() {
-                            p.to_path_buf()
-                        } else {
-                            cur.join(p)
-                        };
-                        let gd = ctx
-                            .cached_canonicalize(&gd_joined)
-                            .unwrap_or_else(|| normalize_path(&gd_joined));
-                        let common_dir = super::host_disk::read_to_string(gd.join("commondir"))
-                            .ok()
-                            .and_then(|c| {
-                                let t = c.trim();
-                                if t.is_empty() {
-                                    None
-                                } else {
-                                    let cp = Path::new(t);
-                                    let joined = if cp.is_absolute() {
-                                        cp.to_path_buf()
-                                    } else {
-                                        gd.join(cp)
-                                    };
-                                    Some(
-                                        ctx.cached_canonicalize(&joined)
-                                            .unwrap_or_else(|| normalize_path(&joined)),
-                                    )
-                                }
-                            })
-                            .unwrap_or_else(|| gd.clone());
-                        return Some(GitRepoInfo {
-                            git_dir: gd,
-                            common_dir,
-                        });
-                    }
+                if let Some(gd) = gitfile_target(&dot_git, ctx) {
+                    return Some(GitRepoInfo {
+                        common_dir: git_common_dir_of(&gd, ctx),
+                        git_dir: gd,
+                        written_git_dir: None,
+                    });
                 }
             }
         }
@@ -17365,6 +17993,7 @@ fn resolve_git_repo_for_dir_uncached(start: &Path, ctx: &MatchContext) -> Option
             return Some(GitRepoInfo {
                 common_dir: cur.clone(),
                 git_dir: cur,
+                written_git_dir: None,
             });
         }
         let Some(parent) = cur.parent() else {
@@ -17585,7 +18214,13 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
 /// and inline keys on the same line after `[section]` headers. Fails closed (`true`) on
 /// non-`NotFound` I/O errors (or any `NotFound` when `require_exists` is true), size >
 /// `MAX_GIT_CONFIG_BYTES` (1 MiB), entry count > `MAX_GIT_CONFIG_ENTRIES` (10k),
-/// `[include]`/`[includeIf]` sections, malformed headers/lines, or exceeding the 150ms deadline.
+/// malformed headers/lines, or exceeding the 150ms deadline.
+///
+/// Follows `[include] path` and `[includeIf "<condition>"] path` as git does
+/// ([`GitConfigIncludes`]): into the same tables, under the same deadline and entry cap. A missing
+/// include is skipped; an include that is a folder or unreadable, a cycle, nesting deeper than
+/// git's 10 levels, a `hasconfig:` condition or a path Tamma cannot place fails closed.
+#[allow(clippy::too_many_arguments)]
 fn parse_git_config_into(
     path: &Path,
     collect_remotes: bool,
@@ -17594,25 +18229,551 @@ fn parse_git_config_into(
     instead_of: &mut Vec<(String, String)>,
     push_instead_of: &mut Vec<(String, String)>,
     walk_deadline: std::time::Instant,
+    includes: &mut GitConfigIncludes<'_>,
+) -> bool {
+    // `stack` holds the files being read, outermost first: its length is this file's include
+    // depth (0 for the top file). git refuses an include past `MAX_INCLUDE_DEPTH` only once it
+    // knows the file is there (config.c, `handle_path_include`):
+    //     if (!access_or_die(path, R_OK, 0)) {
+    //         if (++inc->depth > MAX_INCLUDE_DEPTH)
+    //             die(_(include_depth_advice), MAX_INCLUDE_DEPTH, path, ...);
+    // `access_or_die` lets ENOENT and ENOTDIR through, so a missing file is skipped at any depth.
+    if includes.stack.len() > MAX_GIT_CONFIG_INCLUDE_DEPTH {
+        return !matches!(
+            super::host_disk::metadata(path),
+            Err(e) if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            )
+        );
+    }
+    let canon = super::host_disk::canonicalize(path).unwrap_or_else(|_| normalize_path(path));
+    if includes.stack.contains(&canon) {
+        return true;
+    }
+    includes.stack.push(canon);
+    let failed = parse_git_config_file(
+        path,
+        collect_remotes,
+        require_exists,
+        remotes,
+        instead_of,
+        push_instead_of,
+        walk_deadline,
+        includes,
+    );
+    includes.stack.pop();
+    failed
+}
+
+/// git's own limit on nested includes (`MAX_INCLUDE_DEPTH` in config.c): ten levels below the
+/// top file are read, and an eleventh that exists stops git.
+const MAX_GIT_CONFIG_INCLUDE_DEPTH: usize = 10;
+
+/// What following `[include]`/`[includeIf]` needs while one config and its includes are read.
+struct GitConfigIncludes<'a> {
+    /// The git dir of the repo the command runs in, as git may see it, for `gitdir:`/`gitdir/i:`:
+    /// the canonical path and the path before links are resolved, when they differ (git tries
+    /// both).
+    git_dirs: Vec<PathBuf>,
+    /// Home, for `~/` in include paths and `gitdir:` patterns.
+    home: Option<&'a Path>,
+    /// When the walks of this classification stop: `gitdir:` matching is charged to it too.
+    walk_deadline: std::time::Instant,
+    /// Every include path met, resolved, whether the file exists or not: a file the agent may
+    /// write before git reads it makes the config one Tamma cannot judge
+    /// ([`git_config_includes_writable`]).
+    targets: Vec<PathBuf>,
+    /// The files being read, outermost first (canonical): including one of them is a cycle.
+    stack: Vec<PathBuf>,
+    /// Include paths met so far, counted toward `MAX_GIT_CONFIG_ENTRIES` so the number of files
+    /// one config can reach stays bounded without the deadline.
+    count: usize,
+    /// The `url` and `pushurl` values read so far, in every file: they count toward the same cap.
+    url_values: usize,
+    /// Every file read, the top one and each include followed.
+    read: Vec<PathBuf>,
+}
+
+impl<'a> GitConfigIncludes<'a> {
+    fn new(
+        git_dirs: Vec<PathBuf>,
+        home: Option<&'a Path>,
+        walk_deadline: std::time::Instant,
+    ) -> Self {
+        Self {
+            git_dirs,
+            home,
+            walk_deadline,
+            targets: Vec::new(),
+            stack: Vec::new(),
+            count: 0,
+            url_values: 0,
+            read: Vec::new(),
+        }
+    }
+
+    /// For the repository the command runs in: its git dir, and, when that is the run's, the same
+    /// dir under the run root as given before links were resolved, when that differs.
+    fn for_repo(
+        repo: &GitRepoInfo,
+        ctx: &'a MatchContext,
+        walk_deadline: std::time::Instant,
+    ) -> Self {
+        let mut git_dirs = vec![repo.git_dir.clone()];
+        git_dirs.extend(repo.written_git_dir.clone());
+        if let (Some(run), Some(raw)) = (ctx.run_root.as_deref(), ctx.raw_run_root.as_deref()) {
+            let raw_git_dir = normalize_path(&raw.join(".git"));
+            if repo.git_dir == run.join(".git") && raw_git_dir != repo.git_dir {
+                git_dirs.push(raw_git_dir);
+            }
+        }
+        Self::new(git_dirs, ctx.home_dir.as_deref(), walk_deadline)
+    }
+}
+
+/// Whether a config read with `includes` named an include the agent may write before git reads
+/// it: a file in the run or the project, whether it exists yet or not. A command can change
+/// such a file and then run git (`echo … > x.inc && git fetch`), so what it holds now says
+/// nothing; the config fails closed. Files elsewhere (home, system) are writes that ask on
+/// their own.
+///
+/// A target is judged by locations, not spellings, two ways, and either one inside is enough:
+/// - as written, against the roots as given and as resolved: a link inside the run that points
+///   outside is itself in the run, so the command can replace it;
+/// - as the disk resolves it: its nearest existing folder resolved through links (`..` after a
+///   link included, as the kernel does), against the resolved roots. That catches a link outside
+///   the run that points into it, and a spelling that differs in case on a case-insensitive disk.
+///
+/// The folders are the ones the write classifier ([`infer_path_scope`]) lets the agent write:
+/// the run, the project, the scratch folder and, when the sandbox gives the run a private
+/// `/tmp`, that. A target that can't be resolved at all, or one met past the walk deadline,
+/// counts as writable.
+fn git_config_includes_writable(includes: &GitConfigIncludes<'_>, ctx: &MatchContext) -> bool {
+    let sandboxed_tmp = !cfg!(windows) && ctx.sandbox_verified && ctx.private_tmp_mounted;
+    let given: Vec<PathBuf> = [
+        ctx.run_root.as_deref(),
+        ctx.raw_run_root.as_deref(),
+        ctx.project_root.as_deref(),
+        ctx.scratch_root.as_deref(),
+        ctx.raw_scratch_root.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(normalize_path)
+    .chain(
+        // `/private/tmp` is macOS's real `/tmp`. Elsewhere it is a folder like any other, and
+        // counting it writable only fails an include there closed.
+        ["/tmp", "/private/tmp"]
+            .into_iter()
+            .filter(|_| sandboxed_tmp)
+            .map(PathBuf::from),
+    )
+    .collect();
+    let resolved_roots: Vec<PathBuf> = given
+        .iter()
+        .filter_map(|r| git_config_resolved_location(r))
+        .collect();
+    let inside = |p: &Path, roots: &[PathBuf]| roots.iter().any(|r| super::plat_path::within(p, r));
+    includes.targets.iter().any(|t| {
+        if std::time::Instant::now() >= includes.walk_deadline {
+            return true;
+        }
+        let written = normalize_path(t);
+        if inside(&written, &given) || inside(&written, &resolved_roots) {
+            return true;
+        }
+        match git_config_resolved_location(t) {
+            Some(real) => inside(&real, &resolved_roots),
+            None => true,
+        }
+    })
+}
+
+/// Where `path` is on disk: its nearest existing folder resolved through links, with the rest
+/// appended. A `..` is resolved after the link before it, as the kernel does (`lnk/../x` is in
+/// the folder that holds `lnk`'s target). `None` when nothing on the way can be resolved.
+fn git_config_resolved_location(path: &Path) -> Option<PathBuf> {
+    let mut cur = path;
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        if let Ok(real) = super::host_disk::canonicalize(cur) {
+            let mut out = real;
+            out.extend(rest.iter().rev());
+            return Some(normalize_path(&out));
+        }
+        rest.push(cur.components().next_back()?.as_os_str());
+        cur = cur.parent()?;
+    }
+}
+
+/// The file `[include] path = <val>` names, read from the config at `including`: `~/` from home,
+/// a relative path from the including file's folder. `None` when Tamma cannot place it
+/// (`~user/`, `%(prefix)/`, `~/` with no home).
+fn git_config_include_path(val: &str, including: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    if val.contains("%(") {
+        return None;
+    }
+    if let Some(rest) = val.strip_prefix("~/") {
+        return Some(home?.join(rest));
+    }
+    if val.starts_with('~') {
+        return None;
+    }
+    let p = Path::new(val);
+    if p.is_absolute() {
+        return Some(p.to_path_buf());
+    }
+    Some(including.parent()?.join(p))
+}
+
+/// A path as git's `gitdir:` matching sees it: `/` separators, no Windows verbatim prefix
+/// (`\\?\C:\x` is `C:/x`, `\\?\UNC\srv\share` is `//srv/share`). `None` for a path that
+/// isn't valid Unicode: converting it lossily could make it match a pattern it doesn't, so the
+/// caller fails closed.
+fn git_config_slashed(p: &Path) -> Option<String> {
+    let s = p.to_str()?.replace('\\', "/");
+    Some(if let Some(unc) = s.strip_prefix("//?/UNC/") {
+        format!("//{unc}")
+    } else {
+        s.strip_prefix("//?/").map(str::to_owned).unwrap_or(s)
+    })
+}
+
+/// Whether `[includeIf "<cond>"]` applies, as git decides it. `None` when Tamma cannot tell
+/// (`hasconfig:`, a pattern it cannot place or match), which fails the config closed. A kind of
+/// condition Tamma doesn't know fails closed too, on purpose unlike the git Tamma was written
+/// against (which ignores it): a later git may know it and apply the include.
+fn git_config_include_condition(
+    cond: &str,
+    including: &Path,
+    includes: &GitConfigIncludes<'_>,
+) -> Option<bool> {
+    let (pattern, icase) = if let Some(p) = cond.strip_prefix("gitdir:") {
+        (p, false)
+    } else if let Some(p) = cond.strip_prefix("gitdir/i:") {
+        (p, true)
+    } else if cond.starts_with("onbranch:") {
+        // The branch is state the same command can change (`git checkout -b x && git fetch`),
+        // so the branch checked out now says nothing about the one git will see: the include
+        // applies whatever the branch.
+        return Some(true);
+    } else {
+        // `hasconfig:`, and any kind of condition a later git may add.
+        return None;
+    };
+    // Each header is charged to the walk deadline: a config can hold thousands of them.
+    if std::time::Instant::now() >= includes.walk_deadline {
+        return None;
+    }
+    // As git's `prepare_include_condition_pattern` (config.c): `~/` from home; `./` from the
+    // folder of the including file resolved through links, matched literally up to that folder;
+    // any other pattern that isn't absolute matches at any depth (`**/`); a trailing `/` matches
+    // everything below. git never resolves links in the pattern itself.
+    let (mut pat, literal) = if let Some(rest) = pattern.strip_prefix("~/") {
+        (format!("{}/{rest}", git_config_slashed(includes.home?)?), 0)
+    } else if let Some(rest) = pattern.strip_prefix("./") {
+        git_config_dot_slash_pattern(&super::host_disk::canonicalize(including).ok()?, rest)?
+    } else if pattern.starts_with('~') {
+        return None;
+    } else {
+        (pattern.to_owned(), 0)
+    };
+    let absolute = pat.starts_with('/') || (cfg!(windows) && pat.as_bytes().get(1) == Some(&b':'));
+    if !absolute {
+        pat = format!("**/{pat}");
+    }
+    if pat.ends_with('/') {
+        pat.push_str("**");
+    }
+    let (lit, rest) = pat.split_at(literal);
+    // git matches the git dir resolved through links, then as given (`include_by_gitdir`).
+    let mut matched = false;
+    for dir in &includes.git_dirs {
+        let text = git_config_slashed(dir)?;
+        let (Some(head), Some(tail)) = (text.get(..literal), text.get(literal..)) else {
+            continue;
+        };
+        let same = if icase {
+            head.eq_ignore_ascii_case(lit)
+        } else {
+            head == lit
+        };
+        if same {
+            matched |= git_wildmatch(rest, tail, icase, includes.walk_deadline)?;
+        }
+    }
+    Some(matched)
+}
+
+/// A `gitdir:./<rest>` pattern read from the config at `real_including` (resolved through
+/// links), and the length of its literal prefix: the including file's folder and its `/`, as
+/// git's `prepare_include_condition_pattern` splices them. A config at the root gives `/<rest>`.
+fn git_config_dot_slash_pattern(real_including: &Path, rest: &str) -> Option<(String, usize)> {
+    let dir = git_config_slashed(real_including.parent()?)?;
+    let dir = dir.trim_end_matches('/');
+    Some((format!("{dir}/{rest}"), dir.len() + 1))
+}
+
+/// git's `wildmatch` with `WM_PATHNAME` (wildmatch.c), as `gitdir:` uses it: `*` and `?` stop at
+/// `/`; `**` as a whole path component (followed by `/`, `\/` or the end) crosses folders; `[...]`
+/// sets (`!`/`^` negates, ranges); `\` escapes. With `icase` (`WM_CASEFOLD`) git folds ASCII
+/// letters only, and not everywhere: the text and plain pattern letters are lowered, an escaped
+/// letter and the letters in a set are not, and a lowercase text letter also matches a range
+/// that holds its uppercase form. `None` for what it does not handle (`[:class:]`, over-long
+/// input, more than `MAX_WILDMATCH_STAR_RUNS` runs of `*`) and once `walk_deadline` passes,
+/// which fails the config closed rather than guess.
+fn git_wildmatch(
+    pattern: &str,
+    text: &str,
+    icase: bool,
+    walk_deadline: std::time::Instant,
+) -> Option<bool> {
+    const MAX_WILDMATCH_BYTES: usize = 4096;
+    const MAX_WILDMATCH_STAR_RUNS: usize = 32;
+    let star_runs = pattern
+        .as_bytes()
+        .windows(2)
+        .filter(|w| w[0] != b'*' && w[1] == b'*')
+        .count()
+        + usize::from(pattern.starts_with('*'));
+    if star_runs > MAX_WILDMATCH_STAR_RUNS {
+        return None;
+    }
+    if pattern.len() > MAX_WILDMATCH_BYTES || text.len() > MAX_WILDMATCH_BYTES {
+        return None;
+    }
+    let m = Wildmatch {
+        p: pattern.as_bytes(),
+        t: text.as_bytes(),
+        icase,
+        deadline: walk_deadline,
+    };
+    m.from(0, 0, &mut HashMap::new())
+}
+
+/// One [`git_wildmatch`] call.
+struct Wildmatch<'a> {
+    p: &'a [u8],
+    t: &'a [u8],
+    icase: bool,
+    deadline: std::time::Instant,
+}
+
+impl Wildmatch<'_> {
+    /// A byte of the text or a plain pattern letter as git compares it.
+    fn fold(&self, b: u8) -> u8 {
+        if self.icase {
+            b.to_ascii_lowercase()
+        } else {
+            b
+        }
+    }
+
+    /// The match from pattern byte `pi` and text byte `ti`. Literal runs advance in a loop;
+    /// only a `*` recurses, and each `(pi, ti)` is tried once.
+    fn from(
+        &self,
+        mut pi: usize,
+        mut ti: usize,
+        memo: &mut HashMap<(usize, usize), Option<bool>>,
+    ) -> Option<bool> {
+        let (p, t) = (self.p, self.t);
+        loop {
+            let Some(&c) = p.get(pi) else {
+                return Some(ti == t.len());
+            };
+            match c {
+                b'*' => {
+                    if let Some(&hit) = memo.get(&(pi, ti)) {
+                        return hit;
+                    }
+                    let r = self.star(pi, ti, memo);
+                    memo.insert((pi, ti), r);
+                    return r;
+                }
+                b'?' => {
+                    if t.get(ti).is_none_or(|&b| b == b'/') {
+                        return Some(false);
+                    }
+                    pi += 1;
+                    ti += 1;
+                }
+                b'[' => {
+                    let Some(&raw) = t.get(ti) else {
+                        return Some(false);
+                    };
+                    let tc = self.fold(raw);
+                    let mut i = pi + 1;
+                    let negate = matches!(p.get(i), Some(b'!' | b'^'));
+                    if negate {
+                        i += 1;
+                    }
+                    let mut hit = false;
+                    let mut first = true;
+                    loop {
+                        // An unclosed `[` matches nothing, as in git.
+                        let Some(&c) = p.get(i) else {
+                            return Some(false);
+                        };
+                        if c == b']' && !first {
+                            break;
+                        }
+                        first = false;
+                        if c == b'[' && p.get(i + 1) == Some(&b':') {
+                            return None;
+                        }
+                        let lo = if c == b'\\' {
+                            i += 1;
+                            *p.get(i)?
+                        } else {
+                            c
+                        };
+                        if p.get(i + 1) == Some(&b'-') && p.get(i + 2).is_some_and(|&b| b != b']') {
+                            i += 2;
+                            let hi = if p[i] == b'\\' {
+                                i += 1;
+                                *p.get(i)?
+                            } else {
+                                p[i]
+                            };
+                            let range = lo..=hi;
+                            // git compares the low end on its own before it reads the `-`,
+                            // so `[c-a]` still matches `c`.
+                            if tc == lo
+                                || range.contains(&tc)
+                                || (self.icase
+                                    && tc.is_ascii_lowercase()
+                                    && range.contains(&tc.to_ascii_uppercase()))
+                            {
+                                hit = true;
+                            }
+                        } else if tc == lo {
+                            hit = true;
+                        }
+                        i += 1;
+                    }
+                    if tc == b'/' || hit == negate {
+                        return Some(false);
+                    }
+                    pi = i + 1;
+                    ti += 1;
+                }
+                b'\\' => {
+                    // The escaped letter is compared as written, the text folded.
+                    let lit = *p.get(pi + 1)?;
+                    if t.get(ti).map(|&b| self.fold(b)) != Some(lit) {
+                        return Some(false);
+                    }
+                    pi += 2;
+                    ti += 1;
+                }
+                _ => {
+                    if t.get(ti).map(|&b| self.fold(b)) != Some(self.fold(c)) {
+                        return Some(false);
+                    }
+                    pi += 1;
+                    ti += 1;
+                }
+            }
+        }
+    }
+
+    /// A `*` run at pattern byte `pi` against the text from `ti`.
+    fn star(
+        &self,
+        pi: usize,
+        ti: usize,
+        memo: &mut HashMap<(usize, usize), Option<bool>>,
+    ) -> Option<bool> {
+        if std::time::Instant::now() >= self.deadline {
+            return None;
+        }
+        let (p, t) = (self.p, self.t);
+        let mut end = pi;
+        while p.get(end) == Some(&b'*') {
+            end += 1;
+        }
+        if end - pi >= 2 && (pi == 0 || p[pi - 1] == b'/') {
+            // `**` as a whole component, as git's `dowild` decides it.
+            match (p.get(end), p.get(end + 1)) {
+                (None, _) => return Some(true),
+                // `**/`: no folders, or any folders ending at a `/` of the text.
+                (Some(b'/'), _) => {
+                    if self.from(end + 1, ti, memo)? {
+                        return Some(true);
+                    }
+                    return self.any_slash_then(end + 1, ti, memo);
+                }
+                // `**\/`: any folders ending at a `/` of the text, at least the `/`.
+                (Some(b'\\'), Some(b'/')) => return self.any_slash_then(end + 2, ti, memo),
+                _ => {}
+            }
+        }
+        // Any run of bytes within one path component.
+        let mut k = ti;
+        loop {
+            if self.from(end, k, memo)? {
+                return Some(true);
+            }
+            if k >= t.len() || t[k] == b'/' {
+                return Some(false);
+            }
+            k += 1;
+        }
+    }
+
+    /// Whether the pattern from `rest` matches the text after some `/` at or after `ti`.
+    fn any_slash_then(
+        &self,
+        rest: usize,
+        ti: usize,
+        memo: &mut HashMap<(usize, usize), Option<bool>>,
+    ) -> Option<bool> {
+        for k in ti..self.t.len() {
+            if self.t[k] == b'/' && self.from(rest, k + 1, memo)? {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+}
+
+/// Whether what has been read passes `MAX_GIT_CONFIG_ENTRIES`. Every remote, `url`, `pushurl`,
+/// rewrite rule and include path counts, across all the files read into the same tables, so the
+/// remote walk that follows is bounded by the cap rather than by the walk deadline.
+fn git_config_over_cap(
+    remotes: &BTreeMap<String, (Vec<String>, Vec<String>)>,
+    instead_of: &[(String, String)],
+    push_instead_of: &[(String, String)],
+    includes: &GitConfigIncludes<'_>,
+) -> bool {
+    remotes.len() + includes.url_values + instead_of.len() + push_instead_of.len() + includes.count
+        > MAX_GIT_CONFIG_ENTRIES
+}
+
+/// [`parse_git_config_into`] for one file already on the include stack.
+#[allow(clippy::too_many_arguments)]
+fn parse_git_config_file(
+    path: &Path,
+    collect_remotes: bool,
+    require_exists: bool,
+    remotes: &mut BTreeMap<String, (Vec<String>, Vec<String>)>,
+    instead_of: &mut Vec<(String, String)>,
+    push_instead_of: &mut Vec<(String, String)>,
+    walk_deadline: std::time::Instant,
+    includes: &mut GitConfigIncludes<'_>,
 ) -> bool {
     const MAX_GIT_CONFIG_LINE_BYTES: usize = 64 * 1024;
-    // Every remote, `url`, `pushurl` and rewrite rule counts toward `MAX_GIT_CONFIG_ENTRIES`,
-    // across all the files read into the same tables, so the remote walk that follows is bounded
-    // by the cap rather than by the walk deadline.
-    let mut url_values: usize = remotes.values().map(|(u, p)| u.len() + p.len()).sum();
-    let over_cap = |remotes: &BTreeMap<String, (Vec<String>, Vec<String>)>,
-                    url_values: usize,
-                    instead_of: &Vec<(String, String)>,
-                    push_instead_of: &Vec<(String, String)>| {
-        remotes.len() + url_values + instead_of.len() + push_instead_of.len()
-            > MAX_GIT_CONFIG_ENTRIES
-    };
 
     enum Section {
         None,
         Remote(String),
         Url(String),
+        /// `[include]`, or an `[includeIf]` whose condition holds: its `path` keys are read.
+        Include,
     }
+    let included = includes.stack.len() > 1;
 
     if path == Path::new("/dev/null") {
         return false;
@@ -17628,7 +18789,7 @@ fn parse_git_config_into(
     // Real git warns and treats a directory in `GIT_CONFIG_GLOBAL` / optional global config
     // as empty rather than aborting; required repo `.git/config` or non-regular files (FIFOs,
     // sockets, oversized files) still fail closed.
-    if meta.is_dir() && !require_exists {
+    if meta.is_dir() && !require_exists && !included {
         return false;
     }
     if !meta.is_file() || meta.len() > MAX_GIT_CONFIG_BYTES {
@@ -17637,6 +18798,7 @@ fn parse_git_config_into(
     let Ok(raw_content) = super::read_meter::read_to_string(path) else {
         return true;
     };
+    includes.read.push(path.to_path_buf());
     // L5: Strip leading UTF-8 BOM (`\u{feff}`) before parsing.
     let content = raw_content.strip_prefix('\u{feff}').unwrap_or(&raw_content);
 
@@ -17707,11 +18869,6 @@ fn parse_git_config_into(
                 if sec_head.is_empty() {
                     return true;
                 }
-                if sec_head.eq_ignore_ascii_case("include")
-                    || sec_head.eq_ignore_ascii_case("includeif")
-                {
-                    return true;
-                }
                 let rest = &inner[head_end..];
                 let subsection: Option<String> = if rest.is_empty() {
                     None
@@ -17733,7 +18890,19 @@ fn parse_git_config_into(
                 } else {
                     return true;
                 };
-                if let Some(sub) = subsection {
+                if sec_head.eq_ignore_ascii_case("include") {
+                    if subsection.is_none() {
+                        section = Section::Include;
+                    }
+                } else if sec_head.eq_ignore_ascii_case("includeif") {
+                    if let Some(cond) = subsection.as_deref() {
+                        match git_config_include_condition(cond, path, includes) {
+                            Some(true) => section = Section::Include,
+                            Some(false) => {}
+                            None => return true,
+                        }
+                    }
+                } else if let Some(sub) = subsection {
                     if collect_remotes && sec_head.eq_ignore_ascii_case("remote") {
                         remotes.entry(sub.clone()).or_default();
                         section = Section::Remote(sub);
@@ -17741,7 +18910,7 @@ fn parse_git_config_into(
                         section = Section::Url(sub);
                     }
                 }
-                if over_cap(remotes, url_values, instead_of, push_instead_of) {
+                if git_config_over_cap(remotes, instead_of, push_instead_of, includes) {
                     return true;
                 }
                 continue;
@@ -17762,10 +18931,10 @@ fn parse_git_config_into(
                             let entry = remotes.entry(name.clone()).or_default();
                             if key.eq_ignore_ascii_case("url") {
                                 entry.0.push(val);
-                                url_values += 1;
+                                includes.url_values += 1;
                             } else if key.eq_ignore_ascii_case("pushurl") {
                                 entry.1.push(val);
-                                url_values += 1;
+                                includes.url_values += 1;
                             }
                         }
                         Section::Url(base) => {
@@ -17775,9 +18944,32 @@ fn parse_git_config_into(
                                 push_instead_of.push((val, base.clone()));
                             }
                         }
-                        Section::None => {}
+                        Section::Include if key.eq_ignore_ascii_case("path") => {
+                            includes.count += 1;
+                            if git_config_over_cap(remotes, instead_of, push_instead_of, includes) {
+                                return true;
+                            }
+                            let Some(target) = git_config_include_path(&val, path, includes.home)
+                            else {
+                                return true;
+                            };
+                            includes.targets.push(target.clone());
+                            if parse_git_config_into(
+                                &target,
+                                collect_remotes,
+                                false,
+                                remotes,
+                                instead_of,
+                                push_instead_of,
+                                walk_deadline,
+                                includes,
+                            ) {
+                                return true;
+                            }
+                        }
+                        Section::Include | Section::None => {}
                     }
-                    if over_cap(remotes, url_values, instead_of, push_instead_of) {
+                    if git_config_over_cap(remotes, instead_of, push_instead_of, includes) {
                         return true;
                     }
                 }
@@ -17805,11 +18997,48 @@ const SYSTEM_GIT_CONFIG_PATHS: &[&str] = &[
     "/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig",
 ];
 
-fn env_override_value(cmd_env: &[(String, String)], key: &str) -> Option<String> {
-    if let Some((_, v)) = cmd_env.iter().rev().find(|(k, _)| k == key) {
-        return Some(v.clone());
+/// Every value `key` may hold for the command: the one its own prefix sets, or else each value the
+/// agent's shell may see (`env`), `None` among them when it may be unset. `None` when that cannot
+/// be told: nothing is known of the shell's environment, or a value it may see is not UTF-8 (git
+/// reads it as bytes, so treating it as unset could miss a file or rule git honours).
+fn env_override_values(
+    cmd_env: &[(String, String)],
+    key: &str,
+    env: &InheritedEnv,
+) -> Option<Vec<Option<String>>> {
+    let (given, exact) = line_values(cmd_env, key);
+    let mut out: Vec<Option<String>> = given.into_iter().map(|v| Some(v.to_owned())).collect();
+    if exact {
+        return Some(out);
     }
-    super::host_disk::var(key).ok()
+    // Only another spelling on the line (Windows, where `git_dir=…` is `GIT_DIR`): the line's
+    // value may be the one the program sees, or the inherited one may.
+    for v in env.candidates(key)? {
+        let v = match v {
+            None => None,
+            Some(v) => Some(v.to_str()?.to_owned()),
+        };
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    Some(out)
+}
+
+/// What the line's own `NAME=val` give `name`: the last value of each spelling the platform
+/// takes for it ([`super::inherited_env::same_name`]), and whether one is spelled exactly so
+/// (which then holds, as the program gets it).
+fn line_values<'a>(cmd_env: &'a [(String, String)], name: &str) -> (Vec<&'a str>, bool) {
+    let mut by_spelling: std::collections::BTreeMap<&str, &str> = Default::default();
+    for (k, v) in cmd_env {
+        if super::inherited_env::same_name(k, name) {
+            by_spelling.insert(k, v);
+        }
+    }
+    if let Some(v) = by_spelling.get(name) {
+        return (vec![v], true);
+    }
+    (by_spelling.into_values().collect(), false)
 }
 
 fn git_env_bool_is_true(val: &str) -> bool {
@@ -17827,10 +19056,6 @@ fn git_env_bool_is_true(val: &str) -> bool {
     true
 }
 
-/// L3 + L4 + L5 + L6: Loads system gitconfigs, global `~/.gitconfig`, and XDG `git/config` for
-/// `insteadOf`/`pushInsteadOf` rules, honouring `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_SYSTEM`, and
-/// `GIT_CONFIG_GLOBAL` (from command env prefix or process env). Cached once per classification
-/// when no command-local git config env override is present.
 /// The file a `GIT_CONFIG_SYSTEM` or `GIT_CONFIG_GLOBAL` value names, or `None` when it can't
 /// be placed (the caller fails closed). `/dev/null` is git's empty config on every OS: git for
 /// Windows opens it as `nul`, so it stays as written. Placed like other paths, it has no drive
@@ -17843,15 +19068,166 @@ fn git_config_env_file(raw: &str, base_dir: Option<&Path>, ctx: &MatchContext) -
     (!rp.unplaceable).then_some(rp.path)
 }
 
-fn load_global_git_url_rules(
+/// The system, global and XDG config files git may read for a command (`require_exists`
+/// beside each), for every value of `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`,
+/// `GIT_CONFIG_GLOBAL`, `HOME` and `XDG_CONFIG_HOME` the shell may see. `None` (fail closed) when
+/// one cannot be told or a path cannot be placed.
+fn git_config_files_for_env(
     cmd_env: &[(String, String)],
     ctx: &MatchContext,
+    base_dir: Option<&Path>,
+    paths: &mut Vec<(PathBuf, bool)>,
+) -> Option<()> {
+    let env = &ctx.inherited_env;
+    let place = |paths: &mut Vec<(PathBuf, bool)>, value: &str, require_exists: bool| {
+        paths.push((git_config_env_file(value, base_dir, ctx)?, require_exists));
+        Some(())
+    };
+    // 1. System gitconfig(s): `GIT_CONFIG_SYSTEM` overrides `GIT_CONFIG_NOSYSTEM` and the
+    //    default paths.
+    let mut default_system = false;
+    for sys_val in env_override_values(cmd_env, "GIT_CONFIG_SYSTEM", env)? {
+        match sys_val {
+            Some(v) if !v.is_empty() => place(paths, &v, true)?,
+            Some(_) => {}
+            None => {
+                for no_system in env_override_values(cmd_env, "GIT_CONFIG_NOSYSTEM", env)? {
+                    default_system |= !no_system.is_some_and(|v| git_env_bool_is_true(&v));
+                }
+            }
+        }
+    }
+    if default_system {
+        for p in SYSTEM_GIT_CONFIG_PATHS {
+            paths.push((PathBuf::from(p), false));
+        }
+    }
+
+    // 2. Global gitconfig(s): `GIT_CONFIG_GLOBAL` overrides `~/.gitconfig` + XDG `git/config`.
+    // L9: A missing (`NotFound`) `GIT_CONFIG_GLOBAL` file counts as empty (matches real git),
+    // while non-`NotFound` I/O errors, directories, > 1 MiB, `[include]`, or bad syntax fail
+    // closed.
+    let mut home_files = false;
+    for glob_val in env_override_values(cmd_env, "GIT_CONFIG_GLOBAL", env)? {
+        match glob_val {
+            Some(v) if !v.is_empty() => place(paths, &v, false)?,
+            Some(_) => {}
+            None => home_files = true,
+        }
+    }
+    let Some(home) = ctx.home_dir.as_ref().filter(|_| home_files) else {
+        return Some(());
+    };
+    paths.push((home.join(".gitconfig"), false));
+    // Respect `$XDG_CONFIG_HOME` only when `ctx.home_dir` is the agent shell's home (or when
+    // explicitly set in `cmd_env`), so tests with an isolated fake `home_dir` read
+    // `<fake_home>/.config/git/config` instead of the developer's ambient XDG config.
+    let (cmd_xdg, exact) = line_values(cmd_env, "XDG_CONFIG_HOME");
+    let mut line_set = false;
+    for xdg in cmd_xdg.into_iter().filter(|v| !v.is_empty()) {
+        let rp = resolve_logical_path_for_ctx(xdg, base_dir, ctx);
+        if rp.unplaceable {
+            return None;
+        }
+        paths.push((rp.path.join("git/config"), false));
+        line_set = true;
+    }
+    // Spelled exactly so, the line's value is the one git sees; another spelling (Windows) may
+    // or may not be, so the inherited folders are read too.
+    if line_set && exact {
+        return Some(());
+    }
+    let using_real_home = env
+        .candidates("HOME")?
+        .into_iter()
+        .chain(env.candidates("USERPROFILE")?)
+        .flatten()
+        .any(|h| &canonicalize_if_exists(PathBuf::from(h)) == home);
+    let default_xdg = home.join(".config/git/config");
+    if !using_real_home {
+        paths.push((default_xdg, false));
+        return Some(());
+    }
+    for xdg in env.candidates("XDG_CONFIG_HOME")? {
+        paths.push((
+            xdg.filter(|v| !v.is_empty()).map_or_else(
+                || default_xdg.clone(),
+                |v| PathBuf::from(v).join("git/config"),
+            ),
+            false,
+        ));
+    }
+    Some(())
+}
+
+/// L8: the `url.*.insteadOf` / `pushInsteadOf` rules `GIT_CONFIG_COUNT` with `GIT_CONFIG_KEY_n`
+/// / `GIT_CONFIG_VALUE_n` add for the command. `None` (fail closed) for `GIT_CONFIG_PARAMETERS`
+/// that may be set, a malformed count, an include, a value that cannot be told, or a variable the
+/// shell may see more than one value of.
+fn git_config_env_rules(
+    cmd_env: &[(String, String)],
+    env: &InheritedEnv,
+    rules: &mut GitGlobalUrlRules,
+) -> Option<()> {
+    if env_override_values(cmd_env, "GIT_CONFIG_PARAMETERS", env)?
+        .iter()
+        .flatten()
+        .any(|v| !v.trim().is_empty())
+    {
+        return None;
+    }
+    let one = |key: &str| -> Option<Option<String>> {
+        match env_override_values(cmd_env, key, env)?.as_slice() {
+            [value] => Some(value.clone()),
+            _ => None,
+        }
+    };
+    let Some(count_raw) = one("GIT_CONFIG_COUNT")? else {
+        return Some(());
+    };
+    let trimmed = count_raw.trim();
+    if trimmed.is_empty() {
+        return Some(());
+    }
+    let count = trimmed.parse::<usize>().ok().filter(|c| *c <= 256)?;
+    for idx in 0..count {
+        let key = one(&format!("GIT_CONFIG_KEY_{idx}"))??;
+        let val = one(&format!("GIT_CONFIG_VALUE_{idx}"))??;
+        let kl = key.to_ascii_lowercase();
+        if kl == "include.path" || kl.starts_with("includeif.") {
+            return None;
+        }
+        if kl.starts_with("url.") && !val.is_empty() {
+            if kl.ends_with(".insteadof") && key.len() > "url..insteadof".len() {
+                let base = &key[4..key.len() - ".insteadof".len()];
+                rules.instead_of.push((val, base.to_owned()));
+            } else if kl.ends_with(".pushinsteadof") && key.len() > "url..pushinsteadof".len() {
+                let base = &key[4..key.len() - ".pushinsteadof".len()];
+                rules.push_instead_of.push((val, base.to_owned()));
+            }
+        }
+    }
+    Some(())
+}
+
+/// L3 + L4 + L5 + L6: Loads system gitconfigs, global `~/.gitconfig`, and XDG `git/config` for
+/// `insteadOf`/`pushInsteadOf` rules, honouring `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_SYSTEM`, and
+/// `GIT_CONFIG_GLOBAL` (from command env prefix or the inherited env). `includeIf "gitdir:"` in
+/// them is judged against `repo`, the one the command runs in. Cached per repo, for the same
+/// inherited environment and folder, when no command-local git config env override is present.
+fn load_global_git_url_rules(
+    cmd_env: &[(String, String)],
+    repo: &GitRepoInfo,
+    ctx: &MatchContext,
 ) -> GitGlobalUrlRules {
+    // Names compared as the platform does, like the values themselves ([`line_values`]).
     let has_cmd_override = cmd_env.iter().any(|(k, _)| {
+        let k = super::inherited_env::key(std::ffi::OsStr::new(k));
+        let k = k.to_string_lossy();
         k.starts_with("GIT_CONFIG_KEY_")
             || k.starts_with("GIT_CONFIG_VALUE_")
             || matches!(
-                k.as_str(),
+                &*k,
                 "GIT_CONFIG_NOSYSTEM"
                     | "GIT_CONFIG_SYSTEM"
                     | "GIT_CONFIG_GLOBAL"
@@ -17861,13 +19237,12 @@ fn load_global_git_url_rules(
                     | "HOME"
             )
     });
+    let base_dir = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
     if !has_cmd_override {
-        if let Some(hit) = ctx
-            .eval_state
-            .lock()
-            .ok()
-            .and_then(|s| s.git_global_url_rules_cache.clone())
-        {
+        if let Some(hit) = ctx.eval_state.lock().ok().and_then(|s| {
+            let (env, base, rules) = s.git_global_url_rules_cache.get(repo)?;
+            (*env == ctx.inherited_env && base.as_deref() == base_dir).then(|| rules.clone())
+        }) {
             return hit;
         }
     }
@@ -17885,70 +19260,15 @@ fn load_global_git_url_rules(
     let mut rules = GitGlobalUrlRules::default();
     let mut dummy_remotes = BTreeMap::new();
     let mut paths: Vec<(PathBuf, bool)> = Vec::new();
-    let base_dir = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
 
-    // 1. System gitconfig(s): `GIT_CONFIG_SYSTEM` overrides `GIT_CONFIG_NOSYSTEM` and default paths.
-    if let Some(sys_val) = env_override_value(cmd_env, "GIT_CONFIG_SYSTEM") {
-        if !sys_val.is_empty() {
-            match git_config_env_file(&sys_val, base_dir, ctx) {
-                Some(path) => paths.push((path, true)),
-                None => rules.failed_closed = true,
-            }
-        }
-    } else {
-        let no_system = env_override_value(cmd_env, "GIT_CONFIG_NOSYSTEM")
-            .is_some_and(|v| git_env_bool_is_true(&v));
-        if !no_system {
-            for p in SYSTEM_GIT_CONFIG_PATHS {
-                paths.push((PathBuf::from(p), false));
-            }
-        }
-    }
-
-    // 2. Global gitconfig(s): `GIT_CONFIG_GLOBAL` overrides `~/.gitconfig` + XDG `git/config`.
-    // L9: A missing (`NotFound`) `GIT_CONFIG_GLOBAL` file counts as empty (matches real git),
-    // while non-`NotFound` I/O errors, directories, > 1 MiB, `[include]`, or bad syntax fail closed.
-    if let Some(glob_val) = env_override_value(cmd_env, "GIT_CONFIG_GLOBAL") {
-        if !glob_val.is_empty() {
-            match git_config_env_file(&glob_val, base_dir, ctx) {
-                Some(path) => paths.push((path, false)),
-                None => rules.failed_closed = true,
-            }
-        }
-    } else if let Some(ref home) = ctx.home_dir {
-        paths.push((home.join(".gitconfig"), false));
-        // Respect `$XDG_CONFIG_HOME` only when `ctx.home_dir` is the process's real home (or when
-        // explicitly set in `cmd_env`), so tests with an isolated fake `home_dir` read
-        // `<fake_home>/.config/git/config` instead of the developer's ambient XDG config.
-        let cmd_xdg = cmd_env
-            .iter()
-            .rev()
-            .find(|(k, _)| k == "XDG_CONFIG_HOME")
-            .map(|(_, v)| v.clone())
-            .filter(|v| !v.is_empty());
-        let using_real_home = default_home_dir()
-            .map(canonicalize_if_exists)
-            .is_some_and(|dh| &dh == home);
-        let xdg_path = if let Some(xdg) = cmd_xdg {
-            let rp = resolve_logical_path_for_ctx(&xdg, base_dir, ctx);
-            if rp.unplaceable {
-                rules.failed_closed = true;
-                home.join(".config/git/config")
-            } else {
-                rp.path.join("git/config")
-            }
-        } else if using_real_home {
-            super::host_disk::var_os("XDG_CONFIG_HOME")
-                .filter(|v| !v.is_empty())
-                .map(|v| PathBuf::from(v).join("git/config"))
-                .unwrap_or_else(|| home.join(".config/git/config"))
-        } else {
-            home.join(".config/git/config")
-        };
-        paths.push((xdg_path, false));
+    // Each value the shell may see is weighed: the files of every one are read, and anything
+    // that cannot be told (nothing known, a value that is not UTF-8) fails closed.
+    if git_config_files_for_env(cmd_env, ctx, base_dir, &mut paths).is_none() {
+        rules.failed_closed = true;
     }
 
     if !rules.failed_closed {
+        let mut includes = GitConfigIncludes::for_repo(repo, ctx, walk_deadline);
         for (path, require_exists) in paths {
             if parse_git_config_into(
                 &path,
@@ -17958,67 +19278,35 @@ fn load_global_git_url_rules(
                 &mut rules.instead_of,
                 &mut rules.push_instead_of,
                 walk_deadline,
+                &mut includes,
             ) {
                 rules.failed_closed = true;
                 break;
             }
         }
+        if git_config_includes_writable(&includes, ctx) {
+            rules.failed_closed = true;
+        }
     }
 
     // 3. L8: Honour `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` and
-    //    `GIT_CONFIG_PARAMETERS` (from command env prefix or process env).
+    //    `GIT_CONFIG_PARAMETERS` (from command env prefix or the inherited env).
     if !rules.failed_closed
-        && env_override_value(cmd_env, "GIT_CONFIG_PARAMETERS")
-            .is_some_and(|v| !v.trim().is_empty())
+        && git_config_env_rules(cmd_env, &ctx.inherited_env, &mut rules).is_none()
     {
         rules.failed_closed = true;
-    }
-    if !rules.failed_closed {
-        if let Some(count_raw) = env_override_value(cmd_env, "GIT_CONFIG_COUNT") {
-            let trimmed = count_raw.trim();
-            if !trimmed.is_empty() {
-                match trimmed.parse::<usize>() {
-                    Ok(count) if count <= 256 => {
-                        for idx in 0..count {
-                            let k_name = format!("GIT_CONFIG_KEY_{idx}");
-                            let v_name = format!("GIT_CONFIG_VALUE_{idx}");
-                            let (Some(key), Some(val)) = (
-                                env_override_value(cmd_env, &k_name),
-                                env_override_value(cmd_env, &v_name),
-                            ) else {
-                                rules.failed_closed = true;
-                                break;
-                            };
-                            let kl = key.to_ascii_lowercase();
-                            if kl == "include.path" || kl.starts_with("includeif.") {
-                                rules.failed_closed = true;
-                                break;
-                            }
-                            if kl.starts_with("url.") && !val.is_empty() {
-                                if kl.ends_with(".insteadof") && key.len() > "url..insteadof".len()
-                                {
-                                    let base = &key[4..key.len() - ".insteadof".len()];
-                                    rules.instead_of.push((val, base.to_owned()));
-                                } else if kl.ends_with(".pushinsteadof")
-                                    && key.len() > "url..pushinsteadof".len()
-                                {
-                                    let base = &key[4..key.len() - ".pushinsteadof".len()];
-                                    rules.push_instead_of.push((val, base.to_owned()));
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        rules.failed_closed = true;
-                    }
-                }
-            }
-        }
     }
 
     if !has_cmd_override {
         if let Ok(mut s) = ctx.eval_state.lock() {
-            s.git_global_url_rules_cache = Some(rules.clone());
+            s.git_global_url_rules_cache.insert(
+                repo.clone(),
+                (
+                    ctx.inherited_env.clone(),
+                    base_dir.map(Path::to_path_buf),
+                    rules.clone(),
+                ),
+            );
         }
     }
     rules
@@ -18026,13 +19314,15 @@ fn load_global_git_url_rules(
 
 /// Parses `[remote "<name>"]` (`url`, `pushurl`) and `[url "<base>"]` (`insteadOf`,
 /// `pushInsteadOf`) from `<common_dir>/config` (and `<git_dir>/config.worktree`), memoized once
-/// per `common_dir` in `PathEvalState` and bounded by L4 caps (1 MiB / 10k entries / 150ms).
+/// per repo in `PathEvalState` (worktrees that share a `common_dir` differ in
+/// `config.worktree` and in what `includeIf "gitdir:"` matches, and a git dir named by
+/// `GIT_COMMON_DIR` or written another way reads another config) and bounded by L4 caps (1 MiB / 10k entries / 150ms).
 fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitConfigRemotes {
     if let Some(hit) = ctx
         .eval_state
         .lock()
         .ok()
-        .and_then(|s| s.git_remotes_cache.get(&repo.common_dir).cloned())
+        .and_then(|s| s.git_remotes_cache.get(repo).cloned())
     {
         return hit;
     }
@@ -18048,6 +19338,7 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
     let mut cfg = GitConfigRemotes::default();
+    let mut includes = GitConfigIncludes::for_repo(repo, ctx, walk_deadline);
     if parse_git_config_into(
         &repo.common_dir.join("config"),
         true,
@@ -18056,6 +19347,7 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
         &mut cfg.instead_of,
         &mut cfg.push_instead_of,
         walk_deadline,
+        &mut includes,
     ) {
         cfg.failed_closed = true;
     }
@@ -18069,14 +19361,17 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
             &mut cfg.instead_of,
             &mut cfg.push_instead_of,
             walk_deadline,
+            &mut includes,
         )
     {
         cfg.failed_closed = true;
     }
+    if git_config_includes_writable(&includes, ctx) {
+        cfg.failed_closed = true;
+    }
 
     if let Ok(mut s) = ctx.eval_state.lock() {
-        s.git_remotes_cache
-            .insert(repo.common_dir.clone(), cfg.clone());
+        s.git_remotes_cache.insert(repo.clone(), cfg.clone());
     }
     cfg
 }
@@ -18118,8 +19413,9 @@ fn rewrite_git_remote_url(
 /// `git fetch`), applying both repo and global/XDG `insteadOf`/`pushInsteadOf` rules:
 /// - Local path or `file://` URL outside the project -> `RemoteUrlRisk::OutsideProject` (101)
 /// - Local path or `file://` URL inside the project, or `ext::...` -> `InsideProjectOrLocal` (85)
-/// - A config that failed closed (unreadable, `[include]`, malformed, over a cap or past the walk
-///   deadline) -> `OutsideProject` (101): it may name a remote outside the project
+/// - A config that failed closed (unreadable, an include Tamma can't follow, malformed, over
+///   a cap or past the walk deadline) -> `OutsideProject` (101): it may name a remote outside the
+///   project
 /// - Network URL -> `SafeNetwork`
 fn evaluate_configured_remote_url_risk(
     repo: &GitRepoInfo,
@@ -18129,7 +19425,7 @@ fn evaluate_configured_remote_url_risk(
     ctx: &MatchContext,
 ) -> RemoteUrlRisk {
     let cfg = load_repo_git_config_remotes(repo, ctx);
-    let global_rules = load_global_git_url_rules(cmd_env, ctx);
+    let global_rules = load_global_git_url_rules(cmd_env, repo, ctx);
     // Both loaders above stop at the shared walk deadline and fail closed. A config Tamma could
     // not read may name a remote outside the project, so it scores as one (as offline does):
     // never lower than reading it in time would have.
@@ -18215,15 +19511,48 @@ fn cwd_has_local_repo_path(cwd: &Path, name: &str, ctx: &MatchContext) -> bool {
         .any(|l| l == &norm_p1 || l == &norm_p2)
 }
 
-/// H11 + L1: Returns true iff `remote` is a plain remote name (`[A-Za-z0-9_-]+`) AND, whenever
-/// `ctx.run_root` exists on disk, `[remote "<remote>"]` is configured in the run repo's
-/// `.git/config`, has no local/file:///`ext::` effective URL, and no local `<remote>`,
-/// `<remote>.git`, or `<remote>/.git` exists from `cwd`.
-fn is_verified_configured_git_remote(remote: &str, ctx: &MatchContext) -> bool {
-    is_verified_configured_git_remote_for(remote, true, ctx)
+/// Whether a push to `remote` writes to the run's own remote, as a `tamma/…` push counted as
+/// the run's own branch needs: the repo git uses (after `--git-dir`, `GIT_DIR`, `-C` or a `cd`)
+/// is the run's own repo, and `remote` is verified ([`is_verified_configured_git_remote_for`])
+/// in it. A remote of another repo vouches for nothing of the run's, whatever its URL: a nested
+/// checkout's `origin` is not the run's, and neither is a linked worktree's (its git dir is
+/// not the run's, so it fails closed). False after an earlier part set `GIT_DIR` or
+/// `GIT_COMMON_DIR`, when the line names a git dir or common dir that can't be placed or
+/// opened ([`CommandGitDirs::unusable`]), or when the run folder isn't on disk.
+fn is_run_repo_push_remote(
+    remote: &str,
+    ctx: &MatchContext,
+    dirs: &CommandGitDirs,
+    cmd_env: &[(String, String)],
+) -> bool {
+    if ctx.git_dirs_tainted || dirs.unusable {
+        return false;
+    }
+    // A run folder that isn't on disk has no repo to match.
+    let Some(run_root) = ctx.run_root.as_deref() else {
+        return false;
+    };
+    let key = |r: GitRepoInfo| (r.git_dir, r.common_dir);
+    let used = git_repo_for_command(ctx, run_root, dirs).map(key);
+    let run = resolve_git_repo_for_dir(run_root, ctx).map(key);
+    if used.is_none() || used != run {
+        return false;
+    }
+    is_verified_configured_git_remote_for(remote, true, ctx, dirs, cmd_env)
 }
 
-fn is_verified_configured_git_remote_for(remote: &str, is_push: bool, ctx: &MatchContext) -> bool {
+/// H11 + L1: Returns true iff `remote` is a plain remote name (`[A-Za-z0-9_-]+`), `ctx.run_root`
+/// exists on disk (with none it fails closed), `[remote "<remote>"]` is configured in the repo
+/// git uses (`dirs`: `--git-dir`/`GIT_DIR`, else the one around where git runs), has no
+/// local/file:///`ext::` effective URL, and no local `<remote>`, `<remote>.git`, or
+/// `<remote>/.git` exists from where git runs.
+fn is_verified_configured_git_remote_for(
+    remote: &str,
+    is_push: bool,
+    ctx: &MatchContext,
+    dirs: &CommandGitDirs,
+    cmd_env: &[(String, String)],
+) -> bool {
     if !is_plain_git_remote_name(remote) {
         return false;
     }
@@ -18231,26 +19560,30 @@ fn is_verified_configured_git_remote_for(remote: &str, is_push: bool, ctx: &Matc
     if super::host_disk::offline() {
         return false;
     }
-    let Some(run_root) = ctx.run_root.as_deref() else {
-        return true;
+    // With no run folder on disk the run's remotes are unknown: the name verifies nothing.
+    let Some(run_root) = ctx
+        .run_root
+        .as_deref()
+        .filter(|r| super::host_disk::exists(r))
+    else {
+        return false;
     };
-    if !super::host_disk::exists(run_root) {
-        // Pure synthetic unit-test paths (e.g. `/workspace/worktrees/run-1`) fall back to the
-        // syntactic plain-remote check.
-        return true;
-    }
-    let cwd = ctx.cwd.as_deref().unwrap_or(run_root);
+    let cwd = dirs
+        .discovery_dir
+        .as_deref()
+        .or(ctx.cwd.as_deref())
+        .unwrap_or(run_root);
     if cwd_has_local_repo_path(cwd, remote, ctx) {
         return false;
     }
-    let Some(repo) = resolve_git_repo_for_dir(run_root, ctx) else {
+    let Some(repo) = git_repo_for_command(ctx, run_root, dirs) else {
         return false;
     };
     let cfg = load_repo_git_config_remotes(&repo, ctx);
     if !cfg.remotes.contains_key(remote) {
         return false;
     }
-    evaluate_configured_remote_url_risk(&repo, Some(remote), is_push, &[], ctx)
+    evaluate_configured_remote_url_risk(&repo, Some(remote), is_push, cmd_env, ctx)
         == RemoteUrlRisk::SafeNetwork
 }
 
@@ -19063,7 +20396,16 @@ fn parse_git_push_args(argv: &[String]) -> ParsedGitPush<'_> {
 /// Infers deterministic syntactic facts from argv without spawning any external process
 /// (classification must never execute programs inside an agent-controlled repository) and
 /// without overriding caller-supplied facts.
-fn infer_bash_facts(cmd0: &str, argv: &[String], ctx: &MatchContext, facts: &mut FactSet) {
+/// `dirs` and `cmd_env` are the repo and environment the command's line gives git
+/// ([`CommandGitDirs::of`]), for the git facts; other commands pass the defaults.
+fn infer_bash_facts(
+    cmd0: &str,
+    argv: &[String],
+    ctx: &MatchContext,
+    dirs: &CommandGitDirs,
+    cmd_env: &[(String, String)],
+    facts: &mut FactSet,
+) {
     let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
 
     // 1. `rm` / `rmdir` / `unlink`: infer worst `path.scope`. Leave `path.tracked` unknown unless supplied
@@ -19122,9 +20464,9 @@ fn infer_bash_facts(cmd0: &str, argv: &[String], ctx: &MatchContext, facts: &mut
                     && !targets_default
                     && !push.has_disallowed_flag
                     && !facts.contains_key("branch.owned_by_run")
-                    && push
-                        .remote
-                        .is_some_and(|r| is_verified_configured_git_remote(r, ctx))
+                    && push.remote.is_some_and(|r| {
+                        is_run_repo_push_remote(r, &git_cwd_ctx(ctx, dirs), dirs, cmd_env)
+                    })
                     && !push.refspecs.is_empty()
                     && push
                         .refspecs
@@ -21526,14 +22868,15 @@ mod tests {
     /// A process substitution's pipe is no path in the flat text; one the line spells is kept.
     #[test]
     fn shell_flat_text_writes_a_process_pipe_as_no_file() {
-        let flat = super::shell_flat_text("diff <(cat a) <(cat b)").unwrap();
+        let flat =
+            super::shell_flat_text("diff <(cat a) <(cat b)", &InheritedEnv::empty_known()).unwrap();
         assert!(!flat.contains("/dev/fd"), "{flat}");
         assert!(flat.contains("cat a") && flat.contains("cat b"), "{flat}");
         for line in [
             "diff <(cat a) /dev/fd/tamma-process-pipe",
             "cat /dev/fd/63; diff <(cat a) <(cat b)",
         ] {
-            let flat = super::shell_flat_text(line).unwrap();
+            let flat = super::shell_flat_text(line, &InheritedEnv::empty_known()).unwrap();
             assert!(flat.contains("/dev/fd/"), "{line}: {flat}");
         }
     }
@@ -21545,10 +22888,13 @@ mod tests {
         let script = |body: usize| format!("cat <<'EOF'\n{}\nEOF\n(ls)", "a".repeat(body));
         let small = script(16);
         assert!(small.len() <= super::MAX_BASH_SCRIPT_BYTES);
-        assert!(super::shell_flat_text(&small).is_some());
+        assert!(super::shell_flat_text(&small, &InheritedEnv::empty_known()).is_some());
         let big = script(super::MAX_BASH_SCRIPT_BYTES);
         assert!(big.len() > super::MAX_BASH_SCRIPT_BYTES);
-        assert_eq!(super::shell_flat_text(&big), None);
+        assert_eq!(
+            super::shell_flat_text(&big, &InheritedEnv::empty_known()),
+            None
+        );
     }
 
     /// The approval matcher's folder rules are the shared list's: each `SECRET_DIR_FILES` entry,
@@ -21634,6 +22980,7 @@ mod tests {
 
     fn test_ctx() -> MatchContext {
         MatchContext::for_run("/workspace/worktrees/run-1")
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
             .with_project_root("/workspace")
             .with_scratch_root("/workspace/scratch/run-1")
             .with_home_dir("/home/dev")
@@ -21653,7 +23000,8 @@ mod tests {
     fn a_name_with_a_direction_mark_is_a_plain_name_in_the_run() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
-        let ctx = MatchContext::for_run(&root);
+        let ctx = MatchContext::for_run(&root)
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known());
         for name in ["x", "\u{202e}x", "caf\u{e9}", "\u{6587}\u{4ef6}"] {
             for command in [format!("ls '{name}'"), format!("ls \"{name}\"")] {
                 let cls = classify_call_with_map(
@@ -21698,7 +23046,8 @@ mod tests {
             assert!(!malformed, "{command:?}");
             let cls = classify_call_with_map(
                 shipped_matrix(),
-                &MatchContext::default(),
+                &MatchContext::default()
+                    .with_inherited_env(crate::matrix::InheritedEnv::empty_known()),
                 &ToolCall::Bash {
                     command: command.to_owned(),
                 },
@@ -21768,6 +23117,7 @@ mod tests {
         let cli = app.join(if cfg!(windows) { "tamma.exe" } else { "tamma" });
         write(&cli, b"fixture");
         let mut ctx = MatchContext::for_run(&repo)
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
             .with_home_dir(&home)
             .with_log_fallbacks(false);
         ctx.bundled_cli = BundledCli::beside(&cli);
@@ -21837,7 +23187,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_path_rules_match_drive_absolute_and_user_home_patterns() {
-        let ctx = MatchContext::for_run(r"C:\Repo").with_project_root(r"C:\Repo");
+        let ctx = MatchContext::for_run(r"C:\Repo")
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
+            .with_project_root(r"C:\Repo");
         let path = resolve_logical_path(r"Src\FILE.rs", Some(Path::new(r"c:\repo")), None);
         assert!(path_rule_matches(
             "${project.root}/src/**",
@@ -21915,6 +23267,7 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         let ctx = MatchContext::for_run(&wt)
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
             .with_scratch_root(&scratch)
             .with_state_root(&state);
         let typed = r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpITZ3cL\state\worktrees\scratch\wt-1/test.log";
@@ -22054,7 +23407,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_created_links_and_scratch_root_are_case_insensitive() {
-        let ctx = MatchContext::for_run(r"C:\run").with_scratch_root(r"C:\Scratch");
+        let ctx = MatchContext::for_run(r"C:\run")
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
+            .with_scratch_root(r"C:\Scratch");
         let scratch = resolve_logical_path(r"c:\SCRATCH", None, None);
         assert!(targets_repo_data(&scratch, &ctx));
         let links = [PathBuf::from(r"C:\run\Link")];
@@ -22118,14 +23473,17 @@ mod tests {
                 expect_elevated: false,
                 expect_fallback: false,
             },
+            // The run folder here isn't on disk, so its remotes can't be read: the fetch fails
+            // closed. In a real run with a network `origin` it is `git.fetch` (3):
+            // `command_map_entries.rs`.
             Case {
-                name: "git fetch origin",
+                name: "git fetch origin with no run folder on disk",
                 call: ToolCall::Bash {
                     command: "git fetch origin".into(),
                 },
                 ctx: test_ctx(),
-                expected_id: "git.fetch",
-                expected_level: 3,
+                expected_id: "fs.write.outside",
+                expected_level: 101,
                 expect_elevated: false,
                 expect_fallback: false,
             },
@@ -22755,10 +24113,45 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::unwrap_used)]
     fn compound_step_takes_highest_level_and_counts_parts() {
         let m = shipped_matrix();
         let map = crate::matrix::command_map_fixtures::everyday_fixture_map(m);
-        let ctx = test_ctx()
+        // `git fetch origin` is a 3 only where git can read the run's remotes: a run folder
+        // that isn't on disk is a fetch to somewhere unknown (`fs.write.outside`, 101). So the
+        // run here is a real repo whose origin is an https URL.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let run = root.join("run-1");
+        let home = root.join("home");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/repo.git",
+            ][..],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&run)
+                .env("HOME", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        let ctx = MatchContext::for_run(&run)
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
+            .with_project_root(&run)
+            .with_scratch_root(root.join("scratch"))
+            .with_home_dir(&home)
+            .with_test_commands(vec![vec!["npm".into(), "test".into()]])
+            .with_log_fallbacks(false)
             .with_fact_bool("branch.owned_by_run", true)
             .with_fact_bool("branch.is_default", false);
 
@@ -22933,6 +24326,7 @@ mod tests {
     #[test]
     fn escapes_before_letters_outside_ascii_never_crash_the_classifier() {
         let ctx = MatchContext::for_run("/workspace/worktrees/run-1")
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
             .with_cwd("/workspace/worktrees/run-1");
         let words = ["\\é", "\\\u{1F600}", "a\\Ã\\b", "\\\\é"];
         let shapes = [

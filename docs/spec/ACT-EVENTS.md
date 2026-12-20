@@ -339,6 +339,55 @@ level (`null` when the policy couldn't be read), `decision` `asked` (the person 
 preview in Tamma Desktop) or `auto` (the autonomy policy ran it), and `decidedBy` `tamma`. An
 item the gates keep (its run came back, an agent started) isn't acted on and records nothing.
 
+### `ACT.STATE.WRITTEN`
+
+One per write of one of Tamma's own state files. Two kinds of write record it:
+
+- **A whole file, all or nothing** (`crates/tamma-providers/src/persist.rs`,
+  `write_bytes_atomic`): the provider hub's `providers/state.json` after every change, and the
+  copy kept before an upgrade moves its role rankings. The file is written to a temporary file,
+  fsynced, and renamed over the old one.
+- **One line appended to a held-decision file** (`crates/tamma-workflows/src/held_record.rs`):
+  an allowed held call's line in `held-decisions.journal`, and a parked record's line in
+  `held-decisions.parked`. A journal append is **not fsynced**: the answer never waits for the
+  disk, so a machine crash or power loss can lose the line (a killed process cannot). A failed
+  journal append is cut back to the length the journal had before it. A parked line is fsynced;
+  when the fsync fails the line may still be in the file, and the retry syncs it without writing
+  it again. A parked write that fails part-way is cut back, as a journal append is.
+
+Not recorded, by design: the journal's truncation once all its records are in the store
+(`written`) and its rewrite at start (`rewrite_journal`). Neither adds a decision: one drops
+lines whose records the store already holds (each with its `DECISION.AUDIT.MADE`), and the
+other writes back the same whole lines, dropping only unreadable ones (logged at WARN with
+their count).
+
+Tamma's own act, outside any turn: `workflowId`, `turnId` and `toolCallId` are `null`, and it
+carries no tag. Writes of one file with one status are foldable: a burst is one event per window
+with `coalesced: n` (the hub saves after every change, and a park the disk keeps refusing is
+retried every 250 ms). A failure never folds into a success.
+
+| field | meaning |
+|---|---|
+| `file` | Held-decision appends only: `journal` or `parked` |
+| `path` | The file, as an act event shows a path (`shown_path`: the home folder as `~`, other absolute paths redacted) |
+| `bytes` | How many bytes were to be written |
+| `status` | `ok` or `failed`; see below |
+
+`status` by kind of write:
+
+- **Whole file:** `ok` means the file now holds the bytes. `failed` means it was left as it
+  was; the temporary file is removed, and when it cannot be, the write's error says so.
+- **Journal append:** `ok` means the line was written, though not fsynced. `failed` means it
+  was not kept: the journal was cut back.
+- **Parked line:** `ok` means it is written and fsynced. A retry that finds its line already
+  in the file (after a failed fsync) only syncs it, and records `ok` with that line's byte
+  count. `failed` means the open, write or fsync failed. A write that fails part-way is cut
+  back, so the file only holds whole lines; after a failed fsync the line may still be there.
+
+Gate fields: `actionId` `fs.write`, `level` its level in the shipped matrix, `decision` `auto`,
+`decidedBy` and `actor` `tamma` (stored small, as on Tamma's other own acts), and `coalesced` on
+a folded burst. The file's content is never in the event.
+
 ### Turn-level facts
 
 These carry `toolCallId: null` and no gate fields.
@@ -379,6 +428,44 @@ filter skips them and the 4096-byte cap removes the act's target first. The pers
 the `DECISION.AUDIT.MADE` with `decider: user` and the same `requestId`; its `shape.parts` are the
 request's. A reason typed with "Allow once" is kept on the turn's `approval_resolved` event,
 redacted and capped as a deny reason is; it never reaches the audit.
+
+### `DECISION.TARGET.MISSED`
+
+A WARN event: a held tool call's rules decision took longer than its 100 ms target, measured from
+gate entry. It is written in the same transaction as the call's `DECISION.AUDIT.MADE` (for an
+automatic allow, by the writer after the answer), and the same miss is logged at WARN. It never
+changes the outcome.
+
+| field | what |
+|---|---|
+| `step` | The step whose allowlist the call was outside. |
+| `toolCall` | The tool's name. |
+| `actionKey` | The action id the call was classified as. |
+| `outcome` | The rules' outcome: `proceed`, `refuse` or `escalate`. |
+| `decisionMs` | The rules' own time, as on the audit. |
+| `targetMs` | The target it missed. |
+
+Tags: `projectId`, `workflowId` (the run id, or `standalone`).
+
+### `DECISION.HELD.DENIED`
+
+A held tool call was denied without a rules audit of its own, and its terminal row was written
+before the denial was answered: the step was cancelled, the call's wait ran out (a lost claim,
+or an ask that timed out), its run is no longer active, or it was refused before the rules ran
+(a wake a workflow step may not schedule, the sandbox handshake nudge). It is written in the
+same transaction as the row, and only when the row changed: a call already decided keeps its
+row, and records nothing. A rules refusal and a person's answer have their
+`DECISION.AUDIT.MADE` instead.
+
+| field | what |
+|---|---|
+| `decisionKey` | The gate's decision key, as on the call's other records. |
+| `state` | `refuse` or `expired`. |
+| `reason` | The denial's fixed text, as the call was answered. |
+| `decisionMs` | Time from gate entry to the denial. |
+
+Tags: `projectId` and `workflowId` when the call's run is known; a held call outside a run has
+neither.
 
 ## Tamma's own acts
 
@@ -565,7 +652,15 @@ Memory answers only an ask the rules escalated for being above the dial (or a re
 
 The key holds the action's level, each part's level, and the working folder relative to the run's folder, so an action whose level rises, or `npm test` run in `sub/`, no longer matches an entry made before.
 
-Every automated answer's `DECISION.AUDIT.MADE` carries `delayMs`, the time from the request reaching the gate to the decision. A per-turn read-only summary carries its slowest `delayMs`. An answer over the 100 ms budget also carries `delayReason: "slow_auto_approval"`. A person's answer carries neither field.
+Every automated answer's `DECISION.AUDIT.MADE` carries `delayMs`, the time from the request reaching the gate to the decision. A per-turn read-only summary carries its slowest `delayMs`. An answer over the 10 ms budget (`AUTO_APPROVAL_BUDGET_MS`) also carries `delayReason: "slow_auto_approval"`. A person's answer carries neither field.
+
+A held tool call (one outside the step's allowlist) records its rules decision time as `decisionMs` on its `DECISION.AUDIT.MADE`; an automated answer's `delayMs` is the same value. The rules have a 100 ms target, measured from gate entry. It is a measurement, never a switch: a decision over it keeps its outcome, its audit carries `overTarget: true`, and a `DECISION.TARGET.MISSED` WARN event (`step`, `toolCall`, `actionKey`, `outcome`, `decisionMs`, `targetMs`) is written with it.
+
+A held call the rules allow (under the dial, remembered, or a managed rule) is answered before its record is written. The record is appended to a journal under the workflows folder before the answer, with no fsync, and a writer commits `DECISION.AUDIT.MADE` after it. On the next start, any journaled record that was not committed is rebuilt from the journal, with its decider and reason. Only a machine crash or power loss before that commit can lose the record; the call itself was allowed. A refusal and a question for the person are written durably before they are returned.
+
+When a held decision cannot be saved (the writer's commit, or a refusal's or ask's own commit, fails with an error), Tamma stops approving held calls by itself: a later call the rules would allow is asked of the person instead, written durably before it waits, with `askReason: "storage_trouble"` on its rules audit. A call with no run inbox to ask in is refused. The Orchestrator's chat gets one `ORC.MESSAGE.APPENDED` note (`kind: "approvals.storage_failed"`) per run. Storage has recovered at the writer's next successful commit: a retry of the failed record, or a probe write when none is waiting, every 250 ms. Automatic approvals then resume, and each noted run gets `kind: "approvals.storage_recovered"`. That note stays owed until it is stored: a run is dropped from the noted set only once its recovered note is written.
+
+A record the writer still cannot write after 20 attempts (about 5 s at 250 ms) is parked: appended to `held-decisions.parked` beside the journal, with an fsync, and taken off the queue. It is logged at ERROR with its decision key, and its run gets one `ORC.MESSAGE.APPENDED` note (`kind: "approvals.record_parked"`) naming the tool call, action key and decision key. A parked record is never queued again, also not at the next start. After a park, only a separate probe write ends the trouble; the parked record stays reported. Every denial (a refusal, a cancellation, an expiry while waiting, a run no longer active) writes its terminal `refuse` or `expired` row before it is answered; a decided row is never overwritten. At start, journal lines that cannot be read (a cut-off append) are dropped with a WARN that counts them, and an append that fails part-way is cut back to the length it had before.
 
 The shape and the request id stay in the table. They never go into the events. A tool call that
 a remembered entry answered still records its `DECISION.AUDIT.MADE`, with reason code

@@ -57,6 +57,10 @@ use crate::usage::{PlanLimit, ProbeApply, Unavailability, UsageSample, UsageStat
 /// 2: removing an account frees its id (version 1 kept a tombstone that blocked it forever).
 const STATE_VERSION: u32 = 2;
 
+/// Beside `state.json`: the file as a version from before the 15 canonical roles saved it,
+/// kept once when this version first moves its rankings, so that version can be restored.
+pub const PRE_CANONICAL_BACKUP: &str = "state.pre-roles-canonical.json";
+
 /// Where provider processes inherit their base environment from.
 #[derive(Debug, Clone)]
 pub enum AmbientEnv {
@@ -735,9 +739,10 @@ pub const CONTEXT_TOO_SMALL: &str = "context_too_small";
 
 /// Planning and coding: work a weak model never does unless the person ranked it by name.
 fn plans_or_codes(routing_role: Option<&str>) -> bool {
+    // DevOps shared the developer's ranking on the grouped Roles page, and still counts.
     matches!(
-        crate::roles::work_role_id(routing_role),
-        "architect" | "developer"
+        crate::roles::recorded_role(routing_role).as_str(),
+        "architect" | "developer" | "devops"
     )
 }
 
@@ -1025,43 +1030,35 @@ fn default_turn_option_candidates(
     }
 }
 
-/// Default reasoning effort when the caller did not pin explicit `TurnOptions`:
-/// - Non-coding structured-JSON/routing roles (`chat`, `orchestrator`, `orc`, `product_owner`,
-///   `architect`, `planner`, `reviewer`, `lead`, `researcher`, `analyst`, `triager`,
-///   `ux_designer`, `ux-designer`, `writer`, `tech-writer`): choose `"low"` whenever the selected
-///   model advertises `"low"` so chat, requirements, planning briefs, and diff reviews stay
-///   responsive instead of spending heavy reasoning budgets on small structured turns.
-/// - Coding and testing roles (`developer`, `implementer`, `debugger`, `repairer`, `devops`,
-///   `coder`, `tester`, `qa`, and `security` reviews): choose `"medium"` whenever the selected model advertises `"medium"`
-///   (matching the catalog default for Claude Opus 5.5 and Codex GPT-5/6 so CLI defaults do not
-///   silently escalate unpinned coding turns to `high`/`xhigh`).
-///
-/// Normalizes routing-role names (such as `implementer`, `debugger`, `ux-designer`, `tech-writer`,
-/// `security`, `triager`) via [`crate::roles::work_role_id`] so workflow stages that pass routing
-/// roles instead of display work-role ids still receive their default effort.
+/// Default reasoning effort when the caller did not pin explicit `TurnOptions`, by the
+/// canonical role the turn routes as (older names such as `implementer`, `planner`,
+/// `security` or `lead` read as theirs: [`crate::roles::routing_role`]):
+/// - Structured, non-coding roles (`orchestrator`, `product_owner`, `architect`, `reviewer`,
+///   `researcher`, `ux_designer`, `tech_writer`, `scrum_master`, `support`): `"low"` whenever
+///   the selected model advertises it, so chat, requirements, planning briefs and diff reviews
+///   stay responsive instead of spending heavy reasoning budgets on small structured turns.
+/// - Roles that code, test or operate systems (`developer`, `devops`, `sre`, `dba`, `tester`)
+///   and security review (`pentester`, where shallow reasoning costs the most): `"medium"`
+///   whenever the model advertises it (the catalog default for Claude Opus 5.5 and Codex
+///   GPT-5/6, so CLI defaults do not silently escalate unpinned coding turns to
+///   `high`/`xhigh`).
 fn default_role_turn_options(
     role: Option<&str>,
     supported: &[crate::driver::ModelOption],
 ) -> Option<TurnOptions> {
+    use crate::roles::CanonicalRole as R;
     let role = role.map(str::trim).filter(|r| !r.is_empty())?;
-    // Security review keeps at least medium reasoning: it maps to the `reviewer` work role,
-    // but shallow reasoning there costs the most.
-    if role.eq_ignore_ascii_case("security") {
-        let has_medium = supported
-            .iter()
-            .find(|opt| opt.id == "reasoning_effort")
-            .is_some_and(|opt| opt.choice_ids().contains(&"medium"));
-        return has_medium.then(|| TurnOptions {
-            reasoning_effort: Some("medium".into()),
-            fast_mode: None,
-        });
-    }
-    let desired = match crate::roles::work_role_id(Some(role)) {
-        "chat" | "product_owner" | "architect" | "reviewer" | "lead" | "ux_designer" | "writer" => {
-            "low"
-        }
-        "developer" | "tester" => "medium",
-        _ => return None,
+    let desired = match crate::roles::routing_role(role)? {
+        R::Orchestrator
+        | R::ProductOwner
+        | R::Architect
+        | R::Reviewer
+        | R::Researcher
+        | R::UxDesigner
+        | R::TechWriter
+        | R::ScrumMaster
+        | R::Support => "low",
+        R::Developer | R::Devops | R::Sre | R::Dba | R::Tester | R::Pentester => "medium",
     };
     let has_desired = supported
         .iter()
@@ -1083,11 +1080,14 @@ fn entry_key_of(instance_id: &str, model: &str) -> String {
     format!("{}\u{0}{model}", instance_id.to_ascii_lowercase())
 }
 
-/// A review turn: it names the authors, or it is reviewer work. Reviews never resume or are
-/// handed another session's conversation.
+/// A review turn: it names the authors, or it is reviewer or `pentester` (security review)
+/// work. Reviews never resume or are handed another session's conversation.
 fn is_review(spec: &TurnSpec) -> bool {
     !spec.review_authors.is_empty()
-        || crate::roles::work_role_id(spec.role.as_deref()) == "reviewer"
+        || matches!(
+            crate::roles::recorded_role(spec.role.as_deref()).as_str(),
+            "reviewer" | "pentester"
+        )
 }
 
 /// A review attempt that changed nothing, so its work can always be given to the next reviewer,
@@ -1252,13 +1252,18 @@ pub struct ChainSetSpec {
 pub struct RolesGetSpec {
     #[serde(default)]
     pub project_id: Option<String>,
+    /// The roles the page lists: the active tier's (`SettingsRoles(T)`, set by the daemon from
+    /// its flow registry, never by the caller). `None` lists all 15.
+    #[serde(skip)]
+    pub visible: Option<Vec<crate::roles::CanonicalRole>>,
 }
 
 /// One kind of work's ranking (`provider.roles.set`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoleRanking {
-    /// A work role id (`developer`, `reviewer`, …; see [`crate::roles::WORK_ROLES`]).
+    /// A canonical role id (`developer`, `product_owner`, …; see
+    /// [`crate::roles::CanonicalRole`]).
     pub role: String,
     pub entries: Vec<crate::chains::ChainEntry>,
     /// The role's allow / deny rules. Omitted: the rules already saved are kept.
@@ -1531,7 +1536,7 @@ fn switch_chain(state: &HubState, request: &RoutingRequest) -> Result<ProviderCh
     if !state.chains.is_ranked(request) {
         return Err(crate::roles::needs_ranking(
             request.project.as_deref(),
-            &[crate::roles::work_role_id(request.role.as_deref())],
+            &[&crate::roles::recorded_role(request.role.as_deref())],
         ));
     }
     state.resolve_turn_chain(request, None, &[], &[], false)
@@ -2505,7 +2510,7 @@ fn suspension(
     }
 }
 
-/// The owner's role whose model list ran the turn (from [`crate::roles::WORK_ROLES`]).
+/// The canonical role whose model list ran the turn ([`crate::roles::recorded_role`]).
 fn recorded_role(spec: &TurnSpec) -> String {
     crate::roles::recorded_role(spec.role.as_deref())
 }
@@ -3044,7 +3049,7 @@ impl HubState {
         }
         chains.sort_by_key(|c| {
             (
-                crate::roles::work_role_id(c.scope.role.as_deref()) != "chat",
+                crate::roles::recorded_role(c.scope.role.as_deref()) != "orchestrator",
                 c.scope.project.is_some(),
                 c.id.clone(),
             )
@@ -4511,6 +4516,72 @@ impl Drop for HandshakeSlot {
     }
 }
 
+/// The `max_turns` a turn's driver is given: the turn's own when the driver enforces it.
+/// Otherwise the driver runs with no turn limit, and a `max_turns` that was set is logged at WARN
+/// with the driver and the value, never dropped silently.
+fn forwarded_max_turns(driver: &DriverKind, enforces: bool, max_turns: Option<u16>) -> Option<u16> {
+    match max_turns {
+        Some(n) if !enforces => {
+            tracing::warn!(
+                driver = ?driver,
+                max_turns = n,
+                "this driver cannot enforce max_turns; the turn runs with no turn limit"
+            );
+            None
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod forwarded_max_turns_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn logged(f: impl FnOnce() -> Option<u16>) -> (Option<u16>, String) {
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let sink = Sink(logs.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let text = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+        (out, text)
+    }
+
+    #[test]
+    fn an_unenforced_max_turns_is_dropped_with_a_warn_naming_driver_and_value() {
+        let (out, logs) = logged(|| forwarded_max_turns(&DriverKind::Codex, false, Some(7)));
+        assert_eq!(out, None);
+        assert!(
+            logs.contains("WARN") && logs.contains("Codex") && logs.contains("max_turns=7"),
+            "{logs}"
+        );
+    }
+
+    #[test]
+    fn an_enforced_or_absent_max_turns_passes_through_without_a_warn() {
+        let (out, logs) = logged(|| forwarded_max_turns(&DriverKind::ClaudeAgent, true, Some(7)));
+        assert_eq!(out, Some(7));
+        let (none, more) = logged(|| forwarded_max_turns(&DriverKind::Codex, false, None));
+        assert_eq!(none, None);
+        assert!(logs.is_empty() && more.is_empty(), "{logs}{more}");
+    }
+}
+
 #[cfg(test)]
 mod handshake_slot_tests {
     use super::HandshakeSlots;
@@ -4615,6 +4686,10 @@ struct Dispatch {
     /// The selected entry stands [`Standing::Weak`]: a review on it records
     /// [`crate::roles::ReviewerIndependence::WeakFallback`].
     weak: bool,
+    /// The canonical role this attempt was admitted as: the role of the routing request its
+    /// episode resolved the ranking for (each failover attempt is admitted anew). `None` only
+    /// for a name that is no role (a turn routed by a custom name such as `decisions`).
+    executed_role: Option<crate::roles::CanonicalRole>,
     /// Candidate `(sandbox, run_root, scratch)` for this dispatch when the daemon holds a
     /// verified sandbox and the selected driver supports command wrapping. Verified outside the
     /// hub lock right before dispatch.
@@ -4630,8 +4705,12 @@ impl ProviderHub {
     ) -> Result<Self, HubError> {
         let layout = ProfileLayout::new(config.providers_dir.clone())?;
         let state_path = config.providers_dir.join("state.json");
+        // The file as an older version saved it, kept once before the roles move to the 15
+        // canonical roles (see below).
+        let mut older_bytes: Option<Vec<u8>> = None;
         let mut state: HubState = match std::fs::read(&state_path) {
             Ok(b) => {
+                older_bytes = Some(b.clone());
                 let mut saved: Value = serde_json::from_slice(&b)?;
                 // Checked before reading the rest: a newer version may have changed its shape.
                 if saved["version"]
@@ -4759,6 +4838,27 @@ impl ProviderHub {
             hub.retry_purges(&mut inner);
             hub.retry_secret_deletes(&mut inner);
             let mut setup = migrated;
+            // Once: rankings saved under older role names move to the canonical roles before
+            // anything reads them as roles. The older version cannot read what this writes,
+            // so its file is kept first, once, for it to be restored.
+            if !inner.state.chains.roles_canonical {
+                if let Some(bytes) = &older_bytes {
+                    // Kept once: a copy already there is never replaced. Anything else under
+                    // its name fails the write, and the hub does not open rather than move the
+                    // rankings with no copy kept.
+                    let backup = hub.state_path.with_file_name(PRE_CANONICAL_BACKUP);
+                    if !backup.is_file() {
+                        crate::persist::write_bytes_atomic(&backup, bytes).map_err(|e| {
+                            HubError::internal(format!(
+                                "could not keep {PRE_CANONICAL_BACKUP} before moving the roles: {}",
+                                e.message
+                            ))
+                        })?;
+                    }
+                }
+            }
+            drop(older_bytes);
+            crate::roles::migrate_legacy_roles(&mut inner.state.chains);
             setup.extend(Self::set_up_roles(&mut inner.state.chains));
             // Once: what each saved role was already offered, so only accounts in no role yet
             // (and accounts added from now on) are appended to the saved rankings.
@@ -4793,7 +4893,7 @@ impl ProviderHub {
         let mut work: Vec<String> = Vec::new();
         for chain in &added {
             let role = chain.scope.role.clone().unwrap_or_default();
-            let id = crate::roles::work_role_id(Some(&role)).to_owned();
+            let id = crate::roles::canonical_role(&role);
             if !work.contains(&id) {
                 work.push(id);
             }
@@ -7415,7 +7515,7 @@ impl ProviderHub {
         unranked.then(|| {
             crate::roles::needs_ranking(
                 req.project.as_deref(),
-                &[crate::roles::work_role_id(req.role.as_deref())],
+                &[&crate::roles::recorded_role(req.role.as_deref())],
             )
         })
     }
@@ -7629,13 +7729,18 @@ impl ProviderHub {
         self.emit(events);
     }
 
-    /// `provider.roles.get`: each kind of work with its saved ranking (or none), its allow /
+    /// `provider.roles.get`: each role the page lists (`spec.visible`, in
+    /// [`crate::roles::CanonicalRole::ALL`]'s order) with its saved ranking (or none), its allow /
     /// deny rules, and what is suggested for it (`suggested_by_role`, from the signed-in
     /// accounts and the models they list; see [`crate::suggestions`]). `suggested` is the
     /// signed-in order on each account's default model: what a role the rule table does not
     /// match falls back to, kept for older readers.
     pub fn roles(&self, spec: RolesGetSpec) -> Value {
-        use crate::roles::WORK_ROLES;
+        use crate::roles::CanonicalRole;
+        let visible: Vec<CanonicalRole> = CanonicalRole::ALL
+            .into_iter()
+            .filter(|r| spec.visible.as_ref().is_none_or(|v| v.contains(r)))
+            .collect();
         let base = RoutingRequest {
             project: spec.project_id.clone(),
             ..RoutingRequest::default()
@@ -7661,10 +7766,7 @@ impl ProviderHub {
                 .state
                 .chains
                 .resolve_role_ranking(&RoutingRequest {
-                    role: WORK_ROLES
-                        .iter()
-                        .find(|w| w.id == "developer")
-                        .map(|w| w.routing_roles[0].to_owned()),
+                    role: Some(CanonicalRole::Developer.as_str().to_owned()),
                     ..base.clone()
                 })
                 .and_then(|c| c.entries.first())
@@ -7693,41 +7795,24 @@ impl ProviderHub {
         };
         let entry_view =
             |e: &crate::chains::ChainEntry| json!({"instance_id": e.instance_id, "model": e.model});
-        let roles: Vec<Value> = WORK_ROLES
+        let roles: Vec<Value> = visible
             .iter()
-            .map(|work| {
-                let each: Vec<_> = work.routing_roles.iter().map(|r| saved_for(r)).collect();
-                // What the page shows: the primary step's order, else any step's saved order.
-                let shown = each.iter().flatten().next().copied();
-                let primary = each[0].or(shown);
-                // Steps whose order differs from the one shown (including steps with none):
-                // saving the role gives them all the same order.
-                let older: Vec<&str> = if shown.is_some() {
-                    work.routing_roles
-                        .iter()
-                        .zip(&each)
-                        .filter(|(_, c)| c.map(|c| &c.entries) != primary.map(|c| &c.entries))
-                        .map(|(r, _)| *r)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+            .map(|role| {
+                let saved = saved_for(role.as_str());
                 json!({
-                    "id": work.id,
-                    "routing_roles": work.routing_roles,
-                    "saved": each.iter().all(Option::is_some),
-                    "entries": primary.map_or_else(Vec::new, |c| c.entries.iter().map(entry_view).collect()),
-                    "rules": primary.and_then(|c| c.policy.role_models.clone()),
-                    "older_orders": older,
+                    "id": role.as_str(),
+                    "saved": saved.is_some(),
+                    "entries": saved.map_or_else(Vec::new, |c| c.entries.iter().map(entry_view).collect()),
+                    "rules": saved.and_then(|c| c.policy.role_models.clone()),
                 })
             })
             .collect();
         let needs_ranking = roles.iter().any(|r| r["saved"] == false);
         let fallback: Vec<Value> = suggested.iter().map(entry_view).collect();
-        let suggested_by_role: serde_json::Map<String, Value> = WORK_ROLES
+        let suggested_by_role: serde_json::Map<String, Value> = visible
             .iter()
-            .map(|work| {
-                let s = by_role.get(work.id).cloned().unwrap_or_default();
+            .map(|role| {
+                let s = by_role.get(role.as_str()).cloned().unwrap_or_default();
                 let specific = s.family.is_some();
                 let entries = if s.entries.is_empty() {
                     fallback.clone()
@@ -7735,7 +7820,7 @@ impl ProviderHub {
                     s.entries.iter().map(|e| json!(e)).collect()
                 };
                 (
-                    work.id.to_owned(),
+                    role.as_str().to_owned(),
                     json!({
                         "entries": entries,
                         "specific": specific,
@@ -7757,10 +7842,17 @@ impl ProviderHub {
             "setup_unused_projects": chains.roles_setup_unused_projects,
             // Accounts recently appended as the last fallback of saved roles (the app says so once).
             "appended": chains.roles_appended,
+            // Older orders that became one role's ranking on upgrade, each as saved: the app
+            // shows them until the person saves their roles.
+            "merged": chains
+                .roles_merged
+                .iter()
+                .map(|m| json!({"role": m.scope.role, "project": m.scope.project, "orders": m.orders}))
+                .collect::<Vec<_>>(),
         })
     }
 
-    /// Work roles (of `only`, or all) with a step that no saved chain routes for this project.
+    /// Roles (canonical ids in `only`, or all 15) that no saved chain routes for this project.
     /// Work that needs one of them must not start: see [`crate::roles::NEEDS_RANKING`].
     /// With no account at all there is nothing to rank: the work itself reports that no
     /// account is ready (Settings → AI accounts → Accounts).
@@ -7773,23 +7865,21 @@ impl ProviderHub {
         if inner.state.registry.list(false).is_empty() {
             return Vec::new();
         }
-        crate::roles::WORK_ROLES
-            .iter()
-            .filter(|w| only.is_none_or(|ids| ids.contains(&w.id)))
-            .filter(|w| {
-                w.routing_roles.iter().any(|r| {
-                    !inner.state.chains.is_ranked(&RoutingRequest {
-                        project: project_id.map(str::to_owned),
-                        role: Some((*r).to_owned()),
-                        ..RoutingRequest::default()
-                    })
+        crate::roles::CanonicalRole::ALL
+            .into_iter()
+            .map(crate::roles::CanonicalRole::as_str)
+            .filter(|id| only.is_none_or(|ids| ids.contains(id)))
+            .filter(|id| {
+                !inner.state.chains.is_ranked(&RoutingRequest {
+                    project: project_id.map(str::to_owned),
+                    role: Some((*id).to_owned()),
+                    ..RoutingRequest::default()
                 })
             })
-            .map(|w| w.id)
             .collect()
     }
 
-    /// Fails with [`crate::roles::NEEDS_RANKING`] when any of these work roles (or all, when
+    /// Fails with [`crate::roles::NEEDS_RANKING`] when any of these roles (or all, when
     /// `None`) has no saved ranking for the project.
     pub fn require_rankings(
         &self,
@@ -7804,10 +7894,10 @@ impl ProviderHub {
         }
     }
 
-    /// For one workflow or Tamma AI run: fails when no account exists at all, or when a
-    /// routing role its steps use (`implementer`, `reviewer`, …) has no ranking for the
-    /// project (`None`: the global rankings). Only those roles: work never waits on a kind of
-    /// work it does not do.
+    /// For one workflow or Tamma AI run: fails when no account exists at all, or when a role
+    /// its steps use (any name: `implementer` is `developer`) has no ranking for the project
+    /// (`None`: the global rankings). Only those roles: work never waits on a kind of work it
+    /// does not do.
     pub fn require_ready_for(
         &self,
         project_id: Option<&str>,
@@ -7817,7 +7907,7 @@ impl ProviderHub {
         if inner.state.registry.list(false).is_empty() {
             return Err(no_ready_provider());
         }
-        let mut missing: Vec<&'static str> = Vec::new();
+        let mut missing: Vec<crate::roles::CanonicalRole> = Vec::new();
         for role in routing_roles {
             let ranked = inner.state.chains.is_ranked(&RoutingRequest {
                 project: project_id.map(str::to_owned),
@@ -7825,9 +7915,9 @@ impl ProviderHub {
                 ..RoutingRequest::default()
             });
             if !ranked {
-                if let Some(work) = crate::roles::work_role_of(role) {
-                    if !missing.contains(&work.id) {
-                        missing.push(work.id);
+                if let Some(canonical) = crate::roles::routing_role(role) {
+                    if !missing.contains(&canonical) {
+                        missing.push(canonical);
                     }
                 }
             }
@@ -7835,9 +7925,10 @@ impl ProviderHub {
         if missing.is_empty() {
             Ok(())
         } else {
-            // Named in the Roles page's order, Chat first.
-            missing.sort_by_key(|id| crate::roles::WORK_ROLES.iter().position(|w| w.id == *id));
-            Err(crate::roles::needs_ranking(project_id, &missing))
+            // Named in the Roles page's order, the orchestrator first.
+            missing.sort();
+            let ids: Vec<&str> = missing.iter().map(|r| r.as_str()).collect();
+            Err(crate::roles::needs_ranking(project_id, &ids))
         }
     }
 
@@ -8032,13 +8123,12 @@ impl ProviderHub {
         self.require_rankings(project_id, only)
     }
 
-    /// `provider.roles.set`: saves one or more kinds of work's rankings (each written to all of
-    /// its routing roles, keeping their switching policy, and their allow / deny rules unless
-    /// new ones are given), and/or the switching policy of every saved role ranking — which
+    /// `provider.roles.set`: saves one or more roles' rankings (each keeping its switching
+    /// policy, and its allow / deny rules unless new ones are given), and/or the switching policy of every saved role ranking — which
     /// never changes who is ranked.
     pub fn set_roles(&self, spec: RolesSetSpec) -> Result<Value, HubError> {
-        if spec.roles.is_empty() || spec.roles.len() > crate::roles::WORK_ROLES.len() {
-            return Err(HubError::invalid("choose a ranking for 1-8 roles"));
+        if spec.roles.is_empty() || spec.roles.len() > crate::roles::CanonicalRole::ALL.len() {
+            return Err(HubError::invalid("choose a ranking for 1-15 roles"));
         }
         // The person has now chosen their roles: the setup notice has done its job, and every
         // account they could choose from counts as offered (left out on purpose stays out).
@@ -8054,28 +8144,26 @@ impl ProviderHub {
             |inner| {
                 let mut chains = Vec::new();
                 for ranking in &spec.roles {
-                    let work = crate::roles::work_role(&ranking.role).ok_or_else(|| {
-                        HubError::invalid(format!("unknown role `{}`", ranking.role))
-                    })?;
-                    if chains.iter().any(|c: &ProviderChain| {
-                        c.scope.role.as_deref() == Some(work.routing_roles[0])
-                    }) {
+                    // Only a canonical name: an older one (`lead`, `chat`, `triager`) may
+                    // stand for several roles or none the page lists.
+                    let role =
+                        crate::roles::CanonicalRole::parse(&ranking.role).ok_or_else(|| {
+                            HubError::invalid(format!("unknown role `{}`", ranking.role))
+                        })?;
+                    if chains
+                        .iter()
+                        .any(|c: &ProviderChain| c.scope.role.as_deref() == Some(role.as_str()))
+                    {
                         return Err(HubError::invalid("each role can be ranked once"));
                     }
                     // A first ranking takes the switching settings already chosen.
-                    let mut written = crate::roles::ranking_chains(work, &ranking.entries, |id| {
-                        Some(inner.state.chains.chains.get(id).map_or_else(
-                            || inner.state.chains.default_policy.clone(),
-                            |c| c.policy.clone(),
-                        ))
-                    });
+                    let mut written =
+                        crate::roles::ranking_chain(&inner.state.chains, role, &ranking.entries);
                     if let Some(rules) = &ranking.rules {
                         let any = !rules.allow.is_empty() || !rules.deny.is_empty();
-                        for chain in &mut written {
-                            chain.policy.role_models = any.then(|| rules.clone());
-                        }
+                        written.policy.role_models = any.then(|| rules.clone());
                     }
-                    chains.extend(written);
+                    chains.push(written);
                 }
                 let first = chains.remove(0);
                 Ok(ChainSetSpec {
@@ -8100,6 +8188,7 @@ impl ProviderHub {
                     .collect();
                 config.roles_setup_notice.clear();
                 config.roles_setup_unused_projects.clear();
+                config.roles_merged.clear();
                 for ranking in &spec.roles {
                     let chosen = ranking.entries.iter().filter_map(|e| {
                         ProviderInstanceId::parse(&e.instance_id)
@@ -9270,6 +9359,9 @@ impl ProviderHub {
                 }
                 if let Some(e) = exec {
                     e.record_xdg_config_home(ctx.env.get("XDG_CONFIG_HOME"));
+                    e.record_inherited_env(
+                        ctx.env.vars().iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                    );
                     e.record_claude_config_dir(ctx.env.get("CLAUDE_CONFIG_DIR"));
                 }
                 let driver = self.factory.driver(&inst);
@@ -9284,7 +9376,7 @@ impl ProviderHub {
                 } else {
                     None
                 };
-                if !caps.satisfies(spec.allowed_tools.as_deref(), spec.max_turns) {
+                if !caps.satisfies(spec.allowed_tools.as_deref()) {
                     // Defence in depth: routing already excluded non-enforcing accounts, but
                     // capabilities can change between the gate and dispatch. Never dispatch.
                     let _ = inner.attempts.finish(&fence);
@@ -9421,10 +9513,15 @@ impl ProviderHub {
                     mcp_servers: spec.mcp_servers.clone(),
                     fork_session: false,
                     allowed_tools: spec.allowed_tools.clone(),
-                    max_turns: spec.max_turns,
+                    max_turns: forwarded_max_turns(
+                        &inst.driver,
+                        caps.enforces_max_turns,
+                        spec.max_turns,
+                    ),
                     options,
                     no_native_agents: spec.role.as_deref() == Some(ORCHESTRATOR_ROLE),
-                    own_mcp_only: crate::roles::work_role_id(spec.role.as_deref()) != "chat",
+                    own_mcp_only: crate::roles::recorded_role(spec.role.as_deref())
+                        != "orchestrator",
                 };
                 if exec.is_some_and(|e| e.cancel.is_cancelled()) {
                     let _ = inner.attempts.finish(&fence);
@@ -9492,6 +9589,8 @@ impl ProviderHub {
                 self.emit(events);
                 let fallback_reason = fallback_reason(&e.decisions, selection.position);
                 let weak = e.standing.get(selection.position) == Some(&Standing::Weak);
+                let executed_role =
+                    crate::roles::routing_role(e.role.as_deref().unwrap_or(ORCHESTRATOR_ROLE));
                 Dispatch {
                     ctx,
                     driver,
@@ -9506,6 +9605,7 @@ impl ProviderHub {
                     person_wait_ms: 0,
                     fallback_reason,
                     weak,
+                    executed_role,
                     sandbox_candidate,
                 }
             };
@@ -9845,6 +9945,11 @@ impl ProviderHub {
                 };
                 HubError::invalid(e.message).with_data(json!({ "reason": reason }))
             })?;
+        // `max_turns` alone never excludes any account or driver: drivers that enforce it
+        // natively apply it, and others run without a turn cap.
+        if spec.allowed_tools.is_none() {
+            return Ok(None);
+        }
         let strict = spec.strict_pin && spec.model.is_some();
         let (instances, candidate_ids) = {
             let inner = self.lock();
@@ -9917,7 +10022,7 @@ impl ProviderHub {
             let enforces = self.context(inst).is_ok_and(|ctx| {
                 let caps = self.factory.driver(inst).capabilities(&ctx);
                 (!spec.ephemeral || caps.cancellation)
-                    && caps.satisfies(spec.allowed_tools.as_deref(), spec.max_turns)
+                    && caps.satisfies(spec.allowed_tools.as_deref())
             });
             if !enforces {
                 unenforcing.insert(inst.instance_id.fold_key());
@@ -10119,6 +10224,8 @@ impl ProviderHub {
             "workflow_id": spec.workflow_id,
             "status": "completed",
             "selected": d.selection,
+            // The role the dispatch that ran was admitted as (D15-1 `executed_role`).
+            "executed_role": d.executed_role,
             "provider": inst.driver.display_provider(),
             "output": outcome.output,
             "native_thread_id": outcome.native_thread_id,
@@ -12760,7 +12867,7 @@ mod account_reuse_tests {
         wait_for_refresh(&refreshed, "claude");
         hub.set_roles(
             serde_json::from_value(json!({"roles": [
-                {"role": "chat", "entries": [{"instance_id": "first", "model": ""}]}
+                {"role": "orchestrator", "entries": [{"instance_id": "first", "model": ""}]}
             ]}))
             .unwrap(),
         )
@@ -13871,6 +13978,9 @@ mod r17_findings {
             "ux-designer",
             "writer",
             "tech-writer",
+            "tech_writer",
+            "scrum_master",
+            "support",
         ] {
             assert_eq!(
                 default_role_turn_options(Some(role), &codex_opts),
@@ -13893,6 +14003,9 @@ mod r17_findings {
             "coder",
             "security",
             "SECURITY",
+            "pentester",
+            "sre",
+            "dba",
         ] {
             assert_eq!(
                 default_role_turn_options(Some(role), &codex_opts),

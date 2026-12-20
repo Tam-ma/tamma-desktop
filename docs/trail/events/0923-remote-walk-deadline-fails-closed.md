@@ -48,6 +48,14 @@ Loops on the failing commit never reproduced it:
   and CI runs them at 0 ms so a new one fails on every run, not only on a slow runner.
 - `cargo test --test a --test b` stops at the first failing binary. Mutation runs need
   `--no-fail-fast`, or the later binaries' results are silently missing.
+- A Windows run found fixture paths put unquoted into command lines: a shell reads each `\` as
+  an escape, so the tests checked another path. They are single-quoted now. It also found
+  `GIT_CONFIG_GLOBAL=/dev/null` failing closed there: git for Windows opens it as `nul`, an empty
+  config, so it is kept as written.
+- Merging #926 (includes followed) and #934 (inherited environment): the url count was summed
+  once per file, so a file that includes others would not have counted theirs. The count is now
+  kept with the include state, across every file of one read, and tested at the cap. An include
+  Tamma can't follow is a config it can't read, so it scores 101 like the others.
 
 ## Keep doing
 - A test that checks what a walk finds sets `with_walk_budget` (#326). A test of the timeout

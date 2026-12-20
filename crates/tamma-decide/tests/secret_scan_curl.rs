@@ -6,6 +6,8 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/foreign_env.rs"]
+mod foreign_env;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -44,6 +46,7 @@ impl Run {
 
     fn ctx(&self, net: NetPolicy) -> MatchContext {
         MatchContext::for_run(&self.wt)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_cwd(&self.wt)
             .with_home_dir(&self.home)
             .with_net(net)
@@ -1140,4 +1143,12 @@ fn known_and_approved_hosts_need_https_for_secret_sends() {
             }
         }
     }
+}
+
+/// Every other test here reads the same with every single-letter name set in this process's
+/// environment, as a CI job's `env:` may set `T`: the classifier reads only the environment
+/// a test gives it.
+#[test]
+fn the_tests_read_the_same_with_short_names_set() {
+    foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");
 }

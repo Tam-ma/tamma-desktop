@@ -3,7 +3,7 @@
 //!
 //! Runs through the real daemon wiring (`MockBrain` → `DaemonExecutor` + `BrainDev` →
 //! `Workflows` → `HubAgent` → `ActiveTurnRegistry` → `ProviderHub` → store A) with a distinct
-//! account and model ranked per owner role in [`WORK_ROLES`].
+//! account and model ranked per canonical role in [`CanonicalRole::ALL`].
 //!
 //! Asserts that for every turn, every role-bearing event (`DEVRUN.RUN.STEPPED`,
 //! `WORKFLOW.INPUTS.RECORDED`, `ACT.SESSION.STARTED`, `DECISION.AUDIT.MADE`,
@@ -26,7 +26,7 @@ use tamma_brain_client::mock::{DevPolicy, MockBrain};
 use tamma_core::act_events as act;
 use tamma_providers::driver::{TokenUsage, TurnOutcome, UsageReported};
 use tamma_providers::drivers::{InteractiveTurn, ScriptedFactory};
-use tamma_providers::roles::WORK_ROLES;
+use tamma_providers::roles::CanonicalRole;
 use tamma_workflows::devruns::{
     coding, DevBackend, DevDecision, Kind, LocalBackend, StartSpec, StepReceipt,
 };
@@ -220,9 +220,9 @@ fn init_repo(repo: &Path) {
 
 async fn setup_roles(c: &mut Client) {
     let mut role_rankings = Vec::new();
-    for w in WORK_ROLES {
-        let acct = format!("acct-{}", w.id);
-        let model = format!("model-{}", w.id);
+    for r in CanonicalRole::ALL {
+        let acct = format!("acct-{r}");
+        let model = format!("model-{r}");
         c.call(
             "provider.account.register",
             json!({
@@ -236,7 +236,7 @@ async fn setup_roles(c: &mut Client) {
         .await
         .unwrap();
         role_rankings.push(json!({
-            "role": w.id,
+            "role": r.as_str(),
             "entries": [{"instance_id": acct, "model": model}],
         }));
     }

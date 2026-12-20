@@ -17,6 +17,7 @@ mod brain_keychain;
 mod brain_requirements;
 pub mod client;
 pub mod daemon;
+pub mod flow_roles;
 mod github_host;
 mod handoff_host;
 pub mod ipc;

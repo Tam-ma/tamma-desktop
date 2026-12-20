@@ -1,6 +1,7 @@
 /**
- * Roles: the kinds of work Tamma routes, each with an ordered list of accounts and
- * models (`provider.roles.get` / `provider.roles.set`). The first available entry does the
+ * Roles: the canonical roles Tamma routes AI turns as, each with an ordered list of accounts
+ * and models (`provider.roles.get` / `provider.roles.set`). The daemon lists only the roles the
+ * active tier's implemented flows run turns as (`tier`: local, lite or full). The first available entry does the
  * work; when it runs out of quota, is unavailable or keeps failing, the next one takes over.
  *
  * Pure: parsing, keyboard and drag reordering, and the save payload. The page and the
@@ -9,9 +10,29 @@
 import { arr, obj, type SettingsEntry } from "../ipc/daemon-ops";
 import type { ModelChoice } from "../config/settings-routing";
 
-/** The kinds of work, Chat (the project's Tamma) first. Mirrors `tamma_providers::roles::WORK_ROLES`. */
-export const WORK_ROLE_IDS = ["chat", "developer", "tester", "architect", "reviewer", "writer", "ux_designer", "lead"] as const;
-export type WorkRoleId = (typeof WORK_ROLE_IDS)[number];
+/** The 15 canonical roles in Settings order, the orchestrator first. Mirrors `tamma_core::roles::CanonicalRole::ALL`. */
+export const ROLE_IDS = [
+  "orchestrator",
+  "product_owner",
+  "developer",
+  "devops",
+  "sre",
+  "tester",
+  "architect",
+  "reviewer",
+  "pentester",
+  "tech_writer",
+  "ux_designer",
+  "researcher",
+  "dba",
+  "scrum_master",
+  "support",
+] as const;
+export type RoleId = (typeof ROLE_IDS)[number];
+
+/** Tamma AI off (local), or the engine the brain settings choose. */
+export const TIERS = ["local", "lite", "full"] as const;
+export type Tier = (typeof TIERS)[number];
 
 export interface RoleRules {
   allow: string[];
@@ -19,13 +40,11 @@ export interface RoleRules {
 }
 
 export interface RoleRow {
-  id: WorkRoleId;
+  id: RoleId;
   /** False when no ranking is saved yet (the suggested order is shown instead). */
   saved: boolean;
   entries: SettingsEntry[];
   rules: RoleRules | null;
-  /** Steps of this role that had their own order before roles existed. */
-  olderOrders: string[];
 }
 
 /**
@@ -44,19 +63,30 @@ export interface RoleSuggestion {
 
 export interface RolesView {
   revision: number;
+  /** The tier whose roles are listed; null from a daemon that does not say. */
+  tier: Tier | null;
   roles: RoleRow[];
   /** The signed-in order on each account's default model (the Chat account first). */
   suggested: SettingsEntry[];
   /** What is suggested for each role; a role without one falls back to `suggested`. */
-  suggestedByRole: Partial<Record<WorkRoleId, RoleSuggestion>>;
+  suggestedByRole: Partial<Record<RoleId, RoleSuggestion>>;
   /** Some role has no ranking yet: ask before the first run. */
   needsRanking: boolean;
   /** Kinds of work Tamma set up from the person's existing choices when it was upgraded, until they save. */
-  setupNotice: WorkRoleId[];
+  setupNotice: RoleId[];
   /** Projects whose own order without a role the upgrade left unused (the roles decide), until they save. */
   unusedProjectOrders: string[];
   /** Signed-in accounts recently appended as the last fallback of saved roles (newest last). */
-  appended: { instanceId: string; account: string; workRoles: WorkRoleId[]; revision: number }[];
+  appended: { instanceId: string; account: string; workRoles: RoleId[]; revision: number }[];
+  /** Roles whose ranking the upgrade merged from several older steps' orders, each as saved, until they save. */
+  merged: MergedRanking[];
+}
+
+/** Several older steps' orders (`from`: the older step's name) that became one role's ranking. */
+export interface MergedRanking {
+  role: RoleId;
+  project: string | null;
+  orders: { from: string; entries: SettingsEntry[] }[];
 }
 
 const entry = (v: unknown): SettingsEntry | null => {
@@ -66,23 +96,42 @@ const entry = (v: unknown): SettingsEntry | null => {
 const entries = (v: unknown): SettingsEntry[] => arr(v).flatMap((e) => entry(e) ?? []);
 const strings = (v: unknown): string[] => arr(v).filter((s): s is string => typeof s === "string");
 
-export function isWorkRole(id: unknown): id is WorkRoleId {
-  return typeof id === "string" && (WORK_ROLE_IDS as readonly string[]).includes(id);
+export function isRole(id: unknown): id is RoleId {
+  return typeof id === "string" && (ROLE_IDS as readonly string[]).includes(id);
 }
 
-/** Reads `provider.roles.get`. Unknown roles are dropped; the known ones keep the fixed order. */
+/**
+ * The Roles page's former kinds of work that stand for exactly one canonical role, as
+ * `tamma_core::roles::LEGACY` maps them. `lead` stood for two (product owner and researcher),
+ * so it names none. A Map, so a name like "constructor" finds nothing.
+ */
+const FORMER_ROLES: ReadonlyMap<string, RoleId> = new Map([
+  ["chat", "orchestrator"],
+  ["writer", "tech_writer"],
+]);
+
+/**
+ * The one canonical role a name stands for, however it is written ("Tech writer", "tech-writer"
+ * and "tech_writer" are one), including the former names above. Null for any other name.
+ */
+export function canonicalRoleOf(name: string): RoleId | null {
+  const id = name.trim().toLowerCase().replace(/[\s_-]+/g, "_");
+  return isRole(id) ? id : (FORMER_ROLES.get(id) ?? null);
+}
+
+/** Reads `provider.roles.get`. Only the roles it lists are shown (unknown names are dropped), in the fixed order. */
 export function parseRolesView(raw: unknown): RolesView {
   const o = obj(raw);
-  const byId = new Map<WorkRoleId, RoleRow>();
+  const byId = new Map<RoleId, RoleRow>();
   for (const r of arr(o["roles"]).map(obj)) {
-    if (!isWorkRole(r["id"])) continue;
+    if (!isRole(r["id"])) continue;
     const rules = r["rules"] && typeof r["rules"] === "object" ? { allow: strings(obj(r["rules"])["allow"]), deny: strings(obj(r["rules"])["deny"]) } : null;
-    byId.set(r["id"], { id: r["id"], saved: r["saved"] === true, entries: entries(r["entries"]), rules, olderOrders: strings(r["older_orders"]) });
+    byId.set(r["id"], { id: r["id"], saved: r["saved"] === true, entries: entries(r["entries"]), rules });
   }
-  const roles = WORK_ROLE_IDS.flatMap((id) => byId.get(id) ?? []);
+  const roles = ROLE_IDS.flatMap((id) => byId.get(id) ?? []);
   const byRole = obj(o["suggested_by_role"]);
-  const suggestedByRole: Partial<Record<WorkRoleId, RoleSuggestion>> = {};
-  for (const id of WORK_ROLE_IDS) {
+  const suggestedByRole: Partial<Record<RoleId, RoleSuggestion>> = {};
+  for (const id of ROLE_IDS) {
     if (!(id in byRole)) continue;
     const r = obj(byRole[id]);
     const text = (v: unknown) => (typeof v === "string" && v.trim() ? v : null);
@@ -90,17 +139,27 @@ export function parseRolesView(raw: unknown): RolesView {
   }
   return {
     revision: typeof o["revision"] === "number" ? o["revision"] : 0,
+    tier: (TIERS as readonly unknown[]).includes(o["tier"]) ? (o["tier"] as Tier) : null,
     roles,
     suggested: entries(o["suggested"]),
     suggestedByRole,
     needsRanking: o["needs_ranking"] === true || roles.some((r) => !r.saved),
-    setupNotice: arr(o["setup_notice"]).filter(isWorkRole),
+    setupNotice: arr(o["setup_notice"]).filter(isRole),
     unusedProjectOrders: strings(o["setup_unused_projects"]),
     appended: arr(o["appended"]).flatMap((raw) => {
       const a = obj(raw);
       if (typeof a["instance_id"] !== "string" || typeof a["revision"] !== "number") return [];
       const account = typeof a["account"] === "string" && a["account"] ? a["account"] : a["instance_id"];
-      return [{ instanceId: a["instance_id"], account, workRoles: arr(a["work_roles"]).filter(isWorkRole), revision: a["revision"] }];
+      return [{ instanceId: a["instance_id"], account, workRoles: arr(a["work_roles"]).filter(isRole), revision: a["revision"] }];
+    }),
+    merged: arr(o["merged"]).flatMap((raw) => {
+      const m = obj(raw);
+      if (!isRole(m["role"])) return [];
+      const orders = arr(m["orders"]).flatMap((o) => {
+        const order = obj(o);
+        return typeof order["from"] === "string" ? [{ from: order["from"], entries: entries(order["entries"]) }] : [];
+      });
+      return orders.length > 1 ? [{ role: m["role"], project: typeof m["project"] === "string" ? m["project"] : null, orders }] : [];
     }),
   };
 }
@@ -160,7 +219,7 @@ export function deniedByRules(
 }
 
 /** What is suggested for a role: its own suggestion, else the signed-in order. */
-export function suggestionFor(view: Pick<RolesView, "suggested" | "suggestedByRole">, role: WorkRoleId): RoleSuggestion {
+export function suggestionFor(view: Pick<RolesView, "suggested" | "suggestedByRole">, role: RoleId): RoleSuggestion {
   return view.suggestedByRole[role] ?? { entries: [...view.suggested], specific: false, label: null, reason: null };
 }
 
@@ -174,10 +233,10 @@ export function effectiveEntries(row: RoleRow, suggested: readonly SettingsEntry
 
 /**
  * The `roles_set` payload that saves every role without a ranking: the order already shown
- * for it (an older order of one of its steps), else its suggestion. A role with a saved
+ * for it, else its suggestion. A role with a saved
  * ranking is never in it.
  */
-export function suggestedRankings(view: RolesView): { role: WorkRoleId; entries: SettingsEntry[] }[] {
+export function suggestedRankings(view: RolesView): { role: RoleId; entries: SettingsEntry[] }[] {
   return view.roles.flatMap((r) => {
     if (r.saved) return [];
     const entries = effectiveEntries(r, suggestionFor(view, r.id).entries);
@@ -255,22 +314,22 @@ export function entryLabel(entry: SettingsEntry, choices: readonly ModelChoice[]
 }
 
 /**
- * Roles to save: a list that differs from what is saved, a role not saved yet (or whose steps
- * still have different older orders) once it has entries, and changed allow / deny rules.
+ * Roles to save: a list that differs from what is saved, a role not saved yet once it has
+ * entries, and changed allow / deny rules.
  */
 export function changedRoles(
   view: RolesView,
-  draft: Readonly<Partial<Record<WorkRoleId, readonly SettingsEntry[]>>>,
-  rules: Readonly<Partial<Record<WorkRoleId, RoleRules>>> = {},
-): { role: WorkRoleId; entries: SettingsEntry[]; rules?: RoleRules }[] {
+  draft: Readonly<Partial<Record<RoleId, readonly SettingsEntry[]>>>,
+  rules: Readonly<Partial<Record<RoleId, RoleRules>>> = {},
+): { role: RoleId; entries: SettingsEntry[]; rules?: RoleRules }[] {
   return view.roles.flatMap((row) => {
     const list = draft[row.id] ?? [];
     const sameList = list.length === row.entries.length && list.every((e, i) => entryKey(e) === entryKey(row.entries[i]!));
     const rulesChanged = !sameRules(row.rules, rules[row.id]);
-    // A role the upgrade set up (or any role while it notes a project's unused order) is
-    // pending until the person saves: saving keeps them and retires the note.
-    const noted = view.setupNotice.includes(row.id) || view.unusedProjectOrders.length > 0;
-    const pending = !row.saved || row.olderOrders.length > 0 || (noted && list.length > 0);
+    // A role the upgrade set up or merged (or any role while it notes a project's unused
+    // order) is pending until the person saves: saving keeps them and retires the note.
+    const noted = view.setupNotice.includes(row.id) || view.unusedProjectOrders.length > 0 || view.merged.some((m) => m.role === row.id);
+    const pending = !row.saved || (noted && list.length > 0);
     if (!pending && sameList && !rulesChanged) return [];
     // A role with no ranking yet and nothing in its list has nothing to save. (A saved role
     // emptied out is sent so the save can refuse it.)
@@ -280,5 +339,5 @@ export function changedRoles(
 }
 
 /** Catalog keys of a role's name and one-line help. */
-export const roleNameKey = (id: WorkRoleId) => `roles.${id}` as const;
-export const roleHelpKey = (id: WorkRoleId) => `roles.${id}.help` as const;
+export const roleNameKey = (id: RoleId) => `roles.${id}` as const;
+export const roleHelpKey = (id: RoleId) => `roles.${id}.help` as const;

@@ -4,6 +4,8 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/foreign_env.rs"]
+mod foreign_env;
 use std::path::{Path, PathBuf};
 
 use tamma_decide::matrix::{
@@ -59,6 +61,7 @@ impl Run {
 
     fn ctx(&self) -> MatchContext {
         MatchContext::for_run(&self.wt)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_cwd(&self.wt)
             .with_home_dir(&self.home)
             .with_scratch_root(self.wt.parent().unwrap().join("tmp"))
@@ -494,7 +497,9 @@ fn git_init_only_in_a_fresh_run_folder() {
     );
     let tmp = tempfile::tempdir().unwrap();
     let fresh = tamma_core::paths::canonicalize(tmp.path()).unwrap();
-    let ctx = MatchContext::for_run(&fresh).with_cwd(&fresh);
+    let ctx = MatchContext::for_run(&fresh)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+        .with_cwd(&fresh);
     let cls = run.bash_in(&ctx, "git init");
     assert_eq!((cls.action_id.as_str(), cls.level), ("git.init", 25));
     assert!(run.bash_in(&ctx, "git init --bare").level > 75);
@@ -1624,4 +1629,12 @@ fn sandbox_verified_s1_blocks_interpreter_to_read_and_redirected_code() {
             "node --test 2>&1 | grep -cE \"^not ok\"",
         ],
     );
+}
+
+/// Every other test here reads the same with every single-letter name set in this process's
+/// environment, as a CI job's `env:` may set `T`: the classifier reads only the environment
+/// a test gives it.
+#[test]
+fn the_tests_read_the_same_with_short_names_set() {
+    foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");
 }

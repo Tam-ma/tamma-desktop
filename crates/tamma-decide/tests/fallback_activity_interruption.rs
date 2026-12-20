@@ -29,7 +29,9 @@ fn an_interrupted_activity_subscriber_returns_an_unknown_step_for_personal_revie
     let call = ToolCall::Mcp {
         tool_name: "fixture.lookup".into(),
     };
-    let ctx = MatchContext::default().with_log_fallbacks(true);
+    let ctx = MatchContext::default()
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+        .with_log_fallbacks(true);
     let result = tracing::subscriber::with_default(InterruptedActivity, || {
         classify_step(shipped_matrix(), &ctx, std::slice::from_ref(&call))
     });

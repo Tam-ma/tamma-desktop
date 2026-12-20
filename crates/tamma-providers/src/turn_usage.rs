@@ -199,9 +199,10 @@ pub struct TurnUsageRecord {
     /// The run (workflow) this turn belongs to, when any.
     #[serde(default)]
     pub run_id: Option<String>,
-    /// The owner's role whose model list ran the turn (from [`crate::roles::WORK_ROLES`]: `chat`,
-    /// `developer`, `tester`, `architect`, `reviewer`, `writer`, `ux_designer`, `lead`, or
-    /// `decisions`).
+    /// The canonical role whose model list ran the turn ([`crate::roles::recorded_role`]:
+    /// `orchestrator`, `developer`, `product_owner`, ..., or a name that is no role such as
+    /// `decisions`). Records written before D15-1 hold the former page ids (`chat`, `lead`,
+    /// `writer`).
     pub role: String,
     /// The agent (thread, Tamma AI role or service) that took the turn.
     pub agent_id: String,
@@ -1659,7 +1660,7 @@ mod tests {
         };
         let s = summarize(&recs, &filter, &[GroupBy::Role, GroupBy::Run]);
         let roles = &s.groups[&GroupBy::Role];
-        let orc = roles.iter().find(|r| r.key == "chat").unwrap();
+        let orc = roles.iter().find(|r| r.key == "orchestrator").unwrap();
         assert_eq!(orc.turns, 2, "Tamma's own turns are counted");
         let cost: Micros = roles.iter().map(|r| r.equivalent_cost_micros).sum();
         let turns: u64 = roles.iter().map(|r| r.turns).sum();

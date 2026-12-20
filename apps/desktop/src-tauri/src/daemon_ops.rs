@@ -13,6 +13,7 @@ use crate::ipc::CommandError;
 use crate::native_consent::{self, Attestation, ConsentError, ATTESTATION_PARAM};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use tamma_core::roles::CanonicalRole;
 
 const MAX_ID: usize = 128;
 const MAX_PATH: usize = 4096;
@@ -254,18 +255,6 @@ pub struct RoleRanking {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<SettingsRoleModels>,
 }
-
-/// The kinds of work the Roles page ranks (mirrors `tamma_providers::roles::WORK_ROLES`).
-const WORK_ROLES: &[&str] = &[
-    "chat",
-    "developer",
-    "tester",
-    "architect",
-    "reviewer",
-    "writer",
-    "ux_designer",
-    "lead",
-];
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -2137,6 +2126,9 @@ const DEVRUNS_CHOICES: &[&str] = &[
     "known_issue_fix_next",
     "tech_debt",
     "tech_debt_fix_next",
+    "restore_red_tests",
+    "approve_red_edit",
+    "back_to_coding",
     "approve",
     "skip",
 ];
@@ -3631,11 +3623,12 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             roles,
             expected_revision,
         } => {
-            if roles.is_empty() || roles.len() > WORK_ROLES.len() {
-                return Err(bad("choose a ranking for 1-8 roles"));
+            // The 15 canonical roles (D15-1); an older name (`chat`, `lead`, `triager`) is refused.
+            if roles.is_empty() || roles.len() > CanonicalRole::ALL.len() {
+                return Err(bad("choose a ranking for 1-15 roles"));
             }
             for ranking in roles {
-                if !WORK_ROLES.contains(&ranking.role.as_str()) {
+                if CanonicalRole::parse(&ranking.role).is_none() {
                     return Err(bad("unknown role"));
                 }
                 if ranking.entries.is_empty() || ranking.entries.len() > 64 {
@@ -7506,7 +7499,7 @@ mod tests {
     fn roles_set_names_roles_never_unknown_ones_and_forks_name_no_account() {
         let set = op(json!({"op": "roles_set", "roles": [
             {"role": "reviewer", "entries": [{"instance_id": "codex-1", "model": ""}]},
-            {"role": "chat", "entries": [{"instance_id": "claude-1", "model": "opus"}]}
+            {"role": "orchestrator", "entries": [{"instance_id": "claude-1", "model": "opus"}]}
         ]}))
         .unwrap();
         let (method, params) = plan(&set).unwrap();
@@ -7517,6 +7510,10 @@ mod tests {
         for bad in [
             json!({"op": "roles_set", "roles": []}),
             json!({"op": "roles_set", "roles": [{"role": "pilot", "entries": [{"instance_id": "a", "model": ""}]}]}),
+            // Older names are not roles any more (D15-1).
+            json!({"op": "roles_set", "roles": [{"role": "chat", "entries": [{"instance_id": "a", "model": ""}]}]}),
+            json!({"op": "roles_set", "roles": [{"role": "triager", "entries": [{"instance_id": "a", "model": ""}]}]}),
+            json!({"op": "roles_set", "roles": [{"role": "lead", "entries": [{"instance_id": "a", "model": ""}]}]}),
             json!({"op": "roles_set", "roles": [{"role": "tester", "entries": []}]}),
         ] {
             assert!(plan(&op(bad.clone()).unwrap()).is_err(), "{bad}");

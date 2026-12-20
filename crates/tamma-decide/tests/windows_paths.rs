@@ -46,6 +46,7 @@ impl Run {
 
     fn ctx(&self) -> MatchContext {
         MatchContext::for_run(&self.wt)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_cwd(&self.wt)
             .with_home_dir(&self.home)
     }

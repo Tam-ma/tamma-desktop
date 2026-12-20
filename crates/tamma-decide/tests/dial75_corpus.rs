@@ -5,6 +5,9 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/foreign_env.rs"]
+mod foreign_env;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -36,6 +39,7 @@ struct Run {
 impl Run {
     fn ctx(&self) -> MatchContext {
         MatchContext::for_run(&self.worktree)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_cwd(&self.worktree)
             .with_home_dir(&self.home)
             .with_scratch_root(&self.scratch)
@@ -669,6 +673,14 @@ fn a_missing_cli_installs_into_the_run_folder_never_globally() {
         "npm i --global=FALSE wrangler",
         "npm i -g=0 wrangler",
         "npm i --global= wrangler",
+        // A location Tamma can't read may be `global`: `+=` appends to a value it doesn't
+        // know, which may be empty or the start of `global`.
+        "npm_config_global+=true npm i wrangler",
+        "npm_config_location+=global npm i wrangler",
+        "npm_config_location+=bal npm i wrangler",
+        "export npm_config_location+=global && npm i wrangler",
+        "export npm_config_location+=bal && npm i wrangler",
+        "npm_config_location=\"$LOC\" npm i wrangler",
     ] {
         let cls = bash(&run, &ctx, global);
         assert_eq!(
@@ -829,4 +841,11 @@ fn reading_a_test_file_through_a_symlink_out_of_the_run_folder_still_asks() {
             cls.action_id
         );
     }
+}
+
+/// Every other test here reads the same with every single-letter name set in this process's
+/// environment, as a CI job's `env:` may set `T`.
+#[test]
+fn the_tests_read_the_same_with_short_names_set() {
+    foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");
 }

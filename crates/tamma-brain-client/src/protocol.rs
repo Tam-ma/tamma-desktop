@@ -10,6 +10,7 @@
 //! request types that the server marks `deny_unknown_fields` keep that attribute here too.
 
 use serde::{Deserialize, Serialize};
+pub use tamma_core::roles::CanonicalRole;
 
 /// Protocol version string echoed in every response.
 pub const PROTOCOL_VERSION: &str = "v1";
@@ -21,6 +22,11 @@ pub const PROTOCOL_VERSION: &str = "v1";
 pub const PROTOCOL_VERSION_V2: &str = "v2";
 /// Request header negotiating the protocol version on `POST /v1/workflows/start`.
 pub const PROTOCOL_VERSION_HEADER: &str = "x-tamma-protocol-version";
+/// Request header advertising comma-separated client capabilities (such as `optional_max_turns`)
+/// on every `POST /v1/workflows/start` and `POST /v1/lite/workflows/start`. Carried as a header
+/// (like [`PROTOCOL_VERSION_HEADER`]) so plain v1 start bodies stay compatible with strict v1-only
+/// servers that reject unknown body fields.
+pub const CLIENT_CAPABILITIES_HEADER: &str = "x-tamma-client-capabilities";
 
 /// Header carrying the device-bound DPoP proof.
 pub const DPOP_HEADER: &str = "x-tamma-dpop";
@@ -128,27 +134,114 @@ pub enum CellPool {
     Saas,
 }
 
-/// Agent role a step must be executed as.
+/// Agent role a step must be executed as (D15-1).
+///
+/// The 15 canonical roles ([`tamma_core::roles::CanonicalRole`]) plus the three v1/v2 names a
+/// run started before v3 still sends: `planner`, `implementer` and `repairer`. Those keep
+/// their own name on the wire and their step semantics here (a repairer's step reads the last
+/// check output, a planner's step saves the plan), and route as their canonical role
+/// ([`Role::canonical`]): `architect`, `developer`, `developer`. Any other name, `triager`
+/// included, fails to deserialize, so a directive carrying it is rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
-    Planner,
-    Implementer,
-    Tester,
-    Repairer,
-    Reviewer,
     Orchestrator,
+    ProductOwner,
+    Developer,
+    Devops,
+    Sre,
+    Tester,
+    Architect,
+    Reviewer,
+    Pentester,
+    TechWriter,
+    UxDesigner,
+    Researcher,
+    Dba,
+    ScrumMaster,
+    Support,
+    /// v1/v2: routes as [`Role::Architect`].
+    Planner,
+    /// v1/v2: routes as [`Role::Developer`].
+    Implementer,
+    /// v1/v2: routes as [`Role::Developer`].
+    Repairer,
 }
 
 impl Role {
+    /// The 15 canonical roles, in [`tamma_core::roles::CanonicalRole::ALL`]'s order.
+    pub const ALL_CANONICAL: [Role; 15] = [
+        Role::Orchestrator,
+        Role::ProductOwner,
+        Role::Developer,
+        Role::Devops,
+        Role::Sre,
+        Role::Tester,
+        Role::Architect,
+        Role::Reviewer,
+        Role::Pentester,
+        Role::TechWriter,
+        Role::UxDesigner,
+        Role::Researcher,
+        Role::Dba,
+        Role::ScrumMaster,
+        Role::Support,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Role::Planner => "planner",
             Role::Implementer => "implementer",
-            Role::Tester => "tester",
             Role::Repairer => "repairer",
-            Role::Reviewer => "reviewer",
-            Role::Orchestrator => "orchestrator",
+            other => other.canonical().as_str(),
+        }
+    }
+
+    /// The canonical role this step's turn routes and records as.
+    pub const fn canonical(self) -> CanonicalRole {
+        match self {
+            Role::Orchestrator => CanonicalRole::Orchestrator,
+            Role::ProductOwner => CanonicalRole::ProductOwner,
+            Role::Developer | Role::Implementer | Role::Repairer => CanonicalRole::Developer,
+            Role::Devops => CanonicalRole::Devops,
+            Role::Sre => CanonicalRole::Sre,
+            Role::Tester => CanonicalRole::Tester,
+            Role::Architect | Role::Planner => CanonicalRole::Architect,
+            Role::Reviewer => CanonicalRole::Reviewer,
+            Role::Pentester => CanonicalRole::Pentester,
+            Role::TechWriter => CanonicalRole::TechWriter,
+            Role::UxDesigner => CanonicalRole::UxDesigner,
+            Role::Researcher => CanonicalRole::Researcher,
+            Role::Dba => CanonicalRole::Dba,
+            Role::ScrumMaster => CanonicalRole::ScrumMaster,
+            Role::Support => CanonicalRole::Support,
+        }
+    }
+
+    /// A v1/v2 name (`planner`, `implementer`, `repairer`).
+    pub const fn is_legacy(self) -> bool {
+        matches!(self, Role::Planner | Role::Implementer | Role::Repairer)
+    }
+}
+
+impl From<CanonicalRole> for Role {
+    fn from(role: CanonicalRole) -> Self {
+        match role {
+            CanonicalRole::Orchestrator => Role::Orchestrator,
+            CanonicalRole::ProductOwner => Role::ProductOwner,
+            CanonicalRole::Developer => Role::Developer,
+            CanonicalRole::Devops => Role::Devops,
+            CanonicalRole::Sre => Role::Sre,
+            CanonicalRole::Tester => Role::Tester,
+            CanonicalRole::Architect => Role::Architect,
+            CanonicalRole::Reviewer => Role::Reviewer,
+            CanonicalRole::Pentester => Role::Pentester,
+            CanonicalRole::TechWriter => Role::TechWriter,
+            CanonicalRole::UxDesigner => Role::UxDesigner,
+            CanonicalRole::Researcher => Role::Researcher,
+            CanonicalRole::Dba => Role::Dba,
+            CanonicalRole::ScrumMaster => Role::ScrumMaster,
+            CanonicalRole::Support => Role::Support,
         }
     }
 }
@@ -264,10 +357,21 @@ pub struct StartRunRequest {
 /// The client runs the `file_issue` step: it files (or reuses, by exact title) a tracker issue
 /// for review findings deferred as a known issue or tech debt (Tamma #745).
 pub const CAPABILITY_FILE_ISSUE: &str = "file_issue";
+/// The client accepts `ExactCall::ProviderTurn` when `max_turns` is omitted or `null` (meaning no
+/// turn limit). Older clients that do not declare this capability keep receiving a legacy integer
+/// `max_turns` from the gateway so strict older decoders do not break.
+pub const CAPABILITY_OPTIONAL_MAX_TURNS: &str = "optional_max_turns";
 
-/// The capabilities a start declares: `file_issue` on v2 runs only (a v1 run never gets it).
+/// The capabilities a v2 start body declares: `file_issue` and `optional_max_turns` on v2 runs
+/// only (a v1 start body never sends the v2 `capabilities` field so strict v1-only servers still
+/// accept it; every start also advertises `optional_max_turns` via [`CLIENT_CAPABILITIES_HEADER`]).
 pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
-    (protocol_version == Some(PROTOCOL_VERSION_V2)).then(|| vec![CAPABILITY_FILE_ISSUE.to_owned()])
+    (protocol_version == Some(PROTOCOL_VERSION_V2)).then(|| {
+        vec![
+            CAPABILITY_FILE_ISSUE.to_owned(),
+            CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
+        ]
+    })
 }
 
 /// A start's link to the run whose deferred issue it fixes.
@@ -370,7 +474,9 @@ pub enum ExactCall {
         role: Role,
         tier: ModelTier,
         allowed_tools: Vec<String>,
-        max_turns: u16,
+        /// Optional native turn budget (`None` = no limit). Omitted on the wire when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_turns: Option<u16>,
     },
     VerifyGate {
         gate_id: String,
@@ -864,6 +970,17 @@ pub struct StepReceipt {
     /// `file_issue` stage: the issue filed or reused (with `action_outcome: done`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filed_issue: Option<FiledIssue>,
+    /// The role the hub admitted this step's AI turn as (D15-1): read from the dispatch that
+    /// ran it (`ProviderHub::run_turn_streaming` → `run_turn_inner` admission, the last
+    /// attempt after any failover), never copied from the directive. `None` for a
+    /// deterministic or bookkeeping step, which runs no provider turn; that step's logical
+    /// owner is catalog metadata, not a receipt field.
+    ///
+    /// Kept on this computer for now: D15-2 sends it to the Brain once every hop
+    /// (`ALLOWED_RECEIPT_FIELDS`, the gateway, `BrainCellDtos.StepReceipt`,
+    /// `DesktopTriagePolicy.ReceiptJsonFor`) keeps it.
+    #[serde(default, skip_serializing)]
+    pub executed_role: Option<CanonicalRole>,
 }
 
 /// One review finding on the wire: the cell's `ReviewIssueRef` (`id`, `severity`, `category`).
@@ -1839,7 +1956,10 @@ mod tests {
     fn a_v2_start_declares_file_issue_and_a_v1_start_does_not() {
         assert_eq!(
             capabilities_for(Some(PROTOCOL_VERSION_V2)),
-            Some(vec!["file_issue".to_owned()])
+            Some(vec![
+                "file_issue".to_owned(),
+                CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
+            ])
         );
         assert_eq!(capabilities_for(Some("v1")), None);
         assert_eq!(capabilities_for(None), None);
@@ -1856,7 +1976,10 @@ mod tests {
             "r1",
         );
         let v = serde_json::to_value(&req).unwrap();
-        assert_eq!(v["capabilities"], json!(["file_issue"]));
+        assert_eq!(
+            v["capabilities"],
+            json!(["file_issue", "optional_max_turns"])
+        );
         assert!(v.get("follow_up_of").is_none());
     }
 
@@ -1954,5 +2077,56 @@ mod tests {
         crate::client::validate_start(&req).unwrap();
         req.client_request_id = Some("run-123.follow-up.9".into());
         assert!(crate::client::validate_start(&req).is_err());
+    }
+
+    #[test]
+    fn provider_turn_max_turns_is_optional_on_the_wire() {
+        // Missing `max_turns` deserializes as `None` (no limit) and stays omitted on serialize.
+        let without: ExactCall = serde_json::from_value(json!({
+            "type": "provider_turn",
+            "role": "planner",
+            "tier": "frontier",
+            "allowed_tools": ["read", "grep", "glob"],
+        }))
+        .unwrap();
+        assert_eq!(
+            without,
+            ExactCall::ProviderTurn {
+                role: Role::Planner,
+                tier: ModelTier::Frontier,
+                allowed_tools: vec!["read".into(), "grep".into(), "glob".into()],
+                max_turns: None,
+            }
+        );
+        let wire = serde_json::to_value(&without).unwrap();
+        assert!(wire.get("max_turns").is_none(), "{wire}");
+
+        // Explicit `max_turns` from an old gateway round-trips intact on a new client.
+        let with: ExactCall = serde_json::from_value(json!({
+            "type": "provider_turn",
+            "role": "planner",
+            "tier": "frontier",
+            "allowed_tools": ["read"],
+            "max_turns": 12,
+        }))
+        .unwrap();
+        assert_eq!(serde_json::to_value(&with).unwrap()["max_turns"], 12);
+
+        // Explicit `null` from a mixed-version gateway also decodes as `None`.
+        let with_null: ExactCall = serde_json::from_value(json!({
+            "type": "provider_turn",
+            "role": "planner",
+            "tier": "frontier",
+            "allowed_tools": ["read"],
+            "max_turns": null,
+        }))
+        .unwrap();
+        assert!(matches!(
+            with_null,
+            ExactCall::ProviderTurn {
+                max_turns: None,
+                ..
+            }
+        ));
     }
 }

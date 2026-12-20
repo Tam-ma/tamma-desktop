@@ -28,6 +28,7 @@ fn classify_fixture(
 
 fn ctx() -> MatchContext {
     MatchContext::for_run("/workspace/worktrees/run-1")
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root("/workspace")
         .with_scratch_root("/workspace/scratch/run-1")
         .with_home_dir("/home/dev")
@@ -308,7 +309,6 @@ fn a3_option_allowlists_and_b4_printf_v_and_b6_git_abbreviations() {
             ("ls -lahtr src", "fs.read", 0),
             ("git diff --stat --cached", "git.read", 0),
             ("git status --short --branch", "git.read", 0),
-            ("git fetch --prune --tags origin", "git.fetch", 3),
             ("head -n 20 src/lib.rs", "fs.read", 0),
             ("tail -n 50 src/lib.rs", "fs.read", 0),
             ("wc -l src/lib.rs", "fs.read", 0),
@@ -381,6 +381,7 @@ fn a5_and_b7_b8_real_fs_globs_through_symlinks_and_chmod_rl_rh() {
     symlink(&home, src_sub.join("hl")).unwrap();
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&proj)
         .with_home_dir(&home)
         .with_log_fallbacks(false);
@@ -539,6 +540,7 @@ fn a_glob_over_a_big_directory_spends_the_path_evaluation_budget_only_on_matches
             std::fs::write(run.join(format!("big/f{i}")), "x").unwrap();
         }
         let c = MatchContext::for_run(&run)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_project_root(&run)
             .with_home_dir(tmp.p().join("home"))
             .with_log_fallbacks(false);

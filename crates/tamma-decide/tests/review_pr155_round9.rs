@@ -69,6 +69,7 @@ impl Drop for Tmp {
 
 fn ctx() -> MatchContext {
     MatchContext::for_run("/workspace/worktrees/run-1")
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root("/workspace")
         .with_home_dir("/home/dev")
         .with_log_fallbacks(false)
@@ -144,6 +145,7 @@ fn h7_failed_or_skipped_cd_evaluates_both_old_and_new_cwd() {
     symlink(&home, run.join("src/sub/hl")).unwrap();
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run)
         .with_home_dir(&home)
         .with_test_commands(vec![vec!["cargo".into(), "test".into()]])
@@ -191,6 +193,7 @@ fn h8_empty_quote_prefix_before_expansion_and_bracket_globs() {
     std::fs::write(run.join("src/g/a.txt"), "foo\n").unwrap();
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run)
         .with_home_dir(tmp.p().join("home"))
         .with_log_fallbacks(false);
@@ -381,6 +384,7 @@ fn h10_fail_closed_secret_walk_git_objects_stash_and_archives() {
     std::fs::write(run.join("src/lib.rs"), "pub fn lib() {}\n").unwrap();
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run)
         .with_home_dir(tmp.p().join("home"))
         .with_log_fallbacks(false)
@@ -508,6 +512,7 @@ fn h10_secret_walk_over_budget_fails_closed_at_85() {
         }
     }
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run)
         .with_home_dir(tmp.p().join("home"))
         .with_tree_walk_entry_cap(500)
@@ -534,6 +539,7 @@ fn low_walk_memoization_keeps_repeated_rg_fast() {
     // The walks get all the time they want, so the levels below never fall to a walk deadline
     // on a slow runner.
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run)
         .with_home_dir(tmp.p().join("home"))
         .with_log_fallbacks(false)

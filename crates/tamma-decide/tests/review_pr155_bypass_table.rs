@@ -51,6 +51,7 @@ impl Drop for TestTempDir {
 
 fn ctx() -> MatchContext {
     MatchContext::for_run("/workspace/worktrees/run-1")
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root("/workspace")
         .with_scratch_root("/workspace/scratch/run-1")
         .with_home_dir("/home/dev")
@@ -519,6 +520,7 @@ fn extra_secret_files_pipe_and_windows_runas_and_symlinks() {
         symlink(&outside_dir, run_dir.join("docs")).expect("symlink docs -> outside");
 
         let real_ctx = MatchContext::for_run(&run_dir)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_project_root(&run_dir)
             .with_home_dir("/home/dev")
             .with_log_fallbacks(false);

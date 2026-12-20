@@ -20,6 +20,7 @@ use crate::handoff::ContextHandoff;
 use crate::launch_env::LaunchEnv;
 use crate::registry::ProviderInstance;
 use crate::usage::{UsageSnapshot, WindowKind};
+use tamma_decide::matrix::InheritedEnv;
 
 /// Normalized error taxonomy. Error *text* never drives routing; this kind does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -322,6 +323,11 @@ pub struct Capabilities {
     /// local tools at all (direct HTTP APIs), so it cannot grant a named harness tool.
     #[serde(default)]
     pub tool_allowlist_empty_only: bool,
+    /// Tool-allowlist enforcement holds only when `allowed_tools` permits reads: harnesses whose
+    /// approval policy (e.g. Codex `untrusted`) still allow built-in safe read-only commands
+    /// without an approval RPC cannot guarantee zero-tool (`allowed_tools: []`) enforcement.
+    #[serde(default)]
+    pub tool_allowlist_requires_read: bool,
     /// Turns carrying [`TurnRequest::max_turns`] stop after that many model turns (agentic
     /// steps). A driver that reports `false` fails a turn-budgeted turn closed before any effect.
     #[serde(default)]
@@ -354,6 +360,7 @@ impl Capabilities {
             quiet_health: true,
             enforces_tool_allowlist: false,
             tool_allowlist_empty_only: false,
+            tool_allowlist_requires_read: false,
             enforces_max_turns: false,
             supports_command_sandbox: false,
             notes: Vec::new(),
@@ -361,15 +368,20 @@ impl Capabilities {
     }
 
     /// Whether this driver can genuinely enforce the given turn restrictions.
-    pub fn satisfies(&self, allowed_tools: Option<&[String]>, max_turns: Option<u16>) -> bool {
-        let tools_ok = match allowed_tools {
+    ///
+    /// Only `allowed_tools` participates in account selection: `max_turns` never excludes a
+    /// driver or account (drivers that enforce `max_turns` natively apply it when present;
+    /// others run with no turn limit, and the hub logs a WARN when one was set).
+    pub fn satisfies(&self, allowed_tools: Option<&[String]>) -> bool {
+        match allowed_tools {
             None => true,
             Some(tools) => {
                 self.enforces_tool_allowlist
                     && (tools.is_empty() || !self.tool_allowlist_empty_only)
+                    && (!self.tool_allowlist_requires_read
+                        || crate::tool_allowlist::allows_full_read_set(tools))
             }
-        };
-        tools_ok && (max_turns.is_none() || self.enforces_max_turns)
+        }
     }
 }
 
@@ -703,17 +715,19 @@ impl TurnRequest {
         }
     }
 
-    /// Whether this turn carries a tool allowlist or a turn budget.
+    /// Whether this turn carries a tool allowlist restriction (`max_turns` alone does not
+    /// restrict which drivers may run the turn: drivers without a native turn cap run with no
+    /// turn limit).
     pub fn is_restricted(&self) -> bool {
-        self.allowed_tools.is_some() || self.max_turns.is_some()
+        self.allowed_tools.is_some()
     }
 
-    /// Fails a restricted turn closed for a driver/transport that cannot enforce restrictions.
-    /// Call it before spawning, connecting or sending anything.
+    /// Fails a tool-restricted turn closed for a driver/transport that cannot enforce a tool
+    /// allowlist. Call it before spawning, connecting or sending anything.
     pub fn reject_restricted(&self, transport: &str) -> Result<(), ProviderError> {
         if self.is_restricted() {
             return Err(ProviderError::unsupported(format!(
-                "{transport} cannot enforce a tool allowlist or turn budget; the restricted turn was not started"
+                "{transport} cannot enforce a tool allowlist; the restricted turn was not started"
             )));
         }
         Ok(())
@@ -1623,6 +1637,73 @@ impl<F: Fn(TurnEvent) + Send + Sync> TurnEventSink for FnSink<F> {
 }
 
 /// Decides tool approvals for a session.
+/// Atomic single-winner gate coordinating the caller's `approval_timeout` and a held-call
+/// decision worker so a timeout and a person acceptance can never disagree.
+#[derive(Debug)]
+pub struct ApprovalGate {
+    /// 0 = pending, 1 = worker claimed commit, 2 = caller timed out.
+    state: std::sync::atomic::AtomicU8,
+    /// Stable per-decision correlation key persisted on the terminal `DECISION.AUDIT.MADE` row
+    /// so the caller can recover the committed decision in bounded time if the worker's channel
+    /// send fails or stalls after claiming `WORKER_WON`.
+    decision_key: String,
+}
+
+impl Default for ApprovalGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ApprovalGate {
+    const PENDING: u8 = 0;
+    const WORKER_WON: u8 = 1;
+    const TIMED_OUT: u8 = 2;
+
+    pub fn new() -> Self {
+        Self {
+            state: std::sync::atomic::AtomicU8::new(Self::PENDING),
+            decision_key: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    /// Stable per-gate correlation key recorded on the terminal durable decision audit event.
+    pub fn decision_key(&self) -> &str {
+        &self.decision_key
+    }
+
+    pub fn is_timed_out(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::TIMED_OUT
+    }
+
+    /// Atomically claims the terminal commit for the decision worker (called inside the single
+    /// commit transaction before recording `Proceed`). Returns `false` if the caller already
+    /// timed out.
+    pub fn try_claim_worker(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::PENDING,
+                Self::WORKER_WON,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Atomically claims timeout for the caller. Returns `false` if the worker already won
+    /// `PENDING -> WORKER_WON`, in which case the caller should receive the committed decision.
+    pub fn try_claim_timeout(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::PENDING,
+                Self::TIMED_OUT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
 pub trait ApprovalHandler: Send + Sync {
     fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision;
     /// [`Self::decide`], and whether the call it allows may change something. A handler that
@@ -1632,6 +1713,69 @@ pub trait ApprovalHandler: Send + Sync {
         let decision = self.decide(req);
         let may_change = decision.is_allow() && !reads_files_only(req);
         (decision, may_change)
+    }
+
+    /// Optional live [`crate::approvals::ReadPolicy`] and scope root used by
+    /// [`crate::tool_allowlist::decide`] so a Codex `shell` call is classified at most once under
+    /// the real step policy and reused without re-walking the filesystem.
+    fn allowlist_read_policy(
+        &self,
+        _req: &ApprovalRequest,
+    ) -> Option<(crate::approvals::ReadPolicy, Option<std::path::PathBuf>)> {
+        None
+    }
+
+    /// [`Self::decide_judged`] carrying the shared allowlist gate deadline and optional
+    /// pre-classification computed at gate entry.
+    fn decide_judged_with_gate_ctx(
+        &self,
+        req: &ApprovalRequest,
+        _gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
+    ) -> (ApprovalDecision, bool) {
+        self.decide_judged(req)
+    }
+
+    /// Decides a tool call that fell outside the turn's `allowed_tools` allowlist.
+    ///
+    /// Fails closed by default with a clear denial reason so the model can carry on.
+    /// Orchestrator-backed handlers override this to consult the rules engine (<= 100 ms,
+    /// no model call) to allow, deny, or escalate to the person. `gate` coordinates
+    /// cancellation/timeout atomically with the worker's terminal commit transaction.
+    fn decide_outside_allowlist(
+        &self,
+        _req: &ApprovalRequest,
+        violation: &crate::tool_allowlist::AllowlistViolation,
+        _gate: &ApprovalGate,
+    ) -> (ApprovalDecision, bool) {
+        (ApprovalDecision::deny(violation.denial_message()), false)
+    }
+
+    /// [`Self::decide_outside_allowlist`] carrying the shared allowlist gate deadline and
+    /// optional pre-classification computed at gate entry.
+    fn decide_outside_allowlist_with_gate_ctx(
+        &self,
+        req: &ApprovalRequest,
+        violation: &crate::tool_allowlist::AllowlistViolation,
+        gate: &ApprovalGate,
+        _gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
+    ) -> (ApprovalDecision, bool) {
+        self.decide_outside_allowlist(req, violation, gate)
+    }
+
+    /// Bounded durable recovery invoked when the decision worker already claimed `WORKER_WON`
+    /// inside its commit transaction, yet did not deliver its return value over the in-memory
+    /// channel within `worker_commit_grace` (e.g. thread panic, drop, or post-commit stall).
+    ///
+    /// Workflow-backed handlers read the committed terminal decision keyed by
+    /// `gate.decision_key()` on a dedicated read connection bounded by `deadline`, so caller and
+    /// durable audit log agree without ever blocking past `deadline`.
+    fn recover_committed_decision(
+        &self,
+        _req: &ApprovalRequest,
+        _gate: &ApprovalGate,
+        _deadline: Instant,
+    ) -> Option<(ApprovalDecision, bool)> {
+        None
     }
 }
 
@@ -1697,6 +1841,11 @@ impl TurnControl {
 
 /// Default bound on how long a turn waits for an approval decision before denying.
 pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Default bounded grace window for receiving a worker's in-memory result after the worker
+/// already claimed `WORKER_WON` inside its commit transaction, before falling back to bounded
+/// durable recovery from SQLite.
+pub const DEFAULT_WORKER_COMMIT_GRACE: Duration = Duration::from_secs(2);
 
 /// The most person-wait time one turn's time limit leaves out. A turn's hard wall-clock
 /// ceiling is its time limit plus this (30 min + 2 h with the drivers' defaults), so a turn
@@ -1841,6 +1990,9 @@ pub struct TurnExecutionContext {
     steer: Option<Mutex<mpsc::Receiver<String>>>,
     durable_steer: Option<Box<dyn Fn() -> Option<String> + Send + Sync>>,
     pub approval_timeout: Duration,
+    /// Bounded grace window after a decision worker claims `WORKER_WON` before recovering the
+    /// committed decision from durable storage (never blocks indefinitely).
+    pub worker_commit_grace: Duration,
     /// The turn's time waiting for a person, which its time limit leaves out (capped).
     person_wait: Arc<PersonWaitClock>,
     /// Per-turn verified OS sandbox controller shared with the approval evaluator.
@@ -1851,9 +2003,16 @@ pub struct TurnExecutionContext {
     /// checks inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`).
     xdg_config_home: Arc<Mutex<Option<PathBuf>>>,
     claude_config_dir: Arc<Mutex<Option<PathBuf>>>,
+    /// The environment the agent's shell inherits: its `LaunchEnv` together with this process's
+    /// own ([`Self::record_inherited_env`]), for the approval checks' classifier.
+    inherited_env: InheritedEnvSlot,
     /// The provider CLI this dispatch runs, for the turn's `ACT.SESSION.STARTED`.
     cli: CliSlot,
 }
+
+/// The environment the agent's shell inherits, once the turn's launch recorded it
+/// ([`TurnExecutionContext::record_inherited_env`]); shared with the turn's approval policy.
+pub type InheritedEnvSlot = Arc<Mutex<Option<InheritedEnv>>>;
 
 /// Where the hub leaves the CLI a turn's dispatch runs, shared with the turn's act recorder.
 pub type CliSlot = Arc<Mutex<Option<crate::detect::TurnCli>>>;
@@ -2110,13 +2269,20 @@ impl TurnExecutionContext {
             steer: None,
             durable_steer: None,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+            worker_commit_grace: DEFAULT_WORKER_COMMIT_GRACE,
             person_wait: Arc::default(),
             sandbox: Arc::default(),
             agent_anchor: crate::run_ports::TurnAnchorSlot::new(),
             xdg_config_home: Arc::default(),
             claude_config_dir: Arc::default(),
+            inherited_env: Arc::default(),
             cli: Arc::default(),
         }
+    }
+
+    pub fn with_worker_commit_grace(mut self, grace: Duration) -> Self {
+        self.worker_commit_grace = grace;
+        self
     }
 
     pub fn with_cli_slot(mut self, slot: CliSlot) -> Self {
@@ -2139,6 +2305,24 @@ impl TurnExecutionContext {
         if let Ok(mut guard) = self.xdg_config_home.lock() {
             *guard = value.filter(|v| !v.is_empty()).map(PathBuf::from);
         }
+    }
+
+    pub fn with_inherited_env_slot(mut self, slot: InheritedEnvSlot) -> Self {
+        self.inherited_env = slot;
+        self
+    }
+
+    /// Records the environment the agent's shell inherits before running a turn: `launch` (the
+    /// child's `LaunchEnv`) and this process's own. A name either holds counts as inherited: the
+    /// shell's profile may export what the launch allowlist dropped, so the classifier is never
+    /// weaker than when it read this process alone. A rule that reads a value weighs both: the
+    /// launch value (or its absence) and this process's.
+    pub fn record_inherited_env<'a>(&self, launch: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        let env = InheritedEnv::launched(launch, tamma_decide::matrix::host_disk::vars_os());
+        *self
+            .inherited_env
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(env);
     }
 
     pub fn with_claude_config_dir_slot(mut self, slot: Arc<Mutex<Option<PathBuf>>>) -> Self {
@@ -2278,8 +2462,23 @@ impl TurnExecutionContext {
         self.steer.as_ref()?.lock().ok()?.try_recv().ok()
     }
 
+    /// Live read policy and scope root from the attached handler (used by `tool_allowlist::decide`
+    /// to classify once and reuse under one shared 100 ms rules target).
+    pub fn allowlist_read_policy(
+        &self,
+        req: &ApprovalRequest,
+    ) -> Option<(crate::approvals::ReadPolicy, Option<std::path::PathBuf>)> {
+        self.approvals.as_ref()?.allowlist_read_policy(req)
+    }
+
     /// Asks the attached handler (or fails closed), bounded by `approval_timeout`.
     pub fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision {
+        self.decide_within(req, self.approval_timeout)
+    }
+
+    /// Asks the attached handler (or fails closed), bounded by `timeout` (clamped by
+    /// `self.approval_timeout`).
+    pub fn decide_within(&self, req: &ApprovalRequest, timeout: Duration) -> ApprovalDecision {
         let Some(handler) = self.approvals.clone() else {
             return DenyAllApprovals.decide(req);
         };
@@ -2288,9 +2487,242 @@ impl TurnExecutionContext {
         std::thread::spawn(move || {
             let _ = tx.send(handler.decide_judged(&owned));
         });
+        let bound = timeout.min(self.approval_timeout);
         let (decision, may_change) = rx
-            .recv_timeout(self.approval_timeout)
+            .recv_timeout(bound)
             .unwrap_or_else(|_| (ApprovalDecision::deny("approval timed out"), false));
+        if decision.is_allow() && may_change {
+            self.side_effects_allowed.store(true, Ordering::Relaxed);
+        }
+        decision
+    }
+
+    /// [`Self::decide`] carrying the allowlist gate's shared deadline and pre-classification.
+    pub fn decide_with_gate_ctx(
+        &self,
+        req: &ApprovalRequest,
+        gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
+    ) -> ApprovalDecision {
+        let Some(handler) = self.approvals.clone() else {
+            return DenyAllApprovals.decide(req);
+        };
+        let call_deadline = gate_ctx.started_at + self.approval_timeout;
+        let (tx, rx) = mpsc::channel();
+        let owned = req.clone();
+        let owned_ctx = gate_ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(handler.decide_judged_with_gate_ctx(&owned, &owned_ctx));
+        });
+        let remaining = call_deadline.saturating_duration_since(Instant::now());
+        let (decision, may_change) = rx
+            .recv_timeout(remaining)
+            .unwrap_or_else(|_| (ApprovalDecision::deny("approval timed out"), false));
+        if decision.is_allow() && may_change {
+            self.side_effects_allowed.store(true, Ordering::Relaxed);
+        }
+        decision
+    }
+
+    /// Runs Codex shell pure-read pre-classification (including live policy lookup) AND the
+    /// resulting in-allowlist or out-of-allowlist decision inside ONE bounded worker hand-off
+    /// under one absolute deadline from `gate_ctx.started_at`.
+    pub(crate) fn decide_codex_shell_allowlist(
+        &self,
+        req: &ApprovalRequest,
+        allowed: &[String],
+        cwd: Option<&std::path::Path>,
+        gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
+    ) -> ApprovalDecision {
+        let violation = crate::tool_allowlist::AllowlistViolation {
+            tool_name: crate::tool_allowlist::safe_tool_label(req),
+            category: crate::tool_allowlist::ToolCategory::Shell,
+            allowed_tools: allowed.to_vec(),
+        };
+        let Some(handler) = self.approvals.clone() else {
+            return ApprovalDecision::deny(violation.denial_message());
+        };
+        let call_deadline = gate_ctx.started_at + self.approval_timeout;
+        let (tx, rx) = mpsc::channel();
+        let worker_handler = Arc::clone(&handler);
+        let worker_req = req.clone();
+        let worker_cwd = cwd.map(std::path::Path::to_path_buf);
+        let mut worker_ctx = gate_ctx.clone();
+        let gate = Arc::new(ApprovalGate::new());
+        let worker_gate = Arc::clone(&gate);
+        let inherited_env = self
+            .inherited_env
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let handle = std::thread::spawn(move || {
+            if worker_gate.is_timed_out() {
+                let _ = tx.send((ApprovalDecision::deny("approval timed out"), false));
+                return;
+            }
+            let walk_cap = worker_ctx.remaining_walk_cap();
+            let walk_deadline = worker_ctx.walk_deadline();
+            let classified_opt = match worker_handler.allowlist_read_policy(&worker_req) {
+                Some((mut live_policy, live_scope)) => {
+                    live_policy.checkout_memo.asking(&worker_req.request_id);
+                    live_policy.walk_cap = Some(walk_cap);
+                    live_policy.walk_deadline = Some(walk_deadline);
+                    let scope = live_scope.as_deref().or(worker_cwd.as_deref());
+                    let c = live_policy.classify("", "", scope, &worker_req);
+                    worker_ctx.preclassified = Some(c.clone());
+                    Some(c)
+                }
+                None => worker_cwd.as_deref().map(|root| {
+                    let policy = crate::approvals::ReadPolicy {
+                        worktree_edits: false,
+                        walk_cap: Some(walk_cap),
+                        walk_deadline: Some(walk_deadline),
+                        inherited_env,
+                        ..Default::default()
+                    };
+                    policy.classify("", "", Some(root), &worker_req)
+                }),
+            };
+            if worker_gate.is_timed_out() {
+                let _ = tx.send((ApprovalDecision::deny("approval timed out"), false));
+                return;
+            }
+            let res = if classified_opt
+                .as_ref()
+                .is_some_and(crate::tool_allowlist::is_pure_read_from_classified)
+            {
+                worker_handler.decide_judged_with_gate_ctx(&worker_req, &worker_ctx)
+            } else {
+                worker_handler.decide_outside_allowlist_with_gate_ctx(
+                    &worker_req,
+                    &violation,
+                    &worker_gate,
+                    &worker_ctx,
+                )
+            };
+            let _ = tx.send(res);
+        });
+        self.finish_gated_approval(handler, req, gate, rx, handle, call_deadline)
+    }
+
+    /// Decides an approval request that fell outside the turn's `allowed_tools` allowlist,
+    /// bounded by `approval_timeout`. Fails closed when no handler is attached or when the
+    /// handler does not override [`ApprovalHandler::decide_outside_allowlist`].
+    pub fn decide_outside_allowlist(
+        &self,
+        req: &ApprovalRequest,
+        violation: &crate::tool_allowlist::AllowlistViolation,
+    ) -> ApprovalDecision {
+        let gate_ctx = crate::tool_allowlist::AllowlistGateContext::start();
+        self.decide_outside_allowlist_with_gate_ctx(req, violation, &gate_ctx)
+    }
+
+    /// [`Self::decide_outside_allowlist`] carrying the allowlist gate's shared deadline and
+    /// pre-classification.
+    pub fn decide_outside_allowlist_with_gate_ctx(
+        &self,
+        req: &ApprovalRequest,
+        violation: &crate::tool_allowlist::AllowlistViolation,
+        gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
+    ) -> ApprovalDecision {
+        let Some(handler) = self.approvals.clone() else {
+            return ApprovalDecision::deny(violation.denial_message());
+        };
+        let call_deadline = gate_ctx.started_at + self.approval_timeout;
+        let (tx, rx) = mpsc::channel();
+        let worker_handler = Arc::clone(&handler);
+        let worker_req = req.clone();
+        let worker_violation = violation.clone();
+        let worker_ctx = gate_ctx.clone();
+        let gate = Arc::new(ApprovalGate::new());
+        let worker_gate = Arc::clone(&gate);
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(worker_handler.decide_outside_allowlist_with_gate_ctx(
+                &worker_req,
+                &worker_violation,
+                &worker_gate,
+                &worker_ctx,
+            ));
+        });
+        self.finish_gated_approval(handler, req, gate, rx, handle, call_deadline)
+    }
+
+    fn finish_gated_approval(
+        &self,
+        handler: Arc<dyn ApprovalHandler>,
+        req: &ApprovalRequest,
+        gate: Arc<ApprovalGate>,
+        rx: mpsc::Receiver<(ApprovalDecision, bool)>,
+        handle: std::thread::JoinHandle<()>,
+        call_deadline: Instant,
+    ) -> ApprovalDecision {
+        let initial_wait = call_deadline.saturating_duration_since(Instant::now());
+        let (decision, may_change) = match rx.recv_timeout(initial_wait) {
+            Ok(res) => res,
+            Err(recv_err) => {
+                if gate.try_claim_timeout() {
+                    // Caller won the atomic terminal transition: the worker can never commit
+                    // `Proceed`. Wait briefly (bounded by min(approval_timeout, 60 ms)) when the
+                    // channel is still connected so a fast worker observes timeout and closes its
+                    // bookmark without holding the caller for an unbounded interval.
+                    if matches!(recv_err, mpsc::RecvTimeoutError::Timeout) {
+                        let cleanup_wait = self.approval_timeout.min(Duration::from_millis(60));
+                        let _ = rx.recv_timeout(cleanup_wait);
+                    }
+                    drop(handle);
+                    (ApprovalDecision::deny("approval timed out"), false)
+                } else {
+                    // Worker already claimed `WORKER_WON`. Coordinate the remaining wait and
+                    // durable SQLite recovery under ONE absolute deadline, running blocking
+                    // recovery reads behind a bounded worker hand-off so late results are
+                    // immediately discarded at `recover_deadline`.
+                    let grace_deadline = Instant::now() + self.worker_commit_grace;
+                    let recover_deadline = grace_deadline + Duration::from_millis(250);
+                    let res = match rx.recv_timeout(self.worker_commit_grace) {
+                        Ok(res) => res,
+                        Err(_) => {
+                            let (rec_tx, rec_rx) = mpsc::channel();
+                            let rec_handler = Arc::clone(&handler);
+                            let rec_req = req.clone();
+                            let rec_gate = Arc::clone(&gate);
+                            let _ = std::thread::Builder::new()
+                                .name("tamma-approval-recover".into())
+                                .spawn(move || loop {
+                                    if let Some(found) = rec_handler.recover_committed_decision(
+                                        &rec_req,
+                                        &rec_gate,
+                                        recover_deadline,
+                                    ) {
+                                        let _ = rec_tx.send(Some(found));
+                                        return;
+                                    }
+                                    let now = Instant::now();
+                                    if now >= recover_deadline {
+                                        let _ = rec_tx.send(None);
+                                        return;
+                                    }
+                                    let sleep_for = recover_deadline
+                                        .saturating_duration_since(now)
+                                        .min(Duration::from_millis(15));
+                                    std::thread::sleep(sleep_for);
+                                });
+                            let rec_wait =
+                                recover_deadline.saturating_duration_since(Instant::now());
+                            let recovered = rec_rx.recv_timeout(rec_wait).ok().flatten();
+                            recovered.unwrap_or_else(|| {
+                                (
+                                    ApprovalDecision::deny(
+                                        "approval worker did not deliver committed decision",
+                                    ),
+                                    false,
+                                )
+                            })
+                        }
+                    };
+                    drop(handle);
+                    res
+                }
+            }
+        };
         if decision.is_allow() && may_change {
             self.side_effects_allowed.store(true, Ordering::Relaxed);
         }
@@ -2804,5 +3236,82 @@ mod streaming_tests {
         assert_eq!(v, serde_json::json!({"type": "text_delta", "text": "hi"}));
         let d = serde_json::to_value(ApprovalDecision::deny("no")).unwrap();
         assert_eq!(d, serde_json::json!({"decision": "deny", "reason": "no"}));
+    }
+}
+
+#[cfg(test)]
+mod inherited_env_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    /// The agent's shell starts with its `LaunchEnv`, an allowlist, but its profile may export
+    /// what the allowlist dropped: a variable the desktop has still reads as inherited, and a
+    /// value is weighed as the launch gives it (or its absence) and as the desktop has it. Runs
+    /// in a child that has `T` set, so no other test sees it.
+    #[test]
+    #[allow(clippy::disallowed_types)]
+    fn a_variable_the_launch_drops_but_the_desktop_has_is_inherited() {
+        const NAME: &str = "driver::inherited_env_tests::a_variable_the_launch_drops_but_the_desktop_has_is_inherited";
+        const CHILD: &str = "TAMMA_TEST_INHERITED_ENV_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let exec = TurnExecutionContext::default();
+            exec.record_inherited_env([("TAMMA_TEST_SHARED", "launch")]);
+            let env = exec
+                .inherited_env
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("recorded");
+            assert!(env.may_be_set("T"));
+            assert!(!tamma_decide::matrix::is_safe_local_var_name("T", &env));
+            assert_eq!(
+                env.candidates("T"),
+                Some(vec![None, Some(OsStr::new("/etc"))])
+            );
+            assert_eq!(
+                env.candidates("TAMMA_TEST_SHARED"),
+                Some(vec![
+                    Some(OsStr::new("launch")),
+                    Some(OsStr::new("desktop"))
+                ])
+            );
+            // The turn's policy reads it as recorded.
+            let policy = crate::approvals::ReadPolicy {
+                inherited_env: Some(env.clone()),
+                ..Default::default()
+            };
+            assert_eq!(policy.shell_env(), env);
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env(CHILD, "1")
+            .env("T", "/etc")
+            .env("TAMMA_TEST_SHARED", "desktop")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && log.contains("1 passed"), "{log}");
+    }
+
+    /// A policy no launch recorded an environment for reads this process's, as the classifier
+    /// read it before it took one, and only once.
+    #[test]
+    fn a_policy_without_a_recorded_env_reads_this_process_once() {
+        let policy = crate::approvals::ReadPolicy::default();
+        assert!(policy.process_env.0.get().is_none());
+        assert_eq!(
+            policy.shell_env(),
+            tamma_decide::matrix::InheritedEnv::of_this_process()
+        );
+        assert!(policy.process_env.0.get().is_some());
+        assert!(policy.shell_env().candidates("PATH").is_some());
+        // A recorded environment is the one read, and the process's is never.
+        let recorded = crate::approvals::ReadPolicy {
+            inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
+            ..Default::default()
+        };
+        assert!(!recorded.shell_env().may_be_set("PATH"));
+        assert!(recorded.process_env.0.get().is_none());
     }
 }

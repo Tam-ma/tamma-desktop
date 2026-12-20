@@ -76,10 +76,10 @@ impl Fixture {
         } else {
             ""
         };
-        let roles: Vec<Value> = tamma_providers::roles::WORK_ROLES
+        let roles: Vec<Value> = tamma_providers::roles::CanonicalRole::ALL
             .iter()
             .map(
-                |w| json!({"role": w.id, "entries": [{"instance_id": "claude-work", "model": model}]}),
+                |r| json!({"role": r.as_str(), "entries": [{"instance_id": "claude-work", "model": model}]}),
             )
             .collect();
         hub.set_roles(spec(json!({"roles": roles}))).unwrap();
@@ -459,7 +459,7 @@ fn tamma_turns_are_recorded_with_the_model_that_actually_ran() {
     let recs = fx.records();
     assert_eq!(recs.len(), 1, "one record per completed turn");
     let rec = &recs[0];
-    assert_eq!(rec.role, "chat", "Tamma's own turns are recorded");
+    assert_eq!(rec.role, "orchestrator", "Tamma's own turns are recorded");
     assert_eq!(rec.run_id.as_deref(), Some("run-1"));
     assert_eq!(rec.project_id.as_deref(), Some("p1"));
     assert_eq!(rec.agent_id, "agent-orc");
@@ -831,7 +831,14 @@ fn per_role_totals_sum_to_the_run_total() {
     };
     let s = summarize(&recs, &filter, &[GroupBy::Role]);
     let roles = &s.groups[&GroupBy::Role];
-    assert_eq!(roles.iter().find(|r| r.key == "chat").unwrap().turns, 2);
+    assert_eq!(
+        roles
+            .iter()
+            .find(|r| r.key == "orchestrator")
+            .unwrap()
+            .turns,
+        2
+    );
     assert_eq!(roles.iter().map(|r| r.turns).sum::<u64>(), s.total.turns);
     assert_eq!(
         roles.iter().map(|r| r.equivalent_cost_micros).sum::<i64>(),
@@ -865,9 +872,9 @@ fn cli_hub(
         "models": ["claude-haiku-4-5"], "billing": Billing::Api, "config": config,
     })))
     .unwrap();
-    let roles: Vec<Value> = tamma_providers::roles::WORK_ROLES
+    let roles: Vec<Value> = tamma_providers::roles::CanonicalRole::ALL
         .iter()
-        .map(|w| json!({"role": w.id, "entries": [{"instance_id": "claude-cli", "model": "claude-haiku-4-5"}]}))
+        .map(|r| json!({"role": r.as_str(), "entries": [{"instance_id": "claude-cli", "model": "claude-haiku-4-5"}]}))
         .collect();
     hub.set_roles(spec(json!({"roles": roles}))).unwrap();
     (hub, factory)
@@ -1012,7 +1019,7 @@ fn a_step_turn_records_its_place_and_real_role_and_a_plain_turn_adds_nothing() {
     // A plain turn: the record carries the owner's role (`chat`) and leaves trace fields out.
     fx.run("orc", Some("run-1"));
     let plain = serde_json::to_value(fx.records().pop().unwrap()).unwrap();
-    assert_eq!(plain["role"], "chat");
+    assert_eq!(plain["role"], "orchestrator");
     for key in [
         "live_turn_id",
         "sub_thread_id",

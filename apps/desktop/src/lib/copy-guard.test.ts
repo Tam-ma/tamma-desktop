@@ -24,7 +24,7 @@ const BANNED_AR = /لوح(?!ة)|صقر|منسّق|منسق|عقل|الخادم|�
 
 /**
  * Text that may keep a banned word: literal commands people type, names of other products, and
- * the name of the Roles card for the agent people talk to (`roles.chat`), which the owner chose
+ * the name of the Roles card for the agent people talk to (`roles.orchestrator`), which the owner chose
  * to be "Orchestrator" so the card says what it is. Only that exact label is allowed.
  */
 const ALLOWED: readonly RegExp[] = [/^\s*Orchestrator\s*$/, /^\s*المنسّق\s*$/];

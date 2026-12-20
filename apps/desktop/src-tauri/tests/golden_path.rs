@@ -170,9 +170,9 @@ async fn bridge_requires_consent_for_registration_and_previously_registered_runs
         json!({"op":"provider_account_register","instance_id":"work","driver":"claude","models":["claude-opus-5-5"]}),
     )
     .await;
-    let every_role: Vec<Value> = tamma_providers::roles::WORK_ROLES
+    let every_role: Vec<Value> = tamma_providers::roles::CanonicalRole::ALL
         .iter()
-        .map(|w| json!({"role": w.id, "entries": [{"instance_id": "work", "model": ""}]}))
+        .map(|r| json!({"role": r.as_str(), "entries": [{"instance_id": "work", "model": ""}]}))
         .collect();
     host(&desktop, json!({"op":"roles_set","roles":every_role})).await;
     host(&desktop, start).await;

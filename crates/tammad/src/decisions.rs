@@ -1129,7 +1129,7 @@ mod tests {
             .iter()
             .map(|g| (g.key.as_str(), g.turns))
             .collect();
-        assert_eq!(roles, vec![("chat", 1), ("jev", 1)]);
+        assert_eq!(roles, vec![("jev", 1), ("orchestrator", 1)]);
         assert_eq!(totals.total.turns, 2);
         let jev = totals.groups[&GroupBy::Role]
             .iter()
@@ -1514,7 +1514,14 @@ retry_budget = 1
             suggestions: None,
             tool_set: None,
         };
-        tamma_providers::approvals::ApprovalReview::evaluate(engine, &req, baseline, 75).disposition
+        tamma_providers::approvals::ApprovalReview::evaluate(
+            engine,
+            &req,
+            baseline,
+            75,
+            &tamma_decide::matrix::InheritedEnv::empty_known(),
+        )
+        .disposition
     }
 
     #[test]
@@ -1852,6 +1859,7 @@ retry_budget = 1
             &req,
             baseline,
             75,
+            &tamma_decide::matrix::InheritedEnv::empty_known(),
         )
         .disposition;
         let body = f.wire.requests().last().unwrap().body.clone().unwrap();

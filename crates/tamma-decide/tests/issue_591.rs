@@ -8,6 +8,9 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/foreign_env.rs"]
+mod foreign_env;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -68,6 +71,7 @@ impl Repo {
 
     fn ctx(&self) -> MatchContext {
         MatchContext::for_run(&self.root)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_project_root(&self.root)
             .with_log_fallbacks(false)
     }
@@ -225,4 +229,11 @@ fn diff_no_dereference_after_dd_is_a_folder() {
     std::os::unix::fs::symlink("/etc", d.join("etc")).unwrap();
     let (action, level) = repo.classify("diff -r -- build --no-dereference");
     assert!(level >= 85, "{action} {level}");
+}
+
+/// Every other test here reads the same with every single-letter name set in this process's
+/// environment, as a CI job's `env:` may set `T`.
+#[test]
+fn the_tests_read_the_same_with_short_names_set() {
+    foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");
 }

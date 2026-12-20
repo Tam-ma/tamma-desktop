@@ -1,6 +1,9 @@
 //! Round-7 positive simple-subset gate (A'), fail-closed option allowlists (B1–B5),
 //! sed bracket/backup and awk in-place fixes (C1–C3), and over-raise baselines (D).
 #![allow(clippy::disallowed_types)]
+#[path = "support/foreign_env.rs"]
+mod foreign_env;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -25,6 +28,7 @@ fn classify_fixture(
 
 fn ctx() -> MatchContext {
     MatchContext::for_run("/workspace/worktrees/run-1")
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root("/workspace")
         .with_scratch_root("/workspace/scratch/run-1")
         .with_home_dir("/home/dev")
@@ -339,6 +343,7 @@ fn h9_globs_bash32_dot_wildcards_zsh_groups_extglob_and_qualifiers() {
     symlink(home.join(".zshrc"), run.join("src/a/zrc")).unwrap();
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&proj)
         .with_home_dir(&home)
         .with_log_fallbacks(false);
@@ -684,4 +689,11 @@ fn d_over_raise_fixes_and_benign_baselines() {
             "benign baseline `{cmd}` over-raised to {gid} ({glv})"
         );
     }
+}
+
+/// Every other test here reads the same with every single-letter name set in this process's
+/// environment, as a CI job's `env:` may set `T`.
+#[test]
+fn the_tests_read_the_same_with_short_names_set() {
+    foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");
 }
