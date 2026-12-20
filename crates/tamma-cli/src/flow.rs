@@ -38,7 +38,9 @@ pub fn run(action: &FlowAction) -> Result<Outcome, CliError> {
 
 fn engine() -> Outcome {
     let catalog = flow_tooling::catalog();
-    let actions = catalog["actions"].as_array().map_or(&[][..], Vec::as_slice);
+    let actions = catalog["actions"]
+        .as_array()
+        .expect("the catalog lists its actions");
     let all = actions.len();
     let callable = actions.iter().filter(|a| a["callable"] == true).count();
     let body = json!({

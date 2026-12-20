@@ -583,6 +583,17 @@ fn a_built_in_workflows_id_is_a_finding_and_the_loader_refuses_it_too() {
         .is_some());
 }
 
+/// Every id the engine lists, it can also look up.
+#[test]
+fn every_listed_built_in_id_has_a_definition() {
+    let ids = tamma_workflows::engine::definition_ids();
+    assert!(!ids.is_empty());
+    for id in ids {
+        // The status answer's other name gives its definition, under its own id.
+        assert!(tamma_workflows::engine::definition(&id).is_some(), "{id}");
+    }
+}
+
 /// The ids the catalog lists as built in are the ones refused, by the check and by the loader.
 #[test]
 fn every_id_the_catalog_lists_as_built_in_is_refused_by_both() {
@@ -1572,9 +1583,9 @@ fn the_catalog_lists_every_matrix_action_once() {
     );
 }
 
-#[test]
 /// What this pins: the entries are exactly 0, the suggested level, 100 and 101, each with a
 /// title and a description; the ranges then cover every level once by construction.
+#[test]
 fn every_action_has_one_explanation_of_its_level() {
     let catalog = flow_tooling::catalog();
     let levels = catalog["levels"].as_array().unwrap();
