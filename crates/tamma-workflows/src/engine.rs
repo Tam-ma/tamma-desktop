@@ -2473,8 +2473,18 @@ impl Workflows {
         self.start_workflow(raw, principal, true, None, false)
     }
 
-    /// Starts a shared flow; [`crate::Workflows::shared_flow_run`] is its only caller.
-    pub(crate) fn start_shared_flow(&self, raw: Value, principal: &str) -> Result<Value> {
+    /// Starts a shared flow: [`crate::Workflows::shared_flow_run`] and the status callers. The
+    /// run pins the shipped version it starts with, unless the caller already pinned one.
+    pub(crate) fn start_shared_flow(&self, mut raw: Value, principal: &str) -> Result<Value> {
+        let shipped = raw["definition_id"]
+            .as_str()
+            .and_then(|id| crate::shared_flows::loaded().flow(id))
+            .map(|flow| flow.version.to_string());
+        if let (Some(version), Some(input)) = (shipped, raw["input"].as_object_mut()) {
+            input
+                .entry(crate::shared_flows::PINNED_VERSION)
+                .or_insert_with(|| json!(version));
+        }
         self.start_workflow(raw, principal, false, None, true)
     }
 

@@ -277,9 +277,10 @@ fn base_payload(wf: &WorkflowRow, item: &StaleSourceFinding) -> Map<String, Valu
     let mut p = Map::new();
     p.insert("projectId".into(), json!(wf.project_id));
     p.insert("workflowId".into(), json!(wf.workflow_id));
-    // The flow and version the step ran in (`status.report` is a shared local flow).
-    p.insert("flow".into(), json!(wf.definition_id));
-    p.insert("flowVersion".into(), json!(wf.definition_version));
+    // The flow and the full version the run pinned (`status.report` is a shared local flow).
+    let stamp = crate::shared_flows::stamp(wf);
+    p.insert("flowId".into(), json!(stamp.flow_id));
+    p.insert("flowVersion".into(), json!(stamp.flow_version));
     p.insert("entityKey".into(), json!(item.entity_key));
     p.insert("staleSourceId".into(), json!(item.stale_source_id));
     p.insert("staleLink".into(), json!(item.stale_link));
@@ -818,6 +819,9 @@ mod tests {
         assert_eq!(updated[0]["actionId"], "forge.pr.edit");
         assert_eq!(updated[0]["decision"], "auto");
         assert_eq!(updated[0]["decidedBy"], "tamma");
+        // The run pinned the shipped version, and the event carries it in full.
+        assert_eq!(updated[0]["flowId"], DEFINITION_ID);
+        assert_eq!(updated[0]["flowVersion"], "1.0.0");
         assert_eq!(updated[0]["level"], 60);
         assert_eq!(updated[0]["changed"], true);
         assert!(events(&f, &id, STALE_FLAGGED_EVENT).is_empty());

@@ -15,7 +15,7 @@ use tamma_workflows::status_answer::{GatherParams, DEFINITION_ID, LEGACY_IDS};
 #[test]
 fn the_shipped_flow_names_the_status_steps_and_owns_their_limits() {
     let flow = shared_flow(DEFINITION_ID).expect("status.report loads");
-    assert_eq!(flow.version, 1);
+    assert_eq!(flow.version.to_string(), "1.0.0");
     assert_eq!(flow.deliverable.as_deref(), Some("answer"));
     let steps: Vec<(&str, &str)> = flow
         .stages

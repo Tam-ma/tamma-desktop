@@ -71,7 +71,7 @@ fn desktop_link(workflow_id: Option<&str>, cursor: Option<i64>) -> String {
     }
 }
 
-/// The shared local flow (`flows/status.report.json`) Local, Lite and Full all call.
+/// The shared local flow (`flows/status.report/1.0.0.json`) Local, Lite and Full all call.
 pub const DEFINITION_ID: &str = "status.report";
 /// The ids this flow had before it became a shared flow: runs recorded under them still load,
 /// and a start that names one is refused like any other shared flow's.
