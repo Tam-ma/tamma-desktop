@@ -1365,6 +1365,7 @@ fn every_emitted_event_appends_to_a_real_store() {
                         // Closed codes of a heavy step the load gate did not let run, carried
                         // in the error; produced by tests/machine_load.rs.
                         "MACHINE.LOAD.BUSY",
+                        "MACHINE.LOAD.DISK_FULL",
                         "MACHINE.LOAD.CANCELLED",
                     ]
                     .contains(&ty.as_str())

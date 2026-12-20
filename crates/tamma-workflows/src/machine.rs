@@ -245,6 +245,16 @@ impl HeavyKind {
             Self::Browser => "browser",
         }
     }
+
+    /// The kind's steps as a person reads them.
+    fn in_words(self) -> &'static str {
+        match self {
+            Self::TestRun => "test runs",
+            Self::Build => "builds",
+            Self::MutationRun => "mutation runs",
+            Self::Browser => "browser checks",
+        }
+    }
 }
 
 /// One kind's limit.
@@ -332,6 +342,20 @@ pub enum Limit {
     HeavySteps,
     /// Heavy steps of one kind.
     HeavyKind(HeavyKind),
+}
+
+impl Limit {
+    /// The limit as a person reads it (the app says it in the person's language from the
+    /// event's `over`; this is the error's English).
+    pub fn in_words(self) -> String {
+        match self {
+            Self::Of(Measure::Cpu) => "the processor is busy".into(),
+            Self::Of(Measure::Memory) => "memory is low".into(),
+            Self::Of(Measure::Disk) => "disk space is low".into(),
+            Self::HeavySteps => "too many heavy steps are running".into(),
+            Self::HeavyKind(kind) => format!("too many {} are running", kind.in_words()),
+        }
+    }
 }
 
 impl std::fmt::Display for Limit {
@@ -1405,7 +1429,8 @@ impl Workflows {
                         "flowId": CHECK_FLOW,
                         "flowVersion": null,
                         "reason": reason,
-                        "gate": "ceilings",
+                        // Without the check only the code's disk floor holds.
+                        "gate": "disk_floor",
                     }),
                 )
                 .emit(tx)
@@ -1458,6 +1483,10 @@ impl Workflows {
         let key: GateKey = (paths, GATE_TOP);
         let limits = policy.judge;
         let started = self.clock_ms();
+        // Without a loaded check the gate holds nothing: only the code's disk floor applies.
+        if policy.off.is_some() {
+            return self.disk_floor_only(&gate, &asking, &key.0, started);
+        }
         let full = started.saturating_add(ms(limits.queue_wait_ms));
         let recheck = ms(limits.recheck_ms);
         let cancelled = || run.is_some_and(|r| !self.run_is_live(r).unwrap_or(true));
@@ -1637,6 +1666,53 @@ impl Workflows {
         }
     }
 
+    /// The gate without a loaded check: no queue, no count, no limit of the flow's. A volume
+    /// with less free space than the code's floor fails the step at once; one that cannot be
+    /// read lets it go (the floor cannot say).
+    fn disk_floor_only(
+        &self,
+        gate: &LoadGate,
+        asking: &Asking<'_>,
+        volumes: &[(VolumeRole, Option<PathBuf>)],
+        started: i64,
+    ) -> Result<HeavyPermit> {
+        let closed = || crate::service::lock(&gate.state).closed;
+        if closed() {
+            return self.leave_gate(asking, "closed", &Judged::default(), started);
+        }
+        let until = started.saturating_add(ms(CEILINGS.read_timeout_ms));
+        let reading = self.read_load(
+            &gate.reader,
+            &gate.source,
+            volumes,
+            GATE_TOP,
+            until,
+            &closed,
+        );
+        let floor = CEILINGS.min_free_disk_mb.saturating_mul(1024 * 1024);
+        if reading
+            .volumes
+            .iter()
+            .any(|(_, free)| matches!(free, Ok(v) if v.free_bytes < floor))
+        {
+            let judged = Judged {
+                over: vec![Limit::Of(Measure::Disk)],
+                ..Judged::default()
+            };
+            self.gate_event(asking, "failed", &judged, self.clock_ms() - started);
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::Overloaded,
+                "MACHINE.LOAD.DISK_FULL",
+                format!(
+                    "This computer's disk is almost full: less than {} MB is free, so the step \
+                     did not run.",
+                    CEILINGS.min_free_disk_mb
+                ),
+            ));
+        }
+        Ok(HeavyPermit::free())
+    }
+
     /// A step that leaves the queue without a place: says so, and fails the step.
     fn leave_gate(
         &self,
@@ -1651,11 +1727,11 @@ impl Workflows {
                 tamma_core::ErrorCode::Overloaded,
                 "MACHINE.LOAD.BUSY",
                 format!(
-                    "the machine stayed too busy for this step: {}",
+                    "This computer is too busy for this step: {}.",
                     judged
                         .over
                         .iter()
-                        .map(Limit::to_string)
+                        .map(|l| l.in_words())
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
