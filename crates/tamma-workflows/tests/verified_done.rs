@@ -11,7 +11,7 @@ mod common;
 use std::path::Path;
 use std::sync::Arc;
 
-use common::{git, Harness, LocalMergeForge};
+use common::{git, ClosingMachine, Harness, LocalMergeForge};
 use serde_json::{json, Value};
 use tamma_workflows::ports::{
     Agent, AgentOutput, AgentRequest, ChatModel, ChatReply, ChatRequest, ImplementPhase, PortError,
@@ -2079,6 +2079,42 @@ fn a_sweep_the_gate_turned_away_at_shutdown_is_checked_after_the_restart() {
     assert_eq!(failed(&held), ["exact_strings"]);
     let proofs = &evidence(&h, &id)["exact_proofs"];
     assert_eq!(proofs[1]["verdict"], "proven", "{proofs}");
+}
+
+/// #966 review: whichever check's sweep the shutdown stops (the check before merge or the
+/// completion check after it), the check is not failed: the run is left running for the
+/// restart, and no step after the stopped sweep runs.
+#[test]
+fn every_sweep_the_gate_turns_away_at_shutdown_leaves_its_check_for_the_restart() {
+    let mut stopped = 0;
+    for at in 1.. {
+        let (h, repo) = sort_run();
+        let wf = open(&h);
+        let machine = ClosingMachine::install(&wf, at);
+        let requirements = seed_requirements(
+            &h,
+            "# Requirements\n\n## Acceptance criteria\n\n- AC-1: Show exactly '=B4*C4' and '=B2*C2' after sorting.\n",
+        );
+        let run = start(
+            &h,
+            &wf,
+            &repo,
+            Start {
+                requirements: Some(requirements),
+                ..Start::default()
+            },
+        );
+        if machine.reads() < at {
+            // The run made fewer sweeps than `at`: every one was stopped once.
+            break;
+        }
+        stopped += 1;
+        assert_eq!(machine.reads(), at, "a sweep ran after the shutdown: {at}");
+        assert_eq!(run["status"], "running", "sweep {at}: {run}");
+        assert!(failed(&run).is_empty(), "sweep {at}: {run}");
+    }
+    // The check before merge and the completion check each made a sweep.
+    assert!(stopped >= 2, "only {stopped} sweep(s) were stopped");
 }
 
 #[test]

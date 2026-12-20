@@ -818,3 +818,53 @@ impl tamma_workflows::machine::LoadSource for CalmMachine {
         }
     }
 }
+
+/// A calm machine that closes the load gate, as a shutdown does, while the gate reads it for
+/// the `at`th heavy step (counted from 1): that step and every one after it are turned away.
+pub struct ClosingMachine {
+    reads: std::sync::atomic::AtomicUsize,
+    at: usize,
+    wf: Mutex<Option<Workflows>>,
+}
+
+impl std::fmt::Debug for ClosingMachine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClosingMachine")
+            .field("at", &self.at)
+            .finish()
+    }
+}
+
+impl ClosingMachine {
+    /// Installs it as `wf`'s load gate.
+    pub fn install(wf: &Workflows, at: usize) -> Arc<ClosingMachine> {
+        let machine = Arc::new(ClosingMachine {
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            at,
+            wf: Mutex::new(Some(wf.clone())),
+        });
+        wf.set_load_gate(machine.clone());
+        machine
+    }
+
+    /// How many heavy steps the gate read for.
+    pub fn reads(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl tamma_workflows::machine::LoadSource for ClosingMachine {
+    fn read(
+        &self,
+        volumes: &[(tamma_workflows::machine::VolumeRole, PathBuf)],
+        processes: tamma_workflows::machine::ProcessAsk,
+    ) -> tamma_workflows::machine::LoadReading {
+        let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if n == self.at {
+            if let Some(wf) = self.wf.lock().unwrap().take() {
+                wf.close_load_gate();
+            }
+        }
+        tamma_workflows::machine::LoadSource::read(&CalmMachine, volumes, processes)
+    }
+}
