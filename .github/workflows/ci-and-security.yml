@@ -65,14 +65,27 @@ jobs:
               - '.config/nextest.toml'
               - '.github/workflows/ci-and-security.yml'
 
-  # The crate selection's own tests (scripts/ci/select-crates.py, which each Rust test job runs).
+  # The crate selection's own tests (scripts/ci/select-crates.py, which each Rust test job runs),
+  # on both systems that run it: the Windows job's paths (another drive, case-insensitive
+  # names, backslashes) take branches Linux never does.
   crate-selection-tests:
-    name: Crate selection tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    name: Crate selection tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: python3
+          - os: windows-latest
+            python: python
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
-      - run: python3 -I scripts/ci/test-select-crates.py
+      - run: ${{ matrix.python }} -I scripts/ci/test-select-crates.py
 
   secret-and-instance-guard:
     name: No-Secret & No-Instance Guard
@@ -718,12 +731,13 @@ jobs:
       # fails by itself and the rest of the shard still runs. The archive is extracted into
       # this checkout's target folder, the same path the build job used, so paths compiled
       # into the tests (env!("CARGO_BIN_EXE_..."), env!("CARGO_MANIFEST_DIR")) still hold.
-      # A PR's selection can leave a shard without tests; that shard passes. The whole
-      # workspace always has tests in every shard, so there an empty shard still fails.
+      # A PR's selection can leave a shard without tests; that shard passes with nextest's
+      # warning in its log. The whole workspace always has tests in every shard, so there an
+      # empty shard still fails.
       - name: Test
         env:
           TAMMA_REQUIRE_HEADLESS_CHROME: "1"
-          NO_TESTS: ${{ needs.rust-workspace-windows.outputs.rust_tests == 'some' && 'pass' || 'fail' }}
+          NO_TESTS: ${{ needs.rust-workspace-windows.outputs.rust_tests == 'some' && 'warn' || 'fail' }}
         run: >-
           cargo nextest run --profile ci
           --archive-file nextest-archive.tar.zst

@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,16 @@ def write(root: Path, rel: str, text: str = "") -> None:
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
+
+
+def git(root, *args):
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
 
 
 class Repo:
@@ -116,8 +127,12 @@ class Repo:
             "filenames": [str(deps / "libserde-none.rmeta")],
             "fresh": True,
         }))
-        for i, (crate, kind, test, files) in enumerate(self.units):
+        for i, (crate, kind, test, files, *ext) in enumerate(self.units):
             stem = f"{crate}_{kind}-{i:04x}"
+            # A check build's output is an .rmeta; a proc-macro's is a shared library, which
+            # Windows names without the lib prefix.
+            ext = ext[0] if ext else ".rmeta"
+            output = f"{stem}{ext}" if ext == ".dll" else f"lib{stem}{ext}"
             rule = " ".join(f.replace(" ", "\\ ") for f in files)
             body = "".join(f"{f.replace(' ', chr(92) + ' ')}:\n" for f in files)
             (deps / f"{stem}.d").write_text(f"{deps / stem}.d: {rule}\n\n{body}")
@@ -127,7 +142,7 @@ class Repo:
                 "manifest_path": str(self.root / "crates" / crate / "Cargo.toml"),
                 "target": {"kind": [kind], "name": crate},
                 "profile": {"test": test},
-                "filenames": [str(deps / f"lib{stem}.rmeta")],
+                "filenames": [str(deps / output)],
                 "fresh": False,
             }
             lines.append(json.dumps(message))
@@ -204,6 +219,11 @@ class SelectTests(unittest.TestCase):
     def test_a_file_without_rust_tests_selects_nothing(self):
         sel = self.repo.select("apps/mobile/App.swift", "README.md", "docs/guide/x.md")
         self.assertEqual((sel.scope, sel.packages), ("none", []))
+        # Not Markdown: these are left to their folders.
+        for path in ["docs/guide/diagram.svg", "packages/proto/src/index.ts", "apps/web/x.ts"]:
+            with self.subTest(path=path):
+                sel = self.repo.select(path)
+                self.assertEqual((sel.scope, sel.reasons), ("none", [f"{path}: no crate reads it"]))
 
     def test_shared_rust_inputs_test_the_whole_workspace(self):
         for path in [
@@ -219,7 +239,10 @@ class SelectTests(unittest.TestCase):
             "scripts/ci/select-crates.py",
         ]:
             with self.subTest(path=path):
-                self.assertEqual(self.repo.select("crates/leaf/src/lib.rs", path).scope, "all")
+                sel = self.repo.select("crates/leaf/src/lib.rs", path)
+                # Said as a shared input, not left to the "not attributed" catch-all.
+                self.assertEqual(sel.scope, "all")
+                self.assertEqual(sel.reasons, [f"{path}: shared Rust input, whole workspace"])
 
     def test_an_unattributed_file_tests_the_whole_workspace(self):
         for path in ["Makefile", "tools/gen.rs", "bin/run"]:
@@ -248,8 +271,8 @@ class SelectTests(unittest.TestCase):
         empty = {"workspace_members": [], "packages": []}
         out = self.repo.main("pull_request", ["crates/leaf/src/lib.rs"], metadata=empty)
         self.assertEqual(out, "scope=all\npackages=\n")
-        # A diff git can't make (here: no repository, as with a shallow checkout).
-        out = self.repo.main("pull_request", None, extra=["--base", "a", "--head", "b"])
+        # A diff git can't make (here: no repository, as with a checkout too shallow).
+        out = self.repo.main("pull_request", None, extra=["--merge-commit", "HEAD"])
         self.assertEqual(out, "scope=all\npackages=\n")
 
 
@@ -543,13 +566,7 @@ class MergeCommitTests(unittest.TestCase):
         self.addCleanup(self.repo.out.cleanup)
 
     def git(self, *args):
-        return subprocess.run(
-            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
-            cwd=self.repo.root,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
+        return git(self.repo.root, *args)
 
     def test_the_merge_commits_first_parent_is_the_base(self):
         self.git("init", "-q", "-b", "main")
@@ -567,6 +584,236 @@ class MergeCommitTests(unittest.TestCase):
         # A commit that isn't a merge has no PR diff to take.
         out = self.repo.main("pull_request", None, extra=["--merge-commit", "HEAD^1"])
         self.assertEqual(out, "scope=all\npackages=\n")
+
+
+class ChangedFilesTests(unittest.TestCase):
+    """The PR's changed files: a rename lists both paths, a deletion its path, and with no
+    source for them the answer is the whole workspace, said as such."""
+
+    def setUp(self):
+        self.repo = Repo()
+        self.addCleanup(self.repo.tmp.cleanup)
+        self.addCleanup(self.repo.out.cleanup)
+
+    def git(self, *args):
+        return git(self.repo.root, *args)
+
+    def merge(self, change):
+        """A base commit, a PR that makes `change`, and the merge commit a PR's job checks out."""
+        self.git("init", "-q", "-b", "main")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base")
+        self.git("checkout", "-qb", "pr")
+        change()
+        self.git("add", "-A")
+        self.git("commit", "-qm", "pr")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "merge", "pr")
+
+    def test_a_move_out_of_a_crate_selects_the_crate_it_left(self):
+        # Moving core's fixture (which providers compiles in) to docs/: with renames detected,
+        # git lists only docs/x.json and neither core nor providers would run.
+        (self.repo.root / "docs").mkdir()
+        self.merge(lambda: self.git("mv", "crates/core/tests/fixtures/data.json", "docs/x.json"))
+        out = self.repo.main("pull_request", None, extra=["--merge-commit", "HEAD"])
+        self.assertEqual(out, "scope=some\npackages=core daemon providers scanner\n")
+
+    def test_a_deleted_file_selects_what_used_it(self):
+        self.merge(lambda: self.git("rm", "-q", "packages/proto/fixtures/v.json"))
+        out = self.repo.main("pull_request", None, extra=["--merge-commit", "HEAD"])
+        self.assertEqual(out, "scope=some\npackages=providers\n")
+
+    def test_no_source_of_changed_files_tests_the_whole_workspace(self):
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            out = self.repo.main("pull_request", None)
+        self.assertEqual(out, "scope=all\npackages=\n")
+        self.assertIn("no --merge-commit or --changed-files", printed.getvalue())
+        self.assertNotIn("selection failed", printed.getvalue())
+
+    def test_base_and_head_are_not_options(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            sc.main(["--event", "pull_request", "--base", "a", "--head", "b"])
+
+
+class ProcMacroTests(unittest.TestCase):
+    """A proc-macro crate's check-build output is a shared library, not an .rmeta. It is code:
+    its crate and the crates that depend on it."""
+
+    def setUp(self):
+        self.repo = Repo()
+        self.addCleanup(self.repo.tmp.cleanup)
+        self.addCleanup(self.repo.out.cleanup)
+
+    def test_each_platforms_proc_macro_output(self):
+        for ext in [".so", ".dylib", ".dll"]:
+            with self.subTest(ext=ext):
+                self.repo.units = [u for u in self.repo.units if u[0] != "leaf"] + [
+                    ("leaf", "proc-macro", False, ["crates/leaf/src/lib.rs", "crates/leaf/src/../../../packages/gen/m.txt"], ext)
+                ]
+                self.assertEqual(self.repo.select("crates/leaf/src/lib.rs").packages, ["leaf", "scanner"])
+                sel = self.repo.select("packages/gen/m.txt")
+                self.assertEqual(sel.packages, ["leaf", "scanner"])
+                self.assertIn("compiled into leaf", sel.reasons[0])
+
+
+class SiblingCrateTests(unittest.TestCase):
+    """A crate folder that starts with another's name (tamma-saqr, tamma-saqr-ffi) is not
+    inside it."""
+
+    def test_a_sibling_with_a_longer_name_is_not_covered(self):
+        self.assertTrue(sc.covers("crates/tamma-saqr", "crates/tamma-saqr/src/lib.rs"))
+        self.assertTrue(sc.covers("crates/tamma-saqr/", "crates/tamma-saqr/src/lib.rs"))
+        self.assertTrue(sc.covers("crates/tamma-saqr", "crates/tamma-saqr"))
+        self.assertFalse(sc.covers("crates/tamma-saqr", "crates/tamma-saqr-ffi/src/lib.rs"))
+
+    def test_a_change_in_the_longer_named_crate_selects_it_alone(self):
+        repo = Repo()
+        self.addCleanup(repo.tmp.cleanup)
+        self.addCleanup(repo.out.cleanup)
+        write(repo.root, "crates/core-ffi/src/lib.rs")
+        repo.metadata["workspace_members"].append("core-ffi 0.1.0")
+        repo.metadata["packages"].append(
+            {
+                "id": "core-ffi 0.1.0",
+                "name": "core-ffi",
+                "manifest_path": str(repo.root / "crates" / "core-ffi" / "Cargo.toml"),
+                "dependencies": [],
+            }
+        )
+        repo.units.append(("core-ffi", "lib", False, ["crates/core-ffi/src/lib.rs"]))
+        sel = repo.select("crates/core-ffi/src/lib.rs")
+        self.assertEqual(sel.packages, ["core-ffi", "scanner"])
+        self.assertTrue(sel.reasons[0].startswith("crates/core-ffi/src/lib.rs: in core-ffi;"))
+
+
+class ExampleTargetTests(unittest.TestCase):
+    """An example is a test-only target even when built with the dev profile."""
+
+    def test_a_file_an_example_compiles_in_selects_its_crate_alone(self):
+        repo = Repo()
+        self.addCleanup(repo.tmp.cleanup)
+        self.addCleanup(repo.out.cleanup)
+        repo.units.append(
+            ("leaf", "example", False, ["crates/leaf/examples/e.rs", "crates/leaf/examples/../../../packages/demo/d.txt"])
+        )
+        sel = repo.select("packages/demo/d.txt")
+        self.assertEqual((sel.scope, sel.packages), ("some", ["leaf"]))
+        self.assertIn("compiled into the tests of leaf", sel.reasons[0])
+
+
+class WindowsPathTests(unittest.TestCase):
+    """The Windows runner keeps the repository on D: and the registry on C:, and its paths
+    don't keep their case. These run everywhere with the platform's behaviour mocked, and for
+    real in the windows-latest job."""
+
+    def setUp(self):
+        self.repo = Repo()
+        self.addCleanup(self.repo.tmp.cleanup)
+        self.addCleanup(self.repo.out.cleanup)
+
+    def test_a_path_on_another_drive_is_outside_the_repository(self):
+        root = os.path.realpath(self.repo.root)
+        d = Path(self.repo.out.name) / "x.d"
+        d.write_text("crates/a/src/lib.rs:\nC:/Users/runner/.cargo/registry/serde/src/lib.rs:\n")
+        relpath = os.path.relpath
+
+        def other_drive(path, start):
+            if "C:/Users/" in path.replace("\\", "/"):
+                raise ValueError("path is on mount 'C:', start on mount 'D:'")
+            return relpath(path, start)
+
+        with mock.patch.object(sc.os.path, "relpath", side_effect=other_drive):
+            self.assertEqual(sc.dep_info_paths(str(d), root), {"crates/a/src/lib.rs"})
+
+    def test_a_manifest_path_in_another_case_is_the_same_crate(self):
+        # Cargo may spell the checkout's folder in another case than the root does.
+        units = Path(self.repo.write_units())
+        lines = []
+        for line in units.read_text().splitlines():
+            if line.startswith("{") and '"leaf 0.1.0"' in line:
+                msg = json.loads(line)
+                msg["manifest_path"] = msg["manifest_path"].upper()
+                line = json.dumps(msg)
+            lines.append(line)
+        units.write_text("\n".join(lines) + "\n")
+        members, _ = sc.workspace(self.repo.metadata, str(self.repo.root))
+        with mock.patch.object(sc.os.path, "normcase", side_effect=str.lower):
+            inputs = sc.dep_info(str(units), str(self.repo.root), members)
+        self.assertIn("crates/leaf/src/lib.rs", inputs["leaf"])
+        # Without the case folding the crate would look unbuilt (Windows itself resolves the
+        # case in realpath, so this half holds elsewhere).
+        if os.name != "nt":
+            with mock.patch.object(sc.os.path, "normcase", side_effect=lambda p: p):
+                with self.assertRaises(ValueError):
+                    sc.dep_info(str(units), str(self.repo.root), members)
+
+
+# A string naming a path: the text between quotes, escapes kept.
+STRING = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
+
+
+def unscanned_paths(root: Path, members: dict, refs: dict) -> dict:
+    """The oracle behind the runtime-read guard: "file: path" for each string literal in a
+    crate's Rust source that names an existing repository path outside the crate (from the
+    root, or `../` from the file's or crate's folder) that the scan doesn't count for that
+    crate. Paths that test the whole workspace anyway (Cargo.toml, .config/nextest.toml) and
+    the root's own ancestors are left out."""
+    root = Path(os.path.realpath(root))
+    tops = set(os.listdir(root)) - {".git", "target"}
+    found = {}
+    for name, crate_dir in members.items():
+        for dirpath, dirnames, filenames in os.walk(root / crate_dir):
+            dirnames[:] = [d for d in dirnames if d != "target"]
+            rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")
+            for f in filenames:
+                if not f.endswith(".rs"):
+                    continue
+                text = (Path(dirpath) / f).read_text(encoding="utf-8", errors="replace")
+                for s in STRING.findall(text):
+                    s = s.replace("\\\\", "/").replace("\\", "/")
+                    candidates = set()
+                    if s.split("/", 1)[0] in tops and "/" in s.strip("/"):
+                        candidates.add(s)
+                    if s.startswith("../") or "/../" in s:
+                        candidates |= {f"{base}/{s.lstrip('/')}" for base in (rel_dir, crate_dir)}
+                    for c in candidates:
+                        p = os.path.normpath(c).replace(os.sep, "/")
+                        if (
+                            p == "."
+                            or p.startswith("../")
+                            or sc.covers(p, crate_dir)
+                            or sc.covers(crate_dir, p)
+                            or sc.full_trigger(p)
+                            or not (root / p).exists()
+                            or any(sc.covers(n, p) or sc.covers(p, n) for n in refs[name])
+                        ):
+                            continue
+                        found[f"{rel_dir}/{f}: {p}"] = name
+    return found
+
+
+class RuntimeReadGuardTests(unittest.TestCase):
+    """The guard catches a read the scan's rules miss."""
+
+    def test_a_walk_up_far_from_the_manifest_dir_is_reported(self):
+        repo = Repo()
+        self.addCleanup(repo.tmp.cleanup)
+        self.addCleanup(repo.out.cleanup)
+        write(
+            repo.root,
+            "crates/leaf/tests/far.rs",
+            'const MANIFEST: &str = env!("CARGO_MANIFEST_DIR");\n'
+            + "\n" * 8
+            + 'fn f() { let root = Path::new(MANIFEST).ancestors().nth(2).unwrap();\n'
+            '    read(root.join("packages/proto/fixtures/v.json")); }\n',
+        )
+        members, _ = sc.workspace(repo.metadata, str(repo.root))
+        refs = sc.references(str(repo.root), members)
+        self.assertEqual(
+            unscanned_paths(repo.root, members, refs),
+            {"crates/leaf/tests/far.rs: packages/proto/fixtures/v.json": "leaf"},
+        )
 
 
 class ThisRepoTests(unittest.TestCase):
@@ -636,6 +883,40 @@ class ThisRepoTests(unittest.TestCase):
                 self.assertTrue((REPO / path).exists())
                 sel = self.select(path)
                 self.assertTrue(sel.scope == "all" or reader in sel.packages, sel.reasons)
+
+    # Strings that name an existing repository path outside their crate but don't read it,
+    # each with why. The guard below fails on any other: a reader the scan misses.
+    NOT_READS = {
+        "crates/tamma-decide/src/matrix/matcher.rs: .claude/settings.json": "a protected name the policy matches",
+        "crates/tamma-decide/tests/gridcalc_v0154_classify.rs: .github/workflows": "folders made in a temporary project",
+        "crates/tamma-decide/tests/review_pr625_escapes.rs: .claude/settings.json": "a command line under test",
+        "crates/tamma-jev-eval/src/points.rs: crates/tamma-providers/src/approvals.rs": "`source:` metadata naming the text it mirrors",
+        "crates/tamma-jev-eval/src/points.rs: crates/tamma-providers/src/hub/model_size.rs": "`source:` metadata",
+        "crates/tamma-jev-eval/src/points.rs: crates/tamma-workflows/src/lifecycle/clarity.rs": "`source:` metadata",
+        "crates/tamma-jev-eval/src/points.rs: crates/tamma-workflows/src/lifecycle/review_triage.rs": "`source:` metadata",
+        "crates/tamma-jev-eval/src/points.rs: crates/tamma-workflows/src/orc/intent.rs": "`source:` metadata",
+        "crates/tamma-jev-eval/src/points.rs: crates/tammad/src/ipc/router/notifications.rs": "`source:` metadata",
+        "crates/tamma-providers/src/handoff.rs: crates/tamma-context/src/projections.rs": "file names in a handoff under test",
+        "crates/tamma-providers/src/handoff.rs: crates/tamma-context/src/search.rs": "file names in a handoff under test",
+        "crates/tamma-providers/src/orchestrator_judge/tests.rs: .claude/settings.json": "a path in a judged command",
+        "crates/tamma-providers/tests/codex_and_acp.rs: .gemini/settings.json": "joined to a temporary home",
+        "crates/tamma-workflows/src/repo_files.rs: .github/workflows": "a folder name the classifier matches",
+        "crates/tamma-workflows/src/status_fix_stale.rs: docs/stories/epic-D15/story-D15-26/D15-26-status-answer-and-right-pane-overview.md": "a document path in a recorded event",
+        "crates/tamma-workflows/src/visual_verify.rs: apps/desktop/src-tauri/tauri.conf.json": "joined to a temporary monorepo",
+    }
+
+    def test_every_path_a_crate_names_in_another_folder_is_scanned_or_explained(self):
+        # The guard for runtime reads: a string naming an existing file outside its crate is
+        # either a read the scan counts, or listed in NOT_READS. A read in a shape the scan
+        # misses (a walk up far from CARGO_MANIFEST_DIR, a root helper by another name) fails
+        # here instead of silently dropping its crate from the selection.
+        found = unscanned_paths(REPO, self.members, self.refs)
+        self.assertEqual(sorted(found), sorted(self.NOT_READS))
+
+    def test_tamma_saqr_ffi_is_not_inside_tamma_saqr(self):
+        sel = self.select("crates/tamma-saqr-ffi/src/lib.rs")
+        self.assertIn("tamma-saqr-ffi", sel.packages)
+        self.assertNotIn("tamma-saqr", sel.packages)
 
     def test_trail_docs_are_read_by_no_crate(self):
         # #913 and #908 changed only docs/trail; #916's scan took tamma-providers and

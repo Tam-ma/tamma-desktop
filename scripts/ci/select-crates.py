@@ -323,14 +323,17 @@ def dep_info_paths(dep_file: str, root: str) -> set[str]:
 
 
 def dep_info_file(filenames: list[str]) -> str:
-    """The .d file rustc wrote beside a unit's outputs: `deps/libx-HASH.rmeta` has
-    `deps/x-HASH.d` and `deps/x-HASH.exe` has `deps/x-HASH.d`; a build script, named
+    """The .d file rustc wrote beside a unit's outputs: `deps/libx-HASH.rmeta` (or a
+    proc-macro's `.so`/`.dylib`) has `deps/x-HASH.d`, and `deps/x-HASH.exe` (or `.dll`) has
+    `deps/x-HASH.d`; a build script, named
     `build/p-HASH/build-script-build` in the message, has `build_script_build-HASH.d` in
     that folder, its own."""
     for out in filenames:
         folder, base = os.path.split(out)
         stem, ext = os.path.splitext(base)
-        if ext not in {".rmeta", ".exe", ""}:  # a check build's outputs (and a .pdb beside an .exe)
+        # A check build's outputs: an .rmeta, a build script (an .exe on Windows, with a .pdb
+        # beside it), and a proc-macro, which is built for real as a shared library.
+        if ext not in {".rmeta", ".exe", "", ".so", ".dylib", ".dll"}:
             continue
         if stem == "build-script-build":
             found = [f for f in os.listdir(folder) if re.fullmatch(r"build_script_build-\w+\.d", f)]
@@ -462,16 +465,14 @@ def changed_files(args: argparse.Namespace) -> list[str]:
     if args.changed_files:
         with open(args.changed_files, encoding="utf-8") as fh:
             return [line.strip() for line in fh if line.strip()]
-    if args.merge_commit:
-        # The commit a PR's jobs check out merges the PR into its base: its first parent is the
-        # base, so the diff from there is the PR's change to the tree under test. A commit
-        # without a second parent isn't that merge.
-        run(["git", "rev-parse", "--verify", "--quiet", f"{args.merge_commit}^2"], args.root)
-        base, head = f"{args.merge_commit}^1", args.merge_commit
-    else:
-        base, head = args.base, args.head
+    # The commit a PR's jobs check out merges the PR into its base: its first parent is the
+    # base, so the diff from there is the PR's change to the tree under test. A commit without
+    # a second parent isn't that merge. --no-renames lists a moved file at both paths: the
+    # crates that used the old one must run too.
+    merge = args.merge_commit
+    run(["git", "rev-parse", "--verify", "--quiet", f"{merge}^2"], args.root)
     return run(
-        ["git", "diff", "--name-only", "--no-renames", f"{base}...{head}"], args.root
+        ["git", "diff", "--name-only", "--no-renames", f"{merge}^1...{merge}"], args.root
     ).splitlines()
 
 
@@ -480,6 +481,10 @@ def decide(args: argparse.Namespace) -> Selection:
         return Selection("all", reasons=[f"{args.event}: whole workspace"])
     if not args.units:
         return Selection("all", reasons=["no dep-info (--units) from the build, whole workspace"])
+    if not (args.merge_commit or args.changed_files):
+        return Selection(
+            "all", reasons=["no --merge-commit or --changed-files: the changes are unknown, whole workspace"]
+        )
     changed = changed_files(args)
     if args.metadata:
         with open(args.metadata, encoding="utf-8") as fh:
@@ -516,8 +521,6 @@ def report(sel: Selection) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--event", required=True)
-    parser.add_argument("--base")
-    parser.add_argument("--head")
     parser.add_argument("--root", default=".")
     parser.add_argument("--changed-files", help="file with one changed path per line")
     parser.add_argument("--merge-commit", help="a PR's merge commit: diff it from its first parent")
