@@ -526,6 +526,12 @@ fn the_queue_refuses_what_it_cannot_hold_and_never_drops_a_message() {
         )
         .unwrap_err();
     assert!(e.message.contains("already waiting"), "{}", e.message);
+    // The app says the limit in the person's language: the daemon gives it, the app never
+    // keeps its own copy.
+    assert_eq!(
+        e.data,
+        Some(json!({"code": "CHAT.QUEUE.FULL", "limit": tamma_workflows::orc::queue::MAX_WAITING}))
+    );
     // Another project is not held back by this one.
     wf.orc_queue_enqueue(
         json!({"project_id": "other", "text": "hi"}),
@@ -535,14 +541,18 @@ fn the_queue_refuses_what_it_cannot_hold_and_never_drops_a_message() {
     )
     .unwrap();
     let long = "x".repeat(tamma_workflows::orc::MAX_TEXT_CHARS + 1);
-    assert!(wf
+    let e = wf
         .orc_queue_enqueue(
             json!({"project_id": "other", "text": long}),
             "local:test",
             None,
-            true
+            true,
         )
-        .is_err());
+        .unwrap_err();
+    assert_eq!(
+        e.data,
+        Some(json!({"code": "CHAT.TEXT.TOO_LONG", "limit": tamma_workflows::orc::MAX_TEXT_CHARS}))
+    );
     assert!(wf
         .orc_queue_enqueue(
             json!({"project_id": "other", "text": "  "}),
@@ -1495,4 +1505,46 @@ fn a_card_an_earlier_reply_proposed_counts_like_a_run_it_started() {
     )
     .unwrap();
     assert_eq!(h.events_of("WORKFLOW.RUN.STARTED").len(), 1);
+}
+
+/// #980 fourth review: Send again on the failed message lifts the pause, and the app hears so.
+#[test]
+fn sending_again_lifts_the_pause_and_tells_the_app() {
+    let h = Harness::new();
+    let chat = Scripted::new(vec![fails("disk_full")]);
+    let wf = open_with(&h, chat.clone());
+    let first = enqueue(&wf, "one");
+    enqueue(&wf, "two");
+    assert_eq!(paused(&wf), (json!("disk_full"), json!(false)));
+    assert!(resumed(&h).is_empty());
+    wf.orc_queue_send_again(id_of(&first), true).unwrap();
+    assert_eq!(paused(&wf).0, Value::Null);
+    assert_eq!(
+        resumed(&h),
+        [json!({"projectId": "proj", "state": "resumed"})]
+    );
+    assert_eq!(chat.texts(), ["one", "one", "two"]);
+}
+
+/// The app keeps a message's command id for at most 15 minutes (`KEEP_MS` in
+/// `apps/desktop/src/lib/chat/send-ids.ts`). That is a floor only while the daemon remembers an
+/// id longer: it keeps every id for good, so a retry long after is still the same message.
+#[test]
+fn the_daemon_remembers_a_command_id_far_longer_than_the_app_keeps_it() {
+    let h = Harness::new();
+    let chat = Scripted::new(vec![]);
+    let wf = open_with(&h, chat.clone());
+    let send = || {
+        wf.orc_queue_enqueue(
+            json!({"project_id": "proj", "text": "yes", "command_id": "cmd-1"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap()
+    };
+    send();
+    h.clock.advance(30 * 24 * 60 * 60_000);
+    assert_eq!(send()["replayed"], true);
+    assert_eq!(chat.texts(), ["yes"]);
 }

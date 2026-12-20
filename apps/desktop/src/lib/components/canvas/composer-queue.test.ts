@@ -357,6 +357,27 @@ it("keeps an edit in progress when Tamma picks the message up, and offers to sen
   await waitFor(() => expect(screen.queryByTestId("chat-queue-edit-input")).toBeNull());
 });
 
+it("a late edit that was cleared gives up its unanswered send: the same words in a new late edit are a new message", async () => {
+  const { sent, refuse, becomes } = oneWaiting();
+  render(Composer);
+  await edit("Use version 3");
+  await becomes([]);
+  refuse.with = new TransportError("DAEMON.TIMEOUT", "no answer");
+  await fireEvent.click(screen.getByTestId("chat-queue-send-edit"));
+  const enqueued = () => sent.flatMap((op) => (op.op === "orc_queue_enqueue" ? [op.command_id] : []));
+  await waitFor(() => expect(enqueued()).toHaveLength(1));
+  await waitFor(() => expect(screen.getByTestId("chat-queue-send-edit")).toBeEnabled());
+  await fireEvent.input(screen.getByTestId("chat-queue-edit-input"), { target: { value: "" } });
+  await waitFor(() => expect(screen.queryByTestId("chat-queue-edit-input")).toBeNull());
+  refuse.with = null;
+  await becomes([{ queue_id: "q-3", text: "Use version 2", state: "waiting", attachments: [] }]);
+  await edit("Use version 3");
+  await becomes([]);
+  await fireEvent.click(screen.getByTestId("chat-queue-send-edit"));
+  await waitFor(() => expect(enqueued()).toHaveLength(2));
+  expect(enqueued()[1]).not.toBe(enqueued()[0]);
+});
+
 it("lets the person drop an edit Tamma was too quick for", async () => {
   const { sent, becomes } = oneWaiting();
   render(Composer);
@@ -388,11 +409,14 @@ it("an error about a message stays after the message has left the queue", async 
   expect(screen.getByRole("alert")).toHaveTextContent("Tamma has already read this message");
 });
 
+// The limits are the daemon's, sent with the refusal: none is kept here.
+const LIMITS: Record<string, { limit: number }> = { "CHAT.QUEUE.FULL": { limit: 40 }, "CHAT.TEXT.TOO_LONG": { limit: 7000 } };
+
 it.each([
-  ["CHAT.QUEUE.FULL", "already waiting", "50"],
-  ["CHAT.TEXT.TOO_LONG", "longer than 8,000 characters", "8000"],
+  ["CHAT.QUEUE.FULL", "40 messages are already waiting", "40"],
+  ["CHAT.TEXT.TOO_LONG", "longer than 7,000 characters", "7000"],
 ])("says why Send was refused (%s), in English and in Arabic", async (code, english, arabic) => {
-  mockQueue({}, async () => { throw new TransportError(code, "daemon words"); });
+  mockQueue({}, async () => { throw new TransportError(code, "daemon words", LIMITS[code]); });
   render(Composer);
   const box = screen.getByTestId("composer-input");
   await fireEvent.input(box, { target: { value: "One more" } });
@@ -413,15 +437,25 @@ it.each([
   }
 });
 
+it("names no limit it was not given", async () => {
+  mockQueue({}, async () => { throw new TransportError("CHAT.QUEUE.FULL", "daemon words"); });
+  render(Composer);
+  await fireEvent.input(screen.getByTestId("composer-input"), { target: { value: "One more" } });
+  await fireEvent.click(screen.getByTestId("composer-send"));
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent("Too many messages are already waiting");
+  expect(alert).not.toHaveTextContent(/\d/);
+});
+
 it.each([
-  ["CHAT.TEXT.TOO_LONG", "longer than 8,000 characters"],
-  ["CHAT.QUEUE.FULL", "already waiting"],
+  ["CHAT.TEXT.TOO_LONG", "longer than 7,000 characters"],
+  ["CHAT.QUEUE.FULL", "40 messages are already waiting"],
   ["CHAT.QUEUE.PERSON_ONLY", "Only you can change this message"],
 ])("says why a change was refused (%s)", async (code, english) => {
   const { refuse } = oneWaiting();
   render(Composer);
   const item = await edit("Use version 3");
-  refuse.with = new TransportError(code, "daemon words");
+  refuse.with = new TransportError(code, "daemon words", LIMITS[code] ?? null);
   await fireEvent.click(within(item).getByTestId("chat-queue-save"));
   expect(await screen.findByRole("alert")).toHaveTextContent(english);
   expect(within(item).getByTestId("chat-queue-edit-input")).toHaveValue("Use version 3");

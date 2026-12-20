@@ -7067,6 +7067,29 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_chat_message_keeps_the_limit_it_broke() {
+        use crate::daemon_client::RpcError;
+        let refused = |data: Value| {
+            client_error(ClientError::Rpc(RpcError {
+                code: -32602,
+                message: "daemon words".into(),
+                data: Some(data),
+            }))
+        };
+        for code in ["CHAT.QUEUE.FULL", "CHAT.TEXT.TOO_LONG"] {
+            let err = refused(json!({"code": code, "limit": 50, "other": "dropped"}));
+            assert_eq!(err.details, Some(json!({"limit": 50})), "{code}");
+            // Only a whole number of a sane size is a limit.
+            for bad in [json!("50"), json!(-1), json!(1.5), json!(10_000_001)] {
+                let err = refused(json!({"code": code, "limit": bad}));
+                assert_eq!(err.details, None, "{code}: {bad}");
+            }
+        }
+        let err = refused(json!({"code": "CHAT.QUEUE.READ", "limit": 50}));
+        assert_eq!(err.details, None);
+    }
+
+    #[test]
     fn a_refused_storage_clear_keeps_its_reason() {
         use crate::daemon_client::RpcError;
         let err = client_error(ClientError::Rpc(RpcError {

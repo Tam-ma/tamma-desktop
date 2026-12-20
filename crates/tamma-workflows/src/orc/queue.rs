@@ -209,6 +209,31 @@ const OPEN_CARD: &str = "EXISTS(SELECT 1 FROM orc_messages m
       AND m.state IN ('recorded', 'approving')
       AND json_extract(m.body, '$.input.queued_message') = chat_queue.queue_id)";
 
+/// The messages the person sees in a project's queue (`?1`). Only one Tamma did not finish
+/// reading can have started work: the others are never looked up.
+fn list_sql() -> String {
+    format!(
+        "SELECT queue_id, command_id, text, attachments, state, failure, created_at,
+            {OPEN_RUN} IS NOT NULL
+         FROM chat_queue
+         WHERE project_id = ?1 AND state IN ('waiting', 'picked', 'failed', 'interrupted')
+         ORDER BY seq"
+    )
+}
+
+/// The next message of a project's queue (`?1`): one left picked, else the oldest waiting
+/// one unless the queue is paused (`?2`). The work an earlier reply started is looked up for
+/// that one message only.
+fn next_sql() -> String {
+    format!(
+        "SELECT queue_id, turn_id, command_id, text, attachments, model, options,
+            author, person, root_path, seen_seq, seen_waits, {OPEN_RUN}, {OPEN_CARD}
+         FROM chat_queue WHERE project_id = ?1
+           AND (state = 'picked' OR (state = 'waiting' AND NOT ?2))
+         ORDER BY state = 'waiting', seq LIMIT 1"
+    )
+}
+
 /// What a turn knows about the queued message it reads.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Queued<'a> {
@@ -613,13 +638,7 @@ impl Workflows {
         let p: ProjectParams = crate::docs::parse(raw)?;
         stable_id("project_id", &p.project_id)?;
         self.read(|c| {
-            let mut stmt = c.prepare(&format!(
-                "SELECT queue_id, command_id, text, attachments, state, failure, created_at,
-                    {OPEN_RUN} IS NOT NULL
-                 FROM chat_queue
-                 WHERE project_id = ?1 AND state IN ('waiting', 'picked', 'failed', 'interrupted')
-                 ORDER BY seq"
-            ))?;
+            let mut stmt = c.prepare(&list_sql())?;
             let items = stmt
                 .query_map([&p.project_id], |r| {
                     let names: Vec<Value> = opt_json(r.get(3)?)
@@ -751,46 +770,35 @@ impl Workflows {
         let now = self.now();
         self.tx(|tx| {
             let next = tx
-                .query_row(
-                    &format!(
-                        "SELECT queue_id, turn_id, command_id, text, attachments, model, options,
-                            author, person, root_path, seen_seq, seen_waits, {OPEN_RUN},
-                            {OPEN_CARD}
-                         FROM chat_queue WHERE project_id = ?1
-                           AND (state = 'picked' OR (state = 'waiting' AND NOT ?2))
-                         ORDER BY state = 'waiting', seq LIMIT 1"
-                    ),
-                    params![project, paused],
-                    |r| {
-                        Ok((
-                            r.get::<_, Option<String>>(1)?,
-                            r.get::<_, Option<String>>(2)?,
-                            r.get::<_, String>(3)?,
-                            [
-                                ("attachments", r.get::<_, Option<String>>(4)?),
-                                ("model", r.get::<_, Option<String>>(5)?),
-                                ("options", r.get::<_, Option<String>>(6)?),
-                            ],
-                            Picked {
-                                queue_id: r.get(0)?,
-                                turn_id: String::new(),
-                                project: project.to_owned(),
-                                raw: Value::Null,
-                                author: r.get(7)?,
-                                person: r.get(8)?,
-                                root_path: r.get(9)?,
-                                written: Written {
-                                    seen_seq: r.get(10)?,
-                                    // Unreadable is nothing seen.
-                                    waits: serde_json::from_str(&r.get::<_, String>(11)?)
-                                        .unwrap_or_default(),
-                                },
-                                started_run: r.get(12)?,
-                                proposed: r.get(13)?,
+                .query_row(&next_sql(), params![project, paused], |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        [
+                            ("attachments", r.get::<_, Option<String>>(4)?),
+                            ("model", r.get::<_, Option<String>>(5)?),
+                            ("options", r.get::<_, Option<String>>(6)?),
+                        ],
+                        Picked {
+                            queue_id: r.get(0)?,
+                            turn_id: String::new(),
+                            project: project.to_owned(),
+                            raw: Value::Null,
+                            author: r.get(7)?,
+                            person: r.get(8)?,
+                            root_path: r.get(9)?,
+                            written: Written {
+                                seen_seq: r.get(10)?,
+                                // Unreadable is nothing seen.
+                                waits: serde_json::from_str(&r.get::<_, String>(11)?)
+                                    .unwrap_or_default(),
                             },
-                        ))
-                    },
-                )
+                            started_run: r.get(12)?,
+                            proposed: r.get(13)?,
+                        },
+                    ))
+                })
                 .optional()?;
             let Some((turn_id, command_id, text, more, mut message)) = next else {
                 return Ok(None);
@@ -955,6 +963,33 @@ impl Workflows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #980 fourth review: the run or card a message's earlier reply made is found by index,
+    /// never by reading every run and every chat message for each row.
+    #[test]
+    fn the_work_an_earlier_reply_made_is_found_by_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-12-01").unwrap();
+        let plan = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> String {
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(params, |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n")
+        };
+        for plan in [
+            plan(&list_sql(), &[&"proj"]),
+            plan(&next_sql(), &[&"proj", &false]),
+        ] {
+            assert!(plan.contains("workflows_by_queued_message"), "{plan}");
+            assert!(!plan.contains("SCAN w"), "{plan}");
+            assert!(!plan.contains("SCAN m"), "{plan}");
+        }
+        let next = plan(&next_sql(), &[&"proj", &false]);
+        assert!(next.contains("start_proposals_by_queued_message"), "{next}");
+    }
 
     #[test]
     fn a_send_as_the_queue_empties_always_finds_a_reader() {
