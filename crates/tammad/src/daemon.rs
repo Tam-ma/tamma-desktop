@@ -841,6 +841,16 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         wf.set_repo_registry(threads.clone());
         // A program a thread still shows (its preview) is the thread's while the thread goes on.
         wf.set_thread_states(threads.clone());
+        // A busy agent process is tied to the project its turn is for.
+        let turns = server_state.turns.clone();
+        wf.set_turn_owners(Arc::new(move |turn| {
+            turns
+                .running_identity(turn)
+                .map(|t| tamma_workflows::machine::TurnOwner {
+                    workflow_id: t.workflow_id,
+                    project_id: t.project_id,
+                })
+        }));
         // The Orchestrator's gate before heavy steps, with machine.load.check's limits.
         if config.load_gate {
             wf.set_load_gate(tamma_workflows::machine::OsLoad::shared());
