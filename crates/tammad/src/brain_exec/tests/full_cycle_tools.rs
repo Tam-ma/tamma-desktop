@@ -1527,20 +1527,25 @@ async fn driver_to_decision_on_tracked_15k_repo_with_pinned_cargo_check_is_recor
 }
 
 /// R6-P1-5: `tool_allowlist::decide` for a Codex `shell` call MUST NOT block synchronously on
-/// `allowlist_read_policy` before the timed worker starts: both an unrelated 1,250 ms writer
-/// commit AND a slow `allowlist_read_policy` implementation stay bounded by `approval_timeout`.
+/// `allowlist_read_policy` before the timed worker starts: both an unrelated writer holding the
+/// database AND a slow `allowlist_read_policy` implementation stay bounded by `approval_timeout`.
+/// "Bounded" is shown by order, not by a clock: each stall is held until `decide` has answered,
+/// and is checked to be still held then. A `decide` that waited for one could not answer first
+/// (the holds end after 60 s only so such a regression fails instead of hanging).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_shell_allowlist_bounds_live_policy_read_under_one_deadline() {
-    use std::sync::Barrier;
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::{mpsc, Barrier, Mutex};
+    use std::time::Duration;
+    const HOLD: Duration = Duration::from_secs(60);
     use tamma_providers::driver::{
         ApprovalDecision, ApprovalHandler, ApprovalRequest, TurnExecutionContext,
     };
     use tamma_providers::tool_actions::ToolSet;
     use tamma_providers::tool_allowlist;
 
-    // 1) Real `BrainStepApprovals` with an unrelated writer holding `workflows.sqlite` for 1,250 ms
-    //    and a 75 ms `approval_timeout`: must NOT wait 1.30 s behind the writer.
+    // 1) Real `BrainStepApprovals` with an unrelated writer holding `workflows.sqlite` until
+    //    `decide` has answered, and a 75 ms `approval_timeout`: must NOT wait behind the writer.
     {
         let w = world().await;
         w.wf.governance_dial_set(json!({"value": 75}), "local:test")
@@ -1551,11 +1556,15 @@ async fn codex_shell_allowlist_bounds_live_policy_read_under_one_deadline() {
         let db_path = w.workflows_db.clone();
         let acquired = Arc::new(Barrier::new(2));
         let acq_c = Arc::clone(&acquired);
+        let (release, held) = mpsc::channel::<()>();
+        let writer_released = Arc::new(AtomicBool::new(false));
+        let released_c = Arc::clone(&writer_released);
         let ext_writer = std::thread::spawn(move || {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
             acq_c.wait();
-            std::thread::sleep(Duration::from_millis(1250));
+            let _ = held.recv_timeout(HOLD);
+            released_c.store(true, SeqCst);
             conn.execute_batch("ROLLBACK;").unwrap();
         });
         acquired.wait();
@@ -1595,22 +1604,24 @@ async fn codex_shell_allowlist_bounds_live_policy_read_under_one_deadline() {
             tool_set: Some(ToolSet::Codex),
         };
         let read_only = tools(&["Read", "Grep", "Glob"]);
-        let t0 = Instant::now();
         let dec = tool_allowlist::decide(&exec, Some(&read_only), Some(&repo_root), &req);
-        let wall = t0.elapsed();
-        assert!(!dec.is_allow(), "expected Deny, got {dec:?}");
         assert!(
-            wall < Duration::from_millis(300),
-            "Codex shell allowlist must NOT wait 1.25 s behind an unrelated writer (took {wall:?})"
+            !writer_released.load(SeqCst),
+            "Codex shell allowlist waited behind an unrelated writer"
         );
+        assert!(!dec.is_allow(), "expected Deny, got {dec:?}");
+        drop(release);
         ext_writer.join().unwrap();
         inproc_writer.join().unwrap();
     }
 
-    // 2) Handler whose `allowlist_read_policy` itself stalls 1,250 ms: bounded by `approval_timeout`
-    //    from gate entry, discarding the late result!
+    // 2) Handler whose `allowlist_read_policy` itself stalls until `decide` has answered: bounded
+    //    by `approval_timeout` from gate entry, discarding the late result!
     {
-        struct SlowPolicyHandler;
+        struct SlowPolicyHandler {
+            held: Mutex<mpsc::Receiver<()>>,
+            finished: Arc<AtomicBool>,
+        }
         impl ApprovalHandler for SlowPolicyHandler {
             fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
                 ApprovalDecision::AllowOnce
@@ -1619,13 +1630,23 @@ async fn codex_shell_allowlist_bounds_live_policy_read_under_one_deadline() {
                 &self,
                 _req: &ApprovalRequest,
             ) -> Option<(tamma_providers::approvals::ReadPolicy, Option<PathBuf>)> {
-                std::thread::sleep(Duration::from_millis(1250));
+                let _ = self
+                    .held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv_timeout(HOLD);
+                self.finished.store(true, SeqCst);
                 Some((tamma_providers::approvals::ReadPolicy::default(), None))
             }
         }
+        let (release, held) = mpsc::channel::<()>();
+        let read_finished = Arc::new(AtomicBool::new(false));
         let exec = TurnExecutionContext::default()
             .with_approval_timeout(Duration::from_millis(75))
-            .with_approvals(Arc::new(SlowPolicyHandler));
+            .with_approvals(Arc::new(SlowPolicyHandler {
+                held: Mutex::new(held),
+                finished: Arc::clone(&read_finished),
+            }));
         let req = ApprovalRequest {
             request_id: "r-codex-slow-policy".into(),
             tool_name: "shell".into(),
@@ -1635,17 +1656,16 @@ async fn codex_shell_allowlist_bounds_live_policy_read_under_one_deadline() {
             tool_set: Some(ToolSet::Codex),
         };
         let read_only = tools(&["Read", "Grep", "Glob"]);
-        let t0 = Instant::now();
         let dec = tool_allowlist::decide(&exec, Some(&read_only), None, &req);
-        let wall = t0.elapsed();
+        assert!(
+            !read_finished.load(SeqCst),
+            "decide waited for the slow allowlist_read_policy"
+        );
         assert!(
             !dec.is_allow(),
             "timed-out slow allowlist_read_policy must deny: {dec:?}"
         );
-        assert!(
-            wall < Duration::from_millis(300),
-            "slow allowlist_read_policy must be bounded by 75 ms timeout (took {wall:?})"
-        );
+        drop(release);
     }
 }
 
