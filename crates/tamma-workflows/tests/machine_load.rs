@@ -1429,6 +1429,56 @@ fn without_a_check_flow_an_unreadable_disk_lets_the_step_go_and_is_said_once() {
     assert_eq!(h.events_of(DISK_UNKNOWN_EVENT).len(), 2);
 }
 
+/// A shutdown or a cancel that comes while the gate reads the machine wins over the reading:
+/// the step is left for the restart (or ends with its run), and a volume the cut-short read
+/// could not give is not said unreadable.
+#[test]
+fn a_shutdown_or_cancel_during_the_read_wins_over_the_reading() {
+    for with_flow in [false, true] {
+        let (h, _repo) = Harness::new().with_git();
+        let wf = open(&h);
+        let run = live_run(&wf, "proj");
+        let flows = if with_flow { flows() } else { load(&[]) };
+        let read_once = |run: Option<String>, stop: &dyn Fn()| {
+            let machine = Machine::new(calm());
+            let started = machine.on_read();
+            let hold = machine.hang();
+            gate(&wf, machine, flows.clone());
+            let step = {
+                let wf = wf.clone();
+                std::thread::spawn(move || wf.heavy_step(run.as_deref(), HeavyKind::TestRun, || 1))
+            };
+            started.recv().unwrap();
+            stop();
+            let out = join_within(step);
+            drop(hold);
+            out
+        };
+        let err = read_once(Some(run.clone()), &|| {
+            wf.workflow_cancel(json!({"workflow_id": run}), "local:test")
+                .unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.stable_code(),
+            Some("MACHINE.LOAD.CANCELLED"),
+            "{with_flow}"
+        );
+        let err = read_once(None, &|| wf.close_load_gate()).unwrap_err();
+        assert_eq!(
+            err.stable_code(),
+            Some(tamma_workflows::ports::DAEMON_STOPPING),
+            "{with_flow}"
+        );
+        assert!(h.events_of(DISK_UNKNOWN_EVENT).is_empty(), "{with_flow}");
+        let went = h.events_of(HELD_EVENT);
+        assert!(
+            !went.iter().any(|e| e["outcome"] == "proceeded_unknown"),
+            "{with_flow}: {went:?}"
+        );
+    }
+}
+
 /// The result of a step on its own thread, or a failed test after half a minute (a step that
 /// waits on the harness clock would wait forever).
 fn join_within<T: Send + 'static>(
