@@ -1916,13 +1916,28 @@ pub fn render_answer(
     section("Other activity", &other, false);
     if !reconciled.stale_items.is_empty() {
         out.push_str("\n**Stale docs / PR bodies flagged**\n");
-        for s in reconciled.stale_items.iter().take(listed) {
+        // Every item `status.fix_stale` edits or asks about is named, whatever the limit; the
+        // ones it only flags fill the room left, and the rest are counted.
+        let (edits, flags): (Vec<_>, Vec<_>) = reconciled.stale_items.iter().partition(|s| {
+            matches!(
+                crate::status_fix_stale::plan_fix(s),
+                crate::status_fix_stale::StaleFix::Edit { .. }
+            )
+        });
+        let room = listed.saturating_sub(edits.len());
+        for s in edits.iter().chain(flags.iter().take(room)) {
             out.push_str(&format!(
                 "- {} — live source {} shows `{}` (stale: {})\n",
                 link(&s.stale_link),
                 link(&s.live_link),
                 clean(&s.live_state),
                 clean(&s.stale_claim)
+            ));
+        }
+        if flags.len() > room {
+            out.push_str(&format!(
+                "- …and {} more only flagged\n",
+                flags.len() - room
             ));
         }
     }
