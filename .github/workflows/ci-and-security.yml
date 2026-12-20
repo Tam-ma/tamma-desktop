@@ -247,30 +247,52 @@ jobs:
           path: target/coverage/corrupt-profraw/
           if-no-files-found: ignore
 
-  rust-workspace:
-    name: Rust Build, Clippy & Tests
+  # The Rust workspace on Linux, in jobs that run side by side: format, Clippy and doc tests;
+  # the tests, in shards; the sandbox's escape tests. "Rust Build, Clippy & Tests" (a required
+  # check) passes only when all of them did.
+  rust-lint:
+    name: Rust Format, Clippy & Doc Tests (Linux)
     needs: changes
     if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Check Cargo Workspace
-        id: check
-        run: |
-          if [ -f Cargo.toml ]; then
-            echo "has_cargo=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_cargo=false" >> "$GITHUB_OUTPUT"
-          fi
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.check.outputs.has_cargo == 'true'
         with:
           components: rustfmt, clippy
+      # One cache for the Linux workspace jobs. Only this job saves it: Clippy and the doc
+      # tests build the dependencies both ways, so it holds what the other jobs need too.
       - uses: Swatinem/rust-cache@v2
-        if: steps.check.outputs.has_cargo == 'true'
+        with:
+          shared-key: rust-workspace
+      - name: Format & Clippy
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      # nextest, which the shards use, does not run doc tests.
+      - name: Doc tests
+        run: cargo test --locked --workspace --doc
+
+  rust-tests-linux:
+    name: Rust Tests (Linux, shard ${{ matrix.shard }}/${{ strategy.job-total }})
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The one place the shard count is set: the name and --partition use strategy.job-total.
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-workspace
+          save-if: false
       - name: Ensure Chromium is available for headless visual tests
-        if: steps.check.outputs.has_cargo == 'true'
         run: |
           if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
             sudo apt-get update
@@ -281,7 +303,6 @@ jobs:
       # a person's computer, where tool folders are not world-writable). The runner image
       # ships some world-writable tool folders, so make them private for the tests.
       - name: Keep tool folders private
-        if: steps.check.outputs.has_cargo == 'true'
         run: |
           command -v node || true
           IFS=: read -ra dirs <<< "$PATH"
@@ -291,24 +312,52 @@ jobs:
               sudo chmod o-w "$d"
             fi
           done
-      - name: Format, Clippy & Test
-        if: steps.check.outputs.has_cargo == 'true'
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.154
+      # One process per test, several test binaries at once (see .config/nextest.toml).
+      # `cargo test` runs the binaries one after another.
+      - name: Test
         env:
           TAMMA_REQUIRE_HEADLESS_CHROME: "1"
           TAMMA_HEADLESS_ALLOW_NO_SANDBOX: "1"
+        run: >-
+          cargo nextest run --locked --workspace --profile ci
+          --partition hash:${{ matrix.shard }}/${{ strategy.job-total }}
+
+  rust-sandbox-linux:
+    name: Sandbox Escape Tests (Linux)
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-workspace
+          save-if: false
+      # A project's check command never runs a program from a folder anyone can write to (as on
+      # a person's computer, where tool folders are not world-writable). The runner image
+      # ships some world-writable tool folders, so make them private for the tests.
+      - name: Keep tool folders private
         run: |
-          cargo fmt --all -- --check
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace
+          command -v node || true
+          IFS=: read -ra dirs <<< "$PATH"
+          for d in "${dirs[@]}"; do
+            if [ -d "$d" ] && [ -n "$(find "$d" -maxdepth 0 -perm -0002)" ]; then
+              echo "world-writable tool folder: $d"
+              sudo chmod o-w "$d"
+            fi
+          done
       # #316: the Linux sandbox's escape tests must run, not skip. First as the runner comes
       # (no bubblewrap: the Landlock + seccomp mechanism), then with bubblewrap installed and
       # unprivileged user namespaces allowed, where the full level must pass too.
       - name: Linux sandbox escape tests (both levels)
-        if: steps.check.outputs.has_cargo == 'true'
         run: |
           TAMMA_SANDBOX_REQUIRE=reduced cargo test -p tamma-sandbox --test linux
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap
+          scripts/ci/apt-install.sh bubblewrap
           # Ubuntu 24.04's default first (AppArmor restricting unprivileged user namespaces to
           # bwrap): the full level, the turn's own network (a holder bwrap makes, joined with
           # setns) and the agent's commands through the real launcher must work as they come.
@@ -323,6 +372,26 @@ jobs:
           # TAM-110: the project checks Tamma runs itself, confined as the agent's commands.
           cargo build -p tammad --bin tammad
           TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tammad --lib -- brain_exec::tests::sec816_gap
+
+  # The required check for the Linux workspace: skipped exactly when the jobs above are, and
+  # otherwise it fails unless every one of them succeeded.
+  rust-workspace:
+    name: Rust Build, Clippy & Tests
+    needs: [changes, rust-lint, rust-tests-linux, rust-sandbox-linux]
+    if: >-
+      always() && needs.changes.result == 'success' &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every Linux Rust job passed
+        env:
+          LINT: ${{ needs.rust-lint.result }}
+          TESTS: ${{ needs.rust-tests-linux.result }}
+          SANDBOX: ${{ needs.rust-sandbox-linux.result }}
+        run: |
+          echo "format, clippy and doc tests: $LINT, test shards: $TESTS, sandbox: $SANDBOX"
+          [ "$LINT" = success ] && [ "$TESTS" = success ] && [ "$SANDBOX" = success ]
 
   # tamma-shell-reader/1 ships as one static musl binary (release.yml): build it the same way and
   # run the contract tests against that binary, not the debug build.
@@ -345,8 +414,7 @@ jobs:
           TAMMA_SHELL_READER_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/tamma-shell-reader
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools
+          scripts/ci/apt-install.sh musl-tools
           cargo build --release --locked --target x86_64-unknown-linux-musl -p tamma-shell-reader
           file "$TAMMA_SHELL_READER_BIN"
           file "$TAMMA_SHELL_READER_BIN" | grep -Eq 'static(ally|-pie) linked'
@@ -560,8 +628,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Tauri Linux system deps
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          scripts/ci/apt-install.sh \
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
             libssl-dev libxdo-dev libgtk-3-dev build-essential pkg-config
       - uses: pnpm/action-setup@v4
