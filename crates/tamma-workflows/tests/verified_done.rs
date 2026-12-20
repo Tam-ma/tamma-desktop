@@ -2066,7 +2066,8 @@ fn a_sweep_the_gate_turned_away_at_shutdown_is_checked_after_the_restart() {
     );
     let id = id_of(&stopped);
     assert_eq!(stopped["status"], "running", "{stopped}");
-    assert!(failed(&stopped).is_empty(), "{stopped}");
+    // The stop returns before the check is recorded.
+    assert!(stopped["completion_check"].is_null(), "{stopped}");
     let kept: Option<String> = db(&h)
         .query_row(
             "SELECT json_extract(outputs, '$.done_evidence') FROM workflows WHERE workflow_id = ?1",
@@ -2125,10 +2126,8 @@ fn every_sweep_the_gate_turns_away_at_shutdown_leaves_its_check_for_the_restart(
             "a heavy step ran after the shutdown: {at}"
         );
         assert_eq!(run["status"], "running", "step {at}: {run}");
-        // A stop in the landed check can come before it records any check.
-        if run["completion_check"]["checks"].is_array() {
-            assert!(failed(&run).is_empty(), "step {at}: {run}");
-        }
+        // A stopped step returns before its check is recorded: nothing failed, nothing kept.
+        assert!(run["completion_check"].is_null(), "step {at}: {run}");
         // The stop is the first closed event: the gate is closed for good after it.
         let swept = h
             .events_of(tamma_workflows::machine::HELD_EVENT)
