@@ -1847,8 +1847,8 @@ fn http_enforces_no_tools_and_one_turn_and_fails_closed_on_named_tools() {
     let caps = http_driver(HttpApi::Ollama).capabilities(&ctx);
     assert!(caps.enforces_tool_allowlist && caps.tool_allowlist_empty_only);
     assert!(caps.enforces_max_turns);
-    assert!(caps.satisfies(Some(&[]), Some(1)));
-    assert!(!caps.satisfies(Some(&["read".to_owned()]), Some(3)));
+    assert!(caps.satisfies(Some(&[])));
+    assert!(!caps.satisfies(Some(&["read".to_owned()])));
 
     // `Some([])` + `max_turns`: one completion, no tools payload.
     let (_s, exec) = collecting();

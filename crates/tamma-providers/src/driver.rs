@@ -370,8 +370,8 @@ impl Capabilities {
     ///
     /// Only `allowed_tools` participates in account selection: `max_turns` never excludes a
     /// driver or account (drivers that enforce `max_turns` natively apply it when present;
-    /// others run with no turn limit).
-    pub fn satisfies(&self, allowed_tools: Option<&[String]>, _max_turns: Option<u16>) -> bool {
+    /// others run with no turn limit, and the hub logs a WARN when one was set).
+    pub fn satisfies(&self, allowed_tools: Option<&[String]>) -> bool {
         match allowed_tools {
             None => true,
             Some(tools) => {

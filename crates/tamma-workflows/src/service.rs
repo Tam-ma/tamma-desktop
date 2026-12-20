@@ -289,9 +289,12 @@ pub(crate) struct WorkflowStore {
     /// Dedicated read-only WAL connection so bounded durable recovery and read-only policy checks
     /// never block on `conn` while a committing worker holds the write mutex.
     read_conn: Mutex<Connection>,
-    /// Interrupt handle for `read_conn` so a timed-out bounded read cancels any in-flight SQLite
-    /// query promptly after the caller's deadline expires.
-    read_interrupt: rusqlite::InterruptHandle,
+    /// The bounded reads' own read-only connection. A bounded read that runs out of time
+    /// interrupts this one only, never a read on `read_conn` (such as the live dial).
+    bounded_conn: Mutex<Connection>,
+    /// Interrupt handle for `bounded_conn` so a timed-out bounded read cancels its in-flight
+    /// SQLite query promptly after the caller's deadline expires.
+    bounded_interrupt: rusqlite::InterruptHandle,
     sink: EventSink,
     flush_lock: Mutex<()>,
     /// Coalescing flags for off-path background outbox flushing (used on the approval commit path
@@ -454,14 +457,16 @@ impl Workflows {
         let db_path = cfg.dir.join("workflows.sqlite");
         let conn = crate::db::open(&db_path, &now)?;
         let read_conn = crate::db::open_readonly(&db_path)?;
-        let read_interrupt = read_conn.get_interrupt_handle();
+        let bounded_conn = crate::db::open_readonly(&db_path)?;
+        let bounded_interrupt = bounded_conn.get_interrupt_handle();
         crate::orc::begin_boot(&conn)?;
         crate::policy::drop_custom_levels(&conn, &now)?;
         let svc = Workflows(Arc::new(WorkflowState {
             store: Arc::new(WorkflowStore {
                 conn: Mutex::new(conn),
                 read_conn: Mutex::new(read_conn),
-                read_interrupt,
+                bounded_conn: Mutex::new(bounded_conn),
+                bounded_interrupt,
                 sink,
                 flush_lock: Mutex::new(()),
                 flush_requested: std::sync::atomic::AtomicBool::new(false),
@@ -969,9 +974,10 @@ impl Workflows {
         f(&conn)
     }
 
-    /// Runs a read-only query on the dedicated WAL `read_conn` behind a bounded worker hand-off
+    /// Runs a read-only query on the bounded reads' own WAL connection behind a worker hand-off
     /// so BOTH lock acquisition AND SQLite query execution are strictly bounded by `deadline`.
-    /// On expiry, interrupts `read_conn`, discards any late result, and returns `Ok(None)`.
+    /// On expiry, interrupts that connection (never `read_conn`), discards any late result, and
+    /// returns `Ok(None)`.
     pub(crate) fn read_bounded<T: Send + 'static>(
         &self,
         deadline: std::time::Instant,
@@ -1009,6 +1015,60 @@ impl Workflows {
     #[cfg(feature = "test-fixtures")]
     pub fn pause_held_records_for_tests(&self, paused: bool) {
         self.store.held.set_paused_for_tests(paused);
+    }
+
+    /// Test-only: makes held-record writes fail but lets probe writes through.
+    #[cfg(feature = "test-fixtures")]
+    pub fn fail_held_records_only_for_tests(&self, fail: bool) {
+        self.store.held.set_fail_records_only_for_tests(fail);
+    }
+
+    /// Test-only: the next held-decision journal appends write half a line, then fail.
+    #[cfg(feature = "test-fixtures")]
+    pub fn tear_held_journal_appends_for_tests(&self, tear: bool) {
+        self.store.held.set_tear_appends_for_tests(tear);
+    }
+
+    /// Test-only: makes held refusal, expiry and ask commits fail.
+    #[cfg(feature = "test-fixtures")]
+    pub fn fail_held_decision_commits_for_tests(&self, fail: bool) {
+        self.store.held.set_fail_commits_for_tests(fail);
+    }
+
+    /// Test-only: makes the held recorder's Orchestrator notes fail.
+    #[cfg(feature = "test-fixtures")]
+    pub fn fail_held_notes_for_tests(&self, fail: bool) {
+        self.store.held.set_fail_notes_for_tests(fail);
+    }
+
+    /// Test-only: failed writes before a held record is parked.
+    #[cfg(feature = "test-fixtures")]
+    pub fn set_held_record_attempts_for_tests(&self, n: u32) {
+        self.store.held.set_max_attempts_for_tests(n);
+    }
+
+    /// Test-only: the decision keys of parked held records.
+    #[cfg(feature = "test-fixtures")]
+    pub fn parked_held_records_for_tests(&self) -> std::collections::HashSet<String> {
+        self.store.held.parked_keys_for_tests()
+    }
+
+    /// Test-only: a live-dial read on the shared read connection that keeps a query running for
+    /// `hold` first, so a bounded read can time out while it runs.
+    #[cfg(feature = "test-fixtures")]
+    pub fn slow_dial_read_for_tests(&self, hold: Duration) -> Result<u8> {
+        self.read_readonly(|c| {
+            let started = std::time::Instant::now();
+            while started.elapsed() < hold {
+                c.query_row(
+                    "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n
+                     WHERE x < 20000) SELECT count(*) FROM n",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?;
+            }
+            Ok(crate::policy::load_policy(c)?.global_dial)
+        })
     }
 
     /// Test-only: makes every held-record write (and probe) fail, as a broken store would.
@@ -1100,7 +1160,7 @@ impl WorkflowStore {
             .name("tamma-wf-read-bounded".into())
             .spawn(move || {
                 let conn = loop {
-                    match worker_store.read_conn.try_lock() {
+                    match worker_store.bounded_conn.try_lock() {
                         Ok(c) => break c,
                         Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
                         Err(std::sync::TryLockError::WouldBlock) => {
@@ -1126,8 +1186,8 @@ impl WorkflowStore {
             Ok(res) => res,
             Err(_) => {
                 // Deadline expired while acquiring lock or running SQLite query: interrupt the
-                // read connection and discard any late result immediately.
-                store.read_interrupt.interrupt();
+                // bounded reads' own connection and discard any late result immediately.
+                store.bounded_interrupt.interrupt();
                 Ok(None)
             }
         }
@@ -1180,6 +1240,11 @@ impl WorkflowStore {
         f(&conn)
     }
 
+    /// Delivers the outbox to the sink in commit order, 64 rows a batch, AT LEAST ONCE: rows
+    /// are marked delivered after the batch, so a stop, a failed mark or a sink error after some
+    /// rows redelivers them. Every receiver dedupes: `store_sink` appends each event under its
+    /// UUIDv7 `key` as the store's command id, and the store replays a repeated command instead of
+    /// appending it again (`tests/event_contract.rs`, "redelivery must replay").
     fn flush(&self) -> usize {
         let _guard = lock(&self.flush_lock);
         let mut delivered = 0;

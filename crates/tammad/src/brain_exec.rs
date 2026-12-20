@@ -1477,6 +1477,20 @@ impl TurnPermissions {
         }
     }
 
+    /// Harness read tools: they need the file-read gate.
+    fn read_tools(&mut self, tools: &'static [&'static str]) -> &'static [&'static str] {
+        self.require(("tool:file_read", "Read project files?"));
+        tools
+    }
+
+    /// Harness write tools: the step writes, and needs the implement and file-write gates.
+    fn write_tools(&mut self, tools: &'static [&'static str]) -> &'static [&'static str] {
+        self.write = true;
+        self.require(IMPLEMENT);
+        self.require(("tool:file_write", "Edit files in the project worktree?"));
+        tools
+    }
+
     fn for_call(role: Role, names: &[String]) -> Option<Self> {
         const IMPLEMENT: (&str, &str) = (
             "agent-action:implement-task",
@@ -1509,27 +1523,13 @@ impl TurnPermissions {
         // fails closed.
         for name in names {
             let mapped: &[&str] = match name.as_str() {
-                "read" | "Read" | "read_file" | "grep" | "Grep" | "search" | "glob" | "Glob" => {
-                    p.require(("tool:file_read", "Read project files?"));
-                    match name.as_str() {
-                        "read_file" | "read" | "Read" => &["Read"],
-                        "search" => &["Grep", "Glob"],
-                        "grep" | "Grep" => &["Grep"],
-                        "glob" | "Glob" => &["Glob"],
-                        _ => unreachable!(),
-                    }
-                }
-                "write" | "Write" | "edit" | "Edit" | "edit_file" | "MultiEdit" => {
-                    p.write = true;
-                    p.require(IMPLEMENT);
-                    p.require(("tool:file_write", "Edit files in the project worktree?"));
-                    match name.as_str() {
-                        "edit_file" | "edit" | "Edit" => &["Edit"],
-                        "write" | "Write" => &["Write"],
-                        "MultiEdit" => &["MultiEdit"],
-                        _ => unreachable!(),
-                    }
-                }
+                "read_file" | "read" | "Read" => p.read_tools(&["Read"]),
+                "search" => p.read_tools(&["Grep", "Glob"]),
+                "grep" | "Grep" => p.read_tools(&["Grep"]),
+                "glob" | "Glob" => p.read_tools(&["Glob"]),
+                "edit_file" | "edit" | "Edit" => p.write_tools(&["Edit"]),
+                "write" | "Write" => p.write_tools(&["Write"]),
+                "MultiEdit" => p.write_tools(&["MultiEdit"]),
                 "bash" | "Bash" | "run_tests" | "run_lint" => {
                     p.shell = true;
                     p.tests |= name != "run_lint";
@@ -2261,7 +2261,7 @@ fn pending_sandbox_handshake_deny(
     cancel: &tokio_util::sync::CancellationToken,
     request: &ApprovalRequest,
     controller: &tamma_providers::sandbox::TurnSandboxController,
-) -> Option<ApprovalDecision> {
+) -> Option<&'static str> {
     if cancel.is_cancelled() || policy.sleep_refused(request) {
         return None;
     }
@@ -2292,9 +2292,9 @@ fn pending_sandbox_handshake_deny(
     if !controller.take_pending_handshake_retry() {
         return None;
     }
-    Some(ApprovalDecision::deny(
+    Some(
         "Sandbox not confirmed yet for this turn: run `pwd` first to confirm confinement, then retry.",
-    ))
+    )
 }
 
 /// Approval handler for one Brain step: in-allowlist calls go through [`decide_tool_call`];
@@ -2366,18 +2366,18 @@ impl BrainStepApprovals {
             std::borrow::Cow<'_, tamma_providers::approvals::ReadPolicy>,
             CheckConfinement,
         ),
-        ApprovalDecision,
+        &'static str,
     > {
         let (turn_policy, confinement, turn_confinement) = self.live_policy_and_confinement();
         if turn_confinement == tamma_providers::sandbox::TurnConfinement::Pending {
-            if let Some(deny) = pending_sandbox_handshake_deny(
+            if let Some(reason) = pending_sandbox_handshake_deny(
                 &turn_policy,
                 self.scope.as_deref(),
                 &self.cancel,
                 request,
                 &self.confined_turn,
             ) {
-                return Err(deny);
+                return Err(reason);
             }
         }
         Ok((turn_policy, confinement))
@@ -2396,7 +2396,7 @@ impl tamma_providers::driver::ApprovalHandler for BrainStepApprovals {
     fn decide(&self, request: &ApprovalRequest) -> ApprovalDecision {
         let (turn_policy, confinement) = match self.live_context(request) {
             Ok(v) => v,
-            Err(deny) => return deny,
+            Err(reason) => return ApprovalDecision::deny(reason),
         };
         decide_tool_call(
             &self.workflows,
@@ -2416,7 +2416,7 @@ impl tamma_providers::driver::ApprovalHandler for BrainStepApprovals {
     ) -> (ApprovalDecision, bool) {
         let (turn_policy, confinement) = match self.live_context(request) {
             Ok(v) => v,
-            Err(deny) => return (deny, false),
+            Err(reason) => return (ApprovalDecision::deny(reason), false),
         };
         let bounded_policy = tamma_providers::approvals::ReadPolicy {
             walk_cap: Some(gate_ctx.remaining_walk_cap()),
@@ -2455,7 +2455,19 @@ impl tamma_providers::driver::ApprovalHandler for BrainStepApprovals {
     ) -> (ApprovalDecision, bool) {
         let (turn_policy, confinement) = match self.live_context(request) {
             Ok(v) => v,
-            Err(deny) => return (deny, false),
+            Err(reason) => {
+                // Written before it is answered, as every held denial is.
+                if let Some(w) = self.workflows.upgrade() {
+                    w.record_held_denial(
+                        gate.decision_key(),
+                        tamma_workflows::engine::HeldDenial::Refused,
+                        reason,
+                        u64::try_from(gate_ctx.started_at.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    );
+                }
+                return (ApprovalDecision::deny(reason), false);
+            }
         };
         let decision = decide_outside_allowlist_call(
             &self.step,
@@ -2631,17 +2643,36 @@ fn decide_outside_allowlist_call(
     confinement: CheckConfinement,
     gate_ctx: &tamma_providers::tool_allowlist::AllowlistGateContext,
 ) -> ApprovalDecision {
-    use tamma_workflows::engine::{HeldToolCall, HeldToolDecision};
+    use tamma_workflows::engine::{HeldDenial, HeldToolCall, HeldToolDecision};
 
-    if policy.sleep_refused(request) {
-        return ApprovalDecision::deny(tamma_providers::turns::WORKFLOW_SLEEP_REFUSAL);
-    }
-    if cancel.is_cancelled() || gate.is_timed_out() {
-        return ApprovalDecision::deny("the step was cancelled");
-    }
     let Some(w) = workflows.upgrade() else {
+        // The workflow store is closed (the daemon is stopping): there is nowhere to write.
         return ApprovalDecision::deny(violation.denial_message());
     };
+    // Each denial here is written (a terminal row under the gate's decision key) before it is
+    // answered, as the rules' own denials are.
+    let elapsed_ms =
+        || u64::try_from(gate_ctx.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if policy.sleep_refused(request) {
+        let reason = tamma_providers::turns::WORKFLOW_SLEEP_REFUSAL;
+        w.record_held_denial(
+            gate.decision_key(),
+            HeldDenial::Refused,
+            reason,
+            elapsed_ms(),
+        );
+        return ApprovalDecision::deny(reason);
+    }
+    if cancel.is_cancelled() || gate.is_timed_out() {
+        let reason = "the step was cancelled";
+        w.record_held_denial(
+            gate.decision_key(),
+            HeldDenial::Expired,
+            reason,
+            elapsed_ms(),
+        );
+        return ApprovalDecision::deny(reason);
+    }
 
     // The step's `allowed_tools` (`step_allows_writes`) is the hard boundary regardless of
     // worktree or role: a non-writing step (e.g. `verify`, `self-review`, `plan`, `review`)
@@ -2845,6 +2876,18 @@ fn decide_outside_allowlist_call(
         ));
     }
 
+    // A commit or push the git guard blocks is refused by the rules (and recorded as refused),
+    // never allowed and then blocked after its allow was recorded.
+    let guard_refusal = hard_refusal.is_none().then(|| {
+        tamma_providers::shell_git_guard::check_request(scope, request)
+            .err()
+            .map(|blocked| blocked.message())
+    });
+    let guard_refusal = guard_refusal.flatten();
+    if guard_refusal.is_some() {
+        hard_refusal.clone_from(&guard_refusal);
+    }
+
     let role_denied = role_denial_reason(role, &violation.category, &action);
     let held = HeldToolCall {
         step,
@@ -2865,11 +2908,10 @@ fn decide_outside_allowlist_call(
         || cancel.is_cancelled() || gate.is_timed_out(),
         || gate.try_claim_worker(),
     ) {
-        Ok(HeldToolDecision::Allow { .. }) => {
-            match tamma_providers::shell_git_guard::check_request(scope, request) {
-                Ok(()) => ApprovalDecision::AllowOnce,
-                Err(blocked) => ApprovalDecision::deny(blocked.message()),
-            }
+        Ok(HeldToolDecision::Allow { .. }) => ApprovalDecision::AllowOnce,
+        // The guard's own message is final, as it was when it blocked after an allow.
+        Ok(HeldToolDecision::Deny { reason, .. }) if guard_refusal.is_some() => {
+            ApprovalDecision::deny(reason)
         }
         Ok(HeldToolDecision::Deny { reason, .. }) => {
             tamma_providers::shell_git_guard::steer(ApprovalDecision::deny(reason), request)

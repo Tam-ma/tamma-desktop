@@ -1435,7 +1435,7 @@ fn codex_restricted_turn_disables_mcp_web_search_and_ungated_features_and_reject
         .expect_err("Codex must fail closed on zero-read allowlist");
     assert_eq!(err.kind, tamma_providers::driver::ErrorKind::Unsupported);
     assert!(
-        !driver.capabilities(&f.ctx).satisfies(Some(&[]), None),
+        !driver.capabilities(&f.ctx).satisfies(Some(&[])),
         "Capabilities::satisfies must reject empty allowlist for Codex"
     );
 
@@ -1460,7 +1460,7 @@ fn acp_unverified_registry_agent_stays_false_and_fails_closed() {
         !caps.enforces_tool_allowlist,
         "unverified ACP registry agent must keep enforces_tool_allowlist=false"
     );
-    assert!(!caps.satisfies(Some(&["Read".into()]), None));
+    assert!(!caps.satisfies(Some(&["Read".into()])));
 
     let (_sink, exec) = allow_all_exec();
     let mut req = TurnRequest::new("wf-unverified", "a1", "m", "plan");
@@ -2104,7 +2104,7 @@ fn codex_excludes_allowlists_narrower_than_full_read_set() {
         vec![],
     ] {
         assert!(
-            !caps.satisfies(Some(&narrow), None),
+            !caps.satisfies(Some(&narrow)),
             "Codex must NOT satisfy narrow allowlist {narrow:?}"
         );
         let mut req = TurnRequest::new("wf-narrow", "a1", "gpt-5", "plan");
@@ -2116,8 +2116,8 @@ fn codex_excludes_allowlists_narrower_than_full_read_set() {
     }
 
     // Full read sets (Full Brain `Read+Grep+Glob` and Lite `read_file+search`) satisfy Codex.
-    assert!(caps.satisfies(Some(&["Read".into(), "Grep".into(), "Glob".into()]), None));
-    assert!(caps.satisfies(Some(&["read_file".into(), "search".into()]), None));
+    assert!(caps.satisfies(Some(&["Read".into(), "Grep".into(), "Glob".into()])));
+    assert!(caps.satisfies(Some(&["read_file".into(), "search".into()])));
 }
 
 // ---------------------------------------------------------------------------------------------

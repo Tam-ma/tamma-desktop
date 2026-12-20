@@ -11,7 +11,7 @@
 mod common;
 
 use common::{pending_task, respond, Harness};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Instant;
 use tamma_workflows::decision::DECISION_MADE_EVENT;
@@ -2365,5 +2365,442 @@ fn held_tool_call_slow_task_insert_rolls_back_when_caller_times_out_during_creat
     assert!(
         action_bms.is_empty(),
         "slow create_task after timeout must roll back and leave ZERO action bookmarks: {action_bms:?}"
+    );
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let until = Instant::now() + std::time::Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < until, "timed out waiting: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn hard_refusal(key: &str) -> HeldToolCall<'_> {
+    HeldToolCall {
+        hard_refusal: Some("Refused: secret file"),
+        action_key: "fs.read.secrets",
+        level: Some(101),
+        ..read_under_dial(key)
+    }
+}
+
+fn above_dial(key: &str) -> HeldToolCall<'_> {
+    HeldToolCall {
+        tool_call: "Bash",
+        action_key: "shell.run.local",
+        level: Some(85),
+        title: "Run this project command?",
+        ..read_under_dial(key)
+    }
+}
+
+fn denied_row(wf: &tamma_workflows::service::Workflows, key: &str) -> String {
+    match wf.lookup_held_tool_decision(key).unwrap() {
+        Some(HeldToolDecision::Deny { reason, .. }) => reason,
+        other => panic!("{key}: no terminal denial was written: {other:?}"),
+    }
+}
+
+/// Design point (b) on every denial path: a terminal `refuse` or `expired` row is written before
+/// the denial is answered, and a decided row is never overwritten.
+#[test]
+fn every_held_denial_is_written_before_it_is_answered() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let row = start_running_workflow(&h, &wf);
+    let is_deny = |res: &HeldToolDecision| matches!(res, HeldToolDecision::Deny { .. });
+
+    // Cancelled before the rules: expired.
+    let res = wf
+        .authorize_held_tool_call(Some(&row), &read_under_dial("cancelled"), || true)
+        .unwrap();
+    assert!(is_deny(&res), "{res:?}");
+    assert_eq!(denied_row(&wf, "cancelled"), "the step was cancelled");
+
+    // A clear allow whose answer lost to the caller's timeout: expired.
+    let res = wf
+        .authorize_held_tool_call_with_commit(
+            Some(&row),
+            &read_under_dial("claim-lost"),
+            || false,
+            || false,
+        )
+        .unwrap();
+    assert!(is_deny(&res), "{res:?}");
+    assert!(denied_row(&wf, "claim-lost").contains("timed out"));
+
+    // Cancelled after the rules, inside the refusal's transaction (rolled back): expired.
+    let calls = AtomicUsize::new(0);
+    let res = wf
+        .authorize_held_tool_call(Some(&row), &hard_refusal("rolled-back"), || {
+            calls.fetch_add(1, Ordering::SeqCst) >= 1
+        })
+        .unwrap();
+    assert!(is_deny(&res), "{res:?}");
+    assert!(denied_row(&wf, "rolled-back").contains("timed out or step cancelled"));
+
+    // A decided row is never overwritten by a later denial under the same key.
+    let res = wf
+        .authorize_held_tool_call(Some(&row), &hard_refusal("decided"), || false)
+        .unwrap();
+    assert!(is_deny(&res), "{res:?}");
+    let _ = wf
+        .authorize_held_tool_call(Some(&row), &hard_refusal("decided"), || true)
+        .unwrap();
+    assert!(denied_row(&wf, "decided").contains("secret"));
+
+    // A run no longer active: refused.
+    let conn = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE workflows SET status = 'paused' WHERE workflow_id = ?1",
+        [&row.workflow_id],
+    )
+    .unwrap();
+    let res = wf
+        .authorize_held_tool_call(Some(&row), &read_under_dial("inactive"), || false)
+        .unwrap();
+    assert!(is_deny(&res), "{res:?}");
+    assert_eq!(denied_row(&wf, "inactive"), "This run is no longer active.");
+}
+
+/// An ask that times out while it waits for the person leaves an `expired` row, never an open
+/// `escalated` one.
+#[test]
+fn an_ask_that_times_out_is_written_expired() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let h = Harness::new();
+    let wf = Arc::new(h.open());
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let row = start_running_workflow(&h, &wf);
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let (wf, row, timed_out) = (wf.clone(), row.clone(), timed_out.clone());
+        std::thread::spawn(move || {
+            wf.authorize_held_tool_call(Some(&row), &above_dial("ask-timeout"), || {
+                timed_out.load(Ordering::SeqCst)
+            })
+            .unwrap()
+        })
+    };
+    wait_until("the ask's task", || {
+        wf.task_inbox(json!({"workflow_id": row.workflow_id}))
+            .unwrap()["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["action_key"] == "shell.run.local")
+    });
+    timed_out.store(true, Ordering::SeqCst);
+    let res = worker.join().unwrap();
+    assert!(
+        matches!(
+            res,
+            HeldToolDecision::Deny {
+                decider: "user",
+                ..
+            }
+        ),
+        "{res:?}"
+    );
+    assert!(denied_row(&wf, "ask-timeout").contains("timed out"));
+}
+
+/// A refusal, an expiry, an ask or a person's answer whose commit fails is never answered as
+/// decided: the call fails closed and automatic approvals stop until a write succeeds.
+#[test]
+fn a_held_decision_that_cannot_be_saved_fails_closed_and_stops_automatic_approvals() {
+    let h = Harness::new();
+    let wf = Arc::new(h.open());
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let row = start_running_workflow(&h, &wf);
+    // The writer is held so its probe cannot end the trouble before it is seen.
+    wf.pause_held_records_for_tests(true);
+    wf.fail_held_decision_commits_for_tests(true);
+
+    let refused =
+        wf.authorize_held_tool_call(Some(&row), &hard_refusal("unsaved-refusal"), || false);
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(wf.held_storage_trouble_for_tests());
+
+    let asked = wf.authorize_held_tool_call(Some(&row), &above_dial("unsaved-ask"), || false);
+    assert!(asked.is_err(), "{asked:?}");
+    assert!(
+        wf.task_inbox(json!({"workflow_id": row.workflow_id}))
+            .unwrap()["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["action_key"] != "shell.run.local"),
+        "an ask that was not saved opens no task"
+    );
+
+    // An expiry that cannot be saved is still a denial.
+    let expired = wf
+        .authorize_held_tool_call(Some(&row), &read_under_dial("unsaved-expiry"), || true)
+        .unwrap();
+    assert!(
+        matches!(expired, HeldToolDecision::Deny { .. }),
+        "{expired:?}"
+    );
+
+    // A write that succeeds (the writer's probe) ends the trouble.
+    wf.fail_held_decision_commits_for_tests(false);
+    wf.pause_held_records_for_tests(false);
+    wait_until("the trouble to end", || {
+        !wf.held_storage_trouble_for_tests()
+    });
+
+    // The person's answer, when it cannot be saved, fails closed too.
+    let worker = {
+        let (wf, row) = (wf.clone(), row.clone());
+        std::thread::spawn(move || {
+            wf.authorize_held_tool_call(Some(&row), &above_dial("unsaved-answer"), || false)
+        })
+    };
+    let mut task = Value::Null;
+    wait_until("the ask's task", || {
+        let inbox = wf
+            .task_inbox(json!({"workflow_id": row.workflow_id}))
+            .unwrap();
+        match inbox["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["action_key"] == "shell.run.local")
+        {
+            Some(t) => {
+                task = t.clone();
+                true
+            }
+            None => false,
+        }
+    });
+    wf.pause_held_records_for_tests(true);
+    wf.fail_held_decision_commits_for_tests(true);
+    respond(&wf, &task, "accept", json!({}));
+    let answered = worker.join().unwrap();
+    assert!(answered.is_err(), "{answered:?}");
+    assert!(wf.held_storage_trouble_for_tests());
+    wf.fail_held_decision_commits_for_tests(false);
+    wf.pause_held_records_for_tests(false);
+}
+
+/// An append that fails part-way is cut back: the journal never keeps half a line, and the
+/// answer (and the record, from the queue) stand.
+#[test]
+fn a_torn_journal_append_is_cut_back() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let row = start_running_workflow(&h, &wf);
+    let journal = h.config().dir.join("held-decisions.journal");
+    wf.pause_held_records_for_tests(true);
+    wf.tear_held_journal_appends_for_tests(true);
+    let res = wf
+        .authorize_held_tool_call(Some(&row), &read_under_dial("torn"), || false)
+        .unwrap();
+    assert!(matches!(res, HeldToolDecision::Allow { .. }), "{res:?}");
+    assert_eq!(
+        std::fs::read(&journal).unwrap_or_default(),
+        Vec::<u8>::new(),
+        "the half line is cut back"
+    );
+    wf.tear_held_journal_appends_for_tests(false);
+    let res = wf
+        .authorize_held_tool_call(Some(&row), &read_under_dial("whole"), || false)
+        .unwrap();
+    assert!(matches!(res, HeldToolDecision::Allow { .. }), "{res:?}");
+    let raw = std::fs::read(&journal).unwrap();
+    let lines: Vec<Value> = raw
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_slice(l).expect("every journal line is whole"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["decision_key"], "whole");
+    wf.pause_held_records_for_tests(false);
+    wf.flush();
+    for key in ["torn", "whole"] {
+        assert_eq!(
+            h.events_of(DECISION_MADE_EVENT)
+                .iter()
+                .filter(|e| e["decisionKey"] == key)
+                .count(),
+            1,
+            "{key} is written from the queue"
+        );
+    }
+}
+
+/// A journaled record the store already holds (written, then replayed after a restart that
+/// found it still journaled) is not written twice.
+#[test]
+fn a_replayed_record_the_store_holds_is_not_written_twice() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let row = start_running_workflow(&h, &wf);
+    let journal = h.config().dir.join("held-decisions.journal");
+    wf.pause_held_records_for_tests(true);
+    let _ = wf
+        .authorize_held_tool_call(Some(&row), &read_under_dial("replayed"), || false)
+        .unwrap();
+    let journaled = std::fs::read(&journal).unwrap();
+    assert!(!journaled.is_empty());
+    wf.pause_held_records_for_tests(false);
+    wf.flush();
+    drop(wf);
+    // The record was written; a stop before the journal was emptied would leave it there.
+    std::fs::write(&journal, &journaled).unwrap();
+    let wf = h.open();
+    wf.flush();
+    assert_eq!(
+        h.events_of(DECISION_MADE_EVENT)
+            .iter()
+            .filter(|e| e["decisionKey"] == "replayed")
+            .count(),
+        1
+    );
+}
+
+/// A record that can never be written is parked after its attempts: logged, named to the
+/// Orchestrator, never queued again (also not after a restart), and automatic approvals stay
+/// off until a separate probe write succeeds.
+#[test]
+fn a_record_that_cannot_be_written_is_parked_and_only_a_probe_ends_the_trouble() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let row = start_running_workflow(&h, &wf);
+    wf.set_held_record_attempts_for_tests(3);
+    wf.fail_held_records_for_tests(true);
+    let res = wf
+        .authorize_held_tool_call(Some(&row), &read_under_dial("never-written"), || false)
+        .unwrap();
+    assert!(matches!(res, HeldToolDecision::Allow { .. }), "{res:?}");
+    wait_until("the record to be parked", || {
+        wf.parked_held_records_for_tests().contains("never-written")
+    });
+    // Parked, yet still in trouble: the probe fails too.
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    assert!(wf.held_storage_trouble_for_tests());
+
+    wf.fail_held_records_for_tests(false);
+    wait_until("a probe to end the trouble", || {
+        !wf.held_storage_trouble_for_tests()
+    });
+    wf.flush();
+    let parked: Vec<_> = h
+        .events_of("ORC.MESSAGE.APPENDED")
+        .into_iter()
+        .filter(|e| e["kind"] == "approvals.record_parked")
+        .collect();
+    assert_eq!(parked.len(), 1, "{parked:?}");
+    assert!(
+        parked[0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("never-written")),
+        "the note names the record: {parked:?}"
+    );
+    assert!(h
+        .events_of(DECISION_MADE_EVENT)
+        .iter()
+        .all(|e| e["decisionKey"] != "never-written"));
+
+    // Not queued again at the next start.
+    drop(wf);
+    let wf = h.open();
+    wf.flush();
+    assert!(h
+        .events_of(DECISION_MADE_EVENT)
+        .iter()
+        .all(|e| e["decisionKey"] != "never-written"));
+    assert!(!wf.held_storage_trouble_for_tests());
+}
+
+/// The note that automatic approvals resumed stays owed until it is stored: a run is never
+/// left believing they are still stopped.
+#[test]
+fn the_recovered_note_is_kept_until_it_is_stored() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let row = start_running_workflow(&h, &wf);
+    let notes = |kind: &str| {
+        h.events_of("ORC.MESSAGE.APPENDED")
+            .into_iter()
+            .filter(|e| e["kind"] == kind && e["workflowId"] == row.workflow_id.as_str())
+            .count()
+    };
+    wf.fail_held_records_for_tests(true);
+    let _ = wf
+        .authorize_held_tool_call(Some(&row), &read_under_dial("first"), || false)
+        .unwrap();
+    wait_until("the trouble", || wf.held_storage_trouble_for_tests());
+    wf.flush();
+    assert_eq!(notes("approvals.storage_failed"), 1);
+
+    wf.fail_held_notes_for_tests(true);
+    wf.fail_held_records_for_tests(false);
+    wait_until("the trouble to end", || {
+        !wf.held_storage_trouble_for_tests()
+    });
+    wf.flush();
+    assert_eq!(
+        notes("approvals.storage_recovered"),
+        0,
+        "its note could not be stored"
+    );
+
+    wf.fail_held_notes_for_tests(false);
+    let _ = wf
+        .authorize_held_tool_call(Some(&row), &read_under_dial("second"), || false)
+        .unwrap();
+    wf.flush();
+    assert_eq!(
+        notes("approvals.storage_recovered"),
+        1,
+        "stored at the next write"
+    );
+}
+
+/// A bounded read that runs out of time interrupts only its own connection: a live-dial read
+/// running on the shared read connection is never cancelled by it.
+#[test]
+fn a_timed_out_bounded_read_never_cancels_a_live_dial_read() {
+    let h = Harness::new();
+    let wf = Arc::new(h.open());
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let expected = wf.effective_dial();
+    let slow = {
+        let wf = wf.clone();
+        std::thread::spawn(move || {
+            wf.slow_dial_read_for_tests(std::time::Duration::from_millis(400))
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let found = wf
+        .lookup_held_tool_decision_until(
+            "nothing-here",
+            Instant::now() + std::time::Duration::from_millis(20),
+        )
+        .unwrap();
+    assert!(found.is_none());
+    assert_eq!(
+        slow.join()
+            .unwrap()
+            .expect("the live dial read was not interrupted"),
+        expected
     );
 }

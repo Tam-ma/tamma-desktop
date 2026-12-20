@@ -7569,6 +7569,16 @@ pub struct HeldToolCall<'a> {
     pub decision_key: Option<&'a str>,
 }
 
+/// How a held tool call was denied without a decision of the rules or the person, for its
+/// terminal row ([`Workflows::record_held_denial`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldDenial {
+    /// Refused before it was decided (`refuse`).
+    Refused,
+    /// The step was cancelled or the approval timed out (`expired`).
+    Expired,
+}
+
 /// Outcome of the orchestrator's rules-only decision on a held tool call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeldToolDecision {
@@ -7702,24 +7712,34 @@ impl Workflows {
         use crate::governance::shipped_catalog;
         use crate::service::TxOutcome;
 
-        use crate::held_record::upsert_held_tool_decision;
+        use crate::held_record::{record_terminal_denial, upsert_held_tool_decision};
 
         let started = call.started_at.unwrap_or_else(std::time::Instant::now);
-        if cancelled() {
-            return Ok(HeldToolDecision::Deny {
-                decider: "rules",
-                reason: "the step was cancelled".to_owned(),
-                decision_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            });
-        }
-
-        let now = self.now();
-        let stage_id = new_id();
+        let elapsed_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let decision_key_owned = call
             .decision_key
             .filter(|k| !k.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(new_id);
+        // Every denial is written (a terminal `refuse` or `expired` row) before it is answered.
+        let deny = |denial: HeldDenial, reason: String, decision_ms: u64| {
+            self.record_held_denial(&decision_key_owned, denial, &reason, decision_ms);
+            HeldToolDecision::Deny {
+                decider: "rules",
+                reason,
+                decision_ms,
+            }
+        };
+        if cancelled() {
+            return Ok(deny(
+                HeldDenial::Expired,
+                "the step was cancelled".to_owned(),
+                elapsed_ms(),
+            ));
+        }
+
+        let now = self.now();
+        let stage_id = new_id();
         let project_id = workflow
             .map(|wf| wf.project_id.as_str())
             .filter(|p| !p.is_empty())
@@ -7730,40 +7750,37 @@ impl Workflows {
             .unwrap_or("standalone")
             .to_owned();
 
-        let mark_expired_best_effort = |reason: &str, decision_ms: u64| {
-            let _ = self.tx_commit_or_rollback_deferred_flush(|tx| {
-                upsert_held_tool_decision(
-                    tx,
-                    &decision_key_owned,
-                    "expired",
-                    "rules",
-                    Some(reason),
-                    decision_ms,
-                    false,
-                    &now,
-                )?;
-                Ok(TxOutcome::<(), ()>::Commit(()))
-            });
+        // Whether the run is still the one the call belongs to (always, for a standalone call).
+        let run_active = |c: &rusqlite::Connection| -> Result<bool> {
+            Ok(match workflow {
+                Some(wf) => {
+                    let current = load_workflow(c, &wf.workflow_id)?;
+                    current.status == "running" && current.generation == wf.generation
+                }
+                None => true,
+            })
         };
 
-        // What the rules say, read on any connection: `None` when the run is no longer active.
-        // Deterministic for the same store state, so the read-only answer of a clear allow and
-        // the durable answer of everything else are the same rules.
+        // What the rules say. They are read ONCE, on the read-only connection, and the answer
+        // carries what is left to do: an allow is answered at once; a refusal or an ask is
+        // written before it is answered.
+        enum Settled {
+            Refuse(String),
+            Ask(WorkflowRow),
+        }
+        enum Verdict {
+            Allow,
+            Settled(Settled),
+        }
         struct Ruled {
-            resolved: crate::governance::ResolvedThreshold,
             audit: crate::decision::AuditEvent,
-            effective: Decision,
+            verdict: Verdict,
+            always_escalate: bool,
             /// The rules would allow it, but a storage error stopped automatic approvals: the
             /// person is asked instead.
             storage_trouble: bool,
         }
-        let rules_of = |c: &rusqlite::Connection| -> Result<Option<Ruled>> {
-            if let Some(wf) = workflow {
-                let current = load_workflow(c, &wf.workflow_id)?;
-                if current.status != "running" || current.generation != wf.generation {
-                    return Ok(None);
-                }
-            }
+        let rules_of = |c: &rusqlite::Connection| -> Result<Ruled> {
             let resolved = match call.level {
                 None => crate::policy::decide(c, call.action_key)?,
                 Some(lvl) => crate::policy::decide_at_level(c, call.action_key, lvl)?,
@@ -7778,8 +7795,8 @@ impl Workflows {
             if call.level.is_some() {
                 entry.level = Some(resolved.min_autonomy);
             }
-            let refused = call.hard_refusal.is_some() || call.role_denied.is_some();
-            if refused {
+            let refusal = call.hard_refusal.or(call.role_denied);
+            if refusal.is_some() {
                 entry.refused = true;
                 entry.force_reason = Some(DecisionReason::new(ReasonCode::PolicyDisabled));
             }
@@ -7805,41 +7822,63 @@ impl Workflows {
             let (_decision, mut audit) =
                 DecisionModule::with_rules(resolved.dial).decide_with_audit(&decision_req);
             // The 100 ms is a measured target, never a switch: the outcome is the rules' own.
-            let mut effective = if refused {
+            let mut decision = if refusal.is_some() {
                 Decision::Denied
             } else {
                 resolved.decision
             };
             // A storage error stopped automatic approvals: what the rules would allow is asked.
             let storage_trouble =
-                effective == Decision::Automated && self.store_arc().held.in_trouble();
+                decision == Decision::Automated && self.store_arc().held.in_trouble();
             if storage_trouble {
-                effective = Decision::Human;
+                decision = Decision::Human;
             }
             audit.decider = DeciderKind::Rules;
-            match effective {
+            let verdict = match decision {
                 Decision::Automated => {
                     audit.escalate = false;
                     audit.outcome = DecisionOutcome::Proceed;
                     audit.choice = Some(ChoiceId::allow_once());
+                    Verdict::Allow
                 }
                 Decision::Denied => {
                     audit.escalate = false;
                     audit.outcome = DecisionOutcome::Refuse;
                     audit.choice = Some(ChoiceId::deny());
+                    Verdict::Settled(Settled::Refuse(match refusal {
+                        Some(reason) => reason.to_owned(),
+                        None => format!(
+                            "Orchestrator denied '{}' ({}): disabled by project policy. \
+                             Continue without using it.",
+                            call.tool_call, call.action_key,
+                        ),
+                    }))
                 }
                 Decision::Human => {
                     audit.escalate = true;
                     audit.outcome = DecisionOutcome::Escalate;
                     audit.choice = None;
+                    Verdict::Settled(match workflow {
+                        Some(wf) => Settled::Ask(wf.clone()),
+                        // No run inbox to ask the person in: refused.
+                        None if storage_trouble => {
+                            Settled::Refuse(crate::held_record::STORAGE_TROUBLE_NO_INBOX.to_owned())
+                        }
+                        None => Settled::Refuse(format!(
+                            "Orchestrator denied '{}' ({}): action level {} exceeds \
+                             automation dial {} and no workflow inbox is attached to ask \
+                             the person. Continue without using it.",
+                            call.tool_call, call.action_key, resolved.min_autonomy, resolved.dial,
+                        )),
+                    })
                 }
-            }
-            Ok(Some(Ruled {
-                resolved,
+            };
+            Ok(Ruled {
                 audit,
-                effective,
+                verdict,
+                always_escalate: resolved.always_escalate,
                 storage_trouble,
-            }))
+            })
         };
 
         // The rules' own time (no write in it), its target, and the audit fields every held
@@ -7891,14 +7930,17 @@ impl Workflows {
             ))
         };
 
-        // A clear allow: an action the rules settle automatically (under the dial, a remembered
-        // answer or a managed rule), read on the read-only connection: no writer lock, no write,
-        // no fsync. It is answered now, and its record written after (`held_record`).
-        //
-        // Every path first asks the rules here, so `decisionMs` is the rules' own time on every
+        // `None` when the run is no longer active. `decisionMs` is the rules' own time on every
         // path: never a wait on the writer's lock or a commit.
-        let first = self.read_readonly(|c| rules_of(c))?;
+        let first = self.read_readonly(|c| {
+            if run_active(c)? {
+                rules_of(c).map(Some)
+            } else {
+                Ok(None)
+            }
+        })?;
         let decision_ms = rules_ms(std::time::Instant::now());
+        let over_target = target_ms.is_some_and(|t| decision_ms > t);
         if first.as_ref().is_some_and(|r| r.storage_trouble) {
             // The run's thread is told once that automatic approvals stopped.
             crate::held_record::HeldRecorder::note_trouble(
@@ -7906,30 +7948,29 @@ impl Workflows {
                 workflow.map(|w| w.workflow_id.as_str()),
             );
         }
-        if call.hard_refusal.is_none() && call.role_denied.is_none() {
-            if let Some(ruled) = first {
-                if ruled.effective == Decision::Automated {
-                    let over = target_ms.is_some_and(|t| decision_ms > t);
-                    let store = self.store_arc();
+
+        // A clear allow: an action the rules settle automatically (under the dial, a remembered
+        // answer or a managed rule): no writer lock, no write, no fsync. It is answered now, and
+        // its record written after (`held_record`).
+        let settled = match first {
+            None => None,
+            Some(ruled) => match ruled.verdict {
+                Verdict::Allow => {
                     if cancelled() || !try_claim_commit() {
-                        mark_expired_best_effort(
-                            "approval timed out or step cancelled",
+                        return Ok(deny(
+                            HeldDenial::Expired,
+                            "approval timed out or step cancelled".to_owned(),
                             decision_ms,
-                        );
-                        return Ok(HeldToolDecision::Deny {
-                            decider: "rules",
-                            reason: "approval timed out or step cancelled".to_owned(),
-                            decision_ms,
-                        });
+                        ));
                     }
                     let mut payload = ruled.audit.to_payload();
                     if let Some(obj) = payload.as_object_mut() {
-                        for (k, v) in audit_extra(&ruled.audit, decision_ms, over) {
+                        for (k, v) in audit_extra(&ruled.audit, decision_ms, over_target) {
                             obj.insert(k.to_owned(), v);
                         }
                     }
                     crate::held_record::HeldRecorder::enqueue(
-                        &store,
+                        &self.store_arc(),
                         crate::held_record::HeldRecord {
                             decision_key: decision_key_owned.clone(),
                             project_id: ruled.audit.project_id.clone(),
@@ -7939,7 +7980,7 @@ impl Workflows {
                             payload,
                             slow: slow_of(&ruled.audit, decision_ms),
                             decision_ms,
-                            over_target: over,
+                            over_target,
                             now: now.clone(),
                         },
                     );
@@ -7948,370 +7989,264 @@ impl Workflows {
                         decision_ms,
                     });
                 }
-            }
-        }
+                Verdict::Settled(settled) => Some((
+                    ruled.audit,
+                    ruled.always_escalate,
+                    ruled.storage_trouble,
+                    settled,
+                )),
+            },
+        };
 
-        // Everything else (a refusal, a person's ask, a run no longer active, or an allow the
-        // rules gave only on this second read) is written before it is answered.
+        // Everything else (a refusal, a person's ask, a run no longer active) is written before
+        // it is answered.
         enum RulesStep {
-            Allow(u64),
-            Deny {
-                reason: String,
-                decision_ms: u64,
-            },
-            Wait {
-                bookmark_id: String,
-                decision_ms: u64,
-            },
+            /// The person had already accepted this ask.
+            Allow,
+            /// Refused; its row is written.
+            Denied(String),
+            Wait(String),
         }
-
-        enum RulesRollback {
-            CancelledOrTimedOut(u64),
-        }
-
-        let run_rules_tx = || -> Result<TxOutcome<RulesStep, RulesRollback>> {
+        let store = self.store_arc();
+        let step = store.held.injected_commit_failure().and_then(|()| {
             self.tx_commit_or_rollback_deferred_flush(|tx| {
                 if cancelled() {
-                    return Ok(TxOutcome::Rollback(RulesRollback::CancelledOrTimedOut(
-                        rules_ms(std::time::Instant::now()),
-                    )));
+                    return Ok(TxOutcome::Rollback(()));
                 }
-                let Some(Ruled {
-                    resolved,
-                    audit,
-                    effective: effective_decision,
-                    storage_trouble,
-                }) = rules_of(tx)?
+                let active = run_active(tx)?;
+                let Some((audit, always_escalate, storage_trouble, settled)) =
+                    settled.filter(|_| active)
                 else {
-                    return Ok(TxOutcome::Commit(RulesStep::Deny {
-                        reason: "This run is no longer active.".to_owned(),
-                        decision_ms: rules_ms(std::time::Instant::now()),
-                    }));
+                    let reason = "This run is no longer active.";
+                    record_terminal_denial(
+                        tx,
+                        &decision_key_owned,
+                        "refuse",
+                        reason,
+                        decision_ms,
+                        &now,
+                    )?;
+                    return Ok(TxOutcome::Commit(RulesStep::Denied(reason.to_owned())));
                 };
-                let initial_decision_ms = decision_ms;
-                let over_target = target_ms.is_some_and(|t| initial_decision_ms > t);
-                let mut extra = audit_extra(&audit, initial_decision_ms, over_target);
+                let mut extra = audit_extra(&audit, decision_ms, over_target);
                 if storage_trouble {
                     extra.push(("askReason", json!(crate::held_record::ASK_REASON_STORAGE)));
                 }
                 emit_decision_audit_with_extra_keyed(tx, &audit, &extra)?;
-                if let Some(slow) = slow_of(&audit, initial_decision_ms) {
+                if let Some(slow) = slow_of(&audit, decision_ms) {
                     crate::events::ev(crate::held_record::DECISION_TARGET_MISSED, slow)
                         .tag("projectId", &audit.project_id)
                         .tag("workflowId", &audit.run_id)
                         .emit(tx)?;
                 }
-                let commit_decision_ms = initial_decision_ms;
-
-                if effective_decision == Decision::Automated {
-                    upsert_held_tool_decision(
-                        tx,
-                        &decision_key_owned,
-                        "proceed",
-                        "rules",
-                        None,
-                        commit_decision_ms,
-                        over_target,
-                        &now,
-                    )?;
-                    if cancelled() || !try_claim_commit() {
-                        return Ok(TxOutcome::Rollback(RulesRollback::CancelledOrTimedOut(
-                            commit_decision_ms,
-                        )));
-                    }
-                    return Ok(TxOutcome::Commit(RulesStep::Allow(commit_decision_ms)));
-                }
-
-                if let Some(reason) = call.hard_refusal.or(call.role_denied) {
-                    upsert_held_tool_decision(
-                        tx,
-                        &decision_key_owned,
-                        "refuse",
-                        "rules",
-                        Some(reason),
-                        commit_decision_ms,
-                        over_target,
-                        &now,
-                    )?;
-                    return Ok(TxOutcome::Commit(RulesStep::Deny {
-                        reason: reason.to_owned(),
-                        decision_ms: commit_decision_ms,
-                    }));
-                }
-
-                match effective_decision {
-                    Decision::Automated => unreachable!("handled above"),
-                    Decision::Denied => {
-                        let reason = format!(
-                            "Orchestrator denied '{}' ({}): disabled by project policy. \
-                             Continue without using it.",
-                            call.tool_call, call.action_key,
-                        );
+                let wf = match settled {
+                    Settled::Refuse(reason) => {
                         upsert_held_tool_decision(
                             tx,
                             &decision_key_owned,
                             "refuse",
                             "rules",
                             Some(&reason),
-                            commit_decision_ms,
+                            decision_ms,
                             over_target,
                             &now,
                         )?;
-                        Ok(TxOutcome::Commit(RulesStep::Deny {
-                            reason,
-                            decision_ms: commit_decision_ms,
-                        }))
+                        return Ok(TxOutcome::Commit(RulesStep::Denied(reason)));
                     }
-                    Decision::Human => {
-                        let Some(wf) = workflow else {
-                            let reason = if storage_trouble {
-                                crate::held_record::STORAGE_TROUBLE_NO_INBOX.to_owned()
+                    Settled::Ask(wf) => wf,
+                };
+                let revision = format!("g{}", wf.generation);
+                let gate = Gate {
+                    workflow_id: &wf.workflow_id,
+                    generation: wf.generation,
+                    gate: "action",
+                    subject_id: &stage_id,
+                    subject_revision: &revision,
+                    attempt: 0,
+                };
+                let mut subject_val = json!({
+                    "kind": "action",
+                    "id": stage_id,
+                    "action_key": call.action_key,
+                    "step": call.step,
+                    "tool_call": call.tool_call,
+                    "outside_allowlist": true,
+                });
+                if let Some(card) = &call.card {
+                    subject_val[crate::tasks::LOCAL_SUMMARY] = json!(card.local);
+                    if let Some(cmd) = card.command_shared.filter(|s| !s.is_empty()) {
+                        subject_val["command"] = json!(cmd);
+                    }
+                    if card.command_shared_truncated > 0 {
+                        subject_val["command_truncated"] = json!(card.command_shared_truncated);
+                    }
+                    if let Some(cmd) = card.command_local.filter(|s| !s.is_empty()) {
+                        subject_val[crate::tasks::LOCAL_COMMAND] = json!(cmd);
+                    }
+                    if card.command_local_truncated > 0 {
+                        subject_val[crate::tasks::LOCAL_COMMAND_TRUNCATED] =
+                            json!(card.command_local_truncated);
+                    }
+                }
+                let summary_text = call
+                    .card
+                    .as_ref()
+                    .map(|c| c.shared.to_owned())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "Step '{}' requested '{}' ({}) outside its allowed tools.",
+                            call.step, call.tool_call, call.action_key,
+                        )
+                    });
+                let (bm, _fresh) = open_bookmark(
+                    tx,
+                    &gate,
+                    &json!({
+                        "action_key": call.action_key,
+                        "stage_id": stage_id,
+                        "step": call.step,
+                        "tool_call": call.tool_call,
+                        "outside_allowlist": true,
+                    }),
+                    "action-approval/v1",
+                    &now,
+                )?;
+                if bm.is_open() {
+                    create_task(
+                        tx,
+                        &bm.bookmark_id,
+                        &NewTask {
+                            kind: "action",
+                            workflow_id: wf.workflow_id.clone(),
+                            issue_id: wf.issue_id.clone(),
+                            project_id: wf.project_id.clone(),
+                            title: call.title.to_owned(),
+                            summary: summary_text,
+                            subject: subject_val,
+                            action_key: call.action_key.to_owned(),
+                            reason: if storage_trouble {
+                                crate::held_record::STORAGE_TROUBLE_ASK.into()
                             } else {
-                                format!(
-                                    "Orchestrator denied '{}' ({}): action level {} exceeds \
-                                 automation dial {} and no workflow inbox is attached to ask \
-                                 the person. Continue without using it.",
-                                    call.tool_call,
-                                    call.action_key,
-                                    resolved.min_autonomy,
-                                    resolved.dial,
-                                )
-                            };
-                            upsert_held_tool_decision(
-                                tx,
-                                &decision_key_owned,
-                                "refuse",
-                                "rules",
-                                Some(&reason),
-                                commit_decision_ms,
-                                over_target,
-                                &now,
-                            )?;
-                            return Ok(TxOutcome::Commit(RulesStep::Deny {
-                                reason,
-                                decision_ms: commit_decision_ms,
-                            }));
-                        };
-                        // Re-check cancellation right before publishing a bookmark or task so
-                        // a timed-out caller NEVER gets a late escalation task opened.
-                        if cancelled() {
-                            return Ok(TxOutcome::Rollback(RulesRollback::CancelledOrTimedOut(
-                                commit_decision_ms,
-                            )));
-                        }
-                        let revision = format!("g{}", wf.generation);
-                        let gate = Gate {
-                            workflow_id: &wf.workflow_id,
-                            generation: wf.generation,
-                            gate: "action",
-                            subject_id: &stage_id,
-                            subject_revision: &revision,
-                            attempt: 0,
-                        };
-                        let mut subject_val = json!({
-                            "kind": "action",
-                            "id": stage_id,
-                            "action_key": call.action_key,
-                            "step": call.step,
-                            "tool_call": call.tool_call,
-                            "outside_allowlist": true,
-                        });
-                        if let Some(card) = &call.card {
-                            subject_val[crate::tasks::LOCAL_SUMMARY] = json!(card.local);
-                            if let Some(cmd) = card.command_shared.filter(|s| !s.is_empty()) {
-                                subject_val["command"] = json!(cmd);
-                            }
-                            if card.command_shared_truncated > 0 {
-                                subject_val["command_truncated"] =
-                                    json!(card.command_shared_truncated);
-                            }
-                            if let Some(cmd) = card.command_local.filter(|s| !s.is_empty()) {
-                                subject_val[crate::tasks::LOCAL_COMMAND] = json!(cmd);
-                            }
-                            if card.command_local_truncated > 0 {
-                                subject_val[crate::tasks::LOCAL_COMMAND_TRUNCATED] =
-                                    json!(card.command_local_truncated);
-                            }
-                        }
-                        let summary_text = call
-                            .card
-                            .as_ref()
-                            .map(|c| c.shared.to_owned())
-                            .unwrap_or_else(|| {
-                                format!(
-                                    "Step '{}' requested '{}' ({}) outside its allowed tools.",
-                                    call.step, call.tool_call, call.action_key,
-                                )
-                            });
-                        let (bm, _fresh) = open_bookmark(
-                            tx,
-                            &gate,
-                            &json!({
-                                "action_key": call.action_key,
-                                "stage_id": stage_id,
-                                "step": call.step,
-                                "tool_call": call.tool_call,
-                                "outside_allowlist": true,
-                            }),
-                            "action-approval/v1",
-                            &now,
-                        )?;
-                        let final_decision_ms = initial_decision_ms;
-                        if bm.is_open() {
-                            if cancelled() {
-                                return Ok(TxOutcome::Rollback(
-                                    RulesRollback::CancelledOrTimedOut(final_decision_ms),
-                                ));
-                            }
-                            create_task(
-                                tx,
-                                &bm.bookmark_id,
-                                &NewTask {
-                                    kind: "action",
-                                    workflow_id: wf.workflow_id.clone(),
-                                    issue_id: wf.issue_id.clone(),
-                                    project_id: wf.project_id.clone(),
-                                    title: call.title.to_owned(),
-                                    summary: summary_text,
-                                    subject: subject_val,
-                                    action_key: call.action_key.to_owned(),
-                                    reason: if storage_trouble {
-                                        crate::held_record::STORAGE_TROUBLE_ASK.into()
-                                    } else {
-                                        "Your approval is required.".into()
-                                    },
-                                    always_escalate: resolved.always_escalate,
-                                },
-                                &now,
-                            )?;
-                            upsert_held_tool_decision(
-                                tx,
-                                &decision_key_owned,
-                                "escalated",
-                                "rules",
-                                None,
-                                final_decision_ms,
-                                over_target,
-                                &now,
-                            )?;
-                            // Re-check cancellation AFTER task insertion and right before
-                            // commit so a timeout that fired during `create_task` rolls back
-                            // cleanly instead of committing a late task behind the caller.
-                            if cancelled() {
-                                return Ok(TxOutcome::Rollback(
-                                    RulesRollback::CancelledOrTimedOut(
-                                        u64::try_from(started.elapsed().as_millis())
-                                            .unwrap_or(u64::MAX),
-                                    ),
-                                ));
-                            }
-                            Ok(TxOutcome::Commit(RulesStep::Wait {
-                                bookmark_id: bm.bookmark_id,
-                                decision_ms: final_decision_ms,
-                            }))
-                        } else if bm
-                            .response
-                            .as_ref()
-                            .is_some_and(|r| r["decision"] == "accept")
-                        {
-                            if cancelled() || !try_claim_commit() {
-                                return Ok(TxOutcome::Rollback(
-                                    RulesRollback::CancelledOrTimedOut(final_decision_ms),
-                                ));
-                            }
-                            upsert_held_tool_decision(
-                                tx,
-                                &decision_key_owned,
-                                "proceed",
-                                "user",
-                                None,
-                                final_decision_ms,
-                                false,
-                                &now,
-                            )?;
-                            Ok(TxOutcome::Commit(RulesStep::Allow(final_decision_ms)))
-                        } else {
-                            let reason = format!(
-                                "Denied for '{}' ({}). Continue without using it.",
-                                call.tool_call, call.action_key,
-                            );
-                            upsert_held_tool_decision(
-                                tx,
-                                &decision_key_owned,
-                                "refuse",
-                                "user",
-                                Some(&reason),
-                                final_decision_ms,
-                                over_target,
-                                &now,
-                            )?;
-                            Ok(TxOutcome::Commit(RulesStep::Deny {
-                                reason,
-                                decision_ms: final_decision_ms,
-                            }))
-                        }
+                                "Your approval is required.".into()
+                            },
+                            always_escalate,
+                        },
+                        &now,
+                    )?;
+                    upsert_held_tool_decision(
+                        tx,
+                        &decision_key_owned,
+                        "escalated",
+                        "rules",
+                        None,
+                        decision_ms,
+                        over_target,
+                        &now,
+                    )?;
+                    // Re-check cancellation right before commit so a timeout that fired while
+                    // the task was written rolls back instead of leaving a late task behind
+                    // the caller.
+                    if cancelled() {
+                        return Ok(TxOutcome::Rollback(()));
                     }
+                    return Ok(TxOutcome::Commit(RulesStep::Wait(bm.bookmark_id)));
                 }
-            })
-        };
-
-        let step_result = match run_rules_tx() {
-            Ok(TxOutcome::Commit(step)) => step,
-            Ok(TxOutcome::Rollback(RulesRollback::CancelledOrTimedOut(decision_ms))) => {
-                RulesStep::Deny {
-                    reason: "approval timed out or step cancelled".to_owned(),
+                // The same ask was answered before (the bookmark is already closed).
+                if bm
+                    .response
+                    .as_ref()
+                    .is_some_and(|r| r["decision"] == "accept")
+                {
+                    if cancelled() || !try_claim_commit() {
+                        return Ok(TxOutcome::Rollback(()));
+                    }
+                    upsert_held_tool_decision(
+                        tx,
+                        &decision_key_owned,
+                        "proceed",
+                        "user",
+                        None,
+                        decision_ms,
+                        false,
+                        &now,
+                    )?;
+                    return Ok(TxOutcome::Commit(RulesStep::Allow));
+                }
+                let reason = format!(
+                    "Denied for '{}' ({}). Continue without using it.",
+                    call.tool_call, call.action_key,
+                );
+                upsert_held_tool_decision(
+                    tx,
+                    &decision_key_owned,
+                    "refuse",
+                    "user",
+                    Some(&reason),
                     decision_ms,
-                }
+                    over_target,
+                    &now,
+                )?;
+                Ok(TxOutcome::Commit(RulesStep::Denied(reason)))
+            })
+        });
+
+        let bookmark_id = match step {
+            Ok(TxOutcome::Commit(RulesStep::Allow)) => {
+                return Ok(HeldToolDecision::Allow {
+                    decider: "rules",
+                    decision_ms,
+                });
+            }
+            Ok(TxOutcome::Commit(RulesStep::Denied(reason))) => {
+                return Ok(HeldToolDecision::Deny {
+                    decider: "rules",
+                    reason,
+                    decision_ms,
+                });
+            }
+            Ok(TxOutcome::Commit(RulesStep::Wait(bookmark_id))) => bookmark_id,
+            Ok(TxOutcome::Rollback(())) => {
+                return Ok(deny(
+                    HeldDenial::Expired,
+                    "approval timed out or step cancelled".to_owned(),
+                    decision_ms,
+                ));
             }
             Err(e) => {
                 // A denial or an ask that could not be saved is never answered as one: the call
                 // fails closed, and the store is in trouble until a later write succeeds.
-                crate::held_record::HeldRecorder::failed_elsewhere(&self.store_arc());
+                crate::held_record::HeldRecorder::failed_elsewhere(&store);
                 return Err(e);
             }
         };
 
-        match step_result {
-            RulesStep::Allow(decision_ms) => Ok(HeldToolDecision::Allow {
-                decider: "rules",
-                decision_ms,
-            }),
-            RulesStep::Deny {
-                reason,
-                decision_ms,
-            } => Ok(HeldToolDecision::Deny {
-                decider: "rules",
-                reason,
-                decision_ms,
-            }),
-            RulesStep::Wait {
-                bookmark_id,
-                decision_ms,
-            } => loop {
-                if !cancelled() {
-                    if let Some(b) = self.read(|c| get_bookmark(c, &bookmark_id))? {
-                        if b.is_open() {
-                            std::thread::sleep(std::time::Duration::from_millis(15));
-                            continue;
-                        }
+        // The person's answer.
+        loop {
+            if !cancelled() {
+                if let Some(b) = self.read(|c| get_bookmark(c, &bookmark_id))? {
+                    if b.is_open() {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        continue;
                     }
                 }
-                // Single atomic terminal-state transaction: re-check cancellation, commit-claim
-                // gate, workflow generation/status, bookmark response, and live policy together.
-                // Uses deferred outbox flush so the committed decision returns to the caller
-                // immediately without waiting on event-sink delivery.
-                let now = self.now();
-                let wf_ref = workflow;
-                enum Terminal {
-                    StillOpen,
-                    TimedOut,
-                    Allow,
-                    Deny(String),
-                }
-                let term = match self.tx_commit_or_rollback_deferred_flush(|tx| {
+            }
+            // Single atomic terminal-state transaction: re-check cancellation, commit-claim
+            // gate, workflow generation/status, bookmark response, and live policy together.
+            // Uses deferred outbox flush so the committed decision returns to the caller
+            // immediately without waiting on event-sink delivery.
+            let now = self.now();
+            enum Terminal {
+                StillOpen,
+                TimedOut,
+                Allow,
+                Deny(String),
+            }
+            let term = store.held.injected_commit_failure().and_then(|()| {
+                self.tx_commit_or_rollback_deferred_flush(|tx| {
                     let bm = get_bookmark(tx, &bookmark_id)?;
+                    let open = bm.as_ref().is_some_and(|b| b.is_open());
                     if cancelled() {
-                        if bm.as_ref().is_some_and(|b| b.is_open()) {
+                        if open {
                             let _ = crate::tasks::consume_bookmark(
                                 tx,
                                 &bookmark_id,
@@ -8327,29 +8262,19 @@ impl Workflows {
                         }
                         return Ok(TxOutcome::Rollback(Terminal::TimedOut));
                     }
-                    let Some(b) = bm else {
-                        return Ok(TxOutcome::Rollback(Terminal::Deny(
-                            "Approval request was closed.".to_owned(),
-                        )));
-                    };
-                    if b.is_open() {
+                    if open {
                         return Ok(TxOutcome::Rollback(Terminal::StillOpen));
                     }
-                    let gen_ok = match wf_ref {
-                        Some(expected) => load_workflow(tx, &expected.workflow_id)
-                            .map(|live| {
-                                live.generation == expected.generation && live.status == "running"
-                            })
-                            .unwrap_or(false),
-                        None => true,
-                    };
+                    let gen_ok = run_active(tx).unwrap_or(false);
                     let resolved = match call.level {
                         None => crate::policy::decide(tx, call.action_key)?,
                         Some(lvl) => crate::policy::decide_at_level(tx, call.action_key, lvl)?,
                     };
+                    // A bookmark that is gone has no accept in it: denied.
                     let want_accept = gen_ok
-                        && b.response
+                        && bm
                             .as_ref()
+                            .and_then(|b| b.response.as_ref())
                             .is_some_and(|r| r["decision"] == "accept")
                         && resolved.decision != Decision::Denied;
                     let policy = crate::policy::load_policy(tx)?;
@@ -8430,37 +8355,91 @@ impl Workflows {
                     } else {
                         Ok(TxOutcome::Commit(Terminal::Deny(deny_reason)))
                     }
-                })? {
-                    TxOutcome::Commit(t) | TxOutcome::Rollback(t) => t,
-                };
-                match term {
-                    Terminal::StillOpen => {
-                        std::thread::sleep(std::time::Duration::from_millis(15));
-                    }
-                    Terminal::TimedOut => {
-                        return Ok(HeldToolDecision::Deny {
-                            decider: "user",
-                            reason:
-                                "the step was cancelled or timed out while waiting for approval"
-                                    .to_owned(),
-                            decision_ms,
-                        });
-                    }
-                    Terminal::Allow => {
-                        return Ok(HeldToolDecision::Allow {
-                            decider: "user",
-                            decision_ms,
-                        });
-                    }
-                    Terminal::Deny(reason) => {
-                        return Ok(HeldToolDecision::Deny {
-                            decider: "user",
-                            reason,
-                            decision_ms,
-                        });
-                    }
+                })
+            });
+            let term = match term {
+                Ok(TxOutcome::Commit(t) | TxOutcome::Rollback(t)) => t,
+                Err(e) => {
+                    crate::held_record::HeldRecorder::failed_elsewhere(&store);
+                    return Err(e);
                 }
-            },
+            };
+            match term {
+                Terminal::StillOpen => {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Terminal::TimedOut => {
+                    // The open `escalated` row becomes `expired` before the answer.
+                    let reason =
+                        "the step was cancelled or timed out while waiting for approval".to_owned();
+                    self.record_held_denial(
+                        &decision_key_owned,
+                        HeldDenial::Expired,
+                        &reason,
+                        decision_ms,
+                    );
+                    return Ok(HeldToolDecision::Deny {
+                        decider: "user",
+                        reason,
+                        decision_ms,
+                    });
+                }
+                Terminal::Allow => {
+                    return Ok(HeldToolDecision::Allow {
+                        decider: "user",
+                        decision_ms,
+                    });
+                }
+                Terminal::Deny(reason) => {
+                    return Ok(HeldToolDecision::Deny {
+                        decider: "user",
+                        reason,
+                        decision_ms,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Writes the terminal row of a held call denied before (or without) a rules decision,
+    /// before it is answered: an open (`escalated`) row becomes terminal, a decided one is kept.
+    /// A failed write is logged and stops automatic approvals (`held_record`); the call is
+    /// denied all the same.
+    pub fn record_held_denial(
+        &self,
+        decision_key: &str,
+        denial: HeldDenial,
+        reason: &str,
+        decision_ms: u64,
+    ) {
+        use crate::service::TxOutcome;
+        let state = match denial {
+            HeldDenial::Refused => "refuse",
+            HeldDenial::Expired => "expired",
+        };
+        let now = self.now();
+        let store = self.store_arc();
+        let written = store.held.injected_commit_failure().and_then(|()| {
+            self.tx_commit_or_rollback_deferred_flush(|tx| {
+                crate::held_record::record_terminal_denial(
+                    tx,
+                    decision_key,
+                    state,
+                    reason,
+                    decision_ms,
+                    &now,
+                )?;
+                Ok(TxOutcome::<(), ()>::Commit(()))
+            })
+            .map(drop)
+        });
+        if let Err(e) = written {
+            tracing::warn!(
+                error = %e,
+                state,
+                "a held tool-call denial could not be saved before it was answered"
+            );
+            crate::held_record::HeldRecorder::failed_elsewhere(&store);
         }
     }
 

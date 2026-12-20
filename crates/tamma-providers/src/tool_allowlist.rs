@@ -449,6 +449,17 @@ pub fn permits(allowed_tools: &[String], raw_tool_name: &str, category: &ToolCat
     }
 }
 
+/// Whether `allowed` lets `req` through. Claude's tools match by exact name only: a category
+/// would widen the allowlist silently (`Edit` would let `Write`, `MultiEdit` and `NotebookEdit`
+/// through; `Read` would let `LS` and `BashOutput` through). An alias a step needs must be
+/// listed itself. Other harnesses name tools their own way and match by category.
+fn permitted(allowed: &[String], req: &ApprovalRequest, category: &ToolCategory) -> bool {
+    if req.tool_set == Some(ToolSet::Claude) {
+        return allowed.iter().any(|t| t == &req.tool_name);
+    }
+    permits(allowed, &req.tool_name, category)
+}
+
 /// Safe tool display name for violation notices and audit records (strips ACP free-text titles).
 pub(crate) fn safe_tool_label(req: &ApprovalRequest) -> String {
     if req.tool_set == Some(ToolSet::Acp) {
@@ -483,7 +494,7 @@ pub fn decide(
     };
     let gate_ctx = AllowlistGateContext::start();
     let base = classify_by_tool(req.tool_set, &req.tool_name, &req.input);
-    if permits(allowed, &req.tool_name, &base) {
+    if permitted(allowed, req, &base) {
         return exec.decide_with_gate_ctx(req, &gate_ctx);
     }
     if base == ToolCategory::Shell
@@ -517,6 +528,37 @@ mod tests {
             suggestions: None,
             tool_set: set,
         }
+    }
+
+    #[test]
+    fn claude_tools_match_by_exact_name_and_never_widen() {
+        let claude = |name: &str| req(Some(ToolSet::Claude), name, json!({}));
+        let check = |allowed: &[&str], name: &str| {
+            let allowed: Vec<String> = allowed.iter().map(|t| (*t).to_owned()).collect();
+            let r = claude(name);
+            let cat = classify_by_tool(r.tool_set, &r.tool_name, &r.input);
+            permitted(&allowed, &r, &cat)
+        };
+        assert!(check(&["Edit"], "Edit"));
+        for widened in ["Write", "MultiEdit", "NotebookEdit"] {
+            assert!(!check(&["Edit"], widened), "Edit must not allow {widened}");
+        }
+        assert!(check(&["Read"], "Read"));
+        for widened in ["LS", "BashOutput", "NotebookRead"] {
+            assert!(!check(&["Read"], widened), "Read must not allow {widened}");
+        }
+        assert!(
+            !check(&["read"], "Read"),
+            "a lower-case alias is not Claude's tool name"
+        );
+        assert!(
+            check(&["Read", "LS"], "LS"),
+            "an alias listed explicitly is allowed"
+        );
+        // Other harnesses keep their category match.
+        let codex = req(Some(ToolSet::Codex), "apply_patch", json!({}));
+        let cat = classify_by_tool(codex.tool_set, &codex.tool_name, &codex.input);
+        assert!(permitted(&["edit".to_owned()], &codex, &cat));
     }
 
     #[test]

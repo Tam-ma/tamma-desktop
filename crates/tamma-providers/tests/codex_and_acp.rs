@@ -1985,16 +1985,13 @@ fn codex_exec_fails_closed_while_app_server_advertises_allowlist_enforcement() {
         assert!(caps.enforces_tool_allowlist, "{transport}");
         assert!(caps.tool_allowlist_requires_read, "{transport}");
         assert!(!caps.enforces_max_turns, "{transport}");
-        assert!(caps.satisfies(
-            Some(&["read".into(), "grep".into(), "glob".into()]),
-            Some(24)
-        ));
-        assert!(caps.satisfies(Some(&["read_file".into(), "search".into()]), None));
-        assert!(!caps.satisfies(Some(&["read".into()]), Some(24)));
-        assert!(!caps.satisfies(Some(&["Glob".into()]), None));
-        assert!(!caps.satisfies(Some(&["Grep".into()]), None));
-        assert!(!caps.satisfies(Some(&[]), None));
-        assert!(caps.satisfies(None, Some(24)));
+        assert!(caps.satisfies(Some(&["read".into(), "grep".into(), "glob".into()])));
+        assert!(caps.satisfies(Some(&["read_file".into(), "search".into()])));
+        assert!(!caps.satisfies(Some(&["read".into()])));
+        assert!(!caps.satisfies(Some(&["Glob".into()])));
+        assert!(!caps.satisfies(Some(&["Grep".into()])));
+        assert!(!caps.satisfies(Some(&[])));
+        assert!(caps.satisfies(None));
     }
     // `codex exec` has no approval channel: tool-restricted turns fail closed before launching.
     let f = fixture("codex", json!({"transport": "exec"}));
@@ -2002,8 +1999,8 @@ fn codex_exec_fails_closed_while_app_server_advertises_allowlist_enforcement() {
     let driver = codex(&launcher);
     let caps = driver.capabilities(&f.ctx);
     assert!(!caps.enforces_tool_allowlist && !caps.enforces_max_turns);
-    assert!(!caps.satisfies(Some(&["read".into()]), None));
-    assert!(caps.satisfies(None, Some(24)));
+    assert!(!caps.satisfies(Some(&["read".into()])));
+    assert!(caps.satisfies(None));
     for r in tool_restricted_turns() {
         let (sink, exec) = collecting();
         let e = driver.run_turn_streaming(&f.ctx, &r, &exec).unwrap_err();
@@ -2070,8 +2067,8 @@ fn acp_advertises_allowlist_enforcement_and_rejects_malformed_restrictions() {
     assert!(caps.structured_turns);
     assert!(caps.enforces_tool_allowlist);
     assert!(!caps.enforces_max_turns);
-    assert!(caps.satisfies(Some(&["read".into()]), Some(24)));
-    assert!(caps.satisfies(None, Some(24)));
+    assert!(caps.satisfies(Some(&["read".into()])));
+    assert!(caps.satisfies(None));
 
     // Malformed restrictions still fail closed before launching.
     let mut bad_zero = turn("m", "go");

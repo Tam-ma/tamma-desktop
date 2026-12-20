@@ -132,7 +132,7 @@ fn the_full_brains_tool_names_map_to_the_same_permissions_as_the_lite_ones() {
         use tamma_providers::driver::ProviderDriver;
         let caps = tamma_providers::drivers::CodexDriver::new().capabilities(&ctx);
         assert!(
-            caps.satisfies(Some(&lite_plan.tools), None),
+            caps.satisfies(Some(&lite_plan.tools)),
             "Lite `[\"read_file\", \"search\"]` transformed to {:?} must satisfy Codex",
             lite_plan.tools
         );
@@ -1500,4 +1500,73 @@ async fn codex_shell_allowlist_bounds_live_policy_read_under_one_deadline() {
             "slow allowlist_read_policy must be bounded by 75 ms timeout (took {wall:?})"
         );
     }
+}
+
+/// Each early denial on the held path (a wake a workflow step may not schedule, a cancelled
+/// step) is written under the gate's decision key before it is answered, as the rules' own
+/// denials are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_early_denials_are_written_before_they_are_answered() {
+    use tamma_providers::driver::{ApprovalGate, ApprovalHandler, ApprovalRequest};
+    use tamma_providers::tool_allowlist::{AllowlistViolation, ToolCategory};
+    use tamma_workflows::engine::HeldToolDecision;
+
+    let w = world().await;
+    let handler = |cancel: tokio_util::sync::CancellationToken| BrainStepApprovals {
+        step: "plan".into(),
+        role: Role::Planner,
+        in_worktree: true,
+        workflows: Arc::downgrade(&w.wf),
+        workflow: None,
+        policy: tamma_providers::approvals::ReadPolicy {
+            dial: 75,
+            workflow_step: true,
+            ..Default::default()
+        },
+        scope: None,
+        cancel,
+        confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+    };
+    let call = |tool: &str| {
+        (
+            ApprovalRequest {
+                request_id: format!("r-{tool}"),
+                tool_name: tool.into(),
+                input: json!({}),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+            },
+            AllowlistViolation {
+                tool_name: tool.into(),
+                category: ToolCategory::Other,
+                allowed_tools: vec!["Read".into()],
+            },
+        )
+    };
+    let written =
+        |gate: &ApprovalGate| match w.wf.lookup_held_tool_decision(gate.decision_key()).unwrap() {
+            Some(HeldToolDecision::Deny { reason, .. }) => reason,
+            other => panic!("no terminal denial written: {other:?}"),
+        };
+
+    // A wake a workflow step may not schedule: refused, and written.
+    let (req, violation) = call("ScheduleWakeup");
+    let gate = ApprovalGate::new();
+    let (decision, _) = handler(tokio_util::sync::CancellationToken::new())
+        .decide_outside_allowlist(&req, &violation, &gate);
+    assert!(!decision.is_allow(), "{decision:?}");
+    assert_eq!(
+        written(&gate),
+        tamma_providers::turns::WORKFLOW_SLEEP_REFUSAL
+    );
+
+    // A cancelled step: expired, and written.
+    let (req, violation) = call("Bash");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    let gate = ApprovalGate::new();
+    let (decision, _) = handler(cancel).decide_outside_allowlist(&req, &violation, &gate);
+    assert!(!decision.is_allow(), "{decision:?}");
+    assert_eq!(written(&gate), "the step was cancelled");
 }

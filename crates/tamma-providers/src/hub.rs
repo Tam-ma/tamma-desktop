@@ -4516,6 +4516,72 @@ impl Drop for HandshakeSlot {
     }
 }
 
+/// The `max_turns` a turn's driver is given: the turn's own when the driver enforces it.
+/// Otherwise the driver runs with no turn limit, and a `max_turns` that was set is logged at WARN
+/// with the driver and the value, never dropped silently.
+fn forwarded_max_turns(driver: &DriverKind, enforces: bool, max_turns: Option<u16>) -> Option<u16> {
+    match max_turns {
+        Some(n) if !enforces => {
+            tracing::warn!(
+                driver = ?driver,
+                max_turns = n,
+                "this driver cannot enforce max_turns; the turn runs with no turn limit"
+            );
+            None
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod forwarded_max_turns_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn logged(f: impl FnOnce() -> Option<u16>) -> (Option<u16>, String) {
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let sink = Sink(logs.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let text = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+        (out, text)
+    }
+
+    #[test]
+    fn an_unenforced_max_turns_is_dropped_with_a_warn_naming_driver_and_value() {
+        let (out, logs) = logged(|| forwarded_max_turns(&DriverKind::Codex, false, Some(7)));
+        assert_eq!(out, None);
+        assert!(
+            logs.contains("WARN") && logs.contains("Codex") && logs.contains("max_turns=7"),
+            "{logs}"
+        );
+    }
+
+    #[test]
+    fn an_enforced_or_absent_max_turns_passes_through_without_a_warn() {
+        let (out, logs) = logged(|| forwarded_max_turns(&DriverKind::ClaudeAgent, true, Some(7)));
+        assert_eq!(out, Some(7));
+        let (none, more) = logged(|| forwarded_max_turns(&DriverKind::Codex, false, None));
+        assert_eq!(none, None);
+        assert!(logs.is_empty() && more.is_empty(), "{logs}{more}");
+    }
+}
+
 #[cfg(test)]
 mod handshake_slot_tests {
     use super::HandshakeSlots;
@@ -9307,7 +9373,7 @@ impl ProviderHub {
                 } else {
                     None
                 };
-                if !caps.satisfies(spec.allowed_tools.as_deref(), spec.max_turns) {
+                if !caps.satisfies(spec.allowed_tools.as_deref()) {
                     // Defence in depth: routing already excluded non-enforcing accounts, but
                     // capabilities can change between the gate and dispatch. Never dispatch.
                     let _ = inner.attempts.finish(&fence);
@@ -9444,11 +9510,11 @@ impl ProviderHub {
                     mcp_servers: spec.mcp_servers.clone(),
                     fork_session: false,
                     allowed_tools: spec.allowed_tools.clone(),
-                    max_turns: if caps.enforces_max_turns {
-                        spec.max_turns
-                    } else {
-                        None
-                    },
+                    max_turns: forwarded_max_turns(
+                        &inst.driver,
+                        caps.enforces_max_turns,
+                        spec.max_turns,
+                    ),
                     options,
                     no_native_agents: spec.role.as_deref() == Some(ORCHESTRATOR_ROLE),
                     own_mcp_only: crate::roles::recorded_role(spec.role.as_deref())
@@ -9953,7 +10019,7 @@ impl ProviderHub {
             let enforces = self.context(inst).is_ok_and(|ctx| {
                 let caps = self.factory.driver(inst).capabilities(&ctx);
                 (!spec.ephemeral || caps.cancellation)
-                    && caps.satisfies(spec.allowed_tools.as_deref(), spec.max_turns)
+                    && caps.satisfies(spec.allowed_tools.as_deref())
             });
             if !enforces {
                 unenforcing.insert(inst.instance_id.fold_key());

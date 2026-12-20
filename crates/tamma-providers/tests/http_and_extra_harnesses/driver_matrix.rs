@@ -192,27 +192,21 @@ fn saved_accounts_drive_launch_restrictions_and_context_continuity() {
         );
         assert_eq!(caps.native_resume, resume, "{wire}");
         assert_eq!(caps.handoff_injection, family != Unknown, "{wire}");
-        assert!(caps.satisfies(None, None));
-        assert!(
-            caps.satisfies(None, Some(1)),
-            "{wire}: max_turns never excludes"
-        );
+        assert!(caps.satisfies(None));
+        assert!(caps.satisfies(None), "{wire}: max_turns never excludes");
         // Custom `config.binary` (`matrix_agent.py`) disqualifies ACP drivers from claiming
         // allowlist enforcement (fail closed on custom launch configs).
         let enforces_named = matches!(kind, DriverKind::ClaudeAgent | DriverKind::Codex);
         let enforces_empty = protocol == Http || matches!(kind, DriverKind::ClaudeAgent);
-        assert_eq!(caps.satisfies(Some(&[]), None), enforces_empty, "{wire}");
+        assert_eq!(caps.satisfies(Some(&[])), enforces_empty, "{wire}");
         assert_eq!(
-            caps.satisfies(
-                Some(&["Read".into(), "Grep".into(), "Glob".into()]),
-                Some(1)
-            ),
+            caps.satisfies(Some(&["Read".into(), "Grep".into(), "Glob".into()])),
             enforces_named,
             "{wire}"
         );
         if kind == DriverKind::Codex {
-            assert!(!caps.satisfies(Some(&["Read".into()]), Some(1)), "{wire}");
-            assert!(!caps.satisfies(Some(&["Glob".into()]), Some(1)), "{wire}");
+            assert!(!caps.satisfies(Some(&["Read".into()])), "{wire}");
+            assert!(!caps.satisfies(Some(&["Glob".into()])), "{wire}");
         }
 
         let mut history = Lineage::new("workflow");

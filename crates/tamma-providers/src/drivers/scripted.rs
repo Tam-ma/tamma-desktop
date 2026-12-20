@@ -421,7 +421,7 @@ fn wait_steer(exec: &TurnExecutionContext) -> Result<String, ProviderError> {
 /// (recorded, so tests can prove nothing ran).
 fn check_restrictions(caps: &Capabilities, req: &TurnRequest) -> Result<(), ProviderError> {
     crate::driver::validate_restrictions(req.allowed_tools.as_deref(), req.max_turns)?;
-    if caps.satisfies(req.allowed_tools.as_deref(), req.max_turns) {
+    if caps.satisfies(req.allowed_tools.as_deref()) {
         Ok(())
     } else {
         req.reject_restricted("scripted (non-enforcing)")

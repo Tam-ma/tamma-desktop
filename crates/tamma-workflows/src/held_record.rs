@@ -13,6 +13,15 @@
 //!   journaled record the store does not hold yet, and the writer rebuilds it. Only an OS crash or
 //!   a power loss before the commit can lose one: the audit row of a call the rules already
 //!   allowed, never a denial or a person's ask (those are committed before they are answered).
+//! - **A torn append is cut back.** An append that fails part-way drops the file handle and
+//!   cuts the journal back to its length before the write, so the journal never keeps half a
+//!   line. A torn tail that a kill left anyway is dropped at the next start, with a WARN that
+//!   counts the lines dropped.
+//! - **A record that cannot be written is parked.** After [`MAX_ATTEMPTS`] failed writes (about
+//!   [`MAX_ATTEMPTS`] × [`RETRY`], 5 s) a record is moved to the dead-letter file
+//!   [`DEAD_LETTER_FILE`] (fsynced), logged, and named to the Orchestrator in its run's thread
+//!   (`approvals.record_parked`). It is never queued again, also not at the next start. Automatic
+//!   approvals stay off until a separate probe write succeeds.
 //! - **A record is written once.** A record whose `held_tool_decisions` row exists is skipped, so
 //!   a replay after a commit that was not yet taken off the journal adds nothing.
 //! - **A storage error stops automatic approvals.** A write that fails (an error, not a slow
@@ -25,7 +34,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -43,6 +52,13 @@ pub(crate) const JOURNAL_FILE: &str = "held-decisions.journal";
 /// How long the writer waits before trying a failed write again (or probing the store).
 pub(crate) const RETRY: Duration = Duration::from_millis(250);
 
+/// Failed writes of one record before it is parked in [`DEAD_LETTER_FILE`]: with [`RETRY`]
+/// between tries, about 5 s.
+pub(crate) const MAX_ATTEMPTS: u32 = 20;
+
+/// Records that could never be written, one JSON line each (fsynced), in the workflow directory.
+pub(crate) const DEAD_LETTER_FILE: &str = "held-decisions.parked";
+
 /// How long [`HeldRecorder::drain`] waits for the queue to empty.
 pub(crate) const DRAIN_DEADLINE: Duration = Duration::from_secs(2);
 
@@ -52,6 +68,7 @@ pub const DECISION_TARGET_MISSED: &str = "DECISION.TARGET.MISSED";
 /// Thread-note kinds the Orchestrator reads when automatic approvals stop and resume.
 pub const NOTE_STORAGE_FAILED: &str = "approvals.storage_failed";
 pub const NOTE_STORAGE_RECOVERED: &str = "approvals.storage_recovered";
+pub const NOTE_RECORD_PARKED: &str = "approvals.record_parked";
 
 const STORAGE_FAILED_TEXT: &str = "Tamma could not save its tool-approval records, so it has \
 stopped approving tool calls by itself until saving works again. Until then, the person is \
@@ -116,13 +133,32 @@ pub(crate) struct HeldRecorder {
     pending: Mutex<HashMap<String, u64>>,
     /// A write failed and no later one has succeeded.
     trouble: AtomicBool,
-    /// Runs told about the trouble in this episode (told again when it ends).
+    /// Runs told about the trouble and not yet told it ended. An id leaves only once its
+    /// recovered note is stored.
     noted: Mutex<HashSet<String>>,
+    /// Parked-record notes not stored yet: (run id, text).
+    parked_notes: Mutex<Vec<(String, String)>>,
+    /// A record was parked: only a probe write ends the trouble.
+    needs_probe: AtomicBool,
+    /// Failed writes before a record is parked ([`MAX_ATTEMPTS`]; tests lower it).
+    max_attempts: AtomicU32,
     writer_started: AtomicBool,
     #[cfg(feature = "test-fixtures")]
     paused: AtomicBool,
     #[cfg(feature = "test-fixtures")]
     fail_writes: AtomicBool,
+    /// Test-only: fail record writes but let probes through.
+    #[cfg(feature = "test-fixtures")]
+    fail_records_only: AtomicBool,
+    /// Test-only: the next appends write half a line, then fail.
+    #[cfg(feature = "test-fixtures")]
+    tear_appends: AtomicBool,
+    /// Test-only: held refusal and ask commits fail.
+    #[cfg(feature = "test-fixtures")]
+    fail_commits: AtomicBool,
+    /// Test-only: Orchestrator notes fail.
+    #[cfg(feature = "test-fixtures")]
+    fail_notes: AtomicBool,
 }
 
 impl HeldRecorder {
@@ -135,17 +171,28 @@ impl HeldRecorder {
             pending: Mutex::new(HashMap::new()),
             trouble: AtomicBool::new(false),
             noted: Mutex::new(HashSet::new()),
+            parked_notes: Mutex::new(Vec::new()),
+            needs_probe: AtomicBool::new(false),
+            max_attempts: AtomicU32::new(MAX_ATTEMPTS),
             writer_started: AtomicBool::new(false),
             #[cfg(feature = "test-fixtures")]
             paused: AtomicBool::new(false),
             #[cfg(feature = "test-fixtures")]
             fail_writes: AtomicBool::new(false),
+            #[cfg(feature = "test-fixtures")]
+            fail_records_only: AtomicBool::new(false),
+            #[cfg(feature = "test-fixtures")]
+            tear_appends: AtomicBool::new(false),
+            #[cfg(feature = "test-fixtures")]
+            fail_commits: AtomicBool::new(false),
+            #[cfg(feature = "test-fixtures")]
+            fail_notes: AtomicBool::new(false),
         }
     }
 
-    /// At start: queues every journaled record (a later write skips one the store already
-    /// holds), and rewrites the journal with just them, so no cut-short line stays in it.
-    /// Returns how many were queued.
+    /// At start: queues every journaled record that was not parked (a later write skips one
+    /// the store already holds), and rewrites the journal with just them, so no cut-short line
+    /// stays in it; a WARN counts the lines dropped. Returns how many were queued.
     pub(crate) fn load(&self) -> usize {
         let raw = match std::fs::read(&self.journal_path) {
             Ok(raw) => raw,
@@ -155,11 +202,23 @@ impl HeldRecorder {
                 return 0;
             }
         };
-        let records: Vec<HeldRecord> = raw
-            .split(|b| *b == b'\n')
-            .filter(|line| !line.is_empty())
-            .filter_map(|line| serde_json::from_slice(line).ok())
-            .collect();
+        let parked = self.parked_keys();
+        let mut records: Vec<HeldRecord> = Vec::new();
+        let mut dropped = 0usize;
+        for line in raw.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+            match serde_json::from_slice::<HeldRecord>(line) {
+                Ok(r) if parked.contains(&r.decision_key) => {}
+                Ok(r) => records.push(r),
+                Err(_) => dropped += 1,
+            }
+        }
+        if dropped > 0 {
+            tracing::warn!(
+                dropped,
+                "the held-decision journal held {dropped} unreadable line(s), a cut-off append; \
+                 they are dropped"
+            );
+        }
         if let Err(e) = self.rewrite_journal(&records) {
             tracing::error!(error = %e, "rewriting the held-decision journal failed");
         }
@@ -207,18 +266,70 @@ impl HeldRecorder {
         Self::ensure_writer(store);
     }
 
+    /// Appends one line. A write that fails part-way drops the handle and cuts the journal back
+    /// to its length before the write, so no half line stays in it.
     fn append(&self, journal: &mut Journal, record: &HeldRecord) -> std::io::Result<()> {
-        if journal.file.is_none() {
-            let mut f = std::fs::OpenOptions::new()
+        let f = match journal.file.take() {
+            Some(f) => f,
+            None => std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(false)
-                .open(&self.journal_path)?;
-            f.seek(SeekFrom::End(0))?;
-            journal.file = Some(f);
+                .open(&self.journal_path)?,
+        };
+        let f = journal.file.insert(f);
+        let before = f.seek(SeekFrom::End(0))?;
+        if let Err(e) = self.write_line(f, &line_of(record)) {
+            if let Err(cut) = f.set_len(before) {
+                tracing::warn!(error = %cut, "cutting a torn held-decision journal append failed");
+            }
+            journal.file = None;
+            return Err(e);
         }
-        let f = journal.file.as_mut().expect("opened above");
-        f.write_all(&line_of(record))
+        Ok(())
+    }
+
+    fn write_line(&self, f: &mut std::fs::File, line: &[u8]) -> std::io::Result<()> {
+        #[cfg(feature = "test-fixtures")]
+        if self.tear_appends.load(Ordering::Acquire) {
+            f.write_all(&line[..line.len() / 2])?;
+            return Err(std::io::Error::other("injected torn journal append"));
+        }
+        f.write_all(line)
+    }
+
+    /// The decision keys of parked records.
+    fn parked_keys(&self) -> HashSet<String> {
+        let path = self.journal_path.with_file_name(DEAD_LETTER_FILE);
+        let Ok(raw) = std::fs::read(&path) else {
+            return HashSet::new();
+        };
+        raw.split(|b| *b == b'\n')
+            .filter_map(|line| serde_json::from_slice::<HeldRecord>(line).ok())
+            .map(|r| r.decision_key)
+            .collect()
+    }
+
+    /// Moves `record` to the dead-letter file (fsynced). On success it is off the queue and
+    /// will never be written or queued again.
+    fn park(&self, record: &HeldRecord) -> std::io::Result<()> {
+        let path = self.journal_path.with_file_name(DEAD_LETTER_FILE);
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        f.write_all(&line_of(record))?;
+        f.sync_all()?;
+        let mut q = lock(&self.queue);
+        if q.records
+            .front()
+            .is_some_and(|f| f.decision_key == record.decision_key)
+        {
+            q.records.pop_front();
+        }
+        drop(q);
+        self.written(&record.decision_key);
+        Ok(())
     }
 
     /// The rules' time for an allowed call whose record is still queued.
@@ -301,6 +412,65 @@ impl HeldRecorder {
         self.wake.notify_all();
     }
 
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn set_fail_records_only_for_tests(&self, fail: bool) {
+        self.fail_records_only.store(fail, Ordering::Release);
+        self.wake.notify_all();
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn set_tear_appends_for_tests(&self, tear: bool) {
+        self.tear_appends.store(tear, Ordering::Release);
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn set_fail_commits_for_tests(&self, fail: bool) {
+        self.fail_commits.store(fail, Ordering::Release);
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn set_fail_notes_for_tests(&self, fail: bool) {
+        self.fail_notes.store(fail, Ordering::Release);
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn set_max_attempts_for_tests(&self, n: u32) {
+        self.max_attempts.store(n.max(1), Ordering::Release);
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn parked_keys_for_tests(&self) -> HashSet<String> {
+        self.parked_keys()
+    }
+
+    /// A held refusal's or ask's own commit, failed by tests as a broken store would.
+    pub(crate) fn injected_commit_failure(&self) -> Result<()> {
+        #[cfg(feature = "test-fixtures")]
+        if self.fail_commits.load(Ordering::Acquire) {
+            return Err(crate::error::WorkflowError::internal(
+                "injected held-decision commit failure",
+            ));
+        }
+        Ok(())
+    }
+
+    fn injected_note_failure(&self) -> bool {
+        #[cfg(feature = "test-fixtures")]
+        return self.fail_notes.load(Ordering::Acquire);
+        #[cfg(not(feature = "test-fixtures"))]
+        false
+    }
+
+    fn injected_record_failure(&self) -> Result<()> {
+        #[cfg(feature = "test-fixtures")]
+        if self.fail_records_only.load(Ordering::Acquire) {
+            return Err(crate::error::WorkflowError::internal(
+                "injected held-record write failure",
+            ));
+        }
+        self.injected_failure()
+    }
+
     fn paused(&self) -> bool {
         #[cfg(feature = "test-fixtures")]
         return self.paused.load(Ordering::Acquire);
@@ -347,12 +517,15 @@ fn line_of(record: &HeldRecord) -> Vec<u8> {
 
 /// The writer thread: writes each queued record in order; on a failure, puts the store in
 /// trouble and tries again every [`RETRY`] (a probe write when nothing is queued) until a write
-/// succeeds. Ends once the store is gone.
+/// succeeds. A record that fails [`MAX_ATTEMPTS`] times is parked, and then only a probe write
+/// ends the trouble. Ends once the store is gone.
 fn writer(weak: &Weak<WorkflowStore>) {
     enum Next {
         Record(Box<HeldRecord>),
         Probe,
     }
+    // Failed writes of the record at the front of the queue: its decision key and the count.
+    let mut attempts: Option<(String, u32)> = None;
     loop {
         let next = {
             let Some(store) = weak.upgrade() else { return };
@@ -360,6 +533,9 @@ fn writer(weak: &Weak<WorkflowStore>) {
             let mut q = lock(&rec.queue);
             loop {
                 if !rec.paused() {
+                    if rec.needs_probe.load(Ordering::Acquire) {
+                        break Next::Probe;
+                    }
                     if let Some(r) = q.records.front() {
                         break Next::Record(Box::new(r.clone()));
                     }
@@ -380,7 +556,7 @@ fn writer(weak: &Weak<WorkflowStore>) {
         };
         let Some(store) = weak.upgrade() else { return };
         let written = match &next {
-            Next::Record(r) => store.held.injected_failure().and_then(|()| {
+            Next::Record(r) => store.held.injected_record_failure().and_then(|()| {
                 store
                     .tx_commit_or_rollback_no_flush(|tx| {
                         write_record(tx, r)?;
@@ -399,26 +575,29 @@ fn writer(weak: &Weak<WorkflowStore>) {
         };
         match written {
             Ok(()) => {
-                if let Next::Record(r) = &next {
-                    let mut q = lock(&store.held.queue);
-                    if q.records
-                        .front()
-                        .is_some_and(|f| f.decision_key == r.decision_key)
-                    {
-                        q.records.pop_front();
+                attempts = None;
+                match &next {
+                    Next::Record(r) => {
+                        let mut q = lock(&store.held.queue);
+                        if q.records
+                            .front()
+                            .is_some_and(|f| f.decision_key == r.decision_key)
+                        {
+                            q.records.pop_front();
+                        }
+                        drop(q);
+                        store.held.written(&r.decision_key);
+                        WorkflowStore::schedule_flush(&store);
                     }
-                    drop(q);
-                    store.held.written(&r.decision_key);
-                    WorkflowStore::schedule_flush(&store);
+                    Next::Probe => store.held.needs_probe.store(false, Ordering::Release),
                 }
                 if store.held.trouble.swap(false, Ordering::AcqRel) {
                     tracing::info!(
                         "held tool-call decisions are saved again; automatic approvals resume"
                     );
-                    let told: Vec<String> = lock(&store.held.noted).drain().collect();
-                    for id in told {
-                        note(&store, &id, NOTE_STORAGE_RECOVERED, STORAGE_RECOVERED_TEXT);
-                    }
+                }
+                if !store.held.in_trouble() {
+                    send_due_notes(&store);
                 }
                 store.held.wake.notify_all();
             }
@@ -431,11 +610,73 @@ fn writer(weak: &Weak<WorkflowStore>) {
                 }
                 if let Next::Record(r) = &next {
                     HeldRecorder::note_trouble(&store, r.workflow_id.as_deref());
+                    let tries = match attempts.take() {
+                        Some((key, n)) if key == r.decision_key => n + 1,
+                        _ => 1,
+                    };
+                    if tries >= store.held.max_attempts.load(Ordering::Acquire) {
+                        park_and_report(&store, r, tries);
+                    } else {
+                        attempts = Some((r.decision_key.clone(), tries));
+                    }
                 }
                 store.held.wake.notify_all();
                 let q = lock(&store.held.queue);
                 let _ = store.held.wake.wait_timeout(q, RETRY);
             }
+        }
+    }
+}
+
+/// Parks a record that failed `tries` writes: logged, named to its run's Orchestrator once
+/// storing works again, and a probe write required before automatic approvals resume. A record
+/// whose parking fails stays queued and is tried again.
+fn park_and_report(store: &Arc<WorkflowStore>, r: &HeldRecord, tries: u32) {
+    if let Err(e) = store.held.park(r) {
+        tracing::error!(
+            error = %e,
+            decision_key = %r.decision_key,
+            "parking a held tool-call record failed; it stays queued"
+        );
+        return;
+    }
+    store.held.needs_probe.store(true, Ordering::Release);
+    tracing::error!(
+        decision_key = %r.decision_key,
+        run = %r.run_id,
+        tries,
+        "a held tool-call record could not be saved; it is parked in {DEAD_LETTER_FILE}"
+    );
+    if let Some(id) = r.workflow_id.as_deref().filter(|id| !id.is_empty()) {
+        lock(&store.held.parked_notes).push((id.to_owned(), parked_text(r, tries)));
+    }
+}
+
+fn parked_text(r: &HeldRecord, tries: u32) -> String {
+    let field = |k: &str| r.payload[k].as_str().unwrap_or("unknown").to_owned();
+    format!(
+        "Tamma approved the tool call {} ({}, decision {}) but could not save its record after \
+         {tries} tries, so the record is set aside in {DEAD_LETTER_FILE}. The call itself was \
+         approved.",
+        field("toolCall"),
+        field("actionKey"),
+        r.decision_key,
+    )
+}
+
+/// The notes owed once storing works: the end of the trouble to each run told of it, and each
+/// parked record. A note leaves the list only once it is stored.
+fn send_due_notes(store: &Arc<WorkflowStore>) {
+    let due: Vec<(String, String)> = std::mem::take(&mut *lock(&store.held.parked_notes));
+    let left: Vec<(String, String)> = due
+        .into_iter()
+        .filter(|(id, text)| !note(store, id, NOTE_RECORD_PARKED, text))
+        .collect();
+    lock(&store.held.parked_notes).extend(left);
+    let told: Vec<String> = lock(&store.held.noted).iter().cloned().collect();
+    for id in told {
+        if note(store, &id, NOTE_STORAGE_RECOVERED, STORAGE_RECOVERED_TEXT) {
+            lock(&store.held.noted).remove(&id);
         }
     }
 }
@@ -481,6 +722,38 @@ fn probe(tx: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// A terminal refusal or expiry of `decision_key`, written before it is answered. An open
+/// (`escalated`) row becomes terminal; a row already decided is never overwritten.
+pub(crate) fn record_terminal_denial(
+    tx: &Connection,
+    decision_key: &str,
+    state: &str,
+    reason: &str,
+    decision_ms: u64,
+    now: &str,
+) -> Result<()> {
+    tx.prepare_cached(
+        "INSERT INTO held_tool_decisions
+             (decision_key, state, decider, reason, decision_ms, deadline_exceeded, updated_at)
+         VALUES (?1, ?2, 'rules', ?3, ?4, 0, ?5)
+         ON CONFLICT(decision_key) DO UPDATE SET
+             state = excluded.state,
+             decider = excluded.decider,
+             reason = excluded.reason,
+             decision_ms = excluded.decision_ms,
+             updated_at = excluded.updated_at
+         WHERE held_tool_decisions.state NOT IN ('proceed', 'refuse', 'expired')",
+    )?
+    .execute(rusqlite::params![
+        decision_key,
+        state,
+        reason,
+        i64::try_from(decision_ms).unwrap_or(i64::MAX),
+        now,
+    ])?;
+    Ok(())
+}
+
 /// The durable state of one held decision, read by bounded recovery.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn upsert_held_tool_decision(
@@ -519,6 +792,10 @@ pub(crate) fn upsert_held_tool_decision(
 
 /// A Tamma note in run `workflow_id`'s thread. True once it is stored.
 fn note(store: &Arc<WorkflowStore>, workflow_id: &str, kind: &str, text: &str) -> bool {
+    if store.held.injected_note_failure() {
+        tracing::warn!(kind, "a held-decision note could not be stored (injected)");
+        return false;
+    }
     let now = tamma_core::now_rfc3339();
     let stored = store.tx_commit_or_rollback_no_flush(|tx| {
         let wf = crate::engine::load_workflow(tx, workflow_id)?;
@@ -560,4 +837,97 @@ pub(crate) fn slow_payload(
         "decisionMs": decision_ms,
         "targetMs": target_ms,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_types)]
+mod tests {
+    use super::*;
+
+    fn record(key: &str) -> HeldRecord {
+        HeldRecord {
+            decision_key: key.to_owned(),
+            project_id: "proj".to_owned(),
+            run_id: "standalone".to_owned(),
+            workflow_id: None,
+            audit_id: format!("audit-{key}"),
+            payload: serde_json::json!({"outcome": "proceed"}),
+            slow: None,
+            decision_ms: 3,
+            over_target: false,
+            now: "2026-12-20T00:00:00Z".to_owned(),
+        }
+    }
+
+    /// Runs `f` with WARN logs written to the returned buffer (this thread only).
+    fn with_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
+        #[derive(Clone)]
+        struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Sink(logs.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        (out, text)
+    }
+
+    #[test]
+    fn load_drops_a_torn_tail_says_how_many_lines_and_rewrites_whole_lines_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join(JOURNAL_FILE);
+        let mut raw = line_of(&record("whole"));
+        let torn = line_of(&record("torn"));
+        raw.extend_from_slice(&torn[..torn.len() / 2]);
+        std::fs::write(&journal, &raw).unwrap();
+
+        let rec = HeldRecorder::new(dir.path());
+        let (queued, logs) = with_logs(|| rec.load());
+
+        assert_eq!(queued, 1);
+        assert!(logs.contains("1 unreadable line"), "{logs}");
+        assert_eq!(std::fs::read(&journal).unwrap(), line_of(&record("whole")));
+        assert!(!journal.with_extension("journal.tmp").exists());
+        assert_eq!(rec.pending("whole"), Some(3));
+        assert_eq!(rec.pending("torn"), None);
+    }
+
+    #[test]
+    fn load_never_queues_a_parked_record_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = line_of(&record("parked"));
+        raw.extend_from_slice(&line_of(&record("kept")));
+        std::fs::write(dir.path().join(JOURNAL_FILE), &raw).unwrap();
+        std::fs::write(
+            dir.path().join(DEAD_LETTER_FILE),
+            line_of(&record("parked")),
+        )
+        .unwrap();
+
+        let rec = HeldRecorder::new(dir.path());
+        let (queued, logs) = with_logs(|| rec.load());
+
+        assert_eq!(queued, 1);
+        assert!(!logs.contains("unreadable"), "{logs}");
+        assert_eq!(rec.pending("parked"), None);
+        assert_eq!(rec.pending("kept"), Some(3));
+        let queue: Vec<String> = lock(&rec.queue)
+            .records
+            .iter()
+            .map(|r| r.decision_key.clone())
+            .collect();
+        assert_eq!(queue, ["kept"]);
+    }
 }
