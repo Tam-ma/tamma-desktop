@@ -1997,13 +1997,18 @@ impl tamma_workflows::ports::CommandRunner for SortRunner {
 }
 
 fn sort_run() -> (Harness, std::path::PathBuf) {
+    sort_run_with(SORT_TEST)
+}
+
+/// A sort run whose test file is `test`.
+fn sort_run_with(test: &str) -> (Harness, std::path::PathBuf) {
     let (mut h, repo) = Harness::new().with_git();
     h.test_runner = Some(Arc::new(SortRunner(h.runner.clone())));
     h.implementer.on(
         ImplementPhase::Green,
         &[
             ("src/lib.rs", "pub fn sort() {}\n"),
-            ("test/sort.test.js", SORT_TEST),
+            ("test/sort.test.js", test),
         ],
     );
     h.runner.outcomes(&[false]);
@@ -2081,22 +2086,25 @@ fn a_sweep_the_gate_turned_away_at_shutdown_is_checked_after_the_restart() {
     assert_eq!(proofs[1]["verdict"], "proven", "{proofs}");
 }
 
-/// #966 review: whichever check's sweep the shutdown stops, the check is not failed: the run
-/// is left running for the restart, and no sweep runs after the stopped one. The run is driven
-/// to its end: the check before merge holds it on the formula, the person accepts it, and the
-/// completion check on the landed commit makes its own sweep.
+/// #966 review and re-review: whichever sweep the shutdown stops, the check is not failed: the
+/// run is left running for the restart, and no heavy step runs after the stopped one. The test
+/// holds both formulas only in what it expects, so the check before merge proves them with a
+/// sweep and the run goes on, unheld, to the completion check on the landed commit, which
+/// reads the gate for its own sweep (reusing the proofs). Every heavy step is stopped in turn;
+/// the stops that hit a sweep are told apart by whether any mutation was recorded yet.
 #[test]
 fn every_sweep_the_gate_turns_away_at_shutdown_leaves_its_check_for_the_restart() {
-    let mut stopped = 0;
+    let test = SORT_TEST.replace("D4: '=B4*C4'", "D4: 'x'");
+    let (mut before_merge, mut landed) = (0, 0);
     for at in 1.. {
-        let (h, repo) = sort_run();
+        let (h, repo) = sort_run_with(&test);
         let wf = open(&h);
         let machine = ClosingMachine::install(&wf, at);
         let requirements = seed_requirements(
             &h,
             "# Requirements\n\n## Acceptance criteria\n\n- AC-1: Show exactly '=B4*C4' and '=B2*C2' after sorting.\n",
         );
-        let mut run = start(
+        let run = start(
             &h,
             &wf,
             &repo,
@@ -2105,23 +2113,39 @@ fn every_sweep_the_gate_turns_away_at_shutdown_leaves_its_check_for_the_restart(
                 ..Start::default()
             },
         );
-        if machine.reads() < at && run["status"] == "escalated" {
-            // Held on the formula by a sweep that ran: the person accepts it, and the run
-            // goes on to merge and check the landed commit.
-            run = answer(&wf, &id_of(&run), "accept", "Checked the formula.");
-        }
         machine.disarm();
         if machine.reads() < at {
-            // The run made fewer sweeps than `at`: each one was stopped once.
+            // The run made fewer heavy steps than `at`: each one was stopped once.
+            all_done(&run);
             break;
         }
-        stopped += 1;
-        assert_eq!(machine.reads(), at, "a sweep ran after the shutdown: {at}");
-        assert_eq!(run["status"], "running", "sweep {at}: {run}");
-        assert!(failed(&run).is_empty(), "sweep {at}: {run}");
+        assert_eq!(
+            machine.reads(),
+            at,
+            "a heavy step ran after the shutdown: {at}"
+        );
+        assert_eq!(run["status"], "running", "step {at}: {run}");
+        // A stop in the landed check can come before it records any check.
+        if run["completion_check"]["checks"].is_array() {
+            assert!(failed(&run).is_empty(), "step {at}: {run}");
+        }
+        let swept = h
+            .events_of(tamma_workflows::machine::HELD_EVENT)
+            .iter()
+            .any(|e| e["outcome"] == "closed" && e["step"] == "mutation_run");
+        if swept {
+            if h.events_of("WORKFLOW.EXACT_STRING.MUTATED").is_empty() {
+                before_merge += 1;
+            } else {
+                landed += 1;
+            }
+        }
     }
-    // The check before merge and the completion check on the landed commit.
-    assert!(stopped >= 2, "only {stopped} sweep(s) were stopped");
+    assert!(
+        before_merge >= 1,
+        "the check before merge's sweep was never stopped"
+    );
+    assert!(landed >= 1, "the landed check's sweep was never stopped");
 }
 
 #[test]
