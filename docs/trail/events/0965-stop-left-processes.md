@@ -61,7 +61,8 @@ definition that breaks the order.
 
 Those waiting triggers live in memory, so a restart lost them, and the leftovers stayed until
 some later run in the same project left a process too. When Tamma starts it now runs the stop
-flow once for each project with a process an ended run left open.
+flow once for each project with a process an ended run left open. A first start has no definitions
+yet, so that stop stays owed and runs once when the host provides the flow.
 
 No definition ships in this repository (owner ruling). With none provided, a run that leaves
 processes stops nothing and `SHARED_FLOW.DEFINITION.UNAVAILABLE` says so; the records stay open.
@@ -89,5 +90,6 @@ Run liveness differs per engine (`workflows` statuses, `dev_runs` and `requireme
 ## Open
 - Windows records nothing yet: no start time or boot id (#969).
 - PTY terminals and MCP servers are owned by their own registries, not by a run.
-- `load-leftovers` from `machine.load.check` (#959), and `chat-request` (TAM-128).
+- `load-leftovers` from `machine.load.check` (#959), a person asking for the stop (#966b), and
+  `chat-request` (TAM-128).
 - The SaaS port, through the supervisor.

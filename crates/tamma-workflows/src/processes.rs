@@ -32,6 +32,7 @@
 //! command or a path.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1335,8 +1336,27 @@ impl Workflows {
     /// When Tamma starts: the stop flow starts once for each project with a process still
     /// recorded open by a run that ended. Such a process outlived the daemon that would have
     /// stopped it (a crash, or a follow-up of [`StopReruns`], which only memory holds), and no
-    /// later run may end in its project. The host provides the flows before this.
+    /// later run may end in its project. Without the flow nothing is stopped, an event says so,
+    /// and the stop happens once when the host provides it.
     pub(crate) fn stop_left_processes_at_start(&self) {
+        self.left_processes_due.store(true, Ordering::SeqCst);
+        if !self.stop_left_processes_when_provided() {
+            self.stop_left_processes_of_ended_runs();
+        }
+    }
+
+    /// The stop a start still owes, once the stop flow is there; `false` without that flow.
+    pub(crate) fn stop_left_processes_when_provided(&self) -> bool {
+        if self.shared_flows().flow(STOP_FLOW).is_none() {
+            return false;
+        }
+        if self.left_processes_due.swap(false, Ordering::SeqCst) {
+            self.stop_left_processes_of_ended_runs();
+        }
+        true
+    }
+
+    fn stop_left_processes_of_ended_runs(&self) {
         let projects: Result<Vec<String>> = self.read(|c| {
             let mut stmt = c.prepare(&format!(
                 "SELECT DISTINCT p.project_id FROM recorded_processes p

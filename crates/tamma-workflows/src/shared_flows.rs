@@ -882,8 +882,11 @@ impl Workflows {
 
     /// Makes `flows` the shared flow definitions starts use, in place of any before: the app
     /// ships none, so until the host provides them every start says the flow is unavailable.
+    /// Flows that come after [`Self::recover`] also start what it could not: the stop of what
+    /// ended runs left, once.
     pub fn set_shared_flows(&self, flows: Loaded) {
         *crate::service::lock(&self.shared_flows) = Arc::new(flows);
+        self.stop_left_processes_when_provided();
     }
 
     /// Records that the engine would have started `flow_id` and no definition of it is
