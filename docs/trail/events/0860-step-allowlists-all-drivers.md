@@ -71,6 +71,25 @@ now print each decision against the 100 ms target and assert only a 2 s regressi
   `append` in a closure) makes it a new site. A new or changed site gets a real event
   (`ACT.STATE.WRITTEN` for held-decision file appends, `DECISION.HELD.DENIED` for terminal
   denial rows), never a new gap (shepherd ruling).
+- An act's payload keeps only the fields its type lists (`act_events.rs`); any other field is
+  stored under `dropped`. A new field (here `file` on `ACT.STATE.WRITTEN`) has to be added to
+  that list, or a test matching on it sees no events.
+- `fs.write` is level 1, at or under `act_own`'s `COALESCE_MAX_LEVEL` (3), so its acts fold by
+  level whatever `fold` says: a mutant flipping `fold` for failures survives as equivalent.
+- `held_tool_call_bounded_recovery_never_blocks…` assumed a clear allow holds the writer lock;
+  since point (a) it does not. On a slow worker it recovered the journaled allow and failed on
+  timing alone. It now holds the writer with a refusal, which is committed before it is
+  answered.
+- Windows failed two note tests that Linux and macOS passed: the writer flips the trouble flag,
+  then stores its Orchestrator notes, and the tests counted notes right after seeing the flag.
+  Windows' scheduling lost that race. The product order is right (approvals stop before a
+  note's own write, which may be the one failing). The tests now wait for the note itself.
+  A test-fixture delay before each note reproduces the race on every OS: the old one-shot
+  count fails with it on macOS.
+- A `#[cfg(feature = ...)]` attribute belongs to the item right after it: inserting a new
+  function between an attribute and its function moves the gate. `cargo check -p <crate>`
+  without the feature catches it; clippy over the crate's tests does not, since the crate's
+  dev-dependency on itself turns the feature on.
 
 ## Keep doing
 

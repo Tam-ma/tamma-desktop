@@ -7959,9 +7959,21 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/held_record.rs",
       "function": "append",
+      "kind": "fs_write",
+      "site": "None => std::fs::OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/held_record.rs",
+      "function": "park",
       "kind": "fs_write",
       "site": "let mut f = std::fs::OpenOptions::new()"
     },
@@ -7972,6 +7984,16 @@
       "function": "probe",
       "kind": "durable_state",
       "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/held_record.rs",
+      "function": "record_terminal_denial",
+      "kind": "durable_state",
+      "site": ".execute(rusqlite::params!["
     },
     {
       "count": 1,

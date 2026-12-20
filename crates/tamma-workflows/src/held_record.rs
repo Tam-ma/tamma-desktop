@@ -128,6 +128,10 @@ struct Queue {
 #[derive(Debug)]
 pub(crate) struct HeldRecorder {
     journal_path: PathBuf,
+    /// The parked-record (dead-letter) file beside the journal.
+    parked_path: PathBuf,
+    journal_file: HeldFile,
+    parked_file: HeldFile,
     journal: Mutex<Journal>,
     queue: Mutex<Queue>,
     /// Wakes the writer (a new record) and [`Self::drain`] (a record written).
@@ -162,12 +166,24 @@ pub(crate) struct HeldRecorder {
     /// Test-only: Orchestrator notes fail.
     #[cfg(feature = "test-fixtures")]
     fail_notes: AtomicBool,
+    /// Test-only: a park's fsync fails (after its line was written).
+    #[cfg(any(test, feature = "test-fixtures"))]
+    fail_park_syncs: AtomicBool,
+    /// Test-only: how long each Orchestrator note waits before it is stored (milliseconds), so a
+    /// test cannot pass by reading notes before the writer has stored them.
+    #[cfg(feature = "test-fixtures")]
+    note_delay_ms: std::sync::atomic::AtomicU64,
 }
 
 impl HeldRecorder {
     pub(crate) fn new(dir: &Path) -> Self {
+        let journal_path = dir.join(JOURNAL_FILE);
+        let parked_path = dir.join(DEAD_LETTER_FILE);
         Self {
-            journal_path: dir.join(JOURNAL_FILE),
+            journal_file: HeldFile::new("journal", &journal_path),
+            parked_file: HeldFile::new("parked", &parked_path),
+            journal_path,
+            parked_path,
             journal: Mutex::new(Journal::default()),
             queue: Mutex::new(Queue::default()),
             wake: Condvar::new(),
@@ -190,6 +206,10 @@ impl HeldRecorder {
             fail_commits: AtomicBool::new(false),
             #[cfg(feature = "test-fixtures")]
             fail_notes: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-fixtures"))]
+            fail_park_syncs: AtomicBool::new(false),
+            #[cfg(feature = "test-fixtures")]
+            note_delay_ms: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -296,7 +316,7 @@ impl HeldRecorder {
             }
             Ok(())
         })();
-        record_held_file_written(&self.journal_path, line.len(), appended.is_ok());
+        record_held_file_written(&self.journal_file, line.len(), appended.is_ok());
         appended
     }
 
@@ -311,8 +331,7 @@ impl HeldRecorder {
 
     /// The decision keys of parked records.
     fn parked_keys(&self) -> HashSet<String> {
-        let path = self.journal_path.with_file_name(DEAD_LETTER_FILE);
-        let Ok(raw) = std::fs::read(&path) else {
+        let Ok(raw) = std::fs::read(&self.parked_path) else {
             return HashSet::new();
         };
         raw.split(|b| *b == b'\n')
@@ -322,19 +341,22 @@ impl HeldRecorder {
     }
 
     /// Moves `record` to the dead-letter file (fsynced). On success it is off the queue and
-    /// will never be written or queued again.
+    /// will never be written or queued again. A retry after a failed fsync may find its line
+    /// already in the file: it syncs it, never writes it twice.
     fn park(&self, record: &HeldRecord) -> std::io::Result<()> {
-        let path = self.journal_path.with_file_name(DEAD_LETTER_FILE);
         let line = line_of(record);
         let parked = (|| {
+            let already = self.parked_keys().contains(&record.decision_key);
             let mut f = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(&path)?;
-            f.write_all(&line)?;
-            f.sync_all()
+                .open(&self.parked_path)?;
+            if !already {
+                f.write_all(&line)?;
+            }
+            self.sync_parked(&f)
         })();
-        record_held_file_written(&path, line.len(), parked.is_ok());
+        record_held_file_written(&self.parked_file, line.len(), parked.is_ok());
         parked?;
         let mut q = lock(&self.queue);
         if q.records
@@ -346,6 +368,14 @@ impl HeldRecorder {
         drop(q);
         self.written(&record.decision_key);
         Ok(())
+    }
+
+    fn sync_parked(&self, f: &std::fs::File) -> std::io::Result<()> {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        if self.fail_park_syncs.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("injected parked-file fsync failure"));
+        }
+        f.sync_all()
     }
 
     /// The rules' time for an allowed call whose record is still queued.
@@ -442,6 +472,15 @@ impl HeldRecorder {
     #[cfg(feature = "test-fixtures")]
     pub(crate) fn set_fail_commits_for_tests(&self, fail: bool) {
         self.fail_commits.store(fail, Ordering::Release);
+    }
+
+    /// Test-only: every Orchestrator note waits `delay` before it is stored.
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn set_note_delay_for_tests(&self, delay: Duration) {
+        self.note_delay_ms.store(
+            u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
     }
 
     #[cfg(feature = "test-fixtures")]
@@ -747,6 +786,7 @@ pub(crate) fn record_terminal_denial(
     reason: &str,
     decision_ms: u64,
     now: &str,
+    workflow: Option<&crate::engine::WorkflowRow>,
 ) -> Result<()> {
     let changed = tx
         .prepare_cached(
@@ -779,31 +819,61 @@ pub(crate) fn record_terminal_denial(
                 "decisionMs": decision_ms,
             }),
         )
+        .tag("projectId", workflow.map_or("", |w| w.project_id.as_str()))
+        .tag(
+            "workflowId",
+            workflow.map_or("", |w| w.workflow_id.as_str()),
+        )
         .emit(tx)?;
     }
     Ok(())
 }
 
-/// [`tamma_core::act_events::STATE_WRITTEN`] for one append to a held-decision file (the
-/// journal, or the parked-record file): which file, how many bytes, and whether they were
-/// kept. An append is all or nothing: a failed one is cut back. Successful appends of one
-/// file fold into a count; a failure is never folded into a success.
-fn record_held_file_written(path: &Path, bytes: usize, ok: bool) {
-    let shown = tamma_core::act_events::shown_path(&path.to_string_lossy(), None);
+/// One held-decision file as its `ACT.STATE.WRITTEN` shows it, worked out once when the
+/// recorder is made (never under the journal's lock on an allow).
+#[derive(Debug)]
+struct HeldFile {
+    /// `journal` or `parked`.
+    file: &'static str,
+    /// The path as an act event shows it.
+    shown: String,
+    /// The rate limit's keys, per status: a failure never folds into a success.
+    key_ok: String,
+    key_failed: String,
+}
+
+impl HeldFile {
+    fn new(file: &'static str, path: &Path) -> Self {
+        let raw = path.to_string_lossy();
+        Self {
+            file,
+            shown: tamma_core::act_events::shown_path(&raw, None),
+            key_ok: format!("{raw}\0ok"),
+            key_failed: format!("{raw}\0failed"),
+        }
+    }
+}
+
+/// [`tamma_core::act_events::STATE_WRITTEN`] for one append to a held-decision file: which
+/// file, how many bytes, and whether the append succeeded. Appends of one file and status fold
+/// into a count (a park the disk keeps refusing is retried every 250 ms); a failure never folds
+/// into a success.
+fn record_held_file_written(file: &HeldFile, bytes: usize, ok: bool) {
     let mut body = serde_json::Map::new();
-    body.insert("path".into(), json!(shown));
+    body.insert("file".into(), json!(file.file));
+    body.insert("path".into(), json!(file.shown));
     body.insert("bytes".into(), json!(bytes));
     body.insert("status".into(), json!(if ok { "ok" } else { "failed" }));
     tamma_core::act_own::record(tamma_core::act_own::OwnAct {
         event_type: tamma_core::act_events::STATE_WRITTEN,
         action_id: "fs.write",
-        key: format!(
-            "{}\0{}",
-            path.to_string_lossy(),
-            if ok { "ok" } else { "failed" }
-        ),
+        key: if ok {
+            file.key_ok.clone()
+        } else {
+            file.key_failed.clone()
+        },
         body,
-        fold: ok,
+        fold: true,
     });
 }
 
@@ -848,6 +918,13 @@ fn note(store: &Arc<WorkflowStore>, workflow_id: &str, kind: &str, text: &str) -
     if store.held.injected_note_failure() {
         tracing::warn!(kind, "a held-decision note could not be stored (injected)");
         return false;
+    }
+    #[cfg(feature = "test-fixtures")]
+    {
+        let ms = store.held.note_delay_ms.load(Ordering::Acquire);
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
     }
     let now = tamma_core::now_rfc3339();
     let stored = store.tx_commit_or_rollback_no_flush(|tx| {
@@ -957,76 +1034,129 @@ mod tests {
         assert_eq!(rec.pending("torn"), None);
     }
 
-    /// A record whose journal line is a size no other test's is: the act sink is process-wide,
-    /// and a path outside the home folder shows only as redacted.
-    fn padded(key: &str, pad: usize) -> HeldRecord {
-        HeldRecord {
-            payload: serde_json::json!({"pad": "x".repeat(pad)}),
-            ..record(key)
-        }
+    /// The `ACT.STATE.WRITTEN` events for one held-decision file (`journal` or `parked`) of
+    /// the recorder at `shown`, as (status, coalesced count or 1, has `coalesced`).
+    fn held_file_acts(
+        seen: &std::sync::Mutex<Vec<tamma_core::act_own::OwnEvent>>,
+        file: &str,
+        shown: &str,
+    ) -> Vec<(String, u64, bool)> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e.event_type == tamma_core::act_events::STATE_WRITTEN
+                    && e.payload["file"] == file
+                    && e.payload["path"] == shown
+            })
+            .map(|e| {
+                (
+                    e.payload["status"].as_str().unwrap().to_owned(),
+                    e.payload["coalesced"].as_u64().unwrap_or(1),
+                    e.payload.get("coalesced").is_some(),
+                )
+            })
+            .collect()
     }
 
+    fn total(acts: &[(String, u64, bool)], status: &str) -> u64 {
+        acts.iter().filter(|a| a.0 == status).map(|a| a.1).sum()
+    }
+
+    /// Journal appends are Tamma's own acts: kept ones fold into a count, and a failure is its
+    /// own event, never folded into the kept ones.
     #[test]
-    fn journal_appends_and_parks_are_recorded_as_tammas_own_acts() {
-        use tamma_core::act_events as act;
+    fn journal_appends_are_recorded_and_a_failure_is_never_folded_into_kept_ones() {
         let _lock = tamma_core::act_own::test_lock();
         let (sink, seen) = tamma_core::act_own::collect();
-        let by_status = |bytes: usize| {
-            let (mut ok, mut failed) = (0u64, 0u64);
-            for e in seen.lock().unwrap().iter().filter(|e| {
-                e.event_type == act::STATE_WRITTEN && e.payload["bytes"] == bytes as u64
-            }) {
-                let n = e.payload["coalesced"].as_u64().unwrap_or(1);
-                match e.payload["status"].as_str() {
-                    Some("ok") => ok += n,
-                    Some("failed") => failed += n,
-                    other => panic!("status {other:?}: {}", e.payload),
-                }
-            }
-            (ok, failed)
-        };
-
-        // A journal append that is kept, then one that cannot be (the journal is a folder).
         let dir = tempfile::tempdir().unwrap();
         let rec = HeldRecorder::new(dir.path());
-        let kept = padded("kept", 6101);
-        rec.append(&mut lock(&rec.journal), &kept).unwrap();
-        let broken = tempfile::tempdir().unwrap();
-        std::fs::create_dir(broken.path().join(JOURNAL_FILE)).unwrap();
-        let unwritable = HeldRecorder::new(broken.path());
-        let lost = padded("lost", 6203);
-        assert!(unwritable
-            .append(&mut lock(&unwritable.journal), &lost)
+        for i in 0..11 {
+            rec.append(&mut lock(&rec.journal), &record(&format!("kept-{i}")))
+                .unwrap();
+        }
+        rec.tear_appends.store(true, Ordering::Release);
+        assert!(rec
+            .append(&mut lock(&rec.journal), &record("lost"))
             .is_err());
-
-        // A record parked, then one whose park fails (the parked file is a folder).
-        let parked = padded("parked", 6307);
-        rec.park(&parked).unwrap();
-        std::fs::create_dir(broken.path().join(DEAD_LETTER_FILE)).unwrap();
-        let unparked = padded("unparked", 6409);
-        assert!(unwritable.park(&unparked).is_err());
-
         assert!(tamma_core::act_own::flush());
         drop(sink);
-        assert_eq!(by_status(line_of(&kept).len()), (1, 0));
-        assert_eq!(by_status(line_of(&lost).len()), (0, 1));
-        assert_eq!(by_status(line_of(&parked).len()), (1, 0));
-        assert_eq!(by_status(line_of(&unparked).len()), (0, 1));
+
+        let acts = held_file_acts(&seen, "journal", &rec.journal_file.shown);
+        assert_eq!(total(&acts, "ok"), 11, "{acts:?}");
+        let failed: Vec<_> = acts.iter().filter(|a| a.0 == "failed").collect();
+        assert_eq!(failed.len(), 1, "{acts:?}");
+        assert!(
+            !failed[0].2,
+            "a lone failure is not a folded count: {acts:?}"
+        );
         let events = seen.lock().unwrap().clone();
         let one = events
             .iter()
-            .find(|e| {
-                e.event_type == act::STATE_WRITTEN
-                    && e.payload["bytes"] == line_of(&kept).len() as u64
-            })
+            .find(|e| e.payload["file"] == "journal" && e.payload["status"] == "ok")
             .unwrap();
-        let p = act::full(act::STATE_WRITTEN, &one.payload);
+        let p = tamma_core::act_events::full(tamma_core::act_events::STATE_WRITTEN, &one.payload);
         assert_eq!(p["actionId"], "fs.write");
         assert_eq!(p["actor"], "tamma");
         assert_eq!(
             p["path"],
-            act::shown_path(&dir.path().join(JOURNAL_FILE).to_string_lossy(), None)
+            tamma_core::act_events::shown_path(
+                &dir.path().join(JOURNAL_FILE).to_string_lossy(),
+                None
+            )
         );
+        assert_eq!(p["bytes"], line_of(&record("kept-0")).len() as u64);
+    }
+
+    /// A park the disk keeps refusing (the writer retries it every 250 ms) folds its failures:
+    /// at most a burst of events, then counts.
+    #[test]
+    fn repeated_failed_parks_fold_into_a_count() {
+        let _lock = tamma_core::act_own::test_lock();
+        let (sink, seen) = tamma_core::act_own::collect();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(DEAD_LETTER_FILE)).unwrap();
+        let rec = HeldRecorder::new(dir.path());
+        for _ in 0..12 {
+            assert!(rec.park(&record("stuck")).is_err());
+        }
+        assert!(tamma_core::act_own::flush());
+        drop(sink);
+
+        let acts = held_file_acts(&seen, "parked", &rec.parked_file.shown);
+        assert_eq!(total(&acts, "failed"), 12, "{acts:?}");
+        assert_eq!(total(&acts, "ok"), 0, "{acts:?}");
+        assert!(
+            acts.len() <= tamma_core::act_own::BURST as usize + 1,
+            "{} events for 12 failures: {acts:?}",
+            acts.len()
+        );
+    }
+
+    /// A park whose fsync fails may still have left its line on disk: the retry syncs it
+    /// without writing it twice.
+    #[test]
+    fn a_park_retried_after_a_failed_fsync_writes_its_line_once() {
+        let _lock = tamma_core::act_own::test_lock();
+        let (sink, seen) = tamma_core::act_own::collect();
+        let dir = tempfile::tempdir().unwrap();
+        let rec = HeldRecorder::new(dir.path());
+        rec.fail_park_syncs.store(true, Ordering::Release);
+        assert!(rec.park(&record("synced-late")).is_err());
+        rec.fail_park_syncs.store(false, Ordering::Release);
+        rec.park(&record("synced-late")).unwrap();
+        assert!(tamma_core::act_own::flush());
+        drop(sink);
+
+        let raw = std::fs::read(dir.path().join(DEAD_LETTER_FILE)).unwrap();
+        assert_eq!(
+            raw,
+            line_of(&record("synced-late")),
+            "one line, written once"
+        );
+        let acts = held_file_acts(&seen, "parked", &rec.parked_file.shown);
+        assert_eq!(total(&acts, "failed"), 1, "{acts:?}");
+        assert_eq!(total(&acts, "ok"), 1, "{acts:?}");
     }
 
     #[test]

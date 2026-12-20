@@ -686,8 +686,8 @@ fn held_tool_call_storage_error_stops_automatic_approvals_until_a_write_succeeds
         ),
         other => panic!("no inbox to ask in must refuse: {other:?}"),
     }
-    wf.flush();
-    assert_eq!(notes("approvals.storage_failed"), 1, "told once");
+    // Told once (the writer stores the note after it flips the flag: wait for the note).
+    notes_once_stored(&h, &wf, "approvals.storage_failed", &row.workflow_id, 1);
 
     // Another run, whose own record never failed, is told too when its call is asked instead.
     let other = start_running_workflow(&h, &wf);
@@ -743,8 +743,7 @@ fn held_tool_call_storage_error_stops_automatic_approvals_until_a_write_succeeds
         .authorize_held_tool_call(Some(&row), &read_under_dial("after-recovery"), || false)
         .unwrap();
     assert!(matches!(res, HeldToolDecision::Allow { .. }), "{res:?}");
-    wf.flush();
-    assert_eq!(notes("approvals.storage_recovered"), 1);
+    notes_once_stored(&h, &wf, "approvals.storage_recovered", &row.workflow_id, 1);
     assert_eq!(notes("approvals.storage_failed"), 1);
     let kept: Vec<_> = h
         .events_of(DECISION_MADE_EVENT)
@@ -1989,16 +1988,19 @@ fn held_tool_call_bounded_recovery_never_blocks_on_writer_lock_or_turns_provisio
             _violation: &tamma_providers::tool_allowlist::AllowlistViolation,
             gate: &tamma_providers::driver::ApprovalGate,
         ) -> (tamma_providers::driver::ApprovalDecision, bool) {
-            // Claim WORKER_WON so the caller enters the bounded recovery path, then trigger a
-            // 1,250 ms writer-held transaction committing ONLY a non-terminal state (provisional).
+            // Claim WORKER_WON so the caller enters the bounded recovery path, then hold the
+            // writer for 1,250 ms with a decision that is not committed yet. A clear allow takes
+            // no writer lock (it is answered at once and journaled, so a late worker's allow is
+            // recovered from the journal: final, not provisional); a refusal is committed
+            // durably before it is answered, so it is what holds the writer here.
             assert!(gate.try_claim_worker());
             let started = Instant::now();
             let call = HeldToolCall {
                 step: "plan",
                 tool_call: "Read",
-                action_key: "fs.read",
-                level: Some(0),
-                hard_refusal: None,
+                action_key: "fs.read.secrets",
+                level: Some(101),
+                hard_refusal: Some("Refused: secret file"),
                 role_denied: None,
                 title: "Read file?",
                 card: None,
@@ -2376,6 +2378,33 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// The Orchestrator notes of `kind` on run `workflow_id`, once there are `n`: the writer stores
+/// a note after it flips the trouble flag (and a slow store makes that late), so a test waits for
+/// the note itself, then checks that no extra one follows.
+fn notes_once_stored(
+    h: &Harness,
+    wf: &tamma_workflows::service::Workflows,
+    kind: &str,
+    workflow_id: &str,
+    n: usize,
+) -> Vec<Value> {
+    let of = || -> Vec<Value> {
+        h.events_of("ORC.MESSAGE.APPENDED")
+            .into_iter()
+            .filter(|e| e["kind"] == kind && e["workflowId"] == workflow_id)
+            .collect()
+    };
+    wait_until(&format!("{n} {kind} note(s)"), || {
+        wf.flush();
+        of().len() >= n
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    wf.flush();
+    let found = of();
+    assert_eq!(found.len(), n, "{kind}: {found:?}");
+    found
+}
+
 fn hard_refusal(key: &str) -> HeldToolCall<'_> {
     HeldToolCall {
         hard_refusal: Some("Refused: secret file"),
@@ -2490,6 +2519,28 @@ fn every_held_denial_is_written_before_it_is_answered() {
         assert!(events[0]["decisionMs"].is_u64(), "{key}");
     }
     assert!(of("decided").is_empty(), "{denied:?}");
+    // The run is known on these paths: the events carry its tags.
+    for key in ["cancelled", "inactive"] {
+        assert_eq!(
+            held_denied_tags(&h, key),
+            [
+                ("projectId".to_owned(), row.project_id.clone()),
+                ("workflowId".to_owned(), row.workflow_id.clone()),
+            ],
+            "{key}"
+        );
+    }
+}
+
+/// The tags of the one `DECISION.HELD.DENIED` for `key`.
+fn held_denied_tags(h: &Harness, key: &str) -> Vec<(String, String)> {
+    let events = h.events.lock().unwrap();
+    let found: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_type == "DECISION.HELD.DENIED" && e.payload["decisionKey"] == key)
+        .collect();
+    assert_eq!(found.len(), 1, "{key}: {found:?}");
+    found[0].tags.clone()
 }
 
 /// An ask that times out while it waits for the person leaves an `expired` row, never an open
@@ -2533,6 +2584,26 @@ fn an_ask_that_times_out_is_written_expired() {
         "{res:?}"
     );
     assert!(denied_row(&wf, "ask-timeout").contains("timed out"));
+    // The open `escalated` row was updated to `expired`, and that change is recorded.
+    wf.flush();
+    let denied: Vec<Value> = h
+        .events_of("DECISION.HELD.DENIED")
+        .into_iter()
+        .filter(|e| e["decisionKey"] == "ask-timeout")
+        .collect();
+    assert_eq!(denied.len(), 1, "{denied:?}");
+    assert_eq!(denied[0]["state"], "expired");
+    assert_eq!(
+        denied[0]["reason"].as_str().unwrap(),
+        denied_row(&wf, "ask-timeout")
+    );
+    assert_eq!(
+        held_denied_tags(&h, "ask-timeout"),
+        [
+            ("projectId".to_owned(), row.project_id.clone()),
+            ("workflowId".to_owned(), row.workflow_id.clone()),
+        ]
+    );
 }
 
 /// A refusal, an expiry, an ask or a person's answer whose commit fails is never answered as
@@ -2706,6 +2777,8 @@ fn a_record_that_cannot_be_written_is_parked_and_only_a_probe_ends_the_trouble()
     wf.governance_dial_set(json!({"value": 75}), "local:test")
         .unwrap();
     let row = start_running_workflow(&h, &wf);
+    // Notes are stored after the trouble flag flips; a slow store makes them late.
+    wf.delay_held_notes_for_tests(std::time::Duration::from_millis(300));
     wf.set_held_record_attempts_for_tests(3);
     wf.fail_held_records_for_tests(true);
     let res = wf
@@ -2723,13 +2796,7 @@ fn a_record_that_cannot_be_written_is_parked_and_only_a_probe_ends_the_trouble()
     wait_until("a probe to end the trouble", || {
         !wf.held_storage_trouble_for_tests()
     });
-    wf.flush();
-    let parked: Vec<_> = h
-        .events_of("ORC.MESSAGE.APPENDED")
-        .into_iter()
-        .filter(|e| e["kind"] == "approvals.record_parked")
-        .collect();
-    assert_eq!(parked.len(), 1, "{parked:?}");
+    let parked = notes_once_stored(&h, &wf, "approvals.record_parked", &row.workflow_id, 1);
     assert!(
         parked[0]["text"]
             .as_str()
@@ -2761,42 +2828,31 @@ fn the_recovered_note_is_kept_until_it_is_stored() {
     wf.governance_dial_set(json!({"value": 75}), "local:test")
         .unwrap();
     let row = start_running_workflow(&h, &wf);
-    let notes = |kind: &str| {
-        h.events_of("ORC.MESSAGE.APPENDED")
-            .into_iter()
-            .filter(|e| e["kind"] == kind && e["workflowId"] == row.workflow_id.as_str())
-            .count()
-    };
+    // Notes are stored after the trouble flag flips; a slow store makes them late.
+    wf.delay_held_notes_for_tests(std::time::Duration::from_millis(300));
+    let id = row.workflow_id.as_str();
     wf.fail_held_records_for_tests(true);
     let _ = wf
         .authorize_held_tool_call(Some(&row), &read_under_dial("first"), || false)
         .unwrap();
     wait_until("the trouble", || wf.held_storage_trouble_for_tests());
-    wf.flush();
-    assert_eq!(notes("approvals.storage_failed"), 1);
+    notes_once_stored(&h, &wf, "approvals.storage_failed", id, 1);
 
     wf.fail_held_notes_for_tests(true);
     wf.fail_held_records_for_tests(false);
     wait_until("the trouble to end", || {
         !wf.held_storage_trouble_for_tests()
     });
-    wf.flush();
-    assert_eq!(
-        notes("approvals.storage_recovered"),
-        0,
-        "its note could not be stored"
-    );
+    // Its note could not be stored: none, however long one waits.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    notes_once_stored(&h, &wf, "approvals.storage_recovered", id, 0);
 
     wf.fail_held_notes_for_tests(false);
     let _ = wf
         .authorize_held_tool_call(Some(&row), &read_under_dial("second"), || false)
         .unwrap();
-    wf.flush();
-    assert_eq!(
-        notes("approvals.storage_recovered"),
-        1,
-        "stored at the next write"
-    );
+    // Stored at the next write.
+    notes_once_stored(&h, &wf, "approvals.storage_recovered", id, 1);
 }
 
 /// A bounded read that runs out of time interrupts only its own connection: a live-dial read

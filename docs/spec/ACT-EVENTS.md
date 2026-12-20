@@ -341,20 +341,46 @@ item the gates keep (its run came back, an agent started) isn't acted on and rec
 
 ### `ACT.STATE.WRITTEN`
 
-One per write of one of Tamma's own state files, written in full and all or nothing
-(`crates/tamma-providers/src/persist.rs`, `write_bytes_atomic`: the provider hub's
-`providers/state.json` after every change, and the copy kept before an upgrade moves its role
-rankings). An append to a held-decision file is one too (`crates/tamma-workflows/src/held_record.rs`:
-a line of `held-decisions.journal`, and a parked record's line of `held-decisions.parked`,
-fsynced). A failed journal append is cut back to the length the journal had before it; `status` is `failed` for either file when the line was not kept. Tamma's own act, outside any turn: `workflowId`, `turnId` and `toolCallId` are
-`null`, and it carries no tag. The hub saves after every change, so the site marks the act as
-foldable: a burst of saves of one file is one event per window with `coalesced: n`.
+One per write of one of Tamma's own state files. Two kinds of write record it:
+
+- **A whole file, all or nothing** (`crates/tamma-providers/src/persist.rs`,
+  `write_bytes_atomic`): the provider hub's `providers/state.json` after every change, and the
+  copy kept before an upgrade moves its role rankings. The file is written to a temporary file,
+  fsynced, and renamed over the old one.
+- **One line appended to a held-decision file** (`crates/tamma-workflows/src/held_record.rs`):
+  an allowed held call's line in `held-decisions.journal`, and a parked record's line in
+  `held-decisions.parked`. A journal append is **not fsynced**: the answer never waits for the
+  disk, so a machine crash or power loss can lose the line (a killed process cannot). A failed
+  journal append is cut back to the length the journal had before it. A parked line is fsynced;
+  when the fsync fails the line may still be in the file, and the retry syncs it without writing
+  it again.
+
+Not recorded, by design: the journal's truncation once all its records are in the store
+(`written`) and its rewrite at start (`rewrite_journal`). Neither adds a decision: one drops
+lines whose records the store already holds (each with its `DECISION.AUDIT.MADE`), and the
+other writes back the same whole lines, dropping only unreadable ones (logged at WARN with
+their count).
+
+Tamma's own act, outside any turn: `workflowId`, `turnId` and `toolCallId` are `null`, and it
+carries no tag. Writes of one file with one status are foldable: a burst is one event per window
+with `coalesced: n` (the hub saves after every change, and a park the disk keeps refusing is
+retried every 250 ms). A failure never folds into a success.
 
 | field | meaning |
 |---|---|
+| `file` | Held-decision appends only: `journal` or `parked` |
 | `path` | The file, as an act event shows a path (`shown_path`: the home folder as `~`, other absolute paths redacted) |
 | `bytes` | How many bytes were to be written |
-| `status` | `ok` (the file now holds them), or `failed` (it was left as it was; the temporary file is removed, and when it cannot be, the write's error says so) |
+| `status` | `ok` or `failed`; see below |
+
+`status` by kind of write:
+
+- **Whole file:** `ok` means the file now holds the bytes. `failed` means it was left as it
+  was; the temporary file is removed, and when it cannot be, the write's error says so.
+- **Journal append:** `ok` means the line was written, though not fsynced. `failed` means it
+  was not kept: the journal was cut back.
+- **Parked line:** `ok` means it is written and fsynced. `failed` means the open, write or
+  fsync failed; after a failed fsync the line may still be in the file.
 
 Gate fields: `actionId` `fs.write`, `level` its level in the shipped matrix, `decision` `auto`,
 `decidedBy` and `actor` `tamma` (stored small, as on Tamma's other own acts), and `coalesced` on
@@ -436,7 +462,8 @@ row, and records nothing. A rules refusal and a person's answer have their
 | `reason` | The denial's fixed text, as the call was answered. |
 | `decisionMs` | Time from gate entry to the denial. |
 
-No tags: some of these denials come from the step's approval handler, which has only the key.
+Tags: `projectId` and `workflowId` when the call's run is known; a held call outside a run has
+neither.
 
 ## Tamma's own acts
 

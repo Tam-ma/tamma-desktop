@@ -351,6 +351,23 @@ fn held_audit_payloads(w: &super::triage_run::World) -> Vec<Value> {
     .collect()
 }
 
+/// The `DECISION.HELD.DENIED` payload recorded for one gate's decision key.
+pub(super) fn held_denied_payload(w: &super::triage_run::World, decision_key: &str) -> Value {
+    w.wf.flush();
+    let conn = rusqlite::Connection::open(&w.workflows_db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT payload FROM outbox WHERE event_type = 'DECISION.HELD.DENIED' ORDER BY id")
+        .unwrap();
+    let found: Vec<Value> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|raw| serde_json::from_str::<Value>(&raw.unwrap()).unwrap())
+        .filter(|p| p["decisionKey"] == decision_key)
+        .collect();
+    assert_eq!(found.len(), 1, "{decision_key}: {found:?}");
+    found[0].clone()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_write_without_worktree_never_allows_original_checkout_and_enforces_role_denied() {
     use tamma_providers::driver::{ApprovalGate, ApprovalHandler};
@@ -1560,6 +1577,12 @@ async fn held_early_denials_are_written_before_they_are_answered() {
         written(&gate),
         tamma_providers::turns::WORKFLOW_SLEEP_REFUSAL
     );
+    let event = held_denied_payload(&w, gate.decision_key());
+    assert_eq!(event["state"], "refuse");
+    assert_eq!(
+        event["reason"],
+        tamma_providers::turns::WORKFLOW_SLEEP_REFUSAL
+    );
 
     // A cancelled step: expired, and written.
     let (req, violation) = call("Bash");
@@ -1569,4 +1592,7 @@ async fn held_early_denials_are_written_before_they_are_answered() {
     let (decision, _) = handler(cancel).decide_outside_allowlist(&req, &violation, &gate);
     assert!(!decision.is_allow(), "{decision:?}");
     assert_eq!(written(&gate), "the step was cancelled");
+    let event = held_denied_payload(&w, gate.decision_key());
+    assert_eq!(event["state"], "expired");
+    assert_eq!(event["reason"], "the step was cancelled");
 }

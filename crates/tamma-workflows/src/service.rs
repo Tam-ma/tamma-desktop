@@ -1035,6 +1035,13 @@ impl Workflows {
         self.store.held.set_fail_commits_for_tests(fail);
     }
 
+    /// Test-only: every held-decision note to the Orchestrator waits `delay` before it is
+    /// stored, as a slow store would make it.
+    #[cfg(feature = "test-fixtures")]
+    pub fn delay_held_notes_for_tests(&self, delay: Duration) {
+        self.store.held.set_note_delay_for_tests(delay);
+    }
+
     /// Test-only: makes the held recorder's Orchestrator notes fail.
     #[cfg(feature = "test-fixtures")]
     pub fn fail_held_notes_for_tests(&self, fail: bool) {

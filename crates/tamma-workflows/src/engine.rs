@@ -7722,18 +7722,18 @@ impl Workflows {
             .map(str::to_owned)
             .unwrap_or_else(new_id);
         // Every denial is written (a terminal `refuse` or `expired` row) before it is answered.
-        let deny = |denial: HeldDenial, reason: String, decision_ms: u64| {
-            self.record_held_denial(&decision_key_owned, denial, &reason, decision_ms);
+        let deny = |denial: HeldDenial, reason: &'static str, decision_ms: u64| {
+            self.record_held_denial(&decision_key_owned, denial, reason, decision_ms, workflow);
             HeldToolDecision::Deny {
                 decider: "rules",
-                reason,
+                reason: reason.to_owned(),
                 decision_ms,
             }
         };
         if cancelled() {
             return Ok(deny(
                 HeldDenial::Expired,
-                "the step was cancelled".to_owned(),
+                "the step was cancelled",
                 elapsed_ms(),
             ));
         }
@@ -7959,7 +7959,7 @@ impl Workflows {
                     if cancelled() || !try_claim_commit() {
                         return Ok(deny(
                             HeldDenial::Expired,
-                            "approval timed out or step cancelled".to_owned(),
+                            "approval timed out or step cancelled",
                             decision_ms,
                         ));
                     }
@@ -8025,6 +8025,7 @@ impl Workflows {
                         reason,
                         decision_ms,
                         &now,
+                        workflow,
                     )?;
                     return Ok(TxOutcome::Commit(RulesStep::Denied(reason.to_owned())));
                 };
@@ -8208,7 +8209,7 @@ impl Workflows {
             Ok(TxOutcome::Rollback(())) => {
                 return Ok(deny(
                     HeldDenial::Expired,
-                    "approval timed out or step cancelled".to_owned(),
+                    "approval timed out or step cancelled",
                     decision_ms,
                 ));
             }
@@ -8370,17 +8371,17 @@ impl Workflows {
                 }
                 Terminal::TimedOut => {
                     // The open `escalated` row becomes `expired` before the answer.
-                    let reason =
-                        "the step was cancelled or timed out while waiting for approval".to_owned();
+                    let reason = "the step was cancelled or timed out while waiting for approval";
                     self.record_held_denial(
                         &decision_key_owned,
                         HeldDenial::Expired,
-                        &reason,
+                        reason,
                         decision_ms,
+                        workflow,
                     );
                     return Ok(HeldToolDecision::Deny {
                         decider: "user",
-                        reason,
+                        reason: reason.to_owned(),
                         decision_ms,
                     });
                 }
@@ -8404,13 +8405,15 @@ impl Workflows {
     /// Writes the terminal row of a held call denied before (or without) a rules decision,
     /// before it is answered: an open (`escalated`) row becomes terminal, a decided one is kept.
     /// A failed write is logged and stops automatic approvals (`held_record`); the call is
-    /// denied all the same.
+    /// denied all the same. `reason` is a fixed text, so no tool argument reaches the row or its
+    /// `DECISION.HELD.DENIED`; `workflow`, when known, tags that event.
     pub fn record_held_denial(
         &self,
         decision_key: &str,
         denial: HeldDenial,
-        reason: &str,
+        reason: &'static str,
         decision_ms: u64,
+        workflow: Option<&WorkflowRow>,
     ) {
         use crate::service::TxOutcome;
         let state = match denial {
@@ -8428,6 +8431,7 @@ impl Workflows {
                     reason,
                     decision_ms,
                     &now,
+                    workflow,
                 )?;
                 Ok(TxOutcome::<(), ()>::Commit(()))
             })

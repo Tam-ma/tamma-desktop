@@ -1099,13 +1099,28 @@ async fn a_pending_handshake_denial_on_a_held_call_is_written_before_it_is_answe
         }
         other => panic!("the handshake denial was not written: {other:?}"),
     }
+    let event = super::full_cycle_tools::held_denied_payload(&run.w, gate.decision_key());
+    assert_eq!(event["state"], "refuse");
+    assert!(
+        event["reason"]
+            .as_str()
+            .unwrap()
+            .contains("run `pwd` first"),
+        "{event}"
+    );
 
-    // The store closed: still denied, and the missing row is a WARN.
+    // The store closed: still the handshake's denial (its branch, not the rules'), and the
+    // missing row is a WARN.
     let gate = ApprovalGate::new();
     let ((decision, _), logs) = warn_logs(|| {
         handler(std::sync::Weak::new()).decide_outside_allowlist(&request, &violation, &gate)
     });
     assert!(!decision.is_allow(), "{decision:?}");
+    assert!(
+        format!("{decision:?}").contains("run `pwd` first"),
+        "the handshake branch answered: {decision:?}"
+    );
+    assert!(logs.contains("sandbox handshake"), "{logs}");
     assert!(
         logs.contains("no decision row written") && logs.contains(gate.decision_key()),
         "{logs}"

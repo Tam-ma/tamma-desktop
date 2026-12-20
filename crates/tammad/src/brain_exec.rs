@@ -2466,13 +2466,14 @@ impl tamma_providers::driver::ApprovalHandler for BrainStepApprovals {
                         reason,
                         u64::try_from(gate_ctx.started_at.elapsed().as_millis())
                             .unwrap_or(u64::MAX),
+                        self.workflow.as_ref(),
                     );
                 } else {
                     tracing::warn!(
                         tool = %violation.tool_name,
                         decision_key = gate.decision_key(),
-                        "held tool call denied with no decision row written: the workflow store \
-                         is closed"
+                        "held tool call denied by the sandbox handshake with no decision row \
+                         written: the workflow store is closed"
                     );
                 }
                 return (ApprovalDecision::deny(reason), false);
@@ -2675,6 +2676,7 @@ fn decide_outside_allowlist_call(
             HeldDenial::Refused,
             reason,
             elapsed_ms(),
+            workflow,
         );
         return ApprovalDecision::deny(reason);
     }
@@ -2685,6 +2687,7 @@ fn decide_outside_allowlist_call(
             HeldDenial::Expired,
             reason,
             elapsed_ms(),
+            workflow,
         );
         return ApprovalDecision::deny(reason);
     }

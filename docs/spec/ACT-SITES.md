@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 510 | 443 |
+| fs_write | 511 | 442 |
 | network | 122 | 122 |
-| durable_state | 698 | 286 |
-| **all** | **1333** | **851** |
+| durable_state | 699 | 286 |
+| **all** | **1335** | **850** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -171,13 +171,13 @@ acts **Tamma itself** performs outside a turn.
 | `projections.rs` | `save_cached`: 1 fs_write | none |
 | `search.rs` | `delete_search_for_segment`: 2 durable_state; `index_record`: 4 durable_state | none |
 
-## Held-call records: an automatic allow's record journaled before the answer, written after it
+## Held-call records: an automatic allow's record journaled before the answer, written after it; parked records; terminal denial rows
 
-`crates/tamma-workflows/src/held_record.rs`. **Event after:** DECISION.AUDIT.MADE (and DECISION.TARGET.MISSED over the 100 ms target) when the writer commits the record; the journal file and writer thread are internal record keeping, not an agent act.
+`crates/tamma-workflows/src/held_record.rs`. **Event after:** DECISION.AUDIT.MADE (and DECISION.TARGET.MISSED over the 100 ms target) when the writer commits the record; ACT.STATE.WRITTEN (`file`: `journal` or `parked`) for each append to the journal or the parked-record file; DECISION.HELD.DENIED with each terminal denial row. Gaps, by design: the journal's truncation once its records are written (`written`) and its rewrite at start (`rewrite_journal`) only drop records the store already holds or rewrite the same records, and the writer's `probe` row and the rows written with a DECISION.AUDIT.MADE (`upsert_held_tool_decision`) carry no decision of their own (see ACT-EVENTS.md).
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `held_record.rs` | `append`: 1 fs_write; `probe`: 1 durable_state; `rewrite_journal`: 2 fs_write; `upsert_held_tool_decision`: 1 durable_state; `written`: 1 fs_write | none [DECISION.TARGET.MISSED] |
+| `held_record.rs` | `append`: 1 fs_write; `park`: 1 fs_write; `probe`: 1 durable_state; `record_terminal_denial`: 1 durable_state; `rewrite_journal`: 2 fs_write; `upsert_held_tool_decision`: 1 durable_state; `written`: 1 fs_write | (event via helper) [DECISION.HELD.DENIED, DECISION.TARGET.MISSED] |
 
 ## Workflow read models written with their events
 
