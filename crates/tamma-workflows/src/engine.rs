@@ -3584,6 +3584,8 @@ impl Workflows {
         // removal until the driver exits.
         self.wait_for_drivers_to_exit(&p.workflow_id, std::time::Duration::from_secs(2));
         self.cancel_cleanup(&p.workflow_id);
+        // The run's own guards have ended what they hold by now; what is still open is left.
+        self.stop_left_processes(&p.workflow_id);
         if let Some(err) = cloud_err {
             return Err(err);
         }
@@ -3617,8 +3619,20 @@ impl Workflows {
     }
 
     /// Drives a workflow until it waits, finishes or fails. Single driver per workflow: a
-    /// concurrent call requests another pass and waits for the active driver.
+    /// concurrent call requests another pass and waits for the active driver. A run that
+    /// ended leaving processes it recorded open starts `project.processes.stop`.
     pub fn drive(&self, workflow_id: &str) -> Result<String> {
+        let status = self.drive_until_settled(workflow_id)?;
+        if !matches!(
+            status.as_str(),
+            "running" | "waiting" | "escalated" | "pending"
+        ) {
+            self.stop_left_processes(workflow_id);
+        }
+        Ok(status)
+    }
+
+    fn drive_until_settled(&self, workflow_id: &str) -> Result<String> {
         if workflow_id.starts_with(crate::requirements::driver::RUN_PREFIX) {
             return self.requirements_drive(workflow_id);
         }

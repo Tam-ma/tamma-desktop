@@ -44,10 +44,16 @@ pub const FOUND_EVENT: &str = "PROJECT.REPOS.FOUND";
 pub const DISABLED_EVENT: &str = "WORKFLOW.SHARED_FLOW.DISABLED";
 
 /// Every shared flow the app ships, as `(id, definition)`.
-const SHIPPED: &[(&str, &str)] = &[(
-    REPOS_DISCOVER,
-    include_str!("../flows/project.repos.discover.json"),
-)];
+const SHIPPED: &[(&str, &str)] = &[
+    (
+        REPOS_DISCOVER,
+        include_str!("../flows/project.repos.discover.json"),
+    ),
+    (
+        crate::processes::STOP_FLOW,
+        include_str!("../flows/project.processes.stop.json"),
+    ),
+];
 
 /// What may start a shared flow, and the rule for each trigger.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +125,24 @@ pub const PRIMITIVES: &[Primitive] = &[
         action_key: "platform-task:project.repos.find",
         mutating: false,
         title: "Report the project's repositories",
+    },
+    Primitive {
+        id: "processes.list",
+        action_key: "platform-task:project.processes.list",
+        mutating: false,
+        title: "List the processes Tamma recorded for the project",
+    },
+    Primitive {
+        id: "processes.stop",
+        action_key: "effect:process.stop.recorded",
+        mutating: true,
+        title: "Stop the processes Tamma's runs left behind?",
+    },
+    Primitive {
+        id: "processes.report",
+        action_key: "platform-task:project.processes.list",
+        mutating: false,
+        title: "Report the processes Tamma stopped",
     },
 ];
 
@@ -210,6 +234,9 @@ fn check_params(action: &str, params: &Value) -> Result<()> {
         "repos.find" => params_of::<tamma_git::repos::FindParams>(action, params).map(drop),
         "repos.record" => params_of::<RecordParams>(action, params).map(drop),
         "repos.report" => params_of::<ReportParams>(action, params).map(drop),
+        "processes.list" => params_of::<crate::processes::ListParams>(action, params).map(drop),
+        "processes.stop" => params_of::<crate::processes::StopParams>(action, params).map(drop),
+        "processes.report" => params_of::<crate::processes::ReportParams>(action, params).map(drop),
         other => Err(WorkflowError::invalid(format!(
             "no primitive action named {other}"
         ))),
@@ -322,7 +349,7 @@ fn done(output: Value) -> Step {
 }
 
 /// The output of the step that ran `action` (a flow names its own steps).
-fn output_of(wf: &WorkflowRow, action: &str) -> Value {
+pub(crate) fn output_of(wf: &WorkflowRow, action: &str) -> Value {
     wf.graph
         .iter()
         .find_map(|s| match s {
@@ -365,7 +392,7 @@ fn find_error(e: &tamma_git::GitError) -> &'static str {
     }
 }
 
-fn stamp(wf: &WorkflowRow) -> FlowStamp {
+pub(crate) fn stamp(wf: &WorkflowRow) -> FlowStamp {
     FlowStamp {
         flow: wf.definition_id.clone(),
         flow_version: wf.definition_version,
@@ -406,6 +433,10 @@ impl Workflows {
         match action {
             "repos.find" => self.repos_find(wf, params_of(action, params)?),
             "repos.record" => self.repos_record(wf, &params_of::<RecordParams>(action, params)?),
+            "processes.list" => self.processes_list(wf, &params_of(action, params)?),
+            "processes.stop" => self.processes_stop(wf, stage_id, &params_of(action, params)?),
+            "processes.report" => self.processes_report(wf, stage_id),
+            // `check_params` above knows every primitive: what is left is `repos.report`.
             _ => self.repos_report(wf, stage_id),
         }
     }

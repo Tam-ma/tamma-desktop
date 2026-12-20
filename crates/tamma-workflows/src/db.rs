@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 20;
+pub const SCHEMA_VERSION: i64 = 21;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -766,6 +766,32 @@ fn migrate_20(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Schema 21: the processes Tamma started for a project's runs (`processes.rs`), each with
+/// its process id and the start time the OS gave it, so a later stop matches both and never
+/// a reused id. Local only: no process id leaves this table.
+fn migrate_21(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS recorded_processes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL,
+            workflow_id TEXT,
+            thread_id TEXT,
+            kind TEXT NOT NULL,
+            pid INTEGER NOT NULL,
+            start_time INTEGER NOT NULL,
+            process_group INTEGER NOT NULL DEFAULT 0,
+            recorded_at TEXT NOT NULL,
+            ended_at TEXT,
+            end_reason TEXT
+        );
+        CREATE INDEX IF NOT EXISTS recorded_processes_open
+            ON recorded_processes (project_id) WHERE ended_at IS NULL;
+        CREATE INDEX IF NOT EXISTS recorded_processes_run
+            ON recorded_processes (workflow_id) WHERE ended_at IS NULL;",
+    )?;
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
@@ -787,6 +813,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (18, migrate_18),
     (19, migrate_19),
     (20, migrate_20),
+    (21, migrate_21),
 ];
 
 /// Opens (creating if needed) and migrates the database.

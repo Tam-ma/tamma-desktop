@@ -350,6 +350,8 @@ pub struct WorkflowState {
     pub(crate) project_repos: Mutex<Option<ProjectRepos>>,
     /// The project repository list the `repos.record` step writes to (installed by the host).
     pub(crate) repo_registry: Mutex<Option<Arc<dyn crate::shared_flows::RepoRegistry>>>,
+    /// The OS calls the process stop primitives make (the OS itself unless a test sets one).
+    pub(crate) process_control: Mutex<Option<Arc<dyn crate::processes::ProcessControl>>>,
     /// Held while a shared flow's start checks for a run and starts one: two triggers at once
     /// start one run.
     pub(crate) shared_flow_starts: Mutex<()>,
@@ -465,6 +467,7 @@ impl Workflows {
             registered_project: Mutex::new(None),
             project_repos: Mutex::new(None),
             repo_registry: Mutex::new(None),
+            process_control: Mutex::new(None),
             shared_flow_starts: Mutex::new(()),
             shared_flows_reported_off: Mutex::default(),
             project_host: Mutex::new(None),
