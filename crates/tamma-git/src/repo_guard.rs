@@ -384,6 +384,14 @@ fn partial_clone(git: &Git, checkout: &Path) -> Result<bool> {
     Ok(found)
 }
 
+const PARTIAL_CLONE_REFUSAL: &str = "a partial clone could fetch missing objects from its remote";
+
+/// Whether [`for_checks`] refused `error`'s checkout because it is a partial clone, so a caller
+/// can tell the person why in plain words.
+pub fn refused_as_partial_clone(error: &GitError) -> bool {
+    matches!(error, GitError::Conflict(reason) if reason == PARTIAL_CLONE_REFUSAL)
+}
+
 /// Apply the guarded Git defaults to a shell check, which has no trusted baseline. A partial
 /// clone is refused (reading a missing object would fetch it); `GIT_NO_LAZY_FETCH` is set as
 /// well, and without `network` every transport and SSH program is switched off.
@@ -391,9 +399,7 @@ pub fn for_checks(git: &Git, checkout: &Path, network: bool) -> Result<Git> {
     let (_, common_dir) = dirs(git, checkout)?;
     check_grafts(&common_dir)?;
     if partial_clone(git, checkout)? {
-        return Err(GitError::Conflict(
-            "a partial clone could fetch missing objects from its remote".into(),
-        ));
+        return Err(GitError::Conflict(PARTIAL_CLONE_REFUSAL.into()));
     }
     if network
         && own_settings(git, checkout)?.keys().any(|key| {
@@ -435,6 +441,10 @@ mod tests {
     fn checks_refuse_partial_clones_and_switch_off_fetching() {
         let dir = tempfile::tempdir().unwrap();
         let git = Git::system().unwrap();
+        // Any other refusal is not a partial clone.
+        let other =
+            crate::error::GitError::Conflict("git grafts could affect repository history".into());
+        assert!(!super::refused_as_partial_clone(&other));
         let run = |args: &[&str]| {
             let out = git.cmd(dir.path()).args(args).run().unwrap();
             String::from_utf8_lossy(&out.stdout).trim().to_owned()
@@ -448,11 +458,16 @@ mod tests {
             ("extensions.partialClone", "origin", true),
         ] {
             run(&["config", key, value]);
+            let checked = super::for_checks(&git, dir.path(), false);
             assert_eq!(
-                super::for_checks(&git, dir.path(), false).is_err(),
+                checked
+                    .as_ref()
+                    .err()
+                    .is_some_and(super::refused_as_partial_clone),
                 refused,
                 "{key}={value}"
             );
+            assert_eq!(checked.is_err(), refused, "{key}={value}");
             run(&["config", "--unset", key]);
         }
 
