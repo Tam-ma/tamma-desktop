@@ -40,6 +40,14 @@ Review round 2 (a Sonnet review, no blockers) changed it:
   then keeps its candidates, and the worktree step reports the failure as before. A
   symlinked `package.json` is left to the full detection.
 
+Round 3 fixed a Windows-only bug. In run 50589051771, Windows CI asked for approval at dial
+100 when nothing had changed. With `core.autocrlf=true` (the runners' default), the `head`
+worktree gets CRLF `bun.lock` / `yarn.lock`, while the working copy keeps the LF bytes the
+test wrote. The comparison fingerprint hashed raw bytes, so the two sides differed. It now
+hashes each regular file with `git hash-object --stdin-paths`, which applies the path's
+eol/clean filters, so it compares what git would store. The approval fingerprint is
+unchanged. Setting `core.autocrlf=true` in a test repo reproduces the bug on every OS.
+
 ## What we learned
 - Two parts of baf3abb72 had no effect on main, and mutation testing showed it:
   - The static-fallback resets of the fallback and skip reasons and the flow flags. The
@@ -66,9 +74,20 @@ Review round 2 (a Sonnet review, no blockers) changed it:
   Two divergences of the same workflow now have to give two bookmarks, while a change to
   an ignored file keeps the same one.
 
+- `package.json` was never affected because it is hashed by its parsed JSON. The bug
+  appeared only once a lockfile entered the comparison, and only on Windows.
+- `git worktree add` shares the repository's config, so `core.autocrlf` set in a test repo
+  applies to the preview worktree on macOS and Linux too. That makes it a cheap way to
+  reproduce Windows checkout behaviour locally.
+- Comparing checkouts means comparing what git would store, never raw bytes. Line-ending
+  and clean filters make identical commits differ on disk.
+
 ## Keep doing
 - Mutate each part of a carried-over change after merging it with main: code that main made
   redundant only shows up as a mutation that survives.
+
+- Reproduce a CI-only failure with a test that fails on every OS (here, `core.autocrlf`
+  in the test repo) before changing code.
 
 ## Open
 - Fingerprint gaps that predate #922: a file over 4 MiB is hashed by its length only, and
