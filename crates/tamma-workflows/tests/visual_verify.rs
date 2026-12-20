@@ -3080,6 +3080,15 @@ fn headless_sync_head_base_mutation_blocks_and_prior_base_does_not_false_positiv
 /// same-turn removal or `replaceState` supersedes it, even under Windows CI CPU contention.
 /// The spin is network-quiet, so pages that use it run their scenario through
 /// [`icon_scenario_script`].
+///
+/// It is still a timing assumption. On a Mac with a load average of 70 to 80, spin cases
+/// failed twice in three runs of the icon tests: once Chrome sent no `/favicon.ico` at all
+/// (`headless_base_reorder_and_replace_state_same_turn_icon_checks`, replaceState case), and
+/// once the request reached the server but no 404 was collected
+/// (`headless_roundtrip_replace_state_and_frozen_base_icon_checks`, case 12). A synchronous
+/// `XMLHttpRequest` that waits for the server to answer the icon is not a fix: it made
+/// `headless_base_target_and_detached_base_icon_checks` report the automatic probe's 404 as a
+/// declared icon's (2/2 runs, against 2/2 passes with the spin).
 const SAME_TURN_ICON_SPIN_JS: &str =
     "(() => { const t0 = performance.now(); while (performance.now() - t0 < 80) {} })()";
 
@@ -3103,11 +3112,16 @@ const SAME_TURN_ICON_SPIN_JS: &str =
 ///   returns at once when the path was already answered, so the page is not quiet in the turn
 ///   where the scenario changes its icons.
 ///
-/// Neither wait is unbounded: the backend's 1.5 s settle cap still bounds the whole chain. On a
-/// slow enough runner the `wait_for` fetch can return after that cap, so the check runs before
-/// the scenario has. A test that expects no findings would then pass without testing anything,
-/// so the script ends the scenario with a request for [`SCENARIO_DONE_PATH`], and such tests call
-/// [`assert_scenario_ran`].
+/// The backend holds collection for the rest. It waits (up to 5 s) for Chrome's first favicon
+/// request after `load` to finish, which is `wait_for` here, and its settle waits (up to 5 s
+/// past its 1.5 s cap) for any favicon request Chrome has already sent, so the scenario's icon
+/// 404 is collected even when it is answered after that cap. What stays bounded by the 1.5 s
+/// cap is the scenario's request being *sent*.
+///
+/// Neither wait is unbounded. On a slow enough runner the `wait_for` fetch can return after
+/// the backend's bound, so the check runs before the scenario has. A test that expects no
+/// findings would then pass without testing anything, so the script ends the scenario with a
+/// request for [`SCENARIO_DONE_PATH`], and such tests call [`assert_scenario_ran`].
 fn icon_scenario_script(wait_for: &str, scenario_js: &str, hold_until: &str) -> String {
     format!(
         "<script>window.addEventListener('load', () => {{ fetch('/__wait_path?p={hold_until}'); fetch('/__wait_path?p={wait_for}').then(() => {{ {scenario_js} fetch('{SCENARIO_DONE_PATH}'); fetch('/__wait_path?p={hold_until}'); }}); }});</script>"
@@ -3767,6 +3781,71 @@ fn headless_declared_icon_404_answered_after_the_settle_cap_still_blocks() {
                     .contains("/slow-missing-icon.png")
         }),
         "blocking finding must name the slow icon's 404: {vv}"
+    );
+}
+
+#[test]
+fn headless_icon_a_script_adds_after_load_answered_after_the_settle_cap_still_blocks() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    // The icon tests change a page's icons once Chrome has fetched its first one
+    // ([`icon_scenario_script`]), so Chrome's request for the new icon starts after the
+    // backend's wait for that first fetch, inside the 1.5 s settle. Its answer can still come
+    // after that cap on a slow runner. Chrome has sent the request by then, so visual_verify
+    // must wait for it to finish before it reads the console.
+    let html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Late Broken Icon</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Late Broken Icon</h1><p>A script adds a broken icon after Chrome fetched the first one.</p></body></html>",
+        &icon_scenario_script(
+            "/ok.ico",
+            "const el = document.createElement('link'); el.rel = 'icon'; el.href = '/late-missing-icon.png'; document.head.append(el);",
+            "/late-missing-icon.png",
+        ),
+    );
+    let (vv, paths, _, arrivals) = run_headless_site_fixture_with_delay(
+        "/",
+        vec![("/", html)],
+        "UI-LATE-SLOW-BROKEN-ICON",
+        &["/ok.ico"],
+        None,
+        Some(PathDelay::Always(
+            "/late-missing-icon.png",
+            SLOW_ICON_404_DELAY,
+        )),
+    );
+    assert_scenario_ran(&paths, "late slow icon", &vv);
+    assert!(
+        paths.iter().any(|p| p == "/late-missing-icon.png"),
+        "Chrome should request the icon the script added; seen={paths:?}, vv={vv}"
+    );
+    // This test needs Chrome to send the added icon's request inside the 1.5 s settle that
+    // starts once the first icon is fetched: the settle waits only for a request Chrome has
+    // sent. Every `icon_scenario_script` test needs the same. The gap is reported, not
+    // asserted, so a failure caused by that bound is told apart from one in the wait.
+    let arrived = |path: &str| {
+        arrivals
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, at)| *at)
+            .unwrap_or_else(|| panic!("no request for {path}: {arrivals:?}"))
+    };
+    let sent_after = arrived("/late-missing-icon.png") - arrived("/ok.ico");
+    assert_eq!(
+        vv["passed"], false,
+        "an added icon's 404 answered after the settle cap must still block. Chrome requested \
+         the added icon {sent_after:?} after the first one; if that is more than about 1.5 s, \
+         the settle had ended before the request was sent: {vv}"
+    );
+    assert_eq!(vv["blocks_completion"], true, "{vv}");
+    assert!(
+        vv["findings"].as_array().unwrap().iter().any(|f| {
+            f["severity"] == "blocking"
+                && f["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("/late-missing-icon.png")
+        }),
+        "blocking finding must name the late icon's 404: {vv}"
     );
 }
 
