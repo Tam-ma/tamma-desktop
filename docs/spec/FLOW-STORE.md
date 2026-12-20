@@ -10,9 +10,8 @@ what Desktop does with it. Code: `tamma_workflows::flow_store` (trust, choice, f
 `https://flows.tamma.dev/production/`. `TAMMA_FLOWS_URL` names another store for development: an
 https address, or the full path of a folder, whose last part is `production` or `staging`. Plain
 http is taken only for this computer's own address, `127.0.0.1` or `[::1]`, never for a name such
-as `localhost`, which is looked up. The
-built-in keys (`crates/tamma-workflows/flows/keys.json`, a copy of the flows repository's) must
-have signed it, wherever it is.
+as `localhost`, which is looked up. The built-in keys (`crates/tamma-workflows/flows/keys.json`, a
+copy of the flows repository's) must have signed it, wherever it is.
 
 A request carries no account and no identifier. Its headers are `Host`, `Accept: */*`, a
 `User-Agent` with the app's name and version, and for the index `If-None-Match` with the ETag it
@@ -36,7 +35,8 @@ At shutdown the checks stop, and a write that is running is waited for like the 
 daemon's work, before another daemon may use the folder.
 
 One request takes 30 seconds at most, its body included. A failed check is logged with its kind
-(not found by DNS, refused, no TLS, timed out, or the HTTP status), never with an address. A file
+(not found by DNS, refused, no TLS, timed out, or the HTTP status), never with an address. Only
+an error of the TLS library itself counts as no TLS; a malformed body is another failure. A file
 larger than its limit (1 MiB for the index, 4 MiB for a version) is refused as soon as more than
 that has come, without reading the rest.
 

@@ -27,6 +27,8 @@ tamma-brain-client.workspace = true
 bytes.workspace = true
 # Hosted Lawh sync (`ipc::lawh_hosted`): HTTPS to Tamma's hosted Lawh app origin.
 reqwest.workspace = true
+# The flow store tells a TLS failure by rustls's own error (the version reqwest already brings).
+rustls = { version = "0.23", default-features = false }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 url = "2"
 if-addrs = "0.14"

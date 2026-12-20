@@ -62,6 +62,13 @@ Only a reply that passes the limit and then holds the connection open tells the 
 Plain http to a name such as `localhost` trusts the name lookup; only the loopback addresses are
 taken.
 
+A file to delete that is not there records no act (shepherd ruling): nothing was removed, and
+nothing failed to be.
+
+An I/O error kind does not name its cause. hyper refuses a malformed chunked body with
+`InvalidData`, the same kind rustls's errors come in, so a failure counts as TLS only when the
+error chain holds `rustls::Error` itself.
+
 ## Open
 - The privacy text and at least one published flow must be live before the first release with this.
 - Choosing and pinning a `requires.flows` range when a run starts: with the first action that takes

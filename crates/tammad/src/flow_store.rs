@@ -133,13 +133,15 @@ impl Lost {
             if c.to_string() == "dns error" {
                 return Lost::Dns;
             }
+            // What rustls did not accept, a certificate included, at connect or once the body
+            // has begun. Only rustls's own error counts: hyper gives the same I/O kind
+            // (InvalidData) for a malformed body, which is no TLS failure.
+            if c.is::<rustls::Error>() {
+                return Lost::Tls;
+            }
             let io = c.downcast_ref::<std::io::Error>();
-            match io.map(std::io::Error::kind) {
-                Some(std::io::ErrorKind::ConnectionRefused) => return Lost::Refused,
-                // What rustls did not accept, a certificate included, also once the body has
-                // begun: this client has no decompression, so nothing else gives InvalidData.
-                Some(std::io::ErrorKind::InvalidData) => return Lost::Tls,
-                _ => {}
+            if io.map(std::io::Error::kind) == Some(std::io::ErrorKind::ConnectionRefused) {
+                return Lost::Refused;
             }
             // An I/O error's `source` passes over the error it holds.
             cause = match io.and_then(std::io::Error::get_ref) {

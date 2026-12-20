@@ -392,6 +392,9 @@ async fn a_network_failure_is_named_without_its_address() {
     };
     let not_tls = answering(b"HTTP/1.1 400 X\r\n\r\n");
     let not_http = answering(b"hello hello hello hello\r\n\r\n");
+    // A chunk extension with a bare newline: hyper refuses the body with InvalidData, the I/O
+    // kind rustls's errors come in too.
+    let bad_chunk = answering(b"HTTP/1.1 200 X\r\nTransfer-Encoding: chunked\r\n\r\n1;a\nb\r\n");
     for (address, why) in [
         ("https://store.invalid/production/".to_owned(), Lost::Dns),
         (
@@ -404,6 +407,10 @@ async fn a_network_failure_is_named_without_its_address() {
         ),
         (
             format!("http://127.0.0.1:{not_http}/production/"),
+            Lost::Other,
+        ),
+        (
+            format!("http://127.0.0.1:{bad_chunk}/production/"),
             Lost::Other,
         ),
     ] {
@@ -684,6 +691,11 @@ fn an_address_is_https_or_a_full_path_and_names_its_channel() {
     assert_eq!(ok("https://flows.tamma.dev/staging/").1, "staging");
     assert_eq!(ok("http://127.0.0.1:9/staging/").1, "staging");
     assert_eq!(ok("http://[::1]:9/production/").1, "production");
+    // The same address written out in full, named one way.
+    assert_eq!(
+        ok("http://[0:0:0:0:0:0:0:1]:9/production/").0,
+        "http://[::1]:9/production/"
+    );
     let folder = std::env::temp_dir().join("store").join("staging");
     assert_eq!(ok(&folder.to_string_lossy()).1, "staging");
     let no_channel = std::env::temp_dir().join("store");
