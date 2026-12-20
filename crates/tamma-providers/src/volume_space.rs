@@ -24,3 +24,14 @@ pub fn of(path: &Path) -> std::io::Result<(u64, u64)> {
     }
     Ok((available, total))
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_folder_gives_its_volume_and_a_missing_one_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (free, total) = super::of(dir.path()).unwrap();
+        assert!(free > 0 && free <= total, "{free} of {total}");
+        assert!(super::of(&dir.path().join("not-there")).is_err());
+    }
+}
