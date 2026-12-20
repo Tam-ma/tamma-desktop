@@ -1009,6 +1009,14 @@ impl TurnSandboxController {
         self.wrapper_seen.store(true, Ordering::SeqCst);
     }
 
+    /// Test-only: an armed wrapper whose live handshake has not happened yet
+    /// ([`TurnConfinement::Pending`]), without starting a real sandbox.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn arm_pending_for_tests(&self) {
+        self.active.store(true, Ordering::SeqCst);
+        self.wrapper_seen.store(false, Ordering::SeqCst);
+    }
+
     pub fn receipt(&self) -> Option<Confined> {
         if !self.is_verified() {
             return None;

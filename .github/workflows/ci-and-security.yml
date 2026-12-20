@@ -18,6 +18,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # The one cargo-nextest version: the Linux shards run with it, the Windows build job
+  # archives with it and the Windows shards run the archive with it.
+  NEXTEST_VERSION: 0.9.154
+
 jobs:
   # On PRs, decides which heavy jobs run. Pushes to main skip the filter and run
   # everything. Gated jobs are skipped (reported as passing), never removed, so
@@ -250,32 +255,53 @@ jobs:
           path: target/coverage/corrupt-profraw/
           if-no-files-found: ignore
 
-  rust-workspace:
-    name: Rust Build, Clippy & Tests
+  # The Rust workspace on Linux, in jobs that run side by side: format, Clippy and doc tests;
+  # the tests, in shards; the sandbox's escape tests. "Rust Build, Clippy & Tests" (a required
+  # check) passes only when all of them did.
+  rust-lint:
+    name: Rust Format, Clippy & Doc Tests (Linux)
     needs: changes
     if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Check Cargo Workspace
-        id: check
-        run: |
-          if [ -f Cargo.toml ]; then
-            echo "has_cargo=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_cargo=false" >> "$GITHUB_OUTPUT"
-          fi
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.check.outputs.has_cargo == 'true'
         with:
           components: rustfmt, clippy
+      # One cache for the Linux workspace jobs. Only this job saves it: Clippy and the doc
+      # tests build the dependencies both ways, so it holds what the other jobs need too.
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-        if: steps.check.outputs.has_cargo == 'true'
+          shared-key: rust-workspace
+      - name: Format & Clippy
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      # nextest, which the shards use, does not run doc tests.
+      - name: Doc tests
+        run: cargo test --locked --workspace --doc
+
+  rust-tests-linux:
+    name: Rust Tests (Linux, shard ${{ matrix.shard }}/${{ strategy.job-total }})
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The one place the shard count is set: the name and --partition use strategy.job-total.
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-workspace
+          save-if: false
       - name: Ensure Chromium is available for headless visual tests
-        if: steps.check.outputs.has_cargo == 'true'
         run: |
           if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
             sudo apt-get update
@@ -286,7 +312,6 @@ jobs:
       # a person's computer, where tool folders are not world-writable). The runner image
       # ships some world-writable tool folders, so make them private for the tests.
       - name: Keep tool folders private
-        if: steps.check.outputs.has_cargo == 'true'
         run: |
           command -v node || true
           IFS=: read -ra dirs <<< "$PATH"
@@ -296,24 +321,52 @@ jobs:
               sudo chmod o-w "$d"
             fi
           done
-      - name: Format, Clippy & Test
-        if: steps.check.outputs.has_cargo == 'true'
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+      # One process per test, several test binaries at once (see .config/nextest.toml).
+      # `cargo test` runs the binaries one after another.
+      - name: Test
         env:
           TAMMA_REQUIRE_HEADLESS_CHROME: "1"
           TAMMA_HEADLESS_ALLOW_NO_SANDBOX: "1"
+        run: >-
+          cargo nextest run --locked --workspace --profile ci
+          --partition hash:${{ matrix.shard }}/${{ strategy.job-total }}
+
+  rust-sandbox-linux:
+    name: Sandbox Escape Tests (Linux)
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-workspace
+          save-if: false
+      # A project's check command never runs a program from a folder anyone can write to (as on
+      # a person's computer, where tool folders are not world-writable). The runner image
+      # ships some world-writable tool folders, so make them private for the tests.
+      - name: Keep tool folders private
         run: |
-          cargo fmt --all -- --check
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace
+          command -v node || true
+          IFS=: read -ra dirs <<< "$PATH"
+          for d in "${dirs[@]}"; do
+            if [ -d "$d" ] && [ -n "$(find "$d" -maxdepth 0 -perm -0002)" ]; then
+              echo "world-writable tool folder: $d"
+              sudo chmod o-w "$d"
+            fi
+          done
       # #316: the Linux sandbox's escape tests must run, not skip. First as the runner comes
       # (no bubblewrap: the Landlock + seccomp mechanism), then with bubblewrap installed and
       # unprivileged user namespaces allowed, where the full level must pass too.
       - name: Linux sandbox escape tests (both levels)
-        if: steps.check.outputs.has_cargo == 'true'
         run: |
           TAMMA_SANDBOX_REQUIRE=reduced cargo test -p tamma-sandbox --test linux
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap
+          scripts/ci/apt-install.sh bubblewrap
           # Ubuntu 24.04's default first (AppArmor restricting unprivileged user namespaces to
           # bwrap): the full level, the turn's own network (a holder bwrap makes, joined with
           # setns) and the agent's commands through the real launcher must work as they come.
@@ -328,6 +381,26 @@ jobs:
           # TAM-110: the project checks Tamma runs itself, confined as the agent's commands.
           cargo build -p tammad --bin tammad
           TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tammad --lib -- brain_exec::tests::sec816_gap
+
+  # The required check for the Linux workspace: skipped exactly when the jobs above are, and
+  # otherwise it fails unless every one of them succeeded.
+  rust-workspace:
+    name: Rust Build, Clippy & Tests
+    needs: [changes, rust-lint, rust-tests-linux, rust-sandbox-linux]
+    if: >-
+      always() && needs.changes.result == 'success' &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every Linux Rust job passed
+        env:
+          LINT: ${{ needs.rust-lint.result }}
+          TESTS: ${{ needs.rust-tests-linux.result }}
+          SANDBOX: ${{ needs.rust-sandbox-linux.result }}
+        run: |
+          echo "format, clippy and doc tests: $LINT, test shards: $TESTS, sandbox: $SANDBOX"
+          [ "$LINT" = success ] && [ "$TESTS" = success ] && [ "$SANDBOX" = success ]
 
   # tamma-shell-reader/1 ships as one static musl binary (release.yml): build it the same way and
   # run the contract tests against that binary, not the debug build.
@@ -351,8 +424,7 @@ jobs:
           TAMMA_SHELL_READER_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/tamma-shell-reader
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools
+          scripts/ci/apt-install.sh musl-tools
           cargo build --release --locked --target x86_64-unknown-linux-musl -p tamma-shell-reader
           file "$TAMMA_SHELL_READER_BIN"
           file "$TAMMA_SHELL_READER_BIN" | grep -Eq 'static(ally|-pie) linked'
@@ -517,24 +589,120 @@ jobs:
       # Real `git commit`s run the hook through Git for Windows' sh and the built tamma.exe.
       - run: cargo test --locked -p tamma-cli --test hook_pre_commit
 
+  # The full workspace on Windows: one job builds every test into a nextest archive, the shard
+  # jobs (their matrix sets how many) each run their share of the tests from it, one job runs
+  # the doc tests beside them, and
+  # "Rust Tests (Windows, full workspace)" passes only when all of them did.
   rust-workspace-windows:
-    name: Rust Tests (Windows, full workspace)
+    name: Rust Tests (Windows, build)
     needs: changes
     # Windows on PRs only when Rust (platform) code changed; always on main.
     if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
-    # A full run takes about an hour (6,600 tests, ~15 min of it the build); a cold cache and
-    # tests that hang until nextest ends them (4 min each) need the room.
-    timeout-minutes: 120
+    # About 20 min warm (check, test build, archive); a cold cache needs the room.
+    timeout-minutes: 60
+    outputs:
+      archived: ${{ steps.upload.outcome == 'success' }}
+      archive-sha256: ${{ steps.archive.outputs.sha256 }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # One cache for this job and the doc tests (rust-workspace-windows-doc): a second
+      # Windows cache (about 410 MB) would add to a repository already over its 10 GB cache limit.
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: rust-workspace-windows
+      # Every target that does not build on Windows, in one pass.
+      - name: Build all tests
+        run: cargo check --locked --workspace --all-targets --keep-going
+      # The runner image's bash sometimes fails to start the install (partner-runner-images#169);
+      # a second try gets past it.
+      - name: Install cargo-nextest
+        id: nextest
+        continue-on-error: true
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+      - name: Install cargo-nextest (second try)
+        if: steps.nextest.outcome == 'failure'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+      # A test build leaves the uniffi cdylib only in target/debug/deps; building the library
+      # puts it at target/debug, where the archive (.config/nextest.toml) picks it up for
+      # tamma-saqr-ffi's bindings tests.
+      - name: Build the saqr-ffi library
+        run: cargo build --locked -p tamma-saqr-ffi --lib
+      # The archive holds the test binaries, the workspace's own binaries and what
+      # .config/nextest.toml adds for the ci profile; the shards extract it at the same path.
+      # Its sha256 goes to the shards, which check their download against it.
+      - name: Archive tests
+        id: archive
+        run: |
+          cargo nextest archive --locked --workspace --profile ci --archive-file nextest-archive.tar.zst
+          echo "sha256=$(sha256sum nextest-archive.tar.zst | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Upload test archive
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextest-archive-windows
+          path: nextest-archive.tar.zst
+          # "Re-run failed jobs" on a shard needs the archive (about 4.2 GB) still there, so it
+          # stays a week rather than a day: about 4.2 GB of artifact storage per run, held for
+          # 7 days (free for this public repository; billed storage for a private one).
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+          # "Re-run failed jobs" builds and uploads the archive again under the same name.
+          overwrite: true
+
+  # nextest does not run doc tests: they build and run here, beside the shards.
+  rust-workspace-windows-doc:
+    name: Rust Doc Tests (Windows)
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # The build job's cache, read only: the doc job finishes first, and a cache it saved
+      # under the shared key would hold only doc-test builds and keep the build job's from
+      # being saved.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-workspace-windows
+          save-if: false
+      - name: Doc tests
+        run: cargo test --locked --workspace --doc
+
+  rust-workspace-windows-shards:
+    name: Rust Tests (Windows, shard ${{ matrix.shard }}/${{ strategy.job-total }})
+    needs: rust-workspace-windows
+    if: ${{ !cancelled() && needs.rust-workspace-windows.outputs.archived == 'true' }}
+    runs-on: windows-latest
+    # A shard runs about 1,400 tests; tests that hang until nextest ends them (4 min each)
+    # need the room.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # The one place the shard count is set: the name and --partition use strategy.job-total.
+        shard: [1, 2, 3, 4, 5, 6]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The tests read repository files (fixtures, docs/spec) and some compile or call rustc.
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       # As in the Desktop Host job: Tamma drops folders other accounts can change from the PATH
       # it gives the programs it starts, so node and python run from per-user copies.
       - name: Run node and python from per-user folders
@@ -547,24 +715,98 @@ jobs:
             Copy-Item $from $to -Recurse
             $to >> $env:GITHUB_PATH
           }
-      # Every target that does not build on Windows, in one pass.
-      - name: Build all tests
-        id: build
-        run: cargo check --locked --workspace --all-targets --keep-going
-      - uses: taiki-e/install-action@v2
+      # The runner image's bash sometimes fails to start the install (partner-runner-images#169);
+      # a second try gets past it.
+      - name: Install cargo-nextest
+        id: nextest
+        continue-on-error: true
+        uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+      - name: Install cargo-nextest (second try)
+        if: steps.nextest.outcome == 'failure'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+      # A download can end short with no error: in run 50674711791 shard 3/6's copy failed to
+      # unpack ("incomplete frame"). So the copy is checked against the build job's sha256 and
+      # downloaded once more if it differs; a second bad copy fails the shard and says so.
+      - name: Download test archive
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: nextest-archive-windows
+      # TEMPORARY, removed before merge: damages shard 1's first copy to show the check and the
+      # second download working.
+      - name: "TEMPORARY: damage shard 1's first copy"
+        if: matrix.shard == 1
+        run: |
+          head -c 1000000 nextest-archive.tar.zst > damaged.tar.zst
+          mv damaged.tar.zst nextest-archive.tar.zst
+      - name: Check test archive
+        id: check
+        env:
+          WANT: ${{ needs.rust-workspace-windows.outputs.archive-sha256 }}
+        run: |
+          got=$(sha256sum nextest-archive.tar.zst 2>/dev/null | cut -d' ' -f1 || true)
+          if [ -n "$WANT" ] && [ "$got" = "$WANT" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::test archive sha256 '${got}', expected '${WANT}': downloading it again"
+            rm -f nextest-archive.tar.zst
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Download test archive (second try)
+        if: steps.check.outputs.ok != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: nextest-archive-windows
+      - name: Check test archive (second try)
+        if: steps.check.outputs.ok != 'true'
+        env:
+          WANT: ${{ needs.rust-workspace-windows.outputs.archive-sha256 }}
+        run: |
+          got=$(sha256sum nextest-archive.tar.zst 2>/dev/null | cut -d' ' -f1 || true)
+          if [ -z "$WANT" ] || [ "$got" != "$WANT" ]; then
+            echo "::error::the test archive was damaged in both downloads: sha256 '${got}', expected '${WANT}' from the build job"
+            exit 1
+          fi
+          echo "second download matches the build job's sha256"
       # One process per test with a time limit (see .config/nextest.toml): a test that hangs
-      # fails by itself and the rest of the suite still runs.
+      # fails by itself and the rest of the shard still runs. The archive is extracted into
+      # this checkout's target folder, the same path the build job used, so paths compiled
+      # into the tests (env!("CARGO_BIN_EXE_..."), env!("CARGO_MANIFEST_DIR")) still hold.
       - name: Test
         env:
           TAMMA_REQUIRE_HEADLESS_CHROME: "1"
-        run: cargo nextest run --locked --workspace --profile ci
-      # nextest does not run doc tests. They run after failing tests too, but not when the
-      # build already failed: they would only repeat its errors.
-      - name: Doc tests
-        if: (success() || failure()) && steps.build.outcome == 'success'
-        run: cargo test --locked --workspace --doc
+        run: >-
+          cargo nextest run --profile ci
+          --archive-file nextest-archive.tar.zst
+          --extract-to . --extract-overwrite
+          --workspace-remap .
+          --partition hash:${{ matrix.shard }}/${{ strategy.job-total }}
+
+  # The one check that reports the Windows full workspace: skipped exactly when the build is
+  # (the path filter, or a failed change detection), otherwise it fails unless the build and
+  # every shard succeeded.
+  rust-workspace-windows-result:
+    name: Rust Tests (Windows, full workspace)
+    needs: [changes, rust-workspace-windows, rust-workspace-windows-doc, rust-workspace-windows-shards]
+    if: >-
+      always() && needs.changes.result == 'success' &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Build and every shard passed
+        env:
+          BUILD: ${{ needs.rust-workspace-windows.result }}
+          DOC: ${{ needs.rust-workspace-windows-doc.result }}
+          SHARDS: ${{ needs.rust-workspace-windows-shards.result }}
+        run: |
+          echo "build: $BUILD, doc tests: $DOC, shards: $SHARDS"
+          [ "$BUILD" = success ] && [ "$DOC" = success ] && [ "$SHARDS" = success ]
 
   # apps/desktop/src-tauri is its own Cargo project (not a workspace member).
   # Two static jobs (not a matrix) so the Windows check is always created and
@@ -582,8 +824,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Tauri Linux system deps
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          scripts/ci/apt-install.sh \
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
             libssl-dev libxdo-dev libgtk-3-dev build-essential pkg-config
       - uses: pnpm/action-setup@v4
