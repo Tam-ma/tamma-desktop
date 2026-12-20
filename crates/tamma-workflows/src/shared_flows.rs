@@ -1188,7 +1188,8 @@ impl Workflows {
 
 /// Each step's counts for `workflow.shared.run`'s reply: the numbers, flags and short codes
 /// (an outcome, a reason, a limit) at the top of its output. Text, lists and nested facts stay in
-/// the run, so nothing a step read (a note, a folder, a title) reaches the caller this way.
+/// the run, so nothing a step read (a note, a folder, a title) reaches the caller this way; what
+/// is kept is scrubbed as the deliverable is.
 fn step_counts(outputs: &Value) -> Value {
     let is_code = |s: &str| {
         !s.is_empty()
@@ -1209,7 +1210,10 @@ fn step_counts(outputs: &Value) -> Value {
         Value::Object(kept.map(|(k, v)| (k.clone(), v.clone())).collect())
     };
     let steps = outputs.as_object().into_iter().flatten();
-    Value::Object(steps.map(|(id, out)| (id.clone(), counts(out))).collect())
+    let kept = Value::Object(steps.map(|(id, out)| (id.clone(), counts(out))).collect());
+    // A code-shaped string can still be a token (`ghp_…` is lowercase-safe): scrubbed like the
+    // deliverable.
+    tamma_core::redact::scrub_history_json(kept, DELIVERABLE_STRING_BUDGET)
 }
 
 /// The longest string the reply's deliverable carries, after scrubbing.
