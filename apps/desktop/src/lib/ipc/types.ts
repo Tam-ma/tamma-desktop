@@ -552,6 +552,12 @@ export interface WorkflowRunState {
   stages: Record<string, WorkflowStageState>;
   failure?: { code: string; message: string; details: unknown };
   reason?: string;
+  /**
+   * A heavy step held at the load gate because this computer is busy: the limits it waits on,
+   * as the gate names them (`memory`, `heavy_steps.build`…). Cleared when the step leaves the
+   * gate.
+   */
+  waitingForMachine?: { limits: string[] };
   /** Waiting for an account's usage to reset (every account for the step is out). */
   waitingForLimits?: { accounts: string[]; accountIds?: string[]; resumesAt: number | null; canAutoCheck?: boolean };
   /**

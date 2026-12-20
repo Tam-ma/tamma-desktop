@@ -612,6 +612,30 @@ export function formatAccountDisplayName(
 }
 
 /** "Waiting for GLM Work — resumes at Tue 23:39" (local time). */
+/** The limits a held heavy step waits on, as the gate names them. */
+export const MACHINE_LIMITS = [
+  "cpu",
+  "memory",
+  "disk",
+  "heavy_steps",
+  "heavy_steps.test_run",
+  "heavy_steps.build",
+  "heavy_steps.mutation_run",
+  "heavy_steps.browser",
+] as const;
+
+/** One limit the load gate holds a step on, in words; a limit this build does not know is "other work". */
+export function machineLimitText(limit: string): string {
+  const key = `machine.limit.${limit}`;
+  return i18n.t((key in en ? key : "machine.limit.other") as MessageKey);
+}
+
+/** "Waiting: this computer is busy (memory, builds)", for a step the load gate holds. */
+export function machineWaitText(w: { limits: string[] }): string {
+  const limits = [...new Set(w.limits.map(machineLimitText))].join(i18n.t("machine.limitSeparator"));
+  return i18n.t("machine.waiting", { limits });
+}
+
 export function limitsWaitText(w: { accounts: string[]; resumesAt: number | null; canAutoCheck?: boolean }): string {
   const account = w.accounts.length ? w.accounts.join(", ") : i18n.t("limits.anAccount");
   if (w.resumesAt !== null) return i18n.t("limits.runWaiting", { account, time: formatResetTime(w.resumesAt) });
