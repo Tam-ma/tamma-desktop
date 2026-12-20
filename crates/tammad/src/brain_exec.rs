@@ -3026,7 +3026,7 @@ fn decide_tool_call_with_preclassified(
                     ));
                     (action, Some(level), "Run this project command?")
                 }
-                None => return refused(&*classified),
+                None => return refused(&classified),
             }
         }
         tool => {
@@ -3037,7 +3037,7 @@ fn decide_tool_call_with_preclassified(
                 request,
                 Some(&*classified_all),
             ) else {
-                return refused(&*classified_all);
+                return refused(&classified_all);
             };
             match tool {
                 "Write" | "Edit" | "MultiEdit" => (
