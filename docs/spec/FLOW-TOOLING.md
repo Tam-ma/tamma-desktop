@@ -47,8 +47,8 @@ name is a flow id, and counts as that same `path` finding or error when it is no
 
 `checked` lists `{id, version, sha256}` for every version that was read and went through every
 check, including one with findings from those checks. A version skipped early (`path`, `size`,
-`json`, `engine_too_new`, `schema`), or that the app cannot read at all (`unreadable` with no
-`at`), is not in it.
+`built_in`, `json`, `engine_too_new`, `schema`), or that the app cannot read at all (`unreadable`
+with no `at`), is not in it.
 
 `findings` lists `{code, flow, version, sha256, file, at, needs}`, leaving out fields that do not
 apply. `at` is a JSON pointer; a missing field is named by the pointer it would have, unless
@@ -69,6 +69,7 @@ accepts what `check` refuses there. Its reasons name a problem and a pointer, ne
 | `inputs` | A step's parameters do not match its action's inputs schema | |
 | `floor` | A parameter asks for more than its code floor | `<=N` |
 | `engine_too_low` | The definition uses a feature newer than the engine it declares | `>=N` |
+| `built_in` | The id is a workflow's built into Tamma | |
 | `trigger` | A trigger has a name nothing fires | `one of ...` |
 | `outcome` | A trigger counts an outcome the last step never gives | |
 | `flow_undeclared` | A step starts a flow that `requires.flows` does not list | |

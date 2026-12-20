@@ -7,8 +7,9 @@ use tokio::sync::broadcast::error::RecvError;
 /// run of it means adding a project fired that one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adding_a_project_fires_the_project_added_trigger() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut config = DaemonConfig::new(StateRoot::open(dir.path().join("state")).unwrap());
+    // Not the default `.tmp…` name: a project is never added inside a hidden folder.
+    let dir = tempfile::Builder::new().prefix("flow").tempdir().unwrap();
+    let mut config = DaemonConfig::new(StateRoot::open(&dir.path().join("state")).unwrap());
     config.schedule_tick = None;
     config.workflow_ports_injected = true;
     let daemon = crate::start(config).await.unwrap();

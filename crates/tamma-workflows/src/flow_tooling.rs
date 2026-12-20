@@ -824,6 +824,9 @@ fn check_file(file: &mut File, bytes: &[u8], features: &BTreeMap<String, u32>) -
             needs: None,
         })]
     };
+    if shared_flows::built_in(&file.id) {
+        return only("built_in");
+    }
     let Ok(doc) = parse_json(bytes) else {
         return only("json");
     };

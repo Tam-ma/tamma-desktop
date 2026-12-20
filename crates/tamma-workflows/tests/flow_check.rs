@@ -571,6 +571,19 @@ fn a_trigger_newer_than_the_declared_engine_is_a_finding() {
 }
 
 #[test]
+fn a_built_in_workflows_id_is_a_finding_and_the_loader_refuses_it_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let taken = sample("adl.plan", "1.0.0");
+    write(dir.path(), "adl.plan", "1.0.0", &taken);
+    let report = run(&[dir.path()], &[]);
+    assert_eq!(only(&report).code, "built_in");
+    assert!(report.checked.is_empty());
+    assert!(load(&[("adl.plan", &taken.to_string())])
+        .broken("adl.plan")
+        .is_some());
+}
+
+#[test]
 fn a_well_formed_trigger_nothing_fires_is_refused_by_both() {
     let known = "one of project-added, project-opened, person-request";
     for name in ["project-opend", "chat-request"] {
