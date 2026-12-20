@@ -58,7 +58,10 @@ def respond(prompt, model=None):
             if rule.get("hang"):
                 while True:
                     time.sleep(1)
-            decision = json.loads(sys.stdin.readline())["response"]["response"]["behavior"]
+            answer = sys.stdin.readline()
+            with (home / "decisions.jsonl").open("a") as log:
+                log.write(json.dumps({"match": rule["match"], "answer": answer}) + "\n")
+            decision = json.loads(answer)["response"]["response"]["behavior"]
             if decision != "allow":
                 sys.exit(1)
         if rule.get("wait_for_steer"):

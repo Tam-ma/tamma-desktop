@@ -1,0 +1,39 @@
+name: scratch e2e allow
+on:
+  push:
+    branches: [scratch/e2e-allow-red]
+permissions:
+  contents: read
+jobs:
+  loop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-workspace
+          save-if: false
+      - name: Build
+        run: |
+          cargo test --locked -p tammad --test feature_e2e --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "feature_e2e") | .executable' > bin.txt
+          cat bin.txt
+      - name: Run the test 8 at a time, 25 rounds
+        run: |
+          BIN=$(cat bin.txt); mkdir -p out; fails=0; total=0
+          for r in $(seq 1 25); do
+            for k in $(seq 1 8); do
+              ( start=$(date +%s.%N)
+                if "$BIN" --exact cloud_issue_to_pr_merges_verified_change_without_uploading_content > out/$r-$k.log 2>&1; then echo pass > out/$r-$k.res; else echo fail > out/$r-$k.res; fi
+                echo "$(date +%s.%N) $start" | awk '{printf "%.2f\n", $1-$2}' >> out/$r-$k.res ) &
+            done
+            wait
+          done
+          for f in out/*.res; do total=$((total+1)); head -1 $f | grep -q fail && { fails=$((fails+1)); echo "FAIL ${f%.res} $(tail -1 $f)s"; }; done
+          echo "failures: $fails of $total"
+          sort -n <(for f in out/*.res; do tail -1 $f; done) | awk '{a[NR]=$1} END {print "seconds min",a[1],"median",a[int(NR/2)+1],"max",a[NR]}'
+          first=$(for f in out/*.res; do head -1 $f | grep -q fail && echo ${f%.res}.log; done | head -1)
+          [ -n "$first" ] && { echo "=== $first"; cut -c1-20000 "$first"; }
+          [ "$fails" = 0 ]
