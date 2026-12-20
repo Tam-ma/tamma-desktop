@@ -540,9 +540,10 @@ fn held_tool_call_allow_cut_off_before_its_record_is_rebuilt_at_restart() {
     );
 }
 
-/// A storage error (a failing write, not a slow one) stops automatic approvals: later held calls
-/// fail closed without asking the person about each one, the run's thread is told once, and a
-/// later successful write (the failed record tried again) resumes them, telling the thread.
+/// A storage error (a failing write, not a slow one) stops automatic approvals: a later held call
+/// the rules would allow is asked of the person instead (the ask written durably first), the
+/// run's thread is told once, and a later successful write (the failed record tried again)
+/// resumes them, telling the thread.
 #[test]
 fn held_tool_call_storage_error_stops_automatic_approvals_until_a_write_succeeds() {
     let h = Harness::new();
@@ -550,12 +551,13 @@ fn held_tool_call_storage_error_stops_automatic_approvals_until_a_write_succeeds
     wf.governance_dial_set(json!({"value": 75}), "local:test")
         .unwrap();
     let row = start_running_workflow(&h, &wf);
-    let notes = |kind: &str| {
+    let notes_in = |kind: &str, run: &str| {
         h.events_of("ORC.MESSAGE.APPENDED")
             .into_iter()
-            .filter(|e| e["kind"] == kind)
+            .filter(|e| e["kind"] == kind && e["workflowId"] == run)
             .count()
     };
+    let notes = |kind: &str| notes_in(kind, &row.workflow_id);
 
     wf.fail_held_records_for_tests(true);
     // The allow the rules already gave stands; its record's write fails afterwards.
@@ -572,36 +574,146 @@ fn held_tool_call_storage_error_stops_automatic_approvals_until_a_write_succeeds
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 
-    // Later calls fail closed: denied, no task for the person, the thread told once.
-    for key in ["refused-1", "refused-2", "refused-3"] {
-        let res = wf
-            .authorize_held_tool_call(Some(&row), &read_under_dial(key), || false)
-            .unwrap();
-        match res {
-            HeldToolDecision::Deny {
-                decider: "rules",
-                reason,
-                ..
-            } => assert!(
-                reason.contains("cannot save its approval records"),
-                "{reason}"
-            ),
-            other => panic!("a storage error must fail closed: {other:?}"),
+    // Later calls the rules would allow are asked instead: a task for the person, the ask
+    // committed before it waits, and the person's answer is the outcome.
+    let wf = Arc::new(wf);
+    for (key, accept) in [("asked-1", true), ("asked-2", false)] {
+        let before = wf.durable_commits_for_tests();
+        let worker = {
+            let wf = wf.clone();
+            let row = row.clone();
+            std::thread::spawn(move || {
+                wf.authorize_held_tool_call(Some(&row), &read_under_dial(key), || false)
+                    .unwrap()
+            })
+        };
+        let until = Instant::now() + std::time::Duration::from_secs(5);
+        let task = loop {
+            let inbox = wf
+                .task_inbox(json!({"workflow_id": row.workflow_id}))
+                .unwrap();
+            if let Some(t) = inbox["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["action_key"] == "fs.read" && t["state"] == "pending")
+            {
+                break t.clone();
+            }
+            assert!(
+                Instant::now() < until,
+                "a would-be automatic allow was not asked of the person: {inbox}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(
+            wf.durable_commits_for_tests() > before,
+            "the ask is committed before it waits"
+        );
+        assert!(
+            task["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("cannot save its approval records")),
+            "the ask says why: {task}"
+        );
+        respond(
+            &wf,
+            &task,
+            if accept { "accept" } else { "reject" },
+            json!({}),
+        );
+        let res = worker.join().unwrap();
+        if accept {
+            assert!(
+                matches!(
+                    res,
+                    HeldToolDecision::Allow {
+                        decider: "user",
+                        ..
+                    }
+                ),
+                "{res:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    res,
+                    HeldToolDecision::Deny {
+                        decider: "user",
+                        ..
+                    }
+                ),
+                "{res:?}"
+            );
         }
     }
-    let inbox = wf
-        .task_inbox(json!({"workflow_id": row.workflow_id}))
-        .unwrap();
+    let asked: Vec<_> = h
+        .events_of(DECISION_MADE_EVENT)
+        .into_iter()
+        .filter(|e| e["decider"] == "rules" && e["actionKey"] == "fs.read" && e["escalate"] == true)
+        .collect();
+    assert_eq!(
+        asked.len(),
+        2,
+        "each ask is audited as the rules' escalation: {asked:?}"
+    );
     assert!(
-        inbox["tasks"]
+        asked.iter().all(|e| e["askReason"] == "storage_trouble"),
+        "the audit says why it asked: {asked:?}"
+    );
+    // With no run inbox to ask in, the call is refused, and the refusal says why.
+    match wf
+        .authorize_held_tool_call(None, &read_under_dial("no-inbox"), || false)
+        .unwrap()
+    {
+        HeldToolDecision::Deny { reason, .. } => assert!(
+            reason.contains("cannot save its approval records") && reason.contains("no run inbox"),
+            "{reason}"
+        ),
+        other => panic!("no inbox to ask in must refuse: {other:?}"),
+    }
+    wf.flush();
+    assert_eq!(notes("approvals.storage_failed"), 1, "told once");
+
+    // Another run, whose own record never failed, is told too when its call is asked instead.
+    let other = start_running_workflow(&h, &wf);
+    let worker = {
+        let (wf, other) = (wf.clone(), other.clone());
+        std::thread::spawn(move || {
+            wf.authorize_held_tool_call(Some(&other), &read_under_dial("other-run"), || false)
+                .unwrap()
+        })
+    };
+    let until = Instant::now() + std::time::Duration::from_secs(5);
+    let task = loop {
+        let inbox = wf
+            .task_inbox(json!({"workflow_id": other.workflow_id}))
+            .unwrap();
+        if let Some(t) = inbox["tasks"]
             .as_array()
             .unwrap()
             .iter()
-            .all(|t| t["action_key"] != "fs.read"),
-        "the person is never asked about each call: {inbox}"
-    );
+            .find(|t| t["action_key"] == "fs.read")
+        {
+            break t.clone();
+        }
+        assert!(
+            Instant::now() < until,
+            "the other run's call was not asked: {inbox}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    respond(&wf, &task, "reject", json!({}));
+    assert!(matches!(
+        worker.join().unwrap(),
+        HeldToolDecision::Deny { .. }
+    ));
     wf.flush();
-    assert_eq!(notes("approvals.storage_failed"), 1, "told once");
+    assert_eq!(
+        notes_in("approvals.storage_failed", &other.workflow_id),
+        1,
+        "the other run is told once too"
+    );
 
     // Recovery: the failed record's next try succeeds.
     wf.fail_held_records_for_tests(false);
@@ -1233,6 +1345,7 @@ fn held_tool_call_worker_win_waits_past_2s_and_automated_approval_respects_timeo
 /// asked, and a `DECISION.TARGET.MISSED` WARN records it. A hard refusal still wins.
 #[test]
 fn held_tool_call_past_target_keeps_the_rules_outcome_and_warns() {
+    let logs = captured_logs();
     let past_deadline = Instant::now() - std::time::Duration::from_millis(50);
     let over_target = |key: &'static str| HeldToolCall {
         step: "plan",
@@ -1351,7 +1464,57 @@ fn held_tool_call_past_target_keeps_the_rules_outcome_and_warns() {
             } => assert!(reason.contains("secret")),
             other => panic!("hard refusal must still win past the target: {other:?}"),
         }
+        // The durable path reports the miss too, with the refusal's own outcome.
+        wf.flush();
+        let slow: Vec<_> = h
+            .events_of("DECISION.TARGET.MISSED")
+            .into_iter()
+            .filter(|e| e["actionKey"] == "fs.read.secrets")
+            .collect();
+        assert_eq!(slow.len(), 1, "{slow:?}");
+        assert_eq!(slow[0]["outcome"], "refuse");
     }
+
+    // Every miss is logged at WARN.
+    let logs = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+    for action in ["fs.read", "fs.read.secrets"] {
+        assert!(
+            logs.lines().any(|l| l.contains("WARN")
+                && l.contains("longer than its target")
+                && l.contains(&format!("action=\"{action}\""))),
+            "no WARN for {action}: {logs}"
+        );
+    }
+}
+
+/// Everything every test in this binary logs, from the first call on.
+fn captured_logs() -> Arc<std::sync::Mutex<Vec<u8>>> {
+    use std::sync::Mutex;
+    static LOGS: std::sync::OnceLock<Arc<Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
+    LOGS.get_or_init(|| {
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let sink = Sink(logs.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("no other test in this binary sets the logger");
+        logs
+    })
+    .clone()
 }
 
 /// R4-P1: A blocked outbox event sink MUST NOT block returning a committed approval decision to

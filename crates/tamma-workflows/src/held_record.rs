@@ -16,8 +16,9 @@
 //! - **A record is written once.** A record whose `held_tool_decisions` row exists is skipped, so
 //!   a replay after a commit that was not yet taken off the journal adds nothing.
 //! - **A storage error stops automatic approvals.** A write that fails (an error, not a slow
-//!   write) puts the store in trouble: no new held call is allowed automatically, without asking
-//!   the person about each one, until the writer's next write succeeds (the failed record, tried
+//!   write) puts the store in trouble: a new held call the rules would allow is asked of the
+//!   person instead (that ask is written durably before it waits), until the writer's next write
+//!   succeeds (the failed record, tried
 //!   again every [`RETRY`], or with nothing left to write a probe write). The Orchestrator is told
 //!   once in each affected run's thread when it starts, and again when it ends.
 
@@ -53,14 +54,23 @@ pub const NOTE_STORAGE_FAILED: &str = "approvals.storage_failed";
 pub const NOTE_STORAGE_RECOVERED: &str = "approvals.storage_recovered";
 
 const STORAGE_FAILED_TEXT: &str = "Tamma could not save its tool-approval records, so it has \
-stopped approving tool calls by itself until saving works again. Until then, calls it would \
-have approved are refused; you are not asked about each one.";
+stopped approving tool calls by itself until saving works again. Until then, the person is \
+asked about each call it would have approved.";
 const STORAGE_RECOVERED_TEXT: &str = "Tamma can save its tool-approval records again, so it \
 approves tool calls by itself again.";
 
-/// The reason a held call is refused while the store is in trouble.
-pub const STORAGE_TROUBLE_REFUSAL: &str = "Refused: Tamma cannot save its approval records right \
-now, so it approves nothing by itself until it can. Continue without using it.";
+/// The reason on the person's task for a call the rules would allow, asked while the store is in
+/// trouble.
+pub const STORAGE_TROUBLE_ASK: &str = "Tamma cannot save its approval records right now, so it \
+asks you about tool calls it would otherwise approve by itself.";
+
+/// The refusal of such a call when no run inbox is attached to ask the person.
+pub const STORAGE_TROUBLE_NO_INBOX: &str = "Refused: Tamma cannot save its approval records right \
+now, so it approves nothing by itself, and no run inbox is attached to ask the person. Continue \
+without using it.";
+
+/// The audit's `askReason` for such an ask.
+pub const ASK_REASON_STORAGE: &str = "storage_trouble";
 
 /// One allowed held call's record, as the journal keeps it: the request with the rules'
 /// answer, everything the store needs to hold it.

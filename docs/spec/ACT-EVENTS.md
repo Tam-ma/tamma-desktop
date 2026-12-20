@@ -399,6 +399,24 @@ the `DECISION.AUDIT.MADE` with `decider: user` and the same `requestId`; its `sh
 request's. A reason typed with "Allow once" is kept on the turn's `approval_resolved` event,
 redacted and capped as a deny reason is; it never reaches the audit.
 
+### `DECISION.TARGET.MISSED`
+
+A WARN event: a held tool call's rules decision took longer than its 100 ms target, measured from
+gate entry. It is written in the same transaction as the call's `DECISION.AUDIT.MADE` (for an
+automatic allow, by the writer after the answer), and the same miss is logged at WARN. It never
+changes the outcome.
+
+| field | what |
+|---|---|
+| `step` | The step whose allowlist the call was outside. |
+| `toolCall` | The tool's name. |
+| `actionKey` | The action id the call was classified as. |
+| `outcome` | The rules' outcome: `proceed`, `refuse` or `escalate`. |
+| `decisionMs` | The rules' own time, as on the audit. |
+| `targetMs` | The target it missed. |
+
+Tags: `projectId`, `workflowId` (the run id, or `standalone`).
+
 ## Tamma's own acts
 
 What Tamma itself does outside an agent's tool call is recorded too: every program it starts,
@@ -590,7 +608,7 @@ A held tool call (one outside the step's allowlist) records its rules decision t
 
 A held call the rules allow (under the dial, remembered, or a managed rule) is answered before its record is written. The record is appended to a journal under the workflows folder before the answer, with no fsync, and a writer commits `DECISION.AUDIT.MADE` after it. On the next start, any journaled record that was not committed is rebuilt from the journal, with its decider and reason. Only a machine crash or power loss before that commit can lose the record; the call itself was allowed. A refusal and a question for the person are written durably before they are returned.
 
-When that writer gets a storage error, Tamma stops approving held calls by itself: later calls are refused (`Refused: Tamma cannot save its approval records…`), without asking the person about each one. The Orchestrator's chat gets one `ORC.MESSAGE.APPENDED` note (`kind: "approvals.storage_failed"`) per run. Storage has recovered at the writer's next successful commit: a retry of the failed record, or a probe write when none is waiting, every 250 ms. Automatic approvals then resume, and each noted run gets `kind: "approvals.storage_recovered"`.
+When a held decision cannot be saved (the writer's commit, or a refusal's or ask's own commit, fails with an error), Tamma stops approving held calls by itself: a later call the rules would allow is asked of the person instead, written durably before it waits, with `askReason: "storage_trouble"` on its rules audit. A call with no run inbox to ask in is refused. The Orchestrator's chat gets one `ORC.MESSAGE.APPENDED` note (`kind: "approvals.storage_failed"`) per run. Storage has recovered at the writer's next successful commit: a retry of the failed record, or a probe write when none is waiting, every 250 ms. Automatic approvals then resume, and each noted run gets `kind: "approvals.storage_recovered"`.
 
 The shape and the request id stay in the table. They never go into the events. A tool call that
 a remembered entry answered still records its `DECISION.AUDIT.MADE`, with reason code

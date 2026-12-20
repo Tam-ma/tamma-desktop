@@ -7753,6 +7753,9 @@ impl Workflows {
             resolved: crate::governance::ResolvedThreshold,
             audit: crate::decision::AuditEvent,
             effective: Decision,
+            /// The rules would allow it, but a storage error stopped automatic approvals: the
+            /// person is asked instead.
+            storage_trouble: bool,
         }
         let rules_of = |c: &rusqlite::Connection| -> Result<Option<Ruled>> {
             if let Some(wf) = workflow {
@@ -7802,11 +7805,17 @@ impl Workflows {
             let (_decision, mut audit) =
                 DecisionModule::with_rules(resolved.dial).decide_with_audit(&decision_req);
             // The 100 ms is a measured target, never a switch: the outcome is the rules' own.
-            let effective = if refused {
+            let mut effective = if refused {
                 Decision::Denied
             } else {
                 resolved.decision
             };
+            // A storage error stopped automatic approvals: what the rules would allow is asked.
+            let storage_trouble =
+                effective == Decision::Automated && self.store_arc().held.in_trouble();
+            if storage_trouble {
+                effective = Decision::Human;
+            }
             audit.decider = DeciderKind::Rules;
             match effective {
                 Decision::Automated => {
@@ -7829,6 +7838,7 @@ impl Workflows {
                 resolved,
                 audit,
                 effective,
+                storage_trouble,
             }))
         };
 
@@ -7889,50 +7899,18 @@ impl Workflows {
         // path: never a wait on the writer's lock or a commit.
         let first = self.read_readonly(|c| rules_of(c))?;
         let decision_ms = rules_ms(std::time::Instant::now());
+        if first.as_ref().is_some_and(|r| r.storage_trouble) {
+            // The run's thread is told once that automatic approvals stopped.
+            crate::held_record::HeldRecorder::note_trouble(
+                &self.store_arc(),
+                workflow.map(|w| w.workflow_id.as_str()),
+            );
+        }
         if call.hard_refusal.is_none() && call.role_denied.is_none() {
             if let Some(ruled) = first {
                 if ruled.effective == Decision::Automated {
                     let over = target_ms.is_some_and(|t| decision_ms > t);
                     let store = self.store_arc();
-                    if store.held.in_trouble() {
-                        // A storage error stopped automatic approvals: fail closed, never ask
-                        // the person about each call; the run's thread is told once.
-                        crate::held_record::HeldRecorder::note_trouble(
-                            &store,
-                            workflow.map(|w| w.workflow_id.as_str()),
-                        );
-                        // The refusal is recorded before it is answered when the store takes
-                        // it; when it does not, the call is refused all the same.
-                        let mut audit = ruled.audit.clone();
-                        audit.outcome = DecisionOutcome::Refuse;
-                        audit.choice = Some(ChoiceId::deny());
-                        let recorded = self.tx_commit_or_rollback_deferred_flush(|tx| {
-                            emit_decision_audit_with_extra_keyed(
-                                tx,
-                                &audit,
-                                &audit_extra(&audit, decision_ms, over),
-                            )?;
-                            upsert_held_tool_decision(
-                                tx,
-                                &decision_key_owned,
-                                "refuse",
-                                "rules",
-                                Some(crate::held_record::STORAGE_TROUBLE_REFUSAL),
-                                decision_ms,
-                                over,
-                                &now,
-                            )?;
-                            Ok(TxOutcome::<(), ()>::Commit(()))
-                        });
-                        if let Err(e) = recorded {
-                            tracing::warn!(error = %e, "a fail-closed held refusal was not recorded");
-                        }
-                        return Ok(HeldToolDecision::Deny {
-                            decider: "rules",
-                            reason: crate::held_record::STORAGE_TROUBLE_REFUSAL.to_owned(),
-                            decision_ms,
-                        });
-                    }
                     if cancelled() || !try_claim_commit() {
                         mark_expired_best_effort(
                             "approval timed out or step cancelled",
@@ -8002,6 +7980,7 @@ impl Workflows {
                     resolved,
                     audit,
                     effective: effective_decision,
+                    storage_trouble,
                 }) = rules_of(tx)?
                 else {
                     return Ok(TxOutcome::Commit(RulesStep::Deny {
@@ -8011,7 +7990,10 @@ impl Workflows {
                 };
                 let initial_decision_ms = decision_ms;
                 let over_target = target_ms.is_some_and(|t| initial_decision_ms > t);
-                let extra = audit_extra(&audit, initial_decision_ms, over_target);
+                let mut extra = audit_extra(&audit, initial_decision_ms, over_target);
+                if storage_trouble {
+                    extra.push(("askReason", json!(crate::held_record::ASK_REASON_STORAGE)));
+                }
                 emit_decision_audit_with_extra_keyed(tx, &audit, &extra)?;
                 if let Some(slow) = slow_of(&audit, initial_decision_ms) {
                     crate::events::ev(crate::held_record::DECISION_TARGET_MISSED, slow)
@@ -8082,15 +8064,19 @@ impl Workflows {
                     }
                     Decision::Human => {
                         let Some(wf) = workflow else {
-                            let reason = format!(
-                                "Orchestrator denied '{}' ({}): action level {} exceeds \
+                            let reason = if storage_trouble {
+                                crate::held_record::STORAGE_TROUBLE_NO_INBOX.to_owned()
+                            } else {
+                                format!(
+                                    "Orchestrator denied '{}' ({}): action level {} exceeds \
                                  automation dial {} and no workflow inbox is attached to ask \
                                  the person. Continue without using it.",
-                                call.tool_call,
-                                call.action_key,
-                                resolved.min_autonomy,
-                                resolved.dial,
-                            );
+                                    call.tool_call,
+                                    call.action_key,
+                                    resolved.min_autonomy,
+                                    resolved.dial,
+                                )
+                            };
                             upsert_held_tool_decision(
                                 tx,
                                 &decision_key_owned,
@@ -8189,7 +8175,11 @@ impl Workflows {
                                     summary: summary_text,
                                     subject: subject_val,
                                     action_key: call.action_key.to_owned(),
-                                    reason: "Your approval is required.".into(),
+                                    reason: if storage_trouble {
+                                        crate::held_record::STORAGE_TROUBLE_ASK.into()
+                                    } else {
+                                        "Your approval is required.".into()
+                                    },
                                     always_escalate: resolved.always_escalate,
                                 },
                                 &now,
