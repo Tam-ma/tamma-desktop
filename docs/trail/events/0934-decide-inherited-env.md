@@ -72,7 +72,17 @@ Shepherd rulings on the review of this PR:
   path that builds a context (each approvals path, the turn's refresh and shell folders, the
   hub's record call, hooks and check commands), not by a sweep.
 
+- The matcher's own `cd` tracking never read an inherited `CDPATH`, on main either: only the
+  shell reader did, so `cd sub && …` was placed in the project while the shell may enter
+  `$CDPATH/sub`. It found this once the rule's test classified with the command map:
+  `classify_call` without one reads every line as `shell.run`, so the test compared 85 with 85
+  and could not see any rule.
+- `env -i`/`env -u` on a git command that reaches a remote is already 101 whatever the
+  environment, so their removal is tested part by part, on the rule that reads the variable.
+
 ## Keep doing
+- Classify with the command map in a rule's test, and check the two sides differ before
+  trusting either level.
 - Mutation-check each new test against the old code: the first version of the map test passed
   with the bug restored.
 
