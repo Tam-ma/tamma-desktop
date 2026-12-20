@@ -1176,7 +1176,7 @@ fn stream_json_argv_carries_exact_tool_and_turn_restrictions() {
     ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
     let caps = ClaudeDriver::new().capabilities(&ctx);
     assert!(caps.enforces_tool_allowlist && caps.enforces_max_turns);
-    assert!(caps.satisfies(Some(&["Read".to_owned()]), Some(3)));
+    assert!(caps.satisfies(Some(&["Read".to_owned()])));
 
     let launch = ClaudeDriver::new()
         .prepare(&ctx, &restricted(Some(&["Read", "Grep"]), Some(3)))
@@ -1578,9 +1578,12 @@ fn session_gate_denies_tools_outside_the_allowlist_without_asking() {
         m.emit(can_use_tool("r1", "Bash"));
         let a = m.recv();
         assert_eq!(a["response"]["response"]["behavior"], "deny");
-        assert_eq!(
-            a["response"]["response"]["message"],
-            "the tool is not in this turn's allowlist"
+        let msg = a["response"]["response"]["message"]
+            .as_str()
+            .expect("denial carries reason");
+        assert!(
+            msg.contains("Bash") && msg.contains("not in this step's allowed tools"),
+            "unexpected denial reason: {msg}"
         );
         m.emit(can_use_tool("r2", "Read"));
         let b = m.recv();
@@ -1611,6 +1614,75 @@ fn session_gate_denies_tools_outside_the_allowlist_without_asking() {
         asked.load(Ordering::SeqCst),
         1,
         "only the allowlisted tool reaches the operator"
+    );
+}
+
+/// A held decider that records every call routed to it and allows them.
+#[derive(Default)]
+struct RecordingHeldDecider {
+    plain: AtomicUsize,
+    held: std::sync::Mutex<Vec<String>>,
+}
+
+impl crate::driver::ApprovalHandler for RecordingHeldDecider {
+    fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
+        self.plain.fetch_add(1, Ordering::SeqCst);
+        ApprovalDecision::AllowOnce
+    }
+
+    fn decide_outside_allowlist(
+        &self,
+        _req: &ApprovalRequest,
+        violation: &crate::tool_allowlist::AllowlistViolation,
+        _gate: &crate::driver::ApprovalGate,
+    ) -> (ApprovalDecision, bool) {
+        self.held.lock().unwrap().push(violation.tool_name.clone());
+        (ApprovalDecision::AllowOnce, true)
+    }
+}
+
+/// A Claude call outside the step's allowlist is routed to the held decider (the Orchestrator's
+/// rules) and its answer is what Claude gets; an allowlisted call takes the plain path. `Edit`
+/// in the allowlist does not let `Write` through: `Write` is held.
+#[test]
+fn session_gate_routes_calls_outside_the_allowlist_to_the_held_decider() {
+    let (peer, _) = mock(|m| {
+        m.recv();
+        for (id, tool) in [("r1", "Bash"), ("r2", "Write"), ("r3", "Edit")] {
+            m.emit(can_use_tool(id, tool));
+            let a = m.recv();
+            assert_eq!(
+                a["response"]["response"]["behavior"], "allow",
+                "{tool}: {a}"
+            );
+        }
+        m.emit(ok_result("done"));
+        m.wait_eof();
+    });
+    let decider = Arc::new(RecordingHeldDecider::default());
+    let (_sink, exec) = collecting();
+    let exec = exec.with_approvals(decider.clone());
+    let wire = StreamJsonWire;
+    let allow = vec!["Read".to_owned(), "Edit".to_owned()];
+    drive_session_restricted(
+        peer,
+        &wire,
+        &[wire.user_frame("go")],
+        &exec,
+        limits(),
+        Some(&allow),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        *decider.held.lock().unwrap(),
+        vec!["Bash".to_owned(), "Write".to_owned()],
+        "the calls outside the allowlist reach the held decider, in order"
+    );
+    assert_eq!(
+        decider.plain.load(Ordering::SeqCst),
+        1,
+        "the allowlisted Edit takes the plain path"
     );
 }
 
