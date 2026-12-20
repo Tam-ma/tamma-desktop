@@ -21,7 +21,7 @@ leftovers step starts `project.processes.stop`, so the stop flow's floors apply 
 
 The flow owns its limits: load per CPU, free memory, free disk, heavy steps at once, how long a
 step queues, and how often it looks again. The engine's gate before test runs, mutation runs
-and the screen check reads those limits from the same shipped definition. The code holds only
+and the screen check reads those limits from the same definition. The code holds only
 the ceilings, at least one heavy step, and a minimum look-again interval.
 
 The daemon turns the gate on, and test binaries leave it off. A CI runner's free disk after a
@@ -32,8 +32,7 @@ The first review found the check could stop a live thread's preview on a status 
 that the gate read the machine while holding its lock, so one hanging read stalled every heavy
 step. It also found unreadable values counted as fine, and a broken flow switched the gate off.
 
-Now `stop_on` in the flow names the triggers that may stop leftovers (a person's request by
-default). Reads run on one bounded worker with the flow's timeout. An unreadable input makes
+Now `stop_on` in the flow names the triggers that may stop leftovers (a person's request, say). Reads run on one bounded worker with the flow's timeout. An unreadable input makes
 its limit `unknown`, and the flow says per limit whether unknown holds. A broken flow gates with
 the code's own ceilings. The queue is first in, first out, per-kind limits are flow params, and
 `on_timeout` fails a step on a full disk. Cancelled runs and shutdown leave the queue.
