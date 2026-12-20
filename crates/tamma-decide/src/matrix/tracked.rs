@@ -33,13 +33,13 @@ const MAX_LISTING_BYTES: usize = 16 * 1024;
 /// - Author and committer names and dates, `GIT_MERGE_AUTOEDIT`, `GIT_TERMINAL_PROMPT` and
 ///   `GIT_OPTIONAL_LOCKS` change what a commit says or whether git asks or locks, not where it
 ///   reads or writes.
-/// - `GIT_PAGER`, `GIT_ASKPASS`, `GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_EDITOR` and
-///   `GIT_SEQUENCE_EDITOR` name programs git runs. They are here because the launcher never
-///   passes one through from tammad's environment: it sets `GIT_PAGER` to `cat` itself, and
-///   `GIT_ASKPASS` and `GIT_SSH_COMMAND` are names an account may not set either
-///   (`launch_env::FORBIDDEN_EXACT`). `GIT_SSH`, `GIT_EDITOR` and `GIT_SEQUENCE_EDITOR` are not
-///   forbidden: a person may set them on an account, and then the agent runs that program.
-///   None of them chooses the repository, index, work tree or config a command reads.
+/// - `GIT_PAGER`, `GIT_ASKPASS`, `GIT_SSH_COMMAND` and `GIT_SSH` name programs git runs. They
+///   are here because none reaches an agent but as Tamma sets it: the launcher passes none
+///   through from tammad's environment, sets `GIT_PAGER` to `cat` itself, and refuses the other
+///   three as an account's variables (`launch_env::FORBIDDEN_EXACT`).
+/// - `GIT_EDITOR` and `GIT_SEQUENCE_EDITOR` name an editor too, and an account may set them: a
+///   person chose that program. An agent's turn can't use an interactive editor, and neither
+///   chooses the repository, index, work tree or config a command reads.
 ///
 /// Added by shepherd ruling, so a terminal with tracing or a company CA can still commit:
 /// - `GIT_CURL_VERBOSE` only prints the HTTP exchange.

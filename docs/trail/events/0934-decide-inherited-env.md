@@ -101,6 +101,8 @@ Shepherd rulings on the re-review at `e1b77291a`:
    `GIT_LFS_…` is four named variables, not a family: git-lfs runs as a filter program.
 10. On the re-check at `75d8fde28`: a nested shell's `unset` removes nothing; the drop list is
     read on every word; an indirect setter after an `unset` ends every removal.
+11. `GIT_SSH` is refused as an account's variable, like `GIT_SSH_COMMAND`. `GIT_EDITOR` and
+    `GIT_SEQUENCE_EDITOR` stay allowed.
 
 ## What we learned
 - The map's own examples were checked against tammad's environment. With `line` set, the
@@ -132,8 +134,11 @@ Shepherd rulings on the re-review at `e1b77291a`:
 - The normalizer flattens `bash -c 'unset X'; git …` into `unset X ; git …`, which passed
   every check made on the flat text. A pass that reads the flat parts needs to know which of
   them ran in another shell; the original text alone doesn't say where a part came from.
-- `GIT_SSH`, `GIT_EDITOR` and `GIT_SEQUENCE_EDITOR` are not `FORBIDDEN_EXACT`: an account may
-  set them. Only `GIT_ASKPASS` and `GIT_SSH_COMMAND` (and `GIT_EXEC_PATH`) are.
+- `GIT_SSH` was not `FORBIDDEN_EXACT` though `GIT_SSH_COMMAND`, the same power, was: an
+  account could name the program git runs for ssh. It is now (shepherd ruling 11).
+  `GIT_EDITOR` and `GIT_SEQUENCE_EDITOR` stay an account's to set: a person chose that editor,
+  an agent's turn can't use one, and neither chooses the repository, index, work tree or
+  config.
 - Read a list's role before reasoning from it: `FORBIDDEN_EXACT` in `launch_env.rs` names
   what an account override may not set, which looked like a pass-through list in review.
 
