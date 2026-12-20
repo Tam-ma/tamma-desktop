@@ -327,6 +327,64 @@ describe("DevRunCard", () => {
     expect(sent.filter((o) => o.op === "devruns_respond")[0]).toMatchObject({ choice: "known_issue_fix_next" });
   });
 
+  it("lets the person restore red tests a passing attempt edited, or approve the edit with its reason", async () => {
+    const run = {
+      run_id: "cod-e",
+      kind: "coding",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      status: "active",
+      stage: "green",
+      waiting_for: "human",
+      waiting_for_you: true,
+      wait: {
+        wait_id: "wait-green-1",
+        stage_id: "green",
+        kind: "escalation",
+        reason_code: "red_tests_edited",
+        question: "The last attempt passed the tests but changed the failing tests written first.",
+        options: [{ id: "restore_red_tests" }, { id: "approve_red_edit" }, { id: "abort" }],
+        questions: [],
+      },
+    };
+    const sent = serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    const choices = screen.getAllByTestId("devrun-choice");
+    expect(choices.map((b) => b.dataset["choice"]).sort()).toEqual(["abort", "approve_red_edit", "restore_red_tests"]);
+    const approve = choices.find((b) => b.dataset["choice"] === "approve_red_edit")!;
+    expect(approve).toHaveTextContent(en["devruns.choice.approve_red_edit"]);
+    // Approving needs the reason; restoring does not need words.
+    expect(approve).toBeDisabled();
+    expect(choices.find((b) => b.dataset["choice"] === "restore_red_tests")!).toBeEnabled();
+    await userEvent.type(screen.getByTestId("devrun-note"), "AC-2 only asks for a non-empty greeting.");
+    expect(approve).toBeEnabled();
+    await userEvent.click(approve);
+    expect(sent.filter((o) => o.op === "devruns_respond")[0]).toMatchObject({ choice: "approve_red_edit", note: "AC-2 only asks for a non-empty greeting." });
+  });
+
+  it("lets a debug hand-off send the work back to coding with a direction", async () => {
+    const run = debugRun("dbg-b", "wait-hypothesize-1", {
+      stage: "hypothesize",
+      wait: {
+        wait_id: "wait-hypothesize-1",
+        stage_id: "hypothesize",
+        kind: "escalation",
+        reason_code: "no_root_cause",
+        question: "Tamma did not confirm a root cause in 4 rounds.",
+        options: [{ id: "more_info" }, { id: "back_to_coding" }, { id: "escalate" }],
+        questions: [],
+      },
+    });
+    const sent = serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    const back = screen.getAllByTestId("devrun-choice").find((b) => b.dataset["choice"] === "back_to_coding")!;
+    expect(back).toHaveTextContent(en["devruns.choice.back_to_coding"]);
+    expect(back).toBeDisabled();
+    await userEvent.type(screen.getByTestId("devrun-note"), "Lower-case the greeting.");
+    await userEvent.click(back);
+    expect(sent.filter((o) => o.op === "devruns_respond")[0]).toMatchObject({ choice: "back_to_coding", note: "Lower-case the greeting." });
+  });
+
   it("asks once what to do about a program Tamma could not install: skip its checks, an alternative, or stop", async () => {
     const question = "Fixing the cause: this needs wrangler, and Tamma could not install it because a global install was refused. How should it go on: skip the checks that need wrangler, use an alternative (say which), or stop?";
     const run = {
