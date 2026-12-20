@@ -431,10 +431,12 @@ impl GatherParams {
     }
 }
 
-/// The fewest rows a flow may read per source: fewer would answer from almost nothing.
-pub const MIN_ROWS: usize = 5;
-/// The shortest claim line a flow may ask for: shorter cuts most claims to nothing useful.
-pub const MIN_CLAIM_CHARS: usize = 80;
+/// The fewest rows a flow may read per source: a safety floor (a source is always read). How
+/// many make a good answer is the flow's to say.
+pub const MIN_ROWS: usize = 1;
+/// The shortest claim line a flow may ask for: a safety floor (a claim is never empty). How
+/// long makes a good answer is the flow's to say.
+pub const MIN_CLAIM_CHARS: usize = 1;
 
 /// `value` of `step`'s `limit` within `[floor, ceiling]`, or why not.
 fn within(
