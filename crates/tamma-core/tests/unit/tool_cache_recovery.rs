@@ -104,6 +104,7 @@ fn an_interrupted_full_folder_cache_reloads_expired_entries_and_retains_recent_o
     let stale = FolderFacts {
         real: None,
         writable_by_others: true,
+        inherited_volume_write: false,
     };
     let mut entries: HashMap<_, _> = (0..4095)
         .map(|n| {

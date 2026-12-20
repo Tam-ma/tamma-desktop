@@ -85,6 +85,7 @@ fn canonical_driver(raw: &str) -> Result<&'static str, CommandError> {
         other => Err(CommandError {
             code: "PROVIDER.UNKNOWN_DRIVER".into(),
             message: format!("unsupported CLI provider driver `{other}`"),
+            details: None,
         }),
     }
 }
@@ -878,7 +879,11 @@ pub fn detect_driver_in_env(
             let err = if out.timed_out {
                 Some("Version check timed out.".to_owned())
             } else if !out.success {
-                Some(format!("`--version` exited with {:?}.", out.code))
+                Some(tamma_core::version_check::failure_detail(
+                    out.code,
+                    &out.stdout,
+                    &out.stderr,
+                ))
             } else {
                 None
             };
@@ -958,6 +963,7 @@ pub async fn detect_provider(
             return Err(CommandError {
                 code: "PROVIDER.INVALID_BINARY".into(),
                 message: "invalid binary path".into(),
+                details: None,
             });
         }
     }
@@ -968,6 +974,7 @@ pub async fn detect_provider(
         .map_err(|_| CommandError {
             code: "PROVIDER.DETECT_FAILED".into(),
             message: "provider detection task failed".into(),
+            details: None,
         })
 }
 
@@ -996,6 +1003,7 @@ pub async fn detect_providers(
         let det = h.await.map_err(|_| CommandError {
             code: "PROVIDER.DETECT_FAILED".into(),
             message: "provider detection task failed".into(),
+            details: None,
         })?;
         out.push(det);
     }

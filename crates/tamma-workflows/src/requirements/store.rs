@@ -410,6 +410,66 @@ pub(crate) fn earlier_in_thread(
     Ok(follows.then_some(run_id))
 }
 
+/// A requirements run's trouble with its current step (schema 19), kept across restarts and
+/// resumes so a step that keeps failing ends: replies in a row that did not succeed, the
+/// failed ones among them, pauses in a row, and until when the step is paused (`i64::MAX`:
+/// until the person continues).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct StageTrouble {
+    pub in_a_row: u32,
+    pub failed: u32,
+    pub pauses: u32,
+    pub paused_until_ms: Option<i64>,
+}
+
+impl StageTrouble {
+    /// Whether the step is paused at `now_ms`.
+    pub(crate) fn paused_at(&self, now_ms: i64) -> bool {
+        self.paused_until_ms.is_some_and(|until| now_ms < until)
+    }
+}
+
+pub(crate) fn trouble(conn: &Connection, run_id: &str) -> Result<StageTrouble> {
+    Ok(conn
+        .query_row(
+            "SELECT trouble_in_a_row, failed_in_a_row, pauses_in_a_row, paused_until_ms
+             FROM requirements_runs WHERE run_id = ?1",
+            [run_id],
+            |r| {
+                Ok(StageTrouble {
+                    in_a_row: r.get(0)?,
+                    failed: r.get(1)?,
+                    pauses: r.get(2)?,
+                    paused_until_ms: r.get(3)?,
+                })
+            },
+        )
+        .optional()?
+        .unwrap_or_default())
+}
+
+pub(crate) fn set_trouble(conn: &Connection, run_id: &str, t: &StageTrouble) -> Result<()> {
+    conn.execute(
+        "UPDATE requirements_runs SET trouble_in_a_row = ?2, failed_in_a_row = ?3,
+            pauses_in_a_row = ?4, paused_until_ms = ?5 WHERE run_id = ?1",
+        params![run_id, t.in_a_row, t.failed, t.pauses, t.paused_until_ms],
+    )?;
+    Ok(())
+}
+
+/// Clears the stage trouble of the active requirements runs of work run `workflow_id` that
+/// Tamma paused or stopped, so their step runs again. One guarded write: a count recorded
+/// meanwhile by the driver is never lost to a stale read.
+pub(crate) fn release_trouble(conn: &Connection, workflow_id: &str) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE requirements_runs SET trouble_in_a_row = 0, failed_in_a_row = 0,
+            pauses_in_a_row = 0, paused_until_ms = NULL
+         WHERE work_workflow_id = ?1 AND status = ?2
+           AND (paused_until_ms IS NOT NULL OR pauses_in_a_row > 0)",
+        params![workflow_id, status::ACTIVE],
+    )?)
+}
+
 pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
     fn parse<T: serde::de::DeserializeOwned + Default>(s: String) -> T {
         serde_json::from_str(&s).unwrap_or_default()

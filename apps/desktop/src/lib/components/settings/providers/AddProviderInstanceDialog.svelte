@@ -461,6 +461,9 @@
                         {#if det.authState === "authenticated"}
                           <span class="text-ok" data-testid="wizard-driver-signed-in">· {i18n.t("providerSetup.auth.authenticated")}</span>
                         {/if}
+                      {:else if det?.appInstalled}
+                        <span class="inline-block size-1.5 rounded-full bg-warn"></span>
+                        <span class="text-warn" data-testid="wizard-driver-app-only">{i18n.t("provider.tool.cliMissing", { tool: det.binaryName })}</span>
                       {:else if det}
                         <span class="inline-block size-1.5 rounded-full bg-faint"></span>
                         <span class="text-faint">Not found</span>

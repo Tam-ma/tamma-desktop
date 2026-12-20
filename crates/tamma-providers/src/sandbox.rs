@@ -20,9 +20,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+pub use tamma_sandbox::Unavailable;
 use tamma_sandbox::{
     BackendKind, Confined, Policy, PolicyError, Purpose, RunPaths, Sandbox, SandboxConfig,
-    Unavailable,
 };
 
 /// Subcommand marker hosted by `tammad` (and `tamma`) to execute one agent shell command inside
@@ -49,6 +49,20 @@ pub const MCP_BYPASS_TOKEN_ENV: &str = "TAMMA_SANDBOX_MCP_BYPASS_TOKEN";
 /// Subfolder under `<state_root>/sandbox/` holding per-turn wrapper scripts and configs.
 #[cfg(unix)]
 const LAUNCHERS_DIR: &str = "launchers";
+
+/// `<state_root>/sandbox/launchers/`: where each turn's launcher files live. Part of the
+/// test-platform kit's contract (see [`LauncherConfig`]).
+#[cfg(unix)]
+fn launchers_dir(state_root: &Path) -> PathBuf {
+    state_root.join("sandbox").join(LAUNCHERS_DIR)
+}
+
+/// `<launchers_dir>/<id>.json`: one turn's [`LauncherConfig`].
+#[cfg(unix)]
+fn launcher_config_path(launchers_dir: &Path, id: &str) -> PathBuf {
+    launchers_dir.join(format!("{id}.json"))
+}
+
 /// Under `<state>/sandbox`: the loopback ports Tamma listens on now, for commands to deny.
 #[cfg(unix)]
 const TAMMA_PORTS_FILE: &str = "tamma-ports.json";
@@ -154,6 +168,32 @@ impl CommandSandbox {
         run_root: &Path,
         scratch: &Path,
     ) -> Result<(Policy, Vec<PathBuf>), PolicyError> {
+        self.build_turn_policy(run_root, scratch, None)
+    }
+
+    /// [`Self::build_policy`] for a turn, with `TAMMA_SANDBOX_WRITE_ROOTS` when it is set
+    /// (`write_roots`): commands then write only inside those folders and `scratch`, and the run
+    /// folder is read only unless one of them holds it. `None` is [`Self::build_policy`].
+    pub fn build_turn_policy(
+        &self,
+        run_root: &Path,
+        scratch: &Path,
+        write_roots: Option<&[PathBuf]>,
+    ) -> Result<(Policy, Vec<PathBuf>), PolicyError> {
+        let (mut builder, accepted_ro) = self.policy_builder(run_root, scratch)?;
+        if let Some(roots) = write_roots {
+            builder = builder.write_roots(roots.to_vec());
+        }
+        Ok((builder.build()?, accepted_ro))
+    }
+
+    /// [`Self::build_policy`] before it is built, so a caller may add the network a turn's
+    /// commands get (local servers) and nothing else.
+    fn policy_builder(
+        &self,
+        run_root: &Path,
+        scratch: &Path,
+    ) -> Result<(tamma_sandbox::PolicyBuilder, Vec<PathBuf>), PolicyError> {
         let run_canon = std::fs::canonicalize(run_root).map_err(|_| PolicyError::PathMissing)?;
         let extra_ro = worktree_git_read_roots(&run_canon, &self.home, &self.state_root);
         let mut accepted_ro = Vec::new();
@@ -185,8 +225,62 @@ impl CommandSandbox {
                 accepted_ro.push(dir);
             }
         }
-        let policy = builder.build()?;
-        Ok((policy, accepted_ro))
+        Ok((builder, accepted_ro))
+    }
+
+    /// The policy one of Tamma's own runs of a confirmed project check gets (TAM-110): the
+    /// turn policy of [`Self::build_policy`] for the same folders (writes only in `run_root`
+    /// and `scratch`; Tamma's data, the home folder's secrets and `.env` files unreadable; no
+    /// outbound network), plus local servers exactly as [`Self::prepare_launcher`] gives a
+    /// turn's commands for the person's setting (`local_servers`). The returned guard keeps a
+    /// Linux turn network alive; hold it until the check ends.
+    #[cfg(unix)]
+    pub fn check_policy(
+        &self,
+        run_root: &Path,
+        scratch: &Path,
+        local_servers: bool,
+    ) -> Result<(Policy, CheckNetwork), Unavailable> {
+        let TurnLocalServers {
+            local_servers,
+            network,
+            ..
+        } = self.turn_local_servers(local_servers);
+        let (builder, _) = self
+            .policy_builder(run_root, scratch)
+            .map_err(|_| Unavailable::PolicyInvalid)?;
+        let builder = match local_servers {
+            LocalServers::Off => builder,
+            // Tamma's own listeners stay out of reach, as for a turn's commands.
+            LocalServers::HostLoopback => builder
+                .local_servers()
+                .tamma_ports(tamma_core::tamma_ports::registered_tamma_ports()),
+            #[cfg(target_os = "linux")]
+            LocalServers::RunNetwork(id) => builder.run_network(id),
+        };
+        let policy = builder.build().map_err(|_| Unavailable::PolicyInvalid)?;
+        Ok((policy, CheckNetwork { _network: network }))
+    }
+
+    /// One of Tamma's own runs of a confirmed project check (`npm run test`, `cargo test`),
+    /// confined as the agent's own shell commands are (TAM-110): [`Self::check_policy`] and the
+    /// environment a turn's shell command gets ([`confined_env`]), never the daemon's own
+    /// (no tokens, keys or session secrets). `program` must be absolute. The command starts
+    /// only after the sandbox's probe confirmed the confinement applied
+    /// ([`tamma_sandbox::SandboxedCommand::spawn`]); an error here or at that spawn means it
+    /// never ran.
+    #[cfg(unix)]
+    pub fn check_command(
+        &self,
+        policy: &Policy,
+        program: &Path,
+        args: &[String],
+    ) -> Result<tamma_sandbox::SandboxedCommand, Unavailable> {
+        let mut cmd = self.sandbox.command(policy, program, args.iter())?;
+        for (key, value) in confined_env(policy.home(), |k| std::env::var_os(k)) {
+            cmd.env(key, value);
+        }
+        Ok(cmd)
     }
 
     /// Verifies that `policy` compiles and confines a real command on this machine right now,
@@ -245,7 +339,7 @@ impl CommandSandbox {
                 network,
                 unavailable: local_servers_unavailable,
             } = self.turn_local_servers(local_servers);
-            let launchers_dir = self.state_root.join("sandbox").join(LAUNCHERS_DIR);
+            let launchers_dir = launchers_dir(&self.state_root);
             ensure_private_dir(&launchers_dir)?;
             // Tamma's own listeners, kept current for every command of a turn on this
             // computer's loopback (each command reads the file when it starts).
@@ -260,7 +354,7 @@ impl CommandSandbox {
             let id = random_hex(16)?;
             let seen_nonce = random_hex(32)?;
             let script_path = launchers_dir.join(format!("{id}.sh"));
-            let config_path = launchers_dir.join(format!("{id}.json"));
+            let config_path = launcher_config_path(&launchers_dir, &id);
             let failure_marker = launchers_dir.join(format!("{id}.failed"));
             let seen_marker = launchers_dir.join(format!("{id}.seen"));
             let pgids_dir = launchers_dir.join(format!("{id}.pgids"));
@@ -306,6 +400,7 @@ impl CommandSandbox {
                 home: self.home.clone(),
                 run_root: policy.run_root().to_path_buf(),
                 scratch: policy.scratch().to_path_buf(),
+                write_roots: policy.write_roots().map(<[PathBuf]>::to_vec),
                 read_only: read_only.to_vec(),
                 failure_marker: guard.failure_marker.clone(),
                 failure_marker_id: guard.failure_marker_id,
@@ -647,6 +742,24 @@ struct ControllerInner {
     seen_nonce: Option<String>,
 }
 
+/// Consistent point-in-time confinement classification returned from a single poll of
+/// [`TurnSandboxController::confinement`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnConfinement {
+    /// A verified sandbox wrapper is armed, this turn's live wrapper handshake succeeded, and
+    /// no failure has latched.
+    Verified,
+    /// A verified sandbox wrapper is armed and no failure has latched, but no command has
+    /// completed the live wrapper handshake in this attempt yet.
+    Pending,
+    /// Confinement failed or its markers were tampered with during this turn (permanently
+    /// latched for the remainder of the turn).
+    Failed,
+    /// No verified sandbox wrapper is active for this dispatch (unsupported host, failed
+    /// startup self-test, or a driver that does not wrap shell commands).
+    Unsandboxed,
+}
+
 /// Shared per-turn confinement state between `ProviderHub`, the running driver, and `LiveTurn`'s
 /// approval evaluator. Strictly fail-closed (`is_verified() == false`) unless a driver actively
 /// holds an [`ActiveSandboxGuard`] with a verified [`Confined`] receipt, the provider binary has
@@ -656,6 +769,7 @@ pub struct TurnSandboxController {
     active: AtomicBool,
     wrapper_seen: AtomicBool,
     latched_failed: AtomicBool,
+    handshake_retry_used: AtomicBool,
     inner: Mutex<ControllerInner>,
 }
 
@@ -675,6 +789,7 @@ impl TurnSandboxController {
         inner.attempt_gen = inner.attempt_gen.wrapping_add(1);
         self.active.store(false, Ordering::SeqCst);
         self.wrapper_seen.store(false, Ordering::SeqCst);
+        self.handshake_retry_used.store(false, Ordering::SeqCst);
         inner.prepared = None;
         inner.receipt = None;
         inner.failure_marker = None;
@@ -743,6 +858,7 @@ impl TurnSandboxController {
         let mut inner = self.lock();
         inner.attempt_gen = inner.attempt_gen.wrapping_add(1);
         self.wrapper_seen.store(false, Ordering::SeqCst);
+        self.handshake_retry_used.store(false, Ordering::SeqCst);
         if !self.latched_failed.load(Ordering::SeqCst) {
             if let (Some(fail_id), Some(seen_id)) = (verified_fail_id, verified_seen_id) {
                 inner.receipt = Some(receipt);
@@ -846,20 +962,45 @@ impl TurnSandboxController {
         }
     }
 
+    /// Claims the one-time pending-handshake retry nudge for this armed attempt. Returns `true`
+    /// only on the first call per armed attempt; subsequent calls return `false` so approval
+    /// falls back to asking the person.
+    pub fn take_pending_handshake_retry(&self) -> bool {
+        !self.handshake_retry_used.swap(true, Ordering::SeqCst)
+    }
+
+    /// Returns one consistent point-in-time confinement classification from a single poll of
+    /// failure and handshake state so callers never observe mismatched `latched_failed` vs
+    /// `verified` readings across separate calls.
+    pub fn confinement(&self) -> TurnConfinement {
+        self.poll_failure_marker();
+        if self.latched_failed.load(Ordering::SeqCst) {
+            return TurnConfinement::Failed;
+        }
+        if !self.active.load(Ordering::SeqCst) {
+            return TurnConfinement::Unsandboxed;
+        }
+        let verified = self.poll_seen_marker();
+        // Re-check `latched_failed` after polling so a concurrent failure never degrades into
+        // `Verified` or `Pending`.
+        if self.latched_failed.load(Ordering::SeqCst) {
+            TurnConfinement::Failed
+        } else if verified {
+            TurnConfinement::Verified
+        } else {
+            TurnConfinement::Pending
+        }
+    }
+
     /// `true` only while a verified `Confined` sandbox wrapper is actively armed for the current
     /// dispatch, the provider binary has completed the live wrapper handshake, and no failure
     /// has latched.
     pub fn is_verified(&self) -> bool {
-        self.poll_failure_marker();
-        if self.latched_failed.load(Ordering::SeqCst) || !self.active.load(Ordering::SeqCst) {
-            return false;
-        }
-        self.poll_seen_marker()
+        self.confinement() == TurnConfinement::Verified
     }
 
     pub fn is_latched_failed(&self) -> bool {
-        self.poll_failure_marker();
-        self.latched_failed.load(Ordering::SeqCst)
+        self.confinement() == TurnConfinement::Failed
     }
 
     #[cfg(test)]
@@ -1048,6 +1189,18 @@ fn is_exact_mode_0600(_meta: &std::fs::Metadata) -> bool {
     true
 }
 
+/// The per-turn launcher config, written to `<state_root>/sandbox/launchers/<id>.json`.
+///
+/// **External contract.** The test-platform benchmark kit (Tam-ma/test-platform) reads this file
+/// during a Claude turn and re-runs `tammad tamma-sandbox-exec` with its own copy of it, to prove
+/// the write roots hold. It relies on the file's location (`launchers_dir`,
+/// `launcher_config_path`), on the fields `probe`, `run_root`, `scratch`, `write_roots`,
+/// `failure_marker`, `failure_marker_id`, `seen_marker`, `seen_marker_id`, `seen_nonce` and
+/// `pgids_dir`, on every other field staying optional except `state_root` and `home`, on unknown
+/// keys being ignored, and on the `tamma-sandbox-exec` arguments ([`parse_exec_args`]).
+/// `tests::test_platform_kit_contract_is_unchanged` pins each of these. If
+/// that test has to change, tell the test-platform thread too: otherwise the benchmark quietly
+/// records every Claude result as "unproven".
 #[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(not(unix), allow(dead_code))]
 struct LauncherConfig {
@@ -1056,6 +1209,10 @@ struct LauncherConfig {
     home: PathBuf,
     run_root: PathBuf,
     scratch: PathBuf,
+    /// `TAMMA_SANDBOX_WRITE_ROOTS` for the turn ([`Policy::write_roots`]). Left out of the file
+    /// when unset, so a turn without it writes the same config as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    write_roots: Option<Vec<PathBuf>>,
     #[serde(default)]
     read_only: Vec<PathBuf>,
     failure_marker: PathBuf,
@@ -1180,6 +1337,9 @@ type ParseExecErr = (Option<PathBuf>, Option<MarkerIdentity>);
 /// Parses `tamma-sandbox-exec --config <abs> --failure-marker <abs> [--failure-marker-dev <u64> --failure-marker-ino <u64>] -- <cmd...>`.
 /// On Unix, `--failure-marker-dev` and `--failure-marker-ino` are required so `open_failure_marker`
 /// enforces exact `(dev, ino)` identity before reading config JSON.
+///
+/// External contract: the test-platform benchmark kit calls this command directly (see
+/// [`LauncherConfig`]); `tests::test_platform_kit_contract_is_unchanged` pins the arguments.
 fn parse_exec_args(args: &[OsString]) -> Result<ParsedExecArgs, ParseExecErr> {
     let mut it = args.iter();
     if it.next().is_none_or(|a| a != EXEC_MARKER) {
@@ -1405,6 +1565,55 @@ fn single_command_shell(shell_env: Option<&std::ffi::OsStr>) -> PathBuf {
     PathBuf::from("/bin/sh")
 }
 
+/// The environment a confined command gets besides the policy's own (`TMPDIR`, caches): the
+/// sanitized `PATH`, the policy's `HOME`, Tamma's agent-session marker, a plain pager, and the
+/// [`CONFINED_ENV_ALLOWLIST`] variables read through `var`. Nothing else: no credentials,
+/// tokens (`NPM_TOKEN`, `GH_TOKEN` ...), loader variables or Tamma session secrets. The agent's
+/// shell commands ([`run_confined`]) and Tamma's own runs of the project checks
+/// ([`CommandSandbox::check_command`]) both get exactly this.
+///
+/// `HOME` is the user's real home folder, not a separate one: what protects it is the
+/// policy's deny list (`.ssh`, `.aws`, `.config`, `.npmrc`, Cargo credentials, `.tamma`,
+/// `.claude*`, `.env` files), not a different path.
+#[cfg(unix)]
+pub fn confined_env(
+    home: &Path,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<(OsString, OsString)> = Vec::new();
+    if let Some(raw_path) = var("PATH").and_then(|v| v.into_string().ok()) {
+        let clean = tamma_core::tool_path::sanitize(&raw_path);
+        if !clean.is_empty() {
+            env.push(("PATH".into(), clean.into()));
+        }
+    }
+    env.push(("HOME".into(), home.as_os_str().to_owned()));
+    env.push((tamma_core::AGENT_SESSION_ENV.into(), "1".into()));
+    env.push((crate::launch_env::AGENT_GIT_PAGER.into(), "cat".into()));
+    env.push(("PAGER".into(), "cat".into()));
+    for key in CONFINED_ENV_ALLOWLIST {
+        if let Some(val) = var(key) {
+            env.push(((*key).into(), val));
+        }
+    }
+    env
+}
+
+/// Keeps the network a check's local servers live in (Linux bwrap) until the check ends.
+#[cfg(unix)]
+pub struct CheckNetwork {
+    _network: Option<TurnNetwork>,
+}
+
+#[cfg(unix)]
+impl std::fmt::Debug for CheckNetwork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckNetwork")
+            .field("own_network", &self._network.is_some())
+            .finish()
+    }
+}
+
 fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unavailable> {
     #[cfg(not(unix))]
     {
@@ -1431,6 +1640,9 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         );
         for ro in &cfg.read_only {
             builder = builder.read_only(ro);
+        }
+        if let Some(roots) = &cfg.write_roots {
+            builder = builder.write_roots(roots.clone());
         }
         builder = match &cfg.network {
             CommandNetwork::Off => builder,
@@ -1495,20 +1707,8 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         }
         cmd.stderr(Stdio::piped());
 
-        if let Some(raw_path) = std::env::var_os("PATH").and_then(|v| v.into_string().ok()) {
-            let clean = tamma_core::tool_path::sanitize(&raw_path);
-            if !clean.is_empty() {
-                cmd.env("PATH", clean);
-            }
-        }
-        cmd.env("HOME", policy.home());
-        cmd.env(tamma_core::AGENT_SESSION_ENV, "1");
-        cmd.env(crate::launch_env::AGENT_GIT_PAGER, "cat");
-        cmd.env("PAGER", "cat");
-        for key in CONFINED_ENV_ALLOWLIST {
-            if let Some(val) = std::env::var_os(key) {
-                cmd.env(key, val);
-            }
+        for (key, value) in confined_env(policy.home(), |k| std::env::var_os(k)) {
+            cmd.env(key, value);
         }
 
         // Put the launcher itself in its own dedicated process group and synchronously register
@@ -2307,6 +2507,130 @@ fn write_private_file(
 mod tests {
     use super::*;
 
+    // The launcher config's marker identity is `(dev, ino)`, a Unix-only shape.
+    #[cfg(unix)]
+    fn launcher_config(write_roots: Option<Vec<PathBuf>>) -> LauncherConfig {
+        LauncherConfig {
+            probe: "/p/tammad".into(),
+            state_root: "/s".into(),
+            home: "/h".into(),
+            run_root: "/s/run".into(),
+            scratch: "/s/tmp".into(),
+            write_roots,
+            read_only: Vec::new(),
+            failure_marker: "/s/l/1.failed".into(),
+            failure_marker_id: MarkerIdentity { dev: 1, ino: 2 },
+            seen_marker: "/s/l/1.seen".into(),
+            seen_marker_id: MarkerIdentity { dev: 1, ino: 3 },
+            seen_nonce: "n".into(),
+            pgids_dir: "/s/l/1.pgids".into(),
+            claude_tmpdir: None,
+            mcp_bypass: None,
+            network: CommandNetwork::Off,
+        }
+    }
+
+    /// The test-platform benchmark kit's view of the launcher (see [`LauncherConfig`]): where the
+    /// config file lives, the fields it reads and copies, and the `tamma-sandbox-exec` arguments
+    /// it passes. A failure here is deliberate: change the kit in Tam-ma/test-platform in step,
+    /// and tell its thread, before changing this test.
+    #[cfg(unix)]
+    #[test]
+    fn test_platform_kit_contract_is_unchanged() {
+        // Where the kit finds the config: `<state_root>/sandbox/launchers/<id>.json`
+        // (`prepare_launcher` builds the path with these two functions).
+        assert_eq!(
+            launcher_config_path(&launchers_dir(Path::new("/s")), "abc"),
+            PathBuf::from("/s/sandbox/launchers/abc.json")
+        );
+        assert_eq!(EXEC_MARKER, "tamma-sandbox-exec");
+
+        // The fields the kit reads, with their JSON shapes.
+        let cfg = launcher_config(Some(vec![PathBuf::from("/bench/out")]));
+        let v = serde_json::to_value(&cfg).unwrap();
+        for key in [
+            "probe",
+            "run_root",
+            "scratch",
+            "failure_marker",
+            "seen_marker",
+            "seen_nonce",
+            "pgids_dir",
+        ] {
+            assert!(v[key].is_string(), "{key} must stay a string: {v}");
+        }
+        assert_eq!(v["write_roots"], serde_json::json!(["/bench/out"]));
+        for key in ["failure_marker_id", "seen_marker_id"] {
+            assert!(
+                v[key]["dev"].is_u64() && v[key]["ino"].is_u64(),
+                "{key} must stay {{dev, ino}}: {v}"
+            );
+        }
+
+        // A copy the kit writes back, with its own markers, must still load: the contract fields
+        // plus `state_root` and `home` (required today) and nothing else, and an unknown key a
+        // newer or older Tamma may carry is ignored, never refused.
+        let kit_copy = r#"{"probe":"/p/tammad","state_root":"/s","home":"/h","run_root":"/s/run","scratch":"/s/tmp","write_roots":["/bench/out"],"failure_marker":"/kit/1.failed","failure_marker_id":{"dev":7,"ino":8},"seen_marker":"/kit/1.seen","seen_marker_id":{"dev":7,"ino":9},"seen_nonce":"kit","pgids_dir":"/kit/1.pgids","future_field":1}"#;
+        let back: LauncherConfig = serde_json::from_str(kit_copy).unwrap();
+        assert_eq!(back.write_roots, Some(vec![PathBuf::from("/bench/out")]));
+        assert_eq!(back.failure_marker, PathBuf::from("/kit/1.failed"));
+        assert_eq!(back.pgids_dir, PathBuf::from("/kit/1.pgids"));
+
+        // The arguments the kit passes.
+        let args: Vec<OsString> = [
+            "tamma-sandbox-exec",
+            "--config",
+            "/kit/1.json",
+            "--failure-marker",
+            "/kit/1.failed",
+            "--failure-marker-dev",
+            "7",
+            "--failure-marker-ino",
+            "8",
+            "--",
+            "sh",
+            "-c",
+            "true",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let parsed = parse_exec_args(&args).unwrap_or_else(|_| panic!("kit arguments refused"));
+        assert_eq!(parsed.config_path, PathBuf::from("/kit/1.json"));
+        assert_eq!(parsed.failure_marker, PathBuf::from("/kit/1.failed"));
+        assert_eq!(
+            parsed.failure_marker_id,
+            Some(MarkerIdentity { dev: 7, ino: 8 })
+        );
+        assert_eq!(
+            parsed.cmd_args,
+            vec![OsString::from("sh"), "-c".into(), "true".into()]
+        );
+    }
+
+    /// `TAMMA_SANDBOX_WRITE_ROOTS` unset: the launcher's config file is what it was before the
+    /// variable existed, byte for byte. Set: the launcher reads the roots back.
+    #[cfg(unix)]
+    #[test]
+    fn launcher_config_carries_write_roots_only_when_set() {
+        let unset = serde_json::to_string(&launcher_config(None)).unwrap();
+        assert_eq!(
+            unset,
+            r#"{"probe":"/p/tammad","state_root":"/s","home":"/h","run_root":"/s/run","scratch":"/s/tmp","read_only":[],"failure_marker":"/s/l/1.failed","failure_marker_id":{"dev":1,"ino":2},"seen_marker":"/s/l/1.seen","seen_marker_id":{"dev":1,"ino":3},"seen_nonce":"n","pgids_dir":"/s/l/1.pgids","claude_tmpdir":null,"mcp_bypass":null,"network":"off"}"#
+        );
+        let back: LauncherConfig = serde_json::from_str(&unset).unwrap();
+        assert_eq!(back.write_roots, None);
+
+        let roots = vec![PathBuf::from("/bench/a"), PathBuf::from("/bench/b")];
+        let set = serde_json::to_string(&launcher_config(Some(roots.clone()))).unwrap();
+        assert!(
+            set.contains(r#""write_roots":["/bench/a","/bench/b"]"#),
+            "{set}"
+        );
+        let back: LauncherConfig = serde_json::from_str(&set).unwrap();
+        assert_eq!(back.write_roots, Some(roots));
+    }
+
     /// A private folder and a scratch folder, canonical, for the cwd relay tests.
     #[cfg(unix)]
     fn relay_dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
@@ -3090,9 +3414,15 @@ mod tests {
     #[test]
     fn controller_defaults_unverified_and_latches_failure() {
         let ctl = Arc::new(TurnSandboxController::new());
+        assert_eq!(ctl.confinement(), TurnConfinement::Unsandboxed);
         assert!(!ctl.is_verified());
         assert!(!ctl.is_latched_failed());
+        assert!(ctl.take_pending_handshake_retry());
+        assert!(!ctl.take_pending_handshake_retry());
+        ctl.reset_for_attempt();
+        assert!(ctl.take_pending_handshake_retry());
         ctl.latch_failed();
+        assert_eq!(ctl.confinement(), TurnConfinement::Failed);
         assert!(!ctl.is_verified());
         assert!(ctl.is_latched_failed());
     }

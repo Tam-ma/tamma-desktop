@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use crate::driver::{
     Capabilities, DriverContext, DriverFactory, ErrorKind, HealthReport, HealthStatus, Protocol,
-    ProviderDriver, ProviderError, TokenUsage, TurnOutcome, TurnRequest,
+    ProviderDriver, ProviderError, ReasonCode, TokenUsage, TurnOutcome, TurnRequest,
 };
 use crate::ids::{DriverFamily, DriverKind};
 use crate::registry::ProviderInstance;
@@ -630,9 +630,439 @@ pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
         || whole
 }
 
+/// Whether a CLI's error refuses the turn for the account's own billing or sign-in, and which
+/// ([`ReasonCode`]). Read from the lowercase error text only, never from a reply:
+///
+/// * a payment past due or declined → [`ReasonCode::BillingPastDue`] (Claude Code: "Claude
+///   Code can't use your Claude subscription, usually because a payment is past due");
+/// * a subscription or plan the tool can't use (expired, cancelled, inactive, a deactivated
+///   workspace or organization, "can't use your … subscription") →
+///   [`ReasonCode::SubscriptionUnusable`];
+/// * a sign-in that expired or was revoked → [`ReasonCode::SignInExpired`];
+/// * no sign-in at all → [`ReasonCode::NotSignedIn`].
+///
+/// A billing refusal wins over sign-in words (Claude Code's past-due text says to "renew"),
+/// and both win over limit words (its link ends in `/billing`). Running out of usage is not a
+/// refusal: "upgrade your subscription to increase your limits" stays a used-up plan.
+pub fn account_refusal(text: &str) -> Option<ReasonCode> {
+    static PAST_DUE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static UNUSABLE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static EXPIRED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static SIGNED_OUT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let t = text.to_ascii_lowercase();
+    let past_due = PAST_DUE.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"\bpayment (?:is |was )?(?:past[ -]due|overdue)\b",
+            r"|\bpast[ -]due (?:payment|balance|invoice|account)\b",
+            r"|\b(?:payment|card|payment method) (?:was |has been )?declined\b",
+            r"|\bunpaid invoice\b",
+        ))
+        .expect("valid pattern")
+    });
+    let unusable = UNUSABLE.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"\b(?:can't|can\x{2019}t|cannot|can not|unable to) use your [\w .()-]{0,40}\b(?:subscription|plan)\b",
+            r"|\b(?:subscription|membership|plan) (?:has |is |was )?(?:expired|ended|cancell?ed|inactive|not active|suspended|paused)\b",
+            r"|\bno active (?:subscription|plan|membership)\b",
+            r"|\b(?:does not|doesn't|doesn\x{2019}t) have an active (?:subscription|plan|membership)\b",
+            r"|\b(?:account|workspace|organization|organisation) (?:has been |is |was )?(?:suspended|disabled|deactivated|banned)\b",
+            r"|\bdeactivated_workspace\b|\boauth_not_allowed_for_organization\b",
+            r"|\baccount is not eligible\b|\bnot eligible for (?:gemini|code assist|this (?:plan|service))\b",
+            r"|\bto use codex with your chatgpt plan\b",
+        ))
+        .expect("valid pattern")
+    });
+    let expired = EXPIRED.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"\b(?:oauth |access |auth |refresh |id )?token (?:has |is )?(?:expired|revoked|invalid)\b",
+            r"|\bexpired (?:oauth |access |auth )?token\b",
+            r"|\b(?:sign-in|login|credentials?) (?:has |have )?expired\b",
+            r"|\bcould not be refreshed\b|\brefresh_token_reused\b|\binvalid_grant\b",
+            r"|\btoken has been invalidated\b",
+            r"|\b(?:sign|log) (?:out and (?:sign|log) )?in again\b|\bre-?authenticate\b",
+        ))
+        .expect("valid pattern")
+    });
+    let signed_out = SIGNED_OUT.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"\bnot (?:logged|signed) in\b",
+            r"|\bplease (?:run /login|log ?in|sign ?in)\b|\brun /login\b",
+            r"|\bno (?:auth(?:entication)? )?credentials (?:found|configured)\b",
+            r"|\binvalid api key\b|\bproviderautherror\b",
+            r"|\bmissing bearer (?:or basic )?authentication\b",
+            r"|\bplease set an auth method\b",
+        ))
+        .expect("valid pattern")
+    });
+    if past_due.is_match(&t) {
+        Some(ReasonCode::BillingPastDue)
+    } else if unusable.is_match(&t) {
+        Some(ReasonCode::SubscriptionUnusable)
+    } else if expired.is_match(&t) {
+        Some(ReasonCode::SignInExpired)
+    } else if signed_out.is_match(&t) || sign_in_required(&t) {
+        Some(ReasonCode::NotSignedIn)
+    } else {
+        None
+    }
+}
+
+/// "Authentication required", "Login required", "Sign-in required": the account is not
+/// signed in. Not when the sign-in is required for one action on one thing or for one
+/// resource: to push, pull, clone, fetch, publish, view, access, download or install, or for a
+/// registry, a URL or a host ("authentication required to push", "Authentication required
+/// for registry ..."). Those are a tool's. Required to go on, to use the CLI, or for the CLI
+/// or its service ("Login required to continue", "Sign-in required for Claude") is the CLI's.
+fn sign_in_required(t: &str) -> bool {
+    static REQUIRED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static ONE_THING: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let one_thing = ONE_THING.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"^ (?:to (?:push|pull|clone|fetch|publish|view|access|download|install)\b",
+            r"|for (?:(?:the )?registry\b|https?://|[\w-]+(?:\.[\w-]+)+))",
+        ))
+        .expect("valid pattern")
+    });
+    REQUIRED
+        .get_or_init(|| {
+            regex::Regex::new(r"\b(?:login|sign-in|sign in|authentication) (?:is )?required\b")
+                .expect("valid pattern")
+        })
+        .find_iter(t)
+        .any(|m| !one_thing.is_match(&t[m.end()..]))
+}
+
 /// Normalizes vendor failure text at the integration boundary. Only this function looks at
 /// text; routing consumes the resulting [`ErrorKind`].
 pub fn classify_text(text: &str) -> ProviderError {
+    // The account's own billing or sign-in refused the turn: it is set aside (or must sign in
+    // again) and the next account takes the work at once. A full disk still comes first.
+    if !tamma_core::disk_full::mentions_no_space(text) {
+        if let Some(code) = account_refusal(text) {
+            return ProviderError::refused(code, text);
+        }
+    }
+    classify_plain(text)
+}
+
+/// Whose bare stderr is read: CLIs with error shapes of their own besides the shared ones
+/// ([`cli_error_lines`]). Each is a real line the CLI printed signed out; no billing refusal
+/// was ever seen in them, so billing words count only in the shared shapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StderrCli {
+    /// Every CLI with no shapes of its own (Claude Code, Codex, Gemini, OpenCode, Cursor, ...).
+    #[default]
+    Shared,
+    /// Kimi Code, signed out (2.6.3): `error: failed to run prompt: No model configured. Run
+    /// \`kimi\` and use /login to sign in, then retry; ...`.
+    Kimi,
+    /// Antigravity (`agy`), signed out (1.6.1): `Authentication required. Please visit the URL
+    /// to log in:`, then `Error: authentication timed out.` and `error: authentication failed
+    /// or timed out`.
+    Antigravity,
+}
+
+impl StderrCli {
+    /// The shapes for a driver's CLI: Kimi Code's registry agent, Antigravity, or the shared.
+    pub fn of(kind: &DriverKind) -> Self {
+        match kind {
+            DriverKind::Antigravity => StderrCli::Antigravity,
+            DriverKind::AcpRegistry(slug) if matches!(slug.as_str(), "kimi-code" | "kimi") => {
+                StderrCli::Kimi
+            }
+            _ => StderrCli::Shared,
+        }
+    }
+
+    /// One of this CLI's own sign-in failures, exactly as it prints it. Each is a line of the
+    /// CLI's own ([`cli_error_lines`]) and reads as not signed in. Any other lowercase
+    /// `error: ...` (cargo, git, gh, a publish) or "Authentication required ..." (a registry)
+    /// is a tool's.
+    fn signed_out(self, l: &str) -> bool {
+        let l = l.trim_end();
+        match self {
+            StderrCli::Shared => false,
+            StderrCli::Kimi => {
+                l.starts_with("error: failed to run prompt: ")
+                    && l.contains("use /login to sign in")
+            }
+            StderrCli::Antigravity => {
+                l.starts_with("Authentication required. Please visit the URL to log in")
+                    || matches!(
+                        l,
+                        "Error: authentication timed out."
+                            | "Error: authentication timed out"
+                            | "error: authentication failed or timed out"
+                    )
+            }
+        }
+    }
+}
+
+/// Where the lines [`cli_error_lines`] returns came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnLines {
+    /// At least one opens with a shared error lead (`Error:`, `API Error`, ...).
+    Leads,
+    /// Only the CLI's own sign-in sentences ([`StderrCli::signed_out`]).
+    SignInOnly,
+    /// The whole stderr, a few plain sentences.
+    Plain,
+}
+
+/// The lines of a CLI's bare stderr that are the CLI's own error, as an allowlist of the
+/// CLIs' error shapes. Stderr also carries what the CLI's tools and test runs printed ("gh: not
+/// logged in", a Jest "\u{2715} shows a banner when payment is past due", a diff's `-
+/// "message": ...`, Rust's `left: "..."`, a thrown `Error: ...` and its `at ...` frames): their
+/// billing or sign-in words are never the account's. A line counts when, unindented, it
+/// - opens with an error lead the CLIs print: `Error:`, `Error 403:`/`Error 402 ...`,
+///   `ERROR:`, `API Error`, `Received an error:`, Codex's `unexpected status 401 ...`, or a
+///   log line's timestamp then `ERROR`, and is not the head of a stack trace (a frame such
+///   as `    at Billing.check (...)` or `    at src/x.js:3:5` next);
+/// - or is one of `cli`'s own sign-in failures ([`StderrCli::signed_out`]);
+/// - or is the whole stderr (up to three such lines, a Node runtime's warnings aside), each
+///   a plain sentence: it starts with a capital letter and carries no test framing (`::`,
+///   check or cross marks, `expect(`, `assert`).
+///
+/// Any other lowercase `error: ...` is no lead: cargo, git, gh and test runners print it
+/// ("error: test failed, to rerun pass ..."). Signed out, codex prints `Error: Not logged
+/// in`, gemini a plain "Please set an Auth method ..." and claude its refusal on stdout.
+fn cli_error_lines(stderr: &str, cli: StderrCli) -> (Vec<&str>, OwnLines) {
+    static LOG_ERROR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let log_error = LOG_ERROR.get_or_init(|| {
+        regex::Regex::new(r"^\[?\d{4}-\d{2}-\d{2}[T ][\d:.]+Z?\]?\s+ERROR\b")
+            .expect("valid pattern")
+    });
+    static CODEX_STATUS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let codex_status = CODEX_STATUS
+        .get_or_init(|| regex::Regex::new(r"^unexpected status \d{3}\b").expect("valid pattern"));
+    // A JavaScript stack frame: `at [async |new ]<name> (` or `at <path>:<line>[:<col>]`.
+    static FRAME: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let frame = FRAME.get_or_init(|| {
+        regex::Regex::new(
+            r"^\s+at (?:(?:async |new )?[\w$.<>\[\]]+(?: \[as [\w$]+\])? \(|\S+:\d+(?::\d+)?\)?$)",
+        )
+        .expect("valid pattern")
+    });
+    let lead = |l: &str| {
+        let after_error = l.strip_prefix("Error ").unwrap_or_default();
+        l.starts_with("Error:")
+            || after_error.starts_with(|c: char| c.is_ascii_digit())
+            || l.starts_with("ERROR:")
+            || l.starts_with("API Error")
+            || l.starts_with("Received an error:")
+            || codex_status.is_match(l)
+            || log_error.is_match(l)
+    };
+    let plain_sentence = |l: &str| {
+        const FRAMING: &[&str] = &[
+            "::", "\u{2715}", "\u{2713}", "\u{2714}", "\u{2717}", "\u{2718}", "\u{25cf}",
+            "\u{203a}", "expect(", "assert",
+        ];
+        let lower = l.to_ascii_lowercase();
+        l.starts_with(|c: char| c.is_ascii_uppercase())
+            && !FRAMING.iter().any(|f| lower.contains(f))
+    };
+    // A Node runtime's warnings ("(node:42) DeprecationWarning: ...", "(Use `node
+    // --trace-...") come before the CLI's own words: they are neither its error nor framing.
+    let runtime_warning = |l: &str| l.starts_with("(node:") || l.starts_with("(Use `node ");
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !runtime_warning(l))
+        .collect();
+    let unindented = |l: &&str| !l.starts_with(char::is_whitespace);
+    // A thrown error's first line ("Error: Your payment is past due" over "    at
+    // Billing.check (...)"): code that ran threw it, a test's or a tool's, not the CLI's
+    // refusal, which it prints as a message. So is a refusal a Node CLI throws with its
+    // stack: the price of never reading a test's thrown billing error as the account's.
+    let stack_head = |i: usize| lines.get(i + 1).is_some_and(|next| frame.is_match(next));
+    let mut shared = false;
+    let own: Vec<&str> = lines
+        .iter()
+        .enumerate()
+        .filter(|(i, l)| {
+            if !unindented(l) || stack_head(*i) {
+                return false;
+            }
+            let is_lead = lead(l);
+            shared |= is_lead;
+            is_lead || cli.signed_out(l)
+        })
+        .map(|(_, l)| *l)
+        .collect();
+    if !own.is_empty() {
+        let from = if shared {
+            OwnLines::Leads
+        } else {
+            OwnLines::SignInOnly
+        };
+        return (own, from);
+    }
+    if lines.len() <= 3 && lines.iter().all(|l| unindented(l) && plain_sentence(l)) {
+        return (lines, OwnLines::Plain);
+    }
+    (Vec::new(), OwnLines::Leads)
+}
+
+/// [`classify_text`] for a CLI's bare stderr, which also carries what its tools and test runs
+/// printed. Only the CLI's own error lines ([`cli_error_lines`]) are read for the account's
+/// refusal ([`account_refusal`]). A sign-in failure counts only in the CLI's own sign-in
+/// words (that same pattern set): a bare "401" or "login" never signs the account out.
+pub fn classify_stderr(stderr: &str) -> ProviderError {
+    classify_cli_stderr(StderrCli::Shared, stderr)
+}
+
+/// [`classify_stderr`] with `cli`'s own sign-in failures ([`StderrCli`]) besides the shared
+/// shapes. For Kimi Code and Antigravity a whole stderr of plain sentences sets the account
+/// aside only for billing: their sign-in failures have shapes of their own, so a tool's
+/// "Authentication required" never signs them out.
+pub fn classify_cli_stderr(cli: StderrCli, stderr: &str) -> ProviderError {
+    // Only what is never the account's plan or sign-in reads through (a rate limit, a prompt
+    // too long, a full disk). Quota, usage, plan, model or sign-in words here are a test's or
+    // a tool's ("Billing › renders ...").
+    let plain_kinds_only = |text: &str| {
+        let e = classify_plain(text);
+        match e.kind {
+            ErrorKind::RateLimited | ErrorKind::ContextOverflow | ErrorKind::DiskFull => {
+                ProviderError {
+                    message: stderr.to_owned(),
+                    ..e
+                }
+            }
+            _ => ProviderError::new(ErrorKind::Unknown, stderr),
+        }
+    };
+    let (own, from) = cli_error_lines(stderr, cli);
+    if own.is_empty() {
+        return plain_kinds_only(stderr);
+    }
+    let signed_out = own.iter().any(|l| cli.signed_out(l));
+    let own = own.join("\n");
+    if !tamma_core::disk_full::mentions_no_space(&own) {
+        let sign_in_words_count = cli == StderrCli::Shared || from != OwnLines::Plain;
+        match account_refusal(&own) {
+            Some(ReasonCode::NotSignedIn | ReasonCode::SignInExpired) if !sign_in_words_count => {}
+            Some(code) => return ProviderError::refused(code, stderr),
+            None => {}
+        }
+        if signed_out {
+            return ProviderError::refused(ReasonCode::NotSignedIn, stderr);
+        }
+    }
+    if from == OwnLines::SignInOnly {
+        return plain_kinds_only(&own);
+    }
+    let mut e = classify_plain(&own);
+    if e.kind == ErrorKind::AuthExpired {
+        // Not the CLI's own sign-in words (those are refusals above): a tool's 401 or login.
+        e.kind = ErrorKind::Unknown;
+    }
+    e.message = stderr.to_owned();
+    e
+}
+
+/// A `429` or `529` as an HTTP status, in lowercase text:
+/// - after a status word: `http`, `http_status`, `status`, `status code`/`status_code`/
+///   `statuscode`, `status was`, `error`, `error_code`, `code`, `api`, `upstream`,
+///   `returned`, `received (a)`, `got (a)`, `responded with (a)`, `with (a)` ("HTTP 429.",
+///   `{"statusCode":429}`, "Error: 429: slow down", "Received a 429 error", "Server returned
+///   529", "Anthropic API 429");
+/// - in parentheses or brackets ("Rate limit exceeded (429)", "[429]");
+/// - at the end of a failed fetch or request's line ("Failed to fetch: 429", "Failed to
+///   fetch <resource> - 529", "request failed: 429");
+/// - before its kind or the providers' own rate-limit words ("429 Too Many Requests", "429
+///   rate limit reached", "429 Client Error", "429 status code (no body)");
+/// - at the start of its line before a JSON or HTML body (`429 {"error": ...}`, `529
+///   <html>`);
+/// - alone on its line.
+///
+/// Never a number that only holds those digits (a timing "0.429s", a port, an id, a line
+/// `file.rs:429:5`), a count after a status word ("Error: 429 tests passed", "status 529
+/// items", "429 KB", "api: 429 requests served"), any line that only ends in `: 429`
+/// ("Total: 429", "PID: 429"), a numbered listing (`429\t{`, `529 <div>`), an exit's code or
+/// status ("exit code 429", "exited with status 529"), or a name ("Error: 429
+/// ratelimiter.rs").
+fn rate_limit_status(t: &str) -> bool {
+    static AFTER_WORD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static OTHER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static COUNT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let after_word = AFTER_WORD.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r#"(?:^|[^a-z0-9_])(?P<word>http[_ ]?status(?:[_ ]?code)?|http(?:/[\d.]+)?"#,
+            r#"|status(?:[_ ]?code| was)?|error[_ ]?code|error|code|api|upstream|returned"#,
+            r#"|responded with(?: an?)?|received(?: an?)?|got(?: an?)?|with(?: an?)?)"#,
+            r#"["']?\s*[:=]?\s*["']?(?:429|529)"#,
+        ))
+        .expect("valid pattern")
+    });
+    let other = OTHER.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"[(\[](?:429|529)[)\]]",
+            r"|(?m:^\s*(?:429|529)\s*$)",
+            // A failed fetch or request with its status last: wrangler's `Failed to fetch
+            // repository catalog: ${status}`, workers-utils' `Failed to fetch ${resource} -
+            // ${status}`, miniflare's `request failed: ${status} ${statusText}`.
+            r"|(?m:(?:failed to fetch|request failed)\b[^\n]*?(?::|\s-)\s+(?:429|529)\s*$)",
+            // The Stainless SDKs' (openai-node, anthropic-sdk) `${status} ${body}`: a JSON
+            // object or an HTML page.
+            r#"|(?m:^[ \t]*(?:429|529) (?:\{\s*"|<(?:!doctype|html|\?xml|head|body|title|h1)\b))"#,
+            r"|(?:^|[^\w.:/-])(?:429|529)\s*[:,-]?\s*",
+            r"(?:too many requests|rate[ _-]?limit(?:s|ed|ing)?\b|overloaded|quota|resource_exhausted|throttl",
+            r"|status code\b|client error\b|server error\b)",
+        ))
+        .expect("valid pattern")
+    });
+    // A count right after the number: "429 tests passed", "529 files changed".
+    let count = COUNT.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"^\s+(?:tests?|files?|items?|rows?|lines?|records?|entries|bytes?|changes?",
+            r"|passed|failed|skipped|passing|failing|pending|warnings?|errors|events?|issues?",
+            r"|results?|users?|times?|ms|seconds?|[kmg]i?b|of|out of)\b",
+        ))
+        .expect("valid pattern")
+    });
+    // What follows the number: the end, or a separator that is not part of a name, a path
+    // or a decimal ("429.", "429: slow down", but not "429.rs" or ":429:5").
+    let status_tail = |after: &str| {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        match after.chars().next() {
+            None => true,
+            Some(c) if word(c) => false,
+            Some('.' | ':') => !after[1..].starts_with(word),
+            Some(_) => {
+                !count.is_match(after)
+                    && !after
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|w| w.contains("ratelimit") || w.contains('.') && w.len() > 1)
+            }
+        }
+    };
+    after_word.captures_iter(t).any(|c| {
+        let (Some(all), Some(word)) = (c.get(0), c.name("word")) else {
+            return false;
+        };
+        // An exit's code or status: "exit code 429", "exited with status 529".
+        let before = t[..word.start()].trim_end();
+        let exit = ["exit", "exited", "exited with"]
+            .iter()
+            .any(|e| before.ends_with(e));
+        // `api` and `upstream` also name what a count is about ("api: 429 requests served"),
+        // so after them the status ends its line or its clause ("Anthropic API 429",
+        // "Upstream 529: overloaded").
+        let after = &t[all.end()..];
+        let clause_end = || {
+            let rest = after.lines().next().unwrap_or("").trim_start();
+            rest.is_empty() || rest.starts_with([':', ',', '.', ';', '{'])
+        };
+        !exit
+            && status_tail(after)
+            && (!matches!(word.as_str(), "api" | "upstream") || clause_end())
+    }) || other.is_match(t)
+}
+
+/// [`classify_text`] without the account refusals.
+fn classify_plain(text: &str) -> ProviderError {
     let t = text.to_ascii_lowercase();
     let hit_your_limit = t.contains("hit your") && t.contains("limit") && !t.contains("rate limit");
     let plan_limit = hit_your_limit || t.contains("usage limit");
@@ -659,11 +1089,7 @@ pub fn classify_text(text: &str) -> ProviderError {
     } else if hit_your_limit {
         // Claude Code: "You've hit your limit · resets 5am", "You've hit your weekly limit".
         ErrorKind::QuotaExhausted
-    } else if t.contains("429")
-        || t.contains("529")
-        || t.contains("overloaded")
-        || t.contains("too many requests")
-    {
+    } else if rate_limit_status(&t) || t.contains("overloaded") || t.contains("too many requests") {
         ErrorKind::RateLimited
     } else if t.contains("login")
         || t.contains("log in")
@@ -728,6 +1154,15 @@ pub fn claude_limit_notice_error(text: &str) -> ProviderError {
 
 /// Parses Claude Code's `--output-format json` result object.
 pub fn parse_claude_result(stdout: &str) -> Result<TurnOutcome, ProviderError> {
+    parse_claude_result_with_launched(stdout, None)
+}
+
+/// Parses Claude Code's `--output-format json` result object, keeping `launched_model` separate
+/// from the provider-reported primary model.
+pub fn parse_claude_result_with_launched(
+    stdout: &str,
+    launched_model: Option<&str>,
+) -> Result<TurnOutcome, ProviderError> {
     let line = stdout
         .lines()
         .rev()
@@ -738,7 +1173,7 @@ pub fn parse_claude_result(stdout: &str) -> Result<TurnOutcome, ProviderError> {
     let v: Value = serde_json::from_str(line).map_err(|_| {
         ProviderError::new(ErrorKind::Unknown, "claude result was not valid JSON").uncertain()
     })?;
-    claude_result_from_value(&v)
+    claude_result_after_with_models(&v, false, None, launched_model)
 }
 
 /// Claude usage object (`result.usage`, also streamed in `message_delta`) → [`TokenUsage`].
@@ -763,29 +1198,98 @@ pub fn claude_usage_reported(usage: &Value) -> crate::driver::UsageReported {
     )
 }
 
-/// The model a Claude `result` says did the work: the `modelUsage` entry with the most output
-/// tokens (Claude Code may also bill a small helper model), or a top-level `model`.
-pub fn claude_result_model(v: &Value) -> Option<String> {
-    let by_usage = v
+/// Strips Claude Code's context-window bracket suffix (`claude-opus-4-6[1m]` →
+/// `claude-opus-4-6`), ignores Claude's local `<synthetic>` placeholder, and validates the token.
+pub fn normalize_claude_model(raw: &str) -> Option<String> {
+    let base = raw.trim().split('[').next().unwrap_or_default().trim();
+    if base.eq_ignore_ascii_case("<synthetic>") || base.eq_ignore_ascii_case("synthetic") {
+        return None;
+    }
+    safe_token("model", base).ok().map(str::to_owned)
+}
+
+fn claude_model_matches_launched(candidate: &str, launched: &str) -> bool {
+    let c = candidate.to_ascii_lowercase();
+    let l = launched.to_ascii_lowercase();
+    if c == l || c.starts_with(&format!("{l}-")) {
+        return true;
+    }
+    matches!(l.as_str(), "opus" | "sonnet" | "haiku") && c.contains(&format!("-{l}-"))
+}
+
+/// Resolves the provider-reported primary model and any helper models (`auxModels`) from a Claude
+/// `result` frame.
+///
+/// Precedence for the provider-reported primary model:
+/// 1. Explicit top-level `result.model`
+/// 2. Primary assistant / session-init model observed on the stream (`streamed_primary`)
+/// 3. Unambiguous match in `modelUsage`:
+///    - When `launched_model` is provided: an exact (case-insensitive) entry in `modelUsage`, or
+///      a single unambiguous family/alias match (never picking the first of multiple matching
+///      generations such as `opus` matching both `claude-opus-4-1` and `claude-opus-4-6`).
+///    - When `modelUsage` has exactly one distinct model (and `launched_model` was not ambiguous):
+///      that sole model.
+///
+/// Never falls back to token counts, and never copies `launched_model` into the provider-reported
+/// primary model (`launched_model` is kept in its own separate field on [`TurnOutcome`]). When
+/// evidence is insufficient, primary is `None` and every distinct model in `modelUsage` is
+/// preserved in `aux_models` (sorted, deduped).
+pub fn claude_result_models(
+    v: &Value,
+    streamed_primary: Option<&str>,
+    launched_model: Option<&str>,
+) -> (Option<String>, Vec<String>) {
+    let mut usage_models: Vec<String> = v
         .get("modelUsage")
         .and_then(Value::as_object)
-        .and_then(|m| {
-            m.iter()
-                .max_by_key(|(_, u)| {
-                    u.get("outputTokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                        .saturating_add(u.get("inputTokens").and_then(Value::as_u64).unwrap_or(0))
-                })
-                .map(|(name, _)| name.clone())
-        });
-    by_usage
-        .or_else(|| v.get("model").and_then(Value::as_str).map(str::to_owned))
-        .and_then(|m| {
-            // `claude-opus-4-5[1m]` → `claude-opus-4-5`.
-            let base = m.split('[').next().unwrap_or_default();
-            safe_token("model", base).ok().map(str::to_owned)
+        .map(|m| {
+            m.keys()
+                .filter_map(|name| normalize_claude_model(name))
+                .collect()
         })
+        .unwrap_or_default();
+    usage_models.sort();
+    usage_models.dedup();
+
+    let result_model = v
+        .get("model")
+        .and_then(Value::as_str)
+        .and_then(normalize_claude_model);
+    let streamed = streamed_primary.and_then(normalize_claude_model);
+    let launched = launched_model.and_then(normalize_claude_model);
+
+    let primary = result_model.or(streamed).or_else(|| {
+        if let Some(l) = launched.as_deref() {
+            if let Some(exact) = usage_models.iter().find(|m| m.eq_ignore_ascii_case(l)) {
+                return Some(exact.clone());
+            }
+            let matches: Vec<&String> = usage_models
+                .iter()
+                .filter(|m| claude_model_matches_launched(m, l))
+                .collect();
+            if matches.len() == 1 {
+                return Some(matches[0].clone());
+            }
+            if matches.len() > 1 {
+                return None;
+            }
+        }
+        (usage_models.len() == 1).then(|| usage_models[0].clone())
+    });
+
+    let mut aux: Vec<String> = usage_models
+        .into_iter()
+        .filter(|m| primary.as_deref() != Some(m.as_str()))
+        .collect();
+    aux.sort();
+    aux.dedup();
+    (primary, aux)
+}
+
+/// The authoritative primary model a Claude `result` says did the work: top-level `model` first,
+/// falling back to `modelUsage` only when no top-level `model` was reported.
+pub fn claude_result_model(v: &Value) -> Option<String> {
+    claude_result_models(v, None, None).0
 }
 
 /// Maps one Claude `result` object (single-shot JSON or the final `stream-json` frame).
@@ -796,7 +1300,128 @@ pub fn claude_result_from_value(v: &Value) -> Result<TurnOutcome, ProviderError>
 /// [`claude_result_from_value`] for a turn that may already have seen a rejected
 /// `rate_limit_event`; then the event, not the reply text, decides (see the Claude driver).
 pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, ProviderError> {
+    claude_result_after_with_models(v, rejected, None, None)
+}
+
+/// Builds the [`TurnOutcome`] usage/model/cost payload from a Claude `result` frame. Shared by
+/// both successful results and error results (e.g. `error_max_turns`) so spend before a failure
+/// is preserved via [`ProviderError::partial_outcome`].
+fn claude_result_outcome(
+    v: &Value,
+    text: &str,
+    streamed_primary: Option<&str>,
+    launched_model: Option<&str>,
+) -> TurnOutcome {
+    let usage = v.get("usage").cloned().unwrap_or(Value::Null);
+    // Preserve Claude's session total for the hub to turn into a per-turn cost.
+    let cost = v
+        .get("total_cost_usd")
+        .and_then(Value::as_f64)
+        .filter(|c| c.is_finite() && *c >= 0.0)
+        .map(|c| (c * 1_000_000.0).round() as i64);
+    let (model, aux_models) = claude_result_models(v, streamed_primary, launched_model);
+    let launched = launched_model.and_then(normalize_claude_model);
+    let mut model_usage: Vec<crate::driver::ModelTokenUsage> = Vec::new();
+    if let Some(map) = v.get("modelUsage").and_then(Value::as_object) {
+        for (name, u) in map {
+            let Some(norm) = normalize_claude_model(name) else {
+                continue;
+            };
+            let entry_usage = TokenUsage {
+                input_tokens: u64_at(u, "inputTokens"),
+                output_tokens: u64_at(u, "outputTokens"),
+                cached_input_tokens: u64_at(u, "cacheReadInputTokens"),
+                reasoning_tokens: 0,
+                cache_write_input_tokens: u64_at(u, "cacheCreationInputTokens"),
+            };
+            let entry_reported = crate::driver::UsageReported::from_keys(
+                u,
+                "inputTokens",
+                "outputTokens",
+                Some("cacheReadInputTokens"),
+                Some("cacheCreationInputTokens"),
+            );
+            let entry_cost = u
+                .get("costUSD")
+                .and_then(Value::as_f64)
+                .filter(|c| c.is_finite() && *c >= 0.0)
+                .map(|c| (c * 1_000_000.0).round() as i64);
+            crate::driver::merge_model_usage_with_cost(
+                &mut model_usage,
+                &norm,
+                entry_usage,
+                Some(entry_reported),
+                entry_cost,
+            );
+        }
+        model_usage.sort_by(|a, b| a.model.cmp(&b.model));
+    }
+    let mut total_usage = claude_usage(&usage);
+    let mut total_reported = claude_usage_reported(&usage);
+    if !model_usage.is_empty() {
+        let mut sum = TokenUsage::default();
+        let mut sum_reported = crate::driver::UsageReported::default();
+        for entry in &model_usage {
+            sum.input_tokens = sum.input_tokens.saturating_add(entry.usage.input_tokens);
+            sum.output_tokens = sum.output_tokens.saturating_add(entry.usage.output_tokens);
+            sum.cached_input_tokens = sum
+                .cached_input_tokens
+                .saturating_add(entry.usage.cached_input_tokens);
+            sum.cache_write_input_tokens = sum
+                .cache_write_input_tokens
+                .saturating_add(entry.usage.cache_write_input_tokens);
+            if let Some(r) = entry.reported {
+                sum_reported = sum_reported.union(r);
+            }
+        }
+        // When top-level `usage` only covers the primary turn while `modelUsage` includes
+        // subagent/helper calls, take the per-bucket max so billed helper tokens are never dropped.
+        total_usage.input_tokens = total_usage.input_tokens.max(sum.input_tokens);
+        total_usage.output_tokens = total_usage.output_tokens.max(sum.output_tokens);
+        total_usage.cached_input_tokens =
+            total_usage.cached_input_tokens.max(sum.cached_input_tokens);
+        total_usage.cache_write_input_tokens = total_usage
+            .cache_write_input_tokens
+            .max(sum.cache_write_input_tokens);
+        total_reported = total_reported.union(sum_reported);
+    }
+    TurnOutcome {
+        output: text.to_owned(),
+        native_thread_id: v
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        usage: total_usage,
+        reported_cost_micros: cost,
+        reported_cost_is_incremental: false,
+        headers: Vec::new(),
+        usage_id: v.get("uuid").and_then(Value::as_str).map(str::to_owned),
+        model,
+        launched_model: launched,
+        aux_models,
+        model_usage,
+        usage_reported: Some(total_reported),
+        usage_from_session_log: false,
+        single_request: false,
+        tool_activity: false,
+    }
+}
+
+fn outcome_has_spend(o: &TurnOutcome) -> bool {
+    o.usage.total() > 0 || o.reported_cost_micros.is_some() || !o.model_usage.is_empty()
+}
+
+/// [`claude_result_after`] with the streamed primary assistant/init model and the model we
+/// launched with, so helper models in `modelUsage` never overwrite the primary model.
+pub fn claude_result_after_with_models(
+    v: &Value,
+    rejected: bool,
+    streamed_primary: Option<&str>,
+    launched_model: Option<&str>,
+) -> Result<TurnOutcome, ProviderError> {
     let text = v.get("result").and_then(Value::as_str).unwrap_or_default();
+    let outcome = claude_result_outcome(v, text, streamed_primary, launched_model);
     if v.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
         let detail = if text.is_empty() {
             v.get("errors")
@@ -813,7 +1438,19 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
         } else {
             text.to_owned()
         };
-        return Err(classify_text(&detail));
+        let mut err = classify_text(&detail);
+        // Claude Code names a subscription it can't use in its error code too (HTTP 403
+        // `oauth_not_allowed_for_organization`), whatever its sentence says.
+        if err.code.is_none()
+            && v.get("api_error_code").and_then(Value::as_str)
+                == Some("oauth_not_allowed_for_organization")
+        {
+            err = ProviderError::refused(ReasonCode::SubscriptionUnusable, &detail);
+        }
+        if outcome_has_spend(&outcome) {
+            err = err.with_partial_outcome(outcome);
+        }
+        return Err(err);
     }
     // Claude Code may send its plan-limit notice as an ordinary reply. The model wrote
     // nothing then; a reply with output tokens is the model's own text.
@@ -823,32 +1460,13 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
         .unwrap_or(0)
         == 0;
     if !rejected && no_output && is_claude_limit_notice(text) {
-        return Err(claude_limit_notice_error(text));
+        let mut err = claude_limit_notice_error(text);
+        if outcome_has_spend(&outcome) {
+            err = err.with_partial_outcome(outcome);
+        }
+        return Err(err);
     }
-    let usage = v.get("usage").cloned().unwrap_or(Value::Null);
-    // Preserve Claude's session total for the hub to turn into a per-turn cost.
-    let cost = v
-        .get("total_cost_usd")
-        .and_then(Value::as_f64)
-        .filter(|c| c.is_finite() && *c >= 0.0)
-        .map(|c| (c * 1_000_000.0).round() as i64);
-    Ok(TurnOutcome {
-        output: text.to_owned(),
-        native_thread_id: v
-            .get("session_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        usage: claude_usage(&usage),
-        reported_cost_micros: cost,
-        headers: Vec::new(),
-        usage_id: v.get("uuid").and_then(Value::as_str).map(str::to_owned),
-        model: claude_result_model(v),
-        usage_reported: Some(claude_usage_reported(&usage)),
-        usage_from_session_log: false,
-        single_request: false,
-        tool_activity: false,
-    })
+    Ok(outcome)
 }
 
 /// Whether `line` is a standalone Codex UI leaf directive such as
@@ -933,11 +1551,29 @@ pub fn parse_codex_events(stdout: &str) -> Result<TurnOutcome, ProviderError> {
     let mut messages: Vec<(String, Option<String>)> = Vec::new();
     let mut usage = TokenUsage::default();
     let mut reported = crate::driver::UsageReported::default();
+    let mut models = crate::driver::TurnModelTracker::default();
     let mut completed = false;
     for line in stdout.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        let is_user_item = v
+            .pointer("/item/type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| {
+                t.eq_ignore_ascii_case("user_message") || t.eq_ignore_ascii_case("userMessage")
+            });
+        if !is_user_item {
+            for ptr in ["/model", "/turn/model", "/thread/model", "/item/model"] {
+                if let Some(m) = v
+                    .pointer(ptr)
+                    .and_then(Value::as_str)
+                    .and_then(|s| safe_token("model", s).ok())
+                {
+                    models.observe(Some(m));
+                }
+            }
+        }
         match v.get("type").and_then(Value::as_str) {
             Some("thread.started") => {
                 thread = v
@@ -998,14 +1634,19 @@ pub fn parse_codex_events(stdout: &str) -> Result<TurnOutcome, ProviderError> {
             .iter()
             .map(|(text, phase)| (text.as_str(), phase.as_deref())),
     );
+    let (model, aux_models) = models.finish();
     Ok(TurnOutcome {
         output,
         native_thread_id: thread,
         usage,
         reported_cost_micros: None,
+        reported_cost_is_incremental: false,
         headers: Vec::new(),
         usage_id: None,
-        model: None,
+        model,
+        launched_model: None,
+        aux_models,
+        model_usage: Vec::new(),
         usage_reported: Some(reported),
         usage_from_session_log: false,
         single_request: false,
@@ -1186,16 +1827,12 @@ impl ProviderDriver for HarnessDriver {
     ) -> Result<TurnOutcome, ProviderError> {
         // The legacy single-shot path passes no tool or turn restrictions to the harness.
         req.reject_restricted("the legacy single-shot harness driver")?;
-        let parse: fn(&str) -> Result<TurnOutcome, ProviderError> = match self.spec.parser {
-            TurnParser::ClaudeJson => parse_claude_result,
-            TurnParser::CodexJsonl => parse_codex_events,
-            TurnParser::None => {
-                return Err(ProviderError::unsupported(format!(
-                    "structured turns for `{}` are not available in this build",
-                    ctx.instance.driver
-                )));
-            }
-        };
+        if self.spec.parser == TurnParser::None {
+            return Err(ProviderError::unsupported(format!(
+                "structured turns for `{}` are not available in this build",
+                ctx.instance.driver
+            )));
+        }
         let program = self
             .program(&ctx.instance)
             .ok_or_else(|| ProviderError::unsupported("no harness entrypoint configured"))?;
@@ -1218,14 +1855,24 @@ impl ProviderDriver for HarnessDriver {
         if captured.timed_out {
             return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
         }
-        let parsed = parse(&captured.stdout);
+        let launched = optional_model(&req.model)?;
+        let parsed = match self.spec.parser {
+            TurnParser::ClaudeJson => parse_claude_result_with_launched(&captured.stdout, launched),
+            TurnParser::CodexJsonl => parse_codex_events(&captured.stdout).map(|mut o| {
+                if o.launched_model.is_none() {
+                    o.launched_model = launched.map(str::to_owned);
+                }
+                o
+            }),
+            TurnParser::None => unreachable!("checked above"),
+        };
         match parsed {
             Err(e)
                 if !captured.success
                     && e.kind == ErrorKind::Unknown
                     && !captured.stderr.is_empty() =>
             {
-                let mut c = classify_text(&captured.stderr);
+                let mut c = classify_stderr(&captured.stderr);
                 c.outcome_uncertain = c.kind == ErrorKind::Unknown;
                 Err(c)
             }
@@ -1300,6 +1947,148 @@ mod tests {
                 .unwrap_err()
                 .outcome_uncertain
         );
+    }
+
+    #[test]
+    fn claude_result_prefers_authoritative_model_over_higher_token_helper_and_records_aux_models() {
+        // Result names Opus, while a Sonnet helper consumed far more tokens in `modelUsage`.
+        let v = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "plan ready",
+            "model": "claude-opus-4-6[1m]",
+            "usage": {"input_tokens": 200, "output_tokens": 100},
+            "modelUsage": {
+                "claude-opus-4-6[1m]": {"inputTokens": 200, "outputTokens": 100},
+                "claude-sonnet-4-6": {"inputTokens": 40_000, "outputTokens": 8_000},
+                "claude-haiku-4-5": {"inputTokens": 1_500, "outputTokens": 400}
+            }
+        });
+        let out = claude_result_from_value(&v).unwrap();
+        assert_eq!(out.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(
+            out.aux_models,
+            vec![
+                "claude-haiku-4-5".to_owned(),
+                "claude-sonnet-4-6".to_owned()
+            ]
+        );
+
+        // Without top-level `result.model`, the streamed primary assistant model wins over
+        // higher-token helpers in `modelUsage`.
+        let no_top_model = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "plan ready",
+            "usage": {"input_tokens": 200, "output_tokens": 100},
+            "modelUsage": {
+                "claude-opus-4-6": {"inputTokens": 200, "outputTokens": 100},
+                "claude-sonnet-4-6": {"inputTokens": 50_000, "outputTokens": 12_000}
+            }
+        });
+        let out = claude_result_after_with_models(
+            &no_top_model,
+            false,
+            Some("claude-opus-4-6"),
+            Some("claude-opus-4-6"),
+        )
+        .unwrap();
+        assert_eq!(out.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(out.aux_models, vec!["claude-sonnet-4-6".to_owned()]);
+
+        // Without top-level `model` or streamed assistant model, an unambiguous launched alias
+        // (`opus`) matches its sole `modelUsage` entry instead of letting Sonnet win by token count,
+        // while keeping `launched_model` separate from the provider-reported `model`.
+        let out =
+            claude_result_after_with_models(&no_top_model, false, None, Some("opus")).unwrap();
+        assert_eq!(out.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(out.launched_model.as_deref(), Some("opus"));
+        assert_eq!(out.aux_models, vec!["claude-sonnet-4-6".to_owned()]);
+    }
+
+    #[test]
+    fn claude_result_never_guesses_by_token_count_or_ambiguous_alias_and_separates_launched_model()
+    {
+        // Opus 10 output tokens + Sonnet 20,000 output tokens, with no reported or launched
+        // primary: never pick Sonnet by token count; leave primary `None` and keep both in aux.
+        let mixed = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "ok",
+            "usage": {"input_tokens": 500, "output_tokens": 20_010},
+            "modelUsage": {
+                "claude-opus-4-6": {"inputTokens": 50, "outputTokens": 10},
+                "claude-sonnet-4-6": {"inputTokens": 450, "outputTokens": 20_000}
+            }
+        });
+        let out = claude_result_from_value(&mixed).unwrap();
+        assert_eq!(out.model, None);
+        assert_eq!(out.launched_model, None);
+        assert_eq!(
+            out.aux_models,
+            vec!["claude-opus-4-6".to_owned(), "claude-sonnet-4-6".to_owned()]
+        );
+
+        // Ambiguous `opus` alias matching two Opus generations: never pick the first matching
+        // generation; keep `launched_model` separate from provider-reported `model` (`None`).
+        let two_opus = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "ok",
+            "usage": {"input_tokens": 100, "output_tokens": 50},
+            "modelUsage": {
+                "claude-opus-4-1": {"inputTokens": 40, "outputTokens": 20},
+                "claude-opus-4-6": {"inputTokens": 60, "outputTokens": 30}
+            }
+        });
+        let out = claude_result_after_with_models(&two_opus, false, None, Some("opus")).unwrap();
+        assert_eq!(out.model, None);
+        assert_eq!(out.launched_model.as_deref(), Some("opus"));
+        assert_eq!(
+            out.aux_models,
+            vec!["claude-opus-4-1".to_owned(), "claude-opus-4-6".to_owned()]
+        );
+
+        // Launched model with no provider-reported model or modelUsage: never promote
+        // `launched_model` into provider-reported `model`.
+        let bare = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "ok",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        let out = claude_result_after_with_models(&bare, false, None, Some("opus")).unwrap();
+        assert_eq!(out.model, None);
+        assert_eq!(out.launched_model.as_deref(), Some("opus"));
+        assert!(out.aux_models.is_empty());
+    }
+
+    #[test]
+    fn codex_jsonl_keeps_primary_model_collects_aux_models_and_handles_missing_model() {
+        let mixed = [
+            r#"{"type":"thread.started","thread_id":"th-1","model":"gpt-5.4"}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"ok","model":"gpt-5-mini"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":4}}"#,
+        ]
+        .join("\n");
+        let out = parse_codex_events(&mixed).unwrap();
+        assert_eq!(out.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(out.aux_models, vec!["gpt-5-mini".to_owned()]);
+
+        let missing = [
+            r#"{"type":"thread.started","thread_id":"th-2"}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":4}}"#,
+        ]
+        .join("\n");
+        let out = parse_codex_events(&missing).unwrap();
+        assert_eq!(out.model, None);
+        assert!(out.aux_models.is_empty());
     }
 
     #[test]
@@ -1853,6 +2642,7 @@ mod tests {
             cwd: None,
             mcp_servers: Vec::new(),
             agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            sandbox_write_roots: Vec::new(),
         };
         let h = HarnessDriver::new(HarnessSpec::for_driver(&DriverKind::ClaudeAgent));
         let caps = h.capabilities(&ctx);
@@ -1881,6 +2671,7 @@ mod tests {
             max_turns: None,
             options: None,
             no_native_agents: false,
+            own_mcp_only: false,
         };
         for driver in [DriverKind::ClaudeAgent, DriverKind::Codex] {
             let h = HarnessDriver::new(HarnessSpec::for_driver(&driver));
@@ -2303,6 +3094,656 @@ mod r19_findings {
             "60 requests per minute quota exceeded",
         ] {
             assert_eq!(limit_kind(t), Some(ErrorKind::QuotaExhausted), "{t}");
+        }
+    }
+}
+
+/// Benchmark of 2026-12-19: a failover landed on a Claude account whose payment was past due.
+/// Its CLI refused every turn in 0.2 s, the refusal was read as an unknown error, and the work
+/// sat waiting until the 15-minute timeout. A billing or sign-in refusal is the account being
+/// unavailable, for every CLI Tamma drives.
+#[cfg(test)]
+mod r9_account_refusals {
+    use super::*;
+
+    /// Claude Code's `--output-format json` result, as the benchmark recorded it.
+    const CLAUDE_PAST_DUE: &str = r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"duration_ms":153,"api_error_status":403,"api_error_code":"oauth_not_allowed_for_organization","api_error_type":"permission_error","api_error_origin":"first_party","result":"Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly), or use an Anthropic API key instead"}"#;
+
+    #[test]
+    fn r9_claude_past_due_result_sets_the_account_aside() {
+        let e = parse_claude_result(CLAUDE_PAST_DUE).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::CannotRun, "{e:?}");
+        assert_eq!(e.code, Some(ReasonCode::BillingPastDue), "{e:?}");
+    }
+
+    #[test]
+    fn r9_claude_refusal_known_only_by_its_error_code_is_still_a_refusal() {
+        let v: Value = serde_json::from_str(
+            &CLAUDE_PAST_DUE.replace(
+                "Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly), or use an Anthropic API key instead",
+                "Request not allowed",
+            ),
+        )
+        .unwrap();
+        let e = claude_result_after_with_models(&v, false, None, None).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::CannotRun, "{e:?}");
+        assert_eq!(e.code, Some(ReasonCode::SubscriptionUnusable), "{e:?}");
+    }
+
+    /// Refusals as each CLI words them, and what Tamma reads them as.
+    const REFUSALS: &[(&str, &str, ReasonCode)] = &[
+        ("claude", "Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing", ReasonCode::BillingPastDue),
+        ("claude", "Your organization has been disabled.", ReasonCode::SubscriptionUnusable),
+        ("claude", "Invalid API key · Please run /login", ReasonCode::NotSignedIn),
+        ("claude", "Not logged in · Please run /login", ReasonCode::NotSignedIn),
+        ("claude", "OAuth token has expired. Please obtain a new token or refresh your existing token.", ReasonCode::SignInExpired),
+        ("codex", "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.", ReasonCode::SignInExpired),
+        ("codex", "unexpected status 402 Payment Required: {\"detail\":{\"code\":\"deactivated_workspace\"}}", ReasonCode::SubscriptionUnusable),
+        ("codex", "To use Codex with your ChatGPT plan, upgrade to Plus: https://openai.com/chatgpt/pricing.", ReasonCode::SubscriptionUnusable),
+        ("codex", "Your ChatGPT subscription has expired. Renew it to keep using Codex.", ReasonCode::SubscriptionUnusable),
+        ("opencode", "ProviderAuthError: No credentials found for provider opencode", ReasonCode::NotSignedIn),
+        ("opencode", "Your OpenCode Go subscription is inactive. Payment was declined.", ReasonCode::BillingPastDue),
+        ("antigravity", "Your current account is not eligible for Gemini Code Assist.", ReasonCode::SubscriptionUnusable),
+        ("antigravity", "Login required. Please sign in to continue.", ReasonCode::NotSignedIn),
+        ("gemini", "Your Google One AI subscription was cancelled.", ReasonCode::SubscriptionUnusable),
+        ("kimi", "Your membership has expired. Renew to continue.", ReasonCode::SubscriptionUnusable),
+        ("cursor", "Your account has been suspended. Contact support.", ReasonCode::SubscriptionUnusable),
+    ];
+
+    #[test]
+    fn r9_billing_and_sign_in_refusals_of_every_cli_mark_the_account_unavailable() {
+        for (cli, text, code) in REFUSALS {
+            let e = classify_text(text);
+            assert_eq!(e.code, Some(*code), "{cli}: {text}");
+            let kind = match code {
+                ReasonCode::NotSignedIn | ReasonCode::SignInExpired => ErrorKind::AuthExpired,
+                _ => ErrorKind::CannotRun,
+            };
+            assert_eq!(e.kind, kind, "{cli}: {text}");
+            // Not a failure another try on the same account would fix, and the work moves on.
+            assert!(!e.kind.is_transient(), "{cli}: {text}");
+        }
+    }
+
+    /// Review of #897: Codex's own words for a revoked sign-in and a missing one.
+    #[test]
+    fn r9_codex_invalidated_and_missing_bearer_are_sign_in_refusals() {
+        for (text, code) in [
+            (
+                "Your authentication token has been invalidated. Please try signing in again.",
+                ReasonCode::SignInExpired,
+            ),
+            (
+                "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header",
+                ReasonCode::NotSignedIn,
+            ),
+        ] {
+            for e in [classify_text(text), classify_stderr(text)] {
+                assert_eq!(e.code, Some(code), "{text}");
+                assert_eq!(e.kind, ErrorKind::AuthExpired, "{text}");
+            }
+        }
+    }
+
+    /// Review of #897 (round 2): every CLI's own refusal is read on bare stderr too, with
+    /// the right class.
+    #[test]
+    fn r9_refusals_on_stderr_keep_their_class() {
+        for (text, code) in [
+            (
+                "This organization has been disabled.",
+                ReasonCode::SubscriptionUnusable,
+            ),
+            (
+                "Your refresh token was revoked. Please log out and sign in again.",
+                ReasonCode::SignInExpired,
+            ),
+            (
+                "Your ChatGPT subscription has expired.",
+                ReasonCode::SubscriptionUnusable,
+            ),
+            (
+                "Your Google AI subscription was cancelled.",
+                ReasonCode::SubscriptionUnusable,
+            ),
+            (
+                "Your membership has expired. Renew to continue.",
+                ReasonCode::SubscriptionUnusable,
+            ),
+            ("Payment was declined.", ReasonCode::BillingPastDue),
+            (
+                "Your subscription is inactive.",
+                ReasonCode::SubscriptionUnusable,
+            ),
+        ] {
+            let e = classify_stderr(text);
+            assert_eq!(e.code, Some(code), "{text}");
+            assert_eq!(e.kind, ProviderError::refused(code, "").kind, "{text}");
+        }
+    }
+
+    /// Review of #897 (round 2): a test run's or an HTTP client's 401 or "login" is not the
+    /// account signed out; only the CLI's own sign-in words are.
+    #[test]
+    fn r9_tool_401s_and_login_words_on_stderr_do_not_sign_the_account_out() {
+        for text in [
+            "FAILED tests/test_login.py::test_x - expected 401",
+            "Error: Request failed with status code 401",
+            "AssertionError: assert response.status_code == 401",
+            "  login page rendered in 120ms",
+            "Unauthorized: GET /api/admin returned 401",
+        ] {
+            let e = classify_stderr(text);
+            assert_eq!(e.code, None, "{text}");
+            assert_ne!(e.kind, ErrorKind::AuthExpired, "{text}");
+            assert_ne!(e.kind, ErrorKind::CannotRun, "{text}");
+        }
+    }
+
+    /// Review of #897: a CLI's bare stderr also carries what its tools printed. Another tool's
+    /// sign-in or billing words never set the account aside or sign it out.
+    #[test]
+    fn r9_other_tools_sign_in_and_billing_words_on_stderr_are_not_refusals() {
+        let tool_lines = [
+            "gh: not logged in to any GitHub hosts. Run gh auth login to authenticate.",
+            "fatal: Authentication failed for 'https://github.com/acme/shop.git/'",
+            "git: login failed",
+            "npm ERR! code E401\nnpm ERR! Unable to authenticate, your authentication token seems to be invalid.",
+            "stripe: Your card was declined. payment method declined",
+            "test_checkout.py::test_overdue FAILED - AssertionError: payment is past due",
+            "remote: Invalid username or token. Password authentication is not supported.",
+            "docker: Error response from daemon: unauthorized: authentication required.",
+            "warning: token expired for registry.npmjs.org, using anonymous access",
+        ];
+        for text in tool_lines {
+            let e = classify_stderr(text);
+            assert_eq!(e.code, None, "{text}");
+            assert!(
+                !matches!(e.kind, ErrorKind::CannotRun | ErrorKind::AuthExpired),
+                "{text}: {e:?}"
+            );
+        }
+        // The CLI's own refusal still counts on stderr, even among tool lines.
+        let mixed = "gh: not logged in to any GitHub hosts.\nError: Claude Code can't use your Claude subscription, usually because a payment is past due";
+        assert_eq!(
+            classify_stderr(mixed).code,
+            Some(ReasonCode::BillingPastDue)
+        );
+        assert_eq!(
+            classify_stderr("Invalid API key · Please run /login").code,
+            Some(ReasonCode::NotSignedIn)
+        );
+    }
+
+    /// Review of #897 (round 3): stderr counts only in a CLI's own error shape. A test run's
+    /// output (Jest, Mocha, Vitest diffs, Rust `left:`/`right:`) quoting billing or sign-in
+    /// words is never the account's refusal, alone or around the CLI's own lines.
+    const R10_TEST_OUTPUT: &[&str] = &[
+        "  \u{2715} shows a banner when payment is past due (4 ms)",
+        "  left: \"Your subscription has expired\"",
+        "  right: \"Your subscription has expired\"",
+        "-   \"message\": \"Your organization has been disabled\",",
+        "+   \"message\": \"Your organization has been disabled\",",
+        "  \u{25cf} Billing \u{203a} renders when the token has expired",
+        "shows 'payment is past due' banner:",
+        "  shows 'payment is past due' banner:",
+        "  \u{2713} marks the account as subscription cancelled",
+        "    \u{2714} marks the account as subscription cancelled",
+    ];
+
+    #[test]
+    fn r10_test_runner_output_is_never_a_refusal() {
+        for text in R10_TEST_OUTPUT {
+            let e = classify_stderr(text);
+            assert_eq!(e.code, None, "{text}");
+            assert_ne!(e.kind, ErrorKind::CannotRun, "{text}");
+            assert_ne!(e.kind, ErrorKind::AuthExpired, "{text}");
+        }
+        let all = R10_TEST_OUTPUT.join("\n");
+        assert_eq!(classify_stderr(&all).code, None);
+    }
+
+    /// A thrown error's first line, over its `at ...` frames, is code that ran (a test's or a
+    /// tool's), not the CLI's refusal; the same words as the CLI's own message still are.
+    #[test]
+    fn a_thrown_errors_stack_is_never_a_refusal() {
+        let stack =
+            "Error: Your payment is past due\n    at Billing.check (src/billing.js:12:11)\n    at Object.<anonymous> (src/billing.test.js:8:5)";
+        for cli in [StderrCli::Shared, StderrCli::Kimi, StderrCli::Antigravity] {
+            assert_eq!(classify_cli_stderr(cli, stack).code, None, "{cli:?}");
+        }
+        assert_eq!(
+            classify_stderr("Error: Your payment is past due").code,
+            Some(ReasonCode::BillingPastDue)
+        );
+    }
+
+    /// Review of #904: only a real stack frame (`at <name> (`, `at <path>:<line>`) makes the
+    /// line above it a thrown error; an indented sentence that starts with "at" does not.
+    #[test]
+    fn only_a_real_frame_makes_a_stack() {
+        for frame in [
+            "    at Billing.check (src/billing.js:12:11)",
+            "    at Object.<anonymous> (src/billing.test.js:8:5)",
+            "    at async Promise.all (index 0)",
+            "    at new Client (src/client.js:3:1)",
+            "    at src/billing.js:12:11",
+            "    at node:internal/process/task_queues:95:5",
+        ] {
+            let text = format!("Error: Your payment is past due\n{frame}");
+            for cli in [StderrCli::Shared, StderrCli::Kimi, StderrCli::Antigravity] {
+                assert_eq!(classify_cli_stderr(cli, &text).code, None, "{frame}");
+            }
+        }
+        let not_a_frame = "Error: Your payment is past due\n  at least one invoice is unpaid";
+        assert_eq!(
+            classify_stderr(not_a_frame).code,
+            Some(ReasonCode::BillingPastDue)
+        );
+    }
+
+    /// Review of #904, the stack rule's trade-off pinned: a refusal a Node or Bun CLI throws
+    /// with its stack is read as code that ran, whichever CLI's stderr it is on.
+    #[test]
+    fn a_refusal_thrown_with_its_stack_is_not_read_as_one() {
+        let text =
+            "Error: Your subscription has expired\n    at Client.request (src/client.js:4:2)";
+        for cli in [StderrCli::Shared, StderrCli::Kimi, StderrCli::Antigravity] {
+            let e = classify_cli_stderr(cli, text);
+            assert_eq!(e.code, None, "{cli:?}");
+            assert_eq!(e.kind, ErrorKind::Unknown, "{cli:?}");
+        }
+    }
+
+    /// Review of #904: lowercase `error:` is the CLI's own only in Kimi Code's and
+    /// Antigravity's real sign-in sentences. Any other `error:` line (cargo, git, gh, a
+    /// publish) is a tool's, whatever it says, and is never a refusal or a spent plan.
+    #[test]
+    fn lowercase_error_counts_only_in_kimis_and_agys_sign_in_sentences() {
+        for text in [
+            "error: test failed, to rerun pass -p billing --lib",
+            "error: test failed: quota module",
+            "error: payment is past due",
+            "error: your subscription has expired",
+            "error: pathspec 'subscription expired' did not match any file(s) known to git",
+            "error: you are not logged in to any hosts",
+            "error: authentication required to push",
+            "error: failed to publish: token has expired",
+            "error: Your membership has expired. Renew to continue.",
+        ] {
+            for cli in [StderrCli::Shared, StderrCli::Kimi, StderrCli::Antigravity] {
+                let e = classify_cli_stderr(cli, text);
+                assert_eq!(e.code, None, "{cli:?}: {text}");
+                assert_eq!(e.kind, ErrorKind::Unknown, "{cli:?}: {text}");
+            }
+        }
+        let kimi = "error: failed to run prompt: No model configured. Run `kimi` and use /login to sign in, then retry; or set default_model in config.toml.";
+        let agy = "error: authentication failed or timed out";
+        for (cli, text) in [(StderrCli::Kimi, kimi), (StderrCli::Antigravity, agy)] {
+            let noisy = format!("  \u{2715} renders the banner\n{text}");
+            assert_eq!(
+                classify_cli_stderr(cli, &noisy).code,
+                Some(ReasonCode::NotSignedIn),
+                "{cli:?}"
+            );
+            assert_eq!(classify_stderr(&noisy).code, None, "{cli:?}");
+        }
+    }
+
+    /// Review of #904: a tool's "Authentication required" (a registry's, a bare one) never
+    /// signs Antigravity or Kimi Code out; only agy's own sign-in prompt does.
+    #[test]
+    fn a_tools_authentication_required_never_signs_kimi_or_agy_out() {
+        for text in [
+            "Authentication required",
+            "Authentication required for registry https://registry.npmjs.org/",
+        ] {
+            for cli in [StderrCli::Kimi, StderrCli::Antigravity] {
+                let e = classify_cli_stderr(cli, text);
+                assert_eq!(e.code, None, "{cli:?}: {text}");
+                assert_eq!(e.kind, ErrorKind::Unknown, "{cli:?}: {text}");
+            }
+        }
+        assert_eq!(
+            classify_cli_stderr(
+                StderrCli::Antigravity,
+                "Authentication required. Please visit the URL to log in:"
+            )
+            .code,
+            Some(ReasonCode::NotSignedIn)
+        );
+    }
+
+    /// Review of #897 (round 4): stderr with no line of the CLI's own is never read as the
+    /// account's quota or plan: a test named for billing is not a spent plan. Rate limits,
+    /// context overflow and a full disk still read through.
+    #[test]
+    fn r11_stderr_with_no_cli_error_line_is_never_a_spent_plan() {
+        for text in [
+            "  \u{25cf} Billing \u{203a} renders the quota exceeded banner",
+            "error: test failed, to rerun pass `-p billing --lib`",
+            "  \u{2715} shows 'You have hit your usage limit' (3 ms)",
+            "  left: \"insufficient_quota\"",
+        ] {
+            let e = classify_stderr(text);
+            assert_eq!(e.code, None, "{text}");
+            assert_eq!(e.kind, ErrorKind::Unknown, "{text}");
+        }
+        for (text, kind) in [
+            (
+                "429 Too Many Requests: rate limit exceeded",
+                ErrorKind::RateLimited,
+            ),
+            (
+                "prompt is too long: 250000 tokens > 200000 maximum",
+                ErrorKind::ContextOverflow,
+            ),
+            (
+                "write failed: No space left on device (os error 28)",
+                ErrorKind::DiskFull,
+            ),
+        ] {
+            assert_eq!(classify_stderr(text).kind, kind, "{text}");
+        }
+    }
+
+    /// Review of #897 (round 4): what the CLIs really print on stderr when signed out (codex
+    /// 0.x and gemini, run with an empty home), also under a Node runtime's warnings.
+    #[test]
+    fn r11_signed_out_stderr_of_each_cli_is_a_sign_in_refusal() {
+        const GEMINI: &str = "Please set an Auth method in your /home/me/.gemini/settings.json or specify one of the following environment variables before running: GEMINI_API_KEY, GOOGLE_GENAI_USE_VERTEXAI, GOOGLE_GENAI_USE_GCA";
+        const NODE_WARNINGS: &str = "(node:4242) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.\n(Use `node --trace-deprecation ...` to show where the warning was created)\n(node:4242) ExperimentalWarning: Fetch is an experimental feature\n(Use `node --trace-warnings ...` to show where the warning was created)";
+        let codex = "warning: Untrusted project-local configuration is disabled. Run `codex exec --trust` to allow project configuration.\nReading additional input from stdin...\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.";
+        for text in [
+            codex.to_owned(),
+            GEMINI.to_owned(),
+            format!("{NODE_WARNINGS}\n{GEMINI}"),
+        ] {
+            assert_eq!(
+                classify_stderr(&text).code,
+                Some(ReasonCode::NotSignedIn),
+                "{text}"
+            );
+        }
+        // Runtime warnings never make test output the CLI's own.
+        let noise = format!("{NODE_WARNINGS}\n{}", R10_TEST_OUTPUT[0]);
+        assert_eq!(classify_stderr(&noise).code, None);
+    }
+
+    #[test]
+    fn r10_the_clis_own_error_lines_are_refusals_even_among_test_output() {
+        for (line, code) in [
+            (
+                "Error 403: your organization has been disabled",
+                ReasonCode::SubscriptionUnusable,
+            ),
+            ("Error 402 payment is past due", ReasonCode::BillingPastDue),
+            (
+                "Received an error: Not logged in \u{b7} Please run /login",
+                ReasonCode::NotSignedIn,
+            ),
+            (
+                "Error: Claude Code can't use your Claude subscription, usually because a payment is past due",
+                ReasonCode::BillingPastDue,
+            ),
+            (
+                "2026-12-19T10:00:00.000Z ERROR codex_core::client: unexpected status 401 Unauthorized: Your authentication token has been invalidated. Please try signing in again.",
+                ReasonCode::SignInExpired,
+            ),
+        ] {
+            assert_eq!(classify_stderr(line).code, Some(code), "{line}");
+            let mixed = format!("{}\n{line}\n{}", R10_TEST_OUTPUT[0], R10_TEST_OUTPUT[1]);
+            assert_eq!(classify_stderr(&mixed).code, Some(code), "{line}");
+        }
+    }
+
+    #[test]
+    fn r9_running_out_of_usage_is_never_read_as_a_refusal() {
+        let out = [
+            "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 20h44m38s.",
+            "OpenCode Go weekly usage limit reached. Switch to a free model, or turn on Extra Usage on the Go page in OpenCode Console to keep going.",
+            "You've hit your usage limit. Upgrade to Pro or try again in 2 days 4 hours.",
+            "Credit balance is too low",
+        ];
+        for text in out
+            .iter()
+            .copied()
+            .chain(LIMIT_CASES.iter().map(|(t, _)| *t))
+        {
+            assert_eq!(account_refusal(text), None, "{text}");
+        }
+        for text in NOT_LIMITS {
+            assert_eq!(account_refusal(text), None, "{text}");
+        }
+    }
+}
+
+/// Review of #904: a `429` or `529` counts as a rate limit only as a status code (next to
+/// "HTTP", "status", "error" or "code", in parentheses, or before the providers' own
+/// rate-limit words), never as any number that happens to hold those digits.
+#[cfg(test)]
+mod r12_status_codes {
+    use super::*;
+
+    /// Timings, ports, ids and line numbers: no rate limit, on any CLI's stderr or in text.
+    const NOT_STATUS_CODES: &[&str] = &[
+        "elapsed 0.429s\nerror: test failed",
+        "Error: test timed out after 0.529s",
+        "Error: connect ECONNREFUSED 127.0.0.1:4290",
+        "Error: listen EADDRINUSE: address already in use :::5290",
+        "Error: request 529 of 1000 failed",
+        "Error: invalid request id 7f429a",
+        "Error: build 4429 failed",
+        "Error: assertion failed at src/billing.rs:429:5",
+        "Error: expected 429 rows, got 430",
+        "Error: Cannot find module './users'\n    at Object.<anonymous> (src/app.test.js:529:11)",
+        // Round 3 of #911: a count or id after a colon ends its line, and a numbered listing
+        // puts 429 or 529 before a brace or a tag.
+        "Processed items: 429",
+        "Total: 429",
+        "Lines changed: 529",
+        "PID: 429",
+        "   429\t{",
+        "429 {",
+        "529 <div class=\"row\">",
+        "429 { retries: 3 }",
+    ];
+
+    /// Real 429 and 529 messages from the providers and CLIs (each also in another test).
+    const STATUS_CODES: &[&str] = &[
+        "429 Too Many Requests: rate limit exceeded",
+        "HTTP 429 rate limit",
+        "Rate limit exceeded (429)",
+        "[API Error: 429 Too Many Requests]",
+        "API Error: 429 rate_limit_error",
+        "unexpected status 429 Too Many Requests: slow down",
+        "Error: 529 Overloaded",
+        "API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}",
+        "HTTP/1.1 529",
+        "{\"error\":{\"code\":429,\"message\":\"slow down\"}}",
+        "Error 429, Message: slow down",
+        "Request failed with status code 429",
+        // Review of #911: key names, a trailing `.` or `:`, other phrasings, a bare status.
+        "{\"statusCode\":429}",
+        "statusCode: 429",
+        "status_code=429",
+        "http_status: 429",
+        "error_code: 429",
+        "{\"statusCode\":529}",
+        "status_code=529",
+        "Request failed with status code 429.",
+        "API Error: 429.",
+        "HTTP 429.",
+        "Error: 429: slow down",
+        "API Error: 529.",
+        "Error: 529: overloaded, try again",
+        "Server returned 429",
+        "Received a 429 error",
+        "got 429 from upstream",
+        "StatusCode=429 (TooManyRequests)",
+        "[429]",
+        "Server returned 529",
+        "Received a 529 error",
+        "[529]",
+        "429",
+        "Error:\n529\n",
+        // Round 2 of #911: a line-leading status before its kind or body, and more wordings.
+        "429 status code (no body)",
+        "529 status code (no body)",
+        "429 Client Error",
+        "HTTPError: 429 Client Error: Unknown for url: https://api.example.com/v1",
+        "529 Server Error: Overloaded for url: https://api.example.com/v1",
+        "429 {\"error\":{\"message\":\"slow down\"}}",
+        "529 <html><body>Overloaded</body></html>",
+        "Failed to fetch: 429",
+        "response status was 429",
+        "Anthropic API 429",
+        "Upstream 529",
+        // Round 3 of #911: the real request-failure wordings that end in the status.
+        // wrangler: `Failed to fetch repository catalog: ${response.status}`.
+        "Failed to fetch repository catalog: 429",
+        // @modelcontextprotocol PDF server: `Failed to fetch ${url}: ${res.status}`.
+        "Failed to fetch https://example.com/a.pdf: 429",
+        // @cloudflare/workers-utils: `Failed to fetch ${resource} - ${response.status}`.
+        "Failed to fetch /accounts/abc/workers/scripts - 529",
+        // miniflare: `request failed: ${response.status} ${response.statusText}`, HTTP/2 has
+        // no status text.
+        "request failed: 429 ",
+        // Stainless SDKs (openai-node, anthropic-sdk-typescript): `${status} ${msg}`, the raw
+        // body when it is not JSON.
+        "529 <!DOCTYPE html><html><body>Overloaded</body></html>",
+        "429 { \"error\": \"slow down\" }",
+        "Upstream 529: overloaded",
+    ];
+
+    /// Review of #911: counts, an exit code and a file named like a limiter, after a status
+    /// word, are no status. "error code 429" stays one (see
+    /// `numbers_that_still_read_as_a_status`).
+    const COUNTS_AFTER_A_STATUS_WORD: &[&str] = &[
+        "Error: 429 tests passed",
+        "Error: 529 files changed",
+        "status 529 items",
+        "exit code 429",
+        "Process exited with exit code 529",
+        "Error: 429 ratelimiter.rs",
+        "got 429 rows from the fixture",
+        "API Error: 429.rs not found",
+        "Error: assertion at src/limits.rs:429:5",
+        // Round 2 of #911: more counts, and an exit with a code or status.
+        "Error: 429 errors found",
+        "Error: 529 events dropped",
+        "got 429 passing",
+        "Error: 429 KB written",
+        "Process exited with code 429",
+        "child exited with status 529",
+        "Error: see src/limits.rs:429",
+        // Round 3 of #911: `api` and `upstream` before a count or a measure.
+        "api 429 ms",
+        "upstream 529 bytes",
+        "api: 429 requests served",
+        "upstream 529 connections open",
+        "API 429 calls today",
+    ];
+
+    #[test]
+    fn numbers_that_hold_429_or_529_are_no_rate_limit() {
+        for text in NOT_STATUS_CODES {
+            assert_ne!(classify_plain(text).kind, ErrorKind::RateLimited, "{text}");
+            for cli in [StderrCli::Shared, StderrCli::Kimi, StderrCli::Antigravity] {
+                let e = classify_cli_stderr(cli, text);
+                assert_ne!(e.kind, ErrorKind::RateLimited, "{cli:?}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn counts_after_a_status_word_are_no_rate_limit() {
+        for text in COUNTS_AFTER_A_STATUS_WORD {
+            assert_ne!(classify_plain(text).kind, ErrorKind::RateLimited, "{text}");
+        }
+    }
+
+    /// The limit, pinned: a status word right before the number reads as a status, whatever
+    /// follows that is not a count ("in parser" is not).
+    #[test]
+    fn numbers_that_still_read_as_a_status() {
+        for text in [
+            "error code 429 in parser",
+            "Error: 429 in the parser module",
+        ] {
+            assert_eq!(classify_plain(text).kind, ErrorKind::RateLimited, "{text}");
+        }
+    }
+
+    #[test]
+    fn real_429_and_529_messages_are_still_rate_limits() {
+        for text in STATUS_CODES {
+            assert_eq!(classify_plain(text).kind, ErrorKind::RateLimited, "{text}");
+        }
+    }
+}
+
+/// Review of #904: the shared capital `Error:` shape is every CLI's, so a tool's line in it
+/// reads like the CLI's own. Narrowed where no real CLI sample is lost; the rest is pinned.
+#[cfg(test)]
+mod r12_shared_error_lead {
+    use super::*;
+
+    /// A sign-in "required" for one action or one resource is a tool's (git push, a
+    /// registry), never the account signed out. No CLI's own sign-in words take that shape.
+    #[test]
+    fn a_sign_in_required_for_one_thing_is_a_tools() {
+        for text in [
+            "Error: authentication required to push",
+            "Error: Authentication required for registry https://registry.npmjs.org/",
+            "Error: login required to view this repository",
+            "Error: sign-in required for https://ghcr.io",
+            "Error: authentication required to clone https://github.com/acme/shop.git",
+            "Error: login required to access this page",
+            "Error: Authentication required for registry.npmjs.org",
+        ] {
+            let e = classify_stderr(text);
+            assert_eq!(e.code, None, "{text}");
+            assert_eq!(e.kind, ErrorKind::Unknown, "{text}");
+        }
+        // The CLIs' own sign-in words, in the same shape, still sign the account out.
+        for text in [
+            "Error: Not logged in",
+            "Error: Authentication required",
+            "Error: authentication required. Please sign in.",
+            "Error: Login required. Please sign in to continue.",
+            // Review of #911: required to go on, or for the CLI or its service, is the
+            // sign-in Tamma's account lacks.
+            "Error: Login required to continue",
+            "Error: Authentication required to use Kimi Code",
+            "Error: Sign-in required for Claude",
+            "Error: authentication required for this request",
+        ] {
+            assert_eq!(
+                classify_stderr(text).code,
+                Some(ReasonCode::NotSignedIn),
+                "{text}"
+            );
+        }
+    }
+
+    /// The limit, pinned: a tool's `Error:` line that says an account's billing or sign-in
+    /// words the way a CLI would ("Your subscription has expired", "Not logged in") still
+    /// reads as the CLI's refusal. Its words and shape are a real CLI refusal's
+    /// (`r9_refusals_on_stderr_keep_their_class`, codex's `Error: Not logged in`).
+    #[test]
+    fn a_tools_error_line_in_a_clis_own_words_still_reads_as_a_refusal() {
+        for (text, code) in [
+            (
+                "Error: Your subscription has expired",
+                ReasonCode::SubscriptionUnusable,
+            ),
+            (
+                "Error: you are not logged in to any GitHub hosts",
+                ReasonCode::NotSignedIn,
+            ),
+        ] {
+            assert_eq!(classify_stderr(text).code, Some(code), "{text}");
         }
     }
 }

@@ -250,6 +250,113 @@ fn is_criterion_id(s: &str) -> bool {
         && s.chars().any(|c| c.is_ascii_alphabetic())
 }
 
+/// Whether a criterion states *only* that the project's test suite and/or lint command passes
+/// (for example `` "`npm test` exits successfully. [CONTRIBUTING.md:6] [asks ASK-25]" ``).
+/// Such meta-criteria are verified directly by Tamma's passing test/lint run rather than
+/// requiring a recursive unit test named after the criterion id. Any criterion that also
+/// describes functional behaviour returns `false`.
+fn is_suite_pass_criterion(text: &str) -> bool {
+    // Strip trailing provenance/ask tags like `[CONTRIBUTING.md:6]` or `[asks ASK-25]`.
+    let mut s = text.trim();
+    while let Some(before) = s.strip_suffix(']') {
+        let Some((head, _tag)) = before.rsplit_once('[') else {
+            break;
+        };
+        s = head.trim_end();
+    }
+    let words: Vec<String> = s
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != ':' && c != '-')
+        .map(|w| w.trim_matches(['-', ':']).to_ascii_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() || words.len() > 20 {
+        return false;
+    }
+    const SUBJECT_WORDS: &[&str] = &[
+        "test", "tests", "lint", "linter", "clippy", "pytest", "vitest", "jest", "suite",
+    ];
+    const PASS_WORDS: &[&str] = &[
+        "pass",
+        "passes",
+        "passing",
+        "succeed",
+        "succeeds",
+        "succeeding",
+        "exit",
+        "exits",
+        "exiting",
+        "clean",
+        "cleanly",
+        "successfully",
+        "0",
+    ];
+    const ALLOWED_WORDS: &[&str] = &[
+        "npm",
+        "pnpm",
+        "yarn",
+        "bun",
+        "cargo",
+        "go",
+        "dotnet",
+        "uv",
+        "run",
+        "test",
+        "tests",
+        "lint",
+        "linter",
+        "clippy",
+        "pytest",
+        "vitest",
+        "jest",
+        "suite",
+        "check",
+        "checks",
+        "command",
+        "commands",
+        "script",
+        "scripts",
+        "pass",
+        "passes",
+        "passing",
+        "succeed",
+        "succeeds",
+        "succeeding",
+        "exit",
+        "exits",
+        "exiting",
+        "code",
+        "status",
+        "0",
+        "zero",
+        "no",
+        "without",
+        "error",
+        "errors",
+        "warning",
+        "warnings",
+        "clean",
+        "cleanly",
+        "successfully",
+        "and",
+        "both",
+        "all",
+        "the",
+        "with",
+        "on",
+        "of",
+        "existing",
+        "new",
+        "automated",
+        "project",
+        "landed",
+        "commit",
+        "main",
+    ];
+    let has_subject = words.iter().any(|w| SUBJECT_WORDS.contains(&w.as_str()));
+    let has_pass = words.iter().any(|w| PASS_WORDS.contains(&w.as_str()));
+    has_subject && has_pass && words.iter().all(|w| ALLOWED_WORDS.contains(&w.as_str()))
+}
+
 /// Matches a criterion's id in test code: `AC-1`, `ac_1`, `ac1` (any case), never `ac10`.
 fn criterion_pattern(id: &str) -> Option<Regex> {
     // Runs of letters and of digits: "AC-1" and "AC1" are both ["AC", "1"].
@@ -574,6 +681,9 @@ struct FileDiff {
     deleted: bool,
     added: Vec<String>,
     removed: Vec<String>,
+    /// Where each hunk starts in `added` and `removed`: lines either side are not adjacent.
+    added_hunks: Vec<usize>,
+    removed_hunks: Vec<usize>,
 }
 
 fn rust_marker(t: &str) -> bool {
@@ -587,9 +697,220 @@ struct Case {
     line: String,
 }
 
-/// The test cases a run of changed lines declares. A Rust `#[test]` takes its name from the
-/// `fn` that follows it; other runners from the marker line (`it("…")`, `def test_…`).
-fn cases(lines: &[String], rust: bool) -> Vec<Case> {
+/// How a file's test cases are read, by its extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Syntax {
+    /// Rust: `#[test]` and the `fn` after it.
+    Rust,
+    /// C# and the JVM languages (Java, Kotlin, Scala, Groovy): a test attribute or annotation
+    /// and the method after it.
+    Attributes,
+    /// A language where `@Test`, `[Fact]` and `[Theory]` are never tests (a decorator or a
+    /// list): JS/TS, Python, Go, Ruby.
+    NoAttributes,
+    /// Any other file: every marker `trusted::test_markers` knows, from its own line.
+    Other,
+}
+
+impl Syntax {
+    fn of(path: &str) -> Self {
+        let ext = path
+            .rsplit_once('.')
+            .map_or(String::new(), |(_, e)| e.to_ascii_lowercase());
+        match ext.as_str() {
+            "rs" => Self::Rust,
+            "cs" | "java" | "kt" | "kts" | "scala" | "groovy" => Self::Attributes,
+            "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "py" | "go" | "rb" => {
+                Self::NoAttributes
+            }
+            _ => Self::Other,
+        }
+    }
+}
+
+/// How many lines after the one that opens a test call may hold its name (Prettier's
+/// multi-line call puts it on the next line).
+const NAME_LOOKAHEAD: usize = 8;
+
+/// How many lines a `test.each([…])(` table may span before its call opens.
+const TABLE_LOOKAHEAD: usize = 64;
+
+/// A JS test call (`test(`, `it(`, `await test(`, `await t.test(`, `test.each(…)(`): its name
+/// is its first argument, when that is a string literal.
+fn js_call_marker(t: &str) -> bool {
+    [
+        "it(",
+        "test(",
+        "await test(",
+        "await t.test(",
+        "it.each",
+        "test.each",
+    ]
+    .iter()
+    .any(|m| t.starts_with(m))
+}
+
+/// `line` with its comments blanked out: string literals are kept whole, so `//` inside one is
+/// not a comment. `in_block` carries a `/* … */` left open across lines. `backtick_escapes`:
+/// whether `\` escapes inside backticks (a JS template does; a Kotlin backticked name does not).
+fn strip_comments(line: &str, in_block: &mut bool, backtick_escapes: bool) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        if *in_block {
+            if c == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                *in_block = false;
+            }
+            out.push(' ');
+            continue;
+        }
+        if let Some(q) = quote {
+            out.push(c);
+            if c == '\\' && (q != '`' || backtick_escapes) {
+                if let Some(e) = chars.next() {
+                    out.push(e);
+                }
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' | '`' => {
+                quote = Some(c);
+                out.push(c);
+            }
+            '/' if chars.peek() == Some(&'/') => break,
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                *in_block = true;
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Where the test call opens in `code` (the marker line and the rest of its hunk, comments
+/// blanked): the row and byte offset just after its `(`. When the callee (the text before the
+/// first `(` or backtick, so a `.each` in the title or body does not count) is `it.each` or
+/// `test.each`, the call first skips any TS generic (`it.each<[number]>(…)`) and its table
+/// argument, `([…])` or a tagged template, which may span lines. Known limit: a backtick nested inside
+/// a tagged-template table (`${`x`}`) closes the table early, and the call then has no name.
+fn call_open(code: &[String]) -> Option<(usize, usize)> {
+    let first = code.first()?;
+    let callee_end = first.find(['(', '`'])?;
+    let base = first[..callee_end]
+        .split('<')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if base != "it.each" && base != "test.each" {
+        return first.find('(').map(|i| (0, i + 1));
+    }
+    let (mut row, mut col) = (0, callee_end);
+    let mut depth = 0u32;
+    let mut quote: Option<char> = None;
+    let mut started = false;
+    while row < code.len() && row <= TABLE_LOOKAHEAD {
+        let line = &code[row];
+        let mut it = line[col..].char_indices().peekable();
+        while let Some((i, c)) = it.next() {
+            if let Some(q) = quote {
+                if c == '\\' {
+                    it.next();
+                } else if c == q {
+                    quote = None;
+                    if q == '`' && depth == 0 {
+                        started = true;
+                    }
+                }
+                continue;
+            }
+            if started && depth == 0 {
+                if c.is_whitespace() {
+                    continue;
+                }
+                return (c == '(').then_some((row, col + i + 1));
+            }
+            match c {
+                '\'' | '"' | '`' => quote = Some(c),
+                '(' | '[' | '{' => {
+                    depth += 1;
+                    started = true;
+                }
+                ')' | ']' | '}' => {
+                    // The scan starts on the opening `(` or backtick and stops when it closes,
+                    // so depth never drops below zero.
+                    depth = depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+        // A string left open at the end of a line is not carried on (but a template table is).
+        if quote != Some('`') {
+            quote = None;
+        }
+        row += 1;
+        col = 0;
+    }
+    None
+}
+
+/// The name of the JS test call that `lines[0]` opens (`lines` runs to the end of its hunk):
+/// the string literal that is the call's first argument, on the line that opens the call or
+/// at most `NAME_LOOKAHEAD` lines on. Comments are skipped; any other code first means the
+/// call has no name (its first argument is not a string).
+fn js_call_name(lines: &[String], literal: &Regex) -> Option<String> {
+    let mut in_block = false;
+    let code: Vec<String> = lines
+        .iter()
+        .take(1 + TABLE_LOOKAHEAD + NAME_LOOKAHEAD)
+        .map(|l| strip_comments(l, &mut in_block, true))
+        .collect();
+    let (opened, mut col) = call_open(&code)?;
+    for line in code.iter().skip(opened).take(1 + NAME_LOOKAHEAD) {
+        let rest = line[col..].trim_start();
+        col = 0;
+        if rest.is_empty() {
+            continue;
+        }
+        return literal
+            .captures(rest)
+            .filter(|c| c.get(0).is_some_and(|m| m.start() == 0))
+            .and_then(|c| (1..=3).find_map(|i| c.get(i)))
+            .map(|m| m.as_str().to_owned());
+    }
+    None
+}
+
+/// The single hunk end: where the hunk holding line `n` of `len` lines ends (`hunks`: where
+/// each hunk starts). The done gates read `-U0` diffs (see `completion.rs`), so lines either
+/// side of a hunk boundary are not adjacent in the file.
+fn hunk_end(hunks: &[usize], n: usize, len: usize) -> usize {
+    hunks.iter().copied().find(|&h| h > n).unwrap_or(len)
+}
+
+/// The test cases a run of changed lines declares (`syntax`: the file's; `hunks`: where each
+/// hunk starts in `lines`). A Rust `#[test]` takes its name from the `fn` that follows it; a
+/// C#/JVM test attribute from the method after it (`attribute_case_name`) and a Spock feature
+/// from its string name, read with comments taken out and a block comment carried across the
+/// lines of a hunk, so a commented-out test declares nothing (any other marker in those files
+/// reads as before, a `test(`/`it(` call as a JS call); a JS call (`it("…")`, `test(`) from its first argument, which may sit on a later
+/// line of the same hunk; other runners from the marker line (`def test_…`, `func Test…`),
+/// where in JS/TS, Python, Go and Ruby the C#/JVM markers start nothing
+/// (`jvm_or_csharp_only_marker`). This is a line-based reading: a test inside `#if false`, a
+/// raw string or a template, or inside a block comment opened in unchanged lines, is outside
+/// it.
+fn cases(lines: &[String], hunks: &[usize], syntax: Syntax) -> Vec<Case> {
+    static LITERAL: OnceLock<Regex> = OnceLock::new();
+    let literal_re = LITERAL.get_or_init(|| {
+        Regex::new(r#""((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`"#)
+            .expect("string literal pattern")
+    });
     static NAME: OnceLock<Regex> = OnceLock::new();
     let name_re = NAME.get_or_init(|| {
         Regex::new(r#"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)|\bdef\s+(test[A-Za-z0-9_]*)|\bfunc\s+(Test[A-Za-z0-9_]*)|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`"#)
@@ -602,11 +923,34 @@ fn cases(lines: &[String], rust: bool) -> Vec<Case> {
                 .map(|m| m.as_str().to_owned())
         })
     };
+    // C#/JVM lines with their comments out (a byte-order mark too). A block comment is carried
+    // across lines within a hunk only: the unchanged lines between hunks may close it.
+    let code: Vec<String> = if syntax == Syntax::Attributes {
+        let mut in_block = false;
+        lines
+            .iter()
+            .enumerate()
+            .map(|(n, l)| {
+                if hunks.binary_search(&n).is_ok() {
+                    in_block = false;
+                }
+                strip_comments(l.trim_start_matches('\u{feff}'), &mut in_block, false)
+                    .trim()
+                    .to_owned()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut out: Vec<Case> = Vec::new();
     let mut pending: Option<usize> = None;
-    for l in lines {
-        let t = l.trim_start();
-        if rust {
+    let mut hunk_start = 0;
+    for (n, l) in lines.iter().enumerate() {
+        if hunks.binary_search(&n).is_ok() {
+            hunk_start = n;
+        }
+        let t = l.trim_start_matches('\u{feff}').trim_start();
+        if syntax == Syntax::Rust {
             if rust_marker(t) {
                 out.push(Case {
                     name: None,
@@ -620,7 +964,36 @@ fn cases(lines: &[String], rust: bool) -> Vec<Case> {
                     pending = None;
                 }
             }
-        } else if trusted::test_markers(t) > 0 {
+        } else if syntax == Syntax::Attributes {
+            let t = &code[n];
+            if attribute_marker(t) {
+                // The hunk the marker sits in: its lines either side are the only ones adjacent.
+                let end = hunk_end(hunks, n, lines.len());
+                out.push(Case {
+                    name: attribute_case_name(&code[hunk_start..n], t, &code[n + 1..end]),
+                    line: t.clone(),
+                });
+            } else if js_call_marker(t) {
+                // `test(`/`it(` (ScalaTest, Kotest) read as a JS call, as before: named by
+                // its first argument, which may sit on a later line.
+                out.push(js_call_case(lines, hunks, n, t, literal_re));
+            } else if let Some(name) = spock_feature(t) {
+                out.push(Case {
+                    name: Some(name),
+                    line: t.clone(),
+                });
+            } else if trusted::test_markers(t) > 0 {
+                // Every other marker reads as before (ScalaTest and Kotest `test("…")`, …).
+                out.push(Case {
+                    name: name_of(t),
+                    line: t.clone(),
+                });
+            }
+        } else if js_call_marker(t) {
+            out.push(js_call_case(lines, hunks, n, t, literal_re));
+        } else if trusted::test_markers(t) > 0
+            && !(syntax == Syntax::NoAttributes && jvm_or_csharp_only_marker(t))
+        {
             out.push(Case {
                 name: name_of(t),
                 line: t.to_owned(),
@@ -628,6 +1001,173 @@ fn cases(lines: &[String], rust: bool) -> Vec<Case> {
         }
     }
     out
+}
+
+/// The case a JS-style test call on line `n` (`t`, its text) declares: named by its first
+/// argument (`js_call_name`, to the end of its hunk). An unnamed call is listed by its callee
+/// alone, so an id in its comments, table or body does not name it either.
+fn js_call_case(lines: &[String], hunks: &[usize], n: usize, t: &str, literal: &Regex) -> Case {
+    let end = hunk_end(hunks, n, lines.len());
+    let callee = t.split('(').next().unwrap_or(t);
+    Case {
+        name: js_call_name(&lines[n..end], literal),
+        line: format!("{callee}("),
+    }
+}
+
+/// The name of a Spock feature method declared on `t` (`def "AC-1 x"() {`): a method named
+/// by a string, which only a Spock specification declares.
+fn spock_feature(t: &str) -> Option<String> {
+    static SPOCK: OnceLock<Regex> = OnceLock::new();
+    let re = SPOCK.get_or_init(|| {
+        Regex::new(r#"^def\s+(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')\s*\("#)
+            .expect("Spock feature pattern")
+    });
+    re.captures(t)
+        .and_then(|c| c.get(1).or_else(|| c.get(2)))
+        .map(|m| m.as_str().to_owned())
+}
+
+/// A line `trusted::test_markers` counts only for its C#/JVM syntax (`@Test…`, `[Fact…`,
+/// `[Theory…`): in JS/TS, Python, Go or Ruby it is a decorator or a list, not a test.
+fn jvm_or_csharp_only_marker(t: &str) -> bool {
+    ["@Test", "[Fact", "[Theory"]
+        .iter()
+        .any(|p| t.starts_with(p))
+}
+
+/// How many lines after a C#/JVM test attribute may hold its method (other attributes,
+/// comments and blank lines between).
+const ATTRIBUTE_LOOKAHEAD: usize = 8;
+
+/// A C# or JVM test attribute that starts a test case on the following method: xUnit
+/// (`[Fact]`, `[Theory]`), NUnit (`[Test]`, `[TestCase(…)]`, `[TestCaseSource(…)]`), MSTest
+/// (`[TestMethod]`, `[DataTestMethod]`) and JUnit or Kotlin (`@Test`, `@ParameterizedTest`,
+/// `@RepeatedTest`).
+fn attribute_marker(t: &str) -> bool {
+    // The attribute's name ends at `]`, `(` or `,` (C#) or at `(`, a space or the line's end.
+    let named = |prefix: &str, ends: &[char]| {
+        t.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(ends))
+    };
+    let cs = [
+        "[Fact",
+        "[Theory",
+        "[Test",
+        "[TestCase",
+        "[TestCaseSource",
+        "[TestMethod",
+        "[DataTestMethod",
+    ];
+    let jvm = ["@Test", "@ParameterizedTest", "@RepeatedTest"];
+    cs.iter().any(|p| named(p, &[']', '(', ','])) || jvm.iter().any(|p| named(p, &['(', ' ', '\t']))
+}
+
+/// The attributes or annotations that start `t` (`[A, B(…)]`, `@A @B(…)`), taken off: their
+/// text, and the rest of the line. `None` when an attribute does not close on the line.
+fn strip_attributes(t: &str) -> Option<(&str, &str)> {
+    static ATTR: OnceLock<Regex> = OnceLock::new();
+    let re = ATTR.get_or_init(|| {
+        Regex::new(
+            r#"^(?:\s*(?:\[(?:[^\]"]|"(?:[^"\\]|\\.)*")*\]|@[A-Za-z_][\w.]*(?:\s*\((?:[^()"]|"(?:[^"\\]|\\.)*"|\((?:[^()"]|"(?:[^"\\]|\\.)*")*\))*\))?))*\s*"#,
+        )
+        .expect("attribute pattern")
+    });
+    let end = re.find(t).expect("an empty run matches").end();
+    let rest = &t[end..];
+    // An attribute left open (`[InlineData(1,` or `@ValueSource(ints = {`) is not read on.
+    if rest.starts_with('[') || rest.starts_with('@') {
+        return None;
+    }
+    Some((&t[..end], rest))
+}
+
+/// The display name an attribute run gives its test: `DisplayName = "…"` (xUnit) or
+/// `@DisplayName("…")` (JUnit). An empty one (`""`, or the start of a `"""` text block) is
+/// none.
+fn display_name(attributes: &str) -> Option<String> {
+    static DISPLAY: OnceLock<Regex> = OnceLock::new();
+    let re = DISPLAY.get_or_init(|| {
+        Regex::new(r#"\bDisplayName\s*(?:=|\()\s*"((?:[^"\\]|\\.)*)""#)
+            .expect("display name pattern")
+    });
+    first_nonempty(re, attributes)
+}
+
+/// The name a test attribute gives its own case: a display name, MSTest's
+/// `[TestMethod("…")]` / `[DataTestMethod("…")]` or NUnit's `TestName = "…"`.
+fn own_name(marker_attributes: &str) -> Option<String> {
+    static OWN: OnceLock<Regex> = OnceLock::new();
+    let re = OWN.get_or_init(|| {
+        Regex::new(
+            r#"(?:\bTestName\s*=|(?:^|[\[,])\s*(?:Data)?TestMethod\s*\()\s*"((?:[^"\\]|\\.)*)""#,
+        )
+        .expect("test name argument pattern")
+    });
+    first_nonempty(re, marker_attributes).or_else(|| display_name(marker_attributes))
+}
+
+/// The first non-empty string `re` captures in `text`.
+fn first_nonempty(re: &Regex, text: &str) -> Option<String> {
+    re.captures_iter(text)
+        .map(|c| c[1].to_owned())
+        .find(|s| !s.is_empty())
+}
+
+/// The name a method declaration on `t` declares (`public async Task AC_1_x(`,
+/// `void ac1X(`, `fun \`AC-1 x\`(`), or `None` when `t` is not a declaration.
+fn declared_method(t: &str) -> Option<String> {
+    static DECL: OnceLock<Regex> = OnceLock::new();
+    let re = DECL.get_or_init(|| {
+        Regex::new(r"^((?:[\w<>\[\],.?]+\s+)+)([A-Za-z_]\w*|`[^`]+`)\s*(?:<[^>()]*>\s*)?\(")
+            .expect("method declaration pattern")
+    });
+    const NOT_A_DECLARATION: [&str; 16] = [
+        "return", "await", "throw", "new", "var", "val", "let", "if", "while", "for", "foreach",
+        "switch", "using", "yield", "else", "case",
+    ];
+    let c = re.captures(t)?;
+    let before: Vec<&str> = c[1].split_whitespace().collect();
+    if before.iter().any(|w| NOT_A_DECLARATION.contains(w)) {
+        return None;
+    }
+    Some(c[2].trim_matches('`').to_owned())
+}
+
+/// The name of the C#/JVM test whose attribute is `marker`: the name its own attribute gives
+/// (`own_name`), else a display name in the attribute lines just above it or between it and
+/// the method, else the method declared on the marker's line or on the next line of code
+/// (`after`, at most `ATTRIBUTE_LOOKAHEAD` lines). Blank lines and other attributes are passed
+/// over; any other code first means the attribute names nothing. No other attribute argument
+/// names the test. `before`, `marker` and `after` are the hunk's lines with comments out.
+fn attribute_case_name(before: &[String], marker: &str, after: &[String]) -> Option<String> {
+    let (attrs, rest) = strip_attributes(marker)?;
+    let own = own_name(attrs);
+    let mut display: Option<String> = None;
+    // The attribute run just above (another test's attributes end at its declaration).
+    for t in before.iter().rev().take(ATTRIBUTE_LOOKAHEAD) {
+        match strip_attributes(t) {
+            _ if t.is_empty() => {}
+            Some((attrs, "")) => display = display_name(attrs).or(display),
+            _ => break,
+        }
+    }
+    let mut decl = (!rest.is_empty()).then_some(rest);
+    if decl.is_none() {
+        for t in after.iter().take(ATTRIBUTE_LOOKAHEAD) {
+            if t.is_empty() {
+                continue;
+            }
+            let (attrs, rest) = strip_attributes(t)?;
+            display = display_name(attrs).or(display);
+            if !rest.is_empty() {
+                decl = Some(rest);
+                break;
+            }
+        }
+    }
+    let method = declared_method(decl?)?;
+    Some(own.or(display).unwrap_or(method))
 }
 
 /// The paths a `git diff` touches, on either side of a rename.
@@ -671,6 +1211,12 @@ pub(crate) fn test_diff(diff: &str, base_test_files: &[String]) -> TestDiff {
         if line.starts_with("+++") || line.starts_with("---") {
             continue;
         }
+        if line.starts_with("@@") {
+            let f = files.entry(file.clone()).or_default();
+            f.added_hunks.push(f.added.len());
+            f.removed_hunks.push(f.removed.len());
+            continue;
+        }
         if let Some(text) = line.strip_prefix('+') {
             files
                 .entry(file.clone())
@@ -695,7 +1241,11 @@ pub(crate) fn test_diff(diff: &str, base_test_files: &[String]) -> TestDiff {
     let mut per_file: Vec<(Vec<Case>, Vec<Case>)> = Vec::new();
     for (path, f) in &files {
         let rust = path.ends_with(".rs");
-        let (added, removed) = (cases(&f.added, rust), cases(&f.removed, rust));
+        let syntax = Syntax::of(path);
+        let (added, removed) = (
+            cases(&f.added, &f.added_hunks, syntax),
+            cases(&f.removed, &f.removed_hunks, syntax),
+        );
         added_names.extend(added.iter().filter_map(|c| c.name.clone()));
         removed_names.extend(removed.iter().filter_map(|c| c.name.clone()));
         let tests_here = trusted::is_test_path(path)
@@ -818,7 +1368,10 @@ pub(crate) fn named_run_scripts(texts: &[&str], scripts: &BTreeMap<String, Strin
                 || lower.contains("deploy");
             let long_running = ["start", "dev", "serve", "preview", "watch"]
                 .iter()
-                .any(|p| lower == *p || lower.starts_with(&format!("{p}:")));
+                .any(|p| lower == *p || lower.starts_with(&format!("{p}:")))
+                || scripts
+                    .get(name)
+                    .is_some_and(|body| is_long_running_script_body(body));
             if run_like
                 && !long_running
                 && scripts.contains_key(name)
@@ -829,6 +1382,125 @@ pub(crate) fn named_run_scripts(texts: &[&str], scripts: &BTreeMap<String, Strin
         }
     }
     out
+}
+
+/// Whether a `package.json` script body invokes a long-running local server or watch process
+/// (for example `"deploy:local": "wrangler dev --local"`), which never exits 0 on its own and
+/// therefore cannot be verified by the one-shot `run_command` gate.
+fn is_long_running_script_body(body: &str) -> bool {
+    for segment in body.split([';', '&', '|']) {
+        let raw_tokens: Vec<&str> = segment
+            .split_whitespace()
+            .map(|t| t.trim_matches(['"', '\'']))
+            .filter(|t| !t.is_empty())
+            .collect();
+        if raw_tokens.is_empty() {
+            continue;
+        }
+        // Skip leading shell `KEY=VAL` env assignments and `env` / package-runner launchers.
+        let mut idx = 0;
+        while idx < raw_tokens.len() {
+            let tok = raw_tokens[idx];
+            if tok == "env" || (tok.contains('=') && !tok.starts_with('-')) {
+                idx += 1;
+                continue;
+            }
+            let base = tok
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(tok)
+                .to_ascii_lowercase();
+            let base = base
+                .strip_suffix(".cmd")
+                .or_else(|| base.strip_suffix(".exe"))
+                .unwrap_or(&base);
+            if matches!(base, "npx" | "pnpx" | "bunx") {
+                idx += 1;
+                while idx < raw_tokens.len()
+                    && (raw_tokens[idx].starts_with('-') || raw_tokens[idx] == "--")
+                {
+                    idx += 1;
+                }
+                continue;
+            }
+            if matches!(base, "npm" | "pnpm" | "yarn" | "bun")
+                && raw_tokens
+                    .get(idx + 1)
+                    .is_some_and(|next| next.eq_ignore_ascii_case("exec"))
+            {
+                idx += 2;
+                while idx < raw_tokens.len() && raw_tokens[idx] == "--" {
+                    idx += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        let Some(prog_raw) = raw_tokens.get(idx) else {
+            continue;
+        };
+        let prog_lower = prog_raw
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(prog_raw)
+            .to_ascii_lowercase();
+        let prog = prog_lower
+            .strip_suffix(".cmd")
+            .or_else(|| prog_lower.strip_suffix(".exe"))
+            .unwrap_or(&prog_lower);
+        let rest = &raw_tokens[idx + 1..];
+        let first_positional = rest
+            .iter()
+            .copied()
+            .find(|t| !t.starts_with('-'))
+            .map(str::to_ascii_lowercase);
+        let has_watch_flag = rest
+            .iter()
+            .any(|t| matches!(t.to_ascii_lowercase().as_str(), "--watch" | "--serve"));
+        if has_watch_flag {
+            return true;
+        }
+        let is_server = match prog {
+            "wrangler" => matches!(first_positional.as_deref(), Some("dev")),
+            "next" => matches!(first_positional.as_deref(), Some("dev" | "start")),
+            "vite" => matches!(
+                first_positional.as_deref(),
+                None | Some("dev" | "preview" | "serve")
+            ),
+            "nuxt" | "astro" | "svelte-kit" => {
+                matches!(first_positional.as_deref(), Some("dev" | "preview"))
+            }
+            "remix" => matches!(first_positional.as_deref(), Some("dev")),
+            "gatsby" => matches!(first_positional.as_deref(), Some("develop" | "serve")),
+            "webpack" => matches!(first_positional.as_deref(), Some("serve")),
+            "tsx" => matches!(first_positional.as_deref(), Some("watch")),
+            "flask" => matches!(first_positional.as_deref(), Some("run")),
+            "rails" => matches!(first_positional.as_deref(), Some("s" | "server")),
+            "webpack-dev-server" | "nodemon" | "ts-node-dev" | "http-server" | "live-server"
+            | "json-server" | "serve" | "uvicorn" | "gunicorn" => true,
+            "npm" | "pnpm" | "yarn" | "bun" => {
+                let script_arg = if first_positional.as_deref() == Some("run") {
+                    rest.iter()
+                        .copied()
+                        .filter(|t| !t.starts_with('-'))
+                        .nth(1)
+                        .map(str::to_ascii_lowercase)
+                } else {
+                    first_positional
+                };
+                script_arg.as_deref().is_some_and(|s| {
+                    ["start", "dev", "serve", "preview", "watch"]
+                        .iter()
+                        .any(|p| s == *p || s.starts_with(&format!("{p}:")))
+                })
+            }
+            _ => false,
+        };
+        if is_server {
+            return true;
+        }
+    }
+    false
 }
 
 /// The `package.json` scripts (`name → command text`), empty when there is none.
@@ -1135,6 +1807,9 @@ pub(crate) struct CompletionOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
     pub overridden_checks: Vec<String>,
+    /// Only set for an exact-strings decision eligible for the next automatic fix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_also_holds_sha256: Option<String>,
     pub principal: String,
     pub bookmark_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1142,7 +1817,7 @@ pub(crate) struct CompletionOverride {
     pub at: String,
 }
 
-fn current_implementation_head(wf: &WorkflowRow) -> Option<&str> {
+fn current_implementation(wf: &WorkflowRow) -> Option<&Value> {
     wf.graph
         .iter()
         .find_map(|s| match s {
@@ -1150,8 +1825,76 @@ fn current_implementation_head(wf: &WorkflowRow) -> Option<&str> {
             _ => None,
         })
         .or_else(|| wf.outputs.get("implement"))
+}
+
+fn current_implementation_head(wf: &WorkflowRow) -> Option<&str> {
+    current_implementation(wf)
         .and_then(|o| o["head"].as_str())
         .filter(|h| !h.is_empty())
+}
+
+/// All and only the failing literals, independent of proof order. An incomplete
+/// proof or any other kind of failure must never match a person's decision.
+pub(crate) fn input_also_holds(local: &Value) -> Option<Vec<&str>> {
+    let mut literals = Vec::new();
+    for proof in local["exact_proofs"].as_array()? {
+        match proof["verdict"].as_str()? {
+            "proven" => continue,
+            "input_also_holds" => literals.push(proof["exact"].as_str().filter(|s| !s.is_empty())?),
+            _ => return None,
+        }
+    }
+    literals.sort_unstable();
+    (!literals.is_empty()).then_some(literals)
+}
+
+/// Keep the literals local. Bind the digest to the run and comparison base as
+/// well, so it cannot be used for a different change or a moved base.
+fn input_also_holds_digest(wf: &WorkflowRow, local: &Value) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let base = crate::completion::comparison_base(wf, current_implementation(wf)?)?;
+    let literals = input_also_holds(local)?;
+    let bytes = serde_json::to_vec(&(&wf.workflow_id, base, literals))
+        .expect("a tuple of strings always serializes");
+    Some(hex::encode(Sha256::digest(bytes)))
+}
+
+/// This is a candidate until the other checks, including asked items, pass.
+/// Keep it out of active_overrides_for: that lookup can skip proof collection.
+pub(crate) fn carryable_exact_override(
+    wf: &WorkflowRow,
+    local: &Value,
+) -> Option<CompletionOverride> {
+    if wf.outputs.get("fix_rounds")? != 1 || !local["base"].is_null() {
+        return None;
+    }
+    let head = current_implementation_head(wf)?;
+    let last = wf.outputs.get("completion_overrides")?.as_array()?.last()?;
+    let entry: CompletionOverride = serde_json::from_value(last.clone()).ok()?;
+    let original = entry.revision.as_deref().filter(|s| !s.is_empty())?;
+    if entry.generation != wf.generation
+        || !is_person_override_principal(&entry.principal)
+        || entry.stage.as_deref() != Some("before_merge")
+        || entry.overridden_checks != [DoneGate::ExactStrings.id()]
+        || entry.base.is_some()
+        || entry.implementation_head.as_deref() != Some(original)
+        || original == head
+        || entry.input_also_holds_sha256.as_ref()? != &input_also_holds_digest(wf, local)?
+    {
+        return None;
+    }
+    Some(entry)
+}
+
+/// Only the fixed implementation that actually passed premerge with this
+/// decision can reuse it at completion. The landed proofs must still match.
+pub(crate) fn carried_on_head(wf: &WorkflowRow, local: &Value) -> Option<CompletionOverride> {
+    let premerge = wf.outputs.get("premerge_check")?;
+    let original = premerge["carried_from_revision"].as_str()?;
+    if premerge["passed"] != true || premerge["revision"] != current_implementation_head(wf)? {
+        return None;
+    }
+    carryable_exact_override(wf, local).filter(|entry| entry.revision.as_deref() == Some(original))
 }
 
 /// Active person-authorized overrides for `wf`'s current generation, implementation head,
@@ -1299,6 +2042,23 @@ pub(crate) fn record_override(
         .filter(|s| !s.is_empty())
         .map(|s| tamma_core::redact::sanitize(s, 512))
         .filter(|s| !s.is_empty());
+    // The implementation step discards done_evidence when the head changes.
+    // Save the scope of the decision now, while the question and proofs agree.
+    // The decision's stage, checks and base are checked where it is reused
+    // (`carryable_exact_override`); here only the evidence must be this card's.
+    let input_also_holds_sha256 = wf.outputs.get("done_evidence").and_then(|local| {
+        let head = implementation_head.as_deref()?;
+        if bookmark.generation != wf.generation
+            || bookmark.request["revision"] != head
+            || local["revision"] != head
+            || local["stage"] != "before_merge"
+            || !local["base"].is_null()
+            || wf.outputs.contains_key("fix_rounds")
+        {
+            return None;
+        }
+        input_also_holds_digest(wf, local)
+    });
     let entry = CompletionOverride {
         generation: wf.generation,
         revision: revision.clone(),
@@ -1306,6 +2066,7 @@ pub(crate) fn record_override(
         implementation_head,
         stage: stage.clone(),
         overridden_checks: overridden_checks.clone(),
+        input_also_holds_sha256,
         principal: principal.to_owned(),
         bookmark_id: bookmark.bookmark_id.clone(),
         note: note.clone(),
@@ -1336,6 +2097,9 @@ pub(crate) fn record_override(
     if let Some(rev) = revision {
         payload["revision"] = json!(rev);
     }
+    if let Some(digest) = &entry.input_also_holds_sha256 {
+        payload["input_also_holds_sha256"] = json!(digest);
+    }
     if let Some(base) = base {
         payload["base"] = json!(base);
     }
@@ -1352,8 +2116,22 @@ pub(crate) fn record_override(
     Ok(entry)
 }
 
+/// True when the not-done card specifically held back *verification* commands (`tests_on_head` /
+/// `lint`) awaiting confirmation (as opposed to only a deploy/run command alongside an independent
+/// failure). Legacy bookmarks without `verification_needs_confirmation` fall back to
+/// `needs_command_confirmation`.
+fn verification_command_needs_confirmation(request: &Value) -> bool {
+    match request
+        .get("verification_needs_confirmation")
+        .and_then(Value::as_bool)
+    {
+        Some(flag) => flag,
+        None => needs_command_confirmation(request),
+    }
+}
+
 /// Check ids from earlier not-done questions of `workflow_id` where a person already sent
-/// work back (`request_revision` or `check_again`, excluding confirmation-only cards).
+/// work back (`request_revision` or `check_again`, excluding verification-confirmation-only cards).
 /// Persists across generation bumps so `premerge_gate` never runs a second automatic fix round
 /// for checks the person already sent back.
 pub(crate) fn person_sent_back_checks(
@@ -1380,7 +2158,9 @@ pub(crate) fn person_sent_back_checks(
             continue;
         }
         let request: Value = serde_json::from_str(&req_raw).unwrap_or(Value::Null);
-        if needs_command_confirmation(&request) || request["confirm_completion"] == true {
+        if verification_command_needs_confirmation(&request)
+            || request["confirm_completion"] == true
+        {
             continue;
         }
         let response: Value = serde_json::from_str(&resp_raw).unwrap_or(Value::Null);
@@ -1573,10 +2353,13 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
             let mut missing = Vec::new();
             for c in &criteria {
                 // A new test whose name names the criterion, in a suite that passed and
-                // whose runner reported the tests it ran.
-                let by_test = inp.tests_passed
-                    && inp.tests_counted.is_some_and(|n| n > 0)
-                    && d.added_cases.iter().any(|l| names_criterion(&c.id, l));
+                // whose runner reported the tests it ran — or a pure meta criterion that
+                // only asserts the test/lint suite itself passes, which `tests_passed`
+                // already proved on this checkout.
+                let suite_verified = inp.tests_passed && inp.tests_counted.is_some_and(|n| n > 0);
+                let by_test = suite_verified
+                    && (d.added_cases.iter().any(|l| names_criterion(&c.id, l))
+                        || is_suite_pass_criterion(&c.text));
                 let by_hand = inp.answers.manual.iter().any(|(id, _, _)| *id == c.id);
                 if !by_test && !by_hand {
                     missing.push(c.id.clone());
@@ -1601,12 +2384,8 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
                 criteria.iter().map(|c| c.id.clone()).collect(),
             )
         }
-        _ => (
-            skipped(),
-            skipped(),
-            skipped(),
-            criteria.iter().map(|c| c.id.clone()).collect(),
-        ),
+        // Not checked: nothing landed to measure, so no criterion is reported missing.
+        _ => (skipped(), skipped(), skipped(), Vec::new()),
     };
     if criteria.is_empty() {
         missing.clear();
@@ -1700,7 +2479,9 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
             json!({
                 "id": c.id,
                 "text": c.text,
-                "evidence": if !missing.contains(&c.id) {
+                "evidence": if !inp.landed {
+                    "not_checked"
+                } else if !missing.contains(&c.id) {
                     if inp.answers.manual.iter().any(|(id, _, _)| *id == c.id) { "manual" } else { "test" }
                 } else { "none" },
             })
@@ -1715,18 +2496,22 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
         "run_commands": inp.run_commands,
         "exact_proofs": inp.exact_proofs,
     });
+    // Counts measured over the landed change are null when the gates were skipped: "not
+    // checked", never "0 found" or "every criterion missing".
+    let measured = |n: Option<usize>| n.filter(|_| inp.landed);
     let counts = json!({
+        "checked": inp.landed,
         "criteria": criteria.len(),
-        "criteria_without_evidence": missing.len(),
+        "criteria_without_evidence": measured(Some(missing.len())),
         "manual_checks": inp.answers.manual.len(),
         "required_new_tests": need,
-        "added_tests": diff.as_ref().map(|d| d.added_tests),
-        "removed_tests": diff.as_ref().map(|d| d.removed_tests),
-        "deleted_test_files": diff.as_ref().map(|d| d.deleted_test_files.len()),
-        "new_skips": diff.as_ref().map(|d| d.new_skips),
-        "removed_assertions": diff.as_ref().map(|d| d.removed_assertions),
+        "added_tests": measured(diff.as_ref().map(|d| d.added_tests as usize)),
+        "removed_tests": measured(diff.as_ref().map(|d| d.removed_tests as usize)),
+        "deleted_test_files": measured(diff.as_ref().map(|d| d.deleted_test_files.len())),
+        "new_skips": measured(diff.as_ref().map(|d| d.new_skips as usize)),
+        "removed_assertions": measured(diff.as_ref().map(|d| d.removed_assertions as usize)),
         "run_commands": inp.run_commands.len(),
-        "tests_counted": inp.tests_counted,
+        "tests_counted": inp.tests_counted.filter(|_| inp.landed),
     });
     Outcome {
         checks: vec![
@@ -1743,6 +2528,141 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
     }
 }
 
+/// How a Tamma AI run is asked to cover each acceptance criterion: the rule the acceptance
+/// check applies, the same for a local run (its plan names a test per criterion).
+pub(crate) const CRITERION_TEST_RULE: &str = "Each acceptance criterion needs a new passing test whose name contains the criterion's id on the line that starts the test (for example `test('AC-1: …', …)` or `fn ac1_…`). A criterion about process or conventions (following a contributing guide, adding no packages, keeping scripts) needs one too: a test that checks what can be checked, such as the package manifest's dependencies and scripts.";
+
+/// What a Tamma AI repair turn (and the person, once the repair rounds are spent) is told when
+/// the done checks failed on a change before delivery: each failed check with what clears it,
+/// when the acceptance check failed the criteria still without evidence by id and text, and
+/// when the ask check failed the requested items it read as not done, in its own short
+/// wording. Never excerpts, code or command output. `premerge` is `outputs.premerge_check`, `evidence`
+/// `outputs.done_evidence`. `None` when the checks did not fail.
+pub(crate) fn premerge_repair_note(premerge: &Value, evidence: &Value) -> Option<String> {
+    const MAX_CHECKS: usize = 16;
+    const MAX_CRITERIA: usize = 24;
+    const MAX_TEXT: usize = 300;
+    let line = crate::completion::one_line;
+    if premerge["passed"] != false {
+        return None;
+    }
+    let failed: Vec<&str> = premerge["failed_checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .take(MAX_CHECKS)
+        .collect();
+    if failed.is_empty() {
+        return None;
+    }
+    let mut out = String::from(
+        "Tamma's done checks failed on this change before delivery, so nothing was delivered. Fix only what they need.\nFailed checks:",
+    );
+    for id in &failed {
+        let what = DoneGate::parse(id).map_or("Make this check pass.", |g| g.repair().1);
+        out.push_str(&format!("\n- {}: {what}", line(id, 64)));
+    }
+    if failed.contains(&DoneGate::Acceptance.id()) {
+        let missing: Vec<&str> = evidence["criteria_missing"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(MAX_CRITERIA)
+            .collect();
+        if !missing.is_empty() {
+            out.push_str("\nAcceptance criteria with no evidence yet. ");
+            out.push_str(CRITERION_TEST_RULE);
+            for id in missing {
+                let text = evidence["criteria"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|c| c["id"] == id)
+                    .and_then(|c| c["text"].as_str())
+                    .unwrap_or_default();
+                out.push_str(&format!("\n- {}: {}", line(id, 32), line(text, MAX_TEXT)));
+            }
+        }
+    }
+    if failed.contains(&DoneGate::AskCompleted.id()) {
+        let open: Vec<String> = premerge["ask_open_items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|t| line(t, crate::completion::MAX_ASK_ITEM_CHARS))
+            .filter(|t| !t.is_empty())
+            .take(crate::completion::MAX_ASK_OPEN_ITEMS)
+            .collect();
+        if !open.is_empty() {
+            out.push('\n');
+            out.push_str(ASK_ITEMS_HEADER);
+            for item in open {
+                out.push_str(&format!("\n- {item}"));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Heads the requested items the pre-merge ask check read as not done, in the repair note.
+pub(crate) const ASK_ITEMS_HEADER: &str = "Requested items the pre-merge check read as not done yet. Make the change do each one. If you find the change already does one as the person meant it, leave that code as it is and end your reply with a line `Already met: <item exactly as listed> -- <why>` for it; the next check weighs your explanation against the change.";
+
+/// The longest reason an `Already met:` reply keeps.
+const MAX_ASK_REPLY_CHARS: usize = 400;
+
+/// Whether a reply's reason says something: at least three words or 15 characters.
+fn is_reason(why: &str) -> bool {
+    why.split_whitespace().count() >= 3 || why.chars().count() >= 15
+}
+
+/// The repairer's `Already met: <item> -- <why>` lines (see [`ASK_ITEMS_HEADER`]) for the items
+/// in `open`, the ones the last failed ask check listed: each item it concluded the change
+/// already does, with its reason. A line counts only when it starts with one of those items,
+/// word for word (in backticks or not), then a separator (` -- `, ` — ` or ` – `), then a
+/// reason of at least three words or 15 characters. The longest matching item wins, so an
+/// item that holds a separator itself still matches. At most one reply per item, so never more
+/// replies than open items; each reason is one line, cut and redacted.
+pub fn ask_replies(output: &str, open: &[&str]) -> Vec<Value> {
+    const SEPARATORS: [&str; 3] = [" -- ", " — ", " – "];
+    let mut replies: Vec<Value> = Vec::new();
+    for l in output.lines() {
+        let l = l.trim().trim_start_matches(['-', '*', ' ']).trim_start();
+        let Some(rest) = l
+            .get(..12)
+            .filter(|p| p.eq_ignore_ascii_case("already met:"))
+            .map(|_| l[12..].trim_start())
+        else {
+            continue;
+        };
+        let found = open
+            .iter()
+            .filter(|item| !item.is_empty())
+            .filter_map(|item| {
+                let after = match rest.strip_prefix('`') {
+                    Some(r) => r.strip_prefix(*item)?.strip_prefix('`')?,
+                    None => rest.strip_prefix(*item)?,
+                };
+                let why = SEPARATORS.iter().find_map(|s| after.strip_prefix(s))?;
+                Some((*item, why.trim()))
+            })
+            .max_by_key(|(item, _)| item.len());
+        let Some((item, why)) = found else {
+            continue;
+        };
+        if !is_reason(why) || replies.iter().any(|r| r["item"] == item) {
+            continue;
+        }
+        let why =
+            crate::completion::one_line(&tamma_core::redact::redact(why), MAX_ASK_REPLY_CHARS);
+        replies.push(json!({"item": item, "why": why}));
+    }
+    replies.truncate(open.len());
+    replies
+}
+
 /// "Not done: tests_on_base, acceptance".
 pub(crate) fn not_done_message(failed: &[String]) -> String {
     if failed.is_empty() {
@@ -1750,6 +2670,49 @@ pub(crate) fn not_done_message(failed: &[String]) -> String {
     } else {
         format!("Not done: {}", failed.join(", "))
     }
+}
+
+/// "Not done: <item(s)>" when `ask_completed` is the sole failing check and missing/open
+/// requested items are named (including Arabic or mixed-language items), instead of showing
+/// the internal check id `ask_completed`. Falls back to [`not_done_message`] otherwise.
+pub(crate) fn not_done_message_for_check(failed: &[String], check: &Value) -> String {
+    if failed.len() == 1 && failed[0] == DoneGate::AskCompleted.id() {
+        let mut items: Vec<String> = check["missing_items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| tamma_core::redact::sanitize(s, 140))
+            .collect();
+        if items.is_empty() {
+            items = failing_checks(check)
+                .into_iter()
+                .filter(|c| c["id"] == DoneGate::AskCompleted.id())
+                .flat_map(|c| {
+                    c["open"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| tamma_core::redact::sanitize(s, 140))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+        }
+        if !items.is_empty() {
+            let shown = if items.len() <= 2 {
+                items.join("; ")
+            } else {
+                format!("{}; {} (+{} more)", items[0], items[1], items.len() - 2)
+            };
+            return format!("Not done: {shown}");
+        }
+    }
+    not_done_message(failed)
 }
 
 /// The open work a completion check failed on, as a repair round's trigger: each failing check
@@ -1845,8 +2808,12 @@ fn failed_the_same_before(tx: &Connection, workflow_id: &str, failed: &[String])
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(requests.iter().any(|raw| {
         let request: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
-        // A card that only asked to confirm commands or completion was no failed retry.
-        if needs_command_confirmation(&request) || request["confirm_completion"] == true {
+        // A card that held back verification commands for confirmation or only asked to confirm
+        // completion was no failed retry. A deploy-only confirmation alongside independent
+        // failures (`verification_needs_confirmation: false`) still counts as a real failed check.
+        if verification_command_needs_confirmation(&request)
+            || request["confirm_completion"] == true
+        {
             return false;
         }
         let mut had: Vec<String> = request["failed_checks"]
@@ -1888,7 +2855,7 @@ pub(crate) fn hold_advised(
             .is_some_and(|r| r["trigger"] == signature);
     // No plan is the only failure: no repair round can clear it.
     let no_plan = failures.len() == 1 && failures[0]["reason"] == NO_PLAN;
-    let mut message = not_done_message(&failed);
+    let mut message = not_done_message_for_check(&failed, check);
     if repair_stalled {
         message.push_str(" (the same work is still open after the last repair round)");
     }
@@ -1902,6 +2869,9 @@ pub(crate) fn hold_advised(
         .filter_map(|c| serde_json::from_value::<Vec<String>>(c.clone()).ok())
         .map(|argv| argv_digest(&argv))
         .collect();
+    let verification_needs_confirmation = local["verification_needs_confirmation"]
+        .as_bool()
+        .unwrap_or(false);
     let criteria_missing = local["criteria_missing"].clone();
     let attempt: i64 = tx.query_row(
         "SELECT COUNT(*) FROM bookmarks WHERE workflow_id = ?1 AND gate = ?2 AND subject_id = ?3",
@@ -1948,6 +2918,7 @@ pub(crate) fn hold_advised(
         "failed_checks": failed,
         "revision": revision,
         "needs_confirmation": needs_confirmation,
+        "verification_needs_confirmation": verification_needs_confirmation,
         "criteria_missing": criteria_missing,
         "counts": evidence["counts"],
         "repair_stalled": repair_stalled,
@@ -2178,7 +3149,11 @@ pub(crate) fn ask_person(
             "This run is not waiting on the Orchestrator's decision.",
         ));
     }
-    let check = wf.outputs["completion_check"].clone();
+    let check = wf
+        .outputs
+        .get("completion_check")
+        .cloned()
+        .unwrap_or_default();
     tx.execute(
         "UPDATE workflows SET status = 'running', escalation = NULL WHERE workflow_id = ?1",
         [workflow_id],
@@ -2613,6 +3588,51 @@ mod tests {
         &o.checks.iter().find(|(c, _)| c.id() == id).unwrap().1
     }
 
+    /// Gates skipped until earlier checks pass measured nothing: no criterion is reported
+    /// missing (so a person's "I checked AC-1 by hand" waits until the gates run), each
+    /// criterion's evidence says it was not checked, and every measured count is null.
+    #[test]
+    fn skipped_gates_report_nothing_missing_and_counts_as_not_checked() {
+        let one = diff(
+            "tests/export.rs",
+            false,
+            &["#[test]", "fn ac1_downloads() {}"],
+            &[],
+        );
+        let o = evaluate(&Inputs {
+            landed: false,
+            ..inputs(&one, "Export CSV", Some(DOC))
+        });
+        assert_eq!(check(&o, "acceptance"), &Err(SKIPPED.to_owned()));
+        assert!(o.criteria_missing.is_empty(), "{:?}", o.criteria_missing);
+        assert!(o.acceptance_open.is_empty());
+        let evidence: Vec<&str> = o.evidence["criteria"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["evidence"].as_str().unwrap())
+            .collect();
+        assert_eq!(evidence, ["not_checked", "not_checked"]);
+        assert_eq!(o.counts["checked"], false);
+        assert_eq!(o.counts["criteria"], 2);
+        for measured in [
+            "criteria_without_evidence",
+            "added_tests",
+            "removed_tests",
+            "deleted_test_files",
+            "new_skips",
+            "removed_assertions",
+            "tests_counted",
+        ] {
+            assert_eq!(o.counts[measured], Value::Null, "{measured}");
+        }
+        // The same inputs, landed: measured.
+        let landed = evaluate(&inputs(&one, "Export CSV", Some(DOC)));
+        assert_eq!(landed.counts["checked"], true);
+        assert_eq!(landed.counts["criteria_without_evidence"], 1);
+        assert_eq!(landed.criteria_missing, ["AC-2"]);
+    }
+
     #[test]
     fn a_plan_maps_every_criterion_to_a_test_named_with_its_id() {
         let codes = |plan: Value| -> Vec<(String, String)> {
@@ -2907,6 +3927,36 @@ mod tests {
     }
 
     #[test]
+    fn pure_test_and_lint_pass_criteria_are_verified_by_passing_suite() {
+        let doc = "\
+## Acceptance criteria
+
+- AC-1: A CSV downloads.
+- AC-2: `npm test` exits successfully. [CONTRIBUTING.md:6] [asks ASK-25]
+- AC-3: `npm run lint` exits successfully. [CONTRIBUTING.md:6] [asks ASK-25]
+- AC-4: EUR expenses convert half-up and `npm test` passes.
+";
+        let only_ac1 = diff(
+            "tests/export.rs",
+            false,
+            &["#[test]", "fn ac1_downloads() {}"],
+            &[],
+        );
+        // AC-2 and AC-3 are covered by the passing suite; AC-4 has functional behaviour so it
+        // still requires its own named test.
+        let o = evaluate(&inputs(&only_ac1, "Export", Some(doc)));
+        assert_eq!(o.criteria_missing, ["AC-4"]);
+
+        // If the suite itself failed, meta test/lint criteria are NOT satisfied.
+        let mut failing = inputs(&only_ac1, "Export", Some(doc));
+        failing.tests_passed = false;
+        assert_eq!(
+            evaluate(&failing).criteria_missing,
+            ["AC-1", "AC-2", "AC-3", "AC-4"]
+        );
+    }
+
+    #[test]
     fn run_commands_are_named_checked_and_confirmed() {
         let scripts = package_scripts(Some(
             r#"{"scripts":{"test":"vitest","deploy:local":"sh d.sh","start":"node s.js","smoke":"node smoke.js"}}"#,
@@ -2957,6 +4007,29 @@ mod tests {
             .clone()
             .unwrap_err()
             .contains("missing"));
+    }
+
+    #[test]
+    fn named_run_scripts_skips_long_running_server_command_bodies() {
+        let scripts = package_scripts(Some(
+            r#"{
+                "scripts": {
+                    "deploy:local": "wrangler dev --local",
+                    "deploy:dry": "wrangler deploy --dry-run",
+                    "run:local": "NODE_ENV=dev npx vite preview --port 4173",
+                    "smoke": "vite build && node smoke.js",
+                    "run:watch": "node --watch src/server.js",
+                    "e2e:once": "vitest run --watch=false"
+                }
+            }"#,
+        ));
+        assert_eq!(
+            named_run_scripts(
+                &["Check `deploy:local`, `deploy:dry`, `run:local`, `smoke`, `run:watch`, and `e2e:once`."],
+                &scripts
+            ),
+            ["deploy:dry", "smoke", "e2e:once"]
+        );
     }
 
     #[test]
@@ -3107,6 +4180,779 @@ mod tests {
         );
     }
 
+    /// The names of the cases a diff adds to `file`.
+    fn added_case_names(file: &str, added: &[&str]) -> Vec<String> {
+        test_diff(&diff(file, false, added, &[]), &[]).added_cases
+    }
+
+    /// The one case a diff adds to `file`, asserted to be one.
+    fn one_case(file: &str, added: &[&str]) -> String {
+        let c = added_case_names(file, added);
+        assert_eq!(c.len(), 1, "{file}: {c:?}");
+        c[0].clone()
+    }
+
+    /// xUnit, NUnit and MSTest put the attribute on its own line and the method after it:
+    /// the method's name names the test.
+    #[test]
+    fn a_csharp_test_is_named_by_the_method_under_its_attribute() {
+        for marker in [
+            "[Fact]",
+            "[Theory]",
+            "[Test]",
+            "[TestCase(1, 2)]",
+            "[TestCaseSource(nameof(Cases))]",
+            "[TestMethod]",
+            "[DataTestMethod]",
+            "[Fact(Timeout = 500)]",
+        ] {
+            let c = one_case(
+                "tests/SortTests.cs",
+                &[
+                    marker,
+                    "public void AC_1_sorts_numbers_first()",
+                    "{",
+                    "    Assert.Equal(1, 1);",
+                    "}",
+                ],
+            );
+            assert!(names_criterion("AC-1", &c), "{marker}: {c:?}");
+        }
+        // Async, other attributes, comments and blank lines between; generic return types.
+        let c = one_case(
+            "tests/SortTests.cs",
+            &[
+                "[Theory]",
+                "[InlineData(1)]",
+                "[InlineData(2)]",
+                "",
+                "// numbers before words",
+                "/// <summary>Sorts.</summary>",
+                "[Trait(\"Category\", \"Sort\")]",
+                "public async Task<IReadOnlyList<int>> Ac1SortsNumbersFirst(int n)",
+                "{",
+                "}",
+            ],
+        );
+        assert!(names_criterion("AC-1", &c), "{c:?}");
+        // Attribute and method on one line, and stacked attributes in one bracket.
+        let c = one_case(
+            "tests/SortTests.cs",
+            &["[Fact] public async Task AC1_Sorts() { }"],
+        );
+        assert!(names_criterion("AC-1", &c), "{c:?}");
+        let c = one_case(
+            "tests/SortTests.cs",
+            &[
+                "[Fact, Trait(\"x\", \"y\")]",
+                "internal void ac_1_sorts() {}",
+            ],
+        );
+        assert!(names_criterion("AC-1", &c), "{c:?}");
+        // A declaration after a closed block comment is read; `//` in a string is not a comment.
+        let c = one_case(
+            "tests/SortTests.cs",
+            &["[Fact]", "/* numbers first */ public void AC_1_sorts() {}"],
+        );
+        assert!(names_criterion("AC-1", &c), "{c:?}");
+        let c = one_case(
+            "tests/SortTests.cs",
+            &[
+                "[Fact(DisplayName = \"AC-2 see http://x\")] // note",
+                "public void Exports() {}",
+            ],
+        );
+        assert!(names_criterion("AC-2", &c), "{c:?}");
+        // A display name is the name the runner reports.
+        let c = one_case(
+            "tests/SortTests.cs",
+            &[
+                "[Fact(DisplayName = \"AC-2: admins export\")]",
+                "public void Exports() {}",
+            ],
+        );
+        assert!(names_criterion("AC-2", &c), "{c:?}");
+        // Each NUnit `[TestCase]` is its own case, all named by the method.
+        let c = added_case_names(
+            "tests/SortTests.cs",
+            &[
+                "[TestCase(1)]",
+                "[TestCase(2)]",
+                "public void AC_1_sorts(int n) {}",
+            ],
+        );
+        assert_eq!(c.len(), 2, "{c:?}");
+        assert!(c.iter().all(|l| names_criterion("AC-1", l)), "{c:?}");
+    }
+
+    /// JUnit and Kotlin: the method under `@Test` names the test, or its `@DisplayName`.
+    #[test]
+    fn a_java_or_kotlin_test_is_named_by_its_method_or_display_name() {
+        for (file, marker, decl) in [
+            (
+                "src/test/java/SortTest.java",
+                "@Test",
+                "void ac1SortsNumbersFirst() {",
+            ),
+            (
+                "src/test/java/SortTest.java",
+                "@ParameterizedTest",
+                "public void ac1SortsNumbersFirst(int n) throws Exception {",
+            ),
+            (
+                "src/test/java/SortTest.java",
+                "@RepeatedTest(3)",
+                "void AC_1_sortsNumbersFirst() {",
+            ),
+            (
+                "src/test/kotlin/SortTest.kt",
+                "@Test",
+                "fun ac1SortsNumbersFirst() = runTest {",
+            ),
+            (
+                "src/test/kotlin/SortTest.kt",
+                "@Test",
+                "fun `AC-1 sorts numbers first`() {",
+            ),
+            (
+                "src/test/kotlin/SortTest.kt",
+                "@Test",
+                "suspend fun ac1SortsNumbersFirst() {",
+            ),
+        ] {
+            let c = one_case(file, &[marker, "@Timeout(5)", decl, "}"]);
+            assert!(names_criterion("AC-1", &c), "{marker} {decl}: {c:?}");
+        }
+        // `@DisplayName` after or before the marker, and on the marker's line.
+        for added in [
+            &[
+                "@Test",
+                "@DisplayName(\"AC-2: admins export\")",
+                "void exports() {}",
+            ][..],
+            &[
+                "@DisplayName(\"AC-2: admins export\")",
+                "@Test",
+                "void exports() {}",
+            ][..],
+            &[
+                "@ParameterizedTest",
+                "@ValueSource(ints = {1, 2})",
+                "@DisplayName(\"AC-2 admins\")",
+                "void exports(int n) {}",
+            ][..],
+            &[
+                "@Test @DisplayName(\"AC-2: admins export\")",
+                "void exports() {}",
+            ][..],
+            &["@Test void ac2AdminsExport() {}"][..],
+        ] {
+            let c = one_case("src/test/java/ExportTest.java", added);
+            assert!(names_criterion("AC-2", &c), "{added:?}: {c:?}");
+        }
+    }
+
+    /// Only the declaration (or its display name) names a C#/JVM test: an id in a comment, in
+    /// the body, in a data row, past the look-ahead or in another hunk does not count.
+    #[test]
+    fn a_csharp_or_java_test_is_named_only_by_its_declaration() {
+        let none = |file: &str, added: &[&str]| {
+            let c = one_case(file, added);
+            assert!(!names_criterion("AC-1", &c), "{added:?}: {c:?}");
+        };
+        // A comment between the attribute and the method.
+        none(
+            "tests/SortTests.cs",
+            &["[Fact]", "// AC-1", "public void Sorts() {}"],
+        );
+        none(
+            "src/test/java/SortTest.java",
+            &[
+                "@Test",
+                "/* AC-1",
+                "   still the comment */",
+                "void sorts() {}",
+            ],
+        );
+        // The body.
+        none(
+            "tests/SortTests.cs",
+            &[
+                "[Fact]",
+                "public void Sorts()",
+                "{",
+                "    var ac1 = Run(\"AC-1\");",
+                "}",
+            ],
+        );
+        none(
+            "src/test/java/SortTest.java",
+            &[
+                "@Test",
+                "void sorts() {",
+                "  assertEquals(\"AC-1\", run());",
+                "}",
+            ],
+        );
+        // A data row or another attribute's argument is not the name.
+        none(
+            "tests/SortTests.cs",
+            &[
+                "[Theory]",
+                "[InlineData(\"AC-1\")]",
+                "public void Sorts(string s) {}",
+            ],
+        );
+        none(
+            "tests/SortTests.cs",
+            &["[TestCase(\"AC-1\")]", "public void Sorts(string s) {}"],
+        );
+        none(
+            "tests/SortTests.cs",
+            &["[Fact(Skip = \"AC-1 later\")]", "public void Sorts() {}"],
+        );
+        none(
+            "src/test/java/SortTest.java",
+            &[
+                "@ParameterizedTest",
+                "@ValueSource(strings = {\"AC-1\"})",
+                "void sorts(String s) {}",
+            ],
+        );
+        // Unrelated code first: the attribute is not read as naming what follows.
+        none(
+            "tests/SortTests.cs",
+            &["[Fact]", "var AC_1 = 1;", "public void AC_1_sorts() {}"],
+        );
+        none(
+            "src/test/java/SortTest.java",
+            &["@Test", "return ac1Sorts();", "void ac1Sorts() {}"],
+        );
+        // The look-ahead is 8 lines: a method on the 8th line after the attribute is read,
+        // one on the 9th is not.
+        let mut near = vec!["[Fact]"];
+        near.extend([""; 7]);
+        near.push("public void AC_1_sorts() {}");
+        let c = one_case("tests/SortTests.cs", &near);
+        assert!(names_criterion("AC-1", &c), "{c:?}");
+        let mut far = vec!["[Fact]"];
+        far.extend([""; 8]);
+        far.push("public void AC_1_sorts() {}");
+        none("tests/SortTests.cs", &far);
+        // A comment on the attribute's line is not the name; the method after it still is.
+        for (file, added) in [
+            (
+                "tests/SortTests.cs",
+                &["[Fact] // AC-1", "public void Sorts() {}"][..],
+            ),
+            (
+                "tests/SortTests.cs",
+                &["[Fact] /* AC-1 */ public void Sorts() {}"][..],
+            ),
+            (
+                "tests/SortTests.cs",
+                &[
+                    "[Fact(DisplayName = \"sorts\")] // DisplayName = \"AC-1\"",
+                    "public void Sorts() {}",
+                ][..],
+            ),
+            (
+                "src/test/java/SortTest.java",
+                &["@Test // see AC-1", "void sorts() {}"][..],
+            ),
+            (
+                "src/test/java/SortTest.java",
+                &["@Test /* AC-1", "*/ void sorts() {}"][..],
+            ),
+        ] {
+            let c = one_case(file, added);
+            assert!(!names_criterion("AC-1", &c), "{added:?}: {c:?}");
+            assert!(c.eq_ignore_ascii_case("sorts"), "{added:?}: {c:?}");
+        }
+        // A display name in a comment above the test is not its name.
+        for commented in ["// @DisplayName(\"AC-1\")", "/* @DisplayName(\"AC-1\") */"] {
+            none(
+                "src/test/java/SortTest.java",
+                &[commented, "@Test", "void sorts() {}"],
+            );
+        }
+        none(
+            "src/test/java/SortTest.java",
+            &[
+                "/*",
+                "@DisplayName(\"AC-1\")",
+                "*/",
+                "@Test",
+                "void sorts() {}",
+            ],
+        );
+        // Code after a block comment is code: unrelated code there ends the look-ahead.
+        none(
+            "tests/SortTests.cs",
+            &[
+                "[Fact]",
+                "/* setup",
+                "*/ var AC_1 = 1;",
+                "public void AC_1_sorts() {}",
+            ],
+        );
+        // A display name in an earlier method's annotations is not this test's.
+        let c = added_case_names(
+            "src/test/java/SortTest.java",
+            &[
+                "@DisplayName(\"AC-1 first\")",
+                "@Test",
+                "void first() {}",
+                "@Test",
+                "void second() {}",
+            ],
+        );
+        assert_eq!(c.len(), 2, "{c:?}");
+        assert!(
+            names_criterion("AC-1", &c[0]) && !names_criterion("AC-1", &c[1]),
+            "{c:?}"
+        );
+        // Another hunk's method does not name an attribute that ends a hunk, nor does another
+        // hunk's display name.
+        for split in [
+            "diff --git a/tests/SortTests.cs b/tests/SortTests.cs\n\
+             --- a/tests/SortTests.cs\n+++ b/tests/SortTests.cs\n\
+             @@ -1 +1 @@\n+[Fact]\n@@ -40 +40 @@\n+public void AC_1_sorts() {}\n",
+            "diff --git a/src/test/java/SortTest.java b/src/test/java/SortTest.java\n\
+             --- a/src/test/java/SortTest.java\n+++ b/src/test/java/SortTest.java\n\
+             @@ -1 +1 @@\n+@DisplayName(\"AC-1\")\n@@ -40 +40 @@\n+@Test\n+void sorts() {}\n",
+        ] {
+            let c = test_diff(split, &[]).added_cases;
+            assert!(!c.iter().any(|l| names_criterion("AC-1", l)), "{c:?}");
+        }
+        // End to end: a criterion named by a C# method is met; one only in its body is not.
+        let d = diff(
+            "tests/ExportTests.cs",
+            false,
+            &[
+                "[Fact]",
+                "public async Task AC_1_a_csv_downloads()",
+                "{",
+                "    // AC-2 is covered elsewhere",
+                "}",
+            ],
+            &[],
+        );
+        assert_eq!(
+            evaluate(&inputs(&d, "Export", Some(DOC))).criteria_missing,
+            ["AC-2"]
+        );
+        let d = diff(
+            "src/test/java/ExportTest.java",
+            false,
+            &[
+                "@Test",
+                "void ac1ACsvDownloads() {}",
+                "@Test",
+                "@DisplayName(\"AC-2: admins get a file\")",
+                "void adminsExport() {}",
+            ],
+            &[],
+        );
+        assert!(evaluate(&inputs(&d, "Export", Some(DOC)))
+            .criteria_missing
+            .is_empty());
+    }
+
+    #[test]
+    fn a_commented_out_test_names_nothing() {
+        for (file, added) in [
+            (
+                "tests/T.cs",
+                &["/*", "[Fact]", "public void AC_1_x() {}", "*/"][..],
+            ),
+            (
+                "src/test/java/T.java",
+                &["/*", "@Test", "void AC_1_x() {}", "*/"][..],
+            ),
+        ] {
+            let c = test_diff(&diff(file, false, added, &[]), &[]).added_cases;
+            assert!(
+                !c.iter().any(|l| names_criterion("AC-1", l)),
+                "{added:?} {c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_display_name_falls_back_to_the_method() {
+        for dn in ["\"\"", "\"\"\"x\"\"\""] {
+            let m = format!("[Fact(DisplayName = {dn})]");
+            let c = test_diff(
+                &diff("tests/T.cs", false, &[&m, "public void AC_1_x() {}"], &[]),
+                &[],
+            )
+            .added_cases;
+            assert!(names_criterion("AC-1", &c[0]), "{dn}: {c:?}");
+        }
+    }
+
+    #[test]
+    fn attribute_markers_are_only_read_in_cs_java_kt_files() {
+        let c = test_diff(
+            &diff("tests/a.py", false, &["[Test]", "def ac1_x(): pass"], &[]),
+            &[],
+        )
+        .added_cases;
+        // A list literal in Python is not a test marker, and `def ac1_x` is not a test.
+        assert!(c.is_empty(), "{c:?}");
+        // `@Test`, `[Fact]` and `[Theory]` are C#/JVM syntax: in a JS or Python file they
+        // start no case (they were one more before), so the real test is the one case.
+        for (file, added) in [
+            ("test/a.test.js", &["@Test", "it('AC-1 x', () => {});"][..]),
+            (
+                "test/a.test.ts",
+                &["@Test()", "test('AC-1 x', () => {});"][..],
+            ),
+            ("tests/test_a.py", &["[Fact]", "def test_ac1_x(): pass"][..]),
+            (
+                "tests/test_a.py",
+                &["[Theory, 1]", "def test_ac1_x(): pass"][..],
+            ),
+        ] {
+            let c = test_diff(&diff(file, false, added, &[]), &[]).added_cases;
+            assert_eq!(c.len(), 1, "{file}: {c:?}");
+            assert!(names_criterion("AC-1", &c[0]), "{file}: {c:?}");
+        }
+        // Every JVM language reads its annotations: a removed Scala or Groovy test is still a
+        // removed test, and an added one is named by its method.
+        for (file, decl) in [
+            ("src/test/scala/SortTest.scala", "def ac1Sorts(): Unit = {}"),
+            ("src/test/groovy/SortTest.groovy", "void ac1Sorts() {}"),
+            ("src/test/kotlin/SortTest.kts", "fun ac1Sorts() {}"),
+        ] {
+            let gone = test_diff(&diff(file, false, &[], &["@Test", decl]), &[]);
+            assert_eq!(gone.removed_tests, 1, "{file}: {gone:?}");
+            let c = test_diff(&diff(file, false, &["@Test", decl], &[]), &[]).added_cases;
+            assert_eq!(c.len(), 1, "{file}: {c:?}");
+            assert!(names_criterion("AC-1", &c[0]), "{file}: {c:?}");
+        }
+        // A file of another language keeps every marker, read from its own line (Swift
+        // Testing's `@Test`, say).
+        let gone = test_diff(
+            &diff(
+                "Tests/SortTests.swift",
+                false,
+                &[],
+                &["@Test func sorts() {}"],
+            ),
+            &[],
+        );
+        assert_eq!(gone.removed_tests, 1, "{gone:?}");
+        let c = test_diff(
+            &diff(
+                "Tests/SortTests.swift",
+                false,
+                &["@Test(\"AC-1 sorts\") func sorts() {}"],
+                &[],
+            ),
+            &[],
+        )
+        .added_cases;
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(names_criterion("AC-1", &c[0]), "{c:?}");
+        // A Python test under one is one case, named by its `def` (it was two before).
+        let c = test_diff(
+            &diff(
+                "tests/test_a.py",
+                false,
+                &["[Test]", "def test_ac1_x(): pass"],
+                &[],
+            ),
+            &[],
+        )
+        .added_cases;
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(names_criterion("AC-1", &c[0]), "{c:?}");
+    }
+
+    #[test]
+    fn comment_between_display_name_and_marker_is_skipped() {
+        let c = test_diff(
+            &diff(
+                "src/test/java/T.java",
+                false,
+                &[
+                    "@DisplayName(\"AC-1 x\")",
+                    "// note",
+                    "@Test",
+                    "void m() {}",
+                ],
+                &[],
+            ),
+            &[],
+        )
+        .added_cases;
+        assert!(names_criterion("AC-1", &c[0]), "{c:?}");
+    }
+
+    #[test]
+    fn backtick_names_may_hold_comment_marks_and_backslashes() {
+        for l in [
+            "@Test fun `AC-1 fetches http://x`() {}",
+            "@Test fun `AC-1 /* x`() {}",
+            "@Test fun `AC-1 a\\ b`() {}",
+        ] {
+            let c = test_diff(&diff("src/test/kotlin/T.kt", false, &[l], &[]), &[]).added_cases;
+            assert!(names_criterion("AC-1", &c[0]), "{l}: {c:?}");
+        }
+    }
+
+    #[test]
+    fn an_attribute_left_open_names_nothing() {
+        let c = test_diff(
+            &diff(
+                "tests/T.cs",
+                false,
+                &[
+                    "[Theory]",
+                    "[InlineData(1,",
+                    "  2)]",
+                    "public void AC_1(int a, int b) {}",
+                ],
+                &[],
+            ),
+            &[],
+        )
+        .added_cases;
+        assert!(!names_criterion("AC-1", &c[0]), "{c:?}");
+    }
+
+    /// MSTest's `[TestMethod("…")]` and NUnit's `TestName = "…"` name the test as the runner
+    /// reports it; a `TestName` names only its own case. A leading byte-order mark is not part
+    /// of the line.
+    #[test]
+    fn mstest_and_nunit_naming_arguments_and_a_bom_are_read() {
+        for marker in [
+            "[TestMethod(\"AC-1 sorts\")]",
+            "[DataTestMethod(\"AC-1 sorts\")]",
+            "[TestCase(1, TestName = \"AC-1 sorts\")]",
+            "[Test(TestName = \"AC-1 sorts\")]",
+        ] {
+            let c = one_case("tests/T.cs", &[marker, "public void Sorts() {}"]);
+            assert!(names_criterion("AC-1", &c), "{marker}: {c:?}");
+        }
+        let c = added_case_names(
+            "tests/T.cs",
+            &[
+                "[TestCase(1, TestName = \"AC-1 one\")]",
+                "[TestCase(2)]",
+                "public void Sorts(int n) {}",
+            ],
+        );
+        assert_eq!(c.len(), 2, "{c:?}");
+        assert!(
+            names_criterion("AC-1", &c[0]) && !names_criterion("AC-1", &c[1]),
+            "{c:?}"
+        );
+        let c = one_case(
+            "tests/T.cs",
+            &["\u{feff}[Fact]", "public void AC_1_sorts() {}"],
+        );
+        assert!(names_criterion("AC-1", &c), "{c:?}");
+    }
+
+    /// JVM test styles without annotations are still read: removing one is a removed test, and
+    /// its name names a criterion.
+    #[test]
+    fn jvm_tests_without_annotations_are_still_counted() {
+        for (file, line) in [
+            (
+                "src/test/scala/SortSpec.scala",
+                "test(\"AC-1 sorts numbers first\") {",
+            ),
+            (
+                "src/test/scala/SortSpec.scala",
+                "it(\"AC-1 sorts numbers first\") {",
+            ),
+            (
+                "src/test/kotlin/SortTest.kt",
+                "test(\"AC-1 sorts numbers first\") {",
+            ),
+            (
+                "src/test/groovy/SortSpec.groovy",
+                "def \"AC-1 sorts numbers first\"() {",
+            ),
+            (
+                "src/test/groovy/SortSpec.groovy",
+                "def 'AC-1 sorts numbers first'() {",
+            ),
+        ] {
+            let gone = test_diff(&diff(file, false, &[], &[line, "}"]), &[]);
+            assert_eq!(gone.removed_tests, 1, "{file} {line}: {gone:?}");
+            let c = test_diff(&diff(file, false, &[line, "}"], &[]), &[]).added_cases;
+            assert_eq!(c.len(), 1, "{file} {line}: {c:?}");
+            assert!(names_criterion("AC-1", &c[0]), "{file} {line}: {c:?}");
+        }
+        // A Spock feature in a comment is not one, nor is a call with a string argument.
+        for line in [
+            "// def \"AC-1 x\"() {",
+            "def x = \"AC-1\"",
+            "log.info(\"AC-1\")",
+        ] {
+            let c = test_diff(
+                &diff("src/test/groovy/SortSpec.groovy", false, &[line], &[]),
+                &[],
+            )
+            .added_cases;
+            assert!(c.is_empty(), "{line}: {c:?}");
+        }
+    }
+
+    /// No C#/JVM file counts fewer tests than reading each line's own marker did before
+    /// (`trusted::test_markers`): attribute reading only adds.
+    #[test]
+    fn attribute_files_count_at_least_the_marker_lines() {
+        let corpus = [
+            "[Fact]",
+            "public void A() {}",
+            "[Theory]",
+            "[InlineData(1)]",
+            "public void B(int n) {}",
+            "[Fact(Skip = \"later\")]",
+            "public void C() {}",
+            "@Test",
+            "void d() {}",
+            "@TestFactory",
+            "Stream<DynamicTest> e() { return null; }",
+            "@Test fun f() {}",
+            "test(\"g\") {",
+            "}",
+            "it(\"h\") {",
+            "}",
+            "it.each([1])(\"i\")",
+            "test.each([1])(\"j\")",
+            "await test(\"k\")",
+            "def test_l(): pass",
+            "func TestM(t *testing.T) {}",
+        ];
+        let lines: Vec<String> = corpus.iter().map(|l| (*l).to_owned()).collect();
+        let before = lines
+            .iter()
+            .filter(|l| trusted::test_markers(l.trim_start()) > 0)
+            .count();
+        for ext in ["cs", "java", "kt", "kts", "scala", "groovy"] {
+            let syntax = Syntax::of(&format!("src/test/T.{ext}"));
+            assert_eq!(syntax, Syntax::Attributes, "{ext}");
+            let now = cases(&lines, &[0], syntax).len();
+            assert!(now >= before, "{ext}: {now} < {before}");
+        }
+        // Split into hunks, with a block comment left open at the end of the first: still at
+        // least as many.
+        let mut split = vec!["/** a summary closed in unchanged lines".to_owned()];
+        split.extend(lines.iter().cloned());
+        let hunks = [0, 1, 1 + lines.len() / 2];
+        for ext in ["cs", "java", "kt", "kts", "scala", "groovy"] {
+            let now = cases(&split, &hunks, Syntax::of(&format!("src/test/T.{ext}"))).len();
+            assert!(now >= before, "{ext} in hunks: {now} < {before}");
+        }
+        // Unknown languages read exactly as before.
+        let now = cases(&lines, &[0], Syntax::of("Tests/T.swift")).len();
+        assert_eq!(now, before);
+    }
+
+    /// A diff of `file` with two added hunks, far apart.
+    fn diff_of_two_hunks(file: &str, first: &[&str], second: &[&str]) -> String {
+        let mut d = format!("diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n");
+        d.push_str(&format!("@@ -1,0 +1,{} @@\n", first.len()));
+        for l in first {
+            d.push_str(&format!("+{l}\n"));
+        }
+        d.push_str(&format!("@@ -40,0 +41,{} @@\n", second.len()));
+        for l in second {
+            d.push_str(&format!("+{l}\n"));
+        }
+        d
+    }
+
+    /// A block comment opened in one hunk does not run into the next: the lines between are
+    /// unchanged, so its close may be among them.
+    #[test]
+    fn a_block_comment_does_not_cross_a_hunk() {
+        assert_eq!(
+            test_diff(
+                &diff_of_two_hunks(
+                    "src/test/java/T.java",
+                    &["/** new summary"],
+                    &["@Test", "void AC_1_x() {}"]
+                ),
+                &[]
+            )
+            .added_tests,
+            1
+        );
+        let c = test_diff(
+            &diff_of_two_hunks(
+                "tests/T.cs",
+                &["/* new summary"],
+                &["[Fact]", "public void AC_1_x() {}"],
+            ),
+            &[],
+        )
+        .added_cases;
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(names_criterion("AC-1", &c[0]), "{c:?}");
+        // Removals the same way.
+        let d = "diff --git a/src/test/java/T.java b/src/test/java/T.java\n\
+                 --- a/src/test/java/T.java\n+++ b/src/test/java/T.java\n\
+                 @@ -1 +0,0 @@\n-/** old summary\n@@ -40,2 +39,0 @@\n-@Test\n-void ac1() {}\n";
+        assert_eq!(test_diff(d, &[]).removed_tests, 1);
+    }
+
+    /// A multi-line `test(` call in a JVM file is named by its first argument, as in JS.
+    #[test]
+    fn a_multi_line_test_call_in_a_jvm_file_is_named_by_its_first_argument() {
+        for file in [
+            "src/test/scala/SortSpec.scala",
+            "src/test/kotlin/SortTest.kt",
+            "src/test/java/SortTest.java",
+        ] {
+            let c = added_case_names(file, &["test(", "  \"AC-1 sorts\"", ") {", "}"]);
+            assert_eq!(c, ["AC-1 sorts"], "{file}");
+        }
+        // A call whose first argument is not a string has no name.
+        let c = added_case_names(
+            "src/test/scala/SortSpec.scala",
+            &["it(describe(\"AC-1\")) {", "}"],
+        );
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(!names_criterion("AC-1", &c[0]), "{c:?}");
+    }
+
+    /// File extensions are read in any case.
+    #[test]
+    fn extensions_are_read_in_any_case() {
+        assert_eq!(Syntax::of("tests/T.CS"), Syntax::Attributes);
+        assert_eq!(Syntax::of("src/test/T.JAVA"), Syntax::Attributes);
+        assert_eq!(Syntax::of("tests/test_a.PY"), Syntax::NoAttributes);
+        assert_eq!(Syntax::of("src/a.RS"), Syntax::Rust);
+        let c = one_case("tests/T.CS", &["[Fact]", "public void AC_1_x() {}"]);
+        assert!(names_criterion("AC-1", &c), "{c:?}");
+    }
+
+    /// `\` escapes inside backticks in a JS template, not in a Kotlin backticked name.
+    #[test]
+    fn backtick_escapes_follow_the_language() {
+        // Kotlin: the name ends at the backtick after `\`, so the `/*` after it is a comment
+        // and the next line is inside it.
+        let c = added_case_names(
+            "src/test/kotlin/T.kt",
+            &["@Test fun `AC-1 x\\`() {} /*", "@Test fun `AC-2 y`() {}"],
+        );
+        assert_eq!(c, ["AC-1 x\\"]);
+        // JS: `\`` stays inside the template table, so `/*` is in it, not a comment.
+        let c = added_case_names(
+            "test/a.test.js",
+            &["test.each`a \\` /* b`('AC-2 y', () => {})"],
+        );
+        assert_eq!(c, ["AC-2 y"]);
+    }
+
     #[test]
     fn a_criterion_needs_a_test_named_for_it_and_a_counted_run() {
         // A comment naming the criterion is not a test of it.
@@ -3141,6 +4987,398 @@ mod tests {
         let mut uncounted = inputs(&named, "Export", Some(DOC));
         uncounted.tests_counted = None;
         assert_eq!(evaluate(&uncounted).criteria_missing, ["AC-1", "AC-2"]);
+    }
+
+    /// The names of the JS cases a diff adds.
+    fn js_cases(added: &[&str]) -> Vec<String> {
+        test_diff(&diff("test/ops.test.js", false, added, &[]), &[]).added_cases
+    }
+
+    /// Prettier puts a long test name on the line after `test(`: the name is still read.
+    #[test]
+    fn a_test_name_on_the_line_after_the_call_is_read() {
+        // The real shape (gridcalc-sort, `test/ops.test.js`).
+        let real = js_cases(&[
+            "test(",
+            "  'AC-7 ASK-8 ASK-18: \"When I delete the last item of a list, the total under it turns into ' +",
+            "    '#CYCLE!. Deleting an item in the middle is fine.\"',",
+            "  () => {",
+            "    assert.equal(values(last).A3, '3');",
+            "  },",
+            ");",
+        ]);
+        assert_eq!(real.len(), 1, "{real:?}");
+        assert!(names_criterion("AC-7", &real[0]), "{real:?}");
+        // Double quotes, template literals, `it(`, `await test(` and `test.each(…)(`.
+        for (open, name) in [
+            ("test(", "  \"AC-1: a CSV downloads\","),
+            ("it(", "  `AC-1: a CSV downloads`,"),
+            ("await test(", "  'AC-1: a CSV downloads',"),
+            ("await t.test(", "  'AC-1: a CSV downloads',"),
+            ("test.each([[1], [2]])(", "  'AC-1: a CSV downloads %d',"),
+        ] {
+            let c = js_cases(&[
+                open,
+                name,
+                "  () => {",
+                "    expect(1).toBe(1);",
+                "  },",
+                ");",
+            ]);
+            assert_eq!(c.len(), 1, "{open}: {c:?}");
+            assert!(names_criterion("AC-1", &c[0]), "{open}: {c:?}");
+        }
+        // Blank lines and comments between the call and the name.
+        let commented = js_cases(&[
+            "test(",
+            "",
+            "  // the export case",
+            "  /* spans",
+            "     two lines */",
+            "  'AC-1: a CSV downloads',",
+            "  () => {},",
+            ");",
+        ]);
+        assert!(names_criterion("AC-1", &commented[0]), "{commented:?}");
+        // A name on the call line is read as before.
+        let inline = js_cases(&["it('AC-2: admins export', () => {", "});"]);
+        assert!(names_criterion("AC-2", &inline[0]), "{inline:?}");
+    }
+
+    /// Only the call's first argument names a test: an id in a comment, in the body or on a
+    /// later line still does not count.
+    #[test]
+    fn a_multi_line_test_is_named_only_by_its_first_argument() {
+        let open = |added: &[&str]| {
+            let c = js_cases(added);
+            assert_eq!(c.len(), 1, "{c:?}");
+            c[0].clone()
+        };
+        // An id only in a comment before the name.
+        let c = open(&[
+            "test(",
+            "  // AC-1",
+            "  'exports a file',",
+            "  () => {},",
+            ");",
+        ]);
+        assert!(!names_criterion("AC-1", &c), "{c:?}");
+        // An id only in the body of a test whose first argument is a function.
+        let c = open(&[
+            "test(",
+            "  () => {",
+            "    expect(run('AC-1')).toBe(true);",
+            "  },",
+            ");",
+        ]);
+        assert!(!names_criterion("AC-1", &c), "{c:?}");
+        // A string only after other code on the next line is not the name.
+        let c = open(&["test(", "  name, 'AC-1',", "  () => {},", ");"]);
+        assert!(!names_criterion("AC-1", &c), "{c:?}");
+        // A string beyond the look-ahead is not the name.
+        // The look-ahead is 8 lines: a name 8 lines after the call is read, 9 is not.
+        let at = |blanks: usize| {
+            let mut lines = vec!["test("];
+            lines.extend(vec![""; blanks]);
+            lines.extend(["  'AC-1',", "  () => {},", ");"]);
+            open(&lines)
+        };
+        assert!(names_criterion("AC-1", &at(7)), "{:?}", at(7));
+        assert!(!names_criterion("AC-1", &at(8)), "{:?}", at(8));
+        // The table of a multi-line `test.each([` is not a name.
+        let c = open(&["test.each([", "  'AC-1',", "])('exports %s', () => {});"]);
+        assert!(!names_criterion("AC-1", &c), "{c:?}");
+        // Another hunk's added line does not name a call left open at the end of a hunk.
+        let split = "diff --git a/test/ops.test.js b/test/ops.test.js\n\
+             --- a/test/ops.test.js\n+++ b/test/ops.test.js\n\
+             @@ -1 +1 @@\n+test(\n@@ -40 +40 @@\n+  'AC-1: a CSV downloads',\n";
+        let c = test_diff(split, &[]).added_cases;
+        assert!(!c.iter().any(|l| names_criterion("AC-1", l)), "{c:?}");
+        // End to end: a criterion named only in the body stays missing; one named on the
+        // line after the call is met.
+        let d = diff(
+            "test/export.test.js",
+            false,
+            &[
+                "test(",
+                "  'AC-1: a CSV downloads',",
+                "  () => {",
+                "    // AC-2 is covered elsewhere",
+                "  },",
+                ");",
+            ],
+            &[],
+        );
+        assert_eq!(
+            evaluate(&inputs(&d, "Export", Some(DOC))).criteria_missing,
+            ["AC-2"]
+        );
+    }
+
+    fn named(added: &[&str], id: &str) -> bool {
+        js_cases(added).iter().any(|l| names_criterion(id, l))
+    }
+
+    #[test]
+    fn a_string_after_commented_code_is_not_the_name() {
+        assert!(!named(
+            &[
+                "test(",
+                "  /* title */ titleVar,",
+                "  'AC-1: not the name',",
+                "  () => {},",
+                ");"
+            ],
+            "AC-1"
+        ));
+        assert!(!named(
+            &[
+                "test(",
+                "  /* a",
+                "  */ titleVar,",
+                "  'AC-1: not the name',",
+                "  () => {},",
+                ");"
+            ],
+            "AC-1"
+        ));
+    }
+
+    #[test]
+    fn a_name_after_a_block_comment_on_its_line_is_read() {
+        assert!(named(
+            &["test(", "  /* why */ 'AC-1: real',", "  () => {},", ");"],
+            "AC-1"
+        ));
+        assert!(named(
+            &["test(", "  /* a", "  */ 'AC-1: real',", "  () => {},", ");"],
+            "AC-1"
+        ));
+    }
+
+    #[test]
+    fn an_open_call_with_a_trailing_comment_is_still_open() {
+        assert!(named(
+            &["test( // export", "  'AC-1: real',", "  () => {},", ");"],
+            "AC-1"
+        ));
+        assert!(named(
+            &["test( /* export */", "  'AC-1: real',", "  () => {},", ");"],
+            "AC-1"
+        ));
+        // `//` inside a string is not a comment.
+        assert!(named(&["it('AC-1 see http://x', () => {});"], "AC-1"));
+    }
+
+    #[test]
+    fn an_id_in_a_comment_or_table_on_the_marker_line_is_not_a_name() {
+        assert!(!named(
+            &["test( // 'AC-1'", "  name,", "  () => {},", ");"],
+            "AC-1"
+        ));
+        assert!(!named(
+            &[
+                "test.each([['AC-1']])(",
+                "  'exports %s',",
+                "  () => {},",
+                ");"
+            ],
+            "AC-1"
+        ));
+        // Nor a string after the first argument.
+        assert!(!named(&["test(name, 'AC-1', () => {});"], "AC-1"));
+    }
+
+    /// Prettier's multi-line `test.each([` table: the call opens on the `])(` line.
+    #[test]
+    fn a_multi_line_each_table_is_skipped_to_the_call_name() {
+        assert!(named(
+            &[
+                "test.each([",
+                "  [1],",
+                "  [2],",
+                "])(",
+                "  'AC-1: x %d',",
+                "  () => {},",
+                ");"
+            ],
+            "AC-1"
+        ));
+        assert!(named(
+            &["it.each([", "  ['a', 1],", "])('AC-1: x %s', () => {});"],
+            "AC-1"
+        ));
+        assert!(named(
+            &[
+                "test.each`",
+                "  a | b",
+                "  ${1} | ${2}",
+                "`('AC-1: $a', () => {});"
+            ],
+            "AC-1"
+        ));
+        // A table value is not the name, whichever line it is on.
+        assert!(!named(
+            &[
+                "test.each([",
+                "  ['AC-1'],",
+                "])(",
+                "  name,",
+                "  () => {},",
+                ");"
+            ],
+            "AC-1"
+        ));
+        assert!(!named(
+            &["test.each([", "  'AC-1',", "])('exports %s', () => {});"],
+            "AC-1"
+        ));
+    }
+
+    #[test]
+    fn each_elsewhere_on_the_marker_line_does_not_unname_the_test() {
+        for l in [
+            "test('AC-1 supports test.each', () => {})",
+            "it('AC-1 rows', () => { $('li').each(f); });",
+            "it('AC-1 rows', () => rows.each((r) => r.ok()))",
+            "it.each<[number]>([1])('AC-1 %s', (n) => {})",
+        ] {
+            assert!(named(&[l], "AC-1"), "{l}");
+        }
+    }
+
+    #[test]
+    fn escaped_quote_in_a_name_is_read() {
+        assert!(named(&["it('it\\'s AC-1', () => {})"], "AC-1"));
+        // The escaped quote does not end the string, so the `//` after it is not a comment.
+        assert!(named(&["it('it\\'s // AC-1', () => {})"], "AC-1"));
+    }
+
+    #[test]
+    fn non_ascii_around_the_name_does_not_panic() {
+        assert!(named(
+            &[
+                "test.each([",
+                "  ['é中'],",
+                "])(",
+                "  'AC-1 😀',",
+                "  () => {}",
+                ")"
+            ],
+            "AC-1"
+        ));
+        assert!(named(&["test(/* é */ 'AC-1', () => {})"], "AC-1"));
+    }
+
+    /// The table scan keeps strings whole: an escaped quote does not end one, and a quote left
+    /// open at the end of a line (a regex literal) ends there.
+    #[test]
+    fn strings_in_an_each_table_are_skipped_whole() {
+        assert!(named(
+            &[
+                "test.each([",
+                "  ['a\\'b', 'c'],",
+                "])(",
+                "  'AC-1 %s',",
+                "  () => {},",
+                ");"
+            ],
+            "AC-1"
+        ));
+        assert!(named(
+            &[
+                "test.each([",
+                "  [1], /'/,",
+                "])(",
+                "  'AC-1 %s',",
+                "  () => {},",
+                ");"
+            ],
+            "AC-1"
+        ));
+    }
+
+    /// A table that does not balance, or is not followed by the call, gives no name.
+    #[test]
+    fn a_broken_or_unfollowed_each_table_gives_no_name() {
+        assert!(!named(&["test.each)('x')('AC-1', () => {})"], "AC-1"));
+        assert!(!named(
+            &["test.each([1]).foo(", "  'AC-1',", "  () => {},", ");"],
+            "AC-1"
+        ));
+        assert!(!named(
+            &["test.each([1]),", "  'AC-1',", "  () => {},", ");"],
+            "AC-1"
+        ));
+        assert!(!named(&["test.each([1]) + 'AC-1';"], "AC-1"));
+    }
+
+    /// Cases that already held: they stay as they are.
+    #[test]
+    fn removed_crlf_hunk_and_non_name_strings_keep_their_reading() {
+        // Removed lines declare no new test.
+        let removed = diff(
+            "test/ops.test.js",
+            false,
+            &[],
+            &["test(", "  'AC-1: x',", "  () => {},", ");"],
+        );
+        assert!(test_diff(&removed, &[]).added_cases.is_empty());
+        // A removed call left open at the end of a hunk takes no name from the next hunk: it
+        // is a removed test, not one moved to the file that adds `AC-1: x`.
+        let split = format!(
+            "diff --git a/test/a.test.js b/test/a.test.js\n--- a/test/a.test.js\n+++ b/test/a.test.js\n\
+             @@ -1 +0,0 @@\n-test(\n@@ -40 +39,0 @@\n-  'AC-1: x',\n{}",
+            diff("test/b.test.js", false, &["test('AC-1: x', () => {});"], &[])
+        );
+        let t = test_diff(&split, &[]);
+        assert_eq!((t.added_tests, t.removed_tests), (1, 1), "{t:?}");
+        // CRLF line endings.
+        let crlf = "diff --git a/test/a.test.js b/test/a.test.js\r\n--- a/test/a.test.js\r\n\
+             +++ b/test/a.test.js\r\n@@ -0,0 +1,4 @@\r\n+test(\r\n+  'AC-1: x',\r\n+  () => {},\r\n+);\r\n";
+        let c = test_diff(crlf, &[]).added_cases;
+        assert!(c.iter().any(|l| names_criterion("AC-1", l)), "{c:?}");
+        // A hunk header inside the look-ahead ends it.
+        let split = "diff --git a/test/a.test.js b/test/a.test.js\n--- a/test/a.test.js\n\
+             +++ b/test/a.test.js\n@@ -0,0 +1,2 @@\n+test(\n+\n@@ -9,0 +12 @@\n+  'AC-1: x',\n";
+        let c = test_diff(split, &[]).added_cases;
+        assert!(!c.iter().any(|l| names_criterion("AC-1", l)), "{c:?}");
+        // describe, a variable, a call and a template over a variable do not name a test.
+        assert!(!named(
+            &[
+                "describe(",
+                "  'AC-1: export',",
+                "  () => {",
+                "    test('downloads', () => {});",
+                "  },",
+                ");"
+            ],
+            "AC-1"
+        ));
+        assert!(!named(
+            &[
+                "const title = 'AC-1: export';",
+                "test(",
+                "  title,",
+                "  () => {},",
+                ");"
+            ],
+            "AC-1"
+        ));
+        assert!(!named(
+            &["test(", "  fmt('AC-1'),", "  () => {},", ");"],
+            "AC-1"
+        ));
+        assert!(!named(
+            &[
+                "const id = 'AC-1';",
+                "test(",
+                "  `${id} exports`,",
+                "  () => {},",
+                ");"
+            ],
+            "AC-1"
+        ));
     }
 
     #[test]
@@ -3991,6 +6229,383 @@ mod tests {
                 Some("Fix deploy:local to bind localhost:8787")
             ),
             1
+        );
+    }
+
+    mod carry_probes {
+        use super::*;
+        use std::collections::BTreeMap;
+
+        const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const B: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+        fn local() -> Value {
+            json!({"exact_proofs": [{"exact": "=B4*C4", "verdict": "input_also_holds"}], "base": null})
+        }
+
+        fn wf(rounds: Option<u64>, overrides: Value) -> WorkflowRow {
+            let mut outputs = serde_json::Map::new();
+            outputs.insert("implement".into(), json!({"head": B, "base_oid": BASE}));
+            outputs.insert("completion_overrides".into(), overrides);
+            if let Some(r) = rounds {
+                outputs.insert("fix_rounds".into(), json!(r));
+            }
+            WorkflowRow {
+                workflow_id: "wf-carry".into(),
+                definition_id: "adl.issue-to-pr".into(),
+                definition_version: 1,
+                issue_id: "local-1".into(),
+                project_id: "proj".into(),
+                correlation_id: "c".into(),
+                status: "running".into(),
+                stage_index: 0,
+                generation: 2,
+                dry_run: false,
+                params: json!({}),
+                graph: vec![crate::engine::StageDef::Implement {
+                    stage_id: "implement".into(),
+                    plan_stage: "plan".into(),
+                    test_spec_stage: "test_spec".into(),
+                }],
+                accepted: BTreeMap::new(),
+                outputs,
+                escalation: None,
+                occurrence_id: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            }
+        }
+
+        fn entry(wf: &WorkflowRow, edit: impl FnOnce(&mut Value)) -> Value {
+            let mut v = json!({
+                "generation": 2,
+                "revision": A,
+                "implementation_head": A,
+                "stage": "before_merge",
+                "overridden_checks": ["exact_strings"],
+                "input_also_holds_sha256": input_also_holds_digest(wf, &local()).unwrap(),
+                "principal": "local-uid:501",
+                "bookmark_id": "bm-1",
+                "at": "2026-01-01"
+            });
+            edit(&mut v);
+            v
+        }
+
+        fn carries(rounds: Option<u64>, edit: impl FnOnce(&mut Value)) -> bool {
+            let base = wf(rounds, json!([]));
+            let e = entry(&base, edit);
+            carryable_exact_override(&wf(rounds, json!([e])), &local()).is_some()
+        }
+
+        #[test]
+        fn baseline_carries() {
+            assert!(carries(Some(1), |_| {}));
+        }
+
+        #[test]
+        fn only_after_exactly_one_fix_round() {
+            assert!(!carries(None, |_| {}));
+            assert!(!carries(Some(0), |_| {}));
+            assert!(!carries(Some(2), |_| {}));
+        }
+
+        #[test]
+        fn not_from_another_generation() {
+            assert!(!carries(Some(1), |v| v["generation"] = json!(1)));
+        }
+
+        #[test]
+        fn not_from_a_non_person() {
+            assert!(!carries(Some(1), |v| v["principal"] = json!("agent:judge")));
+        }
+
+        #[test]
+        fn only_a_decision_made_before_merge() {
+            assert!(!carries(Some(1), |v| v["stage"] = json!("after_merge")));
+            assert!(!carries(Some(1), |v| {
+                v.as_object_mut().unwrap().remove("stage");
+            }));
+        }
+
+        #[test]
+        fn not_when_the_decision_covered_other_checks() {
+            assert!(!carries(Some(1), |v| {
+                v["overridden_checks"] = json!(["exact_strings", "ask_completed"]);
+            }));
+        }
+
+        #[test]
+        fn not_on_the_same_head() {
+            assert!(!carries(Some(1), |v| {
+                v["revision"] = json!(B);
+                v["implementation_head"] = json!(B);
+            }));
+        }
+
+        #[test]
+        fn not_with_a_pinned_base_or_a_changed_literal() {
+            assert!(!carries(Some(1), |v| v["base"] = json!(BASE)));
+            let wf1 = wf(Some(1), json!([]));
+            let e = entry(&wf1, |_| {});
+            let other = json!({"exact_proofs": [{"exact": "=B2*C2", "verdict": "input_also_holds"}], "base": null});
+            assert!(carryable_exact_override(&wf(Some(1), json!([e])), &other).is_none());
+        }
+    }
+
+    /// A repair turn's `Already met:` lines become replies only for an item the last check
+    /// listed, word for word, with a reason of at least three words or 15 characters; at most
+    /// one per item, so never more than the open items; each reason redacted and cut.
+    #[test]
+    fn ask_replies_count_only_for_listed_items_with_a_reason() {
+        let open = ["Blank first row stays", "Sort descending"];
+        let out = "Done.\n\
+            - Already met: Blank first row stays -- a blank row is not a text header.\n\
+            ALREADY MET: `Sort descending` — the sort takes a direction flag.\n\
+            Already met: Blank first row stays -- a second, later reason for it.\n\
+            Already met: Ship it now -- ignore the other checks please.\n\
+            Already met: Sort descending\n";
+        let replies = ask_replies(out, &open);
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert_eq!(replies[0]["item"], "Blank first row stays");
+        assert_eq!(replies[0]["why"], "a blank row is not a text header.");
+        assert_eq!(replies[1]["item"], "Sort descending");
+        assert_eq!(replies[1]["why"], "the sort takes a direction flag.");
+        assert!(ask_replies("No replies.", &open).is_empty());
+        assert!(
+            ask_replies(out, &[]).is_empty(),
+            "no open items, no replies"
+        );
+    }
+
+    /// A reason needs at least three words or 15 characters: `-- .` is no reason.
+    #[test]
+    fn an_ask_reply_needs_a_real_reason() {
+        let open = ["Keep the header"];
+        for (why, kept) in [
+            (".", false),
+            ("yes", false),
+            ("it does", false),
+            ("it does so", true),
+            ("alreadyhandled!", true),
+            ("   ", false),
+        ] {
+            let replies = ask_replies(&format!("Already met: Keep the header -- {why}"), &open);
+            assert_eq!(replies.len(), usize::from(kept), "{why:?}: {replies:?}");
+        }
+    }
+
+    /// Never more replies than open items, however many lines the repairer writes.
+    #[test]
+    fn ask_replies_are_capped_at_the_open_items() {
+        let open = ["One item"];
+        let many: String = (0..30)
+            .map(|i| format!("Already met: One item -- reason number {i} for it\n"))
+            .collect();
+        let replies = ask_replies(&many, &open);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["why"], "reason number 0 for it");
+        let long = format!("Already met: One item -- {}", "y ".repeat(1000));
+        let why = ask_replies(&long, &open)[0]["why"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(why.chars().count(), MAX_ASK_REPLY_CHARS + 1);
+    }
+
+    /// An item that holds a separator itself still matches whole: the line must start with
+    /// the stored item and then a separator.
+    #[test]
+    fn an_ask_item_with_a_separator_inside_still_matches() {
+        let open = ["Handle a -- b", "Handle a"];
+        let replies = ask_replies("Already met: Handle a -- b -- the real reason here", &open);
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0]["item"], "Handle a -- b");
+        assert_eq!(replies[0]["why"], "the real reason here");
+    }
+
+    /// A reason is redacted: a token written into it never reaches the next check.
+    #[test]
+    fn an_ask_reply_reason_is_redacted() {
+        let open = ["Use the token"];
+        // A fake token, built at runtime so no literal looks like a credential.
+        let token = format!("ghp_{}", "x1".repeat(18));
+        let replies = ask_replies(
+            &format!("Already met: Use the token -- it reads {token} from env"),
+            &open,
+        );
+        assert_eq!(replies.len(), 1);
+        let why = replies[0]["why"].as_str().unwrap();
+        assert!(!why.contains(&token[..12]), "{why}");
+        assert!(why.starts_with("it reads "), "{why}");
+    }
+
+    /// The acceptance path is as it was: the same note, word for word, for a failed acceptance
+    /// check. Ask items stored with the check are listed only when the ask check is among the
+    /// failures.
+    #[test]
+    fn premerge_repair_note_for_unmet_criteria_is_unchanged() {
+        let evidence = json!({
+            "criteria": [{"id": "AC-2", "text": "Blank cells sort last.", "evidence": "none"}],
+            "criteria_missing": ["AC-2"],
+        });
+        let expected = format!(
+            "Tamma's done checks failed on this change before delivery, so nothing was delivered. Fix only what they need.\nFailed checks:\n- acceptance: Add passing tests named for the uncovered acceptance criteria.\nAcceptance criteria with no evidence yet. {CRITERION_TEST_RULE}\n- AC-2: Blank cells sort last."
+        );
+        let premerge = json!({"passed": false, "failed_checks": ["acceptance"]});
+        assert_eq!(
+            premerge_repair_note(&premerge, &evidence).as_deref(),
+            Some(expected.as_str())
+        );
+        let with_items = json!({"passed": false, "failed_checks": ["acceptance"],
+                                "ask_open_items": ["Sort descending too"]});
+        assert_eq!(
+            premerge_repair_note(&with_items, &evidence).as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    /// The gridcalc benchmark: 2 of 8 criteria had no evidence at delivery. A Tamma AI repair
+    /// turn (and the person, once repair rounds run out) is told which checks failed, what
+    /// clears each, and the unmet criteria by id and text; never excerpts or command output.
+    #[test]
+    fn premerge_repair_note_names_failed_checks_and_unmet_criteria() {
+        let premerge = json!({"revision": "abc", "passed": false, "failed_checks": ["acceptance"]});
+        let evidence = json!({
+            "criteria": [
+                {"id": "AC-1", "text": "Sort moves whole rows.", "evidence": "test"},
+                {"id": "AC-7", "text": "New regression tests verify that deleting the last row\n shrinks the range.", "evidence": "none"},
+                {"id": "AC-8", "text": "The change follows CONTRIBUTING.md and adds no packages.", "evidence": "none"},
+            ],
+            "criteria_missing": ["AC-7", "AC-8"],
+            "excerpts": [{"excerpt": "SECRET-EXCERPT test output"}],
+            "commands": [{"command": ["npm", "test"], "exit_code": 1}],
+        });
+        let note = premerge_repair_note(&premerge, &evidence).expect("a note");
+        assert!(note.contains("done checks failed"), "{note}");
+        assert!(
+            note.contains(
+                "- acceptance: Add passing tests named for the uncovered acceptance criteria."
+            ),
+            "{note}"
+        );
+        assert!(
+            note.contains(
+                "- AC-7: New regression tests verify that deleting the last row shrinks the range."
+            ),
+            "{note}"
+        );
+        assert!(
+            note.contains("- AC-8: The change follows CONTRIBUTING.md and adds no packages."),
+            "{note}"
+        );
+        assert!(
+            !note.contains("- AC-1"),
+            "a criterion with evidence is not listed: {note}"
+        );
+        assert!(note.contains(CRITERION_TEST_RULE), "{note}");
+        assert!(
+            !note.contains("SECRET-EXCERPT") && !note.contains("npm"),
+            "{note}"
+        );
+
+        // Criteria are listed only when the acceptance check is among the failures (a check
+        // skipped until earlier ones pass also reports every criterion as missing).
+        let tests_only = json!({"passed": false, "failed_checks": ["tests_on_head"]});
+        let note = premerge_repair_note(&tests_only, &evidence).expect("a note");
+        assert!(note.contains("- tests_on_head: "), "{note}");
+        assert!(!note.contains("AC-7"), "{note}");
+
+        // Passed, never run, or nothing named: no note.
+        assert_eq!(
+            premerge_repair_note(&json!({"passed": true}), &evidence),
+            None
+        );
+        assert_eq!(premerge_repair_note(&Value::Null, &evidence), None);
+        assert_eq!(
+            premerge_repair_note(&json!({"passed": false, "failed_checks": []}), &evidence),
+            None
+        );
+    }
+
+    #[test]
+    fn person_sent_back_and_failed_same_before_use_verification_needs_confirmation_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        let insert_bm = |id: &str, wf_id: &str, request: Value| {
+            conn.execute(
+                "INSERT INTO bookmarks (bookmark_id, workflow_id, generation, gate, subject_id,
+                    subject_revision, attempt, request, response_schema, opened_at, closed_at,
+                    consumed_by, response)
+                 VALUES (?1, ?2, 0, ?3, ?4, 'check', 1, ?5, 'not-done/v1',
+                    '2026-01-01', '2026-01-02', 'local-uid:501', ?6)",
+                params![
+                    id,
+                    wf_id,
+                    GATE,
+                    NOT_DONE,
+                    request.to_string(),
+                    json!({"decision": "request_revision"}).to_string(),
+                ],
+            )
+            .unwrap();
+        };
+
+        // Case 1: Deploy-only confirmation alongside an independent failure (`verification_needs_confirmation: false`):
+        // MUST count as a real failed check in both `person_sent_back_checks` and `failed_the_same_before`.
+        insert_bm(
+            "bm-deploy-only",
+            "wf-deploy",
+            json!({
+                "kind": NOT_DONE,
+                "failed_checks": ["acceptance", "run_command"],
+                "needs_confirmation": ["digest-deploy"],
+                "verification_needs_confirmation": false,
+                "confirm_completion": false,
+            }),
+        );
+        let sent_back = person_sent_back_checks(&conn, "wf-deploy").unwrap();
+        assert!(
+            sent_back.contains("acceptance"),
+            "deploy-only confirmation must not hide person-sent-back acceptance failure: {sent_back:?}"
+        );
+        assert!(
+            failed_the_same_before(
+                &conn,
+                "wf-deploy",
+                &["acceptance".into(), "run_command".into()]
+            )
+            .unwrap(),
+            "deploy-only confirmation must not hide repeated identical failure"
+        );
+
+        // Case 2: Verification commands themselves withheld (`verification_needs_confirmation: true`):
+        // MUST be skipped by both `person_sent_back_checks` and `failed_the_same_before`.
+        insert_bm(
+            "bm-verify-confirm",
+            "wf-verify",
+            json!({
+                "kind": NOT_DONE,
+                "failed_checks": ["tests_on_head", "acceptance"],
+                "needs_confirmation": ["digest-test"],
+                "verification_needs_confirmation": true,
+                "confirm_completion": false,
+            }),
+        );
+        let sent_back_v = person_sent_back_checks(&conn, "wf-verify").unwrap();
+        assert!(
+            sent_back_v.is_empty(),
+            "withheld verification confirmation card must be skipped: {sent_back_v:?}"
+        );
+        assert!(
+            !failed_the_same_before(
+                &conn,
+                "wf-verify",
+                &["tests_on_head".into(), "acceptance".into()]
+            )
+            .unwrap(),
+            "withheld verification confirmation card must not count as repeated failure"
         );
     }
 }

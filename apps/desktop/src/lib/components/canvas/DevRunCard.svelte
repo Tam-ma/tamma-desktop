@@ -9,7 +9,7 @@
 <script lang="ts">
   import { plainText } from "../../text-entry";
   import { i18n } from "../../i18n/i18n.svelte";
-  import type { MessageKey } from "../../i18n/catalog.en";
+  import { en, type MessageKey } from "../../i18n/catalog.en";
   import {
     CODING_SESSION_STAGES,
     CODING_STAGES,
@@ -26,6 +26,11 @@
   import Icon from "../primitives/Icon.svelte";
 
   let { run }: { run: DevRun } = $props();
+
+  function checkLabel(id: string): string {
+    const key = `devruns.check.${id}`;
+    return i18n.t(Object.hasOwn(en, key) ? key as MessageKey : "notDone.check.other");
+  }
 
   const uid = $props.id();
   const detail = $derived<DevDetail | null>(devruns.details[run.runId] ?? null);
@@ -183,6 +188,12 @@
     escalate: "devruns.choice.escalate",
     retry: "devruns.choice.retry",
     abort: "devruns.choice.abort",
+    known_issue: "devruns.choice.known_issue",
+    known_issue_fix_next: "devruns.choice.known_issue_fix_next",
+    tech_debt: "devruns.choice.tech_debt",
+    tech_debt_fix_next: "devruns.choice.tech_debt_fix_next",
+    approve: "devruns.choice.approve",
+    skip: "devruns.choice.skip",
   };
   const extraChoices = $derived((Object.keys(CHOICE_KEYS) as Exclude<DevChoice, "answer">[]).filter((c) => offers.has(c)));
 </script>
@@ -206,6 +217,9 @@
     </div>
   {:else if run.lastError && active}
     <p class="mt-1 text-2xs text-faint" data-testid="devrun-retrying">{i18n.t("devruns.status.error", { message: run.lastError })}</p>
+  {/if}
+  {#if run.fileIssueFailure}
+    <p class="mt-1 text-2xs text-warn" data-testid="devrun-file-issue-failed">{i18n.t(`devruns.fileIssueFailed.${run.fileIssueFailure}` as MessageKey)}</p>
   {/if}
 
   <ol class="mt-1.5 flex flex-wrap gap-1" aria-label={i18n.t("devruns.stagesLabel", { name })} data-testid="devrun-stages">
@@ -275,7 +289,7 @@
       <summary class="cursor-pointer text-2xs text-muted" aria-label={i18n.t("devruns.checks")} data-testid="devrun-checks-toggle">{i18n.t("devruns.checks")}</summary>
       <ul class="mt-1 space-y-px text-2xs">
         {#each [...(run.debug?.checks ?? []), ...(run.coding?.checks ?? [])] as c, i (`${c.stage}:${c.id}:${i}`)}
-          <li data-testid="devrun-check" data-status={c.status}>{stages.includes(c.stage) ? `${stageName(c.stage)} · ` : ""}{c.id} · {c.status}</li>
+          <li data-testid="devrun-check" data-status={c.status}>{stages.includes(c.stage) ? `${stageName(c.stage)} · ` : ""}{checkLabel(c.id)} · {checkLabel(c.status === "n/a" ? "not_applicable" : c.status)}</li>
         {/each}
       </ul>
     </details>

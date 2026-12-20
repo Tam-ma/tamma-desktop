@@ -40,8 +40,8 @@ use crate::driver::{
     TurnOptions, TurnOutcome, TurnRequest, UserQuestionRequest,
 };
 use crate::drivers::harness::{
-    assemble_codex_messages, classify_text, parse_codex_events, safe_token, HarnessDriver,
-    HarnessSpec,
+    assemble_codex_messages, classify_stderr, classify_text, parse_codex_events, safe_token,
+    HarnessDriver, HarnessSpec,
 };
 use crate::ids::DriverKind;
 use crate::mcp_config::{merge_servers, validate_servers};
@@ -97,6 +97,21 @@ fn shared_folder_profile() -> [(String, Value); 4] {
         (key("network.enabled"), json!(true)),
         (key("network.allow_local_binding"), json!(true)),
     ]
+}
+
+/// `TAMMA_SANDBOX_WRITE_ROOTS` ([`DriverContext::sandbox_write_roots`]) as Codex settings: its
+/// `workspace-write` sandbox, with the roots as its writable roots. Checked against Codex 0.177:
+/// `thread/start` reports them back in its `sandbox` policy. A permission profile ignores
+/// `sandbox_workspace_write`, and Codex refuses `workspace_roots` given as a list there, so with
+/// write roots the thread gets the plain sandbox instead of Tamma's profile; without a `sandbox`
+/// Codex would stay read-only and the roots would mean nothing.
+fn write_roots_config(roots: &[PathBuf]) -> Value {
+    Value::from(
+        roots
+            .iter()
+            .map(|r| r.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn uses_shared_folder_profile(params: &Value) -> bool {
@@ -458,9 +473,15 @@ pub(crate) struct RpcConn {
     pub agent: Value,
     /// Native sessions this live process already holds (ACP).
     pub sessions: HashSet<String>,
+    /// Last confirmed active model per live ACP session (so reused sessions keep their reported
+    /// `currentModelId` without re-opening).
+    pub session_models: HashMap<String, String>,
     /// A separate Antigravity account's folder, while this process has not yet shown (in its
     /// own log) that it signed in from that account's file. No prompt is sent until then.
     pub sign_in_proof: Option<crate::drivers::antigravity_layout::LogBaseline>,
+    /// Whose error shapes the peer's stderr is read with when it dies (ACP: Kimi Code's and
+    /// Antigravity's own).
+    pub stderr_cli: crate::drivers::harness::StderrCli,
     dead: bool,
 }
 
@@ -490,7 +511,9 @@ impl RpcConn {
             envelope,
             agent: Value::Null,
             sessions: HashSet::new(),
+            session_models: HashMap::new(),
             sign_in_proof: None,
+            stderr_cli: crate::drivers::harness::StderrCli::Shared,
             dead: false,
         }
     }
@@ -679,7 +702,7 @@ pub(crate) fn call_error(what: &str, e: CallError, conn: &mut RpcConn) -> Provid
                     format!("the harness exited during {what}"),
                 )
             } else {
-                classify_text(&stderr)
+                crate::drivers::harness::classify_cli_stderr(conn.stderr_cli, &stderr)
             };
             if pe.kind == ErrorKind::Unknown {
                 pe.kind = ErrorKind::Unavailable;
@@ -748,6 +771,10 @@ pub(crate) fn pool_slot(instance: &ProviderInstance, launch: &RpcLaunch) -> Stri
 #[derive(Debug, Clone, Copy)]
 pub struct RpcLimits {
     pub turn_timeout: Duration,
+    /// Bound on silence between `turn/start` and the first model/tool activity frame (ignoring
+    /// `userMessage` echoes). When exceeded with zero activity, the wedged peer is killed and
+    /// retried once on a fresh process. `Duration::ZERO` disables the check.
+    pub first_activity_timeout: Duration,
     /// Grace between the interrupt request and a kill.
     pub cancel_grace: Duration,
     /// Bound on setup requests (`initialize`, thread / session lifecycle).
@@ -765,6 +792,7 @@ impl Default for RpcLimits {
     fn default() -> Self {
         RpcLimits {
             turn_timeout: Duration::from_secs(30 * 60),
+            first_activity_timeout: Duration::from_secs(90),
             cancel_grace: Duration::from_secs(5),
             request_timeout: Duration::from_secs(30),
             exit_grace: Duration::from_secs(5),
@@ -1156,7 +1184,11 @@ struct CodexTurn {
     tools_done: HashSet<String>,
     usage: TokenUsage,
     usage_reported: crate::driver::UsageReported,
+    model_usage: Vec<crate::driver::ModelTokenUsage>,
     last_error: Option<String>,
+    /// True once the peer emits any non-user-echo model/tool/reasoning/usage frame for this turn.
+    saw_activity: bool,
+    models: crate::driver::TurnModelTracker,
 }
 
 /// What a frame meant for the turn.
@@ -1166,6 +1198,29 @@ enum Step {
 }
 
 impl CodexTurn {
+    fn build_outcome(&self, launched_model: Option<&str>) -> TurnOutcome {
+        let (reported_model, aux_models) = self.models.clone().finish();
+        let mut model_usage = self.model_usage.clone();
+        model_usage.sort_by(|a, b| a.model.cmp(&b.model));
+        TurnOutcome {
+            output: self.output(),
+            native_thread_id: Some(self.thread_id.clone()),
+            usage: self.usage,
+            reported_cost_micros: None,
+            reported_cost_is_incremental: false,
+            headers: Vec::new(),
+            usage_id: (!self.turn_id.is_empty()).then(|| self.turn_id.clone()),
+            model: reported_model,
+            launched_model: launched_model.map(str::to_owned),
+            aux_models,
+            model_usage,
+            usage_reported: Some(self.usage_reported),
+            usage_from_session_log: false,
+            single_request: false,
+            tool_activity: false,
+        }
+    }
+
     fn output(&self) -> String {
         assemble_codex_messages(self.message_order.iter().filter_map(|id| {
             let text = self.finals.get(id).or_else(|| self.deltas.get(id))?;
@@ -1209,8 +1264,32 @@ impl CodexTurn {
         if self.foreign(params) {
             return Step::Continue;
         }
+        let is_user_item = params
+            .pointer("/item/type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| {
+                t.eq_ignore_ascii_case("userMessage") || t.eq_ignore_ascii_case("user_message")
+            });
+        if !is_user_item {
+            for ptr in [
+                "/model",
+                "/turn/model",
+                "/item/model",
+                "/tokenUsage/model",
+                "/tokenUsage/last/model",
+            ] {
+                if let Some(m) = params
+                    .pointer(ptr)
+                    .and_then(Value::as_str)
+                    .and_then(|s| safe_token("model", s).ok())
+                {
+                    self.models.observe(Some(m));
+                }
+            }
+        }
         match method {
             "item/agentMessage/delta" => {
+                self.saw_activity = true;
                 let id = str_at(params, "itemId").unwrap_or_default().to_owned();
                 if let Some(d) = str_at(params, "delta") {
                     self.note_message(&id);
@@ -1219,6 +1298,7 @@ impl CodexTurn {
                 }
             }
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                self.saw_activity = true;
                 if let Some(d) = str_at(params, "delta") {
                     exec.sink
                         .on_event(TurnEvent::ThinkingDelta { text: d.into() });
@@ -1226,6 +1306,9 @@ impl CodexTurn {
             }
             "item/started" => {
                 let item = params.get("item").unwrap_or(&Value::Null);
+                if !str_at(item, "type").is_some_and(|t| t.eq_ignore_ascii_case("userMessage")) {
+                    self.saw_activity = true;
+                }
                 let id = str_at(item, "id").unwrap_or_default().to_owned();
                 if let Some((name, input)) = tool_identity(item) {
                     if name == "apply_patch" {
@@ -1247,6 +1330,9 @@ impl CodexTurn {
             }
             "item/completed" => {
                 let item = params.get("item").unwrap_or(&Value::Null);
+                if !str_at(item, "type").is_some_and(|t| t.eq_ignore_ascii_case("userMessage")) {
+                    self.saw_activity = true;
+                }
                 let id = str_at(item, "id").unwrap_or_default().to_owned();
                 self.file_changes.remove(&id);
                 match str_at(item, "type") {
@@ -1287,13 +1373,42 @@ impl CodexTurn {
                 }
             }
             "thread/tokenUsage/updated" => {
+                self.saw_activity = true;
                 if let Some(last) = params.pointer("/tokenUsage/last") {
-                    self.usage = add_usage(self.usage, codex_usage(last));
-                    self.usage_reported = self.usage_reported.union(codex_usage_reported(last));
+                    let delta = codex_usage(last);
+                    let rep = codex_usage_reported(last);
+                    self.usage = add_usage(self.usage, delta);
+                    self.usage_reported = self.usage_reported.union(rep);
+                    let tagged_model = [
+                        "/tokenUsage/last/model",
+                        "/tokenUsage/model",
+                        "/model",
+                        "/turn/model",
+                        "/thread/model",
+                    ]
+                    .iter()
+                    .find_map(|p| {
+                        params
+                            .pointer(p)
+                            .and_then(Value::as_str)
+                            .and_then(|s| safe_token("model", s).ok())
+                    });
+                    if let Some(m) = tagged_model {
+                        self.models.observe(Some(m));
+                        if delta.total() > 0 {
+                            crate::driver::merge_model_usage(
+                                &mut self.model_usage,
+                                m,
+                                delta,
+                                rep.any().then_some(rep),
+                            );
+                        }
+                    }
                     exec.sink.on_event(TurnEvent::UsageUpdated(self.usage));
                 }
             }
             "item/tool/requestUserInput" => {
+                self.saw_activity = true;
                 // The async (non-blocking) form arrives as a notification: it is answered later
                 // with a new user message, so nothing is pending on the wire.
                 exec.sink
@@ -1400,6 +1515,7 @@ impl Default for CodexDriver {
 }
 
 /// Outcome of acquiring an app-server connection.
+#[allow(clippy::large_enum_variant)]
 enum Acquire {
     Ready(RpcConn),
     /// The installed CLI has no usable app-server; no side effect happened.
@@ -1543,9 +1659,22 @@ impl CodexDriver {
             p["cwd"] = json!(cwd.to_string_lossy());
         }
         let mut config = codex_mcp_config(servers);
-        // On the person's own Codex folder, its `config.toml` must not loosen the sandbox (for
-        // example to `danger-full-access`): Tamma says which permission profile applies.
-        if ctx.instance.account_home != crate::registry::AccountHome::Isolated {
+        let shared_folder = ctx.instance.account_home != crate::registry::AccountHome::Isolated;
+        if !ctx.sandbox_write_roots.is_empty() {
+            // `TAMMA_SANDBOX_WRITE_ROOTS`: the plain `workspace-write` sandbox with the roots as
+            // its writable roots (see [`write_roots_config`]). On the person's own Codex folder
+            // it keeps the network Tamma's profile gives (package installs, local ports).
+            p["sandbox"] = json!(SHARED_FOLDER_SANDBOX);
+            config.insert(
+                "sandbox_workspace_write.writable_roots".into(),
+                write_roots_config(&ctx.sandbox_write_roots),
+            );
+            if shared_folder {
+                config.insert("sandbox_workspace_write.network_access".into(), json!(true));
+            }
+        } else if shared_folder {
+            // On the person's own Codex folder, its `config.toml` must not loosen the sandbox
+            // (for example to `danger-full-access`): Tamma says which permission profile applies.
             config.extend(shared_folder_profile());
         }
         if let Some(level) = options.and_then(|o| o.reasoning_effort.as_deref()) {
@@ -1701,8 +1830,26 @@ impl CodexDriver {
                 .to_owned(),
             ..CodexTurn::default()
         };
+        st.models.observe(thread_model.as_deref());
+        for ptr in ["/turn/model", "/model"] {
+            if let Some(m) = turn
+                .pointer(ptr)
+                .and_then(Value::as_str)
+                .and_then(|s| safe_token("model", s).ok())
+            {
+                st.models.observe(Some(m));
+            }
+        }
+        let turn_started = Instant::now();
         let mut interrupted_at: Option<Instant> = None;
 
+        let attach_codex_partial = |mut e: ProviderError, st: &CodexTurn| -> ProviderError {
+            if e.partial_outcome.is_some() || (st.usage.total() == 0 && st.model_usage.is_empty()) {
+                return e;
+            }
+            e = e.with_partial_outcome(st.build_outcome(model));
+            e
+        };
         let done = loop {
             let now = Instant::now();
             if exec.cancel.is_cancelled() && interrupted_at.is_none() {
@@ -1715,13 +1862,32 @@ impl CodexDriver {
             if let Some(at) = interrupted_at {
                 if now.duration_since(at) >= self.limits.cancel_grace {
                     conn.kill();
-                    return (Err(cancelled()), false);
+                    return (Err(attach_codex_partial(cancelled(), &st)), false);
                 }
+            }
+            if !st.saw_activity
+                && !self.limits.first_activity_timeout.is_zero()
+                && exec.working_time(now, turn_started) >= self.limits.first_activity_timeout
+            {
+                conn.kill();
+                return (
+                    Err(attach_codex_partial(
+                        ProviderError::new(
+                            ErrorKind::Unavailable,
+                            "the Codex app-server stalled before producing any response",
+                        ),
+                        &st,
+                    )),
+                    false,
+                );
             }
             if exec.working_time(now, started) >= self.limits.turn_timeout {
                 conn.kill();
                 return (
-                    Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()),
+                    Err(attach_codex_partial(
+                        ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
+                        &st,
+                    )),
                     false,
                 );
             }
@@ -1743,7 +1909,7 @@ impl CodexDriver {
                 Err(ReadErr::Closed) => {
                     let stderr = conn.kill_and_stderr();
                     if interrupted_at.is_some() {
-                        return (Err(cancelled()), false);
+                        return (Err(attach_codex_partial(cancelled(), &st)), false);
                     }
                     let mut e = if stderr.trim().is_empty() {
                         ProviderError::new(
@@ -1751,12 +1917,12 @@ impl CodexDriver {
                             "the Codex app-server exited mid-turn",
                         )
                     } else {
-                        classify_text(&stderr)
+                        classify_stderr(&stderr)
                     };
                     if e.kind == ErrorKind::Unknown {
                         e.kind = ErrorKind::Unavailable;
                     }
-                    return (Err(e.uncertain()), false);
+                    return (Err(attach_codex_partial(e.uncertain(), &st)), false);
                 }
             };
             match frame {
@@ -1766,25 +1932,18 @@ impl CodexDriver {
                     }
                 }
                 Frame::Request { id, method, params } => {
+                    if !st.foreign(&params) {
+                        st.saw_activity = true;
+                    }
                     self.answer_request(conn, &st, &id, &method, &params, interrupted_at, exec);
                 }
                 // Responses to steer / interrupt requests carry nothing the turn needs.
                 Frame::Response { .. } => {}
             }
         };
-        let result = done.map(|()| TurnOutcome {
-            output: st.output(),
-            native_thread_id: Some(st.thread_id.clone()),
-            usage: st.usage,
-            reported_cost_micros: None,
-            headers: Vec::new(),
-            usage_id: (!st.turn_id.is_empty()).then(|| st.turn_id.clone()),
-            model: thread_model,
-            usage_reported: Some(st.usage_reported),
-            usage_from_session_log: false,
-            single_request: false,
-            tool_activity: false,
-        });
+        let result = done
+            .map(|()| st.build_outcome(model))
+            .map_err(|e| attach_codex_partial(e, &st));
         let reusable = conn.alive();
         (result, reusable)
     }
@@ -1873,21 +2032,37 @@ impl CodexDriver {
             ));
         }
         validate_servers(&merge_servers(&ctx.mcp_servers, &req.mcp_servers))?;
-        let mut conn = match self.acquire(ctx, &exec.cancel)? {
-            Acquire::Ready(c) => c,
-            Acquire::NoAppServer(_) if transport == CodexTransport::Auto && !req.fork_session => {
-                return self.run_exec(ctx, req, exec);
+        for attempt in 0..2 {
+            let mut conn = match self.acquire(ctx, &exec.cancel)? {
+                Acquire::Ready(c) => c,
+                Acquire::NoAppServer(_)
+                    if transport == CodexTransport::Auto && !req.fork_session =>
+                {
+                    return self.run_exec(ctx, req, exec);
+                }
+                Acquire::NoAppServer(e) => return Err(e),
+            };
+            if let Some(pid) = conn.pid() {
+                exec.record_agent_pid(pid);
             }
-            Acquire::NoAppServer(e) => return Err(e),
-        };
-        if let Some(pid) = conn.pid() {
-            exec.record_agent_pid(pid);
+            let (result, reusable) = self.app_server_turn(&mut conn, ctx, req, exec);
+            if reusable {
+                self.release(ctx, conn);
+            }
+            let zero_activity_stall = !reusable
+                && matches!(
+                    &result,
+                    Err(e)
+                        if e.kind == ErrorKind::Unavailable
+                            && !e.outcome_uncertain
+                            && e.message.contains("stalled before producing any response")
+                );
+            if attempt == 0 && zero_activity_stall && !exec.cancel.is_cancelled() {
+                continue;
+            }
+            return result;
         }
-        let (result, reusable) = self.app_server_turn(&mut conn, ctx, req, exec);
-        if reusable {
-            self.release(ctx, conn);
-        }
-        result
+        unreachable!("loop returns on attempt 1")
     }
 
     /// `exec --json` argv. Untrusted text never reaches the option parser: values are bound with
@@ -1895,6 +2070,8 @@ impl CodexDriver {
     pub(crate) fn exec_args(
         req: &TurnRequest,
         servers: &[McpServerSpec],
+        write_roots: &[PathBuf],
+        shared_folder: bool,
     ) -> Result<Vec<String>, ProviderError> {
         let model = super::harness::optional_model(&req.model)?;
         let mut a: Vec<String> = vec![
@@ -1904,6 +2081,18 @@ impl CodexDriver {
         ];
         if let Some(model) = model {
             a.push(format!("--model={model}"));
+        }
+        // `TAMMA_SANDBOX_WRITE_ROOTS`, as for an app-server thread ([`write_roots_config`]).
+        if !write_roots.is_empty() {
+            a.push(format!("--sandbox={SHARED_FOLDER_SANDBOX}"));
+            a.push(format!(
+                "--config=sandbox_workspace_write.writable_roots={}",
+                write_roots_config(write_roots)
+            ));
+            // The same network as an app-server thread on the person's own Codex folder.
+            if shared_folder {
+                a.push("--config=sandbox_workspace_write.network_access=true".into());
+            }
         }
         for s in servers {
             let toml_str = |v: &str| Value::String(v.to_owned()).to_string();
@@ -1958,7 +2147,12 @@ impl CodexDriver {
         validate_servers(&servers)?;
         let launch = RpcLaunch {
             program: Self::program(&ctx.instance),
-            args: Self::exec_args(req, &servers)?,
+            args: Self::exec_args(
+                req,
+                &servers,
+                &ctx.sandbox_write_roots,
+                ctx.instance.account_home != crate::registry::AccountHome::Isolated,
+            )?,
             env: ctx.env.vars().clone(),
             cwd: ctx.cwd.clone().unwrap_or_else(|| ctx.profile_root.clone()),
             agent_pids: ctx.agent_pids.clone(),
@@ -1971,16 +2165,57 @@ impl CodexDriver {
         let started = Instant::now();
         let mut kept = String::new();
         let mut tools = HashSet::new();
+        let mut stream_models = crate::driver::TurnModelTracker::default();
+        let mut last_usage = TokenUsage::default();
+        let mut last_reported = crate::driver::UsageReported::default();
+        let mut exec_model_usage: Vec<crate::driver::ModelTokenUsage> = Vec::new();
+        let launched = super::harness::optional_model(&req.model)?.map(str::to_owned);
+        let attach_exec_partial = |mut e: ProviderError,
+                                   usage: TokenUsage,
+                                   reported: crate::driver::UsageReported,
+                                   models: &crate::driver::TurnModelTracker,
+                                   model_usage: &[crate::driver::ModelTokenUsage],
+                                   launched: &Option<String>|
+         -> ProviderError {
+            if e.partial_outcome.is_some() || (usage.total() == 0 && model_usage.is_empty()) {
+                return e;
+            }
+            let (primary, aux) = models.clone().finish();
+            let mut mu = model_usage.to_vec();
+            mu.sort_by(|a, b| a.model.cmp(&b.model));
+            e = e.with_partial_outcome(TurnOutcome {
+                usage,
+                model: primary,
+                launched_model: launched.clone(),
+                aux_models: aux,
+                model_usage: mu,
+                usage_reported: reported.any().then_some(reported),
+                ..TurnOutcome::default()
+            });
+            e
+        };
         loop {
             if exec.cancel.is_cancelled() {
                 conn.kill();
-                return Err(cancelled());
+                return Err(attach_exec_partial(
+                    cancelled(),
+                    last_usage,
+                    last_reported,
+                    &stream_models,
+                    &exec_model_usage,
+                    &launched,
+                ));
             }
             if exec.working_time(Instant::now(), started) >= self.limits.turn_timeout {
                 conn.kill();
-                return Err(
-                    ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()
-                );
+                return Err(attach_exec_partial(
+                    ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
+                    last_usage,
+                    last_reported,
+                    &stream_models,
+                    &exec_model_usage,
+                    &launched,
+                ));
             }
             let line = match conn.chan.lines.recv_timeout(POLL) {
                 Ok(l) => l,
@@ -1994,6 +2229,21 @@ impl CodexDriver {
             let item = v.get("item").unwrap_or(&Value::Null);
             let item_ty = str_at(item, "type").unwrap_or_default();
             let item_id = str_at(item, "id").unwrap_or_default().to_owned();
+            // Record model observations from every non-user event BEFORE filtering `kept`, so
+            // frames like `turn.started` establish the authoritative primary model.
+            if !item_ty.eq_ignore_ascii_case("user_message")
+                && !item_ty.eq_ignore_ascii_case("userMessage")
+            {
+                for ptr in ["/model", "/turn/model", "/thread/model", "/item/model"] {
+                    if let Some(m) = v
+                        .pointer(ptr)
+                        .and_then(Value::as_str)
+                        .and_then(|s| safe_token("model", s).ok())
+                    {
+                        stream_models.observe(Some(m));
+                    }
+                }
+            }
             match ty.as_str() {
                 "thread.started" => {
                     if let Some(id) = str_at(&v, "thread_id") {
@@ -2048,12 +2298,54 @@ impl CodexDriver {
                 },
                 _ => {}
             }
+            if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+                // Codex exec JSONL counts are inclusive just like app-server (`input_tokens`
+                // includes `cached_input_tokens`, `output_tokens` includes
+                // `reasoning_output_tokens`), so normalize with `TokenUsage::from_inclusive`.
+                let u_val = TokenUsage::from_inclusive(
+                    u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    u.get("cached_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    u.get("reasoning_output_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    0,
+                );
+                let u_rep = crate::driver::UsageReported::from_keys(
+                    u,
+                    "input_tokens",
+                    "output_tokens",
+                    Some("cached_input_tokens"),
+                    None,
+                );
+                if u_val.total() > 0 {
+                    last_usage = add_usage(last_usage, u_val);
+                    last_reported = last_reported.union(u_rep);
+                    let u_model = ["/usage/model", "/model", "/turn/model", "/item/model"]
+                        .iter()
+                        .find_map(|p| {
+                            v.pointer(p)
+                                .and_then(Value::as_str)
+                                .and_then(|s| safe_token("model", s).ok())
+                        });
+                    if let Some(m) = u_model {
+                        crate::driver::merge_model_usage(
+                            &mut exec_model_usage,
+                            m,
+                            u_val,
+                            u_rep.any().then_some(u_rep),
+                        );
+                    }
+                }
+            }
             // Keep only what the final parse needs (tool output is not buffered).
             let wanted = match ty.as_str() {
                 "item.completed" => item_ty == "agent_message",
                 t => matches!(
                     t,
-                    "thread.started" | "turn.completed" | "turn.failed" | "error"
+                    "thread.started" | "turn.started" | "turn.completed" | "turn.failed" | "error"
                 ),
             };
             if wanted {
@@ -2063,16 +2355,41 @@ impl CodexDriver {
         }
         let stderr = conn.finish(self.limits.exit_grace);
         match parse_codex_events(&kept) {
-            Ok(o) => {
+            Ok(mut o) => {
+                stream_models.merge(o.model.as_deref(), &o.aux_models);
+                let (primary, aux) = stream_models.finish();
+                o.model = primary;
+                o.aux_models = aux;
+                if o.model_usage.is_empty() && !exec_model_usage.is_empty() {
+                    exec_model_usage.sort_by(|a, b| a.model.cmp(&b.model));
+                    o.model_usage = exec_model_usage;
+                }
+                if o.launched_model.is_none() {
+                    o.launched_model = launched;
+                }
                 exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
                 Ok(o)
             }
             Err(e) if e.kind == ErrorKind::Unknown && !stderr.trim().is_empty() => {
-                let mut c = classify_text(&stderr);
+                let mut c = classify_stderr(&stderr);
                 c.outcome_uncertain = c.kind == ErrorKind::Unknown;
-                Err(c)
+                Err(attach_exec_partial(
+                    c,
+                    last_usage,
+                    last_reported,
+                    &stream_models,
+                    &exec_model_usage,
+                    &launched,
+                ))
             }
-            Err(e) => Err(e),
+            Err(e) => Err(attach_exec_partial(
+                e,
+                last_usage,
+                last_reported,
+                &stream_models,
+                &exec_model_usage,
+                &launched,
+            )),
         }
     }
 
@@ -2406,6 +2723,7 @@ mod shared_folder_tests {
             cwd: None,
             mcp_servers: Vec::new(),
             agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            sandbox_write_roots: Vec::new(),
         };
         (tmp, ctx)
     }
@@ -2437,6 +2755,91 @@ mod shared_folder_tests {
             p.get("sandbox").is_none() && p.get("config").is_none(),
             "{p}"
         );
+    }
+
+    /// `TAMMA_SANDBOX_WRITE_ROOTS`: every Codex thread gets the `workspace-write` sandbox with
+    /// the roots as its writable roots, whatever folder the account signs in from.
+    #[test]
+    fn write_roots_become_codex_writable_roots() {
+        let roots = vec![PathBuf::from("/bench/out"), PathBuf::from("/bench/cache")];
+        for home in [
+            AccountHome::System,
+            AccountHome::Custom("/home/dev/.codex-work".into()),
+            AccountHome::Isolated,
+        ] {
+            let shared = home != AccountHome::Isolated;
+            let (_tmp, mut ctx) = ctx(home.clone());
+            ctx.sandbox_write_roots = roots.clone();
+            let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
+            assert_eq!(p["sandbox"], "workspace-write", "{home:?}: {p}");
+            let config = &p["config"];
+            assert_eq!(
+                config["sandbox_workspace_write.writable_roots"],
+                json!(["/bench/out", "/bench/cache"]),
+                "{home:?}: {p}"
+            );
+            // The profile would ignore the writable roots: it is left out.
+            assert!(!uses_shared_folder_profile(&p), "{home:?}: {p}");
+            assert!(
+                !config
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .any(|k| k.starts_with("permissions.")),
+                "{p}"
+            );
+            assert_eq!(
+                config.get("sandbox_workspace_write.network_access"),
+                shared.then_some(&json!(true)),
+                "{home:?}: {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn exec_args_carry_write_roots_only_when_set() {
+        let req = TurnRequest::new("wf", "a", "gpt-5", "go");
+        let plain = CodexDriver::exec_args(&req, &[], &[], false).unwrap();
+        assert_eq!(
+            CodexDriver::exec_args(&req, &[], &[], true).unwrap(),
+            plain,
+            "unset: the shared folder changes nothing"
+        );
+        assert!(
+            !plain
+                .iter()
+                .any(|a| a.starts_with("--sandbox") || a.contains("writable_roots")),
+            "{plain:?}"
+        );
+        let roots = [PathBuf::from("/bench/out"), PathBuf::from("/bench/a b")];
+        let args = CodexDriver::exec_args(&req, &[], &roots, false).unwrap();
+        assert!(
+            !args.iter().any(|a| a.contains("network_access")),
+            "{args:?}"
+        );
+        // On the person's own Codex folder, the network an app-server thread keeps.
+        let shared = CodexDriver::exec_args(&req, &[], &roots, true).unwrap();
+        assert!(
+            shared
+                .iter()
+                .any(|a| a == "--config=sandbox_workspace_write.network_access=true"),
+            "{shared:?}"
+        );
+        let prompt = args.iter().position(|a| a == "--").unwrap();
+        let sandbox = args.iter().position(|a| a == "--sandbox=workspace-write");
+        let writable = args.iter().position(|a| {
+            a == r#"--config=sandbox_workspace_write.writable_roots=["/bench/out","/bench/a b"]"#
+        });
+        assert!(
+            sandbox.is_some_and(|i| i < prompt) && writable.is_some_and(|i| i < prompt),
+            "{args:?}"
+        );
+        // Everything else is as without them.
+        let rest: Vec<_> = args
+            .iter()
+            .filter(|a| !a.starts_with("--sandbox") && !a.contains("writable_roots"))
+            .collect();
+        assert_eq!(rest, plain.iter().collect::<Vec<_>>());
     }
 
     #[test]

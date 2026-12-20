@@ -111,4 +111,32 @@ fn a_panel_whose_reviewers_used_different_kinds_records_a_mixed_basis() {
         .collect();
     assert_eq!(bases, [json!("reported"), json!("resolved")], "{review}");
     assert_eq!(review["reviewer_independence_basis"], "mixed", "{review}");
+    // Panel routes record canonical role `reviewer` and keep panel slots in `slot`.
+    let routes = review["reviewer_routes"].as_array().unwrap();
+    assert_eq!(routes.len(), 2, "{review}");
+    assert_eq!(routes[0]["role"], "reviewer", "{review}");
+    assert_eq!(routes[0]["slot"], "reviewer-1", "{review}");
+    assert_eq!(routes[1]["role"], "reviewer", "{review}");
+    assert_eq!(routes[1]["slot"], "reviewer-2", "{review}");
+
+    // Review panel sub-thread status events also carry canonical `agent: "reviewer"` and `slot`.
+    let panel_statuses: Vec<_> = h
+        .events_of("SUBTHREAD.STATUS.CHANGED")
+        .into_iter()
+        .filter(|e| {
+            e["subThreadId"]
+                .as_str()
+                .is_some_and(|s| s.contains(":review:"))
+        })
+        .collect();
+    assert!(!panel_statuses.is_empty(), "expected review status events");
+    assert!(
+        panel_statuses.iter().all(|e| e["agent"] == "reviewer"),
+        "panel status events must record canonical reviewer role: {panel_statuses:#?}"
+    );
+    assert!(
+        panel_statuses.iter().any(|e| e["slot"] == "reviewer-1")
+            && panel_statuses.iter().any(|e| e["slot"] == "reviewer-2"),
+        "panel status events must preserve slot names separately: {panel_statuses:#?}"
+    );
 }

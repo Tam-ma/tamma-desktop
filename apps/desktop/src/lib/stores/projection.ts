@@ -6,21 +6,26 @@
  * unknown types are kept only in the raw DCB log (never misinterpreted).
  * Payloads are untrusted JSON: every field is type-checked before use.
  */
+import { isStatusAnswerRun } from "../workflows/status-answer-run";
 import { commandText } from "../lawh/test-command";
 import { DEFAULT_CONFIG, ROLES, TASK_KINDS, validateConfig, type StudioConfig } from "../config/studio";
 import { guidanceFor } from "../brain/tamma-ai";
 import { en, type MessageKey } from "../i18n/catalog.en";
 import { i18n } from "../i18n/i18n.svelte";
 import { formatStatusLabel } from "../workflows/completion";
-import { plainNotDoneSummary, plainNotDoneTitle } from "../workflows/not-done";
+import { plainNotDoneSummary, plainNotDoneTitle, readFailedChecks } from "../workflows/not-done";
 import { clarificationQuestions } from "../lawh/clarification";
 import { isOpaqueId } from "../lawh/document-view";
 import { escalationTitle, readEscalation } from "../lawh/escalation";
 import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
   type AccountStatus,
+  type AskQuestionItem,
   type ChatQuotaOffer,
+  type ProviderStatusEntry,
+  type ProviderStatusHint,
   type CompletionAskedItem,
+  type CompletionCannotCheckHereItem,
   type CompletionCheck,
   type CompletionNextAction,
   type CompletionNextStep,
@@ -30,6 +35,7 @@ import {
   type FailoverEntry,
   type FailoverReason,
   type LawhDecision,
+  type MessageAttachment,
   type OrcItem,
   type PeerMessageItem,
   type PeerMessageStatus,
@@ -114,6 +120,7 @@ export const PROJECTED_TYPES = [
   "SUBTHREAD.OUTPUT.APPENDED",
   "SUBTHREAD.STEER.SUBMITTED",
   "SUBTHREAD.STEER.REPLIED",
+  "THREAD.ROLE.UPDATED",
   "THREAD.MESSAGE.QUEUED",
   "THREAD.STEER.APPLIED",
   "THREAD.AGENT_MESSAGE.SENT",
@@ -125,6 +132,7 @@ export const PROJECTED_TYPES = [
   "PROVIDER.QUOTA.EXHAUSTED",
   "PROVIDER.FAILOVER.SWITCHED",
   "PROVIDER_FAILOVER.QUOTA.FELL_BACK",
+  "PROVIDER_FAILOVER.RESTRICTIONS.SKIPPED",
   "CONTEXT_HANDOFF.PREPARE.SUCCEEDED",
   "PROVIDER.QUOTA.RECOVERED",
   "PROVIDER.LIMIT.NOTICE",
@@ -142,6 +150,7 @@ export const PROJECTED_TYPES = [
   "PREVIEW.SERVER.STARTED",
   "SIMULATOR.DEVICE.BOOTED",
   "PROVIDER_RUN.FINISH.SUCCEEDED",
+  "PROVIDER_RUN.FINISH.FAILED",
   "REQUIREMENTS.RUN.STARTED",
   "REQUIREMENTS.RUN.STEPPED",
   "REQUIREMENTS.RUN.WAITING",
@@ -273,6 +282,27 @@ const oneOf = <T extends string>(v: unknown, allowed: readonly T[]): T | null =>
   typeof v === "string" && (allowed as readonly string[]).includes(v) ? (v as T) : null;
 
 /** The quota notice an out-of-usage chat reply carries (`ORC.MESSAGE.APPENDED.quota`). */
+/** A stopped turn's per-account list (`quota.accounts`), in ranking order; `[]` when none. */
+export function parseProviderStatus(v: unknown): ProviderStatusEntry[] {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return [];
+  const list = (v as Payload)["accounts"];
+  if (!Array.isArray(list)) return [];
+  return list.flatMap((x): ProviderStatusEntry[] => {
+    if (!x || typeof x !== "object" || Array.isArray(x)) return [];
+    const a = x as Payload;
+    const accountId = str(a, "account_id");
+    const state = str(a, "state");
+    if (!accountId || !state) return [];
+    return [{ accountId, provider: str(a, "provider") ?? "", name: str(a, "name") ?? accountId, state, code: str(a, "code"), resetsAt: num(a, "resets_at_ms") }];
+  });
+}
+
+/** What happens next for a run's note that lists accounts (`quota.hint`); `null` for a chat reply. */
+export function providerStatusHint(v: unknown): ProviderStatusHint | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  return oneOf((v as Payload)["hint"], ["stopped", "waiting_auto", "waiting_manual"] as const);
+}
+
 export function parseQuotaOffer(v: unknown): ChatQuotaOffer | null {
   if (!v || typeof v !== "object" || Array.isArray(v)) return null;
   const q = v as Payload;
@@ -315,10 +345,14 @@ export function providerHealthText(v: unknown): string | null {
   const resetsAt = num(h, "resetsAt");
   const event = str(h, "event");
   const action = (issue: "out" | "sign_in" | "unreachable" | "cannot_run"): string => {
+    // An account its own tool refused for billing says so, not just "can't run".
+    const code = str(h, "code");
     const what =
       issue === "out" && resetsAt !== null
         ? i18n.t("providerHealth.chat.outUntil", { account, time: formatResetTime(resetsAt) })
-        : i18n.t(`providerHealth.chat.${issue}`, { account });
+        : issue === "cannot_run" && (code === "billing_past_due" || code === "subscription_unusable")
+          ? i18n.t(`providerHealth.chat.${code}`, { account })
+          : i18n.t(`providerHealth.chat.${issue}`, { account });
     if (fallback) {
       const key = issue === "out" && resetsAt === null ? "providerHealth.chat.useUntilBack" : "providerHealth.chat.useMeanwhile";
       return i18n.t(key, { what, fallback });
@@ -343,6 +377,18 @@ export function providerHealthText(v: unknown): string | null {
       if (!to) return null;
       return i18n.t(str(h, "reason") === "preemptive" ? "providerHealth.chat.movedNearly" : "providerHealth.chat.movedErrors", { from: account, to });
     }
+    case "restrictions_skipped": {
+      const to = healthAccount(h["to"]);
+      if (!to) return null;
+      const fromModel = str(h, "fromModel");
+      const toModel = str(h, "toModel");
+      const role = str(h, "role");
+      const fromLabel = fromModel ? `${account} (${fromModel})` : account;
+      const toLabel = toModel ? `${to} (${toModel})` : to;
+      return role
+        ? i18n.t("providerHealth.chat.restrictionsSkippedRole", { from: fromLabel, to: toLabel, role })
+        : i18n.t("providerHealth.chat.restrictionsSkipped", { from: fromLabel, to: toLabel });
+    }
     default:
       return null;
   }
@@ -361,6 +407,7 @@ const FLOW_KIND_TITLES: Record<string, string> = {
   "adl.issue-to-pr": "Fix and merge",
   "adl.plan": "Research and plan",
   "adl.triage": "Triage an issue",
+  "adl.spec": "Write the spec",
   "adl.repo-hygiene": "Repository check",
   "tamma-ai.issue-to-pr": "issue-to-pr",
   "tamma-ai.bugfix-fast": "bugfix-fast",
@@ -409,20 +456,61 @@ export function plainStageTitle(title: string | null): string | null {
 }
 
 const WORKFLOW_STAGE_META: Record<string, { title: string; agent: string }> = {
-  brief: { title: "Work brief", agent: "planner" },
+  brief: { title: "Work brief", agent: "architect" },
   research: { title: "Research", agent: "researcher" },
-  ambiguity: { title: "Clarity check", agent: "analyst" },
-  plan: { title: "Plan", agent: "planner" },
+  ambiguity: { title: "Clarity check", agent: "product_owner" },
+  plan: { title: "Plan", agent: "architect" },
+  epic: { title: "Write the epic", agent: "product_owner" },
+  stories: { title: "Write the stories", agent: "product_owner" },
+  docs: { title: "Write the spec files", agent: "tamma" },
   ux_design: { title: "Design the interface", agent: "ux_designer" },
   test_spec: { title: "Plan tests", agent: "tester" },
-  implement: { title: "Implement", agent: "implementer" },
-  visual_verify: { title: "Check app screens", agent: "tester" },
+  implement: { title: "Implement", agent: "developer" },
+  visual_verify: { title: "Check app screens", agent: "tamma" },
   diff_review: { title: "Review changes", agent: "reviewer" },
   push: { title: "Push changes", agent: "forge" },
   pr: { title: "Open pull request", agent: "forge" },
   merge: { title: "Merge", agent: "forge" },
-  triage: { title: "Triage", agent: "triager" },
+  triage: { title: "Triage", agent: "product_owner" },
 };
+
+/**
+ * Maps older raw routing role names on sub-thread events to their canonical role (D15-1,
+ * mirrors `tamma_core::roles::legacy_roles`). `lead` stays as it is: the dock reads it as the
+ * run's lead agent (`isLeadSubThread`).
+ */
+function canonicalSubAgentRole(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  if (lower.startsWith("reviewer-")) return "reviewer";
+  switch (lower) {
+    case "orc":
+    case "chat":
+      return "orchestrator";
+    case "implementer":
+    case "repairer":
+    case "debugger":
+    case "coder":
+    case "senior_developer":
+      return "developer";
+    case "planner":
+      return "architect";
+    case "analyst":
+    case "triager":
+      return "product_owner";
+    case "tech-writer":
+    case "writer":
+      return "tech_writer";
+    case "ux-designer":
+      return "ux_designer";
+    case "security":
+      return "pentester";
+    case "qa":
+    case "qa-lead":
+      return "tester";
+    default:
+      return raw;
+  }
+}
 
 function workflowStageMeta(stageId: string): { title: string; agent: string } {
   const base = stageId.replace(/-r\d+$/, "");
@@ -444,16 +532,19 @@ function upsertWorkflowStageSubThread(
     projectId: string;
     stageId: string;
     status: SubThreadStatus;
+    agent?: string;
     failure?: { code: string; message: string; details: unknown };
   },
 ): void {
   const id = `${opts.workflowId}:${opts.stageId}`;
   const meta = workflowStageMeta(opts.stageId);
+  const resolvedAgent = opts.agent ? canonicalSubAgentRole(opts.agent) : meta.agent;
   const existing = state.subThreads.find((s) => s.id === id);
   if (existing) {
     existing.status = opts.status;
     existing.workflowId = opts.workflowId;
     existing.workflowStage = true;
+    if (opts.agent) existing.agent = resolvedAgent;
     if (!existing.title) existing.title = meta.title;
     if (opts.failure) existing.failure = opts.failure;
     else if (opts.status !== "error") delete existing.failure;
@@ -463,7 +554,7 @@ function upsertWorkflowStageSubThread(
   state.subThreads.push({
     id,
     projectId: opts.projectId,
-    agent: meta.agent,
+    agent: resolvedAgent,
     workflowId: opts.workflowId,
     workflowStage: true,
     title: meta.title,
@@ -643,13 +734,23 @@ export function codingStatusLines(status: { waiting_on?: unknown; coding?: unkno
  * The work run a coding (or debug) run works for follows it: its step while it works, waiting on
  * you while it asks you something, and nothing of it once the coding run ends.
  */
-function followCodingRun(state: DaemonState, type: string, p: Payload): void {
+function followCodingRun(state: DaemonState, ev: StoredEvent, p: Payload): void {
+  const type = ev.type;
   const workId = str(p, "workId");
   const run = workId ? state.workflowRuns[workId] : undefined;
-  if (!run || run.status !== "waiting") return;
+  if (!run) return;
+  // The child can start its first turn before the parent publishes WORKFLOW.RUN.WAITING.
+  // Neither step changes nor a debug hand-off move the coding attempt's start.
+  const kind = str(p, "kind") ?? "coding";
+  if ((type === "DEVRUN.RUN.STARTED" || type === "DEVRUN.RUN.RETRIED") && (kind === "coding" || kind === "debug")) {
+    const attempts = run.delegatedAttempts ??= {};
+    attempts[kind] = { runId: str(p, "runId"), startedAt: at(ev) };
+    if (kind === "coding") delete attempts.debug;
+  }
+  if (run.status !== "waiting") return;
   // Only a run that waits on its coding run follows it.
   if (!run.codingWait && !run.codingAsks && !run.codingStalled) return;
-  const current = { kind: str(p, "kind") ?? "coding", step: str(p, "stage") };
+  const current = { kind, step: str(p, "stage") };
   const root = !str(p, "parentRunId");
   switch (type) {
     case "DEVRUN.RUN.WAITING":
@@ -704,7 +805,8 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   const activeSubs = subs.filter((s) => s.status !== "done");
   proj.activeSubThreads = activeSubs.length;
 
-  const runs = Object.values(state.workflowRuns).filter((r) => r.projectId === projectId);
+  // A status check (`status-answer`) reads how the work stands; it is not work.
+  const runs = Object.values(state.workflowRuns).filter((r) => r.projectId === projectId && !isStatusAnswerRun(r));
   // A run that waits only on its own coding run is busy, not waiting on you (its stage's
   // sub-thread says "running" for the same reason).
   const coding = (r: WorkflowRunState): boolean => r.status === "waiting" && (r.codingWait !== undefined || r.heldForOrchestrator === true);
@@ -712,7 +814,7 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   const runningRun = runs.find((r) => r.status === "running" || coding(r));
   const waitingSub = activeSubs.some((s) => s.status === "waiting");
 
-  if (waitingRun || proj.pendingDecisions > 0 || waitingSub) {
+  if (proj.pendingQuestion || waitingRun || proj.pendingDecisions > 0 || waitingSub) {
     proj.status = "waiting_decision";
   } else if (runningRun || activeSubs.some((s) => s.status === "running")) {
     proj.status = "running";
@@ -731,6 +833,16 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   } else if (!activeRun && runs.length > 0 && activeSubs.length === 0) {
     proj.currentTask = "";
   }
+}
+
+/** A card and a chat question can outlast each other. Recheck the project when its card count changes. */
+export function syncProjectDecisions(state: DaemonState, projectId: string): void {
+  const project = state.projects.find((p) => p.id === projectId);
+  if (!project) return;
+  const count = state.decisions.filter((d) => d.projectId === projectId && d.status === "pending").length;
+  if (project.pendingDecisions === count) return;
+  project.pendingDecisions = count;
+  syncProjectWorkflowStatus(state, projectId);
 }
 
 const RUN_ORIGINS: readonly RunOrigin[] = ["schedule", "project_added", "project_opened", "agent", "orchestrator", "direct"];
@@ -789,9 +901,10 @@ function ensureWorkflowRun(
 
 export function plainDecisionSummary(
   summary: string,
-  context?: { documentBody?: Record<string, unknown> | null } | null,
+  context?: { documentBody?: Record<string, unknown> | null; notDoneChecks?: readonly string[] } | null,
 ): string {
-  const rewritten = plainNotDoneSummary(summary).replace(/^Review the review and decide/i, "Check the reviewer's verdict and decide");
+  const text = context?.notDoneChecks ? plainNotDoneSummary(summary, context.notDoneChecks) : summary;
+  const rewritten = text.replace(/^Review the review and decide/i, "Check the reviewer's verdict and decide");
   const verdict =
     typeof context?.documentBody?.["verdict"] === "string"
       ? context.documentBody["verdict"].trim().toLowerCase()
@@ -861,12 +974,16 @@ function formatDocumentAcceptanceTitle(subject: string, version: number): string
  */
 export function plainDecisionTitle(
   title: string,
-  context?: { documentType?: string | null; documentBody?: Record<string, unknown> | null } | null,
+  context?: {
+    documentType?: string | null;
+    documentBody?: Record<string, unknown> | null;
+    notDone?: boolean;
+    notDoneChecks?: readonly string[];
+  } | null,
 ): string {
   const trimmed = title.trim();
   if (!trimmed) return title;
-  const notDone = plainNotDoneTitle(trimmed);
-  if (notDone !== trimmed) return notDone;
+  if (context?.notDoneChecks || context?.notDone) return plainNotDoneTitle(trimmed, context.notDoneChecks);
   const escalation = escalationTitle(trimmed);
   if (escalation !== trimmed) return escalation;
 
@@ -974,6 +1091,99 @@ export function pushThread(state: DaemonState, projectId: string, item: OrcItem)
   const i = thread.findIndex((x) => x.id === item.id);
   if (i >= 0) thread[i] = item;
   else placeNewRow(thread, item);
+}
+
+function parseAskOptions(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim().slice(0, 256);
+    if (!trimmed || out.includes(trimmed)) continue;
+    out.push(trimmed);
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+function parseAskQuestions(raw: unknown): AskQuestionItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AskQuestionItem[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const q = item as Payload;
+    const text = typeof q["text"] === "string" ? q["text"].trim().slice(0, 2000) : "";
+    if (!text) continue;
+    const rawId = typeof q["id"] === "string" ? q["id"].trim().slice(0, 64) : "";
+    let id = rawId && !seen.has(rawId) ? rawId : "";
+    if (!id) {
+      let n = out.length + 1;
+      while (seen.has(`q${n}`)) n++;
+      id = `q${n}`;
+    }
+    seen.add(id);
+    out.push({ id, text, options: parseAskOptions(q["options"]) });
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+/**
+ * Pairs a user's reply with the latest open unanswered `asks: true` question card in the
+ * project thread so both the question and the answer display on that same card.
+ */
+export function attachOpenAskAnswer(
+  state: DaemonState,
+  projectId: string,
+  messageId: string,
+  text: string,
+  answeredAt: number,
+  knownAskId?: string | null,
+): string | null {
+  const thread = state.threads[projectId];
+  if (!thread) return null;
+  if (knownAskId) {
+    const idx = thread.findIndex(
+      (row) => row.kind === "message" && row.role === "orc" && row.asks && row.id === knownAskId,
+    );
+    if (idx >= 0) {
+      const ask = thread[idx];
+      if (ask && ask.kind === "message") {
+        thread[idx] = { ...ask, answeredText: text, answeredAt };
+        return ask.id;
+      }
+    }
+  }
+  for (let i = thread.length - 1; i >= 0; i--) {
+    const row = thread[i];
+    if (!row || row.id === messageId) continue;
+    if (row.kind !== "message") continue;
+    if (row.role === "orc" && row.asks) {
+      if (row.answeredText) return null;
+      thread[i] = { ...row, answeredText: text, answeredAt };
+      return row.id;
+    }
+    // Skip non-ask orchestrator messages (e.g. a trailing note after `chat.ask`) so the user's
+    // reply still attaches to the open question card; stop once we reach an earlier user turn.
+    if (row.role === "user") return null;
+  }
+  return null;
+}
+
+/** Rolls back an optimistic answer attachment when sending fails. */
+export function detachOpenAskAnswer(state: DaemonState, projectId: string, askId: string): void {
+  const thread = state.threads[projectId];
+  if (!thread) return;
+  const idx = thread.findIndex(
+    (row) => row.kind === "message" && row.role === "orc" && row.asks && row.id === askId,
+  );
+  if (idx >= 0) {
+    const ask = thread[idx];
+    if (ask && ask.kind === "message") {
+      thread[idx] = { ...ask, answeredText: null, answeredAt: null };
+    }
+  }
 }
 
 /**
@@ -1367,39 +1577,104 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // Debug and coding runs: events carry ids, stages and counts only; the run is read from tammad.
       const projectId = str(p, "projectId") ?? tag(ev, "projectId");
       if (projectId) effects.push({ type: "devruns.refresh", projectId });
-      followCodingRun(state, ev.type, p);
+      followCodingRun(state, ev, p);
       return;
     }
     case "ORC.MESSAGE.SUBMITTED":
     case "ORC.MESSAGE.APPENDED": {
-      const projectId = str(p, "projectId");
+      const projectId = p["projectId"];
+      if (typeof projectId !== "string") return;
       const orc = ev.type === "ORC.MESSAGE.APPENDED";
       const id = (!orc && str(p, "commandId")) || ev.event_id;
+      const timestamp = at(ev);
+      const submittedText = str(p, "text");
+      // Mirror open_questions in crates/tamma-cli/src/chat.rs. Each project keeps its
+      // latest chat.ask until a later submission, even when either event omits text.
+      if (ev.type === "ORC.MESSAGE.SUBMITTED") {
+        const project = state.projects.find((proj) => proj.id === projectId);
+        if (project?.pendingQuestion) {
+          delete project.pendingQuestion;
+          syncProjectWorkflowStatus(state, projectId);
+        }
+      } else if (p["asks"] === true) {
+        ensureProject(state, projectId).pendingQuestion = { id, text: submittedText ?? "", at: timestamp };
+        syncProjectWorkflowStatus(state, projectId);
+      }
       // A message to a thread gathering requirements may omit its text in events; when present
       // render the typed text, otherwise preserve any local echo for the same commandId before
       // falling back to the placeholder.
       const answered = ev.type === "ORC.MESSAGE.SUBMITTED" && str(p, "requirementsRunId") !== null;
-      const submittedText = str(p, "text");
-      const existing = projectId ? state.threads[projectId]?.find((row) => row.id === id) : undefined;
+      const existing = state.threads[projectId]?.find((row) => row.id === id);
       const existingText = existing?.kind === "message" && existing.text.trim() ? existing.text : null;
+      const existingAttachments = existing?.kind === "message" ? existing.attachments : undefined;
+      const parsedAttachments: MessageAttachment[] | undefined = !orc && Array.isArray(p["attachments"])
+        ? p["attachments"].flatMap((raw, idx): MessageAttachment[] => {
+            if (!raw || typeof raw !== "object") return [];
+            const r = raw as Payload;
+            const name = str(r, "name");
+            if (!name) return [];
+            const attId = str(r, "id") ?? `${id}-att-${idx + 1}`;
+            const sizeBytes = typeof r["sizeBytes"] === "number" && Number.isFinite(r["sizeBytes"]) ? Math.max(0, r["sizeBytes"]) : 0;
+            const lineCount = typeof r["lineCount"] === "number" && Number.isFinite(r["lineCount"]) ? Math.max(0, r["lineCount"]) : 0;
+            const preview = str(r, "preview");
+            const localMatch = existingAttachments?.[idx]?.name === name ? existingAttachments[idx] : existingAttachments?.find((a) => a.name === name);
+            return [{
+              id: attId,
+              name,
+              sizeBytes,
+              lineCount,
+              ...(preview !== null ? { preview } : {}),
+              ...(localMatch?.content ? { content: localMatch.content } : {}),
+            }];
+          })
+        : undefined;
+      const attachments = parsedAttachments && parsedAttachments.length > 0 ? parsedAttachments : (!orc ? existingAttachments : undefined);
+      const hasAttachments = Boolean(attachments && attachments.length > 0);
       const text = submittedText?.trim()
         ? submittedText
         : answered
           ? (existingText ?? i18n.t("requirements.thread.sentAnswer"))
-          : null;
-      if (projectId && answered) effects.push({ type: "requirements.refresh", projectId });
-      if (!projectId || !text) return;
+          : hasAttachments
+            ? ""
+            : null;
+      if (answered) effects.push({ type: "requirements.refresh", projectId });
+      if (text === null && !hasAttachments) return;
       // A provider notice from the Orchestrator reads in the person's language.
       const health = orc ? providerHealthText(p["providerHealth"]) : null;
+      const asks = orc && p["asks"] === true;
+      const askOptions = asks ? parseAskOptions(p["options"]) : [];
+      const askQuestions = asks ? parseAskQuestions(p["questions"]) : [];
+      const existingMsg = existing?.kind === "message" ? existing : null;
+      const replyToAskId = !orc
+        ? attachOpenAskAnswer(state, projectId, id, text ?? "", timestamp, existingMsg?.replyToAskId)
+        : null;
+      // A Tamma AI run paused on a question: the thread answers it under this note.
+      const brainRunId = orc && str(p, "kind") === "tamma_ai.waiting" ? str(p, "runId") : null;
       pushThread(state, projectId, {
         kind: "message",
         id,
         failure: str(p, "failure"),
         ...(orc && p["quota"] ? { quota: parseQuotaOffer(p["quota"]) } : {}),
+        ...(orc && parseProviderStatus(p["quota"]).length > 0 ? { accounts: parseProviderStatus(p["quota"]) } : {}),
+        ...(orc && providerStatusHint(p["quota"]) ? { accountsHint: providerStatusHint(p["quota"]) } : {}),
+        ...(asks
+          ? {
+              asks: true,
+              ...(askOptions.length ? { askOptions } : {}),
+              ...(askQuestions.length ? { askQuestions } : {}),
+              ...(existingMsg?.answeredText
+                ? { answeredText: existingMsg.answeredText, answeredAt: existingMsg.answeredAt ?? null }
+                : {}),
+            }
+          : {}),
+        ...(replyToAskId ? { replyToAskId } : {}),
+        ...(brainRunId ? { brainRunId } : {}),
         role: orc ? "orc" : "user",
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),
-        text: health ?? text,
-        at: at(ev),
+        ...(orc && p["kind"] === "run.fixing" && !health ? { repairNotice: true } : {}),
+        text: health ?? text ?? "",
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
+        at: timestamp,
         streaming: false,
       });
       return;
@@ -1498,12 +1773,14 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const stageTitle = plainStageTitle(str(p, "title"));
       const parentThreadId = str(p, "parentThreadId") ?? str(p, "parent_thread_id");
       const isLead = bool(p, "isLead") ?? bool(p, "is_lead");
+      const nextAgent = str(p, "executor") ?? str(p, "agent");
       if (existing) {
         // Older daemons say "waiting" for a stage whose run is busy on its own coding run:
         // nothing is asked of you, so it stays working. A status that says what it waits on
         // (`waitingOn`, e.g. a tool approval of that coding run) is taken as given.
         const said = str(p, "waitingOn") !== null;
         if (status) existing.status = status === "waiting" && !said && busyCodingStage(state, id, str(p, "workflowId") ?? existing.workflowId ?? null) ? "running" : status;
+        if (nextAgent) existing.agent = canonicalSubAgentRole(nextAgent);
         const workflowId = str(p, "workflowId");
         if (workflowId) existing.workflowId = workflowId;
         if (parentThreadId) existing.parentThreadId = parentThreadId;
@@ -1521,7 +1798,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       state.subThreads.push({
         id,
         projectId,
-        agent: str(p, "agent") ?? "agent",
+        agent: canonicalSubAgentRole(nextAgent ?? "agent"),
         ...(failure ? { failure } : {}),
         ...(str(p,"workflowId") ? {workflowId: String(p["workflowId"])} : {}),
         ...(parentThreadId ? { parentThreadId } : {}),
@@ -1531,6 +1808,14 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         status: status === "waiting" && str(p, "waitingOn") === null && busyCodingStage(state, id, str(p, "workflowId")) ? "running" : status ?? "running",
         lines: [],
       });
+      return;
+    }
+    case "THREAD.ROLE.UPDATED": {
+      const id = str(p, "threadId") ?? str(p, "subThreadId");
+      const nextRole = str(p, "role") ?? str(p, "agent");
+      if (!id || !nextRole) return;
+      const existing = state.subThreads.find((s) => s.id === id);
+      if (existing) existing.agent = canonicalSubAgentRole(nextRole);
       return;
     }
     case "SUBTHREAD.OUTPUT.APPENDED":
@@ -1679,7 +1964,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!from || !to) return;
       setStatus(state, from, "standby");
       setStatus(state, to, "active");
-      failover(state, ev, from, to, oneOf(p["kind"] ?? p["reason"], ["preemptive", "exhausted", "recovered", "manual", "error"] as const) ?? "manual", str(p, "task") ?? "");
+      failover(state, ev, from, to, oneOf(p["kind"] ?? p["reason"], ["preemptive", "exhausted", "recovered", "manual", "error", "restrictions_unenforced"] as const) ?? "manual", str(p, "task") ?? "");
       syncQuotaPill(state);
       return;
     }
@@ -1697,6 +1982,13 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const reason: FailoverReason = p["mode"] === "accepted" ? "manual" : out ? "exhausted" : "preemptive";
       failover(state, ev, from, to, reason, str(p, "task") ?? "", true);
       syncQuotaPill(state);
+      return;
+    }
+    case "PROVIDER_FAILOVER.RESTRICTIONS.SKIPPED": {
+      const from = str(p, "fromAccountId");
+      const to = str(p, "toAccountId");
+      if (!from || !to || from === to) return;
+      failover(state, ev, from, to, "restrictions_unenforced", str(p, "role") ?? "", true);
       return;
     }
     case "CONTEXT_HANDOFF.PREPARE.SUCCEEDED": {
@@ -1768,12 +2060,24 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           : (existing?.documentBody ?? null);
       const workflowId = str(p, "workflowId") ?? tag(ev, "workflowId") ?? existing?.workflowId;
       const stepTitles = stringMap(p["stepTitles"]) ?? existing?.stepTitles;
-      const normalizedTitle = plainDecisionTitle(title, { documentType: docType, documentBody: docBody });
+      const checks = notDone && subject ? { notDoneChecks: readFailedChecks(subject) } : {};
+      const display = { documentType: docType, documentBody: docBody, ...checks };
+      const normalizedTitle = plainDecisionTitle(title, display);
+      const command = existing?.command ?? (subject ? str(subject, "command") : null) ?? undefined;
+      const rawTruncated = subject ? num(subject, "command_truncated") : null;
+      const commandTruncated = existing?.command
+        ? existing.commandTruncated
+        : rawTruncated && rawTruncated > 0
+          ? rawTruncated
+          : undefined;
       const d: LawhDecision = {
         id,
         projectId,
         title: normalizedTitle,
-        summary: plainDecisionSummary(str(p, "summary") ?? "", { documentBody: docBody }),
+        summary: plainDecisionSummary(str(p, "summary") ?? "", display),
+        ...checks,
+        ...(command ? { command } : {}),
+        ...(commandTruncated ? { commandTruncated } : {}),
         url: str(p, "url") ?? "",
         status: existing?.status ?? "pending",
         at: at(ev),
@@ -1830,9 +2134,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       };
       if (existing) Object.assign(existing, d);
       else state.decisions.push(d);
-      const proj = ensureProject(state, projectId);
-      proj.pendingDecisions = state.decisions.filter((x) => x.projectId === projectId && x.status === "pending").length;
       pushThread(state, projectId, { kind: "decision", id: `dc-${id}`, decisionId: id, title: normalizedTitle, severity: d.severity, at: d.at });
+      syncProjectDecisions(state, projectId);
       if (d.status === "pending") effects.push({ type: "attention", tab: "lawh" });
       return;
     }
@@ -1842,8 +2145,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!d || !optionId || !d.options.some((o) => o.id === optionId)) return;
       d.lockedOption = optionId;
       d.status = "decided";
-      const proj = state.projects.find((x) => x.id === d.projectId);
-      if (proj) proj.pendingDecisions = state.decisions.filter((x) => x.projectId === proj.id && x.status === "pending").length;
+      syncProjectDecisions(state, d.projectId);
       return;
     }
     case "TASK.GATE.CANCELLED": {
@@ -1851,8 +2153,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!d) return;
       d.lawhStatus = "withdrawn";
       d.status = "decided";
-      const proj = state.projects.find((x) => x.id === d.projectId);
-      if (proj) proj.pendingDecisions = state.decisions.filter((x) => x.projectId === proj.id && x.status === "pending").length;
+      syncProjectDecisions(state, d.projectId);
       return;
     }
     case "READING_ROOM.DECISION.REVISED": {
@@ -1870,6 +2171,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             d.status = "pending";
             d.lockedOption = null;
           }
+          syncProjectDecisions(state, d.projectId);
         }
       }
       effects.push({ type: "lawh.refresh" });
@@ -1914,6 +2216,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         d.lockedOption = optionId;
         d.status = "decided";
         d.lawhStatus = "answered";
+        syncProjectDecisions(state, d.projectId);
       }
       return;
     }
@@ -1985,39 +2288,190 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       effects.push({ type: "attention", tab: "simulator" });
       return;
     }
-    case "PROVIDER_RUN.FINISH.SUCCEEDED": {
-      // Live Usage history: one row per completed provider turn.
+    case "PROVIDER_RUN.FINISH.SUCCEEDED":
+    case "PROVIDER_RUN.FINISH.FAILED": {
+      // Live Usage history: per-model harness records when split (plus any unattributed residual
+      // so Desktop always matches the authoritative turn tokens & cost), else one turn row.
+      const isSuccess = ev.type === "PROVIDER_RUN.FINISH.SUCCEEDED";
       const usage = p["usage"] && typeof p["usage"] === "object" ? (p["usage"] as Payload) : null;
       const account = str(p, "accountId");
       if (!usage || !account) return;
-      // The model a usage row is priced and grouped by: the model the tool reported, else the
-      // one Tamma asked it for (`resolvedModel`), else the requested one. Events from before
-      // `modelSource` carried the priced model as `actualModel` whatever its kind.
-      const model = str(p, "actualModel") ?? str(p, "resolvedModel") ?? str(p, "model") ?? "Default model";
-      // The model that ran: only what the tool reported, never the requested or resolved
-      // model. An event without `modelSource` predates that rule, so the model that ran is
-      // unknown however its `actualModel` reads.
-      const actualModel = str(p, "modelSource") === "reported" ? str(p, "actualModel") : undefined;
-      const cached = num(usage, "cached_input_tokens") ?? 0;
-      const cacheWrite = num(usage, "cache_write_input_tokens") ?? 0;
-      state.usage.push({
-        id: ev.event_id || ev.seq,
-        at: at(ev),
-        provider: account.split(/[:/]/)[0] || account,
-        account,
-        environment: "local",
-        model,
-        // TokenUsage counts cached input separately from input_tokens; reasoning is output.
-        input: num(usage, "input_tokens") ?? 0,
-        output: (num(usage, "output_tokens") ?? 0) + (num(usage, "reasoning_tokens") ?? 0),
-        cacheRead: cached,
-        cacheWrite,
-        speed: "standard",
-        session: str(p, "workflowId") ?? ev.correlation_id,
-        reportedUsd: num(usage, "cost_usd"),
-      });
+      // Only a provider-reported model names the actual model; legacy `selected`, `catalog`,
+      // `account_default`, `unresolved`, or absent `modelSource` all normalize to `"unknown"`
+      // to match daemon totals and CLI timing.
+      const modelSource = str(p, "modelSource");
+      const actualModel = modelSource === "reported" ? str(p, "actualModel") : undefined;
+      const model = modelSource === "reported" ? (actualModel ?? "unknown") : "unknown";
+      const baseId = ev.event_id || ev.seq;
+      const provider = account.split(/[:/]/)[0] || account;
+      const session = str(p, "workflowId") ?? ev.correlation_id;
+      const costNotes = Array.isArray(p["costNotes"]) ? (p["costNotes"] as unknown[]) : [];
+      const turnIncomplete = costNotes.some((n) => n === "incomplete_pricing" || n === "price_unknown");
+      const rawCostSource = str(p, "costSource");
+      const turnCostSource =
+        rawCostSource === "provider_reported" || rawCostSource === "model_priced" || rawCostSource === "unpriced"
+          ? rawCostSource
+          : undefined;
+      const turnCostMicros = num(p, "costMicros");
+      const turnCostUsdStr = str(p, "costUsd");
+      const parsedTurnCostUsd =
+        turnCostMicros !== null
+          ? turnCostMicros / 1e6
+          : turnCostUsdStr !== null && Number.isFinite(Number(turnCostUsdStr))
+            ? Number(turnCostUsdStr)
+            : undefined;
+      const topInput = num(usage, "input_tokens") ?? 0;
+      const topOutput = (num(usage, "output_tokens") ?? 0) + (num(usage, "reasoning_tokens") ?? 0);
+      const topCacheRead = num(usage, "cached_input_tokens") ?? 0;
+      const topCacheWrite = num(usage, "cache_write_input_tokens") ?? 0;
+      const rawSplits = Array.isArray(p["modelUsage"]) ? (p["modelUsage"] as unknown[]) : [];
+      const validSplits = rawSplits.filter(
+        (entry): entry is Payload => typeof entry === "object" && entry !== null && typeof (entry as Payload)["model"] === "string",
+      );
+      let turnSplitMismatch = costNotes.includes("split_mismatch");
+      if (validSplits.length > 0 && turnCostSource === "provider_reported" && parsedTurnCostUsd !== undefined && !turnSplitMismatch) {
+        let anyEntryCost = false;
+        let anyEntryUnpriced = false;
+        let entryCostSum = 0;
+        for (const entry of validSplits) {
+          const entryMicros = num(entry, "cost_micros");
+          const entryCostStr = str(entry, "cost_usd");
+          const entryUsd =
+            entryMicros !== null
+              ? entryMicros / 1e6
+              : entryCostStr !== null && Number.isFinite(Number(entryCostStr))
+                ? Number(entryCostStr)
+                : null;
+          if (entryUsd !== null) {
+            anyEntryCost = true;
+            entryCostSum += entryUsd;
+          } else {
+            anyEntryUnpriced = true;
+          }
+        }
+        if (anyEntryCost && (Math.abs(entryCostSum - parsedTurnCostUsd) > 1e-6 || anyEntryUnpriced)) {
+          turnSplitMismatch = true;
+        }
+      }
+      const turnMeta =
+        turnCostSource !== undefined || parsedTurnCostUsd !== undefined
+          ? {
+              turnCostUsd: parsedTurnCostUsd ?? null,
+              ...(turnCostSource !== undefined ? { turnCostSource } : {}),
+              ...(turnIncomplete ? { turnIncompletePricing: true } : {}),
+              ...(turnSplitMismatch ? { turnSplitMismatch: true } : {}),
+            }
+          : {};
+      if (validSplits.length > 0) {
+        let splitInput = 0;
+        let splitOutput = 0;
+        let splitCacheRead = 0;
+        let splitCacheWrite = 0;
+        for (let idx = 0; idx < validSplits.length; idx++) {
+          const entry = validSplits[idx]!;
+          const entryModel = str(entry, "model") ?? "unknown";
+          const entryUsage = entry["usage"] && typeof entry["usage"] === "object" ? (entry["usage"] as Payload) : {};
+          const eIn = num(entryUsage, "input_tokens") ?? 0;
+          const eOut = (num(entryUsage, "output_tokens") ?? 0) + (num(entryUsage, "reasoning_tokens") ?? 0);
+          const eCr = num(entryUsage, "cached_input_tokens") ?? 0;
+          const eCw = num(entryUsage, "cache_write_input_tokens") ?? 0;
+          splitInput += eIn;
+          splitOutput += eOut;
+          splitCacheRead += eCr;
+          splitCacheWrite += eCw;
+          const entryMicros = num(entry, "cost_micros");
+          const entryCostStr = str(entry, "cost_usd");
+          const entryUsd =
+            entryMicros !== null
+              ? entryMicros / 1e6
+              : entryCostStr !== null && Number.isFinite(Number(entryCostStr))
+                ? Number(entryCostStr)
+                : null;
+          const rawEntrySource = str(entry, "cost_source");
+          const entrySource =
+            rawEntrySource === "provider_reported" || rawEntrySource === "model_priced" || rawEntrySource === "unpriced"
+              ? rawEntrySource
+              : entryUsd !== null
+                ? "model_priced"
+                : "unpriced";
+          state.usage.push({
+            id: `${baseId}:${idx}`,
+            turnId: baseId,
+            at: at(ev),
+            provider,
+            account,
+            environment: "local",
+            model: entryModel,
+            input: eIn,
+            output: eOut,
+            cacheRead: eCr,
+            cacheWrite: eCw,
+            speed: "standard",
+            session,
+            storedCostUsd: entryUsd,
+            costSource: entrySource,
+            ...(entrySource === "unpriced" ? { incompletePricing: true } : {}),
+            ...turnMeta,
+          });
+        }
+        // Keep any unattributed token residual as its own `"unknown"` entry (never synthesize
+        // per-model cost shares — Desktop totals use the single authoritative `turnCostUsd`).
+        const remInput = Math.max(0, topInput - splitInput);
+        const remOutput = Math.max(0, topOutput - splitOutput);
+        const remCacheRead = Math.max(0, topCacheRead - splitCacheRead);
+        const remCacheWrite = Math.max(0, topCacheWrite - splitCacheWrite);
+        const hasTokenRem = remInput + remOutput + remCacheRead + remCacheWrite > 0;
+        if (hasTokenRem) {
+          state.usage.push({
+            id: `${baseId}:unattributed`,
+            turnId: baseId,
+            at: at(ev),
+            provider,
+            account,
+            environment: "local",
+            model: "unknown",
+            input: remInput,
+            output: remOutput,
+            cacheRead: remCacheRead,
+            cacheWrite: remCacheWrite,
+            speed: "standard",
+            session,
+            storedCostUsd: null,
+            costSource: "unpriced",
+            incompletePricing: true,
+            ...turnMeta,
+          });
+        }
+      } else {
+        const reportedUsd = num(usage, "cost_usd");
+        state.usage.push({
+          id: baseId,
+          turnId: baseId,
+          at: at(ev),
+          provider,
+          account,
+          environment: "local",
+          model,
+          // TokenUsage counts cached input separately from input_tokens; reasoning is output.
+          input: topInput,
+          output: topOutput,
+          cacheRead: topCacheRead,
+          cacheWrite: topCacheWrite,
+          speed: "standard",
+          session,
+          reportedUsd,
+          ...(turnCostSource !== undefined || parsedTurnCostUsd !== undefined
+            ? {
+                storedCostUsd: parsedTurnCostUsd ?? null,
+                ...(turnCostSource !== undefined ? { costSource: turnCostSource } : {}),
+              }
+            : {}),
+          ...(turnIncomplete ? { incompletePricing: true } : {}),
+          ...turnMeta,
+        });
+      }
       if (state.usage.length > MAX_USAGE_RECORDS) state.usage.splice(0, state.usage.length - MAX_USAGE_RECORDS);
-      if (account !== "TypeSafe/Jev" && ev.correlation_id) {
+      if (isSuccess && account !== "TypeSafe/Jev" && ev.correlation_id) {
         const match = [...state.decisionEvaluations]
           .reverse()
           .find((d) => d.correlationId === ev.correlation_id && d.pointId === "P3");
@@ -2061,6 +2515,16 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // Asking you or stalled, it is still followed: its next step says it works again.
       const coding = p["coding"] && typeof p["coding"] === "object" ? (p["coding"] as Payload) : null;
       const codingRun = { kind: (coding && str(coding, "kind")) ?? "coding", step: coding ? str(coding, "step") : null };
+      // A capped replay can start at the wait. Its bookmark identifies the root
+      // run, but the provider may have started work before this event was written.
+      if (p["gate"] === "devrun" || p["waiting_on"] === "coding") {
+        const attempts = run.delegatedAttempts ??= {};
+        const runId = str(p, "bookmark_id");
+        if (runId && attempts.coding?.runId !== runId) {
+          if (attempts.coding) delete attempts.debug;
+          attempts.coding = { runId };
+        }
+      }
       clearCodingRun(run);
       if (!isEscalated && p["held_for"] === "orchestrator") {
         // A question held for the Orchestrator is not yours yet: the run works on.
@@ -2152,9 +2616,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           stageId,
           status: "done",
         });
-        // A settle proposal can precede the final acceptance gate. Read the history again
-        // when the review stage actually advances.
-        const reviewKind = stageId === "plan" ? "plan" : stageId === "diff_review" ? "diff" : null;
+        // Review stages commit settlements. Implementation also writes replies to the
+        // previous diff review before the next review starts.
+        const reviewKind = stageId === "plan" ? "plan" : stageId === "diff_review" || stageId === "implement" ? "diff" : null;
         if (reviewKind) {
           const row = state.threads[run.projectId]?.find((item) =>
             item.kind === "review" && item.workflowId === run.workflowId && item.reviewKind === reviewKind,
@@ -2269,10 +2733,12 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const blocksCompletion = bool(p, "blocks_completion") ?? (!passed && !skipped);
       const summary = str(p, "summary");
       const skipReason = str(p, "skip_reason");
+      const executor = str(p, "executor") ?? "tamma";
       upsertWorkflowStageSubThread(state, {
         workflowId,
         projectId,
         stageId,
+        agent: executor,
         status: blocksCompletion && !skipped ? "error" : "done",
         ...(blocksCompletion && !skipped
           ? {
@@ -2328,6 +2794,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const workflowId = str(p, "workflow_id");
       const verdict = oneOf<CompletionVerdict>(p["verdict"], [
         "all_done",
+        "done_with_outside_checks",
         "not_finished",
         "ready_to_merge",
       ] as const);
@@ -2352,14 +2819,47 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             const text = str(a, "text");
             const done = bool(a, "done");
             if (!text || done === null) return [];
+            const cannotCheckHere = bool(a, "cannot_check_here") === true;
+            const reason = str(a, "reason")?.trim() ?? "";
+            const dependency = str(a, "dependency")?.trim() ?? "";
+            const limitation = str(a, "limitation")?.trim() ?? "";
+            if (!done && cannotCheckHere && reason.length > 0) {
+              return [{
+                text,
+                done,
+                cannotCheckHere: true,
+                ...(dependency ? { dependency } : {}),
+                ...(limitation ? { limitation } : {}),
+                reason,
+              }];
+            }
             return [{ text, done }];
+          })
+        : [];
+      const cannotCheckHere: CompletionCannotCheckHereItem[] = Array.isArray(p["cannot_check_here"])
+        ? (p["cannot_check_here"] as unknown[]).flatMap((raw): CompletionCannotCheckHereItem[] => {
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+            const c = raw as Payload;
+            const text = str(c, "text")?.trim() ?? "";
+            const reason = str(c, "reason")?.trim() ?? "";
+            const dependency = str(c, "dependency")?.trim() ?? "";
+            const limitation = str(c, "limitation")?.trim() ?? "";
+            if (!text || !reason) return [];
+            return [{
+              text,
+              ...(dependency ? { dependency } : {}),
+              ...(limitation ? { limitation } : {}),
+              reason,
+            }];
           })
         : [];
       const missingItems: string[] = Array.isArray(p["missing_items"])
         ? (p["missing_items"] as unknown[])
             .filter((raw): raw is string => typeof raw === "string" && raw.trim().length > 0)
             .map((s) => s.trim())
-        : askedItems.filter((item) => !item.done).map((item) => item.text);
+        : askedItems
+            .filter((item) => !item.done && !(item.cannotCheckHere === true && Boolean(item.reason?.trim())))
+            .map((item) => item.text);
       const summary = typeof p["summary"] === "string" ? p["summary"].trim() : "";
       let nextStep: CompletionNextStep | null = null;
       if (p["next_step"] && typeof p["next_step"] === "object" && !Array.isArray(p["next_step"])) {
@@ -2412,6 +2912,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         checks,
         askedItems,
         missingItems,
+        ...(cannotCheckHere.length ? { cannotCheckHere } : {}),
         summary,
         nextStep,
         readyToMerge,
@@ -2648,6 +3149,7 @@ export function applyStoredEvents(
   const clarificationCards = new Set<string>();
   const hookCards = new Set<string>();
   const escalationCards = new Set<string>();
+  const chatQuestions = new Set<string>();
   const eventEffects: Effect[] = suppressTransients ? [] : effects;
   for (const ev of events) {
     if (typeof ev?.seq !== "string" || typeof ev.type !== "string") continue;
@@ -2655,6 +3157,9 @@ export function applyStoredEvents(
     state.lastSeq = ev.seq;
     state.dcb.push(ev);
     projectStoredEvent(state, ev, eventEffects);
+    if (!suppressTransients && ev.type === "ORC.MESSAGE.APPENDED" && ev.payload?.["asks"] === true) {
+      chatQuestions.add(ev.event_id);
+    }
     if (ev.type === "LAWH.DECISION.PUBLISHED" && ev.payload && typeof ev.payload === "object" && (ev.payload as Payload)["taskKind"] === "test_command") {
       const id = str(ev.payload as Payload, "decisionId");
       if (id) testCommandCards.add(id);
@@ -2689,7 +3194,22 @@ export function applyStoredEvents(
       // An account's harness started or stopped hiding Tamma's tools (#677).
       ev.type === "PROVIDER.ACCOUNT.TOOLS_HIDDEN" ||
       (ev.type === "ORC.MESSAGE.APPENDED" && (ev.payload as Payload | undefined)?.["kind"] === "provider.health");
+    if (
+      !suppressTransients &&
+      ev.type === "ORC.MESSAGE.APPENDED" &&
+      ev.payload &&
+      typeof ev.payload === "object" &&
+      (ev.payload as Payload)["kind"] === "tamma_ai.waiting" &&
+      str(ev.payload as Payload, "runId") &&
+      !effects.some((e) => e.type === "brain.waits.refresh")
+    ) {
+      effects.push({ type: "brain.waits.refresh" });
+    }
     if (!suppressTransients && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
+  }
+  // Open Lawh only for a new live question that still needs an answer after the batch.
+  if (chatQuestions.size && state.projects.some((p) => p.pendingQuestion && chatQuestions.has(p.pendingQuestion.id))) {
+    effects.push({ type: "attention", tab: "lawh" });
   }
   if (suppressTransients) {
     // Replayed history hydrates state and background fetches, never transient toast notifications.

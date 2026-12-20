@@ -213,6 +213,20 @@ impl IssueSources {
             .create(ctx, tracker, &new, command_id, confirmed)
     }
 
+    /// The project's own open filing in its create target carrying `label` and `marker`, and
+    /// that tracker.
+    pub fn find_own_marked(
+        &self,
+        ctx: &IssueContext,
+        label: &str,
+        marker: &str,
+    ) -> std::result::Result<(Tracker, Option<crate::issues::FoundIssue>), PortError> {
+        let tracker = self.create_target(ctx);
+        self.backend(tracker)
+            .find_own_marked(ctx, tracker, label, marker)
+            .map(|f| (tracker, f))
+    }
+
     /// An alert watcher's query goes to Linear when it names Linear, otherwise to GitHub.
     fn query_backend(query: &AlertQuery) -> Tracker {
         match query.tracker {

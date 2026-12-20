@@ -237,7 +237,7 @@ fn work_on_an_issue_from_chat_end_to_end() {
     // 3. The verdict, in chat and on the issue, naming steps by role.
     let headline = intake["headline"].as_str().unwrap();
     assert!(
-        headline.starts_with("Automatic with pauses at: Plan (planner)"),
+        headline.starts_with("Automatic with pauses at: Plan (architect)"),
         "{headline}"
     );
     let said = chat(&f);
@@ -985,6 +985,23 @@ impl tamma_workflows::ports::ChatModel for CompletionReview {
             .split_once("Evidence:\n")
             .ok_or_else(|| tamma_workflows::ports::PortError::fatal("not a completion check"))?;
         let ev: Value = serde_json::from_str(raw).unwrap();
+        // The check before merge: this test is about the completion check after it, so
+        // every asked item reads as done here.
+        if ev.get("change_diff").is_some() {
+            let groups: Vec<Value> = ev["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|_| json!([{"text": "Requested change", "done": true}]))
+                .collect();
+            return Ok(tamma_workflows::ports::ChatReply {
+                models: Default::default(),
+                text: json!({"sources": groups}).to_string(),
+                tool_calls: vec![],
+                provider_instance_id: None,
+                output_tokens: 1,
+            });
+        }
         let mut groups: Vec<Vec<Value>> = ev["sources"]
             .as_array()
             .unwrap()

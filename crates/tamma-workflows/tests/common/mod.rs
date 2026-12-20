@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use tamma_providers::clock::ManualClock;
 use tamma_workflows::ports::{
-    EffectRequest, Forge, PortError, RecordingForge, ScriptedAgent, ScriptedChat,
-    ScriptedImplementer, ScriptedRunner,
+    ChatModel, ChatReply, ChatRequest, EffectRequest, Forge, PortError, RecordingForge,
+    ScriptedAgent, ScriptedChat, ScriptedImplementer, ScriptedRunner,
 };
 use tamma_workflows::{Faults, Ports, WorkflowEvent, Workflows, WorkflowsConfig};
 
@@ -51,6 +51,101 @@ impl Forge for LocalMergeForge {
             .unwrap();
         git(repo, &["merge", "--ff-only", head]);
         Ok(json!({"mode": "local", "merged": true, "base": "main", "head": head}))
+    }
+}
+
+/// Wraps [`ScriptedChat`] in the integration test harness so `visual_verify` interactive flow
+/// turns get valid JSON flow instructions that click a real interactive control on the page
+/// (then report `done: true, passed: true`), without consuming queued orchestrator chat replies or
+/// faking passes on pages that have no interactive controls.
+#[derive(Debug)]
+struct FlowAwareHarnessChat {
+    inner: Arc<ScriptedChat>,
+}
+
+impl FlowAwareHarnessChat {
+    fn visual_flow_reply(req: &ChatRequest) -> Option<String> {
+        if !req.text.starts_with("Visual flow check (turn ") {
+            return None;
+        }
+        let state_line = req.prompt.split_once("\n\nState:\n")?.1.lines().next()?;
+        let state: Value = serde_json::from_str(state_line).ok()?;
+        let has_succeeded_action = state["history"].as_array().is_some_and(|turns| {
+            turns.iter().any(|t| {
+                t["outcomes"].as_array().is_some_and(|outcomes| {
+                    outcomes.iter().any(|o| {
+                        o["ok"] == true
+                            && matches!(o["kind"].as_str(), Some("click" | "type" | "select"))
+                    })
+                })
+            })
+        });
+        if has_succeeded_action {
+            return Some(
+                json!({
+                    "done": true,
+                    "passed": true,
+                    "summary": "Clicked primary button and verified interactive flow."
+                })
+                .to_string(),
+            );
+        }
+        let controls = state["page"]["controls"].as_array()?;
+        let control = controls
+            .iter()
+            .find(|c| c["role"].as_str() == Some("button"))
+            .or_else(|| {
+                controls.iter().find(|c| {
+                    c["ref"].as_str().is_some_and(|s| !s.is_empty())
+                        || c["name"].as_str().is_some_and(|s| !s.is_empty())
+                })
+            })?;
+        let mut action = json!({"kind": "click"});
+        if let Some(r) = control["ref"].as_str().filter(|s| !s.is_empty()) {
+            action["ref"] = json!(r);
+        }
+        if let Some(name) = control["name"].as_str().filter(|s| !s.is_empty()) {
+            action["target"] = json!(name);
+        }
+        Some(
+            json!({
+                "done": false,
+                "label": "click-primary-button",
+                "actions": [action],
+            })
+            .to_string(),
+        )
+    }
+}
+
+impl ChatModel for FlowAwareHarnessChat {
+    fn next_model(&self, req: &ChatRequest) -> Option<tamma_providers::hub::ModelPin> {
+        self.inner.next_model(req)
+    }
+
+    fn forget_turn(&self, req: &ChatRequest) {
+        self.inner.forget_turn(req);
+    }
+
+    fn cancel_turn(&self, req: &ChatRequest) {
+        self.inner.cancel_turn(req);
+    }
+
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        if let Some(text) = Self::visual_flow_reply(req) {
+            let instance = req
+                .model
+                .as_ref()
+                .map_or_else(|| "scripted".to_owned(), |p| p.instance_id.clone());
+            return Ok(ChatReply {
+                models: Default::default(),
+                text,
+                tool_calls: Vec::new(),
+                provider_instance_id: Some(instance),
+                output_tokens: 16,
+            });
+        }
+        self.inner.reply(req)
     }
 }
 
@@ -103,16 +198,7 @@ impl Harness {
     /// Adds a real daemon-managed Git workspace and a source repository.
     pub fn with_git(mut self) -> (Harness, PathBuf) {
         let repo = self.base.join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        git(&repo, &["init", "-q", "-b", "main"]);
-        // Files keep the bytes the test wrote, whatever the machine's core.autocrlf.
-        git(&repo, &["config", "core.autocrlf", "false"]);
-        git(&repo, &["config", "user.name", "Test"]);
-        git(&repo, &["config", "user.email", "test@example.invalid"]);
-        git(&repo, &["config", "commit.gpgsign", "false"]);
-        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-q", "--no-verify", "-m", "init"]);
+        write_template_git_repo(&repo);
         let ws = tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(
             self.base.join("state").join("worktrees"),
         ))
@@ -136,7 +222,9 @@ impl Harness {
                 .clone()
                 .unwrap_or_else(|| self.runner.clone()),
             forge: self.forge.clone(),
-            chat: self.chat.clone(),
+            chat: Arc::new(FlowAwareHarnessChat {
+                inner: self.chat.clone(),
+            }),
             workspace: self.workspace.clone(),
             hub: None,
             native: self.native.clone(),
@@ -252,6 +340,139 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+enum TemplateEntry {
+    Dir(PathBuf),
+    File {
+        rel: PathBuf,
+        bytes: Vec<u8>,
+        #[cfg(unix)]
+        mode: u32,
+    },
+    Symlink {
+        rel: PathBuf,
+        target: PathBuf,
+        #[cfg(windows)]
+        target_is_dir: bool,
+    },
+}
+
+fn snapshot_dir_recursive(root: &Path, dir: &Path, out: &mut Vec<TemplateEntry>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let ty = entry.file_type().unwrap();
+        let path = entry.path();
+        let rel = path.strip_prefix(root).unwrap().to_path_buf();
+        if ty.is_symlink() {
+            let target = std::fs::read_link(&path).unwrap();
+            #[cfg(windows)]
+            let target_is_dir = std::fs::metadata(&path)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            out.push(TemplateEntry::Symlink {
+                rel,
+                target,
+                #[cfg(windows)]
+                target_is_dir,
+            });
+        } else if ty.is_dir() {
+            out.push(TemplateEntry::Dir(rel));
+            snapshot_dir_recursive(root, &path, out);
+        } else {
+            // Git can remove transient files (locks, temp objects) after it exits; a file that
+            // vanished between listing and reading is not part of the template.
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => panic!("read template file {}: {e}", path.display()),
+            };
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                match std::fs::metadata(&path) {
+                    Ok(meta) => meta.permissions().mode() & 0o7777,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => panic!("stat template file {}: {e}", path.display()),
+                }
+            };
+            out.push(TemplateEntry::File {
+                rel,
+                bytes,
+                #[cfg(unix)]
+                mode,
+            });
+        }
+    }
+}
+
+/// Builds a single 1-commit `main` repository once per test binary, snapshots its contents
+/// (preserving symlinks without dereferencing) in memory, and drops the temporary directory
+/// immediately so zero template directories leak on disk.
+fn template_git_entries() -> &'static [TemplateEntry] {
+    static TEMPLATE: std::sync::OnceLock<Vec<TemplateEntry>> = std::sync::OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        let root = tempfile::TempDir::new().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        // Files keep the bytes the test wrote, whatever the machine's core.autocrlf.
+        git(&repo, &["config", "core.autocrlf", "false"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        git(&repo, &["config", "user.email", "test@example.invalid"]);
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        // No background gc or maintenance may rewrite .git while it is being snapshotted.
+        git(&repo, &["config", "gc.auto", "0"]);
+        git(&repo, &["config", "maintenance.auto", "false"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "--no-verify", "-m", "init"]);
+        let mut entries = Vec::new();
+        snapshot_dir_recursive(&repo, &repo, &mut entries);
+        entries
+    })
+}
+
+fn write_template_git_repo(dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in template_git_entries() {
+        match entry {
+            TemplateEntry::Dir(rel) => {
+                std::fs::create_dir_all(dst.join(rel)).unwrap();
+            }
+            TemplateEntry::File {
+                rel,
+                bytes,
+                #[cfg(unix)]
+                mode,
+            } => {
+                let path = dst.join(rel);
+                std::fs::write(&path, bytes).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(*mode))
+                        .unwrap();
+                }
+            }
+            TemplateEntry::Symlink {
+                rel,
+                target,
+                #[cfg(windows)]
+                target_is_dir,
+            } => {
+                let path = dst.join(rel);
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(target, &path).unwrap();
+                #[cfg(windows)]
+                if *target_is_dir {
+                    std::os::windows::fs::symlink_dir(target, &path).unwrap();
+                } else {
+                    std::os::windows::fs::symlink_file(target, &path).unwrap();
+                }
+            }
+        }
+    }
 }
 
 /// The first pending task of a workflow.

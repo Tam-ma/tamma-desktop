@@ -618,6 +618,9 @@ pub struct InstallPlan {
     pub elevated: bool,
     /// Installing is agreeing to the provider's terms: the person always confirms.
     pub terms_on_install: bool,
+    /// True when Tamma can download, checksum-verify, and install the official CLI directly
+    /// without invoking PowerShell or shell scripts (Antigravity `agy` and Codex `codex`).
+    pub direct_supported: bool,
 }
 
 impl InstallPlan {
@@ -634,6 +637,9 @@ impl InstallPlan {
             Err(e) => (Vec::new(), Some(e.missing())),
         };
         let node = node.filter(|_| missing == Some(Missing::NodeTooOld));
+        let direct_supported = DriverKind::parse(recipe.driver)
+            .ok()
+            .is_some_and(|d| crate::direct_install::is_supported(&d));
         InstallPlan {
             driver: recipe.driver.to_owned(),
             platform: recipe.platform,
@@ -646,6 +652,7 @@ impl InstallPlan {
             node,
             elevated,
             terms_on_install: recipe.terms_on_install,
+            direct_supported,
         }
     }
 }

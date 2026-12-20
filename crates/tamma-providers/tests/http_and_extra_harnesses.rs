@@ -57,6 +57,7 @@ fn mk_ctx(driver: &str, config: Value, bound: Option<&str>) -> (tempfile::TempDi
         cwd: None,
         mcp_servers: Vec::new(),
         agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+        sandbox_write_roots: Vec::new(),
     };
     (tmp, ctx)
 }
@@ -2263,6 +2264,173 @@ fn http_turns_reach_an_added_server_through_tamma_and_the_turns_approvals() {
     }
 }
 
+/// Across multi-round HTTP tool loops (Anthropic, OpenAI Responses, Chat Completions), a model
+/// reported in round 0 is preserved when round 1 omits it, a distinct round-1 model is recorded
+/// in `aux_models` rather than overwriting primary, and missing models stay `None`.
+#[test]
+fn http_tool_loops_preserve_primary_model_and_collect_aux_models() {
+    let args = json!({"server": "notes", "tool": "echo", "arguments": {"text": "hi"}}).to_string();
+    let round_pair = |kind: &str, m1: Option<&str>, m2: Option<&str>| -> (Canned, Canned) {
+        match kind {
+            "anthropic" => {
+                let mut msg1 =
+                    json!({"id": "m1", "usage": {"input_tokens": 5, "output_tokens": 1}});
+                if let Some(m) = m1 {
+                    msg1["model"] = json!(m);
+                }
+                let mut msg2 =
+                    json!({"id": "m2", "usage": {"input_tokens": 9, "output_tokens": 1}});
+                if let Some(m) = m2 {
+                    msg2["model"] = json!(m);
+                }
+                (
+                    Canned::sse(vec![
+                        sse_event(
+                            "message_start",
+                            &json!({"type": "message_start", "message": msg1}),
+                        ),
+                        sse_event(
+                            "content_block_start",
+                            &json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "tamma_mcp_call", "input": {}}}),
+                        ),
+                        sse_event(
+                            "content_block_delta",
+                            &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": args}}),
+                        ),
+                        sse_event(
+                            "content_block_stop",
+                            &json!({"type": "content_block_stop", "index": 0}),
+                        ),
+                        sse_event(
+                            "message_delta",
+                            &json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 3}}),
+                        ),
+                        sse_event("message_stop", &json!({"type": "message_stop"})),
+                    ]),
+                    Canned::sse(vec![
+                        sse_event(
+                            "message_start",
+                            &json!({"type": "message_start", "message": msg2}),
+                        ),
+                        sse_event(
+                            "content_block_delta",
+                            &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}}),
+                        ),
+                        sse_event(
+                            "message_delta",
+                            &json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}),
+                        ),
+                        sse_event("message_stop", &json!({"type": "message_stop"})),
+                    ]),
+                )
+            }
+            "responses" => {
+                let mut r1 = json!({"id": "r1"});
+                if let Some(m) = m1 {
+                    r1["model"] = json!(m);
+                }
+                let mut r2 = json!({"id": "r2", "usage": {"input_tokens": 9, "output_tokens": 2}});
+                if let Some(m) = m2 {
+                    r2["model"] = json!(m);
+                }
+                (
+                    Canned::sse(vec![
+                        sse_event(
+                            "response.created",
+                            &json!({"type": "response.created", "response": r1}),
+                        ),
+                        sse_event(
+                            "response.completed",
+                            &json!({"type": "response.completed", "response": {"id": "r1", "output": [{"type": "function_call", "call_id": "call_1", "name": "tamma_mcp_call", "arguments": args}], "usage": {"input_tokens": 5, "output_tokens": 3}}}),
+                        ),
+                    ]),
+                    Canned::sse(vec![
+                        sse_event(
+                            "response.output_text.delta",
+                            &json!({"type": "response.output_text.delta", "delta": "done"}),
+                        ),
+                        sse_event(
+                            "response.completed",
+                            &json!({"type": "response.completed", "response": r2}),
+                        ),
+                    ]),
+                )
+            }
+            _ => {
+                let mut c1 = json!({"id": "c1", "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "tamma_mcp_call", "arguments": args}}]}}]});
+                if let Some(m) = m1 {
+                    c1["model"] = json!(m);
+                }
+                let mut c2 =
+                    json!({"id": "c2", "choices": [{"index": 0, "delta": {"content": "done"}}]});
+                if let Some(m) = m2 {
+                    c2["model"] = json!(m);
+                }
+                (
+                    Canned::sse(vec![
+                        sse_data(&c1),
+                        sse_data(
+                            &json!({"id": "c1", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+                        ),
+                        "data: [DONE]\n\n".to_owned(),
+                    ]),
+                    Canned::sse(vec![
+                        sse_data(&c2),
+                        sse_data(
+                            &json!({"id": "c2", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+                        ),
+                        "data: [DONE]\n\n".to_owned(),
+                    ]),
+                )
+            }
+        }
+    };
+
+    for (kind, driver, api, base_cfg) in [
+        ("anthropic", "anthropicApi", HttpApi::Anthropic, json!({})),
+        ("responses", "openaiApi", HttpApi::OpenAi, json!({})),
+        (
+            "chat",
+            "openaiApi",
+            HttpApi::OpenAi,
+            json!({"api_mode": "chat_completions"}),
+        ),
+    ] {
+        // 1. Round 0 reports primary, round 1 omits model -> primary preserved.
+        // 2. Round 0 reports primary, round 1 reports helper -> primary kept, helper in aux_models.
+        // 3. Neither round reports model -> model is None, launched_model stays separate.
+        for (m1, m2, want_model, want_aux) in [
+            (Some("primary-m"), None, Some("primary-m"), vec![]),
+            (
+                Some("primary-m"),
+                Some("helper-m"),
+                Some("primary-m"),
+                vec!["helper-m".to_owned()],
+            ),
+            (None, None, None, vec![]),
+        ] {
+            let (first, second) = round_pair(kind, m1, m2);
+            let (base, _rx) = serve(vec![first, second]);
+            let mut cfg = base_cfg.clone();
+            cfg["base_url"] = json!(base);
+            let (_t, mut ctx) = mk_ctx(driver, cfg, Some(CANARY));
+            ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+            let factory = Arc::new(InProcessTammaFactory::default());
+            let (_sink, exec) = collecting();
+            let exec = exec.with_approvals(Arc::new(FnApprovals(|_: &ApprovalRequest| {
+                ApprovalDecision::AllowOnce
+            })));
+            let out = http_driver(api)
+                .with_tool_host(factory)
+                .run_turn_streaming(&ctx, &req("launched-m", "hi"), &exec)
+                .unwrap();
+            assert_eq!(out.model.as_deref(), want_model, "{kind} ({m1:?}, {m2:?})");
+            assert_eq!(out.aux_models, want_aux, "{kind} ({m1:?}, {m2:?})");
+            assert_eq!(out.launched_model.as_deref(), Some("launched-m"), "{kind}");
+        }
+    }
+}
+
 /// A call the turn's approvals refuse never reaches `tamma`, and the model is told so.
 #[test]
 fn an_http_tool_call_the_approvals_refuse_never_runs() {
@@ -2673,4 +2841,1009 @@ fn gemini_reaches_tamma_through_its_session_settings() {
         !std::path::Path::new(path).exists(),
         "removed after the session"
     );
+}
+
+#[test]
+fn opencode_ignores_user_message_model_and_records_assistant_model() {
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        // User message frame naming `"selected"` must NOT be recorded as primary or aux.
+        p.emit(json!({
+            "type": "message.updated",
+            "role": "user",
+            "modelID": "selected-user-model",
+            "sessionID": "oc-1"
+        }));
+        p.emit(json!({
+            "type": "text",
+            "role": "assistant",
+            "modelID": "actual-assistant-model",
+            "sessionID": "oc-1",
+            "part": {"text": "answer"}
+        }));
+        p.emit(json!({
+            "type": "step_finish",
+            "sessionID": "oc-1",
+            "part": {"reason": "stop", "tokens": {"input": 12, "output": 8}}
+        }));
+    });
+    let (_t, ctx) = mk_ctx("opencode", json!({}), None);
+    let (_sink, exec) = collecting();
+    let out = harness(ExtraHarness::OpenCode, connector)
+        .run_turn_streaming(&ctx, &req("selected-user-model", "hi"), &exec)
+        .unwrap();
+    assert_eq!(out.model.as_deref(), Some("actual-assistant-model"));
+    assert!(out.aux_models.is_empty(), "{:?}", out.aux_models);
+}
+
+#[test]
+fn opencode_and_pi_carry_per_model_tokens_and_reported_costs() {
+    // 1. OpenCode multi-step turn with two models and per-step reported cost.
+    let oc_connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({
+            "type": "text", "role": "assistant", "modelID": "claude-sonnet-4-5", "sessionID": "oc-m",
+            "part": {"text": "plan"}
+        }));
+        p.emit(json!({
+            "type": "step_finish", "sessionID": "oc-m",
+            "part": {"reason": "tool-calls", "cost": 0.00015, "tokens": {"input": 0, "output": 10}}
+        }));
+        p.emit(json!({
+            "type": "text", "role": "assistant", "modelID": "claude-haiku-4-5", "sessionID": "oc-m",
+            "part": {"text": "done"}
+        }));
+        p.emit(json!({
+            "type": "step_finish", "sessionID": "oc-m",
+            "part": {"reason": "stop", "cost": 0.005, "tokens": {"input": 0, "output": 1000}}
+        }));
+    });
+    let (_t, oc_ctx) = mk_ctx("opencode", json!({}), None);
+    let (_s, exec) = collecting();
+    let oc_out = harness(ExtraHarness::OpenCode, oc_connector)
+        .run_turn_streaming(&oc_ctx, &req("claude-sonnet-4-5", "hi"), &exec)
+        .unwrap();
+    assert_eq!(oc_out.usage.output_tokens, 1_010);
+    assert_eq!(oc_out.model_usage.len(), 2, "{:?}", oc_out.model_usage);
+    let oc_sonnet = oc_out
+        .model_usage
+        .iter()
+        .find(|e| e.model == "claude-sonnet-4-5")
+        .unwrap();
+    let oc_haiku = oc_out
+        .model_usage
+        .iter()
+        .find(|e| e.model == "claude-haiku-4-5")
+        .unwrap();
+    assert_eq!(oc_sonnet.usage.output_tokens, 10);
+    assert_eq!(oc_sonnet.reported_cost_micros, Some(150));
+    assert_eq!(oc_haiku.usage.output_tokens, 1_000);
+    assert_eq!(oc_haiku.reported_cost_micros, Some(5_000));
+
+    // 2. Pi multi-message turn with two assistant models and per-message cost.
+    let pi_connector = MockConnector::new(|p| {
+        let _prompt = p.recv();
+        p.emit(json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "usage": {"input": 0, "output": 10, "cost": {"total": 0.00015}}
+            }
+        }));
+        p.emit(json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "model": "claude-haiku-4-5",
+                "usage": {"input": 0, "output": 1000, "cost": {"total": 0.005}}
+            }
+        }));
+        p.emit(json!({"type": "agent_end"}));
+        let state = p.recv();
+        p.emit(json!({"type": "response", "id": state["id"], "success": true, "data": {}}));
+        p.wait_eof();
+    });
+    let (_t2, pi_ctx) = mk_ctx("pi", json!({}), None);
+    let (_s2, exec2) = collecting();
+    let pi_out = harness(ExtraHarness::Pi, pi_connector)
+        .run_turn_streaming(&pi_ctx, &req("claude-sonnet-4-5", "hi"), &exec2)
+        .unwrap();
+    assert_eq!(pi_out.usage.output_tokens, 1_010);
+    assert_eq!(pi_out.model_usage.len(), 2, "{:?}", pi_out.model_usage);
+    assert_eq!(
+        pi_out
+            .model_usage
+            .iter()
+            .find(|e| e.model == "claude-sonnet-4-5")
+            .unwrap()
+            .reported_cost_micros,
+        Some(150)
+    );
+    assert_eq!(
+        pi_out
+            .model_usage
+            .iter()
+            .find(|e| e.model == "claude-haiku-4-5")
+            .unwrap()
+            .reported_cost_micros,
+        Some(5_000)
+    );
+}
+
+#[test]
+fn opencode_and_pi_do_not_promote_one_priced_step_when_another_step_lacks_cost() {
+    use tamma_providers::pricing::Pricing;
+    use tamma_providers::turn_usage::{
+        cost_note, price_turn, CostSource, ModelSource, TurnFacts, TurnTokens, UsageSource,
+    };
+
+    // OpenCode: step 1 reports $0.10 (Sonnet 10 out), step 2 has NO cost (Haiku 1,000 out),
+    // step 3 has NO cost on the SAME model (Sonnet 100 out). Must NOT promote $0.10 to whole turn.
+    let oc_connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({"type": "text", "sessionID": "oc-inc", "role": "assistant", "model": "claude-sonnet-4-5", "part": {"id": "p1", "text": "a"}}));
+        p.emit(json!({"type": "step_finish", "sessionID": "oc-inc", "part": {"reason": "tool-calls", "tokens": {"input": 0, "output": 10}, "cost": 0.10}}));
+        p.emit(json!({"type": "text", "sessionID": "oc-inc", "role": "assistant", "model": "claude-haiku-4-5", "part": {"id": "p2", "text": "b"}}));
+        p.emit(json!({"type": "step_finish", "sessionID": "oc-inc", "part": {"reason": "tool-calls", "tokens": {"input": 0, "output": 1000}}}));
+        p.emit(json!({"type": "text", "sessionID": "oc-inc", "role": "assistant", "model": "claude-sonnet-4-5", "part": {"id": "p3", "text": "c"}}));
+        p.emit(json!({"type": "step_finish", "sessionID": "oc-inc", "part": {"reason": "stop", "tokens": {"input": 0, "output": 100}}}));
+    });
+    let (_t, oc_ctx) = mk_ctx("opencode", json!({}), None);
+    let (_s, exec) = collecting();
+    let oc_out = harness(ExtraHarness::OpenCode, oc_connector)
+        .run_turn_streaming(&oc_ctx, &req("claude-sonnet-4-5", "hi"), &exec)
+        .unwrap();
+    assert_eq!(
+        oc_out.reported_cost_micros, None,
+        "incomplete step costs must not promote $0.10 to whole turn"
+    );
+    let p = Pricing::shipped();
+    let oc_rec = price_turn(
+        &p,
+        TurnFacts {
+            turn_id: "t-oc-inc".into(),
+            at_ms: 1_700_000_000_000,
+            project_id: None,
+            run_id: None,
+            role: "developer".into(),
+            agent_id: "a".into(),
+            account_id: "oc".into(),
+            provider: "opencode".into(),
+            billing: "api".into(),
+            model: oc_out.model.clone().unwrap(),
+            model_source: ModelSource::Reported,
+            pricing_model: None,
+            model_usage: oc_out.model_usage.clone(),
+            multi_model_single_total: false,
+            tokens: TurnTokens::from_usage(&oc_out.usage, oc_out.usage_reported),
+            usage_source: UsageSource::Turn,
+            duration_ms: Some(1_000),
+            provider_reported_cost_micros: oc_out.reported_cost_micros,
+            single_request: false,
+        },
+    );
+    // $0.10 (100_000) reported Sonnet + $0.005 (5_000) Haiku + $0.0015 (1_500) unpriced Sonnet step = 106_500.
+    assert_eq!(oc_rec.equivalent_cost_micros, Some(106_500));
+
+    // Pi: message 1 reports $0.10 (Sonnet 10 out), message 2 has NO cost on unknown model (1,000 out).
+    let pi_connector = MockConnector::new(|p| {
+        let _prompt = p.recv();
+        p.emit(json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "usage": {"input": 0, "output": 10, "cost": {"total": 0.10}}
+            }
+        }));
+        p.emit(json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "model": "custom-unpriced-pi",
+                "usage": {"input": 0, "output": 1000}
+            }
+        }));
+        p.emit(json!({"type": "agent_end"}));
+        let state = p.recv();
+        p.emit(json!({"type": "response", "id": state["id"], "success": true, "data": {}}));
+        p.wait_eof();
+    });
+    let (_t2, pi_ctx) = mk_ctx("pi", json!({}), None);
+    let (_s2, exec2) = collecting();
+    let pi_out = harness(ExtraHarness::Pi, pi_connector)
+        .run_turn_streaming(&pi_ctx, &req("claude-sonnet-4-5", "hi"), &exec2)
+        .unwrap();
+    assert_eq!(pi_out.reported_cost_micros, None);
+    let pi_rec = price_turn(
+        &p,
+        TurnFacts {
+            turn_id: "t-pi-inc".into(),
+            at_ms: 1_700_000_000_000,
+            project_id: None,
+            run_id: None,
+            role: "developer".into(),
+            agent_id: "a".into(),
+            account_id: "pi".into(),
+            provider: "pi".into(),
+            billing: "api".into(),
+            model: pi_out.model.clone().unwrap(),
+            model_source: ModelSource::Reported,
+            pricing_model: None,
+            model_usage: pi_out.model_usage.clone(),
+            multi_model_single_total: false,
+            tokens: TurnTokens::from_usage(&pi_out.usage, pi_out.usage_reported),
+            usage_source: UsageSource::Turn,
+            duration_ms: Some(1_000),
+            provider_reported_cost_micros: pi_out.reported_cost_micros,
+            single_request: false,
+        },
+    );
+    // Keeps $0.10 reported primary and marks turn incomplete for the unpriced helper.
+    assert_eq!(pi_rec.equivalent_cost_micros, Some(100_000));
+    assert!(pi_rec
+        .cost_notes
+        .contains(&cost_note::INCOMPLETE_PRICING.to_owned()));
+    assert_eq!(
+        pi_rec
+            .trace
+            .model_usage
+            .iter()
+            .find(|e| e.model == "custom-unpriced-pi")
+            .unwrap()
+            .cost_source,
+        CostSource::Unpriced
+    );
+}
+
+#[test]
+fn http_tool_loop_preserves_round_charge_and_prices_uncovered_round() {
+    use tamma_providers::pricing::Pricing;
+    use tamma_providers::turn_usage::{
+        price_turn, ModelSource, TurnFacts, TurnTokens, UsageSource,
+    };
+
+    let args = r#"{"server":"notes","tool":"read_note","arguments":{}}"#;
+    let first = Canned::sse(vec![
+        sse_data(&json!({
+            "id": "c1", "model": "claude-sonnet-4-5",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "tamma_mcp_call", "arguments": args}}]}}]
+        })),
+        sse_data(&json!({
+            "id": "c1", "model": "claude-sonnet-4-5",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 10, "cost": 0.10}
+        })),
+        "data: [DONE]\n\n".to_owned(),
+    ]);
+    let second = Canned::sse(vec![
+        sse_data(&json!({
+            "id": "c2", "model": "claude-sonnet-4-5",
+            "choices": [{"index": 0, "delta": {"content": "done"}}]
+        })),
+        sse_data(&json!({
+            "id": "c2", "model": "claude-sonnet-4-5",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 1000}
+        })),
+        "data: [DONE]\n\n".to_owned(),
+    ]);
+    let (base, _rx) = serve(vec![first, second]);
+    let (_t, mut ctx) = mk_ctx(
+        "openaiApi",
+        json!({"api_mode": "chat_completions", "base_url": base}),
+        Some(CANARY),
+    );
+    ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+    let factory = Arc::new(InProcessTammaFactory::default());
+    let (_sink, exec) = collecting();
+    let exec = exec.with_approvals(Arc::new(FnApprovals(|_: &ApprovalRequest| {
+        ApprovalDecision::AllowOnce
+    })));
+    let out = http_driver(HttpApi::OpenAi)
+        .with_tool_host(factory)
+        .run_turn_streaming(&ctx, &req("claude-sonnet-4-5", "hi"), &exec)
+        .unwrap();
+    assert_eq!(out.usage.output_tokens, 1_010);
+    assert_eq!(out.reported_cost_micros, None);
+    assert_eq!(out.model_usage.len(), 2, "{:?}", out.model_usage);
+
+    let rec = price_turn(
+        &Pricing::shipped(),
+        TurnFacts {
+            turn_id: "t-http-loop".into(),
+            at_ms: 1_700_000_000_000,
+            project_id: None,
+            run_id: None,
+            role: "developer".into(),
+            agent_id: "a".into(),
+            account_id: "oai".into(),
+            provider: "openai".into(),
+            billing: "api".into(),
+            model: out.model.clone().unwrap(),
+            model_source: ModelSource::Reported,
+            pricing_model: None,
+            model_usage: out.model_usage,
+            multi_model_single_total: false,
+            tokens: TurnTokens::from_usage(&out.usage, out.usage_reported),
+            usage_source: UsageSource::Turn,
+            duration_ms: Some(1_000),
+            provider_reported_cost_micros: out.reported_cost_micros,
+            single_request: false,
+        },
+    );
+    // Round 1 ($0.10 reported) + Round 2 ($0.015 from 1,000 Sonnet output tokens) = $0.115.
+    assert_eq!(rec.equivalent_cost_micros, Some(115_000));
+}
+
+#[test]
+fn http_tool_loop_carries_round_one_partial_outcome_when_round_two_fails() {
+    let args = r#"{"server":"notes","tool":"read_note","arguments":{}}"#;
+    let first = Canned::sse(vec![
+        sse_data(&json!({
+            "id": "c1", "model": "claude-sonnet-4-5",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "tamma_mcp_call", "arguments": args}}]}}]
+        })),
+        sse_data(&json!({
+            "id": "c1", "model": "claude-sonnet-4-5",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 10, "cost": 0.10}
+        })),
+        "data: [DONE]\n\n".to_owned(),
+    ]);
+    let second = Canned::json(500, r#"{"error":{"message":"upstream failed on round 2"}}"#);
+    let (base, _rx) = serve(vec![first, second]);
+    let (_t, mut ctx) = mk_ctx(
+        "openaiApi",
+        json!({"api_mode": "chat_completions", "base_url": base}),
+        Some(CANARY),
+    );
+    ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+    let factory = Arc::new(InProcessTammaFactory::default());
+    let (_sink, exec) = collecting();
+    let exec = exec.with_approvals(Arc::new(FnApprovals(|_: &ApprovalRequest| {
+        ApprovalDecision::AllowOnce
+    })));
+    let err = http_driver(HttpApi::OpenAi)
+        .with_tool_host(factory)
+        .run_turn_streaming(&ctx, &req("claude-haiku-4-5", "hi"), &exec)
+        .unwrap_err();
+    let partial = err
+        .partial_outcome
+        .as_deref()
+        .expect("round 1 spend must be attached to the round 2 driver error");
+    assert_eq!(partial.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(partial.usage.output_tokens, 10);
+    assert_eq!(partial.reported_cost_micros, Some(100_000));
+    assert!(partial.reported_cost_is_incremental);
+    assert_eq!(partial.model_usage.len(), 1);
+    assert_eq!(partial.model_usage[0].model, "claude-sonnet-4-5");
+    assert_eq!(partial.model_usage[0].reported_cost_micros, Some(100_000));
+}
+
+#[test]
+fn opencode_and_pi_preserve_modelless_reported_cost_under_unknown() {
+    use tamma_providers::pricing::Pricing;
+    use tamma_providers::turn_usage::{
+        price_turn, CostSource, ModelSource, TurnFacts, TurnTokens, UsageSource,
+    };
+
+    // OpenCode: step 1 has NO model and reports $0.10; step 2 is named Haiku (1,000 out) with no cost.
+    let oc_connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({"type": "step_finish", "sessionID": "oc-ml", "part": {"reason": "tool-calls", "tokens": {"input": 0, "output": 10}, "cost": 0.10}}));
+        p.emit(json!({"type": "text", "sessionID": "oc-ml", "role": "assistant", "model": "claude-haiku-4-5", "part": {"id": "p2", "text": "b"}}));
+        p.emit(json!({"type": "step_finish", "sessionID": "oc-ml", "part": {"reason": "stop", "tokens": {"input": 0, "output": 1000}}}));
+    });
+    let (_t, oc_ctx) = mk_ctx("opencode", json!({}), None);
+    let (_s, exec) = collecting();
+    let oc_out = harness(ExtraHarness::OpenCode, oc_connector)
+        .run_turn_streaming(&oc_ctx, &req("claude-haiku-4-5", "hi"), &exec)
+        .unwrap();
+    assert_eq!(oc_out.reported_cost_micros, None);
+    let oc_rec = price_turn(
+        &Pricing::shipped(),
+        TurnFacts {
+            turn_id: "t-oc-ml".into(),
+            at_ms: 1_700_000_000_000,
+            project_id: None,
+            run_id: None,
+            role: "developer".into(),
+            agent_id: "a".into(),
+            account_id: "oc".into(),
+            provider: "opencode".into(),
+            billing: "api".into(),
+            model: oc_out.model.clone().unwrap(),
+            model_source: ModelSource::Reported,
+            pricing_model: None,
+            model_usage: oc_out.model_usage,
+            multi_model_single_total: false,
+            tokens: TurnTokens::from_usage(&oc_out.usage, oc_out.usage_reported),
+            usage_source: UsageSource::Turn,
+            duration_ms: Some(1_000),
+            provider_reported_cost_micros: oc_out.reported_cost_micros,
+            single_request: false,
+        },
+    );
+    // $0.10 under `"unknown"` (`ProviderReported`) + $0.005 Haiku (`ModelPriced`) = $0.105.
+    assert_eq!(oc_rec.equivalent_cost_micros, Some(105_000));
+    let oc_unk = oc_rec
+        .trace
+        .model_usage
+        .iter()
+        .find(|e| e.model == "unknown")
+        .unwrap();
+    assert_eq!(oc_unk.cost_micros, Some(100_000));
+    assert_eq!(oc_unk.cost_source, CostSource::ProviderReported);
+
+    // Pi: message 1 has NO model and reports $0.10; message 2 is named Haiku (1,000 out) with no cost.
+    let pi_connector = MockConnector::new(|p| {
+        let _prompt = p.recv();
+        p.emit(json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "usage": {"input": 0, "output": 10, "cost": {"total": 0.10}}
+            }
+        }));
+        p.emit(json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "model": "claude-haiku-4-5",
+                "usage": {"input": 0, "output": 1000}
+            }
+        }));
+        p.emit(json!({"type": "agent_end"}));
+        let state = p.recv();
+        p.emit(json!({"type": "response", "id": state["id"], "success": true, "data": {}}));
+        p.wait_eof();
+    });
+    let (_t2, pi_ctx) = mk_ctx("pi", json!({}), None);
+    let (_s2, exec2) = collecting();
+    let pi_out = harness(ExtraHarness::Pi, pi_connector)
+        .run_turn_streaming(&pi_ctx, &req("claude-haiku-4-5", "hi"), &exec2)
+        .unwrap();
+    assert_eq!(pi_out.reported_cost_micros, None);
+    let pi_rec = price_turn(
+        &Pricing::shipped(),
+        TurnFacts {
+            turn_id: "t-pi-ml".into(),
+            at_ms: 1_700_000_000_000,
+            project_id: None,
+            run_id: None,
+            role: "developer".into(),
+            agent_id: "a".into(),
+            account_id: "pi".into(),
+            provider: "pi".into(),
+            billing: "api".into(),
+            model: pi_out.model.clone().unwrap(),
+            model_source: ModelSource::Reported,
+            pricing_model: None,
+            model_usage: pi_out.model_usage,
+            multi_model_single_total: false,
+            tokens: TurnTokens::from_usage(&pi_out.usage, pi_out.usage_reported),
+            usage_source: UsageSource::Turn,
+            duration_ms: Some(1_000),
+            provider_reported_cost_micros: pi_out.reported_cost_micros,
+            single_request: false,
+        },
+    );
+    assert_eq!(pi_rec.equivalent_cost_micros, Some(105_000));
+    let pi_unk = pi_rec
+        .trace
+        .model_usage
+        .iter()
+        .find(|e| e.model == "unknown")
+        .unwrap();
+    assert_eq!(pi_unk.cost_micros, Some(100_000));
+    assert_eq!(pi_unk.cost_source, CostSource::ProviderReported);
+}
+
+#[test]
+fn opencode_modelless_second_message_does_not_inherit_first_message_model() {
+    use tamma_providers::pricing::Pricing;
+    use tamma_providers::turn_usage::{
+        price_turn, CostSource, ModelSource, TurnFacts, TurnTokens, UsageSource,
+    };
+
+    // 1. Keyed by `messageID`: message m1 names Haiku, message m2 omits model.
+    let keyed = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({
+            "type": "message.updated",
+            "properties": {"sessionID": "oc-scoped", "info": {"id": "m1", "role": "assistant", "modelID": "claude-haiku-4-5"}}
+        }));
+        p.emit(json!({
+            "type": "message.part.updated",
+            "properties": {
+                "sessionID": "oc-scoped",
+                "part": {"type": "step-finish", "messageID": "m1", "tokens": {"input": 0, "output": 10}}
+            }
+        }));
+        p.emit(json!({
+            "type": "message.updated",
+            "properties": {"sessionID": "oc-scoped", "info": {"id": "m2", "role": "assistant"}}
+        }));
+        p.emit(json!({
+            "type": "message.part.updated",
+            "properties": {
+                "sessionID": "oc-scoped",
+                "part": {"type": "step-finish", "messageID": "m2", "tokens": {"input": 0, "output": 1000}}
+            }
+        }));
+    });
+    // 2. Unkeyed frames: step 1 names Haiku, step 2 omits model.
+    let unkeyed = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({
+            "type": "text", "role": "assistant", "modelID": "claude-haiku-4-5", "sessionID": "oc-unkeyed",
+            "part": {"id": "p1", "text": "one"}
+        }));
+        p.emit(json!({
+            "type": "step_finish", "sessionID": "oc-unkeyed",
+            "part": {"reason": "tool-calls", "tokens": {"input": 0, "output": 10}}
+        }));
+        p.emit(json!({
+            "type": "text", "role": "assistant", "sessionID": "oc-unkeyed",
+            "part": {"id": "p2", "text": "two"}
+        }));
+        p.emit(json!({
+            "type": "step_finish", "sessionID": "oc-unkeyed",
+            "part": {"reason": "stop", "tokens": {"input": 0, "output": 1000}}
+        }));
+    });
+
+    for (label, connector) in [("keyed", keyed), ("unkeyed", unkeyed)] {
+        let (_t, ctx) = mk_ctx("opencode", json!({}), None);
+        let (_s, exec) = collecting();
+        let out = harness(ExtraHarness::OpenCode, connector)
+            .run_turn_streaming(&ctx, &req("claude-haiku-4-5", "hi"), &exec)
+            .unwrap();
+        assert_eq!(out.usage.output_tokens, 1_010, "{label}");
+        // Only message 1's 10 tokens belong to Haiku; message 2's 1,000 tokens must NOT inherit Haiku.
+        let haiku = out
+            .model_usage
+            .iter()
+            .find(|e| e.model == "claude-haiku-4-5")
+            .unwrap();
+        assert_eq!(
+            haiku.usage.output_tokens, 10,
+            "{label}: {:?}",
+            out.model_usage
+        );
+        let rec = price_turn(
+            &Pricing::shipped(),
+            TurnFacts {
+                turn_id: format!("t-oc-{label}"),
+                at_ms: 1_700_000_000_000,
+                project_id: None,
+                run_id: None,
+                role: "developer".into(),
+                agent_id: "a".into(),
+                account_id: "oc".into(),
+                provider: "opencode".into(),
+                billing: "api".into(),
+                model: out.model.clone().unwrap(),
+                model_source: ModelSource::Reported,
+                pricing_model: None,
+                model_usage: out.model_usage,
+                multi_model_single_total: false,
+                tokens: TurnTokens::from_usage(&out.usage, out.usage_reported),
+                usage_source: UsageSource::Turn,
+                duration_ms: Some(1_000),
+                provider_reported_cost_micros: out.reported_cost_micros,
+                single_request: false,
+            },
+        );
+        let unk = rec
+            .trace
+            .model_usage
+            .iter()
+            .find(|e| e.model == "unknown")
+            .expect("model-less second message must remain unattributed under unknown");
+        assert_eq!(unk.usage.output_tokens, 1_000, "{label}");
+        assert_eq!(unk.cost_source, CostSource::Unpriced, "{label}");
+        assert!(rec.has_incomplete_pricing(), "{label}");
+    }
+}
+
+#[test]
+fn opencode_error_after_reported_spend_preserves_partial_outcome_and_omits_it_from_turn_failed() {
+    // P1-1 + P2-5: OpenCode reports $0.42 on claude-sonnet-4-5 then hits HTTP 429.
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({
+            "type": "message.updated",
+            "properties": {"sessionID": "oc-429", "info": {"id": "m1", "role": "assistant", "modelID": "claude-sonnet-4-5"}}
+        }));
+        p.emit(json!({
+            "type": "message.part.updated",
+            "properties": {
+                "sessionID": "oc-429",
+                "part": {"type": "step-finish", "messageID": "m1", "cost": 0.42, "tokens": {"input": 100, "output": 50}}
+            }
+        }));
+        p.emit(json!({
+            "type": "error",
+            "sessionID": "oc-429",
+            "error": {"name": "APIError", "data": {"message": "429 Too Many Requests: rate limit exceeded"}}
+        }));
+    });
+    let (_t, ctx) = mk_ctx("opencode", json!({}), None);
+    let (sink, exec) = collecting();
+    let err = harness(ExtraHarness::OpenCode, connector)
+        .run_turn_streaming(&ctx, &req("claude-haiku-4-5", "hi"), &exec)
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::RateLimited);
+    let partial = err
+        .partial_outcome
+        .as_deref()
+        .expect("OpenCode 429 after $0.42 spend must preserve partial_outcome");
+    assert_eq!(partial.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(partial.reported_cost_micros, Some(420_000));
+    assert!(partial.reported_cost_is_incremental);
+    assert_eq!(partial.usage.input_tokens, 100);
+    assert_eq!(partial.usage.output_tokens, 50);
+    assert_eq!(partial.model_usage.len(), 1);
+    assert_eq!(partial.model_usage[0].model, "claude-sonnet-4-5");
+    assert_eq!(partial.model_usage[0].reported_cost_micros, Some(420_000));
+
+    let failed_ev = sink
+        .events()
+        .into_iter()
+        .find(|e| matches!(e, TurnEvent::TurnFailed(_)))
+        .expect("TurnFailed event emitted");
+    let serialized = serde_json::to_string(&failed_ev).unwrap();
+    assert!(
+        !serialized.contains("partial_outcome"),
+        "partial_outcome must not serialize in TurnFailed: {serialized}"
+    );
+}
+
+#[test]
+fn opencode_late_model_metadata_after_step_finish_resolves_each_message_model() {
+    // P2-6: model metadata arriving *after* step-finish must resolve each pending message ID
+    // instead of collapsing both models into `"unknown"` 1,010 tokens / $0.30.
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({
+            "type": "message.part.updated",
+            "properties": {
+                "sessionID": "oc-late",
+                "part": {"type": "step-finish", "messageID": "m1", "cost": 0.10, "tokens": {"input": 0, "output": 10}}
+            }
+        }));
+        p.emit(json!({
+            "type": "message.updated",
+            "properties": {"sessionID": "oc-late", "info": {"id": "m1", "role": "assistant", "modelID": "claude-sonnet-4-5"}}
+        }));
+        p.emit(json!({
+            "type": "message.part.updated",
+            "properties": {
+                "sessionID": "oc-late",
+                "part": {"type": "step-finish", "messageID": "m2", "cost": 0.20, "tokens": {"input": 0, "output": 1000}}
+            }
+        }));
+        p.emit(json!({
+            "type": "message.updated",
+            "properties": {"sessionID": "oc-late", "info": {"id": "m2", "role": "assistant", "modelID": "claude-haiku-4-5"}}
+        }));
+        p.emit(json!({"type": "session.idle", "properties": {"sessionID": "oc-late"}}));
+    });
+    let (_t, ctx) = mk_ctx("opencode", json!({}), None);
+    let (_s, exec) = collecting();
+    let out = harness(ExtraHarness::OpenCode, connector)
+        .run_turn_streaming(&ctx, &req("claude-sonnet-4-5", "hi"), &exec)
+        .unwrap();
+    assert_eq!(out.usage.output_tokens, 1_010);
+    assert_eq!(out.reported_cost_micros, Some(300_000));
+    assert_eq!(out.model_usage.len(), 2, "{:?}", out.model_usage);
+    assert!(
+        out.model_usage.iter().all(|e| e.model != "unknown"),
+        "late model metadata must resolve both named models: {:?}",
+        out.model_usage
+    );
+    let sonnet = out
+        .model_usage
+        .iter()
+        .find(|e| e.model == "claude-sonnet-4-5")
+        .unwrap();
+    let haiku = out
+        .model_usage
+        .iter()
+        .find(|e| e.model == "claude-haiku-4-5")
+        .unwrap();
+    assert_eq!(sonnet.usage.output_tokens, 10);
+    assert_eq!(sonnet.reported_cost_micros, Some(100_000));
+    assert_eq!(haiku.usage.output_tokens, 1_000);
+    assert_eq!(haiku.reported_cost_micros, Some(200_000));
+}
+
+#[test]
+fn anthropic_early_eof_preserves_in_flight_usage_and_merges_with_completed_rounds_once() {
+    // 1. Single-round Anthropic stream reports 100 input / 25 output tokens then EOFs before message_stop.
+    let early_eof = Canned::sse(vec![
+        sse_data(&json!({
+            "type": "message_start",
+            "message": {"id": "msg_eof1", "model": "claude-sonnet-4-5", "usage": {"input_tokens": 100, "output_tokens": 0}}
+        })),
+        sse_data(&json!({
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": "partial"}
+        })),
+        sse_data(&json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 25}
+        })),
+    ]);
+    let (base1, _rx1) = serve(vec![early_eof]);
+    let (_t1, ctx1) = mk_ctx("anthropicApi", json!({"base_url": base1}), Some(CANARY));
+    let (_s1, exec1) = collecting();
+    let err1 = http_driver(HttpApi::Anthropic)
+        .run_turn_streaming(&ctx1, &req("claude-sonnet-4-5", "hi"), &exec1)
+        .unwrap_err();
+    let p1 = err1
+        .partial_outcome
+        .as_deref()
+        .expect("early EOF after Anthropic usage must attach partial_outcome");
+    assert_eq!(p1.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(p1.usage.input_tokens, 100);
+    assert_eq!(p1.usage.output_tokens, 25);
+    assert_eq!(p1.model_usage.len(), 1);
+    assert_eq!(p1.model_usage[0].usage.input_tokens, 100);
+    assert_eq!(p1.model_usage[0].usage.output_tokens, 25);
+
+    // 2. Multi-round Anthropic tool loop: round 1 completes (50 in / 10 out), round 2 streams
+    //    100 in / 25 out then EOFs early. Completed + in-flight merge ONCE (150 in / 35 out).
+    let round1 = Canned::sse(vec![
+        sse_data(&json!({
+            "type": "message_start",
+            "message": {"id": "msg_r1", "model": "claude-sonnet-4-5", "usage": {"input_tokens": 50, "output_tokens": 0}}
+        })),
+        sse_data(&json!({
+            "type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": "tu_1", "name": "tamma_mcp_call", "input": {}}
+        })),
+        sse_data(&json!({
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": r#"{"server":"notes","tool":"read_note","arguments":{}}"#}
+        })),
+        sse_data(&json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use"},
+            "usage": {"output_tokens": 10}
+        })),
+        sse_data(&json!({"type": "message_stop"})),
+    ]);
+    let round2_eof = Canned::sse(vec![
+        sse_data(&json!({
+            "type": "message_start",
+            "message": {"id": "msg_r2", "model": "claude-sonnet-4-5", "usage": {"input_tokens": 100, "output_tokens": 0}}
+        })),
+        sse_data(&json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 25}
+        })),
+    ]);
+    let (base2, _rx2) = serve(vec![round1, round2_eof]);
+    let (_t2, mut ctx2) = mk_ctx("anthropicApi", json!({"base_url": base2}), Some(CANARY));
+    ctx2.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+    let factory = Arc::new(InProcessTammaFactory::default());
+    let (_s2, exec2) = collecting();
+    let exec2 = exec2.with_approvals(Arc::new(FnApprovals(|_: &ApprovalRequest| {
+        ApprovalDecision::AllowOnce
+    })));
+    let err2 = http_driver(HttpApi::Anthropic)
+        .with_tool_host(factory)
+        .run_turn_streaming(&ctx2, &req("claude-sonnet-4-5", "hi"), &exec2)
+        .unwrap_err();
+    let p2 = err2
+        .partial_outcome
+        .as_deref()
+        .expect("round 1 + in-flight round 2 must attach partial_outcome");
+    assert_eq!(p2.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(p2.usage.input_tokens, 150);
+    assert_eq!(p2.usage.output_tokens, 35);
+    assert_eq!(p2.model_usage.len(), 1);
+    assert_eq!(p2.model_usage[0].usage.input_tokens, 150);
+    assert_eq!(p2.model_usage[0].usage.output_tokens, 35);
+}
+
+#[test]
+fn http_responses_failed_and_openrouter_error_preserve_usage_and_cost() {
+    // 1. OpenAI Responses API `response.failed` carrying 150 tokens.
+    let failed_resp = Canned::sse(vec![
+        sse_data(&json!({
+            "type": "response.created",
+            "response": {"id": "resp_fail_1", "model": "gpt-5"}
+        })),
+        sse_data(&json!({
+            "type": "response.failed",
+            "response": {
+                "id": "resp_fail_1",
+                "model": "gpt-5",
+                "usage": {"input_tokens": 100, "output_tokens": 50},
+                "error": {"code": "server_error", "message": "upstream failed"}
+            }
+        })),
+    ]);
+    let (base1, _rx1) = serve(vec![failed_resp]);
+    let (_t1, ctx1) = mk_ctx(
+        "openaiApi",
+        json!({"api_mode": "responses", "base_url": base1}),
+        Some(CANARY),
+    );
+    let (_s1, exec1) = collecting();
+    let err1 = http_driver(HttpApi::OpenAi)
+        .run_turn_streaming(&ctx1, &req("gpt-5", "hi"), &exec1)
+        .unwrap_err();
+    let p1 = err1
+        .partial_outcome
+        .as_deref()
+        .expect("response.failed must attach its 150 tokens via partial_outcome");
+    assert_eq!(p1.model.as_deref(), Some("gpt-5"));
+    assert_eq!(p1.usage.input_tokens, 100);
+    assert_eq!(p1.usage.output_tokens, 50);
+    assert_eq!(p1.usage.total(), 150);
+
+    // 2. OpenRouter chat stream error frame carrying $0.42 reported cost and tokens.
+    let or_err = Canned::sse(vec![sse_data(&json!({
+        "id": "gen_err_1",
+        "model": "anthropic/claude-sonnet-4.5",
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.42},
+        "error": {"code": 502, "message": "upstream provider overloaded"}
+    }))]);
+    let (base2, _rx2) = serve(vec![or_err]);
+    let (_t2, ctx2) = mk_ctx("openrouter", json!({"base_url": base2}), Some(CANARY));
+    let (_s2, exec2) = collecting();
+    let err2 = http_driver(HttpApi::OpenRouter)
+        .run_turn_streaming(&ctx2, &req("anthropic/claude-sonnet-4.5", "hi"), &exec2)
+        .unwrap_err();
+    let p2 = err2
+        .partial_outcome
+        .as_deref()
+        .expect("OpenRouter error frame must preserve $0.42 cost via partial_outcome");
+    assert_eq!(p2.model.as_deref(), Some("anthropic/claude-sonnet-4.5"));
+    assert_eq!(p2.reported_cost_micros, Some(420_000));
+    assert_eq!(p2.usage.total(), 15);
+}
+
+#[test]
+fn opencode_replayed_step_finish_with_same_part_id_does_not_double_count() {
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({
+            "type": "message.updated",
+            "properties": {"sessionID": "oc-dup", "info": {"id": "m1", "role": "assistant", "modelID": "claude-sonnet-4-5"}}
+        }));
+        // Same `step-finish` part replayed twice with identical `part.id`.
+        for _ in 0..2 {
+            p.emit(json!({
+                "type": "message.part.updated",
+                "properties": {
+                    "sessionID": "oc-dup",
+                    "part": {
+                        "id": "part_sf_1",
+                        "type": "step-finish",
+                        "messageID": "m1",
+                        "cost": 0.10,
+                        "tokens": {"input": 100, "output": 10}
+                    }
+                }
+            }));
+        }
+        p.emit(json!({"type": "session.idle", "properties": {"sessionID": "oc-dup"}}));
+    });
+    let (_t, ctx) = mk_ctx("opencode", json!({}), None);
+    let (_s, exec) = collecting();
+    let out = harness(ExtraHarness::OpenCode, connector)
+        .run_turn_streaming(&ctx, &req("claude-sonnet-4-5", "hi"), &exec)
+        .unwrap();
+    assert_eq!(out.usage.input_tokens, 100);
+    assert_eq!(out.usage.output_tokens, 10);
+    assert_eq!(out.usage.total(), 110);
+    assert_eq!(out.reported_cost_micros, Some(100_000));
+    assert_eq!(out.model_usage.len(), 1);
+    assert_eq!(out.model_usage[0].usage.total(), 110);
+    assert_eq!(out.model_usage[0].reported_cost_micros, Some(100_000));
+}
+
+#[test]
+fn gemini_error_with_only_stats_models_derives_aggregate_usage() {
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({
+            "type": "result",
+            "session_id": "gem-err-stats",
+            "status": "error",
+            "error": {"message": "429 quota exceeded"},
+            "stats": {
+                "models": {
+                    "gemini-4-neon": {
+                        "tokens": {"input": 100, "candidates": 30}
+                    }
+                }
+            }
+        }));
+    });
+    let (_t, ctx) = mk_ctx("gemini", json!({}), None);
+    let (_s, exec) = collecting();
+    let err = harness(ExtraHarness::Gemini, connector)
+        .run_turn_streaming(&ctx, &req("gemini-4-neon", "hi"), &exec)
+        .unwrap_err();
+    let partial = err
+        .partial_outcome
+        .as_deref()
+        .expect("Gemini error with stats.models must preserve derived aggregate usage");
+    assert_eq!(partial.usage.input_tokens, 100);
+    assert_eq!(partial.usage.output_tokens, 30);
+    assert_eq!(partial.usage.total(), 130);
+    assert_eq!(partial.model_usage.len(), 1);
+    assert_eq!(partial.model_usage[0].model, "gemini-4-neon");
+    assert_eq!(partial.model_usage[0].usage.total(), 130);
+}
+
+#[test]
+fn http_cost_only_error_frames_preserve_previously_reported_tokens() {
+    // 1. OpenRouter chat error frame carrying only `usage.cost` must not wipe 150 previously
+    //    reported tokens.
+    let chat_canned = Canned::sse(vec![
+        sse_data(&json!({
+            "id": "gen1",
+            "model": "gpt-5",
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+            "choices": []
+        })),
+        sse_data(&json!({
+            "id": "gen1",
+            "model": "gpt-5",
+            "usage": {"cost": 0.42},
+            "error": {"code": 502, "message": "upstream provider overloaded"}
+        })),
+    ]);
+    let (chat_base, _chat_rx) = serve(vec![chat_canned]);
+    let (_t1, chat_ctx) = mk_ctx("openrouter", json!({"base_url": chat_base}), Some(CANARY));
+    let (_s1, chat_exec) = collecting();
+    let chat_partial = http_driver(HttpApi::OpenRouter)
+        .run_turn_streaming(&chat_ctx, &req("gpt-5", "hi"), &chat_exec)
+        .unwrap_err()
+        .partial_outcome
+        .expect("chat error with prior usage + cost must attach partial_outcome");
+    assert_eq!(chat_partial.usage.input_tokens, 100);
+    assert_eq!(chat_partial.usage.output_tokens, 50);
+    assert_eq!(chat_partial.usage.total(), 150);
+    assert_eq!(chat_partial.reported_cost_micros, Some(420_000));
+
+    // 2. Responses `response.failed` with nested token counts + outer `usage.cost` must preserve
+    //    both the 150 tokens and $0.42 cost.
+    let resp_canned = Canned::sse(vec![sse_data(&json!({
+        "type": "response.failed",
+        "usage": {"cost": 0.42},
+        "response": {
+            "id": "resp1",
+            "model": "gpt-5",
+            "usage": {"input_tokens": 100, "output_tokens": 50},
+            "error": {"code": "server_error", "message": "upstream failed"}
+        }
+    }))]);
+    let (resp_base, _resp_rx) = serve(vec![resp_canned]);
+    let (_t2, resp_ctx) = mk_ctx(
+        "openaiApi",
+        json!({"api_mode": "responses", "base_url": resp_base}),
+        Some(CANARY),
+    );
+    let (_s2, resp_exec) = collecting();
+    let resp_partial = http_driver(HttpApi::OpenAi)
+        .run_turn_streaming(&resp_ctx, &req("gpt-5", "hi"), &resp_exec)
+        .unwrap_err()
+        .partial_outcome
+        .expect("response.failed with nested tokens + outer cost must attach partial_outcome");
+    assert_eq!(resp_partial.usage.input_tokens, 100);
+    assert_eq!(resp_partial.usage.output_tokens, 50);
+    assert_eq!(resp_partial.usage.total(), 150);
+    assert_eq!(resp_partial.reported_cost_micros, Some(420_000));
 }

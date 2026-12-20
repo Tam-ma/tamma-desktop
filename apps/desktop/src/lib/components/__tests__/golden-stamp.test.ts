@@ -110,7 +110,7 @@ afterEach(() => {
 });
 
 describe("Tam golden completion stamp", () => {
-  it("projects WORKFLOW.COMPLETION.CHECKED and shows the stamp ONLY on all_done", () => {
+  it("projects WORKFLOW.COMPLETION.CHECKED and shows the stamp ONLY on all_done", async () => {
     expect(PROJECTED_TYPES).toContain("WORKFLOW.COMPLETION.CHECKED");
 
     daemon.state.projects = [makeProject("shop", "shop-utils")];
@@ -207,6 +207,229 @@ describe("Tam golden completion stamp", () => {
       expect(screen.queryByTestId("tam-stamp"), `verdict ${String(payload.verdict)}`).toBeNull();
       view.unmount();
     }
+
+    // Whitespace-only reason on cannot_check_here is trimmed and rejected during projection so
+    // it MUST block the stamp just like Rust does.
+    daemon.state.projects = [makeProject("cal-blank", "roombook")];
+    daemon.state.activeProjectId = "cal-blank";
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv(
+          "WORKFLOW.COMPLETION.CHECKED",
+          {
+            workflow_id: "wf-cal-blank-reason",
+            verdict: "all_done",
+            checks: [{ id: "ask_completed", ok: true }],
+            asked_items: [
+              {
+                text: "Verify an in-place refresh in a subscribed calendar",
+                done: false,
+                cannot_check_here: true,
+                reason: "   ",
+              },
+            ],
+            missing_items: [],
+            summary: "Merged into main",
+            next_step: null,
+          },
+          [{ key: "projectId", value: "cal-blank" }],
+        ),
+      ],
+      false,
+      [],
+    );
+    const blankView = render(OrcThread);
+    expect(screen.queryByTestId("tam-stamp")).toBeNull();
+    blankView.unmount();
+
+    // Items marked cannot_check_here use the distinct `done_with_outside_checks` verdict (never
+    // plain `all_done` / TamStamp) and render once in the structured localized section (in both
+    // English and Arabic), without duplicating the item or leaking hardcoded English into Arabic.
+    daemon.state.projects = [makeProject("cal", "roombook")];
+    daemon.state.activeProjectId = "cal";
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv(
+          "WORKFLOW.COMPLETION.CHECKED",
+          {
+            workflow_id: "wf-cal-done",
+            verdict: "done_with_outside_checks",
+            checks: [{ id: "ask_completed", ok: true }],
+            asked_items: [
+              { text: "Keep calendar UID", done: true },
+              {
+                text: "Verify an in-place refresh in a subscribed calendar",
+                done: false,
+                cannot_check_here: true,
+                dependency: "subscribed calendar",
+                limitation: "not_installed",
+                reason: "Requires a real calendar app",
+              },
+            ],
+            cannot_check_here: [
+              {
+                text: "Verify an in-place refresh in a subscribed calendar",
+                dependency: "subscribed calendar",
+                limitation: "not_installed",
+                reason: "Requires a real calendar app",
+              },
+            ],
+            missing_items: [],
+            summary:
+              "Merged into main · 2 of 2 checks passing — Outside checks not run here: Verify an in-place refresh in a subscribed calendar (subscribed calendar: Requires a real calendar app)",
+            next_step: null,
+          },
+          [{ key: "projectId", value: "cal" }],
+        ),
+      ],
+      false,
+      [],
+    );
+    const calDone = render(OrcThread);
+    const calCard = screen.getByTestId("run-completion-card");
+    expect(calCard).toHaveAttribute("data-verdict", "done_with_outside_checks");
+    expect(within(calCard).queryByTestId("tam-stamp")).not.toBeInTheDocument();
+    expect(within(calCard).getByTestId("completion-done-outside-checks")).toHaveTextContent(
+      "Done — outside checks remain",
+    );
+    expect(within(calCard).getByTestId("completion-asked-items")).toHaveTextContent(
+      "You asked for: Keep calendar UID ✓",
+    );
+    expect(within(calCard).getByTestId("completion-cannot-check-here")).toHaveTextContent(
+      "Can't be checked here: Verify an in-place refresh in a subscribed calendar (subscribed calendar: Requires a real calendar app)",
+    );
+    expect(
+      (calCard.textContent ?? "").split("Verify an in-place refresh in a subscribed calendar").length - 1,
+    ).toBe(1);
+
+    // Switch to Arabic: localized heading & label, no hardcoded English "Can't be checked here" or
+    // "Outside checks not run here", rendered once.
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    await waitFor(() =>
+      expect(within(calCard).getByTestId("completion-done-outside-checks")).toHaveTextContent(
+        "اكتمل — بقيت فحوصات خارجية",
+      ),
+    );
+    expect(within(calCard).getByTestId("completion-cannot-check-here")).toHaveTextContent(
+      "لا يمكن التحقّق منه هنا: Verify an in-place refresh in a subscribed calendar (subscribed calendar: Requires a real calendar app)",
+    );
+    expect(calCard.textContent ?? "").not.toContain("Can't be checked here");
+    expect(calCard.textContent ?? "").not.toContain("Outside checks not run here");
+    expect(
+      (calCard.textContent ?? "").split("Verify an in-place refresh in a subscribed calendar").length - 1,
+    ).toBe(1);
+    i18n.setLocale("en");
+    calDone.unmount();
+
+    // Legacy `all_done` completion events containing outside checks also render as finished
+    // (`done_with_outside_checks`), never as `not_finished` next to a merged summary.
+    daemon.state.projects = [makeProject("legacy-cal", "roombook")];
+    daemon.state.activeProjectId = "legacy-cal";
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv(
+          "WORKFLOW.COMPLETION.CHECKED",
+          {
+            workflow_id: "wf-legacy-outside",
+            verdict: "all_done",
+            checks: [{ id: "ask_completed", ok: true }],
+            asked_items: [
+              { text: "Keep calendar UID", done: true },
+              {
+                text: "Verify in Apple Calendar",
+                done: false,
+                cannot_check_here: true,
+                reason: "Apple Calendar is not installed here",
+              },
+            ],
+            cannot_check_here: [
+              {
+                text: "Verify in Apple Calendar",
+                reason: "Apple Calendar is not installed here",
+              },
+            ],
+            missing_items: [],
+            summary: "Merged into main · 2 of 2 checks passing",
+            next_step: null,
+          },
+          [{ key: "projectId", value: "legacy-cal" }],
+        ),
+      ],
+      false,
+      [],
+    );
+    const legacyDone = render(OrcThread);
+    const legacyCard = screen.getByTestId("run-completion-card");
+    expect(legacyCard).toHaveAttribute("data-verdict", "done_with_outside_checks");
+    expect(within(legacyCard).queryByTestId("completion-not-finished")).not.toBeInTheDocument();
+    expect(within(legacyCard).getByTestId("completion-done-outside-checks")).toHaveTextContent(
+      "Done — outside checks remain",
+    );
+    expect(within(legacyCard).getByTestId("completion-cannot-check-here")).toHaveTextContent(
+      "Can't be checked here: Verify in Apple Calendar (Apple Calendar is not installed here)",
+    );
+    legacyDone.unmount();
+
+    // Round 11 finding 3: an unfinished local item accepted as is (`ask_completed` overridden)
+    // alongside an approved outside check follows Rust's `done_with_outside_checks` verdict
+    // instead of rendering as `not_finished` with the accepted typo as the failure reason.
+    daemon.state.projects = [makeProject("override-outside", "roombook")];
+    daemon.state.activeProjectId = "override-outside";
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv(
+          "WORKFLOW.COMPLETION.CHECKED",
+          {
+            workflow_id: "wf-override-outside",
+            verdict: "done_with_outside_checks",
+            checks: [{ id: "ask_completed", ok: true }],
+            overridden_checks: ["ask_completed"],
+            asked_items: [
+              { text: "Fix the typo in preferences", done: false },
+              {
+                text: "Verify Slack sync",
+                done: false,
+                cannot_check_here: true,
+                dependency: "Slack",
+                limitation: "no_account_or_credentials",
+                reason: "No Slack account",
+              },
+            ],
+            cannot_check_here: [
+              {
+                text: "Verify Slack sync",
+                dependency: "Slack",
+                limitation: "no_account_or_credentials",
+                reason: "No Slack account",
+              },
+            ],
+            missing_items: ["Fix the typo in preferences"],
+            summary:
+              "Merged into main (accepted as is despite ask_completed) — Outside checks not run here: Verify Slack sync (Slack: No Slack account)",
+            next_step: null,
+          },
+          [{ key: "projectId", value: "override-outside" }],
+        ),
+      ],
+      false,
+      [],
+    );
+    const overrideDone = render(OrcThread);
+    const overrideCard = screen.getByTestId("run-completion-card");
+    expect(overrideCard).toHaveAttribute("data-verdict", "done_with_outside_checks");
+    expect(within(overrideCard).queryByTestId("completion-not-finished")).not.toBeInTheDocument();
+    expect(within(overrideCard).getByTestId("completion-done-outside-checks")).toHaveTextContent(
+      "Done — outside checks remain",
+    );
+    expect(within(overrideCard).getByTestId("completion-cannot-check-here")).toHaveTextContent(
+      "Can't be checked here: Verify Slack sync (Slack: No Slack account)",
+    );
+    overrideDone.unmount();
   });
 
   it("uses the exact same Arabic stamp art in English and Arabic with localized label and tooltip", async () => {
