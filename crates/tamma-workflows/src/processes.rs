@@ -1538,9 +1538,12 @@ mod tests {
         fn signal(&self, target: Target, start: u64, signal: Signal) -> std::io::Result<()> {
             if self.ends_before_signal {
                 *self.now.lock().unwrap() = Seen::Gone;
+                #[cfg(unix)]
                 return Err(std::io::Error::from_raw_os_error(
                     nix::errno::Errno::ESRCH as i32,
                 ));
+                #[cfg(not(unix))]
+                return Err(std::io::ErrorKind::NotFound.into());
             }
             if self.refuse_signals || self.seen(target.pid) != Seen::Alive(start) {
                 return Err(std::io::ErrorKind::PermissionDenied.into());
