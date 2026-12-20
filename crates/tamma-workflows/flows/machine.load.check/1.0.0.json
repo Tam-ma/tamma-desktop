@@ -1,8 +1,11 @@
 {
   "id": "machine.load.check",
-  "version": 1,
+  "version": "1.0.0",
+  "requires": {
+    "engine": ">=2"
+  },
   "title": "Check how busy this computer is",
-  "description": "Read CPU load, memory, free disk on Tamma's volume and the project's, and the busiest processes, each tied to the Tamma run, thread or project that started it or marked not Tamma's. Judge the reading against this flow's limits, which the Orchestrator also applies before heavy steps (builds, test runs, browsers), and stop the processes Tamma's ended runs left behind.",
+  "description": "Read CPU load, memory, free disk on Tamma's volume and the project's, and the busiest processes, each tied to the Tamma run, thread or project that started it or marked not Tamma's. A value the computer cannot give is listed as unreadable, never taken as fine. Judge the reading against this flow's limits, which the Orchestrator also applies before heavy steps (test runs, builds, mutation runs, browser checks). Count the processes Tamma's ended runs left behind, and stop them only when a person asks.",
   "triggers": {
     "person-request": {},
     "chat-request": {},
@@ -15,7 +18,8 @@
       "action": "load.read",
       "params": {
         "top_processes": 10,
-        "volumes": ["tamma_home", "project"]
+        "volumes": ["tamma_home", "project"],
+        "read_timeout_ms": 2000
       }
     },
     {
@@ -27,8 +31,16 @@
         "min_free_memory_mb": 1024,
         "min_free_disk_mb": 5120,
         "max_heavy_steps": 2,
+        "heavy": {
+          "test_run": {"max": 2},
+          "build": {"max": 1},
+          "mutation_run": {"max": 1},
+          "browser": {"max": 1}
+        },
         "queue_wait_ms": 600000,
-        "recheck_ms": 5000
+        "recheck_ms": 5000,
+        "on_unknown": {"cpu": "proceed", "memory": "proceed", "disk": "proceed"},
+        "on_timeout": {"cpu": "proceed", "memory": "proceed", "disk": "fail", "heavy_steps": "proceed"}
       }
     },
     {
@@ -36,7 +48,7 @@
       "stage_id": "leftovers",
       "action": "load.leftovers",
       "params": {
-        "stop": true
+        "stop_on": ["person-request"]
       }
     },
     {

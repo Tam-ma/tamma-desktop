@@ -14,8 +14,12 @@ use std::time::{Duration, Instant};
 /// Governance CLI commands refuse to execute whenever this marker is present, regardless of TTY.
 pub const AGENT_SESSION_ENV: &str = "TAMMA_AGENT_SESSION";
 
-/// Per pid: how many guards hold it, and the provider turn it was started for.
-type PidEntries = HashMap<u32, (usize, Option<String>)>;
+/// Per pid: how many guards hold it, the provider turn it was started for, and its start time
+/// when registered ([`AgentPidRegistry::set_start_probe`]).
+type PidEntries = HashMap<u32, (usize, Option<String>, Option<u64>)>;
+
+/// Reads a process's start time (the probe's own units); `None` when the OS cannot say.
+type StartProbe = Box<dyn Fn(u32) -> Option<u64> + Send + Sync>;
 
 /// Refcounted registry of live provider/agent child OS process IDs.
 ///
@@ -34,6 +38,7 @@ pub struct AgentPidRegistry {
     sealed: Arc<AtomicBool>,
     seal_lock: Arc<Mutex<()>>,
     seal_hook: Arc<OnceLock<SealHook>>,
+    start_probe: Arc<OnceLock<StartProbe>>,
     /// Lets a caller stop new launches for a moment ([`hold_launches`](Self::hold_launches)).
     gate: Arc<LaunchGate>,
     /// False for the [`for_quiet_checks`](Self::for_quiet_checks) view: its launches are
@@ -91,6 +96,7 @@ impl AgentPidRegistry {
             sealed: Arc::new(AtomicBool::new(false)),
             seal_lock: Arc::new(Mutex::new(())),
             seal_hook: Arc::new(OnceLock::new()),
+            start_probe: Arc::new(OnceLock::new()),
             gate: Arc::default(),
             seals: true,
         }
@@ -123,6 +129,13 @@ impl AgentPidRegistry {
     /// most one; later calls are ignored). Set it before anything can launch.
     pub fn set_seal_hook(&self, hook: impl Fn() -> std::io::Result<()> + Send + Sync + 'static) {
         let _ = self.seal_hook.set(Box::new(hook));
+    }
+
+    /// Sets how a registered process's start time is read (at most one; later calls are
+    /// ignored), so [`turn_if_started`](Self::turn_if_started) can tell a process from a later
+    /// one that reuses its id.
+    pub fn set_start_probe(&self, probe: impl Fn(u32) -> Option<u64> + Send + Sync + 'static) {
+        let _ = self.start_probe.set(Box::new(probe));
     }
 
     /// The pre-launch step every agent process, terminal and provider turn takes **before**
@@ -169,9 +182,10 @@ impl AgentPidRegistry {
     /// guard is dropped.
     pub fn register(&self, pid: u32) -> AgentPidGuard {
         let turn = CURRENT_TURN.with(|c| c.borrow().clone());
+        let start = self.start_probe.get().and_then(|probe| probe(pid));
         {
             let mut map = self.pids.lock().unwrap_or_else(|p| p.into_inner());
-            let entry = map.entry(pid).or_insert((0, None));
+            let entry = map.entry(pid).or_insert((0, None, start));
             entry.0 += 1;
             if turn.is_some() {
                 entry.1 = turn;
@@ -219,7 +233,19 @@ impl AgentPidRegistry {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&pid)
-            .and_then(|(_, t)| t.clone())
+            .and_then(|(_, t, _)| t.clone())
+    }
+
+    /// For a registered process that is still the one registered (its start time read then is
+    /// `start`): `Some` with the provider turn it was started for, when known. `None` for an id
+    /// not registered, or registered without a start time, or now used by a later process.
+    pub fn turn_if_started(&self, pid: u32, start: u64) -> Option<Option<String>> {
+        self.pids
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&pid)
+            .filter(|(_, _, s)| *s == Some(start))
+            .map(|(_, t, _)| t.clone())
     }
 
     /// Snapshot of all currently registered provider/agent child PIDs in this registry.
@@ -313,7 +339,7 @@ impl AgentPidGuard {
 impl Drop for AgentPidGuard {
     fn drop(&mut self) {
         let mut map = self.registry.pids.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((count, _)) = map.get_mut(&self.pid) {
+        if let Some((count, ..)) = map.get_mut(&self.pid) {
             if *count <= 1 {
                 map.remove(&self.pid);
             } else {
@@ -494,6 +520,24 @@ mod tests {
         assert_eq!(AgentPidRegistry::new().turn_of(pid), None, "per daemon");
         drop((g, o));
         assert_eq!(reg.turn_of(pid), None);
+    }
+
+    #[test]
+    fn a_process_is_tied_to_its_turn_only_while_its_start_time_matches() {
+        let reg = AgentPidRegistry::new();
+        let (pid, unprobed) = (4_000_005, 4_000_006);
+        // Registered before any probe: no start time, so never tied by one.
+        let u = reg.register(unprobed);
+        reg.set_start_probe(move |p| (p == pid).then_some(77));
+        let g = {
+            let _scope = enter_turn("turn-b");
+            reg.register(pid)
+        };
+        assert_eq!(reg.turn_if_started(pid, 77), Some(Some("turn-b".into())));
+        assert_eq!(reg.turn_if_started(pid, 78), None, "a later process with the id");
+        assert_eq!(reg.turn_if_started(unprobed, 77), None);
+        drop((g, u));
+        assert_eq!(reg.turn_if_started(pid, 77), None);
     }
 }
 

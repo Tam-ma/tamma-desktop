@@ -616,9 +616,23 @@ impl Workflows {
                 &output_of(wf, "processes.stop"),
             ),
             "load.read" => self.load_read(wf, &params_of(action, params)?),
-            "load.judge" => self.load_judge(wf, &params_of(action, params)?),
-            "load.leftovers" => self.load_leftovers(wf, &params_of(action, params)?),
-            "load.report" => self.load_report(wf, stage_id),
+            "load.judge" => {
+                self.load_judge(&output_of(wf, "load.read"), &params_of(action, params)?)
+            }
+            "load.leftovers" => self.load_leftovers(
+                wf,
+                &stamp(wf),
+                &output_of(wf, "load.read"),
+                &params_of(action, params)?,
+            ),
+            "load.report" => self.load_report(
+                wf,
+                stage_id,
+                &stamp(wf),
+                &output_of(wf, "load.read"),
+                &output_of(wf, "load.judge"),
+                &output_of(wf, "load.leftovers"),
+            ),
             // `check_params` above knows every primitive: what is left is `repos.report`.
             _ => self.repos_report(wf, stage_id),
         }

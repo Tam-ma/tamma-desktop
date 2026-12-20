@@ -624,6 +624,15 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     // unattended origin. Computed once here, never re-read per request.
     server_state.unattended_origin = config.user_session_secret.is_none()
         && tamma_core::unattended::origin(config.state_root.path());
+    // A registered agent process keeps its start time, so a later process reusing its id is
+    // never tied to its turn (machine.load.read).
+    server_state.agent_pids.set_start_probe(|pid| {
+        use tamma_workflows::processes::{OsProcesses, ProcessControl, Seen};
+        match OsProcesses.seen(pid) {
+            Seen::Alive(start) => Some(start),
+            Seen::Gone | Seen::Unknown => None,
+        }
+    });
     if unattended {
         // Setup is over before anything runs: the first agent process, terminal or provider
         // turn seals the folder first, and does not start when sealing fails.
@@ -833,7 +842,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         // The Orchestrator's gate before heavy steps, with machine.load.check's limits.
         if config.load_gate {
             wf.set_load_gate(
-                Arc::new(tamma_workflows::machine::OsLoad::default()),
+                tamma_workflows::machine::OsLoad::shared(),
                 tamma_workflows::shared_flows::loaded().clone(),
             );
         }
@@ -1089,6 +1098,10 @@ async fn cleanup_failed_start(
 ) {
     shutdown.cancel();
     state.turns.cancel_all();
+    // Heavy steps queued at the load gate leave the queue now.
+    if let Some(wf) = &state.workflows {
+        wf.close_load_gate();
+    }
     if let Some(g) = state.github.clone() {
         g.shutdown(drain_timeout).await;
     }
@@ -2112,6 +2125,10 @@ async fn serve(
     tracker.close();
     // Live provider turns end now: pending approvals deny (fail closed), workers wind down.
     state.turns.cancel_all();
+    // Heavy steps queued at the load gate leave the queue now.
+    if let Some(wf) = &state.workflows {
+        wf.close_load_gate();
+    }
     // A storage measurement still walking folders stops at its next check.
     state.storage.cancel();
     if tokio::time::timeout(config.drain_timeout, tracker.wait())

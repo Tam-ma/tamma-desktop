@@ -6422,6 +6422,10 @@ impl Workflows {
             worktree_path.as_deref(),
         )?;
 
+        // Starting the app and the browser and checking the screens is one heavy step: the
+        // load gate may hold it first, and its place is held until the app is stopped.
+        let browser_place =
+            self.heavy_permit(Some(&wf.workflow_id), crate::machine::HeavyKind::Browser)?;
         // Start or locate the app under test in `preview_root` (the exact checkout governed above).
         let (target_url, app_guard) = match resolve_app_under_test(
             preview_url,
@@ -6550,6 +6554,7 @@ impl Workflows {
             }
         }
         drop(app_guard);
+        drop(browser_place);
         drop(preview_worktree_guard);
         self.finish_visual_verify(wf, stage_id, result)
     }

@@ -2578,6 +2578,8 @@ impl Workflows {
                 None => WorkAfter::Nothing,
             })
         })?;
+        // A heavy step of this run waiting at the load gate leaves the queue now.
+        self.wake_load_gate();
         if let Some(remote) = remote {
             self.requirements_after(remote);
         }

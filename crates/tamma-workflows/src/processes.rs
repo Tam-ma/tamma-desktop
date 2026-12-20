@@ -731,7 +731,7 @@ impl Workflows {
     }
 
     /// The project and thread of a run, whichever engine runs it; `None` for no such run.
-    fn owner_of_run(&self, workflow_id: &str) -> Result<Option<(String, Option<String>)>> {
+    pub(crate) fn owner_of_run(&self, workflow_id: &str) -> Result<Option<(String, Option<String>)>> {
         self.read(|c| {
             let workflow = c
                 .query_row(
@@ -842,7 +842,7 @@ impl Workflows {
     }
 
     /// The open records of `project_id`, oldest first, each with whether its run is live.
-    fn open_records(&self, project_id: &str) -> Result<Vec<(RecordedRow, bool)>> {
+    pub(crate) fn open_records(&self, project_id: &str) -> Result<Vec<(RecordedRow, bool)>> {
         self.read(|c| {
             let mut stmt = c.prepare(&format!(
                 "SELECT {ROW_COLUMNS}, {RUN_LIVE} FROM recorded_processes p
@@ -855,6 +855,22 @@ impl Workflows {
                 .into_iter()
                 .filter_map(|(row, live)| Some((row?, live)))
                 .collect())
+        })
+    }
+
+    /// Every open record, oldest first, at most `cap` of them; whether there were more.
+    pub(crate) fn recorded_open(&self, cap: usize) -> Result<(Vec<RecordedRow>, bool)> {
+        self.read(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {ROW_COLUMNS} FROM recorded_processes p
+                 WHERE p.ended_at IS NULL ORDER BY p.id LIMIT ?1"
+            ))?;
+            let mut rows = stmt
+                .query_map([i64::try_from(cap).unwrap_or(i64::MAX).saturating_add(1)], row_of)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let limited = rows.len() > cap;
+            rows.truncate(cap);
+            Ok((rows.into_iter().flatten().collect(), limited))
         })
     }
 

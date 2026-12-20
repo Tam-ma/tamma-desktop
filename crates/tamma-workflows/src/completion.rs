@@ -9355,11 +9355,14 @@ impl Workflows {
         self.ensure_deps_ready_for_path(dir)
             .map_err(|e| e.to_string())?;
         let mutation_timeout = exact_proof_mutation_timeout(self.cfg.limits.test_timeout);
-        let mut run = || {
-            self.heavy_step(Some(wf), crate::machine::HeavyKind::MutationRun, || {
-                self.cfg.ports.runner.run(dir, test, mutation_timeout)
-            })
-        };
+        // The whole sweep is one heavy step: its place is held until the proofs are made.
+        let _place = self
+            .heavy_permit(
+                Some(&wf.workflow_id),
+                crate::machine::HeavyKind::MutationRun,
+            )
+            .map_err(|e| e.to_string())?;
+        let mut run = || self.cfg.ports.runner.run(dir, test, mutation_timeout);
         // The runs are made once: an earlier check's verdict holds while the literal's file
         // has the same diff (the landed commit after the check before merge). The check before
         // merge keeps its proofs in the done evidence; a completion check, in its test cache.
