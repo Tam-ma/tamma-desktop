@@ -664,7 +664,8 @@ const RUN_LIVE: &str = "(EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id =
 
 /// Whether a record's run still holds it, over a row `p`, with `:sweep` and `:instance` bound:
 /// its run is live ([`RUN_LIVE`]); in a run of the start sweep, only when this instance made the
-/// record. After a restart no process of the old daemon belongs to a live turn.
+/// record. After a restart no process of the old daemon belongs to a live turn. Only the daemon
+/// calls `recover`, so only the daemon sweeps.
 const HELD: &str = "((:sweep = 0 OR p.instance_id IS :instance) AND {RUN_LIVE})";
 
 fn held() -> String {
@@ -1579,9 +1580,9 @@ impl Workflows {
     /// none, until a stop run of the project ends. Marked before the start, which a host driver
     /// may begin driving at once.
     fn start_stop_on_run_end(&self, project: &str, sweep: bool) {
-        if sweep {
-            crate::service::lock(&self.start_sweeps).insert(project.to_owned());
-        }
+        // Marked here only when not marked yet; cleared below unless a run of the flow started
+        // or was joined, whose end clears it.
+        let marked = sweep && crate::service::lock(&self.start_sweeps).insert(project.to_owned());
         // Waiting before the start looks for a run already going: one that answers it is live
         // after this, so its end finds this trigger.
         let trigger = crate::service::lock(&self.stop_reruns).wait(project);
@@ -1599,6 +1600,7 @@ impl Workflows {
         }
         // A run of its own (or none, for the reason given) answers it: nothing waits.
         crate::service::lock(&self.stop_reruns).drop_one(trigger);
+        let mut going = false;
         let driven = started.and_then(|reply| match reply["workflow_id"].as_str() {
             _ if reply["reason"] == crate::shared_flows::UNAVAILABLE => {
                 self.say_flow_unavailable(STOP_FLOW, project, trigger::RUN_ENDED)
@@ -1606,14 +1608,19 @@ impl Workflows {
             Some(id) if reply["skipped"] == false => {
                 // The start asked the host's driver to run it. Without one it runs on a thread
                 // of its own: never on the caller's, whose call a stop's waits would hold up.
-                if self.has_kicker() {
+                let driven = if self.has_kicker() {
                     Ok(())
                 } else {
                     self.drive_stop_elsewhere(id)
-                }
+                };
+                going = driven.is_ok();
+                driven
             }
             _ => Ok(()),
         });
+        if marked && !going {
+            crate::service::lock(&self.start_sweeps).remove(project);
+        }
         if let Err(e) = driven {
             tracing::warn!(
                 code = e.stable_code().unwrap_or("internal"),
