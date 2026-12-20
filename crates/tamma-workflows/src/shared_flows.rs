@@ -44,10 +44,27 @@ pub const FOUND_EVENT: &str = "PROJECT.REPOS.FOUND";
 pub const DISABLED_EVENT: &str = "WORKFLOW.SHARED_FLOW.DISABLED";
 
 /// Every shared flow the app ships, as `(id, definition)`.
-const SHIPPED: &[(&str, &str)] = &[(
-    REPOS_DISCOVER,
-    include_str!("../flows/project.repos.discover.json"),
-)];
+const SHIPPED: &[(&str, &str)] = &[
+    (
+        REPOS_DISCOVER,
+        include_str!("../flows/project.repos.discover.json"),
+    ),
+    (
+        crate::worktree_flow::WORKTREES_PREPARE,
+        include_str!("../flows/run.worktrees.prepare.json"),
+    ),
+];
+
+/// How a shared flow runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Runs {
+    /// As its own run, started by `workflow.shared.run`.
+    #[default]
+    Workflow,
+    /// Inside another step (a run's or a thread's checkout); never started by itself.
+    Inline,
+}
 
 /// What may start a shared flow, and the rule for each trigger.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +81,8 @@ pub struct TriggerRule {
 pub struct SharedFlow {
     pub id: String,
     pub version: u32,
+    #[serde(default)]
+    pub runs: Runs,
     pub title: String,
     pub description: String,
     pub triggers: BTreeMap<String, TriggerRule>,
@@ -115,6 +134,24 @@ pub const PRIMITIVES: &[Primitive] = &[
         mutating: false,
         title: "Report the project's repositories",
     },
+    Primitive {
+        id: "worktree.status",
+        action_key: "platform-task:worktree.status",
+        mutating: false,
+        title: "Look at the checkouts a run already has",
+    },
+    Primitive {
+        id: "worktree.reuse",
+        action_key: "effect:worktree.create",
+        mutating: false,
+        title: "Use the checkout a run already has",
+    },
+    Primitive {
+        id: "worktree.create",
+        action_key: "effect:worktree.create",
+        mutating: true,
+        title: "Make a checkout for the run?",
+    },
 ];
 
 pub fn primitive(id: &str) -> Option<&'static Primitive> {
@@ -142,6 +179,15 @@ impl Loaded {
 
     pub fn broken(&self, id: &str) -> Option<&Broken> {
         self.broken.iter().find(|b| b.id == id)
+    }
+
+    /// The flow `id`, or why there is none: its definition did not load, or no such flow.
+    pub fn get(&self, id: &str) -> std::result::Result<&SharedFlow, String> {
+        match (self.flow(id), self.broken(id)) {
+            (Some(flow), _) => Ok(flow),
+            (None, Some(off)) => Err(off.reason.clone()),
+            (None, None) => Err(format!("there is no shared flow {id}")),
+        }
     }
 }
 
@@ -186,7 +232,7 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
         if !ids.insert(stage_id.as_str()) {
             return Err(format!("step {stage_id} is named twice"));
         }
-        check_params(action, params).map_err(|e| format!("step {stage_id}: {e}"))?;
+        check_params(flow.runs, action, params).map_err(|e| format!("step {stage_id}: {e}"))?;
     }
     if flow.stages.is_empty() {
         return Err("the flow has no step".into());
@@ -194,14 +240,25 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
     Ok(flow)
 }
 
-/// Whether `params` are what the primitive `action` takes.
-fn check_params(action: &str, params: &Value) -> Result<()> {
-    match action {
-        "repos.find" => params_of::<tamma_git::repos::FindParams>(action, params).map(drop),
-        "repos.record" => params_of::<RecordParams>(action, params).map(drop),
-        "repos.report" => params_of::<ReportParams>(action, params).map(drop),
-        other => Err(WorkflowError::invalid(format!(
-            "no primitive action named {other}"
+/// Whether `params` are what the primitive `action` takes, in a flow that runs as `runs`. A
+/// worktree primitive runs only inside a checkout (an inline flow); the others only in a run.
+fn check_params(runs: Runs, action: &str, params: &Value) -> Result<()> {
+    use crate::worktree_flow as wt;
+    match (runs, action) {
+        (Runs::Workflow, "repos.find") => {
+            params_of::<tamma_git::repos::FindParams>(action, params).map(drop)
+        }
+        (Runs::Workflow, "repos.record") => params_of::<RecordParams>(action, params).map(drop),
+        (Runs::Workflow, "repos.report") => params_of::<ReportParams>(action, params).map(drop),
+        (Runs::Inline, "worktree.status") => params_of::<wt::StatusParams>(action, params).map(drop),
+        (Runs::Inline, "worktree.reuse") => params_of::<wt::ReuseParams>(action, params).map(drop),
+        (Runs::Inline, "worktree.create") => params_of::<wt::CreateParams>(action, params).map(drop),
+        (runs, other) => Err(WorkflowError::invalid(format!(
+            "no primitive action named {other} in a flow that runs {}",
+            match runs {
+                Runs::Workflow => "as its own run",
+                Runs::Inline => "inline",
+            }
         ))),
     }
 }
@@ -228,8 +285,13 @@ pub fn is_shared_flow(id: &str) -> bool {
 }
 
 /// The shared flows as workflow definitions, for the catalog.
+/// Only flows that run as their own run are in the catalog; an inline flow is not a run.
 pub fn definitions() -> Vec<WorkflowDefinition> {
-    shipped().iter().map(SharedFlow::definition).collect()
+    shipped()
+        .iter()
+        .filter(|f| f.runs == Runs::Workflow)
+        .map(SharedFlow::definition)
+        .collect()
 }
 
 /// How `repos.record` treats a recorded repository a search no longer finds.
@@ -381,7 +443,7 @@ impl Workflows {
         action: &str,
         params: &Value,
     ) -> Result<Step> {
-        check_params(action, params)?;
+        check_params(Runs::Workflow, action, params)?;
         match action {
             "repos.find" => self.repos_find(wf, params_of(action, params)?),
             "repos.record" => self.repos_record(wf, &params_of::<RecordParams>(action, params)?),
@@ -570,6 +632,11 @@ impl Workflows {
         let flow = flows
             .flow(flow_id)
             .ok_or_else(|| WorkflowError::invalid("unknown shared flow"))?;
+        if flow.runs == Runs::Inline {
+            return Err(WorkflowError::invalid(
+                "this shared flow runs inside a checkout, never by itself",
+            ));
+        }
         let project_id = raw["project_id"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
@@ -679,6 +746,25 @@ mod tests {
         let mut flow: Value = serde_json::from_str(SHIPPED[0].1).unwrap();
         edit(&mut flow);
         flow.to_string()
+    }
+
+    #[test]
+    fn every_primitive_is_a_shipped_matrix_action() {
+        let m = tamma_decide::matrix::shipped_matrix();
+        for p in PRIMITIVES {
+            assert!(m.canonical_action_id(p.action_key).is_some(), "{}", p.id);
+        }
+    }
+
+    #[test]
+    fn getting_a_flow_says_why_there_is_none() {
+        let loaded = load(&[("x.y", "{")]);
+        assert!(loaded.get("x.y").unwrap_err().contains("does not parse"));
+        assert!(loaded.get("z.w").unwrap_err().contains("no shared flow"));
+        assert_eq!(
+            load(SHIPPED).get(REPOS_DISCOVER).unwrap().id,
+            REPOS_DISCOVER
+        );
     }
 
     #[test]

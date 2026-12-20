@@ -222,28 +222,25 @@ pub(crate) fn workflow_checkout(
             )?;
         }
     }
-    if let Some((revision, base_branch)) =
-        remediation.and_then(|r| r["revision"].as_str().zip(r["integration_branch"].as_str()))
-    {
-        return ws.create_revision(
-            &tamma_git::CreateRequest {
-                repo_path: repo.to_owned(),
-                workflow_id: wf.workflow_id.clone(),
-                base_ref: base_branch.to_owned(),
-                mode: tamma_git::CheckoutMode::Branch,
-                start_from_origin: false,
-            },
-            wf.generation,
-            revision,
-        );
-    }
-    ws.create(&tamma_git::CreateRequest {
-        repo_path: repo.to_owned(),
-        workflow_id: wf.workflow_id.clone(),
-        base_ref: wf.params["base_ref"].as_str().unwrap_or("HEAD").to_owned(),
-        mode: tamma_git::CheckoutMode::Branch,
-        start_from_origin: start_from_origin(),
-    })
+    // The checkout comes from the shared flow `run.worktrees.prepare`. A remediation's new
+    // generation starts from its verified commit on the integration branch, never the remote.
+    let revision =
+        remediation.and_then(|r| r["revision"].as_str().zip(r["integration_branch"].as_str()));
+    let plan = crate::worktree_flow::Plan::shipped()?;
+    let checkout = crate::worktree_flow::Checkout {
+        trigger: crate::worktree_flow::WORKFLOW_CHECKOUT,
+        owner: &wf.workflow_id,
+        source: repo,
+        recorded_under: None,
+        project_folder: None,
+        base_ref: match revision {
+            Some((_, base_branch)) => Some(base_branch),
+            None => wf.params["base_ref"].as_str(),
+        },
+        origin_setting: revision.is_none() && start_from_origin(),
+        revision: revision.map(|(commit, _)| (wf.generation, commit)),
+    };
+    Ok(plan.prepare(ws, &checkout)?.record)
 }
 
 /// Which effects [`Workflows::cloud_deliver_effects`] runs for a Tamma AI run's change.

@@ -1,0 +1,39 @@
+{
+  "id": "run.worktrees.prepare",
+  "version": 1,
+  "runs": "inline",
+  "title": "Prepare a run's worktree",
+  "description": "Give a run or a thread its own checkout of the repository it works in: use the one already registered for it, or make one. Runs inside the checkout step of a run or a thread, not by itself.",
+  "triggers": {
+    "workflow-checkout": {},
+    "thread-checkout": {}
+  },
+  "stages": [
+    {
+      "kind": "action",
+      "stage_id": "targets",
+      "action": "worktree.status",
+      "params": {
+        "child_repos": "project"
+      }
+    },
+    {
+      "kind": "action",
+      "stage_id": "reuse",
+      "action": "worktree.reuse",
+      "params": {
+        "registered": "adopt"
+      }
+    },
+    {
+      "kind": "action",
+      "stage_id": "create",
+      "action": "worktree.create",
+      "params": {
+        "base_ref": "HEAD",
+        "start_from_origin": "setting",
+        "setup_from": "project_folder"
+      }
+    }
+  ]
+}

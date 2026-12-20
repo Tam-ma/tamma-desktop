@@ -67,6 +67,7 @@ pub mod role_prompts;
 pub mod schedule;
 pub mod service;
 pub mod shared_flows;
+pub mod worktree_flow;
 pub mod spec_docs;
 pub mod status_answer;
 pub mod status_fix_stale;
