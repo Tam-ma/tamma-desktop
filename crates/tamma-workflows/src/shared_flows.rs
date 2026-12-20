@@ -1200,7 +1200,13 @@ mod tests {
 
     #[test]
     fn a_definition_names_the_engine_it_needs_and_a_newer_one_is_refused() {
-        assert_eq!(ENGINE_API_VERSION, 2);
+        let newer_engine = ENGINE_API_VERSION + 1;
+        // This engine's own version is enough.
+        let exact = discover_with(|f| {
+            f["requires"]["engine"] = json!(format!(">={ENGINE_API_VERSION}"));
+        });
+        let loaded = load(&[(SAMPLE_ID, &exact)]);
+        assert!(loaded.flow(SAMPLE_ID).is_some(), "{:?}", loaded.broken);
         let missing = reason(&discover_with(|f| {
             f.as_object_mut().unwrap().remove("requires");
         }));
@@ -1231,20 +1237,28 @@ mod tests {
                 "{engine}: {why}"
             );
         }
-        let newer = reason(&discover_with(|f| f["requires"]["engine"] = json!(">=3")));
+        let newer = reason(&discover_with(|f| {
+            f["requires"]["engine"] = json!(format!(">={newer_engine}"));
+        }));
         assert_eq!(
             newer,
-            "sample.repos.scan 1.0.0 needs engine >=3; this engine is 2"
+            format!(
+                "sample.repos.scan 1.0.0 needs engine >={newer_engine}; this engine is \
+                 {ENGINE_API_VERSION}"
+            )
         );
         // Said for that reason even when it uses what this engine cannot read.
         let unknown = reason(&discover_with(|f| {
-            f["requires"]["engine"] = json!(">=4");
+            f["requires"]["engine"] = json!(format!(">={newer_engine}"));
             f["stages"][0]["kind"] = json!("a-kind-from-later");
             f["since"] = json!("later");
         }));
         assert_eq!(
             unknown,
-            "sample.repos.scan 1.0.0 needs engine >=4; this engine is 2"
+            format!(
+                "sample.repos.scan 1.0.0 needs engine >={newer_engine}; this engine is \
+                 {ENGINE_API_VERSION}"
+            )
         );
     }
 

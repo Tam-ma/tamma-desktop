@@ -16,7 +16,7 @@ use tamma_git::repos::FoundRepo;
 use tamma_workflows::engine::StageDef;
 use tamma_workflows::shared_flows::{
     load, load_dir, outcome, primitive, FlowStamp, FlowVersion, OnGone, RecordSummary,
-    RepoRegistry, DISABLED_EVENT, FOUND_EVENT, REPOS_EVENT,
+    RepoRegistry, DISABLED_EVENT, ENGINE_API_VERSION, FOUND_EVENT, REPOS_EVENT,
 };
 
 /// One `record_found` call: project, relative folders, gone rule, stamp.
@@ -342,7 +342,8 @@ fn a_version_this_engine_cannot_run_turns_the_flow_off_and_says_which() {
     let mut newer = sample_value();
     let sample = newer.to_string();
     newer["version"] = json!("2.0.0");
-    newer["requires"]["engine"] = json!(">=3");
+    let newer_engine = ENGINE_API_VERSION + 1;
+    newer["requires"]["engine"] = json!(format!(">={newer_engine}"));
     let newer = newer.to_string();
     let flows = load(&[(SAMPLE, &sample), (SAMPLE, &newer)]);
     let refused = wf
@@ -359,7 +360,10 @@ fn a_version_this_engine_cannot_run_turns_the_flow_off_and_says_which() {
     assert_eq!(off[0]["flowVersion"], "2.0.0");
     assert_eq!(
         off[0]["reason"],
-        "sample.repos.scan 2.0.0 needs engine >=3; this engine is 2"
+        format!(
+            "sample.repos.scan 2.0.0 needs engine >={newer_engine}; this engine is \
+             {ENGINE_API_VERSION}"
+        )
     );
 }
 
