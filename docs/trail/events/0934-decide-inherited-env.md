@@ -107,7 +107,10 @@ Shepherd rulings on the re-review at `e1b77291a`:
     cache key. Today it changes no level there: a global config that fails closed only lowers
     a remote to inside or local, never raises it to outside. TAM-133's fix adds it. The
     part-by-part pass reads each part without what an earlier `unset` surely removed, by the
-    whole-command pass's rule; its repeat cache keys on that too. A held call whose decision could
+    whole-command pass's rule; its repeat cache keys on that too. An `eval` of more than plain
+    commands (`eval '(unset X)'`) counts as a shell of its own for `unset`. The Codex read
+    check's no-live-policy fallback is built by `codex_read_fallback_policy`, and its test checks
+    that policy instead of a read timed by the gate's 15 ms walk budget (#991). A held call whose decision could
     not be read or saved is denied with its denial written; when the store refuses that write
     too, the WARN says so (before, it was denied with no row and no log). `tool_allowlist::classify`
     and `is_pure_read_codex_shell` had no caller and are gone.
@@ -170,11 +173,20 @@ Shepherd rulings on the re-review at `e1b77291a`:
   variable and the second, which still inherits it, was scored on that. The cached rules are now
   used only for the same environment and folder. When an input becomes per-command, look at every
   cache that outlives one command.
+- Three tests this PR added had never run before review: `cargo test --workspace` stops at the
+  first failing test binary, so on Linux nothing after `tamma-decide` ran. Each failed for its
+  own reason once it ran: a program from a variable is not read as git, a long uppercase name
+  is never local, and a read timed by the gate's walk budget. When a run stops early, list what
+  it never reached before calling the rest green.
 - That fix exposed a second reader of the line's environment: the part-by-part pass read every
   part with the line's environment, so `unset GIT_CONFIG_GLOBAL; git fetch gl` was 85 in the
   whole-command pass and raised to 101 by its fetch part (`fs.write.outside`, matched by
   fallback). The old one-slot cache hid it by reusing the rules read without the variable. A
   per-command input must reach every pass that reads the command, not only the first.
+- Flattening drops structure: `eval '(unset X)'; git fetch gl` flattened to `unset X ; git fetch
+  gl`, and both passes took the `unset` as one that surely ran (85, an under-ask). Found while
+  asking whether a guard on the joined text could ever fire. A rule that reads flattened parts
+  must know what the flattening threw away.
 - A held `git commit` is refused by the rules (101) before the commit guard is asked, so a test
   that only sends one passes with the guard broken. `held_inherited_env` starts past the rules
   (an answer worked out beforehand, a recorded allow) and keeps a control that is allowed.

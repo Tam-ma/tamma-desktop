@@ -197,11 +197,15 @@ async fn an_inherited_git_dir_blocks_a_recovered_commit() {
 
 /// Through a real step: the hub records the launch's environment where the step's approvals
 /// read it. A variable only the account sets may be exported to `cat`, so a line that sets the
-/// same name is no longer a plain read.
+/// same name is no longer a plain read. Only a script's own kind of name (lowercase, or short
+/// uppercase) is read as one the line sets for itself; a longer uppercase name is left to the
+/// environment, so its value is never known (`normalize::assignment_is_local`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steps_approvals_read_the_environment_the_agent_was_launched_with() {
-    const NAME: &str = "LAUNCH_ONLY_NOTE";
+    const NAME: &str = "launch_only_note";
+    const LONG_UPPER: &str = "LAUNCH_ONLY_NOTE";
     assert_eq!(std::env::var_os(NAME), None);
+    assert_eq!(std::env::var_os(LONG_UPPER), None);
     let w = world().await;
     let entries = json!([{"instance_id": "local", "model": "opus"}]);
     w.hub
@@ -240,12 +244,12 @@ async fn a_steps_approvals_read_the_environment_the_agent_was_launched_with() {
         allowed_tools: vec!["read_file".into(), "edit_file".into(), "bash".into()],
         max_turns: Some(8),
     };
-    let step = |run_id: &str| {
+    let step = |run_id: &str, name: &str| {
         w.account
             .next_interactive_turn(tamma_providers::drivers::scripted::InteractiveTurn {
                 approval_tool: Some("Bash".into()),
                 approval_input: Some(json!({
-                    "command": format!("{NAME}=notes.md; cat \"${NAME}\"")
+                    "command": format!("{name}=notes.md; cat \"${name}\"")
                 })),
                 text_after: "done".into(),
                 ..Default::default()
@@ -264,9 +268,19 @@ async fn a_steps_approvals_read_the_environment_the_agent_was_launched_with() {
             .expect("the tool was asked about")
     };
     assert_eq!(
-        step("run-env-control"),
+        step("run-env-control", NAME),
         ApprovalDecision::AllowOnce,
         "the control: a local variable is read"
+    );
+    // The same line with a long uppercase name: its value is not known, so the read may be
+    // outside the run (90), above the step's dial, and a step cannot ask a person.
+    assert_eq!(
+        step("run-env-long-upper", LONG_UPPER),
+        ApprovalDecision::deny(
+            "Refused: only a person may allow this, and a workflow step cannot ask one. \
+             Report it instead."
+        ),
+        "a long uppercase name is left to the environment"
     );
     w.hub
         .set_env(
@@ -276,7 +290,7 @@ async fn a_steps_approvals_read_the_environment_the_agent_was_launched_with() {
             .unwrap(),
         )
         .unwrap();
-    let held = step("run-env-set");
+    let held = step("run-env-set", NAME);
     assert!(
         !held.is_allow(),
         "the launch's environment never reached the step's approvals"
@@ -332,16 +346,23 @@ async fn a_recovered_denial_is_steered_with_the_launchs_environment() {
     for env in [InheritedEnv::empty_known(), redirected()] {
         assert!(steered(&recover(env.clone(), COMMIT)), "{env:?}");
     }
-    // The program comes from a variable: with nothing inherited the shell runs `commit`, no
-    // git at all; with `G=git` it commits.
+    // A program the shell takes from a variable is not read: `$G commit -m x` is not taken for
+    // git even when the launch sets `G=git`, so no steer is added and the denial stands as
+    // recorded. The control: the same line spelled with `git` is steered.
     let program = "$G commit -m x";
-    assert!(
-        !steered(&recover(InheritedEnv::empty_known(), program)),
-        "the control: with nothing inherited `{program}` runs no git"
-    );
+    for env in [
+        InheritedEnv::empty_known(),
+        InheritedEnv::from_vars([("G", "git")]),
+    ] {
+        let reason = recover(env.clone(), program);
+        assert!(
+            !steered(&reason) && reason.starts_with(DENIED),
+            "{env:?}: {reason}"
+        );
+    }
     assert!(steered(&recover(
         InheritedEnv::from_vars([("G", "git")]),
-        program
+        "git commit -m x"
     )));
     // A git command Tamma can't read is steered whatever the shell inherits: with nothing
     // inherited `git $SUB -m x` is `git -m x`, an option Tamma doesn't know, so it may commit.

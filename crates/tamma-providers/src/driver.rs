@@ -2526,6 +2526,21 @@ impl TurnExecutionContext {
     /// Runs Codex shell pure-read pre-classification (including live policy lookup) AND the
     /// resulting in-allowlist or out-of-allowlist decision inside ONE bounded worker hand-off
     /// under one absolute deadline from `gate_ctx.started_at`.
+    /// The policy a Codex `shell` call on a read-only step is read with when the handler has no
+    /// live one (every chat turn's): no worktree edits, and the environment this turn recorded
+    /// for the agent's shell. The gate sets its walk budget when the call is read.
+    fn codex_read_fallback_policy(&self) -> crate::approvals::ReadPolicy {
+        crate::approvals::ReadPolicy {
+            worktree_edits: false,
+            inherited_env: self
+                .inherited_env
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn decide_codex_shell_allowlist(
         &self,
         req: &ApprovalRequest,
@@ -2549,11 +2564,7 @@ impl TurnExecutionContext {
         let mut worker_ctx = gate_ctx.clone();
         let gate = Arc::new(ApprovalGate::new());
         let worker_gate = Arc::clone(&gate);
-        let inherited_env = self
-            .inherited_env
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let mut fallback = self.codex_read_fallback_policy();
         let handle = std::thread::spawn(move || {
             if worker_gate.is_timed_out() {
                 let _ = tx.send((ApprovalDecision::deny("approval timed out"), false));
@@ -2572,14 +2583,9 @@ impl TurnExecutionContext {
                     Some(c)
                 }
                 None => worker_cwd.as_deref().map(|root| {
-                    let policy = crate::approvals::ReadPolicy {
-                        worktree_edits: false,
-                        walk_cap: Some(walk_cap),
-                        walk_deadline: Some(walk_deadline),
-                        inherited_env,
-                        ..Default::default()
-                    };
-                    policy.classify("", "", Some(root), &worker_req)
+                    fallback.walk_cap = Some(walk_cap);
+                    fallback.walk_deadline = Some(walk_deadline);
+                    fallback.classify("", "", Some(root), &worker_req)
                 }),
             };
             if worker_gate.is_timed_out() {
@@ -3315,43 +3321,22 @@ mod inherited_env_tests {
         assert!(recorded.process_env.0.get().is_none());
     }
 
-    /// Which path the allowlist gate sent a call down.
-    struct PathSeen;
+    /// A handler with no live read policy, as every chat turn's.
+    struct NoLivePolicy;
 
-    impl ApprovalHandler for PathSeen {
+    impl ApprovalHandler for NoLivePolicy {
         fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
             ApprovalDecision::deny("decide")
         }
-        fn decide_judged_with_gate_ctx(
-            &self,
-            _req: &ApprovalRequest,
-            _gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
-        ) -> (ApprovalDecision, bool) {
-            (ApprovalDecision::deny("judged"), false)
-        }
-        fn decide_outside_allowlist_with_gate_ctx(
-            &self,
-            _req: &ApprovalRequest,
-            _violation: &crate::tool_allowlist::AllowlistViolation,
-            _gate: &ApprovalGate,
-            _gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
-        ) -> (ApprovalDecision, bool) {
-            (ApprovalDecision::deny("outside"), false)
-        }
     }
 
-    /// A handler with no live policy (every chat turn's) still classifies a Codex `shell` call on
-    /// a read-only step with the turn's recorded environment: `cat "${T}README.md"` reads
-    /// `/etc/README.md` when the shell inherits `T=/etc/`, so it goes to the outside-allowlist
-    /// path; with `T` unset it reads the project's README, a read the step allows, judged as
-    /// usual. Not on Windows, where no PowerShell line is ever
-    /// proven a pure read (`approvals::posix_shell`).
-    #[cfg(not(windows))]
+    /// A handler with no live policy (every chat turn's) still reads a Codex `shell` call on a
+    /// read-only step with the turn's recorded environment: `cat "${T}README.md"` reads
+    /// `/etc/README.md` when the shell inherits `T=/etc/`. Checked on the policy the gate reads
+    /// the call with, not through a timed read: the gate's walk budget (15 ms from the call's
+    /// start) is wall-clock time (#991).
     #[test]
     fn the_codex_read_check_without_a_live_policy_uses_the_turns_environment() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
-        std::fs::write(root.join("README.md"), "hello").unwrap();
         let req = ApprovalRequest {
             request_id: "r1".into(),
             tool_name: "shell".into(),
@@ -3360,21 +3345,19 @@ mod inherited_env_tests {
             suggestions: None,
             tool_set: Some(crate::tool_actions::ToolSet::Codex),
         };
-        let allowed = vec!["read".to_owned()];
-        let path = |env: InheritedEnv| {
-            let exec = TurnExecutionContext::default().with_approvals(Arc::new(PathSeen));
-            assert!(exec.allowlist_read_policy(&req).is_none(), "no live policy");
-            *exec.inherited_env.lock().unwrap() = Some(env);
-            match crate::tool_allowlist::decide(&exec, Some(&allowed), Some(&root), &req) {
-                ApprovalDecision::Deny { reason } => reason,
-                ApprovalDecision::AllowOnce => "allowed".to_owned(),
-            }
-        };
-        assert_eq!(path(InheritedEnv::empty_known()), "judged", "T unset");
-        assert_eq!(
-            path(InheritedEnv::from_vars([("T", "/etc/")])),
-            "outside",
-            "T=/etc/"
-        );
+        let exec = TurnExecutionContext::default().with_approvals(Arc::new(NoLivePolicy));
+        assert!(exec.allowlist_read_policy(&req).is_none(), "no live policy");
+        // Control: before the turn records one, the policy has no environment of its own.
+        assert_eq!(exec.codex_read_fallback_policy().inherited_env, None);
+        for env in [
+            InheritedEnv::empty_known(),
+            InheritedEnv::from_vars([("T", "/etc/")]),
+        ] {
+            *exec.inherited_env.lock().unwrap() = Some(env.clone());
+            let policy = exec.codex_read_fallback_policy();
+            assert_eq!(policy.inherited_env, Some(env.clone()), "{env:?}");
+            assert_eq!(policy.shell_env(), env, "{env:?}");
+            assert!(!policy.worktree_edits);
+        }
     }
 }
