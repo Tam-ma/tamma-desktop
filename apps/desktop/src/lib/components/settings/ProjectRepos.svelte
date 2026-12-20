@@ -31,6 +31,8 @@
   let loaded = $state(false);
   let busy = $state(false);
   let limited = $state(false);
+  /** The search flow is not on this computer yet: "Scan again" ran nothing, and says so. */
+  let scanOff = $state(false);
   /** A search that is still going or waits on the person: never shown as nothing. It follows
    *  the run's events, so it clears when the run ends, and the list is read again then. */
   const run = $derived(repoDiscoveryPending(daemon.state, projectId));
@@ -83,6 +85,7 @@
     repos = [];
     loaded = false;
     limited = false;
+    scanOff = false;
     unavailable = false;
     error = "";
     void load(id);
@@ -103,6 +106,7 @@
       const out = obj(await daemon.call({ op: "project_repos_discover", project_id: id, trigger: "person-request" }));
       const find = Object.values(obj(out["outputs"])).map(obj).find((o) => "limited" in o);
       limited = !!find && find["limited"] !== null && find["limited"] !== undefined;
+      scanOff = out["reason"] === "flow_unavailable";
       daemon.noteRepoDiscovery(id, out);
       await load(id);
     } catch (e) {
@@ -142,6 +146,7 @@
   </div>
   {#if error}<p role="alert" class="text-danger">{error}</p>{/if}
   {#if limited}<p class="text-warn" data-testid="project-repos-limited">{i18n.t("repos.limited")}</p>{/if}
+  {#if scanOff}<p class="text-muted" role="status" data-testid="project-repos-scan-off">{i18n.t("repos.scanOff")}</p>{/if}
   {#if pending}<p class="text-warn" role="status" data-testid="project-repos-pending">{i18n.t(pending)}</p>{/if}
   {#if unavailable}<p class="text-muted" data-testid="project-repos-unavailable">{i18n.t("repos.unavailable")}</p>
   {:else if !loaded}<p class="text-muted">{i18n.t("repos.loading")}</p>

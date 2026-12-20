@@ -10,7 +10,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::Harness;
+use common::{sample_stop as sample, Harness};
 use serde_json::{json, Value};
 use tamma_core::long_lived::{recording, started, RecordSink, Recorded, Spawned};
 use tamma_workflows::processes::{
@@ -18,7 +18,7 @@ use tamma_workflows::processes::{
     CLOSED_EVENT, NOT_RECORDED_EVENT, RECORDED_EVENT, REPORT_EVENT, STOPPED_EVENT, STOPPING_EVENT,
     STOP_FLOW,
 };
-use tamma_workflows::shared_flows::{load, primitive};
+use tamma_workflows::shared_flows::{load, primitive, UNAVAILABLE_EVENT};
 use tamma_workflows::Workflows;
 
 type Hook = Box<dyn FnMut(u32) + Send>;
@@ -93,6 +93,7 @@ impl ProcessControl for Os {
 
 fn open(h: &Harness) -> Workflows {
     let wf = h.open();
+    wf.set_shared_flows(common::sample_flows(&[(STOP_FLOW, &sample())]));
     let root = h.base.join("shop");
     std::fs::create_dir_all(&root).unwrap();
     wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
@@ -381,10 +382,7 @@ fn a_flow_asking_for_more_than_the_ceilings_gets_the_ceilings() {
     def["stages"][1]["params"]["unverifiable_max_age_ms"] = json!(u64::MAX);
     let run = run_with(&wf, &def);
     let outputs = &run["outputs"];
-    assert_eq!(
-        outputs["a"]["applied"]["max_processes"], 200,
-        "{outputs}"
-    );
+    assert_eq!(outputs["a"]["applied"]["max_processes"], 200, "{outputs}");
     assert_eq!(outputs["b"]["applied"]["grace_ms"], 30_000);
     assert_eq!(outputs["b"]["applied"]["kill_confirm_ms"], 5_000);
     assert_eq!(
@@ -412,7 +410,7 @@ fn live_run(wf: &Workflows) -> String {
     wf.ask_person_for_tests("effect:project.repos.record");
     let out = wf
         .shared_flow_run(
-            json!({"flow_id": "project.repos.discover", "project_id": "proj", "trigger": "person-request", "wait": true}),
+            json!({"flow_id": common::SAMPLE_SCAN, "project_id": "proj", "trigger": "person-request", "wait": true}),
             "local:test",
         )
         .unwrap();
@@ -565,6 +563,35 @@ fn a_drive_that_fails_still_stops_what_its_ended_run_left() {
     assert_eq!(stopped[0]["trigger"], "run-ended");
     assert_eq!(row_end(&h, id).as_deref(), Some("stopped"));
     assert_eq!(os.sent()[0].1, Signal::Term);
+}
+
+/// With no stop flow provided, a run that leaves processes stops nothing, and an event says
+/// the flow is unavailable; a person's start is answered with the same reason. A run that left
+/// nothing says nothing.
+#[test]
+fn without_a_stop_flow_nothing_is_stopped_and_that_is_said() {
+    let h = Harness::new();
+    let wf = open(&h);
+    wf.set_shared_flows(Default::default());
+    let os = Os::with(&[(4242, Seen::Alive(111))]);
+    wf.set_process_control(os.clone());
+    wf.drive("run-gone").unwrap_err();
+    assert!(h.events_of(UNAVAILABLE_EVENT).is_empty());
+    let id = left_behind(&h, &wf, "proj", 4242);
+    wf.drive("run-gone").unwrap_err();
+    let said = h.events_of(UNAVAILABLE_EVENT);
+    assert_eq!(
+        said,
+        [
+            json!({"flowId": STOP_FLOW, "projectId": "proj", "trigger": "run-ended",
+                "reason": "flow_unavailable"})
+        ]
+    );
+    let out = stop(&wf, "person-request");
+    assert_eq!(out["skipped"], true);
+    assert_eq!(out["reason"], "flow_unavailable");
+    assert!(os.sent().is_empty());
+    assert_eq!(row_end(&h, id), None, "kept for when the flow is there");
 }
 
 #[test]
@@ -819,27 +846,6 @@ fn every_step_gives_an_outcome_its_primitive_declares() {
         .map(|o| (*o).to_owned())
         .collect();
     assert_eq!(seen, declared);
-}
-
-/// A made-up stop flow for tests: the real definition lives in Tam-ma/flows.
-fn sample() -> Value {
-    json!({
-        "id": STOP_FLOW,
-        "version": "1.0.0",
-        "requires": {"engine": ">=2"},
-        "title": "Sample stop",
-        "description": "A sample flow for tests.",
-        "triggers": {"run-ended": {}, "person-request": {}, "load-leftovers": {}},
-        "stages": [
-            {"kind": "action", "stage_id": "a", "action": "processes.list",
-             "params": {"kinds": ["preview", "browser", "test_runner"], "max_processes": 7}},
-            {"kind": "action", "stage_id": "b", "action": "processes.stop",
-             "params": {"grace_ms": 300, "kill_after_grace": true, "kill_confirm_ms": 400,
-                        "unverifiable_max_age_ms": 7_200_000, "max_passes": 2,
-                        "total_wait_ms": 9_000}},
-            {"kind": "action", "stage_id": "c", "action": "processes.report", "params": {}}
-        ]
-    })
 }
 
 /// Each stop step reads the step before it: a flow missing one, or with them out of order, is

@@ -50,7 +50,22 @@ has not ended. The spawn ratchet checks each spawn on its own, ignores comments 
 the daemon. The engine API stays at 2: this PR and #967 both raise it, and they ship in the
 same release.
 
+Re-check: the age-out counted from the day a record was written, so an old record was closed at
+its first failed read. It now counts from the first time the process could not be verified, and
+a verified read starts it again. A `run-ended` trigger that joined a stop run after its last
+list was dropped; that run's end now starts one follow-up for all that joined. A record from
+another boot is closed as gone only when no process with its id and start time runs, because
+macOS derives the boot id from the clock. The pass count and the total wait became flow
+parameters. Each primitive declares which ones must run before it, and the loader refuses a
+definition that breaks the order.
+
+No definition ships in this repository (owner ruling). With none provided, a run that leaves
+processes stops nothing and `SHARED_FLOW.DEFINITION.UNAVAILABLE` says so; the records stay open.
+
 ## What we learned
+A trigger that is answered by a run already going may have come after that run read its inputs.
+Register the trigger before looking for the run, so the run's end cannot miss it.
+
 Look for the name in the matrix before adding an action an issue names. One id can already mean
 a different actor, and changing its level changes that actor's behaviour as well.
 

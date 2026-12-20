@@ -1357,6 +1357,9 @@ impl Workflows {
         // A run of its own (or none, for the reason given) answers it: nothing waits.
         crate::service::lock(&self.stop_reruns).drop_one(trigger);
         let driven = started.and_then(|reply| match reply["workflow_id"].as_str() {
+            _ if reply["reason"] == crate::shared_flows::UNAVAILABLE => {
+                self.say_flow_unavailable(STOP_FLOW, project, RUN_ENDED)
+            }
             Some(id) if reply["skipped"] == false => {
                 // The start asked the host's driver to run it; without one it runs here.
                 if self.has_kicker() {

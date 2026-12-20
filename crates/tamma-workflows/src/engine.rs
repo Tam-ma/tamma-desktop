@@ -722,9 +722,6 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
         crate::git_commit_push::definition(),
         crate::status_answer::definition(),
     ]
-    .into_iter()
-    .chain(crate::shared_flows::definitions())
-    .collect()
 }
 
 pub fn definition(id: &str) -> Option<WorkflowDefinition> {
@@ -2473,8 +2470,8 @@ impl Workflows {
         self.start_workflow(raw, principal, true, None, None)
     }
 
-    /// Starts a shared flow with the steps of `flow`, the definition the start checked its
-    /// trigger against; [`crate::Workflows::shared_flow_run`] is its only caller.
+    /// Starts the shared flow `flow`, from the definitions the caller provided;
+    /// [`crate::Workflows::shared_flow_run`] is its only caller.
     pub(crate) fn start_shared_flow(
         &self,
         raw: Value,
@@ -2518,11 +2515,7 @@ impl Workflows {
         let mut p: StartParams = parse(raw)?;
         // A shared flow starts only through `workflow.shared.run`, which checks its trigger and
         // its rule; no other start (a person's, a turn's, a schedule's) can run one.
-        if crate::shared_flows::is_shared_flow(&p.definition_id)
-            != shared_flow
-                .as_ref()
-                .is_some_and(|d| d.id == p.definition_id)
-        {
+        if shared_flow.is_none() && self.shared_flows().knows(&p.definition_id) {
             return Err(WorkflowError::coded(
                 tamma_core::ErrorCode::InvalidParams,
                 "WORKFLOW.SHARED_FLOW.START",
@@ -2539,15 +2532,17 @@ impl Workflows {
             }
         }
         let normalized = serde_json::to_value(&p)?;
-        let def = shared_flow
-            .or_else(|| definition(&p.definition_id))
-            .ok_or_else(|| {
-                WorkflowError::coded(
-                    tamma_core::ErrorCode::InvalidParams,
-                    "WORKFLOW.DEFINITION.UNKNOWN",
-                    format!("unknown workflow definition {:?}", p.definition_id),
-                )
-            })?;
+        let def = match shared_flow {
+            Some(flow) => Some(flow),
+            None => definition(&p.definition_id),
+        };
+        let def = def.ok_or_else(|| {
+            WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                "WORKFLOW.DEFINITION.UNKNOWN",
+                format!("unknown workflow definition {:?}", p.definition_id),
+            )
+        })?;
         for (field, v) in [
             ("issue_id", &p.issue_id),
             ("project_id", &p.project_id),
@@ -2727,6 +2722,10 @@ impl Workflows {
             if p.visual_verify.is_none() && !config["visual_verify"].is_null() {
                 p.visual_verify = Some(config["visual_verify"].clone());
             }
+        }
+        if let Some(visual_verify) = &p.visual_verify {
+            crate::visual_verify::preview_start_budget(visual_verify)
+                .map_err(WorkflowError::invalid)?;
         }
         if let Some(url) = &p.preview_url {
             if url.len() > 2048
@@ -3233,8 +3232,11 @@ impl Workflows {
                     "waiting_on": waiting_on(w, tasks, coding.as_ref()), "coding": coding,
                 }));
             }
+            // The shared flows the caller provided are listed too; a plain start refuses them.
+            let shared = self.shared_flows();
             let definitions: Vec<Value> = catalog()
                 .into_iter()
+                .chain(shared.flows.iter().map(crate::shared_flows::SharedFlow::definition))
                 .map(|d| json!({"id": d.id, "version": d.version, "title": d.title, "description": d.description, "stages": d.stages.iter().map(StageDef::id).collect::<Vec<_>>()}))
                 .collect();
             Ok(json!({"workflows": rows, "definitions": definitions}))
