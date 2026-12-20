@@ -99,6 +99,15 @@ now print each decision against the 100 ms target and assert only a 2 s regressi
   note's own write, which may be the one failing). The tests now wait for the note itself.
   A test-fixture delay before each note reproduces the race on every OS: the old one-shot
   count fails with it on macOS.
+- Owner rule: never hard-code what can be a flow. `role_denial_reason` had an arm for
+  `git.push.force`, `pr.merge`, `git.merge.remote` and `linear.delete`, none of them a matrix
+  action id, so it could never fire; it is deleted, as are `config.`, `git.status`, `git.diff`,
+  `git.log` and `git.read.`, also not matrix ids. Reading the role rule from the role catalog was
+  not cheap: the brain's role names (`repairer`, `sre`, `dba`, ...) are not catalog ids, the
+  catalog would newly refuse writes to researcher, tech-writer and security, and it resolves
+  layered config on the 100 ms path. So Planner/Reviewer/Orchestrator keep a documented
+  fail-closed floor, and #945 (matrix role column) replaces it (supervisor ruling, relayed by
+  the shepherd). A test checks every id and prefix the floor names is a matrix action.
 - A `#[cfg(feature = ...)]` attribute belongs to the item right after it: inserting a new
   function between an attribute and its function moves the gate. `cargo check -p <crate>`
   without the feature catches it; clippy over the crate's tests does not, since the crate's

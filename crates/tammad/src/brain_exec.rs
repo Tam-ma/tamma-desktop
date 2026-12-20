@@ -2531,55 +2531,51 @@ impl tamma_providers::driver::ApprovalHandler for BrainStepApprovals {
     }
 }
 
-/// Role-level permission check matching Tamma's built-in role catalog
-/// (`crates/tamma-threads/src/config/builtin.rs`). Returns a refusal reason when `role` is
-/// never permitted to exercise this category/action.
+/// The roles that never edit files or run commands other than reads (the role floor below).
+const FLOOR_ROLES: &[Role] = &[Role::Planner, Role::Reviewer, Role::Orchestrator];
+/// Matrix action ids (and their sub-ids) that change files: refused to [`FLOOR_ROLES`] however
+/// the call is made, an edit tool or the shell.
+const FLOOR_WRITE_PREFIXES: &[&str] = &["fs.write", "fs.delete", "deps."];
+/// Shell actions [`FLOOR_ROLES`] may still run: reads only.
+const FLOOR_READ_SHELL_IDS: &[&str] = &["fs.read", "git.read"];
+/// Sub-ids of `fs.read` (`fs.read.toolchain`, ...), also reads.
+const FLOOR_READ_SHELL_PREFIXES: &[&str] = &["fs.read."];
+
+/// A fail-closed role floor: Planner, Reviewer and Orchestrator never edit files and run only
+/// read commands, whatever their step allows. A step or flow can tighten this, never loosen it.
+/// It is a floor, not the role policy: which role may use which kind of action belongs in the
+/// role configuration and the matrix, and #945 (the matrix role column) replaces this copy.
+/// Every id and prefix here is a shipped matrix action (`tests/role_floor.rs`).
 fn role_denial_reason(
     role: Role,
     category: &tamma_providers::tool_allowlist::ToolCategory,
     action_id: &str,
 ) -> Option<String> {
-    if matches!(
-        action_id,
-        "git.push.force" | "pr.merge" | "git.merge.remote" | "linear.delete"
-    ) {
+    use tamma_providers::tool_allowlist::ToolCategory;
+    if !FLOOR_ROLES.contains(&role) {
+        return None;
+    }
+    let is_write = matches!(category, ToolCategory::Write)
+        || FLOOR_WRITE_PREFIXES
+            .iter()
+            .any(|p| action_id.starts_with(p));
+    if is_write {
         return Some(format!(
-            "Role '{}' is not permitted to perform '{}'. Continue without using it.",
+            "Role '{}' is not permitted to edit files ({}). Continue without editing.",
             role.as_str(),
             action_id,
         ));
     }
-    if matches!(role, Role::Planner | Role::Reviewer | Role::Orchestrator) {
-        let is_write = matches!(
-            category,
-            tamma_providers::tool_allowlist::ToolCategory::Write
-        ) || action_id.starts_with("fs.write")
-            || action_id.starts_with("fs.delete")
-            || action_id.starts_with("config.")
-            || action_id.starts_with("deps.");
-        if is_write {
-            return Some(format!(
-                "Role '{}' is not permitted to edit files ({}). Continue without editing.",
-                role.as_str(),
-                action_id,
-            ));
-        }
-        let is_readonly_action = matches!(
+    let is_read = FLOOR_READ_SHELL_IDS.contains(&action_id)
+        || FLOOR_READ_SHELL_PREFIXES
+            .iter()
+            .any(|p| action_id.starts_with(p));
+    if matches!(category, ToolCategory::Shell) && !is_read {
+        return Some(format!(
+            "Role '{}' is not permitted to execute commands ({}). Continue without running it.",
+            role.as_str(),
             action_id,
-            "fs.read" | "git.read" | "git.status" | "git.diff" | "git.log"
-        ) || action_id.starts_with("fs.read.")
-            || action_id.starts_with("git.read.");
-        if matches!(
-            category,
-            tamma_providers::tool_allowlist::ToolCategory::Shell
-        ) && !is_readonly_action
-        {
-            return Some(format!(
-                "Role '{}' is not permitted to execute commands ({}). Continue without running it.",
-                role.as_str(),
-                action_id,
-            ));
-        }
+        ));
     }
     None
 }
@@ -5227,6 +5223,7 @@ mod tests {
     mod file_issue_run;
     mod full_cycle_tools;
     mod probe816;
+    mod role_floor;
     mod sec816_gap;
     mod shell_approvals;
     mod triage_run;
