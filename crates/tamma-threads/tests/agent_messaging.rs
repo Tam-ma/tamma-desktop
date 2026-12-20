@@ -24,8 +24,16 @@ impl ProviderPort for Provider {
             .finish
             .lock()
             .unwrap()
-            .recv_timeout(Duration::from_secs(20))
-            .unwrap();
+            .recv_timeout(Duration::from_secs(20));
+        // Every test that starts a turn joins its thread, so a panic here fails that test. A
+        // `Disconnected` comes only after the test itself failed and dropped its harness.
+        let status = match status {
+            Ok(status) => status,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the test ended before this turn did: see the test's own failure")
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("the test never finished this turn"),
+        };
         Ok(TurnResult {
             status: status.into(),
             output: "turn output".into(),
