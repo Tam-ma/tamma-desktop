@@ -135,8 +135,44 @@ fn load(tx: &rusqlite::Connection, project_id: &str) -> rusqlite::Result<Vec<Pro
 /// Whether `path` is still a Git checkout inside `root` (the canonical project folder). A
 /// folder swapped for a link that leads elsewhere is not.
 fn still_there(path: &str, root: &Path) -> bool {
+    live_path(path, root).is_some()
+}
+
+/// `path` canonicalized again, while it is still a Git checkout inside `root`.
+fn live_path(path: &str, root: &Path) -> Option<PathBuf> {
     canonicalize(path)
-        .is_ok_and(|real| real.starts_with(root) && real.join(".git").symlink_metadata().is_ok())
+        .ok()
+        .filter(|real| real.starts_with(root) && real.join(".git").symlink_metadata().is_ok())
+}
+
+/// The project folder (canonical) and the project's active repositories as they are now:
+/// `(repo_id, folder)`, each stored folder canonicalized again and kept only while it is still a
+/// checkout inside the project folder.
+pub(crate) fn live_repos(
+    db: &rusqlite::Connection,
+    project_id: &str,
+) -> Result<(PathBuf, Vec<(String, PathBuf)>)> {
+    let root = project_root(db, project_id)?;
+    let live = load(db, project_id)?
+        .into_iter()
+        .filter(|r| r.state == "active")
+        .filter_map(|r| live_path(&r.path, &root).map(|p| (r.repo_id, p)))
+        .collect();
+    Ok((root, live))
+}
+
+/// The stored folder of the project's active repository `repo_id`, and the project folder it
+/// must still be inside: whoever uses it checks that again, at use.
+pub(crate) fn recorded_repo(
+    db: &rusqlite::Connection,
+    project_id: &str,
+    repo_id: &str,
+) -> Result<Option<(String, PathBuf)>> {
+    let root = project_root(db, project_id)?;
+    Ok(load(db, project_id)?
+        .into_iter()
+        .find(|r| r.state == "active" && r.repo_id == repo_id)
+        .map(|r| (r.path, root)))
 }
 
 /// Whether a repository listed at `listed` moves to `here`, another checkout of it: when `here`

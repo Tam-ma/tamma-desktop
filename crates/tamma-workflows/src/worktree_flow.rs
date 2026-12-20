@@ -180,24 +180,9 @@ impl Plan {
         })
     }
 
-    /// Whether a child of a thread working in `parent_repo` may work in `asked`, given the
-    /// project's active repositories (canonical folders).
-    pub fn child_may_work_in(&self, parent_repo: &Path, asked: &Path, project_repos: &[&Path]) -> bool {
-        asked == parent_repo
-            || (self.status.child_repos == ChildRepos::Project && project_repos.contains(&asked))
-    }
-
     /// Runs the flow for one checkout: the registered one, or a new one.
     pub fn prepare(&self, ws: &Workspace, c: &Checkout<'_>) -> tamma_git::Result<Prepared> {
-        if !self.triggers.contains(c.trigger) {
-            return Err(GitError::Conflict(format!(
-                "the worktree flow does not run on {}",
-                c.trigger
-            )));
-        }
-        if let Some(root) = c.recorded_under {
-            recheck(c.source, root)?;
-        }
+        self.check(c)?;
         // `worktree.status`: an earlier attempt may have made it before a restart. A list that
         // cannot be read finds none, and the create below says what is wrong. A new generation
         // is always a new checkout (its previous one was removed first).
@@ -206,30 +191,55 @@ impl Plan {
             .ok()
             .filter(|_| c.revision.is_none())
             .and_then(|l| l.into_iter().find(|w| w.workflow_id == c.owner));
-        if let Some(record) = registered {
-            // `worktree.reuse`.
-            return match self.reuse.registered {
-                Registered::Adopt => Ok(Prepared {
-                    record,
-                    reused: true,
-                }),
-                Registered::Refuse => Err(GitError::Conflict(format!(
-                    "work {} already has a checkout, and the worktree flow makes a new one only",
-                    c.owner
-                ))),
-            };
+        match registered {
+            Some(record) => self.reuse(c, record),
+            None => self.create(ws, c),
         }
-        // `worktree.create`.
+    }
+
+    /// The checks before any step: the trigger is one the flow runs on, and a folder read from
+    /// the project's list is still inside the project folder.
+    pub fn check(&self, c: &Checkout<'_>) -> tamma_git::Result<()> {
+        if !self.triggers.contains(c.trigger) {
+            return Err(GitError::Conflict(format!(
+                "the worktree flow does not run on {}",
+                c.trigger
+            )));
+        }
+        match c.recorded_under {
+            Some(root) => recheck(c.source, root),
+            None => Ok(()),
+        }
+    }
+
+    /// `worktree.reuse`: the checkout already registered for the work.
+    pub fn reuse(&self, c: &Checkout<'_>, record: WorktreeRecord) -> tamma_git::Result<Prepared> {
+        match self.reuse.registered {
+            Registered::Adopt => Ok(Prepared {
+                record,
+                reused: true,
+            }),
+            Registered::Refuse => Err(GitError::Conflict(format!(
+                "work {} already has a checkout, and the worktree flow makes a new one only",
+                c.owner
+            ))),
+        }
+    }
+
+    /// `worktree.create`: a new checkout. A new generation's checkout starts from its verified
+    /// commit, never from the remote, whatever the flow says.
+    pub fn create(&self, ws: &Workspace, c: &Checkout<'_>) -> tamma_git::Result<Prepared> {
         let req = tamma_git::CreateRequest {
             repo_path: c.source.to_owned(),
             workflow_id: c.owner.to_owned(),
             base_ref: c.base_ref.unwrap_or(&self.create.base_ref).to_owned(),
             mode: tamma_git::CheckoutMode::Branch,
-            start_from_origin: match self.create.start_from_origin {
-                StartFrom::Setting => c.origin_setting,
-                StartFrom::Always => true,
-                StartFrom::Never => false,
-            },
+            start_from_origin: c.revision.is_none()
+                && match self.create.start_from_origin {
+                    StartFrom::Setting => c.origin_setting,
+                    StartFrom::Always => true,
+                    StartFrom::Never => false,
+                },
         };
         let record = match (c.revision, self.create.setup_from, c.project_folder) {
             (Some((generation, revision)), ..) => ws.create_revision(&req, generation, revision)?,
@@ -307,17 +317,116 @@ mod tests {
     }
 
     #[test]
-    fn a_child_works_in_another_repository_only_when_the_flow_allows_it() {
-        let plan = Plan::shipped().unwrap();
-        let (parent, api, other) = (Path::new("/p"), Path::new("/p/api"), Path::new("/x"));
-        assert!(plan.child_may_work_in(parent, parent, &[]));
-        assert!(plan.child_may_work_in(parent, api, &[api]));
-        assert!(!plan.child_may_work_in(parent, other, &[api]));
+    fn which_repositories_a_child_may_work_in_is_the_flows() {
+        assert_eq!(
+            Plan::shipped().unwrap().status.child_repos,
+            ChildRepos::Project
+        );
         let mut flow = shipped_text();
         flow["stages"][0]["params"]["child_repos"] = json!("parent");
-        let strict = plan_of(&flow).unwrap();
-        assert!(!strict.child_may_work_in(parent, api, &[api]));
-        assert!(strict.child_may_work_in(parent, parent, &[api]));
+        assert_eq!(
+            plan_of(&flow).unwrap().status.child_repos,
+            ChildRepos::Parent
+        );
+    }
+
+    fn checkout<'a>(trigger: &'a str, source: &'a Path, root: Option<&'a Path>) -> Checkout<'a> {
+        Checkout {
+            trigger,
+            owner: "t1",
+            source,
+            recorded_under: root,
+            project_folder: None,
+            base_ref: None,
+            origin_setting: false,
+            revision: None,
+        }
+    }
+
+    #[test]
+    fn the_flow_runs_only_on_its_triggers() {
+        let plan = Plan::shipped().unwrap();
+        let here = Path::new(".");
+        assert!(plan.check(&checkout(THREAD_CHECKOUT, here, None)).is_ok());
+        let err = plan.check(&checkout("schedule", here, None)).unwrap_err();
+        assert!(
+            err.to_string().contains("does not run on schedule"),
+            "{err}"
+        );
+    }
+
+    /// A temporary folder holding `project/` and a workspace, and a repository with one commit
+    /// at `rel` under it.
+    fn repo_with_commit(base: &Path, rel: &str) -> std::path::PathBuf {
+        let dir = base.join(rel);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        let run = |args: &[&str]| git.cmd(&dir).args(args).run().unwrap();
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("f.txt"), "x").unwrap();
+        run(&["add", "-A"]);
+        run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "x",
+        ]);
+        dir
+    }
+
+    fn workspace(base: &Path) -> Workspace {
+        Workspace::open(tamma_git::WorkspaceConfig::new(base.join("worktrees"))).unwrap()
+    }
+
+    #[test]
+    fn a_registered_checkout_is_adopted_or_refused_as_the_flow_says() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let repo = repo_with_commit(&base, "project");
+        let ws = workspace(&base);
+        let plan = Plan::shipped().unwrap();
+        let c = checkout(THREAD_CHECKOUT, &repo, None);
+        let made = plan.prepare(&ws, &c).unwrap();
+        assert!(!made.reused);
+        let again = plan.prepare(&ws, &c).unwrap();
+        assert!(again.reused);
+        assert_eq!(again.record.worktree_id, made.record.worktree_id);
+        let mut flow = shipped_text();
+        flow["stages"][1]["params"]["registered"] = json!("refuse");
+        let err = plan_of(&flow).unwrap().prepare(&ws, &c).unwrap_err();
+        assert!(err.to_string().contains("makes a new one only"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_recorded_repository_swapped_for_a_link_to_outside_is_refused_at_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let project = base.join("project");
+        let api = repo_with_commit(&base, "project/api");
+        let ws = workspace(&base);
+        let plan = Plan::shipped().unwrap();
+        // While it is inside the project, it is checked out.
+        assert!(plan
+            .check(&checkout(THREAD_CHECKOUT, &api, Some(&project)))
+            .is_ok());
+        let outside = repo_with_commit(&base, "outside");
+        std::fs::remove_dir_all(&api).unwrap();
+        std::os::unix::fs::symlink(&outside, &api).unwrap();
+        let err = plan
+            .prepare(&ws, &checkout(THREAD_CHECKOUT, &api, Some(&project)))
+            .unwrap_err();
+        assert!(matches!(err, GitError::UnsafePath(_)), "{err}");
+        assert!(ws.list(Some(&outside)).unwrap().is_empty());
+        // A folder that is gone is refused the same way.
+        std::fs::remove_file(&api).unwrap();
+        let gone = plan.check(&checkout(THREAD_CHECKOUT, &api, Some(&project)));
+        assert!(matches!(gone, Err(GitError::UnsafePath(_))));
     }
 
     #[test]

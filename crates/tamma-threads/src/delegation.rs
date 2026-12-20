@@ -151,6 +151,9 @@ struct ChildSpec {
     fork_of: Option<String>,
     fork_point: Option<i64>,
     base_ref: Option<String>,
+    /// Another repository of the project this child works in (its `repo_id`), when the
+    /// worktree flow allowed it; `None` is its parent's.
+    checkout_repo_id: Option<String>,
     brief: String,
 }
 
@@ -158,6 +161,9 @@ fn options_of(spec: &ChildSpec) -> Value {
     let mut o = Map::new();
     if let Some(b) = &spec.base_ref {
         o.insert("base_ref".into(), json!(b));
+    }
+    if let Some(id) = &spec.checkout_repo_id {
+        o.insert("checkout_repo_id".into(), json!(id));
     }
     o.insert("effective_role".into(), json!(spec.effective_role));
     o.insert("launch".into(), json!("local"));
@@ -446,14 +452,16 @@ impl Threads {
                 "a child stays in its parent's project",
             ));
         }
-        if let Some(r) = &p.repo_path {
-            let c = crate::service::canonical_dir(r, "repo_path")?;
-            if parent.repo_path.as_deref() != Some(c.to_string_lossy().as_ref()) {
-                return Err(ThreadsError::conflict(
-                    codes::SCOPE,
-                    "a child stays in its parent's repository",
-                ));
-            }
+        // The worktree flow says which repositories a child may work in.
+        let other_repo = match &p.repo_path {
+            Some(r) => self.child_repo(&parent, r)?,
+            None => None,
+        };
+        if other_repo.is_some() && p.isolation.as_deref().is_some_and(|i| i != "worktree") {
+            return Err(ThreadsError::conflict(
+                codes::WORKSPACE,
+                "a child in another repository of the project works in its own checkout",
+            ));
         }
         let resolved = self.resolve_for(parent.repo_path.as_deref())?;
         let (role, autonomy) = self.admit_child(&resolved, &parent, &p.role, p.autonomy)?;
@@ -489,12 +497,11 @@ impl Threads {
         };
         // A child that cannot have its checkout is refused, never sent to the project folder.
         if isolation == "worktree" {
-            if let Some(why) = parent
-                .worktree_path
-                .as_deref()
-                .or(parent.repo_path.as_deref())
-                .and_then(|r| self.checkout_blocker(r))
-            {
+            let from = match &other_repo {
+                Some((_, folder)) => Some(folder.to_string_lossy().into_owned()),
+                None => parent.worktree_path.clone().or(parent.repo_path.clone()),
+            };
+            if let Some(why) = from.as_deref().and_then(|r| self.checkout_blocker(r)) {
                 return Err(ThreadsError::conflict(codes::WORKSPACE, why));
             }
         }
@@ -551,6 +558,7 @@ impl Threads {
                 .base_ref
                 .clone()
                 .or_else(|| (isolation == "worktree").then(|| "HEAD".to_owned())),
+            checkout_repo_id: other_repo.map(|(id, _)| id),
             brief: crate::tree::with_supplied_context(task, p.context),
         };
         let child = self.tx(|tx| {
@@ -615,6 +623,42 @@ impl Threads {
         })
     }
 
+    /// The other repository of the project a child asks to work in, as `(repo_id, folder)`, or
+    /// `None` for its parent's. The worktree flow decides (`child_repos`); a repository the
+    /// project did not record, or one no longer inside the project folder, is refused.
+    fn child_repo(
+        &self,
+        parent: &ThreadRow,
+        asked: &str,
+    ) -> Result<Option<(String, std::path::PathBuf)>> {
+        let refuse = || {
+            ThreadsError::conflict(
+                codes::SCOPE,
+                "a child works in its parent's repository or another repository the project recorded",
+            )
+        };
+        let asked = crate::service::canonical_dir(asked, "repo_path")?;
+        let Some(parent_repo) = parent.repo_path.as_deref() else {
+            return Err(refuse());
+        };
+        if Some(asked.as_path()) == tamma_core::paths::canonicalize(parent_repo).ok().as_deref() {
+            return Ok(None);
+        }
+        let plan = tamma_workflows::worktree_flow::Plan::shipped()
+            .map_err(|e| ThreadsError::conflict(codes::WORKSPACE, e.to_string()))?;
+        if plan.status.child_repos != tamma_workflows::worktree_flow::ChildRepos::Project {
+            return Err(refuse());
+        }
+        let (_, live) = self
+            .read(|c| crate::project_repos::live_repos(c, &parent.project_id))
+            .map_err(|_| refuse())?;
+        let found = live
+            .into_iter()
+            .find(|(_, f)| *f == asked)
+            .ok_or_else(refuse)?;
+        Ok(Some(found))
+    }
+
     /// Why no managed worktree can be made from `path`, or `None` when one can.
     pub(crate) fn checkout_blocker(&self, path: &str) -> Option<&'static str> {
         let path = std::path::Path::new(path);
@@ -663,44 +707,74 @@ impl Threads {
         if row.workspace_state != "pending" || row.cancel_fenced {
             return;
         }
-        // A root thread checks out the project folder; a child, the checkout its parent works in.
-        let source = match &row.parent_thread_id {
-            None => row.repo_path.clone(),
-            Some(p) => self
-                .read(|c| load_thread(c, p))
-                .ok()
-                .and_then(|p| p.worktree_path.or(p.repo_path)),
-        };
-        let Some(repo) = source else {
+        // A crash before the side effect (tests): the restart's reconcile makes the checkout.
+        if self.faults().hit("checkout.before") {
             return;
+        }
+        // A root thread checks out the project folder; a child, the checkout its parent works
+        // in, or another repository of the project the worktree flow let it work in. That one's
+        // folder is read from the project's list and checked again here, at use.
+        let source = match row.options["checkout_repo_id"].as_str() {
+            Some(id) => self
+                .read(|c| crate::project_repos::recorded_repo(c, &row.project_id, id))
+                .ok()
+                .flatten()
+                .map(|(folder, root)| (folder, Some(root)))
+                .ok_or_else(|| {
+                    tamma_git::GitError::Conflict(
+                        "the repository is no longer in the project's list".into(),
+                    )
+                }),
+            None => {
+                let from = match &row.parent_thread_id {
+                    None => row.repo_path.clone(),
+                    Some(p) => self
+                        .read(|c| load_thread(c, p))
+                        .ok()
+                        .and_then(|p| p.worktree_path.or(p.repo_path)),
+                };
+                let Some(from) = from else {
+                    return;
+                };
+                Ok((from, None))
+            }
         };
-        // An earlier attempt may have created it before a crash: adopt the registered record.
-        let existing = ws
-            .list(Some(std::path::Path::new(&repo)))
-            .ok()
-            .and_then(|l| l.into_iter().find(|w| w.workflow_id == row.thread_id));
-        let local_branch = ws
-            .git()
-            .cmd(std::path::Path::new(&repo))
-            .args(["symbolic-ref", "-q", "HEAD"])
-            .run()
-            .ok()
-            .map(|o| o.text());
-        // The setup command comes from the project folder's config, whatever the base checkout.
-        let setup_root = row.repo_path.clone().unwrap_or_else(|| repo.clone());
-        let result = match existing {
-            Some(rec) => Ok(rec),
-            None => ws.create_with_setup_root(
-                &tamma_git::CreateRequest {
-                    repo_path: repo.clone().into(),
-                    workflow_id: row.thread_id.clone(),
-                    base_ref: row.base_ref.clone().unwrap_or_else(|| "HEAD".into()),
-                    mode: tamma_git::CheckoutMode::Branch,
-                    start_from_origin: starts_from_origin(&row),
-                },
-                std::path::Path::new(&setup_root),
-            ),
+        let repo = source.as_ref().map(|(r, _)| r.clone()).ok();
+        let local_branch = repo.as_ref().and_then(|repo| {
+            ws.git()
+                .cmd(std::path::Path::new(repo))
+                .args(["symbolic-ref", "-q", "HEAD"])
+                .run()
+                .ok()
+                .map(|o| o.text())
+        });
+        // The checkout comes from the shared flow `run.worktrees.prepare`.
+        let plan = tamma_workflows::worktree_flow::Plan::shipped();
+        let flow = plan.as_ref().ok().map(|p| (p.flow.clone(), p.version));
+        let prepared = match (&plan, source) {
+            (Err(e), _) => Err(tamma_git::GitError::Conflict(e.to_string())),
+            (_, Err(e)) => Err(e),
+            (Ok(plan), Ok((repo, recorded_under))) => {
+                // The setup command comes from the project folder's config, whatever the base
+                // checkout.
+                let setup_root = row.repo_path.clone().unwrap_or_else(|| repo.clone());
+                plan.prepare(
+                    &ws,
+                    &tamma_workflows::worktree_flow::Checkout {
+                        trigger: tamma_workflows::worktree_flow::THREAD_CHECKOUT,
+                        owner: &row.thread_id,
+                        source: std::path::Path::new(&repo),
+                        recorded_under: recorded_under.as_deref(),
+                        project_folder: Some(std::path::Path::new(&setup_root)),
+                        base_ref: row.base_ref.as_deref(),
+                        origin_setting: starts_from_origin(&row),
+                        revision: None,
+                    },
+                )
+            }
         };
+        let reused = prepared.as_ref().is_ok_and(|p| p.reused);
+        let result = prepared.map(|p| p.record);
         let _ = self.tx(|tx| {
             let mut row = load_thread(tx, thread_id)?;
             match &result {
@@ -724,6 +798,9 @@ impl Threads {
                             "branch": rec.branch,
                             "baseOid": rec.resolved_base_oid,
                             "pathLabel": crate::service::path_label(&rec.worktree_path),
+                            "flow": flow.as_ref().map(|f| &f.0),
+                            "flowVersion": flow.as_ref().map(|f| f.1),
+                            "reused": reused,
                         }),
                     )
                     .tag("threadId", &row.thread_id)
@@ -745,11 +822,11 @@ impl Threads {
             }
             Ok(())
         });
-        if let Ok(rec) = &result {
+        if let (Ok(rec), Some(repo)) = (&result, &repo) {
             self.record_hook_baseline(
                 thread_id,
                 &rec.worktree_path,
-                Some(std::path::Path::new(&repo)),
+                Some(std::path::Path::new(repo)),
             );
         }
     }
@@ -948,6 +1025,7 @@ impl Threads {
                     fork_of: None,
                     fork_point: None,
                     base_ref: (member_mode == "worktree").then(|| "HEAD".to_owned()),
+                    checkout_repo_id: None,
                     brief: brief.clone(),
                 };
                 let child = insert_child(tx, &mut parent, &spec, &admission)?;

@@ -260,9 +260,13 @@ fn check_params(runs: Runs, action: &str, params: &Value) -> Result<()> {
         }
         (Runs::Workflow, "repos.record") => params_of::<RecordParams>(action, params).map(drop),
         (Runs::Workflow, "repos.report") => params_of::<ReportParams>(action, params).map(drop),
-        (Runs::Inline, "worktree.status") => params_of::<wt::StatusParams>(action, params).map(drop),
+        (Runs::Inline, "worktree.status") => {
+            params_of::<wt::StatusParams>(action, params).map(drop)
+        }
         (Runs::Inline, "worktree.reuse") => params_of::<wt::ReuseParams>(action, params).map(drop),
-        (Runs::Inline, "worktree.create") => params_of::<wt::CreateParams>(action, params).map(drop),
+        (Runs::Inline, "worktree.create") => {
+            params_of::<wt::CreateParams>(action, params).map(drop)
+        }
         (runs, other) => Err(WorkflowError::invalid(format!(
             "no primitive action named {other} in a flow that runs {}",
             match runs {
