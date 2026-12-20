@@ -336,10 +336,65 @@ fn check_grafts(common_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Apply the guarded Git defaults to a shell check, which has no trusted baseline.
+/// `-c` options that keep a check from reaching any remote: every transport refused (later
+/// `-c` wins over [`SAFE_OPTIONS`]'s allow list) and no SSH program (`core.sshCommand` names
+/// `false`, which only fails).
+const NO_NETWORK_OPTIONS: &[&str] = &[
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "protocol.https.allow=never",
+    "-c",
+    "protocol.http.allow=never",
+    "-c",
+    "protocol.ssh.allow=never",
+    "-c",
+    "protocol.git.allow=never",
+    "-c",
+    "protocol.file.allow=never",
+    "-c",
+    "core.sshCommand=false",
+];
+
+/// Whether the checkout is a partial clone: `extensions.partialClone` or a promisor remote. In
+/// one, reading a missing object (`cat-file`, `ls-tree`, a checkout) fetches it from the remote,
+/// starting the remote's transport (an SSH command, a remote helper) from the checkout's own
+/// settings. `GIT_NO_LAZY_FETCH` stops that only on git 2.44 and later.
+fn partial_clone(git: &Git, checkout: &Path) -> Result<bool> {
+    let out = git
+        .cmd(checkout)
+        .args([
+            "config",
+            "-z",
+            "--get-regexp",
+            r"^(extensions\.partialclone|remote\..*\.promisor)$",
+        ])
+        .run_allow_fail()?;
+    // Exit code 1: no such setting.
+    if !matches!(out.code, Some(0 | 1)) {
+        return Err(GitError::Conflict("the settings could not be read".into()));
+    }
+    let found = split_nul(&out.stdout).any(|record| {
+        let record = String::from_utf8_lossy(record);
+        let (key, value) = record.split_once('\n').unwrap_or((&record, ""));
+        let value = value.trim().to_ascii_lowercase();
+        key.starts_with("extensions.")
+            || !matches!(value.as_str(), "false" | "no" | "off" | "0" | "")
+    });
+    Ok(found)
+}
+
+/// Apply the guarded Git defaults to a shell check, which has no trusted baseline. A partial
+/// clone is refused (reading a missing object would fetch it); `GIT_NO_LAZY_FETCH` is set as
+/// well, and without `network` every transport and SSH program is switched off.
 pub fn for_checks(git: &Git, checkout: &Path, network: bool) -> Result<Git> {
     let (_, common_dir) = dirs(git, checkout)?;
     check_grafts(&common_dir)?;
+    if partial_clone(git, checkout)? {
+        return Err(GitError::Conflict(
+            "a partial clone could fetch missing objects from its remote".into(),
+        ));
+    }
     if network
         && own_settings(git, checkout)?.keys().any(|key| {
             let (section, rest) = key.split_once('.').unwrap_or_default();
@@ -355,13 +410,82 @@ pub fn for_checks(git: &Git, checkout: &Path, network: bool) -> Result<Git> {
         ));
     }
     let filters = filters_off(git, checkout)?;
-    Ok(git.with_defaults(SAFE_OPTIONS.iter().map(|s| s.to_string()).chain(filters)))
+    let no_network = if network { &[][..] } else { NO_NETWORK_OPTIONS };
+    Ok(git
+        .with_defaults(
+            SAFE_OPTIONS
+                .iter()
+                .chain(no_network)
+                .map(|s| s.to_string())
+                .chain(filters),
+        )
+        .with_env("GIT_NO_LAZY_FETCH", "1"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{filters_off, guarded, harmless};
     use crate::runner::{Git, EMPTY_ENV};
+
+    /// A partial clone (`extensions.partialClone`, or a promisor remote) is refused: reading a
+    /// missing object there would fetch it, starting the remote's transport from the checkout's
+    /// own settings. The checks' git also sets `GIT_NO_LAZY_FETCH`, and without `network` it
+    /// refuses every transport and runs no SSH program.
+    #[test]
+    fn checks_refuse_partial_clones_and_switch_off_fetching() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::system().unwrap();
+        let run = |args: &[&str]| {
+            let out = git.cmd(dir.path()).args(args).run().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run(&["init", "-q"]);
+        assert!(super::for_checks(&git, dir.path(), false).is_ok());
+
+        for (key, value, refused) in [
+            ("remote.origin.promisor", "true", true),
+            ("remote.origin.promisor", "false", false),
+            ("extensions.partialClone", "origin", true),
+        ] {
+            run(&["config", key, value]);
+            assert_eq!(
+                super::for_checks(&git, dir.path(), false).is_err(),
+                refused,
+                "{key}={value}"
+            );
+            run(&["config", "--unset", key]);
+        }
+
+        let get = |checks: &Git, key: &str| {
+            let out = checks
+                .cmd(dir.path())
+                .args(["config", "--get", key])
+                .run_allow_fail()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run(&["config", "core.sshCommand", "the-checkouts-own-ssh"]);
+        let offline = super::for_checks(&git, dir.path(), false).unwrap();
+        assert_eq!(get(&offline, "core.sshCommand"), "false");
+        for proto in ["ssh", "https", "http", "git", "file"] {
+            assert_eq!(get(&offline, &format!("protocol.{proto}.allow")), "never");
+        }
+        // A push check (`network`) keeps the transports `SAFE_OPTIONS` allows.
+        run(&["config", "--unset", "core.sshCommand"]);
+        let online = super::for_checks(&git, dir.path(), true).unwrap();
+        assert_eq!(get(&online, "core.sshCommand"), "");
+        assert_eq!(get(&online, "protocol.ssh.allow"), "always");
+
+        #[cfg(unix)]
+        for checks in [&offline, &online] {
+            let out = checks
+                .cmd(dir.path())
+                .args(["-c", "alias.lazy=!printenv GIT_NO_LAZY_FETCH", "lazy"])
+                .run()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
+        }
+    }
 
     /// Every setting of every filter driver is emptied, `clean` included: today an empty
     /// `process` alone also stops git running `clean`, but that is not what keeps it off.

@@ -83,6 +83,9 @@ pub struct Git {
     /// Options every command from this value starts with (after Tamma's own), for a guarded
     /// repository ([`crate::repo_guard`]).
     defaults: Vec<OsString>,
+    /// Environment every command from this value gets (after Tamma's own), for a guarded
+    /// repository ([`crate::repo_guard`]).
+    default_env: Vec<(OsString, OsString)>,
 }
 
 /// Captured process output.
@@ -206,6 +209,7 @@ impl Git {
             binary,
             version,
             defaults: Vec::new(),
+            default_env: Vec::new(),
         })
     }
 
@@ -228,6 +232,14 @@ impl Git {
         let mut git = self.clone();
         git.defaults
             .extend(options.into_iter().map(|o| o.as_ref().to_owned()));
+        git
+    }
+
+    /// The same git, with `key=value` in every command's environment.
+    pub fn with_env(&self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Git {
+        let mut git = self.clone();
+        git.default_env
+            .push((key.as_ref().to_owned(), value.as_ref().to_owned()));
         git
     }
 
@@ -546,6 +558,9 @@ impl<'a> GitCmd<'a> {
             .env("GIT_ASKPASS", "")
             .env("SSH_ASKPASS", "")
             .env(EMPTY_ENV, "");
+        for (k, v) in &self.git.default_env {
+            cmd.env(k, v);
+        }
         for (k, v) in &self.env {
             cmd.env(k, v);
         }
