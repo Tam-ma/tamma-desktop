@@ -5906,6 +5906,36 @@
       "site": "tx.execute("
     },
     {
+      "count": 4,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-threads/src/project_repos.rs",
+      "function": "project_repos_add",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-threads/src/project_repos.rs",
+      "function": "project_repos_remove",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 5,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-threads/src/project_repos.rs",
+      "function": "record_in",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
       "count": 1,
       "events": [
         "PROJECT.REGISTRATION.RECORDED",
@@ -6935,6 +6965,7 @@
       "count": 1,
       "events": [
         "DEVRUN.RUN.ANSWERED",
+        "RED.EDIT.RESOLVED",
         "REVIEW.LOOP.RESOLVED"
       ],
       "file": "crates/tamma-workflows/src/devruns/driver.rs",
@@ -7672,7 +7703,8 @@
       "events": [
         "SUBTHREAD.SPAWN.RECORDED",
         "WORKFLOW.DEFINITION.UNKNOWN",
-        "WORKFLOW.RUN.STARTED"
+        "WORKFLOW.RUN.STARTED",
+        "WORKFLOW.SHARED_FLOW.START"
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "start_workflow",
@@ -7872,6 +7904,46 @@
       "function": "save_findings",
       "kind": "durable_state",
       "site": "let saved = tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "ORC.FLOWS.RECOVERED"
+      ],
+      "file": "crates/tamma-workflows/src/flow_store.rs",
+      "function": "flows_usable",
+      "kind": "durable_state",
+      "site": "let told = tx.execute(\"DELETE FROM meta WHERE key IN (?1, ?2)\", both)?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/flow_store.rs",
+      "function": "remove",
+      "kind": "fs_write",
+      "site": "let removed = std::fs::remove_file(path);"
+    },
+    {
+      "count": 1,
+      "events": [
+        "ORC.MESSAGE.APPENDED"
+      ],
+      "file": "crates/tamma-workflows/src/flow_store.rs",
+      "function": "say_flows",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/flow_store.rs",
+      "function": "write",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(dir)?;"
     },
     {
       "count": 1,
@@ -9019,10 +9091,40 @@
     {
       "count": 1,
       "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/shared_flows.rs",
+      "function": "repos_find",
+      "kind": "durable_state",
+      "site": "ins.execute(params!["
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/shared_flows.rs",
+      "function": "repos_find",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
         "ORC.MESSAGE.APPENDED"
       ],
       "file": "crates/tamma-workflows/src/status_answer.rs",
       "function": "orc_chat_status_answer",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/status_fix_stale.rs",
+      "function": "status_fix_stale",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -9369,6 +9471,14 @@
       "function": "record",
       "kind": "fs_write",
       "site": "std::fs::write(&tmp, serde_json::to_vec(r)?)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/flow_store.rs",
+      "function": "<module>",
+      "kind": "network",
+      "site": "use reqwest::{header, redirect, Client, Error as HttpError, Response, StatusCode};"
     },
     {
       "count": 1,
