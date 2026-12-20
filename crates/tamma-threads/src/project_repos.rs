@@ -355,6 +355,8 @@ impl Threads {
                 ev(
                     EVENT,
                     json!({
+                        // `project_id` is the store's key for a PROJECT event.
+                        "project_id": project_id,
                         "projectId": project_id,
                         "by": "flow",
                         "flowId": stamp.flow_id,
@@ -539,6 +541,7 @@ fn person_event(tx: &rusqlite::Transaction<'_>, project_id: &str, change: &str) 
     ev(
         EVENT,
         json!({
+            "project_id": project_id,
             "projectId": project_id,
             "by": "person",
             "change": change,

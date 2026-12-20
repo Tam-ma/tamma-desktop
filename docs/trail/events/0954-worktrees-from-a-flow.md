@@ -41,6 +41,20 @@ target", but runtime and local rules are keyed by the project folder, so it drop
 project's own rules. The project folder stays authoritative; the target's rules are applied on
 top, so a repository inside the project can only tighten them.
 
+Checking a path under the lock is not checking the repository. A `.git` folder can be swapped
+for a gitfile, or for a folder whose `commondir` names another repository, and every path
+still looks inside. Under the lock the repository is discovered again and must be the same
+one; then Git runs pinned (`--git-dir`, `--work-tree`) and the folders' on-disk identity
+(dev/inode, no links) is verified just before `git worktree add`. `--git-dir` alone is not a
+pin: Git follows a gitfile at that path. A mutation that drops one check can pass when another
+check still refuses the same swap; each check needs a case only it catches.
+
+Rules that apply "on top" are a list, not one value: a child of a thread in repository A that
+works in B is under the project's, A's and B's rules. Every place that reads the catalog
+(admission, governance, panel size, turn budget, resume, role definition) takes the strictest
+of all of them. A repository whose own level is outside its own bounds is refused as a whole,
+before any of this runs.
+
 ## Open
 - B2: multi-repo runs under `runs/<workflow>/<name>/`, all-or-none on failure, cleanup.
 - #955 (after this PR, before B2): the other places that still make a checkout directly

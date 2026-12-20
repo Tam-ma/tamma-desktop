@@ -115,7 +115,8 @@ fn found_repositories_are_recorded_once_with_names_and_facts() {
     assert_eq!(e["flowId"], "project.repos.discover");
     assert_eq!(e["flowVersion"], "1.0.0");
     assert_eq!(e["projectId"], id.as_str());
-    assert!(e.get("project_id").is_none(), "{e}");
+    // The store keys a PROJECT event by `project_id`; without it the event is refused.
+    assert_eq!(e["project_id"], id.as_str());
     assert_eq!(e["repoIds"], json!(summary.repo_ids));
     let text = e.to_string();
     for path in [&fx.base, &root] {
