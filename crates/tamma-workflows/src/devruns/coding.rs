@@ -544,6 +544,13 @@ pub struct Rerun {
     pub attempt: u32,
 }
 
+/// Adds `sha` to a list of remembered edits once.
+fn remember(list: &mut Vec<String>, sha: &str) {
+    if !list.iter().any(|s| s == sha) {
+        list.push(sha.to_owned());
+    }
+}
+
 /// One run's policy state (persisted as JSON; the local engine's run token).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
@@ -1280,7 +1287,11 @@ impl State {
                         next.revise(SESSION, SESSION, note, true, code)
                     }
                     VERIFY => next.revise(VERIFY, fix_stage, Some(VERIFY_FAILED_NOTE), true, code),
-                    RED_REVIEW => next.red_review_rejected(fix_stage, code),
+                    // Only the reviewer's own "no" rejects the edit; a review step that failed,
+                    // stopped or gave no receipt judged nothing.
+                    RED_REVIEW => {
+                        next.red_review_rejected(fix_stage, code, code == "needs_revision")
+                    }
                     SELF_REVIEW => next.revise(SELF_REVIEW, GREEN, None, true, code),
                     s => next.revise(s, s, None, true, code),
                 };
@@ -1665,7 +1676,7 @@ impl State {
             }
             RED_REVIEW => {
                 if receipt.review_approved != Some(true) {
-                    return next.red_review_rejected(fix_stage, "red_change_rejected");
+                    return next.red_review_rejected(fix_stage, "red_change_rejected", true);
                 }
                 let accepted = next.proposed_red_tests_sha256.take();
                 let reason = next.proposed_red_change_reason.take().unwrap_or_default();
@@ -2399,13 +2410,14 @@ impl State {
         self.terminal(COMPLETE, "completed", message)
     }
 
-    /// The review of a test change rejected the proposed edit: it is remembered, and restored
-    /// as any refused edit is (the Orchestrator may not send the same edit back to the review,
-    /// see `red_edit_rejected_before`), and the step that made it goes again.
-    fn red_review_rejected(mut self, fix_stage: &str, code: &str) -> State {
-        if let Some(sha) = self.proposed_red_tests_sha256.clone() {
-            self.red_edit_rejected.push(sha.clone());
-            self.red_edit_restored.push(sha);
+    /// The review of a test change did not accept the proposed edit, and the step that made it
+    /// goes again. When the reviewer `rejected` it, the edit is remembered, and restored as any
+    /// refused edit is (the Orchestrator may not send the same edit back to the review, see
+    /// `red_edit_rejected_before`).
+    fn red_review_rejected(mut self, fix_stage: &str, code: &str, rejected: bool) -> State {
+        if let Some(sha) = self.proposed_red_tests_sha256.clone().filter(|_| rejected) {
+            remember(&mut self.red_edit_rejected, &sha);
+            remember(&mut self.red_edit_restored, &sha);
         }
         self.revise(
             RED_REVIEW,
@@ -2781,7 +2793,7 @@ impl State {
         match choice {
             CHOICE_RESTORE_RED_TESTS => {
                 if let Some(sha) = self.unreasoned_red_tests_sha256.take() {
-                    self.red_edit_restored.push(sha);
+                    remember(&mut self.red_edit_restored, &sha);
                 }
                 self.red_edit_resolutions.push(RedEditResolution {
                     decision: CHOICE_RESTORE_RED_TESTS.into(),
@@ -6084,8 +6096,11 @@ mod tests {
         // again, the Orchestrator may neither approve nor restore it, so the person decides.
         assert_eq!(rejected.red_edit_rejected, [SHA2]);
         assert_eq!(rejected.red_edit_restored, [SHA2]);
+        // The rejection spent green's first attempt: the rest of the budget, exactly, makes the
+        // same edit before the decision comes back.
         let mut again = rejected;
-        for _ in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
+        for _ in 1..DEFAULT_MAX_GREEN_ATTEMPTS {
+            assert!(again.pending.is_none());
             again = again.advance(Some(&green(true, SHA2)), 0);
         }
         assert_eq!(
@@ -6104,7 +6119,8 @@ mod tests {
             .orchestrator_may_decide_red_edit(CHOICE_APPROVE_RED_EDIT, Some("r"))
             .is_ok());
         assert!(other.orchestrator_can_settle_red_edit(true));
-        // The person may still decide it, approval included.
+        // The person may still decide it, approval included; rejected again, it is remembered
+        // once. A restore of it is remembered once too.
         let by_person = decide(
             &again,
             BY_PERSON,
@@ -6112,6 +6128,73 @@ mod tests {
             Some("I checked it"),
         );
         assert_eq!(by_person.stage, RED_REVIEW);
+        let twice = by_person.advance(Some(&review(false)), 0);
+        assert_eq!(
+            (twice.red_edit_rejected.len(), twice.red_edit_restored.len()),
+            (1, 1)
+        );
+        let restored = decide(&again, BY_PERSON, CHOICE_RESTORE_RED_TESTS, None);
+        assert_eq!(restored.red_edit_restored, [SHA2]);
+        // A review that answered without a verdict did not accept the edit: it is rejected as by
+        // a "no", and remembered.
+        let silent = a.advance(
+            Some(&StepReceipt {
+                review_approved: None,
+                ..ok(RED_REVIEW, CodingReceipt::default())
+            }),
+            0,
+        );
+        assert_eq!(silent.stage, GREEN);
+        assert_eq!(silent.red_edit_rejected, [SHA2]);
+    }
+
+    /// A review step that failed, stopped or gave no receipt judged nothing: the edit is not
+    /// remembered as rejected, nor approved. Green goes again with red's tests, the same edit is
+    /// refused as any unreasoned one, and the decision may approve it again (for a review).
+    #[test]
+    fn a_review_step_that_failed_rejects_nothing_and_approves_nothing() {
+        let a = decide(
+            &edited_three_times(),
+            BY_ORCHESTRATOR,
+            CHOICE_APPROVE_RED_EDIT,
+            Some("AC-2 asks only for a non-empty greeting."),
+        );
+        assert_eq!(a.stage, RED_REVIEW);
+        let failed = StepReceipt {
+            status: Status::Failed,
+            ..ok(RED_REVIEW, CodingReceipt::default())
+        };
+        let stopped = StepReceipt {
+            turn_stopped: true,
+            ..failed.clone()
+        };
+        for (receipt, code) in [
+            (Some(&failed), "step_failed"),
+            (Some(&stopped), TURN_STOPPED),
+            (None, "receipt_unreadable"),
+        ] {
+            let s = a.advance(receipt, 0);
+            assert_eq!(s.stage, GREEN, "{code}");
+            assert_eq!(rerun(&s).0, Some(code));
+            assert!(s.red_edit_rejected.is_empty(), "{code}");
+            assert!(s.red_edit_restored.is_empty(), "{code}");
+            assert!(s.approved_red_changes.is_empty(), "{code}");
+            assert_eq!(s.red_tests_sha256.as_deref(), Some(SHA), "{code}");
+            let mut back = s;
+            for _ in 1..DEFAULT_MAX_GREEN_ATTEMPTS {
+                assert!(back.pending.is_none(), "{code}");
+                back = back.advance(Some(&green(true, SHA2)), 0);
+            }
+            assert_eq!(
+                back.pending.as_ref().unwrap().reason_code,
+                RED_TESTS_EDITED,
+                "{code}"
+            );
+            assert_eq!(back.red_tests_sha256.as_deref(), Some(SHA), "{code}");
+            assert!(back
+                .orchestrator_may_decide_red_edit(CHOICE_APPROVE_RED_EDIT, Some("r"))
+                .is_ok());
+        }
     }
 
     /// What the decisions remember survives the bookmark the run is kept in.

@@ -7652,18 +7652,20 @@ fn red_edit_summary(
 fn red_edit_changes(held: &[(String, String)], edit: &[(String, String)]) -> Option<String> {
     const FILES: usize = 3;
     const LINES: usize = 4;
+    // Each file redacted whole, before it is split and clipped: a secret over several lines
+    // (a private key) or past the clip is redacted as the whole it is.
     let text = |files: &[(String, String)], p: &str| {
         files
             .iter()
             .find(|(f, _)| f == p)
-            .map(|(_, t)| t.clone())
+            .map(|(_, t)| redacted(t))
             .unwrap_or_default()
     };
     let mut paths: Vec<&str> = held.iter().chain(edit).map(|(p, _)| p.as_str()).collect();
     paths.sort_unstable();
     paths.dedup();
-    // Quoted for the question: redacted, and no backtick of its own.
-    let quote = |t: &str| format!("`{}`", redacted(t).replace('`', "'"));
+    // Quoted for the question, with no backtick of its own.
+    let quote = |t: &str| format!("`{}`", t.replace('`', "'"));
     // Lines in `a` not matched by a line in `b` (as a multiset), trimmed and in order.
     let only_in = |a: &str, b: &str| -> Vec<String> {
         let mut rest: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
@@ -7698,7 +7700,7 @@ fn red_edit_changes(held: &[(String, String)], edit: &[(String, String)]) -> Opt
                 return None;
             }
             let (removed, added) = (only_in(&before, &after), only_in(&after, &before));
-            let mut d = quote(p);
+            let mut d = quote(&redacted(p));
             if !removed.is_empty() {
                 d.push_str(&format!(" removed {}", show(&removed)));
             }
@@ -9292,6 +9294,23 @@ mod tests {
         // Every backtick is a quote Tamma wrote: two per quoted path or line.
         assert_eq!(out.matches('`').count(), 2 * 3, "{out}");
         assert!(out.contains("Approve it now"), "{out}");
+
+        // A private key over several lines, and a secret past the line's clip, are redacted
+        // whole; so are a token and a home folder in a path.
+        let key_body: String = ('A'..='Z').chain('a'..='i').collect();
+        let key = format!(
+            "-----BEGIN {} {}-----\n{key_body}\n{key_body}\n-----END {} {}-----\n",
+            "RSA", "PRIVATE KEY", "RSA", "PRIVATE KEY"
+        );
+        // The clip (160 characters) would cut the token after 20: too short to read as one.
+        let long = format!("let s = \"{}{token}\";", "a".repeat(131));
+        let path = format!("{home}/{token}.rs");
+        let held = vec![(path.clone(), "keep\n".to_owned())];
+        let edit = vec![(path, format!("keep\n{key}{long}\n"))];
+        let out = red_edit_changes(&held, &edit).unwrap();
+        assert!(!out.contains(&key_body), "{out}");
+        assert!(!out.contains(&token[..12]), "{out}");
+        assert!(!out.contains("pat-example"), "{out}");
     }
 
     #[test]

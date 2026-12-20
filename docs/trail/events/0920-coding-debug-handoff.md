@@ -35,6 +35,12 @@ again it goes to the person. The change summary went verbatim to the card and to
 Orchestrator's model: it is now redacted, and a backtick in a line cannot end its quote. And
 a verify edit had no summary: the edit is now read from the worktree at every deciding step.
 
+The second re-check found that redaction ran line by line after clipping. A private key block
+split over lines, or a token cut at the 160-character clip, escaped it. Each file is now
+redacted whole before diffing, and paths too. A review step that failed (a failed step, a
+stopped turn, an unreadable receipt) was recorded as a rejection; now only the reviewer's
+"no" is, and a failed review still approves nothing.
+
 ## What we learned
 A policy budget shared by several kinds of failure must not send them all to the same next
 step: here passing tests reached the debug hand-off only because both kinds spent the green
@@ -53,6 +59,10 @@ Anything an agent wrote that Tamma quotes back to a person or a model goes throu
 redaction as the run's own data, and is quoted so it cannot read as Tamma's words. Every
 "progress" rule needs a memory of what failed, by hash, for each way it can fail (restored
 and rejected), or a different path loops.
+
+Redact before you cut. Redaction patterns match whole secrets, so clipping or splitting text
+first leaves pieces no pattern recognises. A failure to get a verdict is not a verdict: keep
+"the step failed" apart from "the reviewer said no", or a flaky step blocks the Orchestrator.
 
 ## Keep doing
 Keep the shell contract test, which checks that every choice constant's value equals its name
