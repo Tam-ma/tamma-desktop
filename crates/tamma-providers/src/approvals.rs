@@ -2282,13 +2282,22 @@ impl ReadPolicy {
         req: &ApprovalRequest,
     ) -> Option<(Classification, String)> {
         let command = req.input["command"].as_str()?;
-        if is_governance_command(command)
-            || shell_forces_human(req)
-            || !posix_shell(req)
-            || self.check_review(Some(root), req).is_some()
-        {
+        let left = self
+            .walk_deadline
+            .map(|d| d.saturating_duration_since(std::time::Instant::now()));
+        let gov = is_governance_command(command);
+        let fh = shell_forces_human(req);
+        let px = posix_shell(req);
+        let t0 = std::time::Instant::now();
+        let rv = self.check_review(Some(root), req);
+        let rv_ms = t0.elapsed();
+        if gov || fh || !px || rv.is_some() {
+            if command == "git diff --check" {
+                eprintln!("SCRATCH scoped_shell none early: gov={gov} forces_human={fh} posix={px} review={:?} review_took={rv_ms:?} walk_left={left:?} walk_cap={:?}", rv.as_ref().map(|r| r.changes.iter().map(|c| c.item.clone()).collect::<Vec<_>>()), self.walk_cap);
+            }
             return None;
         }
+        let t1 = std::time::Instant::now();
         let (cls, shell_guard) = self.shell_decision(
             root,
             raw_root,
@@ -2297,6 +2306,9 @@ impl ReadPolicy {
             true,
             self.effective_sandbox_verified(req),
         );
+        if command == "git diff --check" {
+            eprintln!("SCRATCH scoped_shell: guard={shell_guard:?} action={} level={} stays_in_folder={} reads_only={} review_took={rv_ms:?} decision_took={:?} walk_left_at_start={left:?} walk_cap={:?}", cls.action_id, cls.level, shell_stays_in_folder(&cls), shell_reads_only(&cls), t1.elapsed(), self.walk_cap);
+        }
         shell_guard.is_none().then(|| (cls, command.to_owned()))
     }
 
