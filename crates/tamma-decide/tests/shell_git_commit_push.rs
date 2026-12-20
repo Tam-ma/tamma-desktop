@@ -377,8 +377,11 @@ fn the_default_branch_escalation_still_holds_under_a_lowered_shell_push() {
 fn a_lowered_shell_push_keeps_the_outside_floor() {
     let run = run();
     let wt = &run.worktree;
-    let outside = run._tmp.path().join("outside-remote");
-    let scratch = run._tmp.path().join("scratch");
+    // In Tamma's spelling, as the worktree is: a `cd` to a Windows short name (`RUNNER~1`) is an
+    // unknown folder, which would be 101 by itself.
+    let base = wt.parent().unwrap();
+    let outside = base.join("outside-remote");
+    let scratch = base.join("scratch");
     let plain = scratch.join("plain");
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::create_dir_all(&plain).unwrap();

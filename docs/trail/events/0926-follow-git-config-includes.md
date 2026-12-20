@@ -178,6 +178,14 @@ still fails closed, and the hook check then keeps its old text test.
     refused those would pass every refusal test.
   - Every path reader fails the same way when the path budget runs out. `check_chdir` read an
     empty resolution as outside; `check_dir_outside` read it as inside, at a placeholder path.
+- Round 14 lessons (the first full CI run: four red tests, all fixtures):
+  - Build test folders in Tamma's spelling (`tamma_core::paths::canonicalize`). A Windows
+    runner's temp folder is `RUNNER~1`, and `literal_cd_target` reads a `cd` to any folder with
+    a `~` in it as unknown, so every fetch after it was 101: two controls failed, and the 101
+    assertions next to them passed for the wrong reason. `std::fs::canonicalize` gives `\\?\`
+    paths there, which no result of Tamma's has.
+  - On Linux the temp folder is `/tmp`, which a private `/tmp` puts in the run's scope: a
+    test's "outside" folder under it isn't outside. Pick one that can't be.
 - #946: `insteadOf` rewrites of literal URL operands; the outside floor for a repo config that
   failed closed; a strict `.git` file reader for the folder walk (git dies there, it doesn't
   climb); `.git` symlink folders; `is_git_directory` for a named gitfile's target.

@@ -51,7 +51,10 @@ impl Tmp {
         ));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
-        Self(p)
+        // Tamma's own spelling, as a run's folders have. On Windows the temp folder may be a
+        // short name (`RUNNER~1`), and a `cd` to a folder with a `~` in it is an unknown folder:
+        // every fetch after it would be 101, whatever the repo.
+        Self(tamma_core::paths::canonicalize(p).unwrap())
     }
 }
 impl Drop for Tmp {
@@ -847,6 +850,17 @@ fn a_git_dir_from_another_folder_uses_that_repos_remotes() {
             .prefix("tamma-decide-gitdir-")
             .tempdir_in("/tmp")
             .unwrap();
+        // The fixture's own `outside` may be under `/tmp` (Linux's temp folder), which is in
+        // the run's scope here. A remote outside `/tmp` is needed; it is never opened.
+        git(
+            &f.repo,
+            &[
+                "remote".as_ref(),
+                "set-url".as_ref(),
+                "origin".as_ref(),
+                "/tamma-decide-no-such-folder/up".as_ref(),
+            ],
+        );
         let c = f
             .ctx()
             .with_sandbox_verified(true)

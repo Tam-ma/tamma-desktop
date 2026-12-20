@@ -1560,7 +1560,9 @@ fn git_config_include_paths_git_cannot_place_fail_closed() {
 fn git_config_resolved_location_follows_the_kernel() {
     use std::path::PathBuf;
     let root = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(root.path()).unwrap();
+    // Tamma's own spelling: on Windows `std::fs::canonicalize` gives a `\\?\` path, and the
+    // resolved location is a plain one.
+    let base = tamma_core::paths::canonicalize(root.path()).unwrap();
     std::fs::create_dir_all(base.join("real/sub")).unwrap();
     assert_eq!(
         super::git_config_resolved_location(&base.join("real/sub/missing/x.inc")),
