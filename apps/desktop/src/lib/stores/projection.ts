@@ -6,6 +6,7 @@
  * unknown types are kept only in the raw DCB log (never misinterpreted).
  * Payloads are untrusted JSON: every field is type-checked before use.
  */
+import { isStatusAnswerRun } from "../workflows/status-answer-run";
 import { commandText } from "../lawh/test-command";
 import { DEFAULT_CONFIG, ROLES, TASK_KINDS, validateConfig, type StudioConfig } from "../config/studio";
 import { guidanceFor } from "../brain/tamma-ai";
@@ -802,7 +803,8 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   const activeSubs = subs.filter((s) => s.status !== "done");
   proj.activeSubThreads = activeSubs.length;
 
-  const runs = Object.values(state.workflowRuns).filter((r) => r.projectId === projectId);
+  // A status check (`status-answer`) reads how the work stands; it is not work.
+  const runs = Object.values(state.workflowRuns).filter((r) => r.projectId === projectId && !isStatusAnswerRun(r));
   // A run that waits only on its own coding run is busy, not waiting on you (its stage's
   // sub-thread says "running" for the same reason).
   const coding = (r: WorkflowRunState): boolean => r.status === "waiting" && (r.codingWait !== undefined || r.heldForOrchestrator === true);

@@ -69,6 +69,8 @@ const DEMO_PROMPTS: readonly DemoPrompt[] = [
 export class DemoOps {
   /** `daemon.health.check` findings (screenshot scenes; #590). */
   healthFindings: { code: string; detail: string; healable: boolean }[] = [];
+  /** What `workflow.status_answer` answers (screenshot harness scenes); null: nothing recorded yet. */
+  statusAnswer: Record<string, unknown> | null = null;
   private terminals: DemoTerminal[] = [];
   private nextTerm = 1;
   private fence = 10;
@@ -737,6 +739,22 @@ export class DemoOps {
         if (op.section !== "logs") throw new TransportError("STORAGE.NOT_CLEARABLE", "this is kept and can't be cleared");
         if (op.token !== "demo-preview") throw new TransportError("STORAGE.PREVIEW_EXPIRED", "preview it again");
         return { action: "storage.clear.logs", section: op.section, row: op.row, bytes_freed: 16 * MIB, items_removed: 1, items_failed: 0, errors: [] };
+      case "workflow_status_answer":
+        return {
+          project_id: op.project_id,
+          workflow_id: "wf-status-demo",
+          status: "completed",
+          answered_at: new Date(this.now()).toISOString(),
+          question: "What's the status?",
+          claims: [],
+          stale_items: [],
+          sources_checked: ["event store", "decision board", "workflow runs", "thread history", "approvals"],
+          sources_unread: [],
+          notes: [],
+          computed_check_ok: true,
+          link: "tamma://workflow/wf-status-demo",
+          ...(this.statusAnswer ?? {}),
+        };
       case "decision_key_verify":
         return this.decisionKeyPresent
           ? { valid: true, status: "valid" }
