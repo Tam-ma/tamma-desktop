@@ -41,7 +41,7 @@ The #932 thread-local is gone.
 - Mutation-check each new test against the old code: the first version of the map test passed
   with the bug restored.
 
-## Follow-up
+## Open
 - TAM-127 (https://linear.app/hamzalabs/issue/TAM-127): `env_access`/`shell_reach`,
   `shell_git_guard`, `local_service`, the workflows hook scanner and `test_command.rs` read
   tammad's environment because no turn is in scope; they should take the turn's.
