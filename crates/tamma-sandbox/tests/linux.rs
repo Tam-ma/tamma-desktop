@@ -14,6 +14,7 @@
 use std::io::BufRead;
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
@@ -721,6 +722,7 @@ fn other_processes_are_out_of_sight() {
         let mut victim = Command::new("/bin/sh")
             .arg("-c")
             .arg(format!("sleep 30; : {CANARY}"))
+            .process_group(0)
             .spawn()
             .unwrap();
         let pid = victim.id();
@@ -732,7 +734,11 @@ fn other_processes_are_out_of_sight() {
                  grep -c NoNewPrivs < /proc/$$/status; true"
             ),
         ));
-        let _ = victim.kill();
+        // The whole group: `sleep` outlives a shell that is killed alone.
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
         let _ = victim.wait();
         assert!(!out.contains(CANARY), "leaked: {out}");
         if level == Level::Full {
