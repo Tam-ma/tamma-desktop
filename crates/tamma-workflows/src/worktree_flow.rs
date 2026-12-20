@@ -470,7 +470,10 @@ mod tests {
         let project = base.join("project");
         let api = repo_with_commit(&base, "project/api");
         let ws = workspace(&base);
-        let plan = sample_plan();
+        // Work in another repository of the project reads its setup from that repository.
+        let mut flow = sample_json();
+        flow["stages"][2]["params"]["setup_from"] = json!("repository");
+        let plan = plan_of(&flow).unwrap();
         // While it is inside the project, it is checked out.
         assert!(plan
             .check(&checkout(THREAD_CHECKOUT, &api, Some(&project)))
