@@ -35,6 +35,9 @@ use crate::service::{lock, new_id, receipt_lookup, stable_id, Workflows};
 /// dropped.
 pub const MAX_WAITING: usize = 50;
 
+/// How often the write that settles a read message is tried before its reader gives up.
+pub const SETTLE_TRIES: u32 = 4;
+
 /// Why an interrupted message was not read again.
 const INTERRUPTED: &str =
     "Tamma restarted while it was answering this message. Send it again to have it read.";

@@ -2058,6 +2058,105 @@ fn start_from_chat(h: &Harness, wf: &Workflows, text: &str, mut tools: Vec<ToolC
     run_of(wf, &work)["run_id"].as_str().unwrap().to_owned()
 }
 
+/// The person's message as it waits in the chat queue, read only when the test drains it.
+fn queue_message(wf: &Workflows, text: &str) -> String {
+    wf.set_chat_queue_runner(Arc::new(|_| {}));
+    wf.orc_queue_enqueue(
+        json!({"text": text, "project_id": "proj"}),
+        "local:test",
+        None,
+        true,
+    )
+    .unwrap()["queue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// #980 review: an "ok" that waited in the queue must not approve a document posted after it
+/// was written. The person never saw that document.
+#[test]
+fn a_waiting_ok_never_approves_a_document_posted_after_it_was_written() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    let run = start_from_chat(&h, &wf, "Starting.", vec![]);
+    assert_eq!(get(&wf, &run)["stage"], "ask");
+    set_dial(&wf, 50);
+
+    queue_message(&wf, "ok");
+    let edited = queue_message(&wf, "hm");
+    answer_all(&wf, &run, "Only that meeting moves");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    // Changed after the document was posted: the person's words about it.
+    wf.orc_queue_edit(json!({"project_id": "proj", "queue_id": edited, "text": "Looks good"}))
+        .unwrap();
+
+    wf.orc_queue_drain("proj").unwrap();
+    let held = held_of(&wf, &run);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0]["text"], "ok");
+    assert_eq!(events(&h, "REQUIREMENTS.ROUTE.ASKED").len(), 1);
+    // The one written with the document in view did approve it.
+    assert_eq!(get(&wf, &run)["status"], "completed");
+}
+
+/// The same for the run's questions: only a message written while they were open answers them.
+#[test]
+fn a_waiting_message_answers_only_questions_that_were_open_when_it_was_written() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    queue_message(&wf, "Make it blue");
+    model.push("assess", vague());
+    let run = start_from_chat(&h, &wf, "Starting.", vec![]);
+    queue_message(&wf, "Only admins, CSV is enough.");
+    wf.orc_queue_drain("proj").unwrap();
+    let held = held_of(&wf, &run);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0]["text"], "Make it blue");
+    let read = model.last_prompt("incorporate");
+    assert!(read.contains("Only admins, CSV is enough."), "{read}");
+    assert!(!read.contains("Make it blue"), "{read}");
+}
+
+/// And for a question Tamma asked itself: a message written before it is no reply to it, and
+/// leaves it open for the person's real reply.
+#[test]
+fn a_waiting_message_is_no_reply_to_a_question_tamma_asked_after_it_was_written() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 100);
+    queue_message(&wf, "yes");
+    model.push("assess", vague());
+    let run = start_from_chat(&h, &wf, "Starting.", vec![ask("Use the staging database?")]);
+    brain.offline.store(true, Ordering::SeqCst);
+    answer_all(&wf, &run, "Only that meeting moves");
+    assert_eq!(get(&wf, &run)["phase"], "respond");
+
+    let calls = h.chat.calls().len();
+    wf.orc_queue_drain("proj").unwrap();
+    assert_eq!(
+        h.chat.calls().len(),
+        calls,
+        "Tamma did not take it as a reply"
+    );
+    assert_eq!(held_of(&wf, &run).len(), 1);
+
+    tamma_says(&h, "Thanks.", vec![]);
+    queue_message(&wf, "Yes, use it");
+    wf.orc_queue_drain("proj").unwrap();
+    assert_eq!(h.chat.calls().last().unwrap().text, "Yes, use it");
+    assert_eq!(held_of(&wf, &run).len(), 1);
+}
+
 /// The benchmark (v0.1.43, roombook-move): Tamma asks to confirm the checks and starts the work;
 /// the requirements questionnaire opens; the person answers it on its card; while the run adds
 /// those answers, the person confirms the checks in chat. The confirmation is the reply to
