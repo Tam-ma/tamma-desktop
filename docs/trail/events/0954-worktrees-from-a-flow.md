@@ -30,6 +30,17 @@ back until the restart's reconcile.
 Moving a lazy setting into a struct field can change when it is read. The run's start-from-origin
 setting asks the forge; it is asked only when a checkout is really made, as before.
 
+A path check before Git runs is not enough: the folder can change between the check and the
+checkout, and a `.git` file can point anywhere. The floor now sits in `tamma-git` itself: the
+identity Git resolved (top folder and Git directory, canonical) must be inside the project
+folder, checked before the fetch and again under the repository lock. A fault point between the
+flow's check and the checkout (`checkout.after_recheck`, a callback) makes the swap testable.
+
+Moving a child's `repo_path` to the repository it works in looked like "governance from the
+target", but runtime and local rules are keyed by the project folder, so it dropped the
+project's own rules. The project folder stays authoritative; the target's rules are applied on
+top, so a repository inside the project can only tighten them.
+
 ## Open
 - B2: multi-repo runs under `runs/<workflow>/<name>/`, all-or-none on failure, cleanup.
 - #955 (after this PR, before B2): the other places that still make a checkout directly
