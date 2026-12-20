@@ -162,6 +162,7 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
             Some(Command::Quotas(args)) => ops::quotas(&ctx, &args).await,
             Some(Command::Cost(args)) => ops::cost(&ctx, &args).await,
             Some(Command::Storage(args)) => ops::storage(&ctx, &args, json_mode).await,
+            Some(Command::Context { action }) => ops::context(&ctx, &action).await,
             Some(Command::Threads(args)) => match args.action {
                 None | Some(ThreadsAction::List) => commands::threads(&ctx).await,
                 Some(action) => ops::threads_action(&ctx, &action).await,

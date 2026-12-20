@@ -40,7 +40,7 @@ import {
 } from "../decisions/fast-decisions";
 import { appendChatTurnEvents, settleCommittedTurn, type ChatStream } from "./chat-stream";
 import { approvalRecords } from "./approval-records.svelte";
-import { asStudioConfig, decisionOptions, plainDecisionSummary, plainDecisionTitle, pushThread, subThreadWaitsOnApproval } from "./projection";
+import { asStudioConfig, attachOpenAskAnswer, decisionOptions, detachOpenAskAnswer, plainDecisionSummary, plainDecisionTitle, pushThread, subThreadWaitsOnApproval, syncProjectDecisions } from "./projection";
 import { readEscalation } from "../lawh/escalation";
 import { readFailedChecks, readNotDoneOpenWork } from "../workflows/not-done";
 import { i18n } from "../i18n/i18n.svelte";
@@ -53,6 +53,8 @@ import { arr, b, n, nOrNull, obj, s, sOrNull, type ChatModelPick, type DaemonOp,
 import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisions";
 import { providerLabel } from "../usage/model";
 import { accountLabel, catalogFromAccounts, type CatalogAccount } from "../chat/model-picker";
+import type { DraftAttachment } from "../chat/pasted-attachments";
+import type { ChatAttachmentInput, MessageAttachment } from "../ipc/types";
 import {
   AUTONOMY_MAX,
   AUTONOMY_MIN,
@@ -148,6 +150,8 @@ export class DaemonStore {
   secretRequests = $state<SecretRequestItem[]>([]);
   /** Cards whose save failed, kept with the message until the person dismisses them. */
   failedSecretRequests = $state<SecretRequestItem[]>([]);
+  /** `seenAt`: when this Desktop first saw the ask, for a daemon that does not say when it was asked. */
+  approvals = $state<(PendingApproval & { projectId: string; subThreadId: string | null; seenAt?: number })[]>([]);
   chatProvider = $state<string | null>(null);
   /** The account and model the project's chat resolves to when no turn picks one. */
   chatModel = $state<ChatModelPick | null>(null);
@@ -186,6 +190,12 @@ export class DaemonStore {
   completedProjects = $derived(this.state.projects.filter((p) => !p.scratch && p.completed));
   scratch = $derived(this.state.projects.find((p) => p.scratch) ?? null);
   pendingDecisions = $derived(this.state.decisions.filter((d) => d.status === "pending"));
+  pendingQuestions = $derived(
+    this.state.projects
+      .flatMap((p) => p.pendingQuestion ? [{ ...p.pendingQuestion, projectId: p.id, projectName: p.name }] : [])
+      .sort((a, b) => a.at - b.at),
+  );
+  pendingCount = $derived(this.pendingDecisions.length + this.approvals.length + this.pendingQuestions.length);
   activeAccount = $derived(this.state.accounts.find((a) => a.status === "active") ?? null);
   pendingProposals = $derived(this.state.proposals.filter((p) => p.status === "pending"));
   /** Latest turn-scoped diff for the active project. */
@@ -1067,10 +1077,46 @@ export class DaemonStore {
    * Sends one chat message. `pick` is the account, model and options chosen in the message box
    * for this turn; without it the project's own default model answers.
    */
-  async sendOrc(text: string, commandId?: string, pick?: ChatModelPick | null): Promise<string | null> {
+  async sendOrc(
+    text: string,
+    commandId?: string,
+    pick?: ChatModelPick | null,
+    attachments?: readonly DraftAttachment[] | null,
+    targetAskId?: string | null,
+  ): Promise<string | null> {
     const project_id = this.chatProjectId;
     if (!project_id) throw new Error(i18n.t("chat.select"));
-    if (commandId) pushThread(this.state, project_id, { kind: "message", id: commandId, at: Date.now(), role: "user", author: "you", streaming: false, text });
+    const now = Date.now();
+    const replyToAskId = commandId
+      ? attachOpenAskAnswer(this.state, project_id, commandId, text, now, targetAskId)
+      : null;
+    const staged = attachments && attachments.length > 0 ? attachments : null;
+    const echoAttachments: MessageAttachment[] | undefined = staged?.map((a) => ({
+      id: a.id,
+      name: a.name,
+      sizeBytes: a.sizeBytes,
+      lineCount: a.lineCount,
+      preview: a.preview,
+      content: a.content,
+    }));
+    const payloadAttachments: ChatAttachmentInput[] | undefined = staged?.map((a) => ({
+      name: a.name,
+      content: a.content,
+      mime_type: a.mimeType,
+    }));
+    if (commandId) {
+      pushThread(this.state, project_id, {
+        kind: "message",
+        id: commandId,
+        at: now,
+        role: "user",
+        author: "you",
+        streaming: false,
+        text,
+        ...(replyToAskId ? { replyToAskId } : {}),
+        ...(echoAttachments ? { attachments: echoAttachments } : {}),
+      });
+    }
     const echo = commandId ? this.state.threads[project_id]?.find(item => item.id === commandId) : undefined;
     this.chatInFlight[project_id] = (this.chatInFlight[project_id] ?? 0) + 1;
     this.wakeWatch?.();
@@ -1082,12 +1128,14 @@ export class DaemonStore {
           op: "orc_chat",
           project_id,
           text,
+          ...(payloadAttachments ? { attachments: payloadAttachments } : {}),
           ...(commandId ? { command_id: commandId } : {}),
           ...(pick ? { model: { instance_id: pick.instance_id, model: pick.model }, ...(options ? { options } : {}) } : {}),
         },
       }));
     } catch (error) {
       if (echo) this.state.threads[project_id] = this.state.threads[project_id]?.filter(item => item !== echo) ?? [];
+      if (replyToAskId) detachOpenAskAnswer(this.state, project_id, replyToAskId);
       throw error;
     } finally {
       const remaining = (this.chatInFlight[project_id] ?? 1) - 1;
@@ -1131,8 +1179,6 @@ export class DaemonStore {
     }
   }
 
-  /** `seenAt`: when this Desktop first saw the ask, for a daemon that does not say when it was asked. */
-  approvals = $state<(PendingApproval & { projectId: string; subThreadId: string | null; seenAt?: number })[]>([]);
   /** H6: sites that asked for caller info in a live chat turn; a card shows each one until dismissed. */
   callerInfo = $state<CallerInfoNotice[]>([]);
 
@@ -1325,10 +1371,7 @@ export class DaemonStore {
     const idx = this.state.decisions.findIndex((d) => d.id === next.id);
     if (idx >= 0) this.state.decisions[idx] = next;
     else this.state.decisions.push(next);
-    const project = this.state.projects.find((p) => p.id === next.projectId);
-    if (project) {
-      project.pendingDecisions = this.state.decisions.filter((d) => d.projectId === project.id && d.status === "pending").length;
-    }
+    syncProjectDecisions(this.state, next.projectId);
   }
 
   /** Loads confirmed Lawh decisions from `tammad` (`lawh.decisions`). */

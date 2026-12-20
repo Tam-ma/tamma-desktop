@@ -78,7 +78,15 @@ export type DaemonOp =
   | { op: "project_tamma_model_set"; project_id: string; entries: SettingsEntry[]; expected_revision?: number }
   | { op: "project_tamma_model_clear"; project_id: string }
   | { op: "tamma_status"; project_id?: string }
-  | { op: "orc_chat"; project_id: string; text: string; command_id?: string; model?: ChatModelPick; options?: TurnOptions }
+  | {
+      op: "orc_chat";
+      project_id: string;
+      text: string;
+      attachments?: { name: string; content: string; mime_type?: string }[];
+      command_id?: string;
+      model?: ChatModelPick;
+      options?: TurnOptions;
+    }
   | { op: "orc_approve_start"; project_id: string; proposal_id: string; test_command?: string; lint_command?: string }
   | { op: "orc_dismiss_start"; project_id: string; proposal_id: string }
   | { op: "orc_start_proposal"; project_id: string; proposal_id: string }
@@ -101,10 +109,15 @@ export type DaemonOp =
   | { op: "orc_peer_retry_offline"; force?: boolean }
   | { op: "workflow_status"; workflow_id: string }
   | { op: "workflow_timing"; workflow_id: string }
+  // The Overview's status: runs `status-answer` and returns its sourced claims (never posts to the chat).
+  | { op: "workflow_status_answer"; project_id: string }
   | { op: "workflow_resume"; workflow_id: string; force_retest?: boolean; wait?: boolean }
   | { op: "thread_send"; thread_id: string; text: string }
   | { op: "orc_steer_mirror"; project_id: string; sub_thread_id: string; text: string; source_message_id?: string }
   | { op: "provider_turn_list" }
+  | { op: "context_search"; project_id?: string; query: string; all_projects?: boolean; limit?: number }
+  | { op: "context_recall"; project_id: string; thread_key?: string; include_parent?: boolean; format?: "markdown" | "json" }
+  | { op: "context_reindex"; project_id?: string }
   | { op: "daemon_health_check" }
   | { op: "activity_list"; project_id: string; run_id?: string; agent?: string; kind?: "all" | "decisions" | "approvals" | "changes" | "errors"; only_tamma?: boolean; before_seq?: string; limit?: number }
   | { op: "activity_updates"; project_id: string; run_id?: string; agent?: string; kind?: "all" | "decisions" | "approvals" | "changes" | "errors"; only_tamma?: boolean; after_seq: string; limit?: number }
@@ -194,6 +207,7 @@ export type DaemonOp =
   | { op: "provider_agy_update"; instance_id: string }
   | { op: "provider_cli_install_plan"; driver: string }
   | { op: "provider_cli_install"; driver: string; confirmed?: boolean; allow_elevation?: boolean; rows?: number; cols?: number }
+  | { op: "provider_cli_install_direct"; driver: string; confirmed?: boolean; allow_elevation?: boolean }
   | { op: "provider_models_refresh"; instance_id: string }
   | { op: "provider_turn_start"; workflow_id: string; input: string; project_id?: string; role?: string; task?: string; max_output_tokens?: number; interactive?: boolean; approval_timeout_ms?: number }
   | { op: "provider_turn_steer"; turn_id: string; input: string }

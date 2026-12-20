@@ -47,8 +47,72 @@ pub struct PortError {
     pub data: Option<Value>,
 }
 
-/// Stable code: the chat's account is out of usage (`data`: the hub's quota notice).
+/// Stable code: the chat's account is out of usage (`data`: the hub's quota notice, with
+/// `accounts`: every account and why it can't run, when the hub listed them).
 pub const QUOTA_EXHAUSTED: &str = "quota_exhausted";
+/// Stable code: no account can run the chat's turn and none is simply out of usage (their
+/// tools refused for billing or sign-in, or they are off): `data` is `{accounts}`, the hub's
+/// per-account list ([`tamma_providers::health::accounts_lines`]).
+pub const PROVIDERS_UNAVAILABLE: &str = "providers_unavailable";
+/// The first line of a step's failure when no account can run it, before the per-account
+/// list ([`tamma_providers::health::accounts_lines`]).
+pub const NO_ACCOUNT_LEAD: &str = "No account can run this step:";
+/// Marks the per-account list (JSON) at the end of a step's failure message, so it survives
+/// the prefixes stages add ([`accounts_of`]).
+const ACCOUNTS_MARKER: &str = " accounts-list:";
+
+/// The per-account list carried at the end of a step's failure message, when present.
+pub fn accounts_of(message: &str) -> Option<Vec<Value>> {
+    let (_, tail) = message.rsplit_once(ACCOUNTS_MARKER)?;
+    serde_json::from_str::<Vec<Value>>(tail)
+        .ok()
+        .filter(|a| !a.is_empty())
+}
+
+/// `message` as a log may carry it: a message with the per-account list ([`accounts_of`]) is
+/// logged as its first line and how many accounts it lists, never the accounts' names or
+/// states, which stay in the thread and the run's own record.
+pub fn loggable(message: &str) -> std::borrow::Cow<'_, str> {
+    match accounts_of(message) {
+        Some(accounts) => {
+            let head = without_accounts(message).lines().next().unwrap_or_default();
+            std::borrow::Cow::Owned(format!("{head} [{} accounts listed]", accounts.len()))
+        }
+        None => std::borrow::Cow::Borrowed(message),
+    }
+}
+
+/// `message` without the per-account list [`accounts_of`] reads.
+pub fn without_accounts(message: &str) -> &str {
+    message
+        .rsplit_once(ACCOUNTS_MARKER)
+        .map_or(message, |(head, _)| head)
+}
+
+impl PortError {
+    /// No account can run the step and none waits on a reset: every one of them and why
+    /// (`accounts`: the hub's per-account list). Nothing retries it by itself.
+    pub fn no_account(accounts: &[Value]) -> Self {
+        PortError {
+            reason: Some(NO_ACCOUNT.into()),
+            message: format!(
+                "{NO_ACCOUNT_LEAD}\n{}{ACCOUNTS_MARKER}{}",
+                tamma_providers::health::accounts_lines(accounts),
+                Value::from(accounts.to_vec())
+            ),
+            retryable: false,
+            outcome_unknown: false,
+            data: Some(json!({"accounts": accounts})),
+        }
+    }
+}
+
+/// Stable code: a requirements step kept failing after Tamma paused it several times, so the
+/// run stopped; only the person's Continue tries it again.
+pub const REQUIREMENTS_STALLED: &str = "requirements.stage_stalled";
+
+/// Stable code: no account can run a step (none set up, signed in or able to run).
+pub const NO_ACCOUNT: &str = "provider_turn.no_ready_provider";
 
 /// Stable code: a step could not run because every account that may do it is out of usage.
 /// The run waits for a reset instead of failing.
@@ -1630,6 +1694,8 @@ impl ImplementRequest {
             .and_then(|d| d.remove(PERSON_FEEDBACK))
             .and_then(|f| f.as_str().map(person_feedback));
         let mut prompt = format!("{} Edit files in the working directory. Leave committing to Tamma. Reply with JSON containing changed_files (relative paths) and summary.\n", self.instruction());
+        prompt.push_str(crate::role_prompts::KEEP_EXISTING_BEHAVIOUR);
+        prompt.push('\n');
         // What was asked comes first: the request, the person's answers and the approved
         // requirements, then the plan built from them.
         // Each line is fenced where it is made (the request, answers and requirements).
@@ -1703,7 +1769,7 @@ impl ImplementRequest {
         if !named.is_empty() && self.phase != ImplementPhase::Fix {
             // The criteria and test names are the planner's text: fenced, on this one line.
             prompt.push_str(&format!(
-                "\nAcceptance tests: write one test for each acceptance criterion and keep its criterion's id in the test's name, as planned (given as data): {}.",
+                "\nAcceptance tests: write one test for each acceptance criterion and keep its criterion's id in the test's name, as planned (given as data): {}. Write each as its own test case, not as subtests inside another test (such as `t.test`), so the test run names every failing test; grouping tests in a `describe` block is fine.",
                 crate::inputs::fenced_inline("tamma-acceptance-tests", &named.join("; "), usize::MAX)
             ));
         }
@@ -2076,6 +2142,18 @@ impl CommandOutcome {
 /// Runs a declared argv in a worktree.
 pub trait CommandRunner: Send + Sync + Debug {
     fn run(&self, cwd: &Path, argv: &[String], timeout: Duration) -> CommandOutcome;
+
+    /// Runs `argv` while polling `cancelled`; default delegates to [`Self::run`].
+    fn run_cancellable_with(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+        timeout: Duration,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> CommandOutcome {
+        let _ = cancelled;
+        self.run(cwd, argv, timeout)
+    }
 }
 
 /// `std::process` runner: argv only (no shell interpolation of untrusted text), cleared
@@ -2280,6 +2358,16 @@ fn read_bounded_stream(mut r: impl Read) -> Vec<u8> {
 
 impl CommandRunner for ProcessRunner {
     fn run(&self, cwd: &Path, argv: &[String], timeout: Duration) -> CommandOutcome {
+        self.run_cancellable_with(cwd, argv, timeout, &|| false)
+    }
+
+    fn run_cancellable_with(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+        timeout: Duration,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> CommandOutcome {
         #[cfg(unix)]
         if let Some(sandbox) = self
             .confine_with
@@ -2290,9 +2378,16 @@ impl CommandRunner for ProcessRunner {
                 .confine_with
                 .as_ref()
                 .is_some_and(|hub| hub.local_test_server_enabled());
-            return self.run_in_fresh_scratch(&sandbox, local_servers, cwd, argv, timeout);
+            return self.run_in_fresh_scratch(
+                &sandbox,
+                local_servers,
+                cwd,
+                argv,
+                timeout,
+                cancelled,
+            );
         }
-        self.run_cancellable(cwd, argv, timeout, || false)
+        self.run_cancellable(cwd, argv, timeout, cancelled)
     }
 }
 
@@ -2559,6 +2654,7 @@ impl ProcessRunner {
         cwd: &Path,
         argv: &[String],
         timeout: Duration,
+        cancelled: impl Fn() -> bool,
     ) -> CommandOutcome {
         let refused = |code: &str| {
             not_run(format!(
@@ -2586,7 +2682,7 @@ impl ProcessRunner {
             cwd,
             argv,
             timeout,
-            || false,
+            cancelled,
         ) {
             Ok(outcome) => outcome,
             Err(e) => {
@@ -2723,6 +2819,51 @@ pub struct EffectRequest {
     pub merge_allowed: bool,
 }
 
+/// One small edit to a stale pull request, made by `status-answer`'s fix-stale step after the
+/// edit's action gate allowed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StaleEdit {
+    /// Replace one line of the description (`from`, found exactly once) with `to`.
+    PrBody {
+        repo: String,
+        number: u64,
+        from: String,
+        to: String,
+    },
+    /// Take the label `remove` off the pull request, and put `add` on it when given.
+    PrLabel {
+        repo: String,
+        number: u64,
+        remove: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        add: Option<String>,
+    },
+}
+
+impl StaleEdit {
+    /// The repository (`owner/name`) and pull request number the edit changes.
+    pub fn pull_request(&self) -> (&str, u64) {
+        match self {
+            Self::PrBody { repo, number, .. } | Self::PrLabel { repo, number, .. } => {
+                (repo, *number)
+            }
+        }
+    }
+}
+
+/// A [`StaleEdit`] with what the forge needs to make it once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleEditRequest {
+    /// Stable idempotency key: the same edit in the same run always has the same key.
+    pub effect_key: String,
+    pub project_id: String,
+    pub workflow_id: String,
+    #[serde(default)]
+    pub repo_path: Option<PathBuf>,
+    pub edit: StaleEdit,
+}
+
 /// Remote forge (Git push, pull requests, merges).
 pub trait Forge: Send + Sync + Debug {
     fn skip(&self, _req: &EffectRequest) -> Result<Option<Value>, PortError> {
@@ -2736,6 +2877,20 @@ pub trait Forge: Send + Sync + Debug {
     /// the fetched remote default branch.
     fn lands_remotely(&self, _project_id: &str, _repo: &std::path::Path) -> bool {
         false
+    }
+    /// Makes one stale-item edit, reading the pull request first: `{"changed": false}` when
+    /// it already says what the edit would make it say (an edit is never made twice).
+    fn edit_stale(&self, _req: &StaleEditRequest) -> Result<Value, PortError> {
+        Err(PortError::fatal(
+            "no forge connector here can edit a pull request",
+        ))
+    }
+    /// Whether Tamma opened the pull request `req` edits (the `pr.author` fact of
+    /// `forge.pr.edit`), as the forge connector recorded it.
+    fn pr_opened_by_tamma(&self, _req: &StaleEditRequest) -> Result<bool, PortError> {
+        Err(PortError::fatal(
+            "no forge connector here can tell who opened a pull request",
+        ))
     }
 }
 
@@ -2756,11 +2911,25 @@ impl Forge for NoForge {
     }
 }
 
+/// A [`RecordingForge`] pull request.
+#[derive(Debug, Clone, Default)]
+struct FakePr {
+    body: String,
+    labels: Vec<String>,
+    by_tamma: bool,
+}
+
 /// Idempotent in-memory forge that records every effect.
 #[derive(Debug, Default)]
 pub struct RecordingForge {
     done: Mutex<Vec<(EffectRequest, Value)>>,
     remote: std::sync::atomic::AtomicBool,
+    /// Pull requests a stale edit may change.
+    prs: Mutex<std::collections::BTreeMap<(String, u64), FakePr>>,
+    /// Stale edits by effect key, with their results.
+    stale_edits: Mutex<Vec<(StaleEditRequest, Value)>>,
+    /// Errors the next stale edits fail with, in order.
+    stale_failures: Mutex<VecDeque<PortError>>,
 }
 
 impl RecordingForge {
@@ -2777,6 +2946,35 @@ impl RecordingForge {
     /// Distinct effects performed, in order.
     pub fn performed(&self) -> Vec<(EffectRequest, Value)> {
         lock(&self.done).clone()
+    }
+
+    /// Adds a pull request that stale edits may change; `by_tamma` when Tamma opened it.
+    pub fn seed_pr(&self, repo: &str, number: u64, body: &str, labels: &[&str], by_tamma: bool) {
+        lock(&self.prs).insert(
+            (repo.to_owned(), number),
+            FakePr {
+                body: body.to_owned(),
+                labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+                by_tamma,
+            },
+        );
+    }
+
+    /// A seeded pull request's description and labels as they are now.
+    pub fn pr(&self, repo: &str, number: u64) -> Option<(String, Vec<String>)> {
+        lock(&self.prs)
+            .get(&(repo.to_owned(), number))
+            .map(|p| (p.body.clone(), p.labels.clone()))
+    }
+
+    /// The next stale edit fails with `error` (writing nothing).
+    pub fn fail_next_stale_edit(&self, error: PortError) {
+        lock(&self.stale_failures).push_back(error);
+    }
+
+    /// Distinct stale edits asked for (one per effect key), in order.
+    pub fn stale_edits(&self) -> Vec<(StaleEditRequest, Value)> {
+        lock(&self.stale_edits).clone()
     }
 }
 
@@ -2806,6 +3004,84 @@ impl Forge for RecordingForge {
 
     fn lands_remotely(&self, _project_id: &str, _repo: &std::path::Path) -> bool {
         self.remote.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn edit_stale(&self, req: &StaleEditRequest) -> Result<Value, PortError> {
+        let mut edits = lock(&self.stale_edits);
+        if let Some((_, v)) = edits.iter().find(|(r, _)| r.effect_key == req.effect_key) {
+            return Ok(v.clone());
+        }
+        if let Some(e) = lock(&self.stale_failures).pop_front() {
+            return Err(e);
+        }
+        let (repo, number) = req.edit.pull_request();
+        let mut prs = lock(&self.prs);
+        let Some(pr) = prs.get_mut(&(repo.to_owned(), number)) else {
+            return Err(PortError::fatal("no such pull request"));
+        };
+        let refused = |code: &str| PortError {
+            reason: Some(code.to_owned()),
+            ..PortError::fatal("refused")
+        };
+        let changed = match &req.edit {
+            StaleEdit::PrBody { from, to, .. } => {
+                if !pr.by_tamma {
+                    return Err(refused("FORGE.NOT_OWN_PR"));
+                }
+                // One whole line, exactly once (as the connector does).
+                let lines: Vec<&str> = pr.body.split('\n').collect();
+                let hits = lines
+                    .iter()
+                    .filter(|l| l.strip_suffix('\r').unwrap_or(l) == from)
+                    .count();
+                match hits {
+                    0 => false,
+                    1 => {
+                        pr.body = lines
+                            .iter()
+                            .map(|l| {
+                                let bare = l.strip_suffix('\r').unwrap_or(l);
+                                if bare == from {
+                                    format!("{to}{}", &l[bare.len()..])
+                                } else {
+                                    (*l).to_owned()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        true
+                    }
+                    _ => {
+                        return Err(PortError::fatal(
+                            "the line is in the description more than once",
+                        ))
+                    }
+                }
+            }
+            StaleEdit::PrLabel { remove, add, .. } => {
+                let had = pr.labels.len();
+                pr.labels.retain(|l| !l.eq_ignore_ascii_case(remove));
+                let mut changed = pr.labels.len() != had;
+                if let Some(add) = add
+                    .as_ref()
+                    .filter(|a| !pr.labels.iter().any(|l| l.eq_ignore_ascii_case(a)))
+                {
+                    pr.labels.push(add.clone());
+                    changed = true;
+                }
+                changed
+            }
+        };
+        let result = json!({"changed": changed});
+        edits.push((req.clone(), result.clone()));
+        Ok(result)
+    }
+
+    fn pr_opened_by_tamma(&self, req: &StaleEditRequest) -> Result<bool, PortError> {
+        let (repo, number) = req.edit.pull_request();
+        Ok(lock(&self.prs)
+            .get(&(repo.to_owned(), number))
+            .is_some_and(|p| p.by_tamma))
     }
 }
 
@@ -3209,16 +3485,36 @@ impl ChatJudge {
 /// Why a chat turn that did not complete (`v`: the hub's turn view) gave no reply.
 fn incomplete_reply(v: &Value) -> PortError {
     // Out of usage: the real reason, the reset time and the account it may switch to.
+    // With every account the turn could have used, and why each can't (its own list).
+    let accounts_text = v["accounts_text"].as_str().filter(|t| !t.is_empty());
     if let Some(quota) = v.get("quota").filter(|q| q.is_object()) {
+        let sentence = quota["message"]
+            .as_str()
+            .unwrap_or("The account is out of usage.");
         return PortError {
             reason: Some(QUOTA_EXHAUSTED.into()),
-            message: quota["message"]
-                .as_str()
-                .unwrap_or("The account is out of usage.")
-                .to_owned(),
+            message: match accounts_text {
+                Some(list) => format!("{sentence}\n{list}"),
+                None => sentence.to_owned(),
+            },
             retryable: false,
             outcome_unknown: v["reconcile_required"] == true,
             data: Some(quota.clone()),
+        };
+    }
+    // No account can answer and none is simply out of usage: the list says why, at once. A
+    // turn that may have changed something still goes to the reconcile path below.
+    if let (Some(list), Some(accounts), false) = (
+        accounts_text,
+        v["accounts"].as_array().filter(|a| !a.is_empty()),
+        v["reconcile_required"] == true,
+    ) {
+        return PortError {
+            reason: Some(PROVIDERS_UNAVAILABLE.into()),
+            message: format!("No account can answer right now.\n{list}"),
+            retryable: false,
+            outcome_unknown: false,
+            data: Some(json!({"accounts": accounts})),
         };
     }
     // The disk is full: the typed `disk.full` outcome, with the cleanup that frees space. Never
@@ -4590,7 +4886,13 @@ mod tests {
             line.contains("AC-1 → ac1_ok; AC-2 → ACCEPTANCE-TEST"),
             "{line}"
         );
-        assert!(line.ends_with("</tamma-acceptance-tests>."), "{line}");
+        // Only Tamma's own rule follows the fence.
+        assert!(
+            line.ends_with(
+                "</tamma-acceptance-tests>. Write each as its own test case, not as subtests inside another test (such as `t.test`), so the test run names every failing test; grouping tests in a `describe` block is fine."
+            ),
+            "{line}"
+        );
     }
 
     #[test]

@@ -489,6 +489,11 @@ pub struct UsageState {
     /// `agy_sign_in_unconfirmed`). Kept in memory only: it is checked again after a restart.
     #[serde(skip)]
     pub cannot_run: Option<String>,
+    /// When `cannot_run` was last set. A billing refusal ([`crate::driver::is_billing_refusal`])
+    /// lapses [`BILLING_RECHECK_MS`] after it ([`Self::cannot_run_at`]): the person may have
+    /// paid, so one turn tries the account again.
+    #[serde(skip)]
+    pub cannot_run_since_ms: Option<i64>,
     /// The account's harness hides Tamma's own MCP tools from the model (its own plugin or
     /// config), as its last completed turns showed ([`crate::mcp_visibility`]). Cleared by a
     /// turn that sees them.
@@ -539,7 +544,28 @@ pub struct UsageState {
 /// How long a model an account said it cannot serve is set aside on that account.
 pub const MODEL_UNAVAILABLE_FOR_MS: i64 = 60 * 60 * 1000;
 
+/// How long a billing refusal sets an account aside before one turn tries it again (the
+/// person may have paid). A new refusal sets it aside for as long again.
+pub const BILLING_RECHECK_MS: i64 = 15 * 60 * 1000;
+
 impl UsageState {
+    /// Why this account can't run at `now`, if it can't ([`Self::cannot_run`]). A billing
+    /// refusal older than [`BILLING_RECHECK_MS`] no longer counts: the next turn tries it.
+    pub fn cannot_run_at(&self, now: i64) -> Option<&str> {
+        let code = self.cannot_run.as_deref()?;
+        let lapsed = crate::driver::is_billing_refusal(code)
+            && self
+                .cannot_run_since_ms
+                .is_some_and(|since| now.saturating_sub(since) >= BILLING_RECHECK_MS);
+        (!lapsed).then_some(code)
+    }
+
+    /// Sets the account aside (`Some`) or lets it run again (`None`), from `now`.
+    pub fn set_cannot_run(&mut self, code: Option<String>, now: i64) {
+        self.cannot_run_since_ms = code.as_ref().map(|_| now);
+        self.cannot_run = code;
+    }
+
     pub fn new(credential_generation: u64) -> Self {
         UsageState {
             credential_generation,

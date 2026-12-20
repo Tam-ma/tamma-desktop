@@ -26,6 +26,7 @@ fn out(fallback: Option<NamedAccount>) -> ProviderNotice {
         account: named("kimi-code"),
         enabled: true,
         issue: Some(HealthIssue::Out),
+        code: None,
         resets_at_ms: Some(1_797_620_400_000),
         fallback,
     })
@@ -149,6 +150,7 @@ fn the_last_state_of_every_account_is_kept_for_a_restart() {
         account: named("gemini-ultra"),
         enabled: true,
         issue: Some(HealthIssue::Unreachable),
+        code: None,
         resets_at_ms: None,
         fallback: None,
     });

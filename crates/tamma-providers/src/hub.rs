@@ -2684,6 +2684,14 @@ fn role_resolved_event(
     e
 }
 
+/// A `TAMMA_SANDBOX_WRITE_ROOTS` value Tamma refuses: the error names the folder at fault.
+fn write_roots_refused(err: &tamma_core::sandbox_write_roots::WriteRootsError) -> HubError {
+    HubError::invalid(format!("{err}; the turn did not start")).with_data(json!({
+        "code": err.code(),
+        "path": err.path().to_string_lossy(),
+    }))
+}
+
 fn restrictions_unenforced(attempts: &[Value]) -> HubError {
     HubError::invalid(
         "no healthy provider account can enforce this turn's tool allowlist / turn budget",
@@ -3047,7 +3055,7 @@ impl HubState {
             .filter(|e| !e.instance_id.eq_ignore_ascii_case(me))
             .filter_map(|e| self.registry.live(&e.instance_id).ok())
             .find(|other| {
-                account_can_run(self, other)
+                account_can_run(self, other, now)
                     && !self
                         .health_issue(other, now)
                         .is_some_and(crate::health::HealthIssue::blocks_work)
@@ -3057,7 +3065,7 @@ impl HubState {
 
     fn account_status(&self, inst: &ProviderInstance, now: i64) -> &'static str {
         let u = self.usage.get(&inst.instance_id.fold_key());
-        if u.is_some_and(|u| u.cannot_run.is_some()) {
+        if u.is_some_and(|u| u.cannot_run_at(now).is_some()) {
             "cannot_run"
         } else if u.is_some_and(|u| u.hard_block.is_some()) {
             "exhausted"
@@ -3629,13 +3637,16 @@ impl HubState {
                     Some(&SwitchContext {
                         from: fi,
                         from_tier: cur.tier.clone(),
-                        // An account that cannot serve its model or was excluded for this turn is
-                        // out the same way a used-up one is: its siblings may take over.
+                        // An account that cannot serve its model, was excluded for this turn, or
+                        // was refused by its own tool (billing, sign-in) is out the same way a
+                        // used-up one is: its siblings may take over.
                         exhausted: curd.exclusions.iter().any(|e| {
                             matches!(
                                 e,
                                 Exclusion::QuotaExhausted { .. }
                                     | Exclusion::ModelUnavailable { .. }
+                                    | Exclusion::CannotRun { .. }
+                                    | Exclusion::AuthRequired
                             )
                         }) || inp
                             .budget_excluded
@@ -4023,6 +4034,83 @@ impl HubState {
             "message": crate::limits::out_of_usage_sentence(&provider, window.as_deref(), kind, resets_at_ms, now),
             "switch_to": switch_to.map(|(t, offer_id)| json!({"instance_id": t.instance_id, "model": t.model, "position": t.position, "offer_id": offer_id})),
         })
+    }
+
+    /// Every account a turn could have run on and why it can't now, in ranking order, one
+    /// entry per account: `{account_id, provider, name, state, code?, resets_at_ms?}`.
+    /// `provider` is the product ("Claude"), so the chat can list accounts per provider;
+    /// `state` is `out`, `cannot_run` (with `code`, e.g. `billing_past_due`), `sign_in`,
+    /// `unreachable`, `model_unavailable`, `budget`, `off`, `near` or `unavailable`. Empty when
+    /// the turn stopped for a question to the person (an offer, a weaker model, a prompt too
+    /// big), which says so itself.
+    fn unavailable_accounts(&self, e: &Episode, now: i64) -> Vec<Value> {
+        let Outcome::Suspended { suspension, .. } = &e.outcome else {
+            return Vec::new();
+        };
+        if matches!(
+            suspension.reason.as_str(),
+            SWITCH_OFFERED | WEAKER_MODEL_ONLY | CONTEXT_TOO_SMALL | "approval_required"
+        ) {
+            return Vec::new();
+        }
+        // (rank, state, code, until): the lower the rank, the more it says about the account.
+        type Why = (u8, &'static str, Option<String>, Option<i64>);
+        let why = |d: &CandidateDecision| -> Option<Why> {
+            d.exclusions
+                .iter()
+                .map(|x| match x {
+                    Exclusion::CannotRun { code } => (0, "cannot_run", Some(code.clone()), None),
+                    Exclusion::AuthRequired | Exclusion::SignOutPending => {
+                        (1, "sign_in", None, None)
+                    }
+                    Exclusion::QuotaExhausted { resets_at_ms, .. } => {
+                        (2, "out", None, *resets_at_ms)
+                    }
+                    Exclusion::CircuitOpen { until_ms } => {
+                        (3, "unreachable", None, Some(*until_ms))
+                    }
+                    Exclusion::ModelUnavailable { until_ms } => {
+                        (4, "model_unavailable", None, Some(*until_ms))
+                    }
+                    Exclusion::BudgetDenied { .. } => (5, "budget", None, None),
+                    Exclusion::Disabled => (6, "off", None, None),
+                    Exclusion::OverThreshold { .. } => (8, "near", None, None),
+                    _ => (7, "unavailable", None, None),
+                })
+                .min_by_key(|w| w.0)
+        };
+        let mut out: Vec<(String, Why)> = Vec::new();
+        for d in &suspension.decisions {
+            let Some(w) = why(d) else { continue };
+            let key = d.instance_id.to_ascii_lowercase();
+            match out.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, kept)) if w.0 < kept.0 => *kept = w,
+                Some(_) => {}
+                None => out.push((key, w)),
+            }
+        }
+        out.into_iter()
+            .filter_map(|(key, (_, state, code, until))| {
+                let inst = self.registry.get(&key)?;
+                // A used-up account's reset: the one its exclusion gave, else its block's.
+                let block = self
+                    .usage
+                    .get(&inst.instance_id.fold_key())
+                    .and_then(|u| u.hard_block.as_ref())
+                    .and_then(|b| b.resets_at_ms);
+                let until = until
+                    .or(if state == "out" { block } else { None })
+                    .filter(|t| *t > now);
+                Some(json!({
+                    "account_id": inst.instance_id,
+                    "provider": inst.driver.product_name(),
+                    "name": named_account(inst).display_name(),
+                    "state": state,
+                    "code": code,
+                    "resets_at_ms": until,
+                }))
+            })
+            .collect()
     }
 
     /// [`Self::quota_notice`] for a turn that stopped because its account (or every account)
@@ -5151,6 +5239,7 @@ impl ProviderHub {
             cwd: None,
             mcp_servers: self.default_mcp_servers.clone(),
             agent_pids: self.agent_pids.clone(),
+            sandbox_write_roots: Vec::new(),
         })
     }
 
@@ -6289,7 +6378,7 @@ impl ProviderHub {
             "renewal": u.renewal,
             // An account that cannot run says so (and why) instead of any older reason; a
             // signed-out account says it needs sign-in even before a usage check noticed.
-            "unavailable": match &u.cannot_run {
+            "unavailable": match u.cannot_run_at(now) {
                 Some(code) => json!({"reason": "cannot_run", "code": code}),
                 None if inst.state == InstanceState::AuthRequired => {
                     json!(Unavailability::AuthRequired)
@@ -6356,10 +6445,19 @@ impl ProviderHub {
                 crate::limits::status(u, &inst.plan_limits, now).resets_at_ms
             })
             .flatten();
+        // Why an account can't run (e.g. `billing_past_due`), so the chat names it.
+        let code = (issue == Some(crate::health::HealthIssue::CannotRun))
+            .then(|| {
+                st.usage
+                    .get(&inst.instance_id.fold_key())
+                    .and_then(|u| u.cannot_run_at(now).map(str::to_owned))
+            })
+            .flatten();
         Some(crate::health::AccountHealth {
             account: named_account(inst),
             enabled: inst.enabled,
             issue,
+            code,
             resets_at_ms,
             // Tamma keeps using an account that hides its tools: nothing takes its work.
             fallback: issue
@@ -6394,7 +6492,7 @@ impl ProviderHub {
                     "provider": inst.driver.display_provider(),
                     "driver": inst.driver.wire(),
                     "inFallbackList": in_fallback_list,
-                    "canRun": account_can_run(&inner.state, inst),
+                    "canRun": account_can_run(&inner.state, inst, now),
                     "state": s.state,
                     "usedPct": s.used_pct.map(f64::round),
                     "window": s.window,
@@ -6498,7 +6596,7 @@ impl ProviderHub {
                     "account": account_label(inst),
                     "provider": inst.driver.display_provider(),
                     "driver": inst.driver.wire(),
-                    "canRun": account_can_run(&inner.state, inst),
+                    "canRun": account_can_run(&inner.state, inst, self.now()),
                     "inFallbackList": in_fallback_list,
                     "models": models,
                     "defaultModel": inst.default_model.as_deref().filter(|m| safe_model_metadata(m)),
@@ -6878,8 +6976,15 @@ impl ProviderHub {
         let mut reset = None;
         // The probe got as far as the tool (whatever it answered): the account can run again,
         // e.g. after agy was downgraded. A refusal records its reason below.
-        // An unsupported check never ran the tool, so it says nothing either way.
+        // An unsupported check never ran the tool, so it says nothing either way. A billing
+        // refusal stays: a usage read can work while the tool still refuses every turn.
         if !matches!(&result, Err(e) if matches!(e.kind, ErrorKind::CannotRun | ErrorKind::Unsupported))
+            && !inner
+                .state
+                .usage
+                .get(&current.instance_id.fold_key())
+                .and_then(|u| u.cannot_run.as_deref())
+                .is_some_and(crate::driver::is_billing_refusal)
         {
             inner.state.usage_mut(&current).cannot_run = None;
         }
@@ -6918,10 +7023,13 @@ impl ProviderHub {
                 ErrorKind::CannotRun => {
                     let usage = inner.state.usage_mut(&current);
                     usage.last_checked_ms = Some(now);
-                    usage.cannot_run = Some(
-                        e.code
-                            .map_or("cannot_run", crate::driver::ReasonCode::as_str)
-                            .to_owned(),
+                    usage.set_cannot_run(
+                        Some(
+                            e.code
+                                .map_or("cannot_run", crate::driver::ReasonCode::as_str)
+                                .to_owned(),
+                        ),
+                        now,
                     );
                 }
                 ErrorKind::AuthExpired => {
@@ -7853,6 +7961,8 @@ impl ProviderHub {
                                         e,
                                         Exclusion::QuotaExhausted { .. }
                                             | Exclusion::ModelUnavailable { .. }
+                                            | Exclusion::CannotRun { .. }
+                                            | Exclusion::AuthRequired
                                     )
                                 }) || excluded
                                     .contains(&cur.instance_id.to_ascii_lowercase())
@@ -8997,7 +9107,21 @@ impl ProviderHub {
                     self.emit(events);
                     if let Some(o) = v.as_object_mut() {
                         o.insert("attempts".into(), json!(attempts));
-                        if let Some(q) = inner.state.episode_quota_notice(&e, now) {
+                        // No account can run the turn: every one of them and why, so the person
+                        // hears it in the chat at once ([`HubState::unavailable_accounts`]).
+                        let accounts = inner.state.unavailable_accounts(&e, now);
+                        let mut quota = inner.state.episode_quota_notice(&e, now);
+                        if !accounts.is_empty() {
+                            if let Some(q) = quota.as_mut() {
+                                q["accounts"] = json!(accounts);
+                            }
+                            o.insert(
+                                "accounts_text".into(),
+                                json!(crate::health::accounts_lines(&accounts)),
+                            );
+                            o.insert("accounts".into(), json!(accounts));
+                        }
+                        if let Some(q) = quota {
                             o.insert("quota".into(), q);
                         }
                     }
@@ -9105,6 +9229,31 @@ impl ProviderHub {
                     }
                 };
                 ctx.cwd = cwd.clone();
+                // `TAMMA_SANDBOX_WRITE_ROOTS`, read for each attempt. A value that names a
+                // folder that is not absolute or not there refuses the turn (fail closed).
+                match tamma_core::sandbox_write_roots::from_env() {
+                    Ok(roots) => {
+                        ctx.sandbox_write_roots = roots.unwrap_or_default();
+                        // Only Claude Code (its shell commands, on macOS) and Codex take the
+                        // roots; say so when another driver runs a turn with them set.
+                        if !ctx.sandbox_write_roots.is_empty()
+                            && !matches!(inst.driver, DriverKind::ClaudeAgent | DriverKind::Codex)
+                        {
+                            tracing::warn!(
+                                instance_id = inst.instance_id.as_str(),
+                                driver = ?inst.driver,
+                                "TAMMA_SANDBOX_WRITE_ROOTS is set but this driver cannot cap writes; the turn runs without the cap"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        let _ = inner.attempts.finish(&fence);
+                        inner.state.cost.release(&fence.attempt_id);
+                        self.save(inner)?;
+                        self.emit(events);
+                        return Err(write_roots_refused(&err));
+                    }
+                }
                 // A4: the run's scratch folder is the agent's temporary folder, so its temp
                 // files stay in the run's data; the real `/tmp` stays outside the run.
                 let scratch_dir = spec
@@ -9368,7 +9517,9 @@ impl ProviderHub {
                 // reading runs in the background, never on the turn's path).
                 e.record_cli(Self::turn_cli(&dispatch.ctx));
                 if let Some((sb, run_root, scratch)) = dispatch.sandbox_candidate.take() {
-                    match sb.build_policy(&run_root, &scratch) {
+                    let write_roots = &dispatch.ctx.sandbox_write_roots;
+                    let write_roots = (!write_roots.is_empty()).then_some(write_roots.as_slice());
+                    match sb.build_turn_policy(&run_root, &scratch, write_roots) {
                         Ok((policy, read_only)) => match sb.verify_turn(&policy) {
                             Ok(receipt) => {
                                 tracing::debug!(
@@ -10349,10 +10500,13 @@ impl ProviderHub {
                 }
                 // Set aside (not signed out): the next account takes the work.
                 ErrorKind::CannotRun => {
-                    inner.state.usage_mut(&inst).cannot_run = Some(
-                        err.code
-                            .map_or("cannot_run", crate::driver::ReasonCode::as_str)
-                            .to_owned(),
+                    inner.state.usage_mut(&inst).set_cannot_run(
+                        Some(
+                            err.code
+                                .map_or("cannot_run", crate::driver::ReasonCode::as_str)
+                                .to_owned(),
+                        ),
+                        now,
                     );
                     true
                 }
@@ -11413,15 +11567,63 @@ impl ProviderHub {
         let current = current.clone();
         let usage = inner.state.usage_mut(&current);
         let code = code.map(str::to_owned);
-        if usage.cannot_run == code {
+        // A setup check that finds the tool installed says nothing about the account's own
+        // billing: a refusal from its last turn stays until it signs in again.
+        if usage.cannot_run == code
+            || (code.is_none()
+                && usage
+                    .cannot_run
+                    .as_deref()
+                    .is_some_and(crate::driver::is_billing_refusal))
+        {
             return;
         }
-        usage.cannot_run = code;
+        usage.set_cannot_run(code, now);
         let event = inner
             .state
             .account_event(ev::QUOTA_UPDATED, &current, now, json!({}));
         drop(inner);
         self.emit(vec![event]);
+    }
+
+    /// The person pressed Continue or "check again": every account its own tool refused for
+    /// billing ([`crate::driver::is_billing_refusal`]) is tried again on the next turn (they
+    /// may have paid). A new refusal sets it aside again. Returns the accounts lifted.
+    pub fn recheck_refused_accounts(&self) -> Vec<String> {
+        let now = self.now();
+        let mut inner = self.lock();
+        let refused: Vec<ProviderInstance> = inner
+            .state
+            .registry
+            .list(false)
+            .into_iter()
+            .filter(|inst| {
+                inner
+                    .state
+                    .usage
+                    .get(&inst.instance_id.fold_key())
+                    .and_then(|u| u.cannot_run.as_deref())
+                    .is_some_and(crate::driver::is_billing_refusal)
+            })
+            .cloned()
+            .collect();
+        let mut events = Vec::new();
+        for inst in &refused {
+            inner.state.usage_mut(inst).set_cannot_run(None, now);
+            events.push(
+                inner
+                    .state
+                    .account_event(ev::QUOTA_UPDATED, inst, now, json!({})),
+            );
+        }
+        drop(inner);
+        if !events.is_empty() {
+            self.emit(events);
+        }
+        refused
+            .into_iter()
+            .map(|i| i.instance_id.to_string())
+            .collect()
     }
 
     fn observe_cli_auth(
@@ -11724,6 +11926,37 @@ impl ProviderHub {
             .ok_or_else(crate::cli_install::no_recipe)
     }
 
+    /// Whether direct verified installation for `driver` requires terms-on-install confirmation.
+    /// Fails closed (`true`) if the recipe table cannot be read for this platform.
+    pub fn cli_install_direct_terms_on_install(driver: &str) -> Result<bool, HubError> {
+        let parsed = crate::ids::DriverKind::parse(driver)?;
+        if !crate::direct_install::is_supported(&parsed) {
+            return Err(HubError::not_found(
+                "Direct verified installation is only available for Antigravity and Codex.",
+            ));
+        }
+        Ok(Self::cli_install_recipe(driver)
+            .map(|r| r.terms_on_install)
+            .unwrap_or(true))
+    }
+
+    /// Downloads, verifies (SHA-512/SHA-256), and installs the official CLI binary for `driver`
+    /// (`antigravity` or `codex`) into the standard per-user tool directory.
+    pub fn cli_install_direct(
+        &self,
+        driver: &str,
+    ) -> Result<crate::direct_install::DirectInstallResult, HubError> {
+        let parsed = crate::ids::DriverKind::parse(driver)?;
+        let target =
+            crate::direct_install::DirectDriver::from_driver(&parsed).ok_or_else(|| {
+                HubError::not_found(
+                    "Direct verified installation is only available for Antigravity and Codex.",
+                )
+            })?;
+        let env = self.ambient_vars();
+        crate::direct_install::install(target, &env)
+    }
+
     /// Prepares an isolated PTY launch for running an instance's official CLI login command.
     pub fn login_terminal_launch(&self, id: &str) -> Result<LoginTerminalLaunch, HubError> {
         self.prepare_login_terminal(id)?
@@ -11890,13 +12123,13 @@ fn account_visibility(
     }
 }
 
-fn account_can_run(state: &HubState, inst: &ProviderInstance) -> bool {
+fn account_can_run(state: &HubState, inst: &ProviderInstance, now: i64) -> bool {
     inst.enabled
         && inst.state == InstanceState::Active
         && state
             .usage
             .get(&inst.instance_id.fold_key())
-            .is_none_or(|u| u.cannot_run.is_none())
+            .is_none_or(|u| u.cannot_run_at(now).is_none())
 }
 
 fn named_account(inst: &ProviderInstance) -> crate::health::NamedAccount {

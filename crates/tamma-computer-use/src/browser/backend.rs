@@ -324,6 +324,9 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
             return false;
         };
 
+        // Set once an icon link with a non-http(s) URL (such as `data:`) is seen. Such icons
+        // are not listed, but Chrome does not probe `/favicon.ico` while one is declared.
+        let sawNonHttpIcon = false;
         const recordHref = (raw, base) => {
             if (failed || !raw) return;
             const trimmed = trim.call(raw);
@@ -334,7 +337,10 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
             } catch (_) {
                 return;
             }
-            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+                sawNonHttpIcon = true;
+                return;
+            }
             const resolved = parsed.href;
             if (setHas.call(seen, resolved)) return;
             const bytes = utf8Len(resolved);
@@ -760,7 +766,7 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
             if (failed) {
                 return { ok: false, overflowed, urls: [] };
             }
-            return { ok: true, urls: arrayFrom(seen) };
+            return { ok: true, urls: arrayFrom(seen), non_http: sawNonHttpIcon };
         };
     } catch (_) {
         globalThis.__tammaReadDeclaredIcons = () => ({ ok: false, urls: [] });

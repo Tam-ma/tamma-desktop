@@ -12405,6 +12405,16 @@ mod ask_reasons {
             GIT_PROBE_MAX_WORKERS,
             "all cap slots should be occupied by stalled workers"
         );
+        // A slot is taken when its worker is spawned, but the worker counts itself only once its
+        // thread runs; on a loaded runner that can come after the 25 ms timeout. Wait for every
+        // stalled worker to have started before counting, so the count below measures only
+        // over-cap spawns.
+        let started_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while workers_started.load(Ordering::Acquire) < GIT_PROBE_MAX_WORKERS
+            && std::time::Instant::now() < started_deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
 
         // Calls beyond the cap (e.g. 8 more approvals) must NOT spawn new workers and must return
         // `None` straight away even when given a long 5s timeout.

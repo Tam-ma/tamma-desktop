@@ -646,7 +646,7 @@ pub fn evaluate(
                     }
                     if let Some(code) = oracle
                         .usage(&e.instance_id)
-                        .and_then(|u| u.cannot_run.clone())
+                        .and_then(|u| u.cannot_run_at(now).map(str::to_owned))
                     {
                         ex.push(Exclusion::CannotRun { code });
                     }

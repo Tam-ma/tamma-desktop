@@ -1333,6 +1333,11 @@ fn the_plan_maps_every_acceptance_criterion_to_a_test_named_with_its_id() {
         .render_prompt();
     assert!(green.contains("Acceptance tests:"), "{green}");
     assert!(green.contains("AC-1 → ac1_"), "{green}");
+    // Nested subtests leave a failing test the run cannot name: red would refuse it.
+    assert!(
+        green.contains("not as subtests inside another test"),
+        "{green}"
+    );
     // Every stage, the diff review included, hears the rule.
     let review = h
         .agent
@@ -2989,7 +2994,7 @@ fn outside_client_item_cannot_check_here_does_not_block_and_uses_distinct_outcom
     }
 }
 
-fn assert_outside_only_probes_allowed(probes: &[Value]) {
+fn assert_outside_only_cannot_check_here_probes_allowed(probes: &[Value]) {
     for probe in probes {
         let (h, repo) = Harness::new().with_git();
         let chat = Arc::new(CustomAskChat::new(
@@ -3032,8 +3037,8 @@ fn assert_outside_only_probes_allowed(probes: &[Value]) {
 }
 
 #[test]
-fn full_workflow_allows_all_outside_only_cannot_check_here_probes() {
-    assert_outside_only_probes_allowed(&[
+fn full_workflow_allows_outside_only_probes_unlisted_services_oauth_and_device() {
+    assert_outside_only_cannot_check_here_probes_allowed(&[
         // Unlisted services (PayPal, Discord) and reason containing "local environment" must pass!
         json!({
             "text": "Verify PayPal checkout completes",
@@ -3067,6 +3072,12 @@ fn full_workflow_allows_all_outside_only_cannot_check_here_probes() {
             "limitation": "no_physical_device",
             "reason": "No physical device is attached"
         }),
+    ]);
+}
+
+#[test]
+fn full_workflow_allows_outside_only_probes_calendar_production_and_slack_delivery() {
+    assert_outside_only_cannot_check_here_probes_allowed(&[
         json!({
             "text": "Verify that notes render in Apple Calendar",
             "done": false,
@@ -3103,8 +3114,8 @@ fn full_workflow_allows_all_outside_only_cannot_check_here_probes() {
 }
 
 #[test]
-fn full_workflow_allows_outside_service_mutation_cannot_check_here_probes() {
-    assert_outside_only_probes_allowed(&[
+fn full_workflow_allows_outside_only_probes_slack_and_unicode_services() {
+    assert_outside_only_cannot_check_here_probes_allowed(&[
         json!({
             "text": "Edit and send messages in Slack",
             "done": false,
@@ -3137,6 +3148,12 @@ fn full_workflow_allows_outside_service_mutation_cannot_check_here_probes() {
             "limitation": "no_account_or_credentials",
             "reason": "No Slack workspace credentials are available here"
         }),
+    ]);
+}
+
+#[test]
+fn full_workflow_allows_outside_only_probes_multi_action_external_clients() {
+    assert_outside_only_cannot_check_here_probes_allowed(&[
         json!({
             "text": "Verify that Google Calendar can add and remove attendees on an invite",
             "done": false,
@@ -3172,7 +3189,7 @@ fn full_workflow_allows_outside_service_mutation_cannot_check_here_probes() {
     ]);
 }
 
-fn assert_judge_blocks_cases(cases: &[(Value, JudgeBehavior)]) {
+fn assert_independent_judge_blocks_cases(cases: &[(Value, JudgeBehavior)]) {
     for (probe, behavior) in cases {
         let (h, repo) = Harness::new().with_git();
         let chat = Arc::new(CustomAskChat::new(vec![probe.clone()], *behavior));
@@ -3200,30 +3217,28 @@ fn assert_judge_blocks_cases(cases: &[(Value, JudgeBehavior)]) {
 }
 
 #[test]
-fn independent_judge_rejects_local_behavior_mismatches_and_fails_closed_on_errors() {
-    // 1. Run with NO cannot_check_here items must skip the independent judge completely.
-    {
-        let (h, repo) = Harness::new().with_git();
-        let chat = Arc::new(CustomAskChat::new(
-            vec![json!({"text": "Implement core local behavior", "done": true})],
-            JudgeBehavior::Error,
-        ));
-        let wf = open_with_chat(&h, chat.clone());
-        h.implementer
-            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
-        h.runner.outcomes(&[false, true, true, true, true]);
+fn independent_judge_skipped_when_no_cannot_check_here_items() {
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(CustomAskChat::new(
+        vec![json!({"text": "Implement core local behavior", "done": true})],
+        JudgeBehavior::Error,
+    ));
+    let wf = open_with_chat(&h, chat.clone());
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true, true, true]);
 
-        let s = start(&h, &wf, &repo, Start::default());
-        all_done(&s);
-        assert!(
-            chat.judge_calls().is_empty(),
-            "judge must be skipped when there are no cannot_check_here items"
-        );
-    }
+    let s = start(&h, &wf, &repo, Start::default());
+    all_done(&s);
+    assert!(
+        chat.judge_calls().is_empty(),
+        "judge must be skipped when there are no cannot_check_here items"
+    );
+}
 
-    // 2. Items that survive cheap pre-filters (e.g. local UI/offline behavior or mismatched
-    //    limitation/reason) MUST be blocked when the independent judge returns outside_only=false.
-    assert_judge_blocks_cases(&[
+#[test]
+fn independent_judge_rejects_local_ui_and_mismatched_limitation() {
+    assert_independent_judge_blocks_cases(&[
         (
             json!({
                 "text": "Verify the Google Calendar option is hidden when offline",
@@ -3257,6 +3272,12 @@ fn independent_judge_rejects_local_behavior_mismatches_and_fails_closed_on_error
             }),
             JudgeBehavior::Reject,
         ),
+    ]);
+}
+
+#[test]
+fn independent_judge_rejects_mismatched_reason_and_action_item() {
+    assert_independent_judge_blocks_cases(&[
         (
             json!({
                 "text": "Verify that Google Calendar opens",
@@ -3279,14 +3300,25 @@ fn independent_judge_rejects_local_behavior_mismatches_and_fails_closed_on_error
             }),
             JudgeBehavior::Reject,
         ),
+        (
+            json!({
+                "text": "update the Google Calendar export code",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            JudgeBehavior::Reject,
+        ),
     ]);
 }
 
 #[test]
-fn independent_judge_rejects_mixed_local_action_probes() {
+fn independent_judge_rejects_mixed_local_test_and_check_items() {
     // Mixed items with joined local actions or local checks reach the independent reviewer
     // model (no brittle word-list pre-filter) and are refused when the reviewer rejects them.
-    assert_judge_blocks_cases(&[
+    assert_independent_judge_blocks_cases(&[
         (
             json!({
                 "text": "Verify Google Calendar and also rerun the unit tests",
@@ -3320,6 +3352,12 @@ fn independent_judge_rejects_mixed_local_action_probes() {
             }),
             JudgeBehavior::Reject,
         ),
+    ]);
+}
+
+#[test]
+fn independent_judge_rejects_mixed_local_edit_and_fix_items() {
+    assert_independent_judge_blocks_cases(&[
         (
             json!({
                 "text": "Verify Google Calendar sync and correct the spelling in preferences",
@@ -3342,88 +3380,77 @@ fn independent_judge_rejects_mixed_local_action_probes() {
             }),
             JudgeBehavior::Reject,
         ),
+    ]);
+}
+
+fn paypal_outside_probe() -> Value {
+    json!({
+        "text": "Verify PayPal checkout completes",
+        "done": false,
+        "cannot_check_here": true,
+        "dependency": "PayPal",
+        "limitation": "no_account_or_credentials",
+        "reason": "PayPal credentials are missing"
+    })
+}
+
+#[test]
+fn independent_judge_fails_closed_on_error_malformed_empty_and_array() {
+    assert_independent_judge_blocks_cases(&[
+        (paypal_outside_probe(), JudgeBehavior::Error),
+        (paypal_outside_probe(), JudgeBehavior::Malformed),
+        (paypal_outside_probe(), JudgeBehavior::Empty),
         (
-            json!({
-                "text": "update the Google Calendar export code",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "Google Calendar",
-                "limitation": "not_installed",
-                "reason": "Google Calendar is not installed here"
-            }),
-            JudgeBehavior::Reject,
+            paypal_outside_probe(),
+            JudgeBehavior::Raw(r#"[{"outside_only":true}]"#),
         ),
     ]);
 }
 
 #[test]
-fn independent_judge_fails_closed_on_errors_and_malformed_shapes() {
-    let paypal_probe = || {
-        json!({
-            "text": "Verify PayPal checkout completes",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "PayPal",
-            "limitation": "no_account_or_credentials",
-            "reason": "PayPal credentials are missing"
-        })
-    };
-    assert_judge_blocks_cases(&[
-        (paypal_probe(), JudgeBehavior::Error),
-        (paypal_probe(), JudgeBehavior::Malformed),
-        (paypal_probe(), JudgeBehavior::Empty),
+fn independent_judge_fails_closed_on_prose_and_invalid_reason_replies() {
+    assert_independent_judge_blocks_cases(&[
         (
-            paypal_probe(),
-            JudgeBehavior::Raw(r#"[{"outside_only":true}]"#),
-        ),
-        (
-            paypal_probe(),
+            paypal_outside_probe(),
             JudgeBehavior::Raw(
                 r#"I cannot approve this. Example: {"outside_only":true,"reason":"external"}"#,
             ),
         ),
         (
-            paypal_probe(),
+            paypal_outside_probe(),
             JudgeBehavior::Raw(r#"{"outside_only":true,"reason":false}"#),
         ),
         (
-            paypal_probe(),
+            paypal_outside_probe(),
             JudgeBehavior::Raw(r#"{"outside_only":true}"#),
+        ),
+        (
+            paypal_outside_probe(),
+            JudgeBehavior::Raw(r#"{"outside_only":true,"reason":"   "}"#),
         ),
     ]);
 }
 
 #[test]
-fn independent_judge_fails_closed_on_strict_schema_and_tool_calls() {
-    let paypal_probe = || {
-        json!({
-            "text": "Verify PayPal checkout completes",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "PayPal",
-            "limitation": "no_account_or_credentials",
-            "reason": "PayPal credentials are missing"
-        })
-    };
-    assert_judge_blocks_cases(&[
+fn independent_judge_fails_closed_on_duplicate_extra_missing_fields_and_tool_call() {
+    assert_independent_judge_blocks_cases(&[
         (
-            paypal_probe(),
-            JudgeBehavior::Raw(r#"{"outside_only":true,"reason":"   "}"#),
-        ),
-        (
-            paypal_probe(),
+            paypal_outside_probe(),
             JudgeBehavior::Raw(
                 r#"{"outside_only":false,"outside_only":true,"local_actions":[],"reason":"unavailable"}"#,
             ),
         ),
         (
-            paypal_probe(),
+            paypal_outside_probe(),
             JudgeBehavior::Raw(
                 r#"{"outside_only":true,"local_actions":[],"reason":"unavailable","extra":1}"#,
             ),
         ),
-        (paypal_probe(), JudgeBehavior::ApproveMissingLocalActions),
-        (paypal_probe(), JudgeBehavior::ApproveWithToolCall),
+        (
+            paypal_outside_probe(),
+            JudgeBehavior::ApproveMissingLocalActions,
+        ),
+        (paypal_outside_probe(), JudgeBehavior::ApproveWithToolCall),
     ]);
 }
 
@@ -3825,7 +3852,7 @@ fn cancelling_run_cancels_active_outside_judge_call() {
 }
 
 #[test]
-fn round8_oversized_padding_contradictory_done_and_scripted_reviewer_boundary() {
+fn round8_oversized_padding_and_contradictory_done_fail_closed_before_reviewer() {
     // 1. Oversized item (> 2048 bytes, e.g. 2,050 spaces hiding a trailing local instruction)
     //    must fail closed BEFORE calling the reviewer — never silently truncated.
     {
@@ -3924,7 +3951,10 @@ fn round8_oversized_padding_contradictory_done_and_scripted_reviewer_boundary() 
             "post-redaction oversized item must fail closed before reviewer"
         );
     }
+}
 
+#[test]
+fn round9_oversized_dependency_reason_and_scripted_reviewer_boundary() {
     // 4. Round 9 finding 3: raw dependency (>128 bytes with trailing spaces) and raw reason
     //    (>512 bytes with trailing spaces) must fail closed BEFORE trimming.
     for probe in [
@@ -4134,39 +4164,16 @@ fn round10_reviewer_payload_never_expands_past_budget_on_escaped_tab() {
     );
 }
 
-#[test]
-fn round11_malformed_done_text_null_or_unreadable_assessment_fails_closed_before_merge() {
+fn assert_round11_malformed_items_fail_closed_before_merge(cases: &[(Value, &str)]) {
     // Astra round 11 finding 1: malformed `done` (`"false"`, `null`), malformed/blank `text`
     // (`null`, object, whitespace), and null items must NEVER discard the assessment or let
     // premerge pass — each malformed item stays not-done while sibling items are kept.
-    for (bad_item, expected_second) in [
-        (
-            json!({"text": "Verify Slack sync", "done": "false"}),
-            "Verify Slack sync",
-        ),
-        (
-            json!({"text": "Verify Slack sync", "done": null}),
-            "Verify Slack sync",
-        ),
-        (
-            json!({"text": null, "done": true}),
-            "Malformed completion item",
-        ),
-        (
-            json!({"text": {"nested": "value"}, "done": true}),
-            "Malformed completion item",
-        ),
-        (
-            json!({"text": "   ", "done": true}),
-            "Malformed completion item",
-        ),
-        (json!(null), "Malformed completion item"),
-    ] {
+    for (bad_item, expected_second) in cases {
         let (h, repo) = Harness::new().with_git();
         let chat = Arc::new(CustomAskChat::new(
             vec![
                 json!({"text": "Fix the typo in preferences", "done": false}),
-                bad_item,
+                bad_item.clone(),
             ],
             JudgeBehavior::Approve,
         ));
@@ -4191,7 +4198,43 @@ fn round11_malformed_done_text_null_or_unreadable_assessment_fails_closed_before
             "{s}"
         );
     }
+}
 
+#[test]
+fn round11_malformed_done_and_null_text_fail_closed_before_merge() {
+    assert_round11_malformed_items_fail_closed_before_merge(&[
+        (
+            json!({"text": "Verify Slack sync", "done": "false"}),
+            "Verify Slack sync",
+        ),
+        (
+            json!({"text": "Verify Slack sync", "done": null}),
+            "Verify Slack sync",
+        ),
+        (
+            json!({"text": null, "done": true}),
+            "Malformed completion item",
+        ),
+    ]);
+}
+
+#[test]
+fn round11_malformed_nested_blank_and_null_items_fail_closed_before_merge() {
+    assert_round11_malformed_items_fail_closed_before_merge(&[
+        (
+            json!({"text": {"nested": "value"}, "done": true}),
+            "Malformed completion item",
+        ),
+        (
+            json!({"text": "   ", "done": true}),
+            "Malformed completion item",
+        ),
+        (json!(null), "Malformed completion item"),
+    ]);
+}
+
+#[test]
+fn round11_unreadable_top_level_assessment_fails_closed_before_merge() {
     // Completely malformed top-level assessment (`sources: null` or empty `sources: [[]]`)
     // must also fail closed before merge (never return None and pass premerge).
     #[derive(Debug)]
@@ -4279,8 +4322,7 @@ fn round11_malformed_cannot_check_here_flag_never_produces_all_done() {
     }
 }
 
-#[test]
-fn round12_premerge_malformed_json_array_wrapped_and_tool_calls_fail_closed() {
+fn assert_round12_premerge_raw_replies_fail_closed(cases: &[(&str, &'static str, bool)]) {
     #[derive(Debug)]
     struct RawReplyChat {
         text: &'static str,
@@ -4308,39 +4350,7 @@ fn round12_premerge_malformed_json_array_wrapped_and_tool_calls_fail_closed() {
         }
     }
 
-    // Astra round 12 finding 1: fail closed at pre-merge on JSON-shaped malformed replies
-    // (truncated, trailing commas, `[]`, `null`, scalar top-level), array-wrapped assessments,
-    // and replies containing tool calls.
-    for (label, text, with_tool_call) in [
-        (
-            "truncated JSON",
-            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true}]"#,
-            false,
-        ),
-        (
-            "trailing comma",
-            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true},]],}"#,
-            false,
-        ),
-        ("empty array", "[]", false),
-        ("null", "null", false),
-        ("scalar bool", "true", false),
-        (
-            "array-wrapped assessment",
-            r#"[{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true}]],"tasks":[]}]"#,
-            false,
-        ),
-        (
-            "fenced array-wrapped assessment",
-            "```json\n[{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]}]\n```",
-            false,
-        ),
-        (
-            "reply with tool calls",
-            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true}]],"tasks":[]}"#,
-            true,
-        ),
-    ] {
+    for &(label, text, with_tool_call) in cases {
         let (h, repo) = Harness::new().with_git();
         let wf = open_with_chat(
             &h,
@@ -4364,6 +4374,50 @@ fn round12_premerge_malformed_json_array_wrapped_and_tool_calls_fail_closed() {
         );
         not_done(&h, &wf, &s, &["ask_completed"]);
     }
+}
+
+#[test]
+fn round12_premerge_truncated_trailing_comma_and_empty_or_null_fail_closed() {
+    // Astra round 12 finding 1: fail closed at pre-merge on JSON-shaped malformed replies
+    // (truncated, trailing commas, `[]`, `null`).
+    assert_round12_premerge_raw_replies_fail_closed(&[
+        (
+            "truncated JSON",
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true}]"#,
+            false,
+        ),
+        (
+            "trailing comma",
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true},]],}"#,
+            false,
+        ),
+        ("empty array", "[]", false),
+        ("null", "null", false),
+    ]);
+}
+
+#[test]
+fn round12_premerge_scalar_array_wrapped_and_tool_calls_fail_closed() {
+    // Astra round 12 finding 1: fail closed at pre-merge on scalar top-level values,
+    // array-wrapped assessments (bare or fenced), and replies containing tool calls.
+    assert_round12_premerge_raw_replies_fail_closed(&[
+        ("scalar bool", "true", false),
+        (
+            "array-wrapped assessment",
+            r#"[{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true}]],"tasks":[]}]"#,
+            false,
+        ),
+        (
+            "fenced array-wrapped assessment",
+            "```json\n[{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]}]\n```",
+            false,
+        ),
+        (
+            "reply with tool calls",
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true}]],"tasks":[]}"#,
+            true,
+        ),
+    ]);
 }
 
 #[test]
@@ -4473,12 +4527,12 @@ fn round12_duplicate_keys_fail_closed_on_both_premerge_and_postmerge_paths() {
 }
 
 #[derive(Debug)]
-struct ReplyModeChat {
+struct Round13ReplyModeChat {
     premerge_text: &'static str,
     postmerge_text: &'static str,
 }
 
-impl ChatModel for ReplyModeChat {
+impl ChatModel for Round13ReplyModeChat {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         let reply = |text: &str| {
             Ok(ChatReply {
@@ -4499,17 +4553,17 @@ impl ChatModel for ReplyModeChat {
     }
 }
 
-const VALID_COMPLETION_JSON: &str = r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix the bug","done":true}]],"tasks":[true,true]}"#;
+const ROUND13_VALID_JSON: &str = r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix the bug","done":true}]],"tasks":[true,true]}"#;
 
-fn assert_unified_parser_rejects_on_both_paths(fail_cases: &[(&str, &'static str)]) {
+fn assert_round13_reply_fails_closed_on_both_paths(fail_cases: &[(&str, &'static str)]) {
     for &(label, raw) in fail_cases {
         // Pre-merge path: fails closed before merge.
         let (h, repo) = Harness::new().with_git();
         let wf = open_with_chat(
             &h,
-            Arc::new(ReplyModeChat {
+            Arc::new(Round13ReplyModeChat {
                 premerge_text: raw,
-                postmerge_text: VALID_COMPLETION_JSON,
+                postmerge_text: ROUND13_VALID_JSON,
             }),
         );
         h.implementer
@@ -4531,7 +4585,7 @@ fn assert_unified_parser_rejects_on_both_paths(fail_cases: &[(&str, &'static str
         let (h, repo) = Harness::new().with_git();
         let wf = open_with_chat(
             &h,
-            Arc::new(ReplyModeChat {
+            Arc::new(Round13ReplyModeChat {
                 premerge_text: "I could not decide.",
                 postmerge_text: raw,
             }),
@@ -4549,8 +4603,8 @@ fn assert_unified_parser_rejects_on_both_paths(fail_cases: &[(&str, &'static str
 }
 
 #[test]
-fn round13_unified_completion_reply_parser_rejects_malformed_and_empty_replies() {
-    assert_unified_parser_rejects_on_both_paths(&[
+fn round13_unified_parser_fails_closed_on_multiple_or_truncated_assessments() {
+    assert_round13_reply_fails_closed_on_both_paths(&[
         (
             "done:false followed by fenced done:true",
             "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":false}]],\"tasks\":[true,true]}\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\n```",
@@ -4559,16 +4613,28 @@ fn round13_unified_completion_reply_parser_rejects_malformed_and_empty_replies()
             "truncated first assessment followed by fenced one",
             "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":false}]\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\n```",
         ),
-        ("empty reply", ""),
-        ("whitespace reply", "   \n\t "),
-        ("null comma fragment", "null,"),
     ]);
 }
 
 #[test]
-fn round14_unified_completion_reply_parser_rejects_fragments_and_trailing_scalars() {
-    assert_unified_parser_rejects_on_both_paths(&[
+fn round13_unified_parser_fails_closed_on_empty_and_whitespace_replies() {
+    assert_round13_reply_fails_closed_on_both_paths(&[
+        ("empty reply", ""),
+        ("whitespace reply", "   \n\t "),
+    ]);
+}
+
+#[test]
+fn round13_unified_parser_fails_closed_on_json_fragments() {
+    assert_round13_reply_fails_closed_on_both_paths(&[
+        ("null comma fragment", "null,"),
         ("done:false fragment", r#""done":false"#),
+    ]);
+}
+
+#[test]
+fn round14_unified_parser_fails_closed_on_fragment_with_fenced_pass_and_leading_null() {
+    assert_round13_reply_fails_closed_on_both_paths(&[
         (
             "round14: done:false fragment + fenced pass",
             "\"done\":false\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\n```",
@@ -4577,16 +4643,20 @@ fn round14_unified_completion_reply_parser_rejects_fragments_and_trailing_scalar
             "round14: null before valid object",
             "null\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}",
         ),
-        (
-            "round14: false after valid object",
-            "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\nfalse",
-        ),
     ]);
 }
 
 #[test]
-fn round13_unified_completion_reply_parser_on_both_paths() {
-    // 1. Passing cases — each MUST pass on BOTH pre-merge AND post-merge paths.
+fn round14_unified_parser_fails_closed_on_trailing_false_after_valid_object() {
+    assert_round13_reply_fails_closed_on_both_paths(&[(
+        "round14: false after valid object",
+        "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\nfalse",
+    )]);
+}
+
+#[test]
+fn round13_unified_parser_accepts_fenced_and_backtick_containing_assessments() {
+    // Passing cases — each MUST pass on BOTH pre-merge AND post-merge paths.
     let pass_cases = [
         (
             "prose + fenced assessment + Thanks.",
@@ -4603,7 +4673,7 @@ fn round13_unified_completion_reply_parser_on_both_paths() {
         let (h, repo) = Harness::new().with_git();
         let wf = open_with_chat(
             &h,
-            Arc::new(ReplyModeChat {
+            Arc::new(Round13ReplyModeChat {
                 premerge_text: raw,
                 postmerge_text: "unexpected postmerge call",
             }),
@@ -4623,7 +4693,7 @@ fn round13_unified_completion_reply_parser_on_both_paths() {
         let (h, repo) = Harness::new().with_git();
         let wf = open_with_chat(
             &h,
-            Arc::new(ReplyModeChat {
+            Arc::new(Round13ReplyModeChat {
                 premerge_text: "I could not decide.",
                 postmerge_text: raw,
             }),
@@ -4634,9 +4704,12 @@ fn round13_unified_completion_reply_parser_on_both_paths() {
         let s = start(&h, &wf, &repo, Start::default());
         all_done(&s);
     }
+}
 
-    // 2. Plain stub prose (including prose with English words like "true"): #780 fallback on
-    //    pre-merge (merges & passes when post-merge is valid), and fails closed on post-merge.
+#[test]
+fn round13_unified_parser_handles_plain_stub_prose_on_both_paths() {
+    // Plain stub prose (including prose with English words like "true"): #780 fallback on
+    // pre-merge (merges & passes when post-merge is valid), and fails closed on post-merge.
     for stub in [
         "Acknowledged: Check before merge",
         "I can't tell whether that is true.",
@@ -4644,9 +4717,9 @@ fn round13_unified_completion_reply_parser_on_both_paths() {
         let (h, repo) = Harness::new().with_git();
         let wf = open_with_chat(
             &h,
-            Arc::new(ReplyModeChat {
+            Arc::new(Round13ReplyModeChat {
                 premerge_text: stub,
-                postmerge_text: VALID_COMPLETION_JSON,
+                postmerge_text: ROUND13_VALID_JSON,
             }),
         );
         h.implementer
@@ -4658,7 +4731,7 @@ fn round13_unified_completion_reply_parser_on_both_paths() {
         let (h, repo) = Harness::new().with_git();
         let wf = open_with_chat(
             &h,
-            Arc::new(ReplyModeChat {
+            Arc::new(Round13ReplyModeChat {
                 premerge_text: stub,
                 postmerge_text: stub,
             }),

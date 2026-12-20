@@ -56,6 +56,16 @@ use crate::service::{new_id, receipt_lookup, receipt_store, stable_id, Workflows
 
 /// Largest accepted chat / steer text (characters).
 pub const MAX_TEXT_CHARS: usize = 8_000;
+/// Largest number of pasted text files attached to one chat message.
+pub const MAX_CHAT_ATTACHMENTS: usize = 8;
+/// Largest single pasted text attachment (bytes).
+pub const MAX_CHAT_ATTACHMENT_BYTES: usize = 256 * 1024;
+/// Largest combined pasted text attachments in one chat message (bytes; stays well under IPC frame ceiling).
+pub const MAX_CHAT_ATTACHMENTS_TOTAL_BYTES: usize = 512 * 1024;
+/// Largest filename accepted for a pasted text attachment (characters).
+const MAX_ATTACHMENT_NAME_CHARS: usize = 120;
+/// Maximum preview characters emitted for each pasted attachment on `ORC.MESSAGE.SUBMITTED`.
+const ATTACHMENT_PREVIEW_CHARS: usize = 400;
 /// Actions (tool calls that change something) executed per chat turn. Lookups do not count.
 pub const MAX_TOOL_CALLS: usize = 4;
 /// Lookups (tool calls that only read) executed per chat turn.
@@ -496,7 +506,7 @@ fn request_shaped(message: &str) -> bool {
 }
 
 /// The failure code of a step no account can run.
-const NO_ACCOUNT: &str = "provider_turn.no_ready_provider";
+const NO_ACCOUNT: &str = crate::ports::NO_ACCOUNT;
 
 /// A failed run's failure, as [`run_failed`] reads it.
 #[derive(Debug)]
@@ -534,6 +544,26 @@ fn thread_note(
     text: &str,
     now: &str,
 ) -> Result<()> {
+    thread_note_listing(tx, wf, kind, stage, text, None, now)
+}
+
+/// What happens next for a run's note that lists accounts, for the Desktop's own words under
+/// the list (`quota.hint`): `stopped` (press Continue), `waiting_auto` (goes on by itself) or
+/// `waiting_manual` (press Try again).
+pub(crate) type AccountsHint = &'static str;
+
+/// [`thread_note`] that lists every account and why it can't run (`accounts`: the hub's
+/// per-account list, and what happens next: [`AccountsHint`]), so the Desktop shows it per
+/// provider in the person's language.
+pub(crate) fn thread_note_listing(
+    tx: &Connection,
+    wf: &crate::engine::WorkflowRow,
+    kind: &str,
+    stage: &str,
+    text: &str,
+    accounts: Option<(&[Value], AccountsHint)>,
+    now: &str,
+) -> Result<()> {
     let note = record_message(
         tx,
         &OrcMessage {
@@ -547,14 +577,16 @@ fn thread_note(
         },
         now,
     )?;
-    ev(
-        "ORC.MESSAGE.APPENDED",
-        json!({"projectId": wf.project_id, "text": text, "author": "orc", "messageId": note,
-            "kind": kind, "workflowId": wf.workflow_id}),
-    )
-    .tag("projectId", &wf.project_id)
-    .tag("workflowId", &wf.workflow_id)
-    .emit(tx)
+    let mut payload = json!({"projectId": wf.project_id, "text": text, "author": "orc",
+        "messageId": note, "kind": kind, "workflowId": wf.workflow_id});
+    if let Some((accounts, hint)) = accounts.filter(|(a, _)| !a.is_empty()) {
+        payload["failure"] = json!(crate::ports::PROVIDERS_UNAVAILABLE);
+        payload["quota"] = json!({"accounts": accounts, "hint": hint});
+    }
+    ev("ORC.MESSAGE.APPENDED", payload)
+        .tag("projectId", &wf.project_id)
+        .tag("workflowId", &wf.workflow_id)
+        .emit(tx)
 }
 
 fn stage_of(wf: &crate::engine::WorkflowRow) -> &str {
@@ -601,9 +633,35 @@ pub(crate) fn run_failed(
             tries + 1
         )
     } else if failure.code == Some(NO_ACCOUNT) {
+        // Every account and why it can't run, when the hub listed them: told at once.
+        if let Some(accounts) = crate::ports::accounts_of(failure.message) {
+            let stopped = format!(
+                "No account can run the {stage} step, so Tamma stopped the run.\n{}\nWhen an account is back or signed in again, press Continue.",
+                tamma_providers::health::accounts_lines(&accounts)
+            );
+            thread_note_listing(
+                tx,
+                wf,
+                "run.stopped",
+                stage,
+                &stopped,
+                Some((&accounts, "stopped")),
+                now,
+            )?;
+            return stop_told(
+                tx,
+                wf,
+                &stopped,
+                crate::ports::without_accounts(failure.message),
+                now,
+            );
+        }
         format!(
             "No account can run the {stage} step. Tamma stopped the run. Sign in to an account in Settings → AI accounts, then press Continue."
         )
+    } else if failure.code == Some(crate::ports::REQUIREMENTS_STALLED) {
+        // Its message already says why and how to go on.
+        failure.message.to_owned()
     } else if failure.code == Some(crate::ports::WEAKER_MODEL_ONLY) {
         format!(
             "Only a much weaker model is left for the {stage} step, so Tamma stopped the run instead of handing it over. Wait for a stronger account's limits to reset or sign in to another account, then press Continue. To use the weaker model anyway, rank it for this work by name in Settings → AI accounts → Roles."
@@ -649,6 +707,17 @@ fn stop(
     now: &str,
 ) -> Result<AfterFailure> {
     thread_note(tx, wf, "run.stopped", stage_of(wf), stopped, now)?;
+    stop_told(tx, wf, stopped, message, now)
+}
+
+/// [`stop`] once the thread already says why.
+fn stop_told(
+    tx: &Connection,
+    wf: &crate::engine::WorkflowRow,
+    stopped: &str,
+    message: &str,
+    now: &str,
+) -> Result<AfterFailure> {
     let reason = format!(
         "Tamma stopped continuing this run by itself, and the person was told why in the thread: {stopped} Do not resume or start it again; the person decides how to go on."
     );
@@ -1063,6 +1132,18 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "read",
         "Read a thread's full paged transcript (messages, attempt outputs, metadata, and provider-switch lineage) within this project. Args: thread_id (optional for agents to read predecessor), predecessor (bool), workflow_id (optional), before_ordinal, limit (1-100, default 50).",
     ),
+    (
+        "context.search",
+        Some("tool:context.search"),
+        "read",
+        "Full-text search across past provider turns, outputs, tool calls, and decisions stored in this project's local context store. Args: query (required), limit (1-50, default 15).",
+    ),
+    (
+        "context.recall",
+        Some("tool:context.recall"),
+        "read",
+        "Recover structured cross-provider context (working state, files touched, decisions/outcomes, and parent session chain) from recent or specific sessions. Args: thread_key (optional), include_parent (optional bool, default true), format (markdown|json, default markdown).",
+    ),
 ];
 
 /// Jev as a reasoning step (benchmark setups): listed and callable only when the project sets
@@ -1071,19 +1152,122 @@ const JEV_DECIDE: &str = "jev.decide";
 /// Tamma asks the person a question in chat. The question is stored with `asks: true`, so the
 /// person's next chat message goes back to Tamma even while a requirements run is open.
 const CHAT_ASK: &str = "chat.ask";
-const CHAT_ASK_DESCRIPTION: &str = "Ask the person something you need answered before you go on: a confirmation, a choice, or a fact only they know. Args: question (plain text, as the person should read it). Tamma posts the question in the chat, so don't repeat it in your reply. The person's next chat message comes back to you as the answer.";
+const CHAT_ASK_DESCRIPTION: &str = "Ask the person something you need answered before you go on: a confirmation, a choice, or a fact only they know. Args: question (readable Markdown, as the person should read it; use short headings or bullets when asking more than one point); optional options (array of 2-6 concise suggested answer strings for a single question); optional questions (array of {id?, text, options?} when asking multiple structured questions, each with 2-6 concise suggested answers). Always provide realistic suggested answers whenever choices exist—the person also gets an open-text box. Tamma renders this as an interactive question card in chat, so don't repeat it in your reply. The person's next chat message comes back to you as the answer.";
 /// Longest question `chat.ask` posts (characters).
 const MAX_QUESTION_CHARS: usize = 2_000;
+/// Maximum suggested options on a `chat.ask` card or structured question.
+const MAX_ASK_OPTIONS: usize = 6;
+/// Maximum characters per suggested option on `chat.ask`.
+const MAX_ASK_OPTION_CHARS: usize = 256;
+/// Maximum structured questions in a single `chat.ask` card.
+const MAX_ASK_QUESTIONS: usize = 8;
+
+/// Sanitizes suggested answer strings passed to `chat.ask`.
+fn parse_ask_options(raw: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw.as_array().into_iter().flatten() {
+        let Some(s) = item.as_str() else { continue };
+        let trimmed: String = s.trim().chars().take(MAX_ASK_OPTION_CHARS).collect();
+        if trimmed.is_empty() || out.iter().any(|existing: &String| existing == &trimmed) {
+            continue;
+        }
+        out.push(trimmed);
+        if out.len() >= MAX_ASK_OPTIONS {
+            break;
+        }
+    }
+    out
+}
+
+/// Sanitizes structured questions (`[{id?, text, options?}]`) passed to `chat.ask`.
+fn parse_ask_questions(raw: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for item in raw.as_array().into_iter().flatten() {
+        let Some(text_raw) = item.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        let text: String = text_raw.trim().chars().take(MAX_QUESTION_CHARS).collect();
+        if text.is_empty() {
+            continue;
+        }
+        let raw_id: String = item
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(64)
+            .collect();
+        let id = if !raw_id.is_empty() && !seen_ids.contains(&raw_id) {
+            raw_id
+        } else {
+            let mut n = out.len() + 1;
+            let mut candidate = format!("q{n}");
+            while seen_ids.contains(&candidate) {
+                n += 1;
+                candidate = format!("q{n}");
+            }
+            candidate
+        };
+        seen_ids.insert(id.clone());
+        let options = item
+            .get("options")
+            .map(parse_ask_options)
+            .unwrap_or_default();
+        out.push(json!({"id": id, "text": text, "options": options}));
+        if out.len() >= MAX_ASK_QUESTIONS {
+            break;
+        }
+    }
+    out
+}
 const JEV_REASONING_KEY: &str = "jev_reasoning";
 /// `jev.decide` in `full` context mode (the default): real text, never secrets.
 const JEV_DECIDE_FULL_DESCRIPTION: &str = "Ask Jev, a fast decision model, a question and get its answer. You may include the real code and text it needs, but never secrets, keys or the content of secret files such as .env or ~/.ssh. Args: question; optional context; optional options ({\"short_id\": \"description\"}, 2-8; without options it is a yes/no question). If it fails, carry on without it.";
 /// `jev.decide` in `abstract` context mode (opt-in privacy).
 const JEV_DECIDE_DESCRIPTION: &str = "Ask Jev, a fast decision model, an abstract question and get its answer. Never include paths, file, repository or issue names, issue text, links or secrets: describe the situation in general terms. Args: question; optional context; optional options ({\"short_id\": \"abstract description\"}, 2-8; without options it is a yes/no question). If it fails, carry on without it.";
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatAttachmentInput {
+    name: String,
+    content: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    mime_type: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct SavedChatAttachment {
+    id: String,
+    name: String,
+    path: std::path::PathBuf,
+    size_bytes: usize,
+    line_count: usize,
+    preview: String,
+}
+
+impl SavedChatAttachment {
+    /// Event-safe metadata (no absolute host paths).
+    fn event_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "sizeBytes": self.size_bytes,
+            "lineCount": self.line_count,
+            "preview": self.preview,
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatParams {
+    #[serde(default)]
     text: String,
+    #[serde(default)]
+    attachments: Vec<ChatAttachmentInput>,
     #[serde(default)]
     project_id: Option<String>,
     #[serde(default)]
@@ -1152,6 +1336,200 @@ fn bounded_text(text: &str) -> Result<String> {
         )));
     }
     Ok(text.to_owned())
+}
+
+fn bounded_chat_input(text: &str, attachments: &[ChatAttachmentInput]) -> Result<String> {
+    let trimmed = text.trim();
+    if trimmed.contains('\0') {
+        return Err(WorkflowError::invalid("`text` contains a NUL byte"));
+    }
+    if trimmed.chars().count() > MAX_TEXT_CHARS {
+        return Err(WorkflowError::invalid(format!(
+            "`text` exceeds {MAX_TEXT_CHARS} characters"
+        )));
+    }
+    if attachments.is_empty() {
+        if trimmed.is_empty() {
+            return Err(WorkflowError::invalid("`text` must not be empty"));
+        }
+        return Ok(trimmed.to_owned());
+    }
+    if attachments.len() > MAX_CHAT_ATTACHMENTS {
+        return Err(WorkflowError::invalid(format!(
+            "`attachments` exceeds {MAX_CHAT_ATTACHMENTS} files"
+        )));
+    }
+    let mut total_bytes: usize = 0;
+    for att in attachments {
+        let name = att.name.trim();
+        if name.is_empty()
+            || name.chars().count() > MAX_ATTACHMENT_NAME_CHARS
+            || name.contains('\0')
+        {
+            return Err(WorkflowError::invalid(
+                "attachment `name` must be 1 to 120 characters",
+            ));
+        }
+        if att.content.is_empty() || att.content.contains('\0') {
+            return Err(WorkflowError::invalid(
+                "attachment `content` must not be empty or contain NUL bytes",
+            ));
+        }
+        if att.content.len() > MAX_CHAT_ATTACHMENT_BYTES {
+            return Err(WorkflowError::invalid(format!(
+                "attachment `{name}` exceeds {MAX_CHAT_ATTACHMENT_BYTES} bytes"
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(att.content.len());
+        if total_bytes > MAX_CHAT_ATTACHMENTS_TOTAL_BYTES {
+            return Err(WorkflowError::invalid(format!(
+                "combined attachments exceed {MAX_CHAT_ATTACHMENTS_TOTAL_BYTES} bytes"
+            )));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn safe_attachment_segment(raw: &str, fallback: &str, max_len: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(max_len)
+        .collect();
+    let trimmed = cleaned.trim_start_matches('.').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.contains("..") {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn chat_attachments_dir(state_dir: &Path, project: &str) -> std::path::PathBuf {
+    let proj = safe_attachment_segment(project, "_default", 96);
+    state_dir.join("attachments").join(proj)
+}
+
+fn count_lines(content: &str) -> usize {
+    if content.is_empty() {
+        0
+    } else {
+        content.lines().count().max(1)
+    }
+}
+
+fn remove_saved_chat_attachments(saved: &[SavedChatAttachment]) {
+    for att in saved {
+        let _ = std::fs::remove_file(&att.path);
+    }
+}
+
+fn write_private_attachment_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(content)
+}
+
+fn save_chat_attachments(
+    state_dir: &Path,
+    project: &str,
+    batch_id: &str,
+    items: &[ChatAttachmentInput],
+) -> Result<Vec<SavedChatAttachment>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dir = chat_attachments_dir(state_dir, project);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| WorkflowError::internal(format!("could not create attachment folder: {e}")))?;
+    let batch = safe_attachment_segment(batch_id, "msg", 64);
+    let mut saved = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let ordinal = idx + 1;
+        let fallback_name = format!("pasted-{ordinal}.txt");
+        let display_name =
+            safe_attachment_segment(item.name.trim(), &fallback_name, MAX_ATTACHMENT_NAME_CHARS);
+        let id = format!("{batch}-{ordinal}");
+        let file_name = format!("{id}-{display_name}");
+        let path = dir.join(file_name);
+        if let Err(e) = write_private_attachment_file(&path, item.content.as_bytes()) {
+            remove_saved_chat_attachments(&saved);
+            return Err(WorkflowError::internal(format!(
+                "could not write attachment file: {e}"
+            )));
+        }
+        let preview_raw = tamma_core::redact::strip_control_and_bidi(&item.content);
+        let preview =
+            tamma_core::redact::sanitize_history_text(&preview_raw, ATTACHMENT_PREVIEW_CHARS);
+        saved.push(SavedChatAttachment {
+            id,
+            name: display_name,
+            path,
+            size_bytes: item.content.len(),
+            line_count: count_lines(&item.content),
+            preview,
+        });
+    }
+    Ok(saved)
+}
+
+fn requirements_chat_text_with_attachments(
+    text: &str,
+    attachments: &[SavedChatAttachment],
+) -> String {
+    if attachments.is_empty() {
+        return text.to_owned();
+    }
+    let names: Vec<String> = attachments
+        .iter()
+        .map(|a| {
+            format!(
+                "{} ({} lines, {} bytes)",
+                a.name, a.line_count, a.size_bytes
+            )
+        })
+        .collect();
+    let note = format!("[Attached pasted files: {}]", names.join(", "));
+    if text.trim().is_empty() {
+        note
+    } else {
+        format!("{text}\n\n{note}")
+    }
+}
+
+fn chat_prompt_with_attachments(text: &str, attachments: &[SavedChatAttachment]) -> String {
+    if attachments.is_empty() {
+        return text.to_owned();
+    }
+    let mut manifest =
+        String::from("Attached pasted text files (read them directly with your file tools):\n");
+    for att in attachments {
+        manifest.push_str(&format!(
+            "- {} ({} lines, {} bytes): {}\n",
+            att.name,
+            att.line_count,
+            att.size_bytes,
+            att.path.display()
+        ));
+    }
+    let manifest = manifest.trim_end();
+    if text.trim().is_empty() {
+        manifest.to_owned()
+    } else {
+        format!("{text}\n\n{manifest}")
+    }
 }
 
 fn submitted_message_text(text: &str) -> String {
@@ -2324,7 +2702,9 @@ impl Workflows {
     }
 
     /// `chat.ask`: posts Tamma's question in the project chat as a Tamma message marked
-    /// `asks`, caused by the person message this turn answers.
+    /// `asks`, caused by the person message this turn answers. Carries optional suggested
+    /// `options` and structured `questions` (`[{id, text, options}]`) so Desktop renders an
+    /// interactive question card with suggested answers plus open-text input.
     fn orc_chat_ask(
         &self,
         orc_id: &str,
@@ -2333,17 +2713,51 @@ impl Workflows {
         command_id: Option<&str>,
         call: &ToolCall,
     ) -> Result<Value> {
-        let question: String = call.args["question"]
+        let options = parse_ask_options(&call.args["options"]);
+        let questions = parse_ask_questions(&call.args["questions"]);
+        let mut question: String = call.args["question"]
             .as_str()
             .unwrap_or_default()
             .trim()
             .chars()
             .take(MAX_QUESTION_CHARS)
             .collect();
+        if question.is_empty() && !questions.is_empty() {
+            question = if questions.len() == 1 {
+                questions[0]["text"].as_str().unwrap_or_default().to_owned()
+            } else {
+                questions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, q)| format!("{}. {}", i + 1, q["text"].as_str().unwrap_or_default()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .chars()
+                    .take(MAX_QUESTION_CHARS)
+                    .collect()
+            };
+        }
         if question.is_empty() {
             return Ok(
                 json!({"tool": CHAT_ASK, "status": "failed", "reason": "chat.ask needs a question."}),
             );
+        }
+        let mut body = json!({"text": question, "asks": true});
+        let mut payload = json!({
+            "projectId": project,
+            "text": question,
+            "author": "orc",
+            "failure": Value::Null,
+            "inReplyTo": message_id,
+            "asks": true,
+        });
+        if !options.is_empty() {
+            body["options"] = json!(options);
+            payload["options"] = json!(options);
+        }
+        if !questions.is_empty() {
+            body["questions"] = json!(questions);
+            payload["questions"] = json!(questions);
         }
         let id = self.tx(|tx| {
             let id = record_message(
@@ -2353,19 +2767,17 @@ impl Workflows {
                     direction: "outbound",
                     project_id: project,
                     kind: "orc",
-                    body: json!({"text": question, "asks": true}),
+                    body,
                     correlation_id: command_id,
                     causation_id: Some(message_id),
                 },
                 &self.now(),
             )?;
-            ev(
-                "ORC.MESSAGE.APPENDED",
-                json!({"projectId": project, "text": question, "author": "orc", "failure": Value::Null, "messageId": id, "inReplyTo": message_id, "asks": true}),
-            )
-            .tag("projectId", project)
-            .tag("orcId", orc_id)
-            .emit(tx)?;
+            payload["messageId"] = json!(id);
+            ev("ORC.MESSAGE.APPENDED", payload)
+                .tag("projectId", project)
+                .tag("orcId", orc_id)
+                .emit(tx)?;
             Ok(id)
         })?;
         Ok(
@@ -3186,7 +3598,7 @@ impl Workflows {
     ) -> Result<Value> {
         let normalized = raw.clone();
         let p: ChatParams = parse(raw)?;
-        let text = bounded_text(p.text.trim())?;
+        let text = bounded_chat_input(&p.text, &p.attachments)?;
         let project = p
             .project_id
             .clone()
@@ -3229,10 +3641,12 @@ impl Workflows {
         });
         let now = self.now();
         let person = person_verified && crate::done_gates::by_person(principal);
-        let (orc_id, message_id, replay, repair) = self.tx(|tx| {
+        let attachment_batch = new_id();
+        let written_attachments = std::cell::RefCell::new(Vec::<SavedChatAttachment>::new());
+        let tx_out = self.tx(|tx| {
             if let Some(cid) = &p.command_id {
                 if let (_, Some(previous)) = receipt_lookup(tx, "orc.chat", cid, &normalized)? {
-                    return Ok((String::new(), String::new(), Some(previous), None));
+                    return Ok((String::new(), String::new(), Vec::new(), Some(previous), None));
                 }
             }
             if let Some(cid) = &p.command_id {
@@ -3242,7 +3656,19 @@ impl Workflows {
                 if recorded { return Err(WorkflowError::conflict("This message has already been submitted.")); }
             }
             identity_check?;
+            let saved = save_chat_attachments(
+                &self.cfg.dir,
+                &project,
+                &attachment_batch,
+                &p.attachments,
+            )?;
+            *written_attachments.borrow_mut() = saved.clone();
+            let attachment_values: Vec<Value> = saved.iter().map(SavedChatAttachment::event_json).collect();
             let orc_id = ensure_orc(tx, &project, &now)?;
+            let mut body = json!({"text": text, "author": principal, "person": person});
+            if !attachment_values.is_empty() {
+                body["attachments"] = json!(attachment_values);
+            }
             let id = record_message(
                 tx,
                 &OrcMessage {
@@ -3250,12 +3676,13 @@ impl Workflows {
                     direction: "inbound",
                     project_id: &project,
                     kind: "user",
-                    body: json!({"text": text, "author": principal, "person": person}),
+                    body,
                     correlation_id: p.command_id.as_deref(),
                     causation_id: None,
                 },
                 &now,
             )?;
+            let completion_text = chat_prompt_with_attachments(&text, &saved);
             // Pin project chat into completion_inputs only when a single workflow is active
             // in this project; concurrent runs receive targeted steers instead of sharing chat.
             tx.execute(
@@ -3263,7 +3690,7 @@ impl Workflows {
                  SELECT workflow_id, ?2, ?3, ?4 FROM workflows
                  WHERE project_id = ?1 AND status IN ('running', 'waiting')
                    AND (SELECT COUNT(*) FROM workflows WHERE project_id = ?1 AND status IN ('running', 'waiting')) = 1",
-                params![project, id, text, now],
+                params![project, id, completion_text, now],
             )?;
             // A message to a thread with an open requirements run is an answer (or is held until
             // the person says). The submitted event is also the chat's visible message.
@@ -3277,6 +3704,9 @@ impl Workflows {
                 "projectId": project, "text": submitted_message_text(&text),
                 "author": "user", "messageId": id, "commandId": p.command_id,
             });
+            if !attachment_values.is_empty() {
+                submitted["attachments"] = json!(attachment_values);
+            }
             if let Some(run_id) = &requirements_run {
                 submitted["requirementsRunId"] = json!(run_id);
             }
@@ -3318,9 +3748,17 @@ impl Workflows {
             } else {
                 None
             };
-            Ok((orc_id, id, None, repair))
-        })?;
+            Ok((orc_id, id, saved, None, repair))
+        });
+        let (orc_id, message_id, saved_attachments, replay, repair) = match tx_out {
+            Ok(v) => v,
+            Err(e) => {
+                remove_saved_chat_attachments(&written_attachments.borrow());
+                return Err(e);
+            }
+        };
         if let Some(mut previous) = replay {
+            remove_saved_chat_attachments(&written_attachments.borrow());
             strip_chat_proposals(&mut previous);
             previous["replayed"] = json!(true);
             return Ok(previous);
@@ -3329,13 +3767,16 @@ impl Workflows {
             self.drive(&workflow_id)?;
             return Ok(response);
         }
+        let turn_text = chat_prompt_with_attachments(&text, &saved_attachments);
+        let req_chat_text = requirements_chat_text_with_attachments(&text, &saved_attachments);
         // A thread that waits on its requirements questions takes the message as the answer,
         // or asks whether it is a new request: never a second flow, never a dropped answer.
+        // Never leak absolute host attachment paths into held requirements answers.
         if let Some(routed) = self.requirements_chat(
             &project,
             &orc_id,
             &message_id,
-            &text,
+            &req_chat_text,
             crate::requirements::driver::ChatAuthor {
                 person,
                 device: self.device_of(principal),
@@ -3345,23 +3786,41 @@ impl Workflows {
         )? {
             return Ok(routed);
         }
-        if let Some(issue) = crate::intake::parse_work_request(&text) {
-            return self.orc_chat_work(ChatWork {
-                project: &project,
-                orc_id: &orc_id,
-                message_id: &message_id,
+        // Only take the fast issue-work shortcut when there are no pasted attachments; if the
+        // person attached logs alongside "work on issue #N", let orc_turn read them.
+        if saved_attachments.is_empty() {
+            if let Some(issue) = crate::intake::parse_work_request(&text) {
+                return self.orc_chat_work(ChatWork {
+                    project: &project,
+                    orc_id: &orc_id,
+                    message_id: &message_id,
+                    principal,
+                    issue: &issue,
+                    person_verified,
+                    command_id: p.command_id.as_deref(),
+                    normalized: &normalized,
+                });
+            }
+        }
+        // D15-26 flow-selection rule: status-shaped questions ALWAYS route through `status-answer`
+        // (live sources read in this turn, deterministic claim-source check, stale-doc flagging)
+        // rather than a direct orchestrator answer from memory or stale PR bodies.
+        if crate::status_answer::is_status_question(&text) {
+            return self.orc_chat_status_answer(
+                &project,
+                &orc_id,
+                &message_id,
+                &text,
                 principal,
-                issue: &issue,
-                person_verified,
-                command_id: p.command_id.as_deref(),
-                normalized: &normalized,
-            });
+                p.command_id.as_deref(),
+                &normalized,
+            );
         }
         let out = self.orc_turn(OrcTurn {
             project: &project,
             orc_id: &orc_id,
             message_id: &message_id,
-            text: &text,
+            text: &turn_text,
             speaker: "User",
             command_id: p.command_id.as_deref(),
             normalized: Some(&normalized),
@@ -3627,6 +4086,10 @@ impl Workflows {
                 }
             }
         }
+        let attachments_dir = chat_attachments_dir(&self.cfg.dir, &project);
+        if attachments_dir.is_dir() && !approval_policy.read_roots.contains(&attachments_dir) {
+            approval_policy.read_roots.push(attachments_dir);
+        }
         // Real per-turn private temp folder (`0700`), cleaned up when the turn ends.
         struct FallbackTurnTemp {
             dir: std::path::PathBuf,
@@ -3699,7 +4162,14 @@ impl Workflows {
                 Ok(reply) => reply,
                 // Out of usage: the real reason and reset time, and the account the person
                 // may switch to (account ids only; Desktop shows its own labels).
-                Err(e) if e.reason.as_deref() == Some(crate::ports::QUOTA_EXHAUSTED) => {
+                // Or no account can answer at all: every account and why (billing, sign-in,
+                // out until when), so the chat never blames the connection.
+                Err(e)
+                    if matches!(
+                        e.reason.as_deref(),
+                        Some(crate::ports::QUOTA_EXHAUSTED | crate::ports::PROVIDERS_UNAVAILABLE)
+                    ) =>
+                {
                     break (e.message, e.reason, e.data)
                 }
                 Err(e) => {
@@ -4931,5 +5401,122 @@ mod requirements_open_tests {
         assert!(!landed(
             json!({"tool": "workflow.start", "status": "denied"})
         ));
+    }
+
+    #[test]
+    fn parse_ask_options_and_questions_deduplicate_trim_and_bound() {
+        let opts = parse_ask_options(&json!([
+            "  Option A  ",
+            "",
+            "Option B",
+            "Option A",
+            123,
+            "Option C",
+            "Option D",
+            "Option E",
+            "Option F",
+            "Option G"
+        ]));
+        assert_eq!(
+            opts,
+            vec!["Option A", "Option B", "Option C", "Option D", "Option E", "Option F"]
+        );
+
+        let qs = parse_ask_questions(&json!([
+            {"id": "scope", "text": "  Which scope?  ", "options": ["Only admins", "Everyone", "Only admins"]},
+            {"id": "scope", "text": "Fallback id on collision", "options": ["Yes", "No"]},
+            {"text": "   "}
+        ]));
+        assert_eq!(qs.len(), 2);
+        assert_eq!(qs[0]["id"], "scope");
+        assert_eq!(qs[0]["text"], "Which scope?");
+        assert_eq!(qs[0]["options"], json!(["Only admins", "Everyone"]));
+        assert_eq!(qs[1]["id"], "q2");
+        assert_eq!(qs[1]["text"], "Fallback id on collision");
+        assert_eq!(qs[1]["options"], json!(["Yes", "No"]));
+
+        // Explicit `q2` followed by an unnamed item must not collide on `q2`.
+        let collided = parse_ask_questions(&json!([
+            {"id": "q2", "text": "First question"},
+            {"text": "Second question without id"}
+        ]));
+        assert_eq!(collided.len(), 2);
+        assert_eq!(collided[0]["id"], "q2");
+        assert_eq!(collided[1]["id"], "q3");
+    }
+}
+
+#[cfg(test)]
+mod chat_attachment_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_chat_input_accepts_attachment_only_and_enforces_limits() {
+        let valid = ChatAttachmentInput {
+            name: "pasted-1.txt".into(),
+            content: "line 1\nline 2\n".into(),
+            mime_type: Some("text/plain".into()),
+        };
+        assert_eq!(
+            bounded_chat_input("", std::slice::from_ref(&valid)).unwrap(),
+            ""
+        );
+        assert_eq!(
+            bounded_chat_input("Check this log", std::slice::from_ref(&valid)).unwrap(),
+            "Check this log"
+        );
+        assert!(bounded_chat_input("   ", &[]).is_err());
+
+        let too_many = vec![valid.clone(); MAX_CHAT_ATTACHMENTS + 1];
+        assert!(bounded_chat_input("", &too_many).is_err());
+
+        let oversized = ChatAttachmentInput {
+            name: "huge.txt".into(),
+            content: "x".repeat(MAX_CHAT_ATTACHMENT_BYTES + 1),
+            mime_type: None,
+        };
+        assert!(bounded_chat_input("", &[oversized]).is_err());
+
+        let with_nul = ChatAttachmentInput {
+            name: "bad.txt".into(),
+            content: "abc\0def".into(),
+            mime_type: None,
+        };
+        assert!(bounded_chat_input("", &[with_nul]).is_err());
+    }
+
+    #[test]
+    fn save_chat_attachments_persists_safely_and_builds_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let items = vec![ChatAttachmentInput {
+            name: "../secret/pasted-1.txt".into(),
+            content: "alpha\nbeta\ngamma\n".into(),
+            mime_type: Some("text/plain".into()),
+        }];
+        let saved = save_chat_attachments(dir.path(), "my-proj", "batch-1", &items).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].path.is_file());
+        assert!(saved[0]
+            .path
+            .starts_with(chat_attachments_dir(dir.path(), "my-proj")));
+        assert!(!saved[0].name.contains(".."));
+        assert!(!saved[0].name.contains('/'));
+        assert_eq!(saved[0].line_count, 3);
+        assert_eq!(saved[0].size_bytes, "alpha\nbeta\ngamma\n".len());
+        assert_eq!(
+            std::fs::read_to_string(&saved[0].path).unwrap(),
+            "alpha\nbeta\ngamma\n"
+        );
+        let ev_meta = saved[0].event_json();
+        assert!(ev_meta.get("path").is_none());
+        assert_eq!(ev_meta["lineCount"], 3);
+
+        let prompt = chat_prompt_with_attachments("Please review", &saved);
+        assert!(prompt.contains("Please review"));
+        assert!(prompt.contains("Attached pasted text files"));
+        assert!(prompt.contains(&saved[0].path.display().to_string()));
+
+        let prompt_only = chat_prompt_with_attachments("", &saved);
+        assert!(prompt_only.starts_with("Attached pasted text files"));
     }
 }

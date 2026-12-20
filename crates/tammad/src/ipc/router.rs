@@ -628,7 +628,8 @@ impl Conn {
                 || super::secrets::handles(m)
                 || super::secret_hooks::handles(m)
                 || super::mcp::handles(m)
-                || super::storage::handles(m) =>
+                || super::storage::handles(m)
+                || super::context::handles(m) =>
             {
                 let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
                     self.out
@@ -999,6 +1000,9 @@ async fn dispatch(
     }
     if method.starts_with("activity.") {
         return super::activity::dispatch(state, method, raw).await;
+    }
+    if super::context::handles(method) {
+        return super::context::dispatch(state, method, raw).await;
     }
     if method.starts_with("provider.") {
         return super::providers::dispatch(state, peer.principal.as_str(), method, raw).await;

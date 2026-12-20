@@ -22,6 +22,24 @@ const MAX_DENY_REASON: usize = 2_000;
 const MAX_CONFIG: usize = 256 * 1024;
 const MAX_PTY_WRITE: usize = 64 * 1024;
 const MAX_COMMENTS: usize = 50;
+const MAX_CHAT_ATTACHMENTS: usize = 8;
+const MAX_CHAT_ATTACHMENT_BYTES: usize = 256 * 1024;
+const MAX_CHAT_ATTACHMENTS_TOTAL_BYTES: usize = 512 * 1024;
+const MAX_CHAT_ATTACHMENT_NAME: usize = 120;
+
+/// One pasted text file attached to a chat message.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChatAttachment {
+    pub name: String,
+    pub content: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -273,6 +291,10 @@ pub enum DaemonOp {
     WorkflowStatus {
         workflow_id: String,
     },
+    /// The Overview's status: a `status-answer` run's sourced claims (`workflow.status_answer`).
+    WorkflowStatusAnswer {
+        project_id: String,
+    },
     /// Where a run's time went, from the event store (`workflow.timing`).
     WorkflowTiming {
         workflow_id: String,
@@ -287,7 +309,10 @@ pub enum DaemonOp {
     OrcChat {
         command_id: Option<String>,
         project_id: String,
+        #[serde(default)]
         text: String,
+        #[serde(default)]
+        attachments: Vec<ChatAttachment>,
         /// The account and model chosen in the message box for this one turn.
         #[serde(default)]
         model: Option<ChatModelPick>,
@@ -337,6 +362,28 @@ pub enum DaemonOp {
         source_message_id: Option<String>,
     },
     ProviderTurnList,
+    ContextSearch {
+        #[serde(default)]
+        project_id: Option<String>,
+        query: String,
+        #[serde(default)]
+        all_projects: bool,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    ContextRecall {
+        project_id: String,
+        #[serde(default)]
+        thread_key: Option<String>,
+        #[serde(default = "default_true")]
+        include_parent: bool,
+        #[serde(default)]
+        format: Option<String>,
+    },
+    ContextReindex {
+        #[serde(default)]
+        project_id: Option<String>,
+    },
     /// `daemon.health.check` (never `deep`, always `quiet`): Desktop reads
     /// `APPROVAL_RECORDS_PENDING` from it.
     DaemonHealthCheck,
@@ -648,6 +695,14 @@ pub enum DaemonOp {
         rows: Option<u16>,
         #[serde(default)]
         cols: Option<u16>,
+    },
+    /// Downloads, verifies checksum, and installs the official Antigravity or Codex CLI directly.
+    ProviderCliInstallDirect {
+        driver: String,
+        #[serde(default)]
+        confirmed: bool,
+        #[serde(default)]
+        allow_elevation: bool,
     },
     ProviderModelsRefresh {
         instance_id: String,
@@ -1837,6 +1892,7 @@ pub fn typed_folder(
     let fail = |code: &str, message: &str| CommandError {
         code: code.into(),
         message: message.into(),
+        details: None,
     };
     let mut p = raw.trim();
     for q in ['"', '\'', '`'] {
@@ -2089,6 +2145,7 @@ fn bad(message: impl Into<String>) -> CommandError {
     CommandError {
         code: "DAEMON_OP.INVALID".into(),
         message: message.into(),
+        details: None,
     }
 }
 
@@ -2193,6 +2250,57 @@ fn message(input: &str) -> Result<Value, CommandError> {
         return Err(bad("Message must contain 1 to 8000 characters"));
     }
     Ok(json!(input))
+}
+
+fn chat_attachments(items: &[ChatAttachment]) -> Result<Option<Value>, CommandError> {
+    if items.is_empty() {
+        return Ok(None);
+    }
+    if items.len() > MAX_CHAT_ATTACHMENTS {
+        return Err(bad(format!(
+            "At most {MAX_CHAT_ATTACHMENTS} attachments are allowed"
+        )));
+    }
+    let mut total_bytes = 0usize;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let name = item.name.trim();
+        if name.is_empty() || name.chars().count() > MAX_CHAT_ATTACHMENT_NAME || name.contains('\0')
+        {
+            return Err(bad("Attachment name must contain 1 to 120 characters"));
+        }
+        if item.content.is_empty() || item.content.contains('\0') {
+            return Err(bad("Attachment content must not be empty or contain NUL"));
+        }
+        if item.content.len() > MAX_CHAT_ATTACHMENT_BYTES {
+            return Err(bad(format!(
+                "Attachment exceeds {MAX_CHAT_ATTACHMENT_BYTES} bytes"
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(item.content.len());
+        if total_bytes > MAX_CHAT_ATTACHMENTS_TOTAL_BYTES {
+            return Err(bad(format!(
+                "Combined attachments exceed {MAX_CHAT_ATTACHMENTS_TOTAL_BYTES} bytes"
+            )));
+        }
+        let mut entry = json!({
+            "name": name,
+            "content": item.content,
+        });
+        if let Some(mime) = item
+            .mime_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if mime.len() > 100 || mime.contains('\0') {
+                return Err(bad("Invalid attachment mime_type"));
+            }
+            entry["mime_type"] = json!(mime);
+        }
+        out.push(entry);
+    }
+    Ok(Some(Value::Array(out)))
 }
 
 fn abs_path(field: &str, v: &str) -> Result<String, CommandError> {
@@ -2359,6 +2467,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
             "workflow.status"
         }
+        DaemonOp::WorkflowStatusAnswer { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "workflow.status_answer"
+        }
         DaemonOp::WorkflowTiming { workflow_id } => {
             m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
             "workflow.timing"
@@ -2412,12 +2524,23 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::OrcChat {
             project_id,
             text,
+            attachments,
             command_id,
             model,
             options,
         } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
-            m.insert("text".into(), message(text)?);
+            let validated_attachments = chat_attachments(attachments)?;
+            if validated_attachments.is_some() {
+                let trimmed = text.trim();
+                if trimmed.chars().count() > 8000 || trimmed.contains('\0') {
+                    return Err(bad("Message must contain 0 to 8000 characters"));
+                }
+                m.insert("text".into(), json!(trimmed));
+            } else {
+                m.insert("text".into(), message(text)?);
+            }
+            put(&mut m, "attachments", validated_attachments);
             m.insert(
                 "command_id".into(),
                 json!(opt_id("command_id", command_id)?.unwrap_or_else(new_command_id)),
@@ -2543,6 +2666,57 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "orc.steer_mirror"
         }
         DaemonOp::ProviderTurnList => "provider.turn.list",
+        DaemonOp::ContextSearch {
+            project_id,
+            query,
+            all_projects,
+            limit,
+        } => {
+            if query.contains('\0') || query.chars().any(|c| c.is_control() && c != '\t') {
+                return Err(bad("query must not contain control characters"));
+            }
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            m.insert(
+                "query".into(),
+                json!(query.trim().chars().take(500).collect::<String>()),
+            );
+            m.insert("all_projects".into(), json!(*all_projects));
+            put(&mut m, "limit", limit.map(|n| n.clamp(1, 100)));
+            "context.search"
+        }
+        DaemonOp::ContextRecall {
+            project_id,
+            thread_key,
+            include_parent,
+            format,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            if let Some(tk) = thread_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if tk.contains('\0') || tk.chars().any(char::is_control) {
+                    return Err(bad("thread_key must not contain control characters"));
+                }
+                m.insert(
+                    "thread_key".into(),
+                    json!(tk.chars().take(256).collect::<String>()),
+                );
+            }
+            m.insert("include_parent".into(), json!(*include_parent));
+            if let Some(fmt) = format
+                .as_deref()
+                .filter(|f| matches!(*f, "markdown" | "json"))
+            {
+                m.insert("format".into(), json!(fmt));
+            }
+            "context.recall"
+        }
+        DaemonOp::ContextReindex { project_id } => {
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            "context.reindex"
+        }
         DaemonOp::DaemonHealthCheck => {
             // Desktop polls it: report only, never recorded as `DAEMON.HEALTH.DEGRADED`.
             m.insert("quiet".into(), json!(true));
@@ -3126,6 +3300,16 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "rows", rows.map(|r| r.clamp(4, 200)));
             put(&mut m, "cols", cols.map(|c| c.clamp(20, 500)));
             "provider.cli.install"
+        }
+        DaemonOp::ProviderCliInstallDirect {
+            driver,
+            confirmed,
+            allow_elevation,
+        } => {
+            m.insert("driver".into(), json!(id("driver", driver)?));
+            m.insert("confirmed".into(), json!(confirmed));
+            m.insert("allow_elevation".into(), json!(allow_elevation));
+            "provider.cli.install.direct"
         }
         DaemonOp::ProviderModelsRefresh { instance_id } => {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
@@ -4878,6 +5062,7 @@ fn consent_error(e: ConsentError) -> CommandError {
     CommandError {
         code: e.code().to_owned(),
         message: e.message().to_owned(),
+        details: None,
     }
 }
 
@@ -4904,7 +5089,7 @@ where
 
 /// Daemon error families surfaced to the UI for account, connector, governance, pairing and
 /// role-ranking guidance.
-const SURFACED_CODE_FAMILIES: [&str; 15] = [
+const SURFACED_CODE_FAMILIES: [&str; 16] = [
     // A folder's refusal (inside a repository, a hidden folder, …), shown in the UI's language.
     "PROJECT.",
     "ROLES.",
@@ -4925,6 +5110,8 @@ const SURFACED_CODE_FAMILIES: [&str; 15] = [
     "STORAGE.",
     // Settings → Decisions on the web: export / delete outcomes (e.g. nothing on the web yet).
     "LAWH.HOSTED.",
+    // The Overview's status check did not finish: it keeps its last answer and offers a retry.
+    "STATUS_ANSWER.",
 ];
 
 fn surfaced_code(e: &ClientError) -> Option<String> {
@@ -4960,7 +5147,46 @@ fn client_error(e: ClientError) -> CommandError {
         }
         _ => e.to_string(),
     };
-    CommandError { code, message }
+    let details = error_details(&code, &e);
+    CommandError {
+        code,
+        message,
+        details,
+    }
+}
+
+/// The daemon's error `data` keys the webview may see, per surfaced code.
+/// Everything else in `data` stays on this side: it can carry paths,
+/// account names or other text the webview has no use for.
+fn error_details(code: &str, e: &ClientError) -> Option<Value> {
+    let ClientError::Rpc(rpc) = e else {
+        return None;
+    };
+    let data = rpc.data.as_ref()?.as_object()?;
+    if code != "STATUS_ANSWER.INCOMPLETE" {
+        return None;
+    }
+    let mut out = Map::new();
+    if let Some(id) = data.get("workflow_id").and_then(Value::as_str) {
+        if stable_id(id) {
+            out.insert("workflow_id".into(), Value::String(id.to_owned()));
+        }
+    }
+    if let Some(status) = data.get("status").and_then(Value::as_str) {
+        if status.len() <= 32 && status.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            out.insert("status".into(), Value::String(status.to_owned()));
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+fn stable_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        && !id.contains("..")
 }
 
 fn scrub_op_error(op: &DaemonOp, mut err: CommandError) -> CommandError {
@@ -5086,6 +5312,7 @@ async fn pick_on_main_thread(
     .map_err(|e| CommandError {
         code: "DIALOG.OPEN".into(),
         message: e.to_string(),
+        details: None,
     })?;
     recv.await.map_err(|_| picker_closed())
 }
@@ -5094,6 +5321,7 @@ fn picker_closed() -> CommandError {
     CommandError {
         code: "DIALOG.CLOSED".into(),
         message: "Folder picker closed".into(),
+        details: None,
     }
 }
 
@@ -5123,6 +5351,7 @@ async fn picked_path(
             f.into_path().map_err(|e| CommandError {
                 code: "DIALOG.PATH".into(),
                 message: e.to_string(),
+                details: None,
             })
         })
         .transpose()
@@ -5187,6 +5416,7 @@ pub async fn daemon_call<R: tauri::Runtime>(
             let client = link.client().await.ok_or_else(|| CommandError {
                 code: "DAEMON.NOT_CONNECTED".into(),
                 message: "Tamma isn't connected".into(),
+                details: None,
             })?;
             // `call` waits as long as the method needs (a chat turn can take minutes).
             client.call(method, params).await.map_err(client_error)
@@ -5724,6 +5954,10 @@ mod tests {
             (
                 json!({"op": "provider_cli_install", "driver": "claudeAgent", "confirmed": true, "rows": 24, "cols": 88}),
                 "provider.cli.install",
+            ),
+            (
+                json!({"op": "provider_cli_install_direct", "driver": "antigravity", "confirmed": true}),
+                "provider.cli.install.direct",
             ),
             (
                 json!({"op": "provider_models_refresh", "instance_id": "a"}),
@@ -6680,6 +6914,41 @@ mod tests {
     }
 
     #[test]
+    fn an_unfinished_status_check_keeps_its_code() {
+        use crate::daemon_client::RpcError;
+        let err = client_error(ClientError::Rpc(RpcError {
+            code: -32603,
+            message: "the run is running".into(),
+            data: Some(
+                json!({"code": "STATUS_ANSWER.INCOMPLETE", "workflow_id": "wf-1", "status": "running", "other": "dropped"}),
+            ),
+        }));
+        assert_eq!(err.code, "STATUS_ANSWER.INCOMPLETE");
+        // Only the allow-listed keys reach the webview: the run to open and its state.
+        assert_eq!(
+            serde_json::to_value(&err).unwrap(),
+            json!({"code": "STATUS_ANSWER.INCOMPLETE", "message": err.message, "details": {"workflow_id": "wf-1", "status": "running"}})
+        );
+        // A workflow id that is not a stable id is dropped, not passed on.
+        let err = client_error(ClientError::Rpc(RpcError {
+            code: -32603,
+            message: "x".into(),
+            data: Some(
+                json!({"code": "STATUS_ANSWER.INCOMPLETE", "workflow_id": "../../etc", "status": "running"}),
+            ),
+        }));
+        assert_eq!(err.details, Some(json!({"status": "running"})));
+        // Any other error carries no details.
+        let err = client_error(ClientError::Rpc(RpcError {
+            code: -32009,
+            message: "x".into(),
+            data: Some(json!({"code": "STORAGE.ACTIVE", "workflow_id": "wf-1"})),
+        }));
+        assert_eq!(err.details, None);
+        assert!(serde_json::to_value(&err).unwrap().get("details").is_none());
+    }
+
+    #[test]
     fn a_refused_storage_clear_keeps_its_reason() {
         use crate::daemon_client::RpcError;
         let err = client_error(ClientError::Rpc(RpcError {
@@ -6934,6 +7203,7 @@ mod tests {
                 Err(CommandError {
                     code: "DIALOG.CLOSED".into(),
                     message: "Folder picker closed".into(),
+                    details: None,
                 })
             },
             |_method, _params| {
@@ -7129,6 +7399,46 @@ mod tests {
     }
 
     #[test]
+    fn orc_chat_carries_pasted_attachments_and_validates_limits() {
+        let (method, params) = plan(
+            &op(json!({
+                "op": "orc_chat",
+                "project_id": "shop",
+                "text": "",
+                "attachments": [{"name": "pasted-1.txt", "content": "hello\nworld", "mime_type": "text/plain"}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(method, "orc.chat");
+        assert_eq!(params["text"], json!(""));
+        assert_eq!(
+            params["attachments"],
+            json!([{"name": "pasted-1.txt", "content": "hello\nworld", "mime_type": "text/plain"}])
+        );
+
+        let refused = |v: Value| plan(&op(v).unwrap()).is_err();
+        assert!(refused(json!({
+            "op": "orc_chat",
+            "project_id": "shop",
+            "text": "",
+            "attachments": [{"name": "pasted-1.txt", "content": ""}]
+        })));
+        assert!(refused(json!({
+            "op": "orc_chat",
+            "project_id": "shop",
+            "text": "",
+            "attachments": [{"name": "pasted-1.txt", "content": "a\0b"}]
+        })));
+        assert!(refused(json!({
+            "op": "orc_chat",
+            "project_id": "shop",
+            "text": "",
+            "attachments": [{"name": "pasted-1.txt", "content": "x".repeat(MAX_CHAT_ATTACHMENT_BYTES + 1)}]
+        })));
+    }
+
+    #[test]
     fn project_tamma_model_is_a_project_scoped_chat_chain() {
         let (method, params) = plan(
             &op(json!({"op":"project_tamma_model_set","project_id":"shop","entries":[{"instance_id":"claude-1","model":"haiku"}],"expected_revision":4}))
@@ -7270,6 +7580,7 @@ mod tests {
             CommandError {
                 code: "X".into(),
                 message: format!("bad {marker}"),
+                details: None,
             },
         );
         assert!(!err.message.contains(marker));
@@ -7333,6 +7644,7 @@ mod tests {
             CommandError {
                 code: "X".into(),
                 message: format!("refused {secret}"),
+                details: None,
             },
         );
         assert!(!scrubbed.message.contains(secret));
@@ -7371,6 +7683,7 @@ mod tests {
             CommandError {
                 code: "invalid".into(),
                 message: format!("bad code {code}"),
+                details: None,
             },
         );
         assert!(!err.message.contains(code), "{}", err.message);
@@ -7404,6 +7717,7 @@ mod tests {
             CommandError {
                 code: "CONNECTOR.JUICE.SIGN_IN".into(),
                 message: format!("rejected {secret}"),
+                details: None,
             },
         );
         assert_eq!(scrubbed.message, "rejected [redacted]");
@@ -7440,6 +7754,7 @@ mod tests {
             CommandError {
                 code: "MCP.INVALID".into(),
                 message: format!("x: bad value {value} or {token}"),
+                details: None,
             },
         );
         assert!(!scrubbed.message.contains(value), "{}", scrubbed.message);
@@ -7518,6 +7833,45 @@ mod tests {
         assert_eq!(pp["path"], "decisions.P3");
         assert_eq!(pp["value"]["mode"], "observe");
         assert!(pp.get("repo_path").is_none());
+    }
+
+    #[test]
+    fn context_ops_map_to_tammad_methods() {
+        let (sm, sp) = plan(
+            &op(json!({
+                "op": "context_search",
+                "query": "provider switch",
+                "all_projects": true,
+                "limit": 200,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sm, "context.search");
+        assert_eq!(sp["query"], "provider switch");
+        assert_eq!(sp["all_projects"], true);
+        assert_eq!(sp["limit"], 100);
+
+        let (rm, rp) = plan(
+            &op(json!({
+                "op": "context_recall",
+                "project_id": "proj-a",
+                "thread_key": "t:sub-1",
+                "format": "json",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rm, "context.recall");
+        assert_eq!(rp["project_id"], "proj-a");
+        assert_eq!(rp["thread_key"], "t:sub-1");
+        assert_eq!(rp["include_parent"], true);
+        assert_eq!(rp["format"], "json");
+
+        let (im, ip) =
+            plan(&op(json!({ "op": "context_reindex", "project_id": "proj-a" })).unwrap()).unwrap();
+        assert_eq!(im, "context.reindex");
+        assert_eq!(ip["project_id"], "proj-a");
     }
 }
 

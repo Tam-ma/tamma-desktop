@@ -132,11 +132,6 @@ export type LiveConnectionState = "connected" | "draining" | "disconnected";
 
 export type ExternalTarget = { kind: "url"; url: string } | { kind: "simulator" };
 
-export interface CommandError {
-  code: string;
-  message: string;
-}
-
 // ---------------------------------------------------------------------------
 // Daemon projection types
 // ---------------------------------------------------------------------------
@@ -166,6 +161,12 @@ export interface Project {
   currentTask: string;
   activeSubThreads: number;
   pendingDecisions: number;
+  /** The latest unanswered chat.ask, keyed by its thread row id. */
+  pendingQuestion?: {
+    id: string;
+    text: string;
+    at: number;
+  };
   /** Manually flagged by the user; never auto-hidden. */
   completed: boolean;
 }
@@ -209,10 +210,56 @@ export interface ChatQuotaOffer {
   switchTo: { offerId: string; instanceId: string; model: string } | null;
 }
 
+/** What happens next for a run's note that lists accounts (`quota.hint`). */
+export type ProviderStatusHint = "stopped" | "waiting_auto" | "waiting_manual";
+
+/**
+ * One account in a stopped turn's per-account list (`quota.accounts`): why it can't run now
+ * and when it resets, if known. `provider` is the product ("Claude"), so the chat groups by it.
+ */
+export interface ProviderStatusEntry {
+  accountId: string;
+  provider: string;
+  name: string;
+  /** `out`, `cannot_run` (with `code`), `sign_in`, `unreachable`, `model_unavailable`, `budget`, `off`, `near` or `unavailable`. */
+  state: string;
+  /** Why a `cannot_run` account can't run (`billing_past_due`, `subscription_unusable`, …). */
+  code: string | null;
+  resetsAt: number | null;
+}
+
+export interface AskQuestionItem {
+  id: string;
+  text: string;
+  options: string[];
+}
+
+export interface ChatAttachmentInput {
+  name: string;
+  content: string;
+  mime_type?: string;
+}
+
+export interface MessageAttachment {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  lineCount: number;
+  preview?: string | null;
+  /** Full text kept locally on the optimistic echo for instant preview before/after replay. */
+  content?: string | null;
+}
+
 export interface MessageItem {
   kind: "message";
   failure?: string | null;
   quota?: ChatQuotaOffer | null;
+  /** No account could answer: every account and why (the hub's per-account list). */
+  accounts?: ProviderStatusEntry[] | null;
+  /** What happens next, for a run's note that lists `accounts` (`quota.hint`): stopped
+   * (press Continue), waiting_auto (goes on by itself) or waiting_manual (press Try again).
+   * Absent for a chat reply. */
+  accountsHint?: ProviderStatusHint | null;
   /** The Tamma AI run whose question this note announces (`tamma_ai.waiting`): the thread
    *  shows that run's open questions under the note, answerable in place. */
   brainRunId?: string | null;
@@ -222,8 +269,20 @@ export interface MessageItem {
   role: "user" | "orc" | "system";
   author: string;
   text: string;
+  attachments?: MessageAttachment[];
   at: number;
   streaming: boolean;
+  /** True when Tamma posted this message via `chat.ask` (interactive question card). */
+  asks?: boolean;
+  /** Optional suggested answers for a single-question `chat.ask` card. */
+  askOptions?: string[];
+  /** Optional structured multi-question items on a `chat.ask` card. */
+  askQuestions?: AskQuestionItem[];
+  /** Person's answer attached to this question card so Q&A stays together on one card. */
+  answeredText?: string | null;
+  answeredAt?: number | null;
+  /** Set on the person's reply message when it answered an open question card (`asks: true`). */
+  replyToAskId?: string | null;
   senderKind?: SenderKind;
   senderThreadId?: string | null;
   senderAttemptId?: string | null;

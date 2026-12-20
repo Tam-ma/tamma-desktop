@@ -281,13 +281,14 @@ describe("main screens: every interactive control is named and tagged", () => {
       i18n.setLocale(locale);
       await renderShell();
       const card = await screen.findByTestId("requirements-card");
-      await waitFor(() => expect(within(card).getAllByTestId("requirements-question").length).toBe(2));
+      await waitFor(() => expect(within(card).getAllByTestId("requirements-step-tab").length).toBe(2));
+      expect(within(card).getAllByTestId("requirements-question").length).toBe(1);
       await waitFor(() => expect(within(card).getByTestId("requirements-route")).toBeInTheDocument());
       expect(within(card).getByTestId("requirements-status")).toHaveTextContent(catalog["requirements.status.ask"].replace("{round}", "1"));
       expect(within(card).getByTestId("requirements-cancel")).toHaveAccessibleName(catalog["requirements.cancelLabel"]);
       expect(within(card).getAllByTestId("requirements-suggested")[0]).toHaveAccessibleName(catalog["requirements.suggestedLabel"].replace("{option}", "Admins only"));
       expect(within(card).getAllByTestId("requirements-answer")[0]).toHaveAccessibleName(catalog["requirements.answerLabel"].replace("{question}", "Who should be able to export invoices?"));
-      expect(within(card).getByTestId("requirements-send")).toHaveAccessibleName(catalog["requirements.send"]);
+      expect(within(card).getByTestId("requirements-next")).toHaveAccessibleName(catalog["chat.question.next"]);
       expect(within(card).getByTestId("requirements-route-new")).toHaveAccessibleName(catalog["requirements.route.newRequestLabel"].replace("{message}", "Also, can we add a date filter?"));
       expect(report(`requirements card (${locale})`, card)).toEqual([]);
 
@@ -303,9 +304,13 @@ describe("main screens: every interactive control is named and tagged", () => {
       expect(row).toHaveAccessibleName(name);
       expect(report(`ongoing workflows (${locale})`, list)).toEqual([]);
 
-      // Answering with a suggested answer moves the card to the document to approve.
+      // Answering step 1, stepping to step 2, and sending moves the card to the document to approve.
       const user = userEvent.setup();
       await user.click(within(card).getAllByTestId("requirements-suggested")[0]!);
+      await user.click(within(card).getByTestId("requirements-next"));
+      expect(within(card).getByTestId("requirements-back")).toHaveAccessibleName(catalog["chat.question.back"]);
+      expect(within(card).getByTestId("requirements-send")).toHaveAccessibleName(catalog["requirements.send"]);
+      expect(report(`requirements card step 2 (${locale})`, card)).toEqual([]);
       await user.click(within(card).getByTestId("requirements-send"));
       await waitFor(() => expect(within(card).getByTestId("requirements-document")).toBeInTheDocument());
       expect(within(card).getByTestId("requirements-approve")).toHaveAccessibleName(catalog["requirements.approve"]);

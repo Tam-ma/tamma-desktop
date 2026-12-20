@@ -545,7 +545,6 @@ fn hub_agent_does_not_misclassify_mixed_provider_and_empty_reply_failures_as_not
         .expect_err("mixed provider error + empty reply must return Err, not OUTPUT.NOT_JSON");
     assert!(
         err.message.contains("Model is unavailable"),
-        "expected real provider error message, got: {}",
-        err.message
+        "expected the real provider error message"
     );
 }

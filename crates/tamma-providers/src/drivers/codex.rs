@@ -40,8 +40,8 @@ use crate::driver::{
     TurnOptions, TurnOutcome, TurnRequest, UserQuestionRequest,
 };
 use crate::drivers::harness::{
-    assemble_codex_messages, classify_text, parse_codex_events, safe_token, HarnessDriver,
-    HarnessSpec,
+    assemble_codex_messages, classify_stderr, classify_text, parse_codex_events, safe_token,
+    HarnessDriver, HarnessSpec,
 };
 use crate::ids::DriverKind;
 use crate::mcp_config::{merge_servers, validate_servers};
@@ -97,6 +97,21 @@ fn shared_folder_profile() -> [(String, Value); 4] {
         (key("network.enabled"), json!(true)),
         (key("network.allow_local_binding"), json!(true)),
     ]
+}
+
+/// `TAMMA_SANDBOX_WRITE_ROOTS` ([`DriverContext::sandbox_write_roots`]) as Codex settings: its
+/// `workspace-write` sandbox, with the roots as its writable roots. Checked against Codex 0.177:
+/// `thread/start` reports them back in its `sandbox` policy. A permission profile ignores
+/// `sandbox_workspace_write`, and Codex refuses `workspace_roots` given as a list there, so with
+/// write roots the thread gets the plain sandbox instead of Tamma's profile; without a `sandbox`
+/// Codex would stay read-only and the roots would mean nothing.
+fn write_roots_config(roots: &[PathBuf]) -> Value {
+    Value::from(
+        roots
+            .iter()
+            .map(|r| r.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn uses_shared_folder_profile(params: &Value) -> bool {
@@ -464,6 +479,9 @@ pub(crate) struct RpcConn {
     /// A separate Antigravity account's folder, while this process has not yet shown (in its
     /// own log) that it signed in from that account's file. No prompt is sent until then.
     pub sign_in_proof: Option<crate::drivers::antigravity_layout::LogBaseline>,
+    /// Whose error shapes the peer's stderr is read with when it dies (ACP: Kimi Code's and
+    /// Antigravity's own).
+    pub stderr_cli: crate::drivers::harness::StderrCli,
     dead: bool,
 }
 
@@ -495,6 +513,7 @@ impl RpcConn {
             sessions: HashSet::new(),
             session_models: HashMap::new(),
             sign_in_proof: None,
+            stderr_cli: crate::drivers::harness::StderrCli::Shared,
             dead: false,
         }
     }
@@ -683,7 +702,7 @@ pub(crate) fn call_error(what: &str, e: CallError, conn: &mut RpcConn) -> Provid
                     format!("the harness exited during {what}"),
                 )
             } else {
-                classify_text(&stderr)
+                crate::drivers::harness::classify_cli_stderr(conn.stderr_cli, &stderr)
             };
             if pe.kind == ErrorKind::Unknown {
                 pe.kind = ErrorKind::Unavailable;
@@ -1640,9 +1659,22 @@ impl CodexDriver {
             p["cwd"] = json!(cwd.to_string_lossy());
         }
         let mut config = codex_mcp_config(servers);
-        // On the person's own Codex folder, its `config.toml` must not loosen the sandbox (for
-        // example to `danger-full-access`): Tamma says which permission profile applies.
-        if ctx.instance.account_home != crate::registry::AccountHome::Isolated {
+        let shared_folder = ctx.instance.account_home != crate::registry::AccountHome::Isolated;
+        if !ctx.sandbox_write_roots.is_empty() {
+            // `TAMMA_SANDBOX_WRITE_ROOTS`: the plain `workspace-write` sandbox with the roots as
+            // its writable roots (see [`write_roots_config`]). On the person's own Codex folder
+            // it keeps the network Tamma's profile gives (package installs, local ports).
+            p["sandbox"] = json!(SHARED_FOLDER_SANDBOX);
+            config.insert(
+                "sandbox_workspace_write.writable_roots".into(),
+                write_roots_config(&ctx.sandbox_write_roots),
+            );
+            if shared_folder {
+                config.insert("sandbox_workspace_write.network_access".into(), json!(true));
+            }
+        } else if shared_folder {
+            // On the person's own Codex folder, its `config.toml` must not loosen the sandbox
+            // (for example to `danger-full-access`): Tamma says which permission profile applies.
             config.extend(shared_folder_profile());
         }
         if let Some(level) = options.and_then(|o| o.reasoning_effort.as_deref()) {
@@ -1885,7 +1917,7 @@ impl CodexDriver {
                             "the Codex app-server exited mid-turn",
                         )
                     } else {
-                        classify_text(&stderr)
+                        classify_stderr(&stderr)
                     };
                     if e.kind == ErrorKind::Unknown {
                         e.kind = ErrorKind::Unavailable;
@@ -2038,6 +2070,8 @@ impl CodexDriver {
     pub(crate) fn exec_args(
         req: &TurnRequest,
         servers: &[McpServerSpec],
+        write_roots: &[PathBuf],
+        shared_folder: bool,
     ) -> Result<Vec<String>, ProviderError> {
         let model = super::harness::optional_model(&req.model)?;
         let mut a: Vec<String> = vec![
@@ -2047,6 +2081,18 @@ impl CodexDriver {
         ];
         if let Some(model) = model {
             a.push(format!("--model={model}"));
+        }
+        // `TAMMA_SANDBOX_WRITE_ROOTS`, as for an app-server thread ([`write_roots_config`]).
+        if !write_roots.is_empty() {
+            a.push(format!("--sandbox={SHARED_FOLDER_SANDBOX}"));
+            a.push(format!(
+                "--config=sandbox_workspace_write.writable_roots={}",
+                write_roots_config(write_roots)
+            ));
+            // The same network as an app-server thread on the person's own Codex folder.
+            if shared_folder {
+                a.push("--config=sandbox_workspace_write.network_access=true".into());
+            }
         }
         for s in servers {
             let toml_str = |v: &str| Value::String(v.to_owned()).to_string();
@@ -2101,7 +2147,12 @@ impl CodexDriver {
         validate_servers(&servers)?;
         let launch = RpcLaunch {
             program: Self::program(&ctx.instance),
-            args: Self::exec_args(req, &servers)?,
+            args: Self::exec_args(
+                req,
+                &servers,
+                &ctx.sandbox_write_roots,
+                ctx.instance.account_home != crate::registry::AccountHome::Isolated,
+            )?,
             env: ctx.env.vars().clone(),
             cwd: ctx.cwd.clone().unwrap_or_else(|| ctx.profile_root.clone()),
             agent_pids: ctx.agent_pids.clone(),
@@ -2320,7 +2371,7 @@ impl CodexDriver {
                 Ok(o)
             }
             Err(e) if e.kind == ErrorKind::Unknown && !stderr.trim().is_empty() => {
-                let mut c = classify_text(&stderr);
+                let mut c = classify_stderr(&stderr);
                 c.outcome_uncertain = c.kind == ErrorKind::Unknown;
                 Err(attach_exec_partial(
                     c,
@@ -2672,6 +2723,7 @@ mod shared_folder_tests {
             cwd: None,
             mcp_servers: Vec::new(),
             agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            sandbox_write_roots: Vec::new(),
         };
         (tmp, ctx)
     }
@@ -2703,6 +2755,91 @@ mod shared_folder_tests {
             p.get("sandbox").is_none() && p.get("config").is_none(),
             "{p}"
         );
+    }
+
+    /// `TAMMA_SANDBOX_WRITE_ROOTS`: every Codex thread gets the `workspace-write` sandbox with
+    /// the roots as its writable roots, whatever folder the account signs in from.
+    #[test]
+    fn write_roots_become_codex_writable_roots() {
+        let roots = vec![PathBuf::from("/bench/out"), PathBuf::from("/bench/cache")];
+        for home in [
+            AccountHome::System,
+            AccountHome::Custom("/home/dev/.codex-work".into()),
+            AccountHome::Isolated,
+        ] {
+            let shared = home != AccountHome::Isolated;
+            let (_tmp, mut ctx) = ctx(home.clone());
+            ctx.sandbox_write_roots = roots.clone();
+            let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
+            assert_eq!(p["sandbox"], "workspace-write", "{home:?}: {p}");
+            let config = &p["config"];
+            assert_eq!(
+                config["sandbox_workspace_write.writable_roots"],
+                json!(["/bench/out", "/bench/cache"]),
+                "{home:?}: {p}"
+            );
+            // The profile would ignore the writable roots: it is left out.
+            assert!(!uses_shared_folder_profile(&p), "{home:?}: {p}");
+            assert!(
+                !config
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .any(|k| k.starts_with("permissions.")),
+                "{p}"
+            );
+            assert_eq!(
+                config.get("sandbox_workspace_write.network_access"),
+                shared.then_some(&json!(true)),
+                "{home:?}: {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn exec_args_carry_write_roots_only_when_set() {
+        let req = TurnRequest::new("wf", "a", "gpt-5", "go");
+        let plain = CodexDriver::exec_args(&req, &[], &[], false).unwrap();
+        assert_eq!(
+            CodexDriver::exec_args(&req, &[], &[], true).unwrap(),
+            plain,
+            "unset: the shared folder changes nothing"
+        );
+        assert!(
+            !plain
+                .iter()
+                .any(|a| a.starts_with("--sandbox") || a.contains("writable_roots")),
+            "{plain:?}"
+        );
+        let roots = [PathBuf::from("/bench/out"), PathBuf::from("/bench/a b")];
+        let args = CodexDriver::exec_args(&req, &[], &roots, false).unwrap();
+        assert!(
+            !args.iter().any(|a| a.contains("network_access")),
+            "{args:?}"
+        );
+        // On the person's own Codex folder, the network an app-server thread keeps.
+        let shared = CodexDriver::exec_args(&req, &[], &roots, true).unwrap();
+        assert!(
+            shared
+                .iter()
+                .any(|a| a == "--config=sandbox_workspace_write.network_access=true"),
+            "{shared:?}"
+        );
+        let prompt = args.iter().position(|a| a == "--").unwrap();
+        let sandbox = args.iter().position(|a| a == "--sandbox=workspace-write");
+        let writable = args.iter().position(|a| {
+            a == r#"--config=sandbox_workspace_write.writable_roots=["/bench/out","/bench/a b"]"#
+        });
+        assert!(
+            sandbox.is_some_and(|i| i < prompt) && writable.is_some_and(|i| i < prompt),
+            "{args:?}"
+        );
+        // Everything else is as without them.
+        let rest: Vec<_> = args
+            .iter()
+            .filter(|a| !a.starts_with("--sandbox") && !a.contains("writable_roots"))
+            .collect();
+        assert_eq!(rest, plain.iter().collect::<Vec<_>>());
     }
 
     #[test]

@@ -1019,3 +1019,88 @@ fn zsh_heredoc_uses_scratch_tmpprefix_inside_sandbox() {
     );
     assert_eq!(stdout, "hello from zsh heredoc\n");
 }
+
+/// `TAMMA_SANDBOX_WRITE_ROOTS`: with write roots the command writes only inside them, the
+/// scratch folder (`TMPDIR`) and `/dev`; the run folder stays readable but is not writable.
+#[test]
+fn write_roots_allow_writes_only_inside_them_and_tmpdir() {
+    let f = fixture();
+    let root = f.outside.join("bench-out");
+    std::fs::create_dir_all(&root).unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).write_roots(vec![root.clone()]).build().unwrap();
+    assert_eq!(p.write_roots(), Some(&[root.clone()][..]));
+
+    // Inside the root, in TMPDIR and to /dev/null: allowed. The run folder is still readable.
+    let script = format!(
+        "cat hello.txt && echo in > '{root}/a.txt' && mkdir -p '{root}/sub' && echo deep > '{root}/sub/b.txt' \
+         && echo t > \"$TMPDIR/t\" && cat \"$TMPDIR/t\" && echo x > /dev/null",
+        root = root.display()
+    );
+    let (code, out, err) = sh(&sb, &p, &script);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "in the runt\n");
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "in\n");
+    assert_eq!(
+        std::fs::read_to_string(root.join("sub").join("b.txt")).unwrap(),
+        "deep\n"
+    );
+
+    // Outside the roots, including the run folder itself: denied.
+    for target in [
+        f.run.join("new.txt"),
+        f.outside.join("beside-the-root.txt"),
+        f.home.join("x"),
+        f.state.join("x"),
+        PathBuf::from("/private/tmp").join(format!("tamma-write-roots-{}", std::process::id())),
+    ] {
+        let (code, _, _) = sh(&sb, &p, &format!("echo x > '{}'", target.display()));
+        assert_ne!(code, 0, "write allowed: {}", target.display());
+        assert!(!target.exists(), "{}", target.display());
+    }
+    let (code, _, _) = sh(&sb, &p, "echo changed > hello.txt");
+    assert_ne!(code, 0, "the run folder must be read only");
+    assert_eq!(
+        std::fs::read_to_string(f.run.join("hello.txt")).unwrap(),
+        "in the run"
+    );
+}
+
+/// A root that holds the run folder makes it writable again, but never its `.git`.
+#[test]
+fn a_write_root_holding_the_run_keeps_dot_git_read_only() {
+    let f = fixture();
+    std::fs::create_dir_all(f.run.join(".git").join("hooks")).unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).write_roots(vec![f.run.clone()]).build().unwrap();
+    let (code, out, err) = sh(&sb, &p, "echo new > new.txt && cat new.txt");
+    assert_eq!((code, out.as_str()), (0, "new\n"), "{err}");
+    let hook = f.run.join(".git").join("hooks").join("pre-commit");
+    let (code, _, _) = sh(&sb, &p, &format!("echo x > '{}'", hook.display()));
+    assert_ne!(code, 0);
+    assert!(!hook.exists());
+}
+
+#[test]
+fn relative_missing_or_too_broad_write_roots_are_refused() {
+    use tamma_sandbox::PolicyError;
+    let f = fixture();
+    for (roots, want) in [
+        (
+            vec![PathBuf::from("relative/out")],
+            PolicyError::NotAbsolute,
+        ),
+        (vec![f.outside.join("not-there")], PolicyError::PathMissing),
+        (
+            vec![f.outside.join("notes.txt")],
+            PolicyError::NotADirectory,
+        ),
+        (vec![PathBuf::from("/")], PolicyError::RootTooBroad),
+        (vec![f.home.clone()], PolicyError::RootTooBroad),
+        (vec![f.home.join(".ssh")], PolicyError::RootInDenied),
+        (Vec::new(), PolicyError::PathMissing),
+    ] {
+        let got = policy(&f).write_roots(roots.clone()).build().unwrap_err();
+        assert_eq!(got, want, "{roots:?}");
+    }
+}
