@@ -11,7 +11,7 @@ use tamma_decide::{
     DecisionMode, DecisionPoint, DecisionState, Question,
 };
 
-const DEFAULT_INSTRUCTION: &str = "When asked to fix code, propose the change and call workflow.start with definition_id adl.issue-to-pr and the request in brief. When asked about the status of work, decisions, waits, or stopped runs, answer only from live sources read in this turn.";
+const DEFAULT_INSTRUCTION: &str = "When asked to fix code, propose the change and call workflow.start with definition_id adl.issue-to-pr and the request in brief. When asked about the status of work, decisions, waits, or stopped runs, route to status-answer and answer only from live sources read in this turn.";
 const QUESTION: &str = "intent";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -2,7 +2,7 @@
 schema: 1
 kind: pr
 pr: 967
-title: Run the status answer as the shared local flow status.report
+title: Make the status answer's steps callable by a shared local flow
 date: 2026-12-20
 session: 46435465-70e8-4a73-9ed7-e5fa7b9b74d8
 agent: claude-code
@@ -10,52 +10,44 @@ agent: claude-code
 
 ## What happened
 The owner ruled that #894's status answer becomes a shared local flow that Local, Lite and Full
-all call (#957), reusing its code rather than rewriting it. `status.report` is now a shipped
-definition with five steps. Each step is a primitive that calls the existing
-`run_status_answer`, under the same `fs.read` action key the step had before, so no status
-logic and no level changed.
+all call (#957), reusing its code rather than rewriting it. This change makes its five steps
+primitives (`status.*`) a definition can name, under the same `fs.read` action key as before.
 
-The rows read per source and the number of gather loops became the flow's parameters. The old
-constants are now the ceilings, and the shipped defaults equal them, so nothing reads less than
-before. A run recorded before the change has no parameters and reads with the ceilings.
+It first shipped the definition and moved the callers to it. The owner then ruled that no
+definition lives in a product repository, not even as a fallback. Until the app can read
+definitions from the store, the switch would leave status questions without an answer, so it was
+split in two: the steps here, the switch of the callers later. Status questions still run the
+built-in `status-answer`.
 
-Two things the repository flow never needed had to be added. A deliverable step (`answer`)
-went into the definition format. A trigger rule `each_start_runs` gives every status question
-its own run: the shared-flow start otherwise answers with a run already going, which would have
-given one person's question another question's answer.
+Every limit is now a parameter with the old constant as its ceiling: rows per source, loop-backs
+to gather, claims per section, characters per claim, words per question. The built-in flow uses
+the ceilings, so nothing changed for it. A step whose parameters do not parse fails; the ceilings
+never stand in for them.
 
-The Orchestrator chat and the Overview start the flow through `workflow.shared.run`, like any
-other caller. The old ids still load the runs recorded under them. A `workflow.start` under an
-old id starts `status.report` and records the id on the start event (`started_as`); a plain
-start of `status.report` is refused.
+The definition format gained the deliverable step, whether a start needs the project's folder,
+and the trigger rule `each_start_runs`. Without that rule a shared flow answers a start with the
+run already going, which would give one person's question another question's answer.
 
-Review changes: the steps now find each other by action, not by step id, so a definition may
-name its steps freely; the load refuses a deliverable that is not a step and status steps out
-of order. `max_gather_loops` counts loop-backs (0 gathers once; the shipped 2 is the old three
-gathers). Events carry the flow and the version the run pinned through the shared `FlowStamp`;
-a run from before the flow carries no version rather than a null one. The engine API is 2 and
-the flow needs it: an engine-1 build refuses the flow by name (tested through
-`load_for_engine`). #947 had a bug where a start used the shipped graph instead of the loaded
-one; starts now take the loaded definition.
+Steps find each other by what they do, not by step id, and each primitive lists the ones it reads,
+so the loader refuses a wrong order. Events carry the flow and the version the run pinned; a run
+of the built-in flow leaves the version out.
 
-Second review: the alias moved into the engine's one start function, so a Tamma turn's start,
-a start refused while requirements are open and a retried command behave as they did under
-the old id. `started_as` comes only from that start path, never from a caller's input. The
-answer event carries the flow and version too. A step naming no primitive is refused, rather
-than falling through to the last primitive.
+A link in an answer is never cut by the flow's line length, and stale sources past the section
+limit are counted: before, they were dropped without a word.
 
 ## What we learned
 A rule that suits one shared flow (one run per project at a time) can be wrong for the next.
 Make it a trigger rule the definition sets, not engine behaviour.
 
-When a flow is renamed, its old ids have three jobs: old runs must still load, new starts under
-them must reach the new flow, and anything that filters by id (here, "never read your own runs")
-must include them all, in every query, built from one list.
+Moving a live path to something another system must provide is two changes: the new way first,
+unused, then the switch once the other system delivers.
 
-Finding a step by its id ties the code to one definition's names; finding it by its action lets
-the definition own its names, and the load can check the order instead.
+When a limit becomes a parameter, look at everything it cut: one length for claims and their
+links was harmless until a flow could make it short.
 
 ## Open
+- The switch: callers, the old ids' starts, and a coded error for a skipped start. It waits for
+  the definitions to reach the app.
 - Lite and Full call it by id (TAM-128).
 - Whether the status steps keep level 0 for every source is #968.
 - The SaaS port, through the supervisor.

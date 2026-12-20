@@ -1,0 +1,32 @@
+{
+  "id": "sample.status.ask",
+  "version": "3.1.4",
+  "requires": { "engine": ">=2" },
+  "title": "Sample: answer a question",
+  "description": "A made-up flow over the status steps, for tests only.",
+  "deliverable": "reply",
+  "needs_project_folder": false,
+  "triggers": { "person-request": { "each_start_runs": true } },
+  "stages": [
+    { "kind": "action", "stage_id": "ask", "action": "status.classify", "params": {} },
+    {
+      "kind": "action",
+      "stage_id": "read",
+      "action": "status.gather",
+      "params": { "task_rows": 31, "run_rows": 32, "event_rows": 33, "note_rows": 34, "link_rows": 35 }
+    },
+    { "kind": "action", "stage_id": "weigh", "action": "status.reconcile", "params": {} },
+    {
+      "kind": "action",
+      "stage_id": "reply",
+      "action": "status.answer",
+      "params": {
+        "max_gather_loops": 1,
+        "max_claims_per_section": 2,
+        "max_claim_chars": 90,
+        "max_question_words": 6
+      }
+    },
+    { "kind": "action", "stage_id": "tidy", "action": "status.fix_stale", "params": {} }
+  ]
+}

@@ -2819,7 +2819,7 @@ pub struct EffectRequest {
     pub merge_allowed: bool,
 }
 
-/// One small edit to a stale pull request, made by `status.report`'s fix-stale step after the
+/// One small edit to a stale pull request, made by `status-answer`'s fix-stale step after the
 /// edit's action gate allowed it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

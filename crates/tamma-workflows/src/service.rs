@@ -355,6 +355,9 @@ pub struct WorkflowState {
     /// Held while a shared flow's start checks for a run and starts one: two triggers at once
     /// start one run.
     pub(crate) shared_flow_starts: Mutex<()>,
+    /// The shared flow definitions the host provided ([`Self::set_shared_flows`]): none until
+    /// it does, and the app ships none of its own.
+    pub(crate) shared_flows: Mutex<Arc<crate::shared_flows::Loaded>>,
     /// The shared flows (id, version) already reported off by this process: said once each.
     pub(crate) shared_flows_reported_off:
         Mutex<std::collections::BTreeSet<(String, Option<String>)>>,
@@ -470,6 +473,7 @@ impl Workflows {
             project_repos: Mutex::new(None),
             repo_registry: Mutex::new(None),
             shared_flow_starts: Mutex::new(()),
+            shared_flows: Mutex::default(),
             shared_flows_reported_off: Mutex::default(),
             project_host: Mutex::new(None),
             kicker: Mutex::new(None),
@@ -1419,74 +1423,6 @@ mod tests {
         wf.start_unless_requirements_open(start("orc:proj"), "local:test", "orc:proj")
             .unwrap();
         assert_eq!(rows(&wf).0, before.0 + 2);
-    }
-
-    /// A Tamma turn's start under the status flow's earlier ids starts `status.report` on the
-    /// turn's own start path: refused while the thread has an open requirements run, as any
-    /// turn's start is, and started otherwise, recording the id it came under.
-    #[test]
-    fn a_turns_start_under_an_old_status_id_keeps_the_turns_start_path() {
-        let (_dir, wf) = open_test_workflows();
-        let start = |id: &str| {
-            serde_json::json!({"definition_id": id, "project_id": "proj",
-                "input": {"question": "Is the login fix done?"}})
-        };
-        let count = |wf: &Workflows| -> i64 {
-            wf.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM workflows", [], |r| r.get(0))?))
-                .unwrap()
-        };
-        insert_requirements_run(&wf, "req-open", None, "active", "step", "step", None);
-        for alias in crate::status_answer::LEGACY_IDS {
-            let before = count(&wf);
-            let e = wf
-                .start_unless_requirements_open(start(alias), "local:test", "orc:proj")
-                .unwrap_err();
-            assert_eq!(
-                e.stable_code(),
-                Some(crate::requirements::driver::REQUIREMENTS_OPEN_CODE),
-                "{alias}"
-            );
-            assert_eq!(count(&wf), before, "{alias}: nothing written");
-            for run in [
-                wf.start_unless_requirements_open(start(alias), "local:test", "orc:other")
-                    .unwrap(),
-                wf.start_with_approved_lint(start(alias), "local:test")
-                    .unwrap(),
-            ] {
-                assert_eq!(
-                    run["definition_id"],
-                    crate::status_answer::DEFINITION_ID,
-                    "{run}"
-                );
-                assert_eq!(run["status"], "completed", "{run}");
-                assert_eq!(run["replayed"], false, "{run}");
-                let started: String = wf
-                    .read(|c| {
-                        Ok(c.query_row(
-                            "SELECT payload FROM outbox WHERE event_type = 'WORKFLOW.RUN.STARTED'
-                               AND json_extract(payload, '$.workflow_id') = ?1",
-                            [run["workflow_id"].as_str().unwrap()],
-                            |r| r.get(0),
-                        )?)
-                    })
-                    .unwrap();
-                let started: Value = serde_json::from_str(&started).unwrap();
-                assert_eq!(started["started_as"], alias, "{started}");
-            }
-        }
-    }
-
-    /// A retried command under an old status id answers with its first run, as before.
-    #[test]
-    fn a_retried_start_under_an_old_status_id_answers_with_its_first_run() {
-        let (_dir, wf) = open_test_workflows();
-        let start = serde_json::json!({"definition_id": "status-answer", "project_id": "proj",
-            "command_id": "cmd-1", "input": {"question": "Is it done?"}});
-        let first = wf.workflow_start(start.clone(), "local:test").unwrap();
-        let again = wf.workflow_start(start, "local:test").unwrap();
-        assert_eq!(first["replayed"], false);
-        assert_eq!(again["replayed"], true, "{again}");
-        assert_eq!(first["workflow_id"], again["workflow_id"]);
     }
 
     #[test]

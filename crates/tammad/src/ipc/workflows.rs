@@ -12,7 +12,7 @@
 //! | `document.register` / `validate` / `get` / `list` / `lineage` | D4-1 registry, validators, lineage |
 //! | `workflow.start` / `status` / `list` / `resume` / `cancel` / `bookmarks` | D4-2/D4-3 lifecycle engine and ADL catalog |
 //! | `workflow.shared.run` | Start a shared local flow (such as `project.repos.discover`) on a trigger the flow declares |
-//! | `workflow.status_answer` | D15-26 Overview status: runs `status.report` for a broad question and returns its sourced claims (never posts to the chat) |
+//! | `workflow.status_answer` | D15-26 Overview status: runs `status-answer` for a broad question and returns its sourced claims (never posts to the chat) |
 //! | `workflow.timing` | Where a run's time went, from the event store (served by `run_timing.rs`, not here) |
 //! | `orc.chat` / `steer_mirror` / `tools` / `status` | D4-4 resident orchestrator |
 //! | `orc.agent.request` / `orc.agent.reply` | Agent channel: sub-agent help requests to their project's Tamma, bound to the caller's live turn |

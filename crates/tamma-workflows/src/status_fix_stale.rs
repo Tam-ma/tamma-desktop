@@ -283,7 +283,7 @@ fn base_payload(
     let mut p = Map::new();
     p.insert("projectId".into(), json!(wf.project_id));
     p.insert("workflowId".into(), json!(wf.workflow_id));
-    // The flow and the full version the run pinned (`status.report` is a shared local flow).
+    // The flow, and the full version a shared flow's run pinned.
     stamp.add_to(&mut p);
     p.insert("entityKey".into(), json!(item.entity_key));
     p.insert("staleSourceId".into(), json!(item.stale_source_id));
@@ -753,11 +753,9 @@ mod tests {
     fn run(f: &Fx, sources: Vec<Value>) -> (String, String) {
         let started = f
             .wfs
-            .shared_flow_run(
+            .workflow_start(
                 json!({
-                    "flow_id": DEFINITION_ID,
-                    "trigger": "person-request",
-                    "wait": false,
+                    "definition_id": DEFINITION_ID,
                     "project_id": "proj-1",
                     "issue_id": format!("status-{}", uuid::Uuid::new_v4()),
                     "input": {"question": "Is D15-26 done?", "external_sources": sources},
@@ -774,17 +772,13 @@ mod tests {
         f.wfs.read(|c| load_workflow(c, id)).unwrap()
     }
 
-    /// The step's direct call, with the flow and version this run pinned.
+    /// The step's direct call, as the built-in flow makes it.
     fn fix_stale(f: &Fx, wf: &WorkflowRow) -> Result<Step> {
-        let stamp = crate::shared_flows::FlowStamp {
-            flow_id: wf.definition_id.clone(),
-            flow_version: wf.params["input"]["flow_version"]
-                .as_str()
-                .map(str::to_owned),
-            workflow_id: wf.workflow_id.clone(),
-            trigger: wf.params["input"]["trigger"].as_str().map(str::to_owned),
-        };
-        f.wfs.status_fix_stale(wf, "fix-stale", &stamp)
+        f.wfs.run_status_answer(
+            wf,
+            "fix-stale",
+            crate::repo_hygiene::LocalOp::StatusFixStale,
+        )
     }
 
     /// `STATUS.STALE.*` payloads of this run, oldest first.
@@ -842,9 +836,9 @@ mod tests {
         assert_eq!(updated[0]["actionId"], "forge.pr.edit");
         assert_eq!(updated[0]["decision"], "auto");
         assert_eq!(updated[0]["decidedBy"], "tamma");
-        // The run pinned the shipped version, and the event carries it in full.
+        // The built-in flow pins no version: the field is left out, never null.
         assert_eq!(updated[0]["flowId"], DEFINITION_ID);
-        assert_eq!(updated[0]["flowVersion"], "1.0.0");
+        assert!(updated[0].get("flowVersion").is_none());
         assert_eq!(updated[0]["level"], 60);
         assert_eq!(updated[0]["changed"], true);
         assert!(events(&f, &id, STALE_FLAGGED_EVENT).is_empty());
