@@ -2764,7 +2764,7 @@ async fn the_overview_status_comes_from_a_status_answer_run_and_never_touches_th
         json!({"workflow_id": out["workflow_id"]}),
     )
     .await;
-    assert_eq!(run["definition_id"], "status-answer", "{run}");
+    assert_eq!(run["definition_id"], "status.report", "{run}");
     let types = store_types(&mut c).await;
     assert!(
         types.iter().any(|t| t == "STATUS.ANSWER.COMPLETED"),
@@ -2799,7 +2799,7 @@ async fn an_overview_status_check_that_stops_part_way_names_its_run() {
     assert!(!id.is_empty(), "the error names no run");
     assert!(data["status"].is_string(), "the error names no run state");
     let run = call(&mut c, "workflow.status", json!({"workflow_id": id})).await;
-    assert_eq!(run["definition_id"], "status-answer");
+    assert_eq!(run["definition_id"], "status.report");
     let types = store_types(&mut c).await;
     assert!(
         !types.iter().any(|t| t == "ORC.MESSAGE.APPENDED"),

@@ -32,6 +32,7 @@ use serde_json::{json, Value};
 use crate::engine::{StageDef, Step, WorkflowDefinition, WorkflowRow};
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
+use crate::repo_hygiene::LocalOp;
 use crate::Workflows;
 
 /// The repository discovery flow.
@@ -44,10 +45,16 @@ pub const FOUND_EVENT: &str = "PROJECT.REPOS.FOUND";
 pub const DISABLED_EVENT: &str = "WORKFLOW.SHARED_FLOW.DISABLED";
 
 /// Every shared flow the app ships, as `(id, definition)`.
-const SHIPPED: &[(&str, &str)] = &[(
-    REPOS_DISCOVER,
-    include_str!("../flows/project.repos.discover.json"),
-)];
+const SHIPPED: &[(&str, &str)] = &[
+    (
+        REPOS_DISCOVER,
+        include_str!("../flows/project.repos.discover.json"),
+    ),
+    (
+        crate::status_answer::DEFINITION_ID,
+        include_str!("../flows/status.report.json"),
+    ),
+];
 
 /// What may start a shared flow, and the rule for each trigger.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +68,10 @@ pub struct TriggerRule {
     /// failed or was limited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcomes: Option<Vec<String>>,
+    /// Every start is a run of its own (a status question is answered for itself): never
+    /// answered with a run already going, never skipped as recent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub each_start_runs: bool,
 }
 
 /// One shipped shared flow.
@@ -71,6 +82,9 @@ pub struct SharedFlow {
     pub version: u32,
     pub title: String,
     pub description: String,
+    /// The step whose output is the run's deliverable, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliverable: Option<String>,
     pub triggers: BTreeMap<String, TriggerRule>,
     pub stages: Vec<StageDef>,
 }
@@ -83,7 +97,7 @@ impl SharedFlow {
             title: self.title.clone(),
             description: self.description.clone(),
             stages: self.stages.clone(),
-            deliverable_stage: None,
+            deliverable_stage: self.deliverable.clone(),
         }
     }
 }
@@ -119,6 +133,38 @@ pub const PRIMITIVES: &[Primitive] = &[
         action_key: "platform-task:project.repos.find",
         mutating: false,
         title: "Report the project's repositories",
+    },
+    // `status.report`: #894's status-answer steps, each a read (`fs.read`, level 0) as before.
+    // `fix_stale` asks for each edit through that edit's own matrix action.
+    Primitive {
+        id: "status.classify",
+        action_key: "fs.read",
+        mutating: false,
+        title: "Classify the status question",
+    },
+    Primitive {
+        id: "status.gather",
+        action_key: "fs.read",
+        mutating: false,
+        title: "Gather the live sources",
+    },
+    Primitive {
+        id: "status.reconcile",
+        action_key: "fs.read",
+        mutating: false,
+        title: "Reconcile the sources",
+    },
+    Primitive {
+        id: "status.answer",
+        action_key: "fs.read",
+        mutating: false,
+        title: "Answer from the sources",
+    },
+    Primitive {
+        id: "status.fix_stale",
+        action_key: "fs.read",
+        mutating: false,
+        title: "Fix or flag the stale sources",
     },
 ];
 
@@ -210,6 +256,15 @@ fn check_params(action: &str, params: &Value) -> Result<()> {
         "repos.find" => params_of::<tamma_git::repos::FindParams>(action, params).map(drop),
         "repos.record" => params_of::<RecordParams>(action, params).map(drop),
         "repos.report" => params_of::<ReportParams>(action, params).map(drop),
+        "status.gather" => {
+            params_of::<crate::status_answer::GatherParams>(action, params).map(drop)
+        }
+        "status.answer" => {
+            params_of::<crate::status_answer::AnswerParams>(action, params).map(drop)
+        }
+        "status.classify" | "status.reconcile" | "status.fix_stale" => {
+            params_of::<crate::status_answer::NoParams>(action, params).map(drop)
+        }
         other => Err(WorkflowError::invalid(format!(
             "no primitive action named {other}"
         ))),
@@ -235,6 +290,7 @@ pub fn shared_flow(id: &str) -> Option<&'static SharedFlow> {
 /// starts one.
 pub fn is_shared_flow(id: &str) -> bool {
     SHIPPED.iter().any(|(shipped, _)| *shipped == id)
+        || crate::status_answer::LEGACY_IDS.contains(&id)
 }
 
 /// The shared flows as workflow definitions, for the catalog.
@@ -406,6 +462,12 @@ impl Workflows {
         match action {
             "repos.find" => self.repos_find(wf, params_of(action, params)?),
             "repos.record" => self.repos_record(wf, &params_of::<RecordParams>(action, params)?),
+            "status.classify" => self.run_status_answer(wf, stage_id, LocalOp::StatusClassify),
+            "status.gather" => self.run_status_answer(wf, stage_id, LocalOp::StatusGather),
+            "status.reconcile" => self.run_status_answer(wf, stage_id, LocalOp::StatusReconcile),
+            "status.answer" => self.run_status_answer(wf, stage_id, LocalOp::StatusAnswer),
+            "status.fix_stale" => self.run_status_answer(wf, stage_id, LocalOp::StatusFixStale),
+            // `check_params` above knows every primitive: what is left is `repos.report`.
             _ => self.repos_report(wf, stage_id),
         }
     }
@@ -647,14 +709,28 @@ impl Workflows {
                 "outputs": run["outputs"],
             }))
         };
+        // What the caller asks the flow (a status question); the trigger is always the one
+        // checked above.
+        let mut input = match &raw["input"] {
+            Value::Object(fields) if rule.each_start_runs => fields.clone(),
+            _ => serde_json::Map::new(),
+        };
+        input.insert("trigger".into(), json!(trigger));
         let workflow_id = {
             let _one_start = crate::service::lock(&self.shared_flow_starts);
-            if let Some((id, ..)) = latest(true)? {
+            let going = if rule.each_start_runs {
+                None
+            } else {
+                latest(true)?
+            };
+            if let Some((id, ..)) = going {
                 id
             } else {
-                if let (Some(within), Some((id, status, at, outputs))) =
-                    (rule.skip_if_completed_within_secs, latest(false)?)
-                {
+                if let (false, Some(within), Some((id, status, at, outputs))) = (
+                    rule.each_start_runs,
+                    rule.skip_if_completed_within_secs,
+                    latest(false)?,
+                ) {
                     if status == "completed"
                         && counts_as_recent(flow, rule, &outputs)
                         && self.secs_since(&at) < within
@@ -675,7 +751,7 @@ impl Workflows {
                         "definition_id": flow.id,
                         "project_id": project_id,
                         "repo_path": folder.to_string_lossy(),
-                        "input": {"trigger": trigger},
+                        "input": input,
                         // Driven below, outside the lock, so a trigger arriving meanwhile sees it.
                         "wait": false,
                     }),

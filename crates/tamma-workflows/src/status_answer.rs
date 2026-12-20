@@ -71,7 +71,11 @@ fn desktop_link(workflow_id: Option<&str>, cursor: Option<i64>) -> String {
     }
 }
 
-pub const DEFINITION_ID: &str = "status-answer";
+/// The shared local flow (`flows/status.report.json`) Local, Lite and Full all call.
+pub const DEFINITION_ID: &str = "status.report";
+/// The ids this flow had before it became a shared flow: runs recorded under them still load,
+/// and a start that names one is refused like any other shared flow's.
+pub const LEGACY_IDS: [&str; 2] = ["status-answer", DEFINITION_ALIAS];
 pub const DEFINITION_ALIAS: &str = "adl.status-answer";
 pub const STALE_FLAGGED_EVENT: &str = "STATUS.STALE.FLAGGED";
 pub const STALE_UPDATED_EVENT: &str = "STATUS.STALE.UPDATED";
@@ -269,25 +273,67 @@ pub struct ComputedClaimCheck {
 }
 
 /// Workflow definition for `status-answer` (5 stages, zero `agent.ask.person` steps).
-pub fn definition() -> WorkflowDefinition {
-    let step = |id: &str, op| StageDef::Local {
-        stage_id: id.into(),
-        op,
+/// The flow's definition, from its shipped file (`None` when the file did not load).
+pub fn definition() -> Option<WorkflowDefinition> {
+    crate::shared_flows::shared_flow(DEFINITION_ID).map(crate::shared_flows::SharedFlow::definition)
+}
+
+/// `status.gather`'s parameters: rows read per source, newest first. The constants are the
+/// ceilings; a flow may read fewer, never more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatherParams {
+    pub task_rows: usize,
+    pub run_rows: usize,
+    pub event_rows: usize,
+    pub note_rows: usize,
+    pub link_rows: usize,
+}
+
+impl GatherParams {
+    /// The ceilings, which a run recorded before the shared flow (no parameters) reads with.
+    pub const CEILINGS: GatherParams = GatherParams {
+        task_rows: TASK_ROWS,
+        run_rows: RUN_ROWS,
+        event_rows: EVENT_ROWS,
+        note_rows: NOTE_ROWS,
+        link_rows: LINK_ROWS,
     };
-    WorkflowDefinition {
-        id: DEFINITION_ID.into(),
-        version: 1,
-        title: "Answer status from live sources".into(),
-        description: "Classify → gather live sources (read-only) → reconcile (live wins over stale docs; newest event wins) → answer with computed claim-source check → flag stale docs/PR bodies.".into(),
-        stages: vec![
-            step("classify", LocalOp::StatusClassify),
-            step("gather", LocalOp::StatusGather),
-            step("reconcile", LocalOp::StatusReconcile),
-            step("answer", LocalOp::StatusAnswer),
-            step("fix-stale", LocalOp::StatusFixStale),
-        ],
-        deliverable_stage: Some("answer".into()),
+
+    pub fn clamped(&self) -> Self {
+        let c = Self::CEILINGS;
+        Self {
+            task_rows: self.task_rows.clamp(1, c.task_rows),
+            run_rows: self.run_rows.clamp(1, c.run_rows),
+            event_rows: self.event_rows.clamp(1, c.event_rows),
+            note_rows: self.note_rows.clamp(1, c.note_rows),
+            link_rows: self.link_rows.clamp(1, c.link_rows),
+        }
     }
+}
+
+/// `status.answer`'s parameters: how many times the answer may send the run back to gather
+/// when a claim has no source (ceiling [`MAX_GATHER_LOOPS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerParams {
+    pub max_gather_loops: u32,
+}
+
+/// Steps that take no parameters (`status.classify`, `status.reconcile`, `status.fix_stale`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoParams {}
+
+/// The parameters the run's step `action` was given, or `None` (a run recorded before the
+/// shared flow, whose steps have none).
+fn step_params<T: serde::de::DeserializeOwned>(wf: &WorkflowRow, action: &str) -> Option<T> {
+    wf.graph.iter().find_map(|s| match s {
+        StageDef::Action {
+            action: a, params, ..
+        } if a == action => serde_json::from_value(params.clone()).ok(),
+        _ => None,
+    })
 }
 
 /// Longest message (in words) still read as a status question: a long message is a request
@@ -1778,6 +1824,7 @@ struct GatherCtx<'a> {
     run_id: &'a str,
     project_id: &'a str,
     tokens: &'a [String],
+    rows: GatherParams,
 }
 
 /// What one source read gave: its records, and a note when the read hit its row limit.
@@ -1803,7 +1850,7 @@ fn gather_tasks(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceR
          ORDER BY CASE WHEN LOWER(TRIM(state)) = 'pending' THEN 0 ELSE 1 END, updated_at DESC LIMIT ?2",
     )?;
     let rows = stmt
-        .query_map(params![ctx.project_id, TASK_ROWS as i64], |r| {
+        .query_map(params![ctx.project_id, ctx.rows.task_rows as i64], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -1818,7 +1865,7 @@ fn gather_tasks(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceR
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let truncated = truncation_note(rows.len(), TASK_ROWS, "cards and decisions");
+    let truncated = truncation_note(rows.len(), ctx.rows.task_rows, "cards and decisions");
     let mut out = Vec::new();
     for (
         task_id,
@@ -1951,12 +1998,18 @@ fn gather_runs(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRe
     };
     let mut stmt = c.prepare(
         "SELECT workflow_id, definition_id, issue_id, status, stage_index, escalation, updated_at
-         FROM workflows WHERE project_id = ?1 AND workflow_id != ?2 AND definition_id != ?3
+         FROM workflows WHERE project_id = ?1 AND workflow_id != ?2
+           AND definition_id NOT IN (?3, 'status-answer', 'adl.status-answer')
          ORDER BY updated_at DESC, workflow_id DESC LIMIT ?4",
     )?;
     let rows = stmt
         .query_map(
-            params![ctx.project_id, ctx.run_id, DEFINITION_ID, RUN_ROWS as i64],
+            params![
+                ctx.project_id,
+                ctx.run_id,
+                DEFINITION_ID,
+                ctx.rows.run_rows as i64
+            ],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -1970,7 +2023,7 @@ fn gather_runs(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRe
             },
         )?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let truncated = truncation_note(rows.len(), RUN_ROWS, "runs");
+    let truncated = truncation_note(rows.len(), ctx.rows.run_rows, "runs");
     let (superseded, notes) = replaced_runs(c, ctx)?;
     let replaced: BTreeSet<&str> = superseded.iter().map(String::as_str).collect();
     let mut out = Vec::new();
@@ -2045,12 +2098,13 @@ fn gather_events(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<Source
            AND o.event_type NOT LIKE 'STATUS.%'
            AND COALESCE(json_extract(o.payload, '$.workflowId'),
                         json_extract(o.payload, '$.workflow_id'), '') NOT IN
-               (SELECT workflow_id FROM workflows WHERE project_id = ?1 AND definition_id = ?2)
+               (SELECT workflow_id FROM workflows WHERE project_id = ?1
+                 AND definition_id IN (?2, 'status-answer', 'adl.status-answer'))
          ORDER BY o.id DESC LIMIT ?3",
     )?;
     let rows = stmt
         .query_map(
-            params![ctx.project_id, DEFINITION_ID, EVENT_ROWS as i64],
+            params![ctx.project_id, DEFINITION_ID, ctx.rows.event_rows as i64],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -2061,7 +2115,7 @@ fn gather_events(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<Source
             },
         )?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let truncated = truncation_note(rows.len(), EVENT_ROWS, "events");
+    let truncated = truncation_note(rows.len(), ctx.rows.event_rows, "events");
     let mut out = Vec::new();
     for (id, event_type, payload_str, created_at) in rows {
         let payload: Value = serde_json::from_str(&payload_str).unwrap_or(Value::Null);
@@ -2148,7 +2202,7 @@ fn gather_thread_notes(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<
          ORDER BY seq DESC LIMIT ?2",
     )?;
     let rows = stmt
-        .query_map(params![ctx.project_id, NOTE_ROWS as i64], |r| {
+        .query_map(params![ctx.project_id, ctx.rows.note_rows as i64], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -2159,7 +2213,7 @@ fn gather_thread_notes(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let truncated = truncation_note(rows.len(), NOTE_ROWS, "thread notes");
+    let truncated = truncation_note(rows.len(), ctx.rows.note_rows, "thread notes");
     let mut out = Vec::new();
     for (seq, msg_id, channel, kind, body_str, created_at) in rows {
         if !matches_subject(ctx.tokens, &body_str) {
@@ -2205,7 +2259,7 @@ fn gather_issue_links(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<S
          FROM issue_links WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT ?2",
     )?;
     let rows = stmt
-        .query_map(params![ctx.project_id, LINK_ROWS as i64], |r| {
+        .query_map(params![ctx.project_id, ctx.rows.link_rows as i64], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, Option<String>>(1)?,
@@ -2217,7 +2271,7 @@ fn gather_issue_links(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<S
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let truncated = truncation_note(rows.len(), LINK_ROWS, "linked issues");
+    let truncated = truncation_note(rows.len(), ctx.rows.link_rows, "linked issues");
     let mut out = Vec::new();
     for (thread_id, issue_ref, _blocked_by_proj, blocked_by_ref, pr, state, updated_at) in rows {
         let label = issue_ref.clone().unwrap_or_else(|| thread_id.clone());
@@ -2327,6 +2381,8 @@ impl Workflows {
             run_id: &run_id,
             project_id: &wf.project_id,
             tokens: &classification.subject_tokens,
+            rows: step_params::<GatherParams>(wf, "status.gather")
+                .map_or(GatherParams::CEILINGS, |p| p.clamped()),
         };
 
         let mut gathered: Vec<GatheredSource> = Vec::new();
@@ -2520,7 +2576,11 @@ impl Workflows {
 
         // Deterministic computed done check (NOT model-judged).
         let check = verify_claims_backed_by_gather(&wf.workflow_id, &reconciled.claims, &gathered);
-        if !check.ok && loop_num < MAX_GATHER_LOOPS {
+        let max_loops = step_params::<AnswerParams>(wf, "status.answer")
+            .map_or(MAX_GATHER_LOOPS, |p| {
+                p.max_gather_loops.min(MAX_GATHER_LOOPS)
+            });
+        if !check.ok && loop_num < max_loops {
             // Loop back to stage 1 (`gather`) to re-read live sources.
             let gather_index = wf
                 .graph
@@ -2612,12 +2672,12 @@ impl Workflows {
         // Starting drives the run to its end. Its issue id is ours, so a run that started but
         // failed on the way is still found and reported as unfinished (with its id).
         let issue_id = format!("status-overview-{}", uuid::Uuid::now_v7());
-        let started = self.workflow_start(
+        let started = self.start_shared_flow(
             json!({
                 "definition_id": DEFINITION_ID,
                 "project_id": project_id,
                 "issue_id": issue_id,
-                "input": { "question": OVERVIEW_QUESTION },
+                "input": { "question": OVERVIEW_QUESTION, "trigger": "overview-request" },
             }),
             principal,
         );
@@ -2690,13 +2750,14 @@ impl Workflows {
         command_id: Option<&str>,
         normalized: &Value,
     ) -> Result<Value> {
-        let started = self.workflow_start(
+        let started = self.start_shared_flow(
             json!({
                 "definition_id": DEFINITION_ID,
                 "project_id": project,
                 "issue_id": format!("status-{message_id}"),
                 "input": {
                     "question": question,
+                    "trigger": "chat-request",
                 },
             }),
             principal,
@@ -3028,7 +3089,7 @@ mod tests {
         .unwrap();
 
         let started = wfs
-            .workflow_start(
+            .start_shared_flow(
                 json!({
                     "definition_id": DEFINITION_ID,
                     "project_id": "proj-1",
@@ -3381,6 +3442,7 @@ mod tests {
             run_id: "wf-now",
             project_id: "p1",
             tokens: &[],
+            rows: GatherParams::CEILINGS,
         };
         let read = gather_events(&c, &ctx).unwrap();
         assert_eq!(read.sources.len(), 1, "{:?}", read.sources);
@@ -3407,6 +3469,7 @@ mod tests {
             run_id: "wf-now",
             project_id: "p1",
             tokens: &[],
+            rows: GatherParams::CEILINGS,
         };
         let read = gather_tasks(&c, &ctx).unwrap();
         let old = read
@@ -3435,6 +3498,7 @@ mod tests {
             run_id: "wf-now",
             project_id: "p1",
             tokens: &[],
+            rows: GatherParams::CEILINGS,
         };
         let read = gather_runs(&c, &ctx).unwrap();
         let ids: Vec<_> = read.sources.iter().map(|s| s.source_id.as_str()).collect();
@@ -3681,6 +3745,7 @@ mod tests {
             run_id: "wf-now",
             project_id: "p1",
             tokens: &[],
+            rows: GatherParams::CEILINGS,
         };
         let read = gather_runs(&c, &ctx).unwrap();
         assert_eq!(read.superseded, vec!["wf-old".to_owned()]);
@@ -3824,6 +3889,7 @@ mod tests {
             run_id: "wf-now",
             project_id: "p1",
             tokens: &[],
+            rows: GatherParams::CEILINGS,
         }
     }
 

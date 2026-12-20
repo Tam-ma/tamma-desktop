@@ -277,6 +277,9 @@ fn base_payload(wf: &WorkflowRow, item: &StaleSourceFinding) -> Map<String, Valu
     let mut p = Map::new();
     p.insert("projectId".into(), json!(wf.project_id));
     p.insert("workflowId".into(), json!(wf.workflow_id));
+    // The flow and version the step ran in (`status.report` is a shared local flow).
+    p.insert("flow".into(), json!(wf.definition_id));
+    p.insert("flowVersion".into(), json!(wf.definition_version));
     p.insert("entityKey".into(), json!(item.entity_key));
     p.insert("staleSourceId".into(), json!(item.stale_source_id));
     p.insert("staleLink".into(), json!(item.stale_link));
@@ -741,7 +744,7 @@ mod tests {
     fn run(f: &Fx, sources: Vec<Value>) -> (String, String) {
         let started = f
             .wfs
-            .workflow_start(
+            .start_shared_flow(
                 json!({
                     "definition_id": DEFINITION_ID,
                     "project_id": "proj-1",

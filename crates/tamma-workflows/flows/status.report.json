@@ -1,0 +1,35 @@
+{
+  "id": "status.report",
+  "version": 1,
+  "title": "Answer a status question from live sources",
+  "description": "Classify the question, gather live sources (read-only: cards, runs, events, thread notes, linked issues), reconcile them (live wins over stale docs and PR bodies; the newest event wins), answer with every claim checked against a source read in this run, and fix or flag the stale sources. Local, Lite and Full call this same flow.",
+  "deliverable": "answer",
+  "triggers": {
+    "chat-request": { "each_start_runs": true },
+    "overview-request": { "each_start_runs": true },
+    "person-request": { "each_start_runs": true }
+  },
+  "stages": [
+    { "kind": "action", "stage_id": "classify", "action": "status.classify", "params": {} },
+    {
+      "kind": "action",
+      "stage_id": "gather",
+      "action": "status.gather",
+      "params": {
+        "task_rows": 200,
+        "run_rows": 200,
+        "event_rows": 300,
+        "note_rows": 50,
+        "link_rows": 100
+      }
+    },
+    { "kind": "action", "stage_id": "reconcile", "action": "status.reconcile", "params": {} },
+    {
+      "kind": "action",
+      "stage_id": "answer",
+      "action": "status.answer",
+      "params": { "max_gather_loops": 3 }
+    },
+    { "kind": "action", "stage_id": "fix-stale", "action": "status.fix_stale", "params": {} }
+  ]
+}

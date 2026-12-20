@@ -720,7 +720,6 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
         },
         crate::repo_hygiene::definition(),
         crate::git_commit_push::definition(),
-        crate::status_answer::definition(),
     ]
     .into_iter()
     .chain(crate::shared_flows::definitions())
@@ -728,8 +727,9 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
 }
 
 pub fn definition(id: &str) -> Option<WorkflowDefinition> {
-    if id == crate::status_answer::DEFINITION_ALIAS {
-        return Some(crate::status_answer::definition());
+    // A run recorded under the status flow's earlier ids still loads its definition.
+    if crate::status_answer::LEGACY_IDS.contains(&id) {
+        return crate::status_answer::definition();
     }
     if let Some(playbook @ ("issue-to-pr" | "bugfix-fast" | "parallel-feature")) =
         id.strip_prefix("tamma-ai.")
