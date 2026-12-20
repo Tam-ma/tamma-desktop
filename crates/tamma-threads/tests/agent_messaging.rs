@@ -876,12 +876,16 @@ fn another_repositorys_no_stops_a_cross_project_message_even_when_the_computer_s
     );
     set_cross_project(&h, Some(&api), true);
     ok(&h.t, "thread.send", message(&target, &token));
-    // A file that cannot be read may hold a no.
+    // A file that cannot be read may hold a no to any message, so even the first check refuses.
     let file = api.join(".tamma/local.toml");
     std::fs::write(&file, "not toml [").unwrap();
     assert_eq!(
         refusal(&h, &target, &token),
-        off("the repository api has a .tamma/local.toml that cannot be read")
+        (
+            "AGENT_MESSAGING_DISABLED".to_owned(),
+            "agent messaging is disabled: the repository api has a .tamma/local.toml that cannot be read"
+                .to_owned()
+        )
     );
     std::fs::remove_file(&file).unwrap();
     ok(&h.t, "thread.send", message(&target, &token));
