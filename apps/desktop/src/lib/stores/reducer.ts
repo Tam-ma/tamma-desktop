@@ -325,7 +325,8 @@ export type RepoDiscoveryState = { workflowId: string; status: string; failed: b
 
 /**
  * Why a search cannot run: the store has no such flow ("unavailable"), no flows were downloaded
- * yet ("not_fetched"), its version still comes ("downloading"), or it did not load ("disabled"). About the computer, so it holds for every project.
+ * yet ("not_fetched"), its version is still downloading ("downloading"), or it did not load
+ * ("disabled"). About the computer, so it holds for every project.
  */
 export type RepoSearchOff = "" | "unavailable" | "not_fetched" | "downloading" | "disabled";
 
