@@ -264,6 +264,11 @@ pub struct Primitive {
     /// The primitives whose output this one reads: each must run in an earlier step, or the
     /// definition is refused when it loads.
     pub after: &'static [&'static str],
+    /// Runs at most once a flow: the steps after it find it by what it does.
+    pub once_per_flow: bool,
+    /// A flow that calls it answers one start (a question): every trigger must say
+    /// `each_start_runs`.
+    pub needs_own_run: bool,
 }
 
 /// Every primitive a shared flow can call.
@@ -285,6 +290,8 @@ const FIND: Primitive = Primitive {
     title: "Look for the project's repositories",
     outcomes: &[outcome::FOUND, outcome::FAILED],
     after: &[],
+    once_per_flow: false,
+    needs_own_run: false,
 };
 
 const RECORD: Primitive = Primitive {
@@ -294,6 +301,8 @@ const RECORD: Primitive = Primitive {
     title: "Record the project's repositories?",
     outcomes: &[outcome::RECORDED, outcome::SKIPPED, outcome::FAILED],
     after: &[],
+    once_per_flow: false,
+    needs_own_run: false,
 };
 
 const REPORT: Primitive = Primitive {
@@ -308,6 +317,8 @@ const REPORT: Primitive = Primitive {
         outcome::FAILED,
     ],
     after: &[],
+    once_per_flow: false,
+    needs_own_run: false,
 };
 
 pub fn primitive(id: &str) -> Option<&'static Primitive> {
@@ -542,8 +553,8 @@ fn check(id: &str, text: &str, this_engine: u32) -> std::result::Result<SharedFl
         }
         let primitive =
             check_params(action, params).map_err(|e| format!("step {stage_id}: {e}"))?;
-        // The status steps find each other by what they do: each runs once a flow.
-        if primitive.id.starts_with("status.") && ran.contains(primitive.id) {
+        // Steps that find each other by what they do (the status steps) run once a flow.
+        if primitive.once_per_flow && ran.contains(primitive.id) {
             return Err(format!(
                 "step {stage_id} ({action}) runs a status step the flow already ran"
             ));
@@ -561,11 +572,14 @@ fn check(id: &str, text: &str, this_engine: u32) -> std::result::Result<SharedFl
     };
     // A flow that answers a question gives each start its own run, on every trigger: one
     // person's question is never answered with another's run.
-    if ran.contains("status.classify") {
+    if let Some(asks) = PRIMITIVES
+        .iter()
+        .find(|p| p.needs_own_run && ran.contains(p.id))
+    {
         if let Some((trigger, _)) = flow.triggers.iter().find(|(_, r)| !r.each_start_runs) {
             return Err(format!(
-                "trigger {trigger} must run on each start: the flow answers a question \
-                 (status.classify)"
+                "trigger {trigger} must run on each start: the flow answers a question ({})",
+                asks.id
             ));
         }
     }

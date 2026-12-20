@@ -324,6 +324,7 @@ const fn read_step(
     id: &'static str,
     title: &'static str,
     after: &'static [&'static str],
+    needs_own_run: bool,
 ) -> Primitive {
     Primitive {
         id,
@@ -332,29 +333,38 @@ const fn read_step(
         title,
         outcomes: &[],
         after,
+        // The status steps find each other by what they do.
+        once_per_flow: true,
+        needs_own_run,
     }
 }
 
-pub const CLASSIFY: Primitive = read_step("status.classify", "Classify the status question", &[]);
+// Classifying a question makes the flow answer one start.
+pub const CLASSIFY: Primitive =
+    read_step("status.classify", "Classify the status question", &[], true);
 pub const GATHER: Primitive = read_step(
     "status.gather",
     "Gather the live sources",
     &["status.classify"],
+    false,
 );
 pub const RECONCILE: Primitive = read_step(
     "status.reconcile",
     "Reconcile the sources",
     &["status.gather"],
+    false,
 );
 pub const ANSWER: Primitive = read_step(
     "status.answer",
     "Answer from the sources",
     &["status.gather", "status.reconcile"],
+    false,
 );
 pub const FIX_STALE: Primitive = read_step(
     "status.fix_stale",
     "Fix or flag the stale sources",
     &["status.answer"],
+    false,
 );
 
 /// `status.gather`'s parameters: rows read per source, newest first. The constants are the
