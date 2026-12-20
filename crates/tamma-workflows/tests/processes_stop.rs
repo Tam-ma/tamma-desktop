@@ -872,6 +872,47 @@ fn this_instances_records_of_a_live_run_are_kept_at_start_and_by_a_second_opener
     assert_eq!(report.last().unwrap()["keptLive"], 1, "{report:?}");
 }
 
+/// A start sweep that starts no run (here the project's folder is not there, so the start is
+/// skipped) leaves no mark: a later run-end stop of the project goes by the run alone, and a
+/// live run of another opener of the same file keeps its process.
+#[test]
+fn a_start_sweep_that_starts_no_run_leaves_no_mark_behind() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (h, _repo) = Harness::new().with_git();
+    let daemon = open(&h);
+    let os = Os::with(&[(4242, Seen::Alive(111)), (5353, Seen::Alive(222))]);
+    daemon.set_process_control(os.clone());
+    let no_folder = Arc::new(AtomicBool::new(true));
+    let root = h.base.join("shop");
+    let gone = no_folder.clone();
+    daemon.set_registered_project_folder(Arc::new(move |_| {
+        Ok((!gone.load(Ordering::SeqCst)).then(|| root.clone()))
+    }));
+    let second = open(&h);
+    second.set_process_control(os.clone());
+    let run = live_run(&second);
+    std::mem::forget(recording(second.run_recorder(&run), || {
+        started(ProcessKind::Preview, 4242, true)
+    }));
+    let kept = last_record_id(&h);
+
+    daemon.ask_person_for_tests("effect:project.repos.record");
+    daemon.recover().unwrap();
+    settle_stops(&h, &daemon);
+    assert_eq!(row_end(&h, kept), None, "the sweep's start was skipped");
+
+    no_folder.store(false, Ordering::SeqCst);
+    let left = left_behind(&h, &daemon, "proj", 5353);
+    daemon.drive("run-gone").unwrap_err();
+    settle_stops(&h, &daemon);
+    assert_eq!(row_end(&h, left).as_deref(), Some("stopped"));
+    assert_eq!(
+        row_end(&h, kept),
+        None,
+        "a live run of another opener keeps its process"
+    );
+}
+
 /// The first start has no definitions yet: nothing is stopped and that is said. When the host
 /// provides the stop flow, what ended runs left is stopped once, also what a run left between
 /// the start and then. Definitions without the stop flow do not use that up.
