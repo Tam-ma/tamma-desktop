@@ -125,7 +125,10 @@ const MB: u64 = 1024 * 1024;
 pub struct Ceilings {
     pub top_processes: usize,
     pub read_timeout_ms: u64,
-    /// The shortest read timeout (a floor: a flow cannot make every read time out).
+    /// The shortest read timeout (a floor: a flow cannot make every read time out). A read is
+    /// memory, the load, a statvfs per volume and, when asked, a process scan: on a busy
+    /// computer, exactly when it matters, that takes hundreds of milliseconds, so a read gets a
+    /// second at least.
     pub min_read_timeout_ms: u64,
     /// The highest load per CPU a flow may allow.
     pub max_load_per_cpu: f64,
@@ -135,7 +138,8 @@ pub struct Ceilings {
     pub max_cpu_percent: f64,
     /// The lowest measured CPU share a flow may set (or every step would wait).
     pub min_cpu_percent: f64,
-    /// The least free memory a flow may accept.
+    /// The least free memory a flow may accept. A floor too: under it no heavy step runs, even
+    /// after the flow's wait (it fails, as on a full disk).
     pub min_free_memory_mb: u64,
     /// The least free disk a flow may accept.
     pub min_free_disk_mb: u64,
@@ -158,7 +162,7 @@ pub struct Ceilings {
 pub const CEILINGS: Ceilings = Ceilings {
     top_processes: 50,
     read_timeout_ms: 10_000,
-    min_read_timeout_ms: 100,
+    min_read_timeout_ms: 1_000,
     max_load_per_cpu: 8.0,
     min_load_per_cpu: 0.1,
     max_cpu_percent: 100.0,
@@ -1693,10 +1697,16 @@ impl Workflows {
                 }
             });
             if now >= until {
-                if judged
-                    .over
-                    .iter()
-                    .any(|l| limits.on_timeout(*l) == OnTimeout::Fail)
+                // Under the code's memory floor no heavy step runs, whatever the flow says.
+                let under_the_floor = judged.over.contains(&Limit::Of(Measure::Memory))
+                    && reading.memory.is_ok_and(|m| {
+                        m.available_bytes < CEILINGS.min_free_memory_mb.saturating_mul(MB)
+                    });
+                if under_the_floor
+                    || judged
+                        .over
+                        .iter()
+                        .any(|l| limits.on_timeout(*l) == OnTimeout::Fail)
                 {
                     drop(state);
                     return leave("failed", &judged);
