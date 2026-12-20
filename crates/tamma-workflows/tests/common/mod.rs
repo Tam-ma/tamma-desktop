@@ -766,7 +766,7 @@ pub fn sample_check() -> Value {
                         "read_timeout_ms": 1_500, "cpu_window_ms": 60_000}},
             {"kind": "action", "stage_id": "judge", "action": "load.judge",
              "params": {
-                "max_load_per_cpu": 2.5, "min_free_memory_mb": 700, "min_free_disk_mb": 1_500,
+                "max_load_per_cpu": 2.5, "max_cpu_percent": 90, "min_free_memory_mb": 700, "min_free_disk_mb": 1_500,
                 "max_heavy_steps": 5,
                 "heavy": {"test_run": {"max": 4}, "build": {"max": 3},
                           "mutation_run": {"max": 2}, "browser": {"max": 3}},
@@ -796,6 +796,7 @@ impl tamma_workflows::machine::LoadSource for CalmMachine {
         const MB: u64 = 1024 * 1024;
         tamma_workflows::machine::LoadReading {
             cpus: 8,
+            cpu_share: Ok(10.0),
             load_1m: Ok(1.0),
             memory: Ok(tamma_workflows::machine::Memory {
                 total_bytes: 16_384 * MB,

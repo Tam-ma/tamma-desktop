@@ -127,6 +127,7 @@ fn roomy() -> VolumeFree {
 fn calm() -> LoadReading {
     LoadReading {
         cpus: 8,
+        cpu_share: Ok(10.0),
         load_1m: Ok(1.0),
         memory: Ok(Memory {
             total_bytes: 16_384 * MB,

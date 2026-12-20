@@ -131,6 +131,10 @@ pub struct Ceilings {
     pub max_load_per_cpu: f64,
     /// The lowest load per CPU a flow may set (above zero, or every step would wait).
     pub min_load_per_cpu: f64,
+    /// The highest measured CPU share, in percent, a flow may allow.
+    pub max_cpu_percent: f64,
+    /// The lowest measured CPU share a flow may set (or every step would wait).
+    pub min_cpu_percent: f64,
     /// The least free memory a flow may accept.
     pub min_free_memory_mb: u64,
     /// The least free disk a flow may accept.
@@ -157,6 +161,8 @@ pub const CEILINGS: Ceilings = Ceilings {
     min_read_timeout_ms: 100,
     max_load_per_cpu: 8.0,
     min_load_per_cpu: 0.1,
+    max_cpu_percent: 100.0,
+    min_cpu_percent: 10.0,
     min_free_memory_mb: 256,
     min_free_disk_mb: 1024,
     max_heavy_steps: 16,
@@ -438,6 +444,9 @@ pub struct TimeoutRules {
 #[serde(deny_unknown_fields)]
 pub struct JudgeParams {
     pub max_load_per_cpu: f64,
+    /// The busiest all CPUs may be, in percent, where CPU is judged by its measured share (no
+    /// load average: Windows).
+    pub max_cpu_percent: f64,
     pub min_free_memory_mb: u64,
     pub min_free_disk_mb: u64,
     pub max_heavy_steps: u32,
@@ -457,8 +466,15 @@ impl JudgeParams {
         } else {
             CEILINGS.max_load_per_cpu
         };
+        let cpu_percent = if self.max_cpu_percent.is_finite() {
+            self.max_cpu_percent
+                .clamp(CEILINGS.min_cpu_percent, CEILINGS.max_cpu_percent)
+        } else {
+            CEILINGS.max_cpu_percent
+        };
         Self {
             max_load_per_cpu: load,
+            max_cpu_percent: cpu_percent,
             min_free_memory_mb: self.min_free_memory_mb.max(CEILINGS.min_free_memory_mb),
             min_free_disk_mb: self.min_free_disk_mb.max(CEILINGS.min_free_disk_mb),
             max_heavy_steps: self.max_heavy_steps.clamp(1, CEILINGS.max_heavy_steps),
@@ -619,6 +635,9 @@ pub struct VolumeFree {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadReading {
     pub cpus: u32,
+    /// How busy all CPUs were, in percent, over the window since the last read: what CPU is
+    /// judged by where there is no load average (Windows).
+    pub cpu_share: Got<f64>,
     pub load_1m: Got<f64>,
     pub memory: Got<Memory>,
     pub volumes: Vec<(VolumeRole, Got<VolumeFree>)>,
@@ -631,6 +650,7 @@ impl LoadReading {
     pub fn unreadable(why: Unreadable, roles: &[VolumeRole]) -> Self {
         Self {
             cpus: cpus(),
+            cpu_share: Err(Unreadable::Failed),
             load_1m: Err(why),
             memory: Err(why),
             volumes: roles.iter().map(|r| (*r, Err(why))).collect(),
@@ -786,6 +806,7 @@ impl LoadSource for OsLoad {
         LoadReading {
             cpus: cpus(),
             // Windows has no load average (sysinfo gives zeros there).
+            cpu_share: Err(Unreadable::Failed),
             load_1m: if cfg!(windows) {
                 Err(Unreadable::NotOnThisOs)
             } else {
@@ -2042,6 +2063,7 @@ impl Workflows {
         Ok(done(json!({
             "outcome": outcome::READ,
             "cpus": reading.cpus,
+            "cpu_share": reading.cpu_share.ok().map(|c| (c * 10.0).round() / 10.0),
             "load_1m": reading.load_1m.ok(),
             "memory_total_mb": reading.memory.ok().map(|m| m.total_bytes / MB),
             "memory_available_mb": reading.memory.ok().map(|m| m.available_bytes / MB),
@@ -2069,6 +2091,7 @@ impl Workflows {
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(1),
+            cpu_share: read["cpu_share"].as_f64().ok_or(Unreadable::Failed),
             load_1m: read["load_1m"].as_f64().ok_or(Unreadable::Failed),
             memory: match (
                 mb(&read["memory_total_mb"]),
@@ -2246,6 +2269,7 @@ mod tests {
     fn limits() -> JudgeParams {
         JudgeParams {
             max_load_per_cpu: 1.5,
+            max_cpu_percent: 80.0,
             min_free_memory_mb: 1024,
             min_free_disk_mb: 5120,
             max_heavy_steps: 2,
@@ -2275,6 +2299,7 @@ mod tests {
     fn calm() -> LoadReading {
         LoadReading {
             cpus: 8,
+            cpu_share: Ok(10.0),
             load_1m: Ok(2.0),
             memory: Ok(Memory {
                 total_bytes: 16_384 * MB,
@@ -2537,6 +2562,78 @@ mod tests {
         ProcessAsk {
             top,
             cpu_window_ms: CEILINGS.cpu_window_ms,
+        }
+    }
+
+    /// #966 review, item 9: without a load average (Windows), CPU is judged by its measured
+    /// share; with neither, CPU is unknown.
+    #[test]
+    fn without_a_load_average_cpu_is_judged_by_its_measured_share() {
+        let no_load = |share: Got<f64>| LoadReading {
+            load_1m: Err(Unreadable::NotOnThisOs),
+            cpu_share: share,
+            ..calm()
+        };
+        assert_eq!(
+            judge(&no_load(Ok(95.0)), &limits(), idle()).over,
+            [Limit::Of(Measure::Cpu)]
+        );
+        let fine = judge(&no_load(Ok(50.0)), &limits(), idle());
+        assert!(fine.over.is_empty() && fine.unknown.is_empty(), "{fine:?}");
+        assert_eq!(
+            judge(&no_load(Err(Unreadable::Failed)), &limits(), idle()).unknown,
+            [Measure::Cpu]
+        );
+    }
+
+    static SHARE_CLOCK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
+
+    fn share_clock() -> u64 {
+        SHARE_CLOCK_MS.load(Ordering::SeqCst)
+    }
+
+    /// #966 review, item 9: the OS gives how busy all CPUs were over a window of the flow's
+    /// length at most, as it does a process's share.
+    #[test]
+    fn the_os_gives_the_cpus_share_over_the_flows_window() {
+        let os = OsLoad::with_clock(share_clock);
+        let ask = ProcessAsk {
+            top: 0,
+            cpu_window_ms: 1_000,
+        };
+        assert!(os.read(&[], ask).cpu_share.is_err(), "no window yet");
+        SHARE_CLOCK_MS.fetch_add(500, Ordering::SeqCst);
+        let share = os.read(&[], ask).cpu_share.unwrap();
+        assert!((0.0..=100.0).contains(&share), "{share}");
+        SHARE_CLOCK_MS.fetch_add(3_600_000, Ordering::SeqCst);
+        assert!(os.read(&[], ask).cpu_share.is_err(), "a stale window");
+    }
+
+    /// #966 review, item 9: the OS reads the volume holding the folder itself, links resolved
+    /// first: a folder that is not there is unreadable, never the disk of a mount above it.
+    #[test]
+    fn the_os_reads_the_volume_holding_the_folder_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let os = OsLoad::default();
+        let ask = ProcessAsk {
+            top: 0,
+            cpu_window_ms: 1_000,
+        };
+        let missing = os.read(&[(VolumeRole::Project, dir.path().join("not-there"))], ask);
+        assert!(
+            matches!(missing.volumes[0].1, Err(Unreadable::Failed)),
+            "{:?}",
+            missing.volumes
+        );
+        let here = os.read(&[(VolumeRole::Project, dir.path().to_path_buf())], ask);
+        let here = here.volumes[0].1.unwrap();
+        assert!(here.total_bytes > 0 && here.free_bytes <= here.total_bytes);
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+            let through = os.read(&[(VolumeRole::Project, link)], ask).volumes[0].1;
+            assert_eq!(through.unwrap().total_bytes, here.total_bytes);
         }
     }
 
