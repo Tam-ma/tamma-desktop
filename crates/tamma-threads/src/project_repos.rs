@@ -161,6 +161,15 @@ pub(crate) fn live_repos(
     Ok((root, live))
 }
 
+/// Where the project's active repositories are now (none for a project with no list).
+pub(crate) fn live_folders(db: &rusqlite::Connection, project_id: &str) -> Result<Vec<PathBuf>> {
+    if load(db, project_id)?.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (_, live) = live_repos(db, project_id)?;
+    Ok(live.into_iter().map(|(_, folder)| folder).collect())
+}
+
 /// The stored folder of the project's active repository `repo_id`, and the project folder it
 /// must still be inside: whoever uses it checks that again, at use.
 pub(crate) fn recorded_repo(

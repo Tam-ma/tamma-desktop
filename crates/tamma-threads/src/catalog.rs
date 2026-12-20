@@ -56,12 +56,19 @@ pub(crate) fn runtime_value<'a>(runtime: &'a [(String, Value)], path: &str) -> O
 
 /// Runtime overrides for a project (dot path → value).
 pub(crate) fn runtime_overrides(c: &Connection, key: &str) -> Result<Vec<(String, Value)>> {
-    let mut overrides = own_overrides(c, key)?;
+    let own = own_overrides(c, key)?;
+    let mut overrides = own.clone();
     if key != "global" {
-        // The desktop messaging switches apply to every project on this machine.
+        // The desktop messaging switches apply to every project on this machine...
         overrides.extend(own_overrides(c, "global")?.into_iter().filter(|(path, _)| {
             path == "agents" || path == "agents.messaging" || path.starts_with("agents.messaging.")
         }));
+        // ...but for one whose own setting the person chose.
+        for path in ["agents.messaging.enabled", "agents.messaging.cross_project"] {
+            if let Some(chosen) = runtime_value(&own, path) {
+                overrides.push((path.to_owned(), chosen.clone()));
+            }
+        }
     }
     Ok(overrides)
 }

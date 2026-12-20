@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -9,6 +10,51 @@ use crate::error::{codes, Result, ThreadsError};
 use crate::events::ev;
 use crate::service::{parse, Threads};
 use crate::tree::{clip, is_terminal, load_thread, ThreadRow};
+
+/// What the person set at `path` for the folder `folder` alone, kept by Tamma.
+fn own_setting(conn: &Connection, folder: &Path, path: &str) -> Result<Option<Value>> {
+    let key = crate::catalog::project_key(Some(folder));
+    let own = crate::catalog::own_overrides(conn, &key)?;
+    Ok(crate::catalog::runtime_value(&own, path).cloned())
+}
+
+/// Why the repository at `folder` says no to the setting at `path`, or `None`. It is off when
+/// its own settings say so: what the person set for it, else its `.tamma/local.toml`, the one
+/// repository file that can hold it. A repository that says nothing does not block; one whose
+/// file cannot be read may have said no, so it does.
+fn repository_says_no(
+    conn: &Connection,
+    folder: &Path,
+    path: &str,
+) -> Result<Option<&'static str>> {
+    let file = crate::config::load_local(folder);
+    let said = match own_setting(conn, folder, path)? {
+        Some(said) => Some(said),
+        None if file
+            .diagnostics
+            .iter()
+            .any(crate::config::Diagnostic::is_error) =>
+        {
+            return Ok(Some("has a .tamma/local.toml that cannot be read"));
+        }
+        None => crate::config::get_path(&file.doc, path).cloned(),
+    };
+    Ok(said
+        .is_some_and(|said| said != json!(true))
+        .then_some("turns it off"))
+}
+
+/// How a refusal names the repository at `folder`: where it is inside the project, or its
+/// folder's name when it is the project folder itself.
+fn repository_name(project: Option<&Path>, folder: &Path) -> String {
+    project
+        .and_then(|root| folder.strip_prefix(root).ok())
+        .filter(|rel| !rel.as_os_str().is_empty())
+        .or_else(|| folder.file_name().map(Path::new))
+        .unwrap_or(folder)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
 
 #[derive(Clone, Deserialize)]
 pub struct AgentToken(String);
@@ -402,66 +448,50 @@ impl Threads {
         std::sync::Arc::new(exec)
     }
 
-    /// Whether `agents.messaging.<key>` is on for `row`'s work: under its own config (the
-    /// project folder's, where the machine-wide switch outranks the folder's own setting), and
-    /// with no "no" from another repository it works under ([`Self::repository_says_no`]).
-    pub(crate) fn messaging_allows(
+    /// Why `agents.messaging.<key>` is off for `row`'s work, or `None` when it is on. In order:
+    ///
+    /// 1. What the person set for this one project (`config.set_local` with its folder and the
+    ///    `runtime` scope, kept by Tamma and never in a repository) decides.
+    /// 2. A "no" from any of the project's repositories, its own folder included
+    ///    ([`Self::repository_says_no`]), wins over the machine-wide switch.
+    /// 3. Then the project's config as usual, where the machine-wide switch outranks the rest.
+    pub(crate) fn messaging_off(
         &self,
         conn: &Connection,
         row: &ThreadRow,
         key: &str,
-    ) -> Result<bool> {
-        let own = self.resolve_for_conn(conn, row.repo_path.as_deref())?;
-        if own.value["agents"]["messaging"][key] != true {
-            return Ok(false);
-        }
-        let ids = crate::delegation::rules_repos_of(row);
-        // A repository that is gone, or no longer where the project recorded it, says no.
-        let Ok(folders) = self.repo_folders_conn(conn, &row.project_id, &ids) else {
-            return Ok(false);
-        };
-        for folder in &folders {
-            if self.repository_says_no(conn, folder, key)? {
-                return Ok(false);
+    ) -> Result<Option<String>> {
+        let path = format!("agents.messaging.{key}");
+        let project = row.repo_path.as_deref().map(Path::new);
+        if let Some(folder) = project {
+            if let Some(said) = own_setting(conn, folder, &path)? {
+                return Ok((said != json!(true))
+                    .then(|| "it is turned off for this project on this computer".to_owned()));
             }
         }
-        Ok(true)
-    }
-
-    /// Whether the repository at `folder` itself turns `agents.messaging.<key>` off: in its
-    /// `.tamma/local.toml`, or a runtime setting the person made for it. Its "no" wins over the machine-wide switch;
-    /// a repository that says nothing does not block. Settings of its own that do not parse
-    /// count as a "no".
-    fn repository_says_no(
-        &self,
-        conn: &Connection,
-        folder: &std::path::Path,
-        key: &str,
-    ) -> Result<bool> {
-        use crate::config::{self, Layer};
-        let resolved = config::resolve(&config::Inputs {
-            global_dir: None,
-            repo_root: Some(folder.to_owned()),
-            local_candidate: None,
-            runtime: crate::catalog::own_overrides(
-                conn,
-                &crate::catalog::project_key(Some(folder)),
-            )?,
-        });
-        let path = format!("agents.messaging.{key}");
-        let own = || {
-            resolved
-                .layers
-                .iter()
-                .filter(|l| matches!(l.layer, Layer::Repo | Layer::Local))
+        let mut folders: Vec<PathBuf> = project.map(Path::to_path_buf).into_iter().collect();
+        folders.extend(crate::project_repos::live_folders(conn, &row.project_id)?);
+        let ids = crate::delegation::rules_repos_of(row);
+        // A repository it works under that is gone, or no longer where the project recorded
+        // it, may have said no.
+        let Ok(works_under) = self.repo_folders_conn(conn, &row.project_id, &ids) else {
+            return Ok(Some(
+                "a repository this thread works in is no longer in the project".into(),
+            ));
         };
-        Ok(
-            own().any(|l| l.diagnostics.iter().any(config::Diagnostic::is_error))
-                || own()
-                    .filter_map(|l| config::get_path(&l.doc, &path))
-                    .next_back()
-                    .is_some_and(|said| said != &json!(true)),
-        )
+        folders.extend(works_under);
+        let mut asked = std::collections::BTreeSet::new();
+        for folder in folders {
+            if asked.insert(folder.clone()) {
+                if let Some(why) = repository_says_no(conn, &folder, &path)? {
+                    let name = repository_name(project, &folder);
+                    return Ok(Some(format!("the repository {name} {why}")));
+                }
+            }
+        }
+        let config = self.resolve_for_conn(conn, row.repo_path.as_deref())?;
+        Ok((config.value["agents"]["messaging"][key] != true)
+            .then(|| "it is off in Settings → Agents".to_owned()))
     }
 
     pub(crate) fn message_sender(
@@ -475,10 +505,10 @@ impl Threads {
         };
         let mut sender = token.resolve(tx)?;
         let from = load_thread(tx, sender.thread_id.as_deref().unwrap_or_default())?;
-        if !self.messaging_allows(tx, &from, "enabled")? {
+        if let Some(why) = self.messaging_off(tx, &from, "enabled")? {
             return Err(ThreadsError::conflict(
                 codes::AGENT_MESSAGING_DISABLED,
-                "agent messaging is disabled",
+                format!("agent messaging is disabled: {why}"),
             ));
         }
         if from.thread_id == target.thread_id {
@@ -488,10 +518,10 @@ impl Threads {
             ));
         }
         if sender.project.as_deref() != Some(&target.project_id) {
-            if !self.messaging_allows(tx, &from, "cross_project")? {
+            if let Some(why) = self.messaging_off(tx, &from, "cross_project")? {
                 return Err(ThreadsError::conflict(
                     codes::AGENT_MESSAGING_DISABLED,
-                    "cross-project messaging is disabled",
+                    format!("cross-project messaging is disabled: {why}"),
                 ));
             }
             if self
@@ -570,10 +600,10 @@ impl Threads {
                         "cannot wait on own thread",
                     ));
                 }
-                if !self.messaging_allows(tx, &load_thread(tx, &from)?, "enabled")? {
+                if let Some(why) = self.messaging_off(tx, &load_thread(tx, &from)?, "enabled")? {
                     return Err(ThreadsError::conflict(
                         codes::AGENT_MESSAGING_DISABLED,
-                        "agent messaging is disabled",
+                        format!("agent messaging is disabled: {why}"),
                     ));
                 }
                 ev(

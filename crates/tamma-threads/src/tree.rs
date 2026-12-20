@@ -2048,7 +2048,7 @@ impl Threads {
             .tag("threadId", &row.thread_id)
             .tag("projectId", &row.project_id)
             .emit(tx)?;
-            let agent_token = if self.messaging_allows(tx, &row, "enabled")? { Some(crate::messaging::AgentToken::mint(tx,&row,&attempt_id)?) } else { None };
+            let agent_token = if self.messaging_off(tx, &row, "enabled")?.is_none() { Some(crate::messaging::AgentToken::mint(tx,&row,&attempt_id)?) } else { None };
             let execution=self.steer_execution(&row.thread_id,&attempt_id);
             // Where this one turn starts in the role's ranking: a person's live switch (used
             // once, then cleared), or a review panel member's model family. Never a pin.

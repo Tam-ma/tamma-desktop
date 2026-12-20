@@ -61,8 +61,12 @@ of all of them. A repository whose own level is outside its own bounds is refuse
 before any of this runs.
 
 The machine-wide messaging switch is laid over every repository's settings, so a repository's
-"no" was lost before anyone could read it. Reading only the merged value cannot tell "says no"
-from "says nothing" either. `repository_says_no` reads the repository's own layers instead.
+"no" was lost before anyone could read it, and the merged value cannot tell "says no" from
+"says nothing". Supervisor ruling: a "no" in any of the project's repositories (the project
+folder included) wins over the switch, and what the person set for that one project wins over
+both. `messaging_off` reads each repository's own setting and answers with the reason, so a
+refusal names the repository. Only what Tamma keeps for the project counts as the person's
+choice: `.tamma/local.toml` sits in the repository, where an agent can write it.
 
 ## Open
 - B2: multi-repo runs under `runs/<workflow>/<name>/`, all-or-none on failure, cleanup.
@@ -72,8 +76,6 @@ from "says nothing" either. `repository_says_no` reads the repository's own laye
   primitives.
 - #954b: runs and threads use the published flow and the old checkout code goes, with an
   old-versus-new comparison.
-- Owner decision: whether the project folder's own "no" to agent messages should win over the
-  machine-wide switch, as another repository's does.
 - #962 W0 TODO: the run row's integer `definition_version` holds only the flow's major; the
   full `major.minor.patch` lives in the run's input. #962's version store replaces this.
 - The worktree flow is versioned like every shared flow; a THREAD.WORKSPACE.READY from a flow

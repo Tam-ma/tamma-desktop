@@ -817,29 +817,164 @@ fn set_cross_project(h: &Harness, repo: Option<&std::path::Path>, value: bool) {
     ok(&h.t, "config.set_local", p);
 }
 
+/// What the person chooses for one project only (`None` takes it back): kept by Tamma, in no
+/// file of the repository.
+fn choose_for_project(h: &Harness, value: Option<bool>) {
+    let (method, mut p) = match value {
+        Some(value) => (
+            "config.set_local",
+            json!({"path": "agents.messaging.cross_project", "value": value}),
+        ),
+        None => (
+            "config.reset_section",
+            json!({"section": "agents.messaging.cross_project"}),
+        ),
+    };
+    p["repo_path"] = json!(h.fx.repo);
+    p["scope"] = json!("runtime");
+    ok(&h.t, method, p);
+}
+
+/// The refusal's stable code and text for a cross-project send.
+fn refusal(h: &Harness, target: &str, token: &str) -> (String, String) {
+    let e =
+        h.t.call("thread.send", "test", message(target, token))
+            .expect_err("the send is refused");
+    (
+        e.stable_code().unwrap_or_default().to_owned(),
+        e.message.clone(),
+    )
+}
+
+fn off(why: &str) -> (String, String) {
+    (
+        "AGENT_MESSAGING_DISABLED".to_owned(),
+        format!("cross-project messaging is disabled: {why}"),
+    )
+}
+
 #[test]
 fn another_repositorys_no_stops_a_cross_project_message_even_when_the_computer_says_yes() {
     let h = Harness::with(Arc::new(AllowAll));
     let (child, api) = child_in_api(&h);
     let target = h.root("another-project");
-    set_cross_project(&h, None, true);
     let (join, req) = h.start(&child);
     let token = req.agent_token.unwrap().expose().to_owned();
+    // Nobody said anything: the default is off, and no repository is blamed for it.
+    assert_eq!(
+        refusal(&h, &target, &token),
+        off("it is off in Settings → Agents")
+    );
+    set_cross_project(&h, None, true);
     // `api`, where the sender works, says nothing: it does not block.
     ok(&h.t, "thread.send", message(&target, &token));
-    let refused = || common::err_code(&h.t, "thread.send", message(&target, &token));
     // It says no: refused, though the whole computer says yes.
     set_cross_project(&h, Some(&api), false);
-    assert_eq!(refused(), "AGENT_MESSAGING_DISABLED");
+    assert_eq!(
+        refusal(&h, &target, &token),
+        off("the repository api turns it off")
+    );
     set_cross_project(&h, Some(&api), true);
     ok(&h.t, "thread.send", message(&target, &token));
-    std::fs::remove_file(api.join(".tamma/local.toml")).unwrap();
-    let file = api.join(".tamma/config.toml");
-    // Settings of its own that do not parse count as a no.
+    // A file that cannot be read may hold a no.
+    let file = api.join(".tamma/local.toml");
     std::fs::write(&file, "not toml [").unwrap();
-    assert_eq!(refused(), "AGENT_MESSAGING_DISABLED");
+    assert_eq!(
+        refusal(&h, &target, &token),
+        off("the repository api has a .tamma/local.toml that cannot be read")
+    );
     std::fs::remove_file(&file).unwrap();
     ok(&h.t, "thread.send", message(&target, &token));
+    h.end(join);
+}
+
+#[test]
+fn a_no_from_a_repository_the_sender_does_not_work_in_stops_it_too() {
+    let h = Harness::with(Arc::new(AllowAll));
+    let (child, _) = child_in_api(&h);
+    let web = h.fx.repo.join("services/web");
+    std::fs::create_dir_all(&web).unwrap();
+    common::git(&web, &["init", "-q", "-b", "main"]);
+    let project = ok(&h.t, "thread.get", json!({"thread_id": child}))["thread"]["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let added = ok(
+        &h.t,
+        "project.repos.add",
+        json!({"project_id": project, "path": web}),
+    );
+    let target = h.root("another-project");
+    set_cross_project(&h, None, true);
+    set_cross_project(&h, Some(&web), false);
+    let (join, req) = h.start(&child);
+    let token = req.agent_token.unwrap().expose().to_owned();
+    assert_eq!(
+        refusal(&h, &target, &token),
+        off("the repository services/web turns it off")
+    );
+    // Taken off the project's list, it no longer has a say.
+    ok(
+        &h.t,
+        "project.repos.remove",
+        json!({"project_id": project, "name": added["name"]}),
+    );
+    ok(&h.t, "thread.send", message(&target, &token));
+    h.end(join);
+}
+
+#[test]
+fn the_project_folders_own_no_wins_over_the_computers_yes() {
+    let h = Harness::with(Arc::new(AllowAll));
+    let target = h.root("another-project");
+    let (_, token, join) = h.agent();
+    set_cross_project(&h, None, true);
+    ok(&h.t, "thread.send", message(&target, &token));
+    set_cross_project(&h, Some(&h.fx.repo), false);
+    let name = h.fx.repo.file_name().unwrap().to_string_lossy();
+    assert_eq!(
+        refusal(&h, &target, &token),
+        off(&format!("the repository {name} turns it off"))
+    );
+    // Its yes does not win over the computer's no.
+    set_cross_project(&h, Some(&h.fx.repo), true);
+    set_cross_project(&h, None, false);
+    assert_eq!(
+        refusal(&h, &target, &token),
+        off("it is off in Settings → Agents")
+    );
+    h.end(join);
+}
+
+#[test]
+fn what_the_person_chose_for_this_project_wins_over_every_repository_and_the_computer() {
+    let h = Harness::with(Arc::new(AllowAll));
+    let (child, api) = child_in_api(&h);
+    let target = h.root("another-project");
+    let (join, req) = h.start(&child);
+    let token = req.agent_token.unwrap().expose().to_owned();
+    // The computer, the project folder and `api` all say no.
+    set_cross_project(&h, None, false);
+    set_cross_project(&h, Some(&h.fx.repo), false);
+    set_cross_project(&h, Some(&api), false);
+    choose_for_project(&h, Some(true));
+    ok(&h.t, "thread.send", message(&target, &token));
+    // The settings the person can look at say the same.
+    let shown = ok(&h.t, "config.resolve", json!({"repo_path": h.fx.repo}));
+    assert_eq!(shown["value"]["agents"]["messaging"]["cross_project"], true);
+    // Taken back, the repositories count again.
+    choose_for_project(&h, None);
+    assert_eq!(refusal(&h, &target, &token).0, "AGENT_MESSAGING_DISABLED");
+    // And a no for this project wins over a yes everywhere else.
+    set_cross_project(&h, None, true);
+    set_cross_project(&h, Some(&h.fx.repo), true);
+    set_cross_project(&h, Some(&api), true);
+    ok(&h.t, "thread.send", message(&target, &token));
+    choose_for_project(&h, Some(false));
+    assert_eq!(
+        refusal(&h, &target, &token),
+        off("it is turned off for this project on this computer")
+    );
     h.end(join);
 }
 
