@@ -378,9 +378,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # Reads daemon-windows' cache instead of saving one: the dependencies overlap, and a
+      # smaller total keeps main's caches from being evicted.
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: daemon-windows
+          save-if: false
       - run: cargo test --locked -p tamma-connectors --lib http::https
       - run: cargo test --locked -p tamma-connectors --lib vault::windows_acl
       - run: cargo test --locked -p tamma-decide --test replay
@@ -503,9 +506,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # Reads daemon-windows' cache instead of saving one: the dependencies overlap, and a
+      # smaller total keeps main's caches from being evicted.
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: daemon-windows
+          save-if: false
       # Install, chain and remove with Windows paths (LF only, quoted forward-slash path).
       - run: cargo test --locked -p tamma-git --test secret_hook
       # Real `git commit`s run the hook through Git for Windows' sh and the built tamma.exe.
