@@ -1129,7 +1129,7 @@ mod tests {
             .iter()
             .map(|g| (g.key.as_str(), g.turns))
             .collect();
-        assert_eq!(roles, vec![("chat", 1), ("jev", 1)]);
+        assert_eq!(roles, vec![("jev", 1), ("orchestrator", 1)]);
         assert_eq!(totals.total.turns, 2);
         let jev = totals.groups[&GroupBy::Role]
             .iter()

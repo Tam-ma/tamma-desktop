@@ -292,7 +292,7 @@
               <select class="field max-w-[14rem] text-xs" aria-label="Model Tamma uses in {project.name}" data-testid="project-tamma-model"
                 disabled={modelBusy[project.id] === true}
                 value={chosen[project.id] ?? ""} onchange={(e) => void chooseModel(project.id, e.currentTarget)}>
-                <option value="">Same as {i18n.t("roles.chat")} in AI accounts → Roles</option>
+                <option value="">Same as {i18n.t("roles.orchestrator")} in AI accounts → Roles</option>
                 {#each choices as c (c.key)}
                   <option value={keyOf(c)}>{c.accountLabel} · {c.model || "Default model"}</option>
                 {/each}

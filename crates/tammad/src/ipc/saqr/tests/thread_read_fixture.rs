@@ -68,7 +68,7 @@ async fn thread_read_reply_matches_the_mobile_fixture() {
     .unwrap();
     hub.set_roles(
         serde_json::from_value(
-            json!({"roles":[{"role":"chat","entries":[{"instance_id":"fixture","model":"opus"}]}]}),
+            json!({"roles":[{"role":"orchestrator","entries":[{"instance_id":"fixture","model":"opus"}]}]}),
         )
         .unwrap(),
     )
@@ -185,7 +185,7 @@ async fn thread_read_reply_keeps_reported_and_requested_models_separate() {
     .unwrap();
     hub.set_roles(
         serde_json::from_value(
-            json!({"roles":[{"role":"chat","entries":[{"instance_id":"fixture","model":"opus"}]}]}),
+            json!({"roles":[{"role":"orchestrator","entries":[{"instance_id":"fixture","model":"opus"}]}]}),
         )
         .unwrap(),
     )

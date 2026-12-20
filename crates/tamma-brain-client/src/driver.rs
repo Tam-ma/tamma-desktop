@@ -103,6 +103,11 @@ pub struct CallOutcome {
     pub action_outcome: Option<ActionOutcome>,
     /// `file_issue`: the issue filed or reused.
     pub filed_issue: Option<crate::protocol::FiledIssue>,
+    /// A provider turn: the role the hub admitted it as (see
+    /// [`crate::protocol::StepReceipt::executed_role`]). `None` for every other call, and for
+    /// a turn no account ran: refused before admission, or every ranked account failed or ran
+    /// out, so no role was admitted.
+    pub executed_role: Option<crate::protocol::CanonicalRole>,
 }
 
 impl CallOutcome {
@@ -225,7 +230,11 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
     let (mut tests, mut lint, mut review, mut changed) = (None, None, None, None);
     let mut notes: Vec<String> = Vec::new();
     let mut filed_issue = None;
+    // The last AI turn's admitted role: a step's calls run in order, so a later turn (a
+    // retry, or the turn after a check) is the one whose role the step ends on.
+    let mut executed_role = None;
     for o in outcomes {
+        executed_role = o.executed_role.or(executed_role);
         if o.status == CallStatus::Succeeded {
             filed_issue = o.filed_issue.clone().or(filed_issue);
         }
@@ -283,6 +292,7 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         coding: None,
         review_issues: None,
         filed_issue,
+        executed_role,
     }
 }
 
@@ -1007,6 +1017,7 @@ impl RemoteRunDriver {
             coding: None,
             review_issues: None,
             filed_issue: None,
+            executed_role: None,
         })
     }
 
