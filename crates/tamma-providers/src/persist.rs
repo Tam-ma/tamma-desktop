@@ -104,6 +104,12 @@ mod tests {
         assert_eq!(written.len(), 1, "{events:?}");
         let stored = &written[0].payload;
         assert!(stored.get("dropped").is_none(), "{stored}");
+        // Exactly what is stored, field by field (the test sink gives every action level 1).
+        assert_eq!(
+            *stored,
+            serde_json::json!({"actionId": "fs.write", "level": 1, "path": shown,
+                "bytes": 7921, "status": "ok"})
+        );
         let p = act::full(act::STATE_WRITTEN, stored);
         assert_eq!(p["actionId"], "fs.write");
         assert_eq!(p["path"], shown);
