@@ -2466,26 +2466,29 @@ impl Workflows {
 
     /// `workflow.start`.
     pub fn workflow_start(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, false, None, false)
+        // The status flow's ids from before it was shared start `status.report` for a person.
+        if let Some(alias) = raw["definition_id"]
+            .as_str()
+            .filter(|id| crate::status_answer::LEGACY_IDS.contains(id))
+        {
+            return self.status_answer_alias(alias, &raw, principal);
+        }
+        self.start_workflow(raw, principal, false, None, None)
     }
 
     pub(crate) fn start_with_approved_lint(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, true, None, false)
+        self.start_workflow(raw, principal, true, None, None)
     }
 
-    /// Starts a shared flow: [`crate::Workflows::shared_flow_run`] and the status callers. The
-    /// run pins the shipped version it starts with, unless the caller already pinned one.
-    pub(crate) fn start_shared_flow(&self, mut raw: Value, principal: &str) -> Result<Value> {
-        let shipped = raw["definition_id"]
-            .as_str()
-            .and_then(|id| crate::shared_flows::loaded().flow(id))
-            .map(|flow| flow.version.to_string());
-        if let (Some(version), Some(input)) = (shipped, raw["input"].as_object_mut()) {
-            input
-                .entry(crate::shared_flows::PINNED_VERSION)
-                .or_insert_with(|| json!(version));
-        }
-        self.start_workflow(raw, principal, false, None, true)
+    /// Starts a shared flow with the steps of `flow`, the definition the start checked its
+    /// trigger against; [`crate::Workflows::shared_flow_run`] is its only caller.
+    pub(crate) fn start_shared_flow(
+        &self,
+        raw: Value,
+        principal: &str,
+        flow: WorkflowDefinition,
+    ) -> Result<Value> {
+        self.start_workflow(raw, principal, false, None, Some(flow))
     }
 
     /// A start a Tamma turn makes on its own (#529): refused, in the start's own transaction,
@@ -2497,7 +2500,7 @@ impl Workflows {
         principal: &str,
         thread: &str,
     ) -> Result<Value> {
-        self.start_workflow(raw, principal, true, Some(thread), false)
+        self.start_workflow(raw, principal, true, Some(thread), None)
     }
 
     /// [`Self::workflow_start`] refused the same way while `thread` has an open requirements
@@ -2508,7 +2511,7 @@ impl Workflows {
         principal: &str,
         thread: &str,
     ) -> Result<Value> {
-        self.start_workflow(raw, principal, false, Some(thread), false)
+        self.start_workflow(raw, principal, false, Some(thread), None)
     }
 
     fn start_workflow(
@@ -2517,12 +2520,16 @@ impl Workflows {
         principal: &str,
         approved_proposal: bool,
         unless_open_on: Option<&str>,
-        shared_flow: bool,
+        shared_flow: Option<WorkflowDefinition>,
     ) -> Result<Value> {
         let mut p: StartParams = parse(raw)?;
         // A shared flow starts only through `workflow.shared.run`, which checks its trigger and
         // its rule; no other start (a person's, a turn's, a schedule's) can run one.
-        if crate::shared_flows::is_shared_flow(&p.definition_id) != shared_flow {
+        if crate::shared_flows::is_shared_flow(&p.definition_id)
+            != shared_flow
+                .as_ref()
+                .is_some_and(|d| d.id == p.definition_id)
+        {
             return Err(WorkflowError::coded(
                 tamma_core::ErrorCode::InvalidParams,
                 "WORKFLOW.SHARED_FLOW.START",
@@ -2539,13 +2546,15 @@ impl Workflows {
             }
         }
         let normalized = serde_json::to_value(&p)?;
-        let def = definition(&p.definition_id).ok_or_else(|| {
-            WorkflowError::coded(
-                tamma_core::ErrorCode::InvalidParams,
-                "WORKFLOW.DEFINITION.UNKNOWN",
-                format!("unknown workflow definition {:?}", p.definition_id),
-            )
-        })?;
+        let def = shared_flow
+            .or_else(|| definition(&p.definition_id))
+            .ok_or_else(|| {
+                WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidParams,
+                    "WORKFLOW.DEFINITION.UNKNOWN",
+                    format!("unknown workflow definition {:?}", p.definition_id),
+                )
+            })?;
         for (field, v) in [
             ("issue_id", &p.issue_id),
             ("project_id", &p.project_id),
@@ -2829,6 +2838,10 @@ impl Workflows {
             });
             if let Some(record) = &design_skip {
                 started["design_step"] = record.clone();
+            }
+            // A start made under an id the flow had before (`workflow.start status-answer`).
+            if let Some(alias) = wf.params["input"]["started_as"].as_str() {
+                started["started_as"] = json!(alias);
             }
             // The folders only: where the run's commands may write.
             if let Some(roots) = &write_roots {

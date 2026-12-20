@@ -283,7 +283,7 @@ pub enum DaemonOp {
     WorkflowStatus {
         workflow_id: String,
     },
-    /// The Overview's status: a `status-answer` run's sourced claims (`workflow.status_answer`).
+    /// The Overview's status: a `status.report` run's sourced claims (`workflow.status_answer`).
     WorkflowStatusAnswer {
         project_id: String,
     },

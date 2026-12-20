@@ -3802,7 +3802,7 @@ impl Workflows {
                 });
             }
         }
-        // D15-26 flow-selection rule: status-shaped questions ALWAYS route through `status-answer`
+        // D15-26 flow-selection rule: status-shaped questions ALWAYS route through `status.report`
         // (live sources read in this turn, deterministic claim-source check, stale-doc flagging)
         // rather than a direct orchestrator answer from memory or stale PR bodies.
         if crate::status_answer::is_status_question(&text) {

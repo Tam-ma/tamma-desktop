@@ -51,7 +51,7 @@ pub const PINNED_VERSION: &str = "flow_version";
 /// The engine API version: it rises whenever the engine adds or changes an action, a node
 /// kind, an event shape or the definition schema. A definition names the lowest it needs
 /// (`requires.engine`), and a newer one than this engine is refused.
-pub const ENGINE_API_VERSION: u32 = 1;
+pub const ENGINE_API_VERSION: u32 = 2;
 
 /// Every shared flow the app ships, as `(id, definition)`: each version is its own file,
 /// `flows/<id>/<major.minor.patch>.json`, never changed once shipped.
@@ -167,6 +167,10 @@ pub struct TriggerRule {
     pub each_start_runs: bool,
 }
 
+fn yes() -> bool {
+    true
+}
+
 /// One shipped shared flow.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -179,6 +183,10 @@ pub struct SharedFlow {
     /// The step whose output is the run's deliverable, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deliverable: Option<String>,
+    /// The flow reads the project's folder: without one registered, a start is skipped
+    /// (`no_project`). A flow that reads only Tamma's own records says `false`.
+    #[serde(default = "yes", skip_serializing_if = "Clone::clone")]
+    pub needs_project_folder: bool,
     pub triggers: BTreeMap<String, TriggerRule>,
     pub stages: Vec<StageDef>,
 }
@@ -301,9 +309,15 @@ impl Loaded {
 /// Loads `files` (`(id, definition)`), checking each one; a bad one is set aside with its
 /// reason and never stops the others.
 pub fn load(files: &[(&str, &str)]) -> Loaded {
+    load_for_engine(files, ENGINE_API_VERSION)
+}
+
+/// [`load`] as an engine of version `engine` would: a definition needing a newer engine is
+/// refused by name.
+pub fn load_for_engine(files: &[(&str, &str)], engine: u32) -> Loaded {
     let mut loaded = Loaded::default();
     for (id, text) in files {
-        match check(id, text) {
+        match check(id, text, engine) {
             Ok(flow) => loaded.flows.push(flow),
             Err(reason) => loaded.broken.push(Broken {
                 id: (*id).to_owned(),
@@ -317,7 +331,7 @@ pub fn load(files: &[(&str, &str)]) -> Loaded {
     loaded
 }
 
-fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
+fn check(id: &str, text: &str, this_engine: u32) -> std::result::Result<SharedFlow, String> {
     let raw: Value =
         serde_json::from_str(text).map_err(|e| format!("the definition does not parse: {e}"))?;
     // The version and the engine it needs come first: a definition for a newer engine may use
@@ -345,9 +359,9 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
             ))
         }
     };
-    if engine.0 > ENGINE_API_VERSION {
+    if engine.0 > this_engine {
         return Err(format!(
-            "{id} {version} needs engine >={}; this engine is {ENGINE_API_VERSION}",
+            "{id} {version} needs engine >={}; this engine is {this_engine}",
             engine.0
         ));
     }
@@ -377,8 +391,37 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
     if flow.stages.is_empty() {
         return Err("the flow has no step".into());
     }
+    if let Some(deliverable) = &flow.deliverable {
+        if !ids.contains(deliverable.as_str()) {
+            return Err(format!("the deliverable {deliverable} is not a step"));
+        }
+    }
+    // A primitive that reads another's output comes after it.
+    let actions: Vec<&str> = flow
+        .stages
+        .iter()
+        .filter_map(|s| match s {
+            StageDef::Action { action, .. } => Some(action.as_str()),
+            _ => None,
+        })
+        .collect();
+    for (i, action) in actions.iter().enumerate() {
+        for (later, earlier) in MUST_FOLLOW {
+            if action == later && !actions[..i].contains(earlier) {
+                return Err(format!("{later} must come after {earlier}"));
+            }
+        }
+    }
     Ok(flow)
 }
+
+/// `(primitive, the primitive it reads)`: the first must come after the second in a flow.
+const MUST_FOLLOW: &[(&str, &str)] = &[
+    ("status.gather", "status.classify"),
+    ("status.reconcile", "status.gather"),
+    ("status.answer", "status.reconcile"),
+    ("status.fix_stale", "status.answer"),
+];
 
 /// Whether `params` are what the primitive `action` takes.
 fn check_params(action: &str, params: &Value) -> Result<()> {
@@ -554,7 +597,7 @@ fn find_error(e: &tamma_git::GitError) -> &'static str {
     }
 }
 
-pub(crate) fn stamp(wf: &WorkflowRow) -> FlowStamp {
+fn stamp(wf: &WorkflowRow) -> FlowStamp {
     FlowStamp {
         flow_id: wf.definition_id.clone(),
         flow_version: wf.params["input"][PINNED_VERSION]
@@ -597,11 +640,11 @@ impl Workflows {
         match action {
             "repos.find" => self.repos_find(wf, params_of(action, params)?),
             "repos.record" => self.repos_record(wf, &params_of::<RecordParams>(action, params)?),
-            "status.classify" => self.run_status_answer(wf, stage_id, LocalOp::StatusClassify),
-            "status.gather" => self.run_status_answer(wf, stage_id, LocalOp::StatusGather),
-            "status.reconcile" => self.run_status_answer(wf, stage_id, LocalOp::StatusReconcile),
-            "status.answer" => self.run_status_answer(wf, stage_id, LocalOp::StatusAnswer),
-            "status.fix_stale" => self.run_status_answer(wf, stage_id, LocalOp::StatusFixStale),
+            "status.classify" => self.run_status_answer(wf, stage_id, LocalOp::StatusClassify, &stamp(wf)),
+            "status.gather" => self.run_status_answer(wf, stage_id, LocalOp::StatusGather, &stamp(wf)),
+            "status.reconcile" => self.run_status_answer(wf, stage_id, LocalOp::StatusReconcile, &stamp(wf)),
+            "status.answer" => self.run_status_answer(wf, stage_id, LocalOp::StatusAnswer, &stamp(wf)),
+            "status.fix_stale" => self.run_status_answer(wf, stage_id, LocalOp::StatusFixStale, &stamp(wf)),
             // `check_params` above knows every primitive: what is left is `repos.report`.
             _ => self.repos_report(wf, stage_id),
         }
@@ -874,26 +917,31 @@ impl Workflows {
                         return reply(&id, Some("recent"));
                     }
                 }
-                let Some(folder) = self.hygiene_folder(project_id)? else {
+                let folder = self.hygiene_folder(project_id)?;
+                if folder.is_none() && flow.needs_project_folder {
                     return Ok(json!({
                         "flow_id": flow.id,
                         "skipped": true,
                         "reason": "no_project",
                         "workflow_id": null,
                     }));
-                };
-                let started = self.start_shared_flow(
-                    json!({
-                        "definition_id": flow.id,
-                        "project_id": project_id,
-                        "repo_path": folder.to_string_lossy(),
-                        // The run pins the version it starts with (set above).
-                        "input": input,
-                        // Driven below, outside the lock, so a trigger arriving meanwhile sees it.
-                        "wait": false,
-                    }),
-                    principal,
-                )?;
+                }
+                let mut start = json!({
+                    "definition_id": flow.id,
+                    "project_id": project_id,
+                    // The run pins the version it starts with (set above).
+                    "input": input,
+                    // Driven below, outside the lock, so a trigger arriving meanwhile sees it.
+                    "wait": false,
+                });
+                if let Some(folder) = folder {
+                    start["repo_path"] = json!(folder.to_string_lossy());
+                }
+                // A start that is its own run may name its issue (a chat message's).
+                if let Some(issue) = raw["issue_id"].as_str().filter(|_| rule.each_start_runs) {
+                    start["issue_id"] = json!(issue);
+                }
+                let started = self.start_shared_flow(start, principal, flow.definition())?;
                 serde_json::from_value::<String>(started["workflow_id"].clone())?
             }
         };
@@ -996,7 +1044,7 @@ mod tests {
 
     #[test]
     fn a_definition_names_the_engine_it_needs_and_a_newer_one_is_refused() {
-        assert_eq!(ENGINE_API_VERSION, 1);
+        assert_eq!(ENGINE_API_VERSION, 2);
         let missing = reason(&discover_with(|f| {
             f.as_object_mut().unwrap().remove("requires");
         }));
@@ -1027,20 +1075,20 @@ mod tests {
                 "{engine}: {why}"
             );
         }
-        let newer = reason(&discover_with(|f| f["requires"]["engine"] = json!(">=2")));
+        let newer = reason(&discover_with(|f| f["requires"]["engine"] = json!(">=3")));
         assert_eq!(
             newer,
-            "project.repos.discover 1.0.0 needs engine >=2; this engine is 1"
+            "project.repos.discover 1.0.0 needs engine >=3; this engine is 2"
         );
         // Said for that reason even when it uses what this engine cannot read.
         let unknown = reason(&discover_with(|f| {
-            f["requires"]["engine"] = json!(">=3");
+            f["requires"]["engine"] = json!(">=4");
             f["stages"][0]["kind"] = json!("a-kind-from-later");
             f["since"] = json!("later");
         }));
         assert_eq!(
             unknown,
-            "project.repos.discover 1.0.0 needs engine >=3; this engine is 1"
+            "project.repos.discover 1.0.0 needs engine >=4; this engine is 2"
         );
     }
 

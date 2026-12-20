@@ -68,7 +68,7 @@ pub enum LocalOp {
     CommitReport,
     /// The spec flow writes its accepted documents as files (see [`crate::spec_docs`]).
     WriteDocs,
-    /// `status-answer` live-source status flow (see [`crate::status_answer`]).
+    /// `status.report` live-source status flow, for runs started before it became a shared flow (see [`crate::status_answer`]).
     StatusClassify,
     StatusGather,
     StatusReconcile,
@@ -202,7 +202,16 @@ impl Workflows {
             | LocalOp::StatusGather
             | LocalOp::StatusReconcile
             | LocalOp::StatusAnswer
-            | LocalOp::StatusFixStale => self.run_status_answer(wf, stage_id, op),
+            | LocalOp::StatusFixStale => {
+                // A run from before `status.report` became a shared flow: it pinned no version.
+                let stamp = crate::shared_flows::FlowStamp {
+                    flow_id: wf.definition_id.clone(),
+                    flow_version: None,
+                    workflow_id: wf.workflow_id.clone(),
+                    trigger: None,
+                };
+                self.run_status_answer(wf, stage_id, op, &stamp)
+            }
             _ => self.run_commit_push(wf, stage_id, op),
         }
     }

@@ -2,11 +2,12 @@
   "id": "status.report",
   "version": "1.0.0",
   "requires": {
-    "engine": ">=1"
+    "engine": ">=2"
   },
   "title": "Answer a status question from live sources",
   "description": "Classify the question, gather live sources (read-only: cards, runs, events, thread notes, linked issues), reconcile them (live wins over stale docs and PR bodies; the newest event wins), answer with every claim checked against a source read in this run, and fix or flag the stale sources. Local, Lite and Full call this same flow.",
   "deliverable": "answer",
+  "needs_project_folder": false,
   "triggers": {
     "chat-request": { "each_start_runs": true },
     "overview-request": { "each_start_runs": true },
@@ -31,7 +32,7 @@
       "kind": "action",
       "stage_id": "answer",
       "action": "status.answer",
-      "params": { "max_gather_loops": 3 }
+      "params": { "max_gather_loops": 2 }
     },
     { "kind": "action", "stage_id": "fix-stale", "action": "status.fix_stale", "params": {} }
   ]

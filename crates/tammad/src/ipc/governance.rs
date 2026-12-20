@@ -399,7 +399,7 @@ pub(crate) fn request_only_action(method: &str) -> Option<&'static str> {
         // the person or post into another project's chat.
         "orc.chat" => Some("send chat messages as the person"),
         "workflow.start" => Some("start work directly"),
-        // The Overview's status check starts a (read-only) `status-answer` run: the person's
+        // The Overview's status check starts a (read-only) `status.report` run: the person's
         // Desktop asks for it, an agent asks its Orchestrator instead.
         "workflow.status_answer" => Some("start a status check"),
         "schedule.create" => Some("schedule work"),
