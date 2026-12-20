@@ -35,6 +35,11 @@ and tries again without the Azure mirror.
 - A missing cache adds only about 2-3 min to the Linux job. Look at test time first.
 - A slow mirror that keeps sending never trips apt's own timeout. Put the limit around the
   download only, never around dpkg.
+- `timeout --kill-after` is not enough on these runners (uutils coreutils 0.10.0): run 50662045875
+  hung with a child that ignored TERM and held apt's lock. `apt-install.sh` kills the process group
+  itself, and the same case then passed (job 156327919978).
+- apt resumes between tries: with the download throttled (job 156327919678), the last try needed
+  27.8 MB and fetched 6.8 MB.
 - Do not compare `cargo test`'s printed totals with nextest's: tests that rerun their own binary
   print a second total. Compare by binary and test name.
 - nextest marked two sandbox tests leaky that `cargo test` had passed without a word
