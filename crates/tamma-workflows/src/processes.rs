@@ -1195,9 +1195,7 @@ impl Workflows {
         let n = |how: Stopped| stopped["counts"][how.as_str()].as_u64().unwrap_or(0);
         let left = n(Stopped::Unverifiable) + n(Stopped::SignalFailed) + n(Stopped::StillRunning);
         let ended = n(Stopped::Stopped) + n(Stopped::Killed);
-        let outcome = if stopped["outcome"] != "done" {
-            "failed"
-        } else if left > 0 {
+        let outcome = if left > 0 {
             "partial"
         } else if ended > 0 {
             "stopped"

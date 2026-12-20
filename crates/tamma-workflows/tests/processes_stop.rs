@@ -18,7 +18,7 @@ use tamma_workflows::processes::{
     CLOSED_EVENT, NOT_RECORDED_EVENT, RECORDED_EVENT, REPORT_EVENT, STOPPED_EVENT, STOPPING_EVENT,
     STOP_FLOW,
 };
-use tamma_workflows::shared_flows::load;
+use tamma_workflows::shared_flows::{load, primitive};
 use tamma_workflows::Workflows;
 
 type Hook = Box<dyn FnMut(u32) + Send>;
@@ -678,4 +678,46 @@ fn the_stop_flow_requires_this_engine() {
         shipped()["requires"]["engine"],
         format!(">={}", tamma_workflows::shared_flows::ENGINE_API_VERSION)
     );
+}
+
+/// Each step's `outcome` is one its primitive declares, and the report gives each of its own:
+/// nothing to stop, all stopped, and some left (unverifiable).
+#[test]
+fn every_step_gives_an_outcome_its_primitive_declares() {
+    let mut seen = std::collections::BTreeSet::new();
+    for alive in [None, Some(Seen::Alive(111)), Some(Seen::Unknown)] {
+        let h = Harness::new();
+        let wf = open(&h);
+        let os = Os::with(&[(4242, Seen::Alive(111))]);
+        wf.set_process_control(os.clone());
+        if let Some(now) = alive {
+            left_behind(&h, &wf, "proj", 4242);
+            os.seen.lock().unwrap().insert(4242, now);
+        }
+        let run = run_with(&wf, &shipped());
+        for stage in shipped()["stages"].as_array().unwrap() {
+            let (id, action) = (
+                stage["stage_id"].as_str().unwrap(),
+                stage["action"].as_str().unwrap(),
+            );
+            let outcome = run["outputs"][id]["outcome"].as_str().unwrap().to_owned();
+            assert!(
+                primitive(action)
+                    .unwrap()
+                    .outcomes
+                    .contains(&outcome.as_str()),
+                "{action}: {outcome}"
+            );
+            if action == "processes.report" {
+                seen.insert(outcome);
+            }
+        }
+    }
+    let declared: std::collections::BTreeSet<String> = primitive("processes.report")
+        .unwrap()
+        .outcomes
+        .iter()
+        .map(|o| (*o).to_owned())
+        .collect();
+    assert_eq!(seen, declared);
 }
