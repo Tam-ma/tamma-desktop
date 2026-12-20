@@ -13371,13 +13371,20 @@ fn a_hand_off_debug_run_can_send_the_work_back_to_coding() {
         );
         f.runner.push(101, GREEN_FAIL);
     }
-    // The hand-off's intake is ready; gather (unscripted) gets the same result three times and
-    // the debug run waits.
+    // The hand-off's intake is ready; gather finds too little three times, each with a
+    // document, and the debug run waits (the direction, not gather's document, goes back).
     f.agent.on(
         Kind::Debug,
         debug::INTAKE,
         json!({"status": "succeeded", "document": "The greeting test fails.", "environment": "local", "verdict": "ready"}),
     );
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Debug,
+            debug::GATHER,
+            json!({"status": "failed", "document": "GATHER-DOC: the logs say nothing new."}),
+        );
+    }
     let mut spec = start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
     spec.work_workflow_id = work.clone();
     let coding_id = wf.devrun_start(&spec).unwrap();
@@ -13444,6 +13451,7 @@ fn a_hand_off_debug_run_can_send_the_work_back_to_coding() {
         .rfind(|c| c.stage == coding::GREEN)
         .unwrap();
     assert!(green.prompt.contains(direction), "{}", green.prompt);
+    assert!(!green.prompt.contains("GATHER-DOC"), "{}", green.prompt);
     assert!(
         green
             .prompt
@@ -13675,4 +13683,72 @@ fn back_to_coding_from_a_person_needs_a_direction() {
             .as_str()
             .unwrap_or_default()
             .contains("Debugging sent the work back to coding")));
+}
+
+/// Verify edits the red tests three times while they pass. Tamma's guard never checked a verify
+/// edit, so it is no edit anyone may approve: the decision offers only restoring them or stopping.
+#[test]
+fn an_edit_verify_made_may_only_be_restored() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    let code = [(
+        "src/greet.rs",
+        "pub fn greet() -> &'static str { \"hi\" }\n",
+    )];
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &code,
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    for i in 0..3 {
+        if i > 0 {
+            f.agent.on_with_files(
+                Kind::Coding,
+                coding::GREEN,
+                json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+                &code,
+            );
+        }
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::VERIFY,
+            verify_reply(),
+            &[("tests/greet_test.rs", RED_TEST_EDITED)],
+        );
+    }
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert!(!devruns(&wf).iter().any(|d| d["kind"] == "debug"), "{r}");
+    assert_eq!(r["wait"]["reason_code"], "red_tests_edited", "{r}");
+    let options: Vec<&str> = r["wait"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(options, ["restore_red_tests", "abort"], "{r}");
+    assert!(
+        r["wait"]["question"]
+            .as_str()
+            .unwrap()
+            .contains("so it cannot be approved"),
+        "{r}"
+    );
+    // The person cannot approve it either: the choice is not on offer.
+    let refused = wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "approve_red_edit", "note": "fine"}),
+        "local:test",
+    );
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(get(&wf, &id)["wait"]["reason_code"], "red_tests_edited");
 }

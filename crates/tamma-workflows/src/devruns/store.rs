@@ -592,11 +592,12 @@ pub struct Facts {
     /// The stated reason that accompanied `proposed_red_tests_sha256`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_red_change_reason: Option<String>,
-    /// Tamma's own guard refused the last green or session attempt's change to the tests (a
-    /// pre-existing tracked test edited without a cited requirement, or a diff too large to
-    /// review): a decision on red tests edited without a reason may not approve it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub red_edit_refused: bool,
+    /// The guarded-test hash the last green or session attempt left, when Tamma's own guard
+    /// checked it and refused nothing, and it changes no pre-existing tracked test: the only
+    /// edit a decision on red tests edited without a reason may approve (fail closed: an edit
+    /// with another hash, such as one verify refused, may only be restored).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_edit_approvable: Option<String>,
     /// Every test-contract change approved by `red_review` on this run, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approved_red_changes: Vec<ApprovedRedChange>,

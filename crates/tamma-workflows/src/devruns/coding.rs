@@ -117,15 +117,6 @@ pub fn is_red_edit_decision(reason: Option<&str>) -> bool {
     reason == Some(RED_TESTS_EDITED)
 }
 
-/// The last attempt's edit of the red tests: it passed the tests, but gave no reason.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnreasonedRedEdit {
-    /// The hash of the guarded test files as the attempt left them.
-    pub sha256: String,
-    /// The stage that refused it: green, the session or verify.
-    pub stage: String,
-}
-
 /// How a decision on edited red tests was resolved, for the `RED.EDIT.RESOLVED` event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedEditResolution {
@@ -690,10 +681,11 @@ pub struct State {
     /// the answer).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_answer_by: Option<String>,
-    /// The last attempt edited the red tests without a reason while they passed: what a
-    /// [`RED_TESTS_EDITED`] decision approves. Cleared by any other result.
+    /// The last attempt edited the red tests without a reason while they passed: the hash of
+    /// the guarded test files as it left them, what a [`RED_TESTS_EDITED`] decision approves.
+    /// Cleared by any other result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unreasoned_red_edit: Option<UnreasonedRedEdit>,
+    pub unreasoned_red_tests_sha256: Option<String>,
     /// Restore directions the Orchestrator has given this run (it may give one; then it
     /// approves, or a person decides).
     #[serde(default)]
@@ -996,7 +988,7 @@ impl State {
             review_direction_by: None,
             review_orc_directions: 0,
             review_answer_by: None,
-            unreasoned_red_edit: None,
+            unreasoned_red_tests_sha256: None,
             red_edit_orc_directions: 0,
             red_edit_resolutions: Vec::new(),
             review_resolutions: Vec::new(),
@@ -1509,10 +1501,7 @@ impl State {
                     None => {
                         next.proposed_red_tests_sha256 = None;
                         next.proposed_red_change_reason = None;
-                        next.unreasoned_red_edit = Some(UnreasonedRedEdit {
-                            sha256: sha,
-                            stage: SESSION.into(),
-                        });
+                        next.unreasoned_red_tests_sha256 = Some(sha);
                         next.revise(
                             SESSION,
                             SESSION,
@@ -1658,10 +1647,7 @@ impl State {
                     None => {
                         next.proposed_red_tests_sha256 = None;
                         next.proposed_red_change_reason = None;
-                        next.unreasoned_red_edit = Some(UnreasonedRedEdit {
-                            sha256: sha,
-                            stage: GREEN.into(),
-                        });
+                        next.unreasoned_red_tests_sha256 = Some(sha);
                         next.revise(
                             GREEN,
                             GREEN,
@@ -1738,14 +1724,10 @@ impl State {
                 };
                 // Verify spends green's budget: an edit the decision may approve, when the tests
                 // passed with it. (Self-review spends its own.)
-                next.unreasoned_red_edit = c
+                next.unreasoned_red_tests_sha256 = c
                     .red_tests_sha256
                     .clone()
-                    .filter(|_| stage == VERIFY && receipt.tests_passed == Some(true))
-                    .map(|sha256| UnreasonedRedEdit {
-                        sha256,
-                        stage: VERIFY.into(),
-                    });
+                    .filter(|_| stage == VERIFY && receipt.tests_passed == Some(true));
                 next.revise(
                     &stage,
                     to,
@@ -2434,7 +2416,7 @@ impl State {
 
     fn go(mut self, stage: &str) -> State {
         self.rerun = None;
-        self.unreasoned_red_edit = None;
+        self.unreasoned_red_tests_sha256 = None;
         self.stage = stage.into();
         self.is_revision = false;
         self.answered_result = None;
@@ -2503,7 +2485,7 @@ impl State {
         let key = Self::budget_key(from).to_owned();
         // Only an attempt refused for this very edit leaves something to approve.
         if code != RED_TESTS_EDITED {
-            self.unreasoned_red_edit = None;
+            self.unreasoned_red_tests_sha256 = None;
         }
         let used = self.attempts.get(&key).copied().unwrap_or(0) + 1;
         self.attempts.insert(key.clone(), used);
@@ -2536,7 +2518,7 @@ impl State {
             if key == GREEN {
                 // The tests passed and only the edit of the red tests stood in the way: a
                 // decision on the edit, never a debug hunt for a failure there is not.
-                if self.unreasoned_red_edit.is_some() {
+                if self.unreasoned_red_tests_sha256.is_some() {
                     return self.red_edit_wait("");
                 }
                 return self.debug_handoff();
@@ -2777,7 +2759,7 @@ impl State {
                     by: by.clone(),
                     note: text.clone(),
                 });
-                self.unreasoned_red_edit = None;
+                self.unreasoned_red_tests_sha256 = None;
                 let mut n = format!("The {who} decided that the failing tests written first stay as red wrote them: Tamma restores them before this attempt. Make them pass by changing the code; do not edit them.");
                 if let Some(d) = &text {
                     n.push_str(&format!(" Direction from the {who}: {d}"));
@@ -2795,7 +2777,8 @@ impl State {
                 self
             }
             CHOICE_APPROVE_RED_EDIT => {
-                let (Some(edit), Some(reason)) = (self.unreasoned_red_edit.clone(), text) else {
+                let (Some(sha), Some(reason)) = (self.unreasoned_red_tests_sha256.clone(), text)
+                else {
                     return self
                         .red_edit_wait("Approving the change needs its reason as the answer. ");
                 };
@@ -2806,20 +2789,16 @@ impl State {
                 });
                 self.approved_red_changes
                     .push(super::store::ApprovedRedChange {
-                        sha256: edit.sha256.clone(),
+                        sha256: sha.clone(),
                         reason: format!("Approved by the {who}: {reason}"),
                     });
-                self.red_tests_sha256 = Some(edit.sha256);
+                self.red_tests_sha256 = Some(sha);
                 self.red_tests_changed = true;
                 self.attempts.insert(GREEN.into(), 0);
                 self.failures.remove(GREEN);
-                // Verify refused it: verify runs again with the approved tests; else on from
-                // green, as after an approving red review.
-                if edit.stage == VERIFY {
-                    self.go(VERIFY)
-                } else {
-                    self.after_green()
-                }
+                // On as after an approving red review: to the refactor, or to verify again when
+                // the refactor is done (verify refused the edit).
+                self.after_green()
             }
             CHOICE_ABORT => self.terminal(HALT, "stopped", "Stopped by the person."),
             other => {
@@ -5915,13 +5894,7 @@ mod tests {
             .question
             .contains("the failing tests were edited (3 times)"));
         assert_eq!(s.stage, GREEN);
-        assert_eq!(
-            s.unreasoned_red_edit,
-            Some(UnreasonedRedEdit {
-                sha256: SHA2.into(),
-                stage: GREEN.into()
-            })
-        );
+        assert_eq!(s.unreasoned_red_tests_sha256, Some(SHA2.into()));
         assert!(
             matches!(s.decision(), DevDecision::Await(ref w) if w.reason_code.as_deref() == Some(RED_TESTS_EDITED))
         );
@@ -5966,7 +5939,7 @@ mod tests {
         s = s.advance(Some(&green(true, SHA2)), 0);
         s = s.advance(Some(&green(true, SHA2)), 0);
         s = s.advance(Some(&green(false, SHA)), 0);
-        assert_eq!(s.unreasoned_red_edit, None);
+        assert_eq!(s.unreasoned_red_tests_sha256, None);
         assert_eq!(
             s.pending.as_ref().map(|w| w.reason_code.as_str()),
             Some(NEEDS_DEBUG)
@@ -5976,7 +5949,7 @@ mod tests {
             .advance(Some(&green(true, SHA2)), 0)
             .advance(Some(&green(true, SHA)), 0);
         assert_eq!(
-            (s.stage.as_str(), s.unreasoned_red_edit.clone()),
+            (s.stage.as_str(), s.unreasoned_red_tests_sha256.clone()),
             (REFACTOR, None)
         );
     }
@@ -5995,7 +5968,7 @@ mod tests {
             Some(SHA),
             "red's tests still hold"
         );
-        assert_eq!(r.unreasoned_red_edit, None);
+        assert_eq!(r.unreasoned_red_tests_sha256, None);
         assert_eq!(r.red_edit_orc_directions, 1);
         assert_eq!(rerun(&r), (Some("red_tests_restored"), None, 0));
         let notes = r.last_notes.clone().unwrap();
@@ -6067,7 +6040,10 @@ mod tests {
             .starts_with("Approving the change needs its reason"));
         assert_eq!(bare.wait_seq, seq + 1);
         assert_eq!(bare.red_tests_sha256.as_deref(), Some(SHA));
-        assert!(bare.unreasoned_red_edit.is_some(), "still there to approve");
+        assert!(
+            bare.unreasoned_red_tests_sha256.is_some(),
+            "still there to approve"
+        );
         let typo = decide(&s, BY_PERSON, "aprove", Some("x"));
         assert!(typo
             .pending
@@ -6139,8 +6115,8 @@ mod tests {
 
     #[test]
     fn an_edit_verify_refused_with_passing_tests_is_decided_and_approved_into_verify() {
-        let verify_edit = |passed: bool| StepReceipt {
-            tests_passed: Some(passed),
+        let verify_edit = |passed: Option<bool>| StepReceipt {
+            tests_passed: passed,
             ..ok(
                 VERIFY,
                 CodingReceipt {
@@ -6157,24 +6133,26 @@ mod tests {
                 s = to_verify(s);
                 assert_eq!(s.stage, VERIFY);
             }
-            s = s.advance(Some(&verify_edit(true)), 0);
+            s = s.advance(Some(&verify_edit(Some(true))), 0);
         }
         assert_eq!(s.failures[GREEN], ["verify:red_tests_edited"; 3]);
         assert_eq!(s.pending.as_ref().unwrap().reason_code, RED_TESTS_EDITED);
-        assert_eq!(s.unreasoned_red_edit.as_ref().unwrap().stage, VERIFY);
+        assert_eq!(s.unreasoned_red_tests_sha256.as_deref(), Some(SHA2));
         let a = decide(&s, BY_PERSON, CHOICE_APPROVE_RED_EDIT, Some("fine"));
         assert_eq!(
             (a.stage.as_str(), a.red_tests_sha256.as_deref()),
             (VERIFY, Some(SHA2))
         );
-        // With the tests failing it is no edit to approve: debugging takes the wave.
+        // With no word that the tests passed it is no edit to decide: debugging takes the wave.
         let mut s = at_verify();
         for i in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
             if i > 0 {
                 s = to_verify(s);
             }
-            s = s.advance(Some(&verify_edit(false)), 0);
+            s = s.advance(Some(&verify_edit(None)), 0);
         }
+        assert_eq!(s.failures[GREEN], ["verify:red_tests_edited"; 3]);
+        assert_eq!(s.unreasoned_red_tests_sha256, None);
         assert_eq!(s.pending.as_ref().unwrap().reason_code, NEEDS_DEBUG);
     }
 

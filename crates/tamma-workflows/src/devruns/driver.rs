@@ -4805,7 +4805,9 @@ impl Workflows {
                             }
                         }
                     }
-                    facts.red_edit_refused = tracked_refused;
+                    facts.red_edit_approvable = c.red_tests_sha256.clone().filter(|_| {
+                        !tracked_refused && facts.changed_tracked_test_files.is_empty()
+                    });
                     if !tracked_refused && validated_edits.needs_base_verification() {
                         green_base_verify =
                             Some((validated_edits, hash_changed, raw_reason.clone()));
@@ -5775,7 +5777,10 @@ impl Workflows {
                 }
             }
         }
-        facts.red_edit_refused = tracked_refused;
+        facts.red_edit_approvable = c
+            .head_red_tests_sha256
+            .clone()
+            .filter(|_| !tracked_refused && facts.changed_tracked_test_files.is_empty());
         // An edit nobody refused is kept even without a reason: a decision may approve it, and
         // the run is then held to it (restores go back to it).
         if !tracked_refused && (raw_reason.is_some() || hash_changed) {
@@ -6267,14 +6272,17 @@ impl Workflows {
                         }
                     }
                     let handoff = w.reason_code.as_deref() == Some(coding::NEEDS_DEBUG);
-                    // Tamma's own guard refused the edit: nobody may approve it as it stands.
+                    // Only an edit Tamma's own guard checked and passed may be approved: any other
+                    // (refused, or never checked) may only be restored.
                     if fresh
                         && kind == Kind::Coding
                         && coding::is_red_edit_decision(w.reason_code.as_deref())
-                        && data.facts.red_edit_refused
+                        && !local_coding_state(&row)
+                            .and_then(|s| s.unreasoned_red_tests_sha256)
+                            .is_some_and(|sha| data.facts.red_edit_approvable.as_deref() == Some(sha.as_str()))
                     {
                         w.options.retain(|o| o.id != coding::CHOICE_APPROVE_RED_EDIT);
-                        w.question = format!("{} Tamma's own check refused the change to the tests (see the last notes), so it cannot be approved: restore them and try again, or stop.", w.question);
+                        w.question = format!("{} Tamma's own check refused the change to the tests (see the last notes), or did not check this change, so it cannot be approved: restore them and try again, or stop.", w.question);
                     }
                     // What Tamma itself saw of the tests, so the card never says more than it saw.
                     if handoff && fresh && kind == Kind::Coding {
