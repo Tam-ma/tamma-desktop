@@ -21,7 +21,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::error::Result;
 
 /// Bumped with each additive migration.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS thread_attempts (
     state TEXT NOT NULL,
     provider_instance_id TEXT,
     model_id TEXT,
+    requested_model TEXT,
     output TEXT,
     handoff TEXT,
     switched_from TEXT,
@@ -372,6 +373,10 @@ pub fn open(path: &Path) -> Result<Connection> {
         // The closed failure code a paired phone reads (#549).
         columns.push(("threads", "last_error_code"));
     }
+    if version < 6 {
+        // Separate requested model from authoritative provider-reported model_id.
+        columns.push(("thread_attempts", "requested_model"));
+    }
     for (table, column) in columns {
         let present: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
@@ -383,6 +388,20 @@ pub fn open(path: &Path) -> Result<Connection> {
                 "ALTER TABLE \"{table}\" ADD COLUMN \"{column}\" TEXT DEFAULT NULL"
             ))?;
         }
+    }
+    if version < 6 {
+        // Prior to v6, `thread_attempts.model_id` stored the selected/requested model rather than
+        // a provider-reported model. Move those legacy values to `requested_model` and leave
+        // `model_id` NULL so old selections are never presented as provider-reported models.
+        tx.execute_batch(
+            "UPDATE thread_attempts
+               SET requested_model = COALESCE(requested_model, model_id),
+                   model_id = NULL
+             WHERE model_id IS NOT NULL;
+             UPDATE threads
+               SET model_id = NULL
+             WHERE panel_id IS NULL AND model_id IS NOT NULL;",
+        )?;
     }
     tx.execute(
         "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)

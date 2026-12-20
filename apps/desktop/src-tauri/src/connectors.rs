@@ -45,6 +45,7 @@ fn err(code: &str, message: impl Into<String>) -> CommandError {
     CommandError {
         code: code.to_owned(),
         message: message.into(),
+        details: None,
     }
 }
 

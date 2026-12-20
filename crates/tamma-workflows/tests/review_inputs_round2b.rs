@@ -21,12 +21,17 @@ fn restarted_screen_checks_read_preview_scripts_and_pass_legacy_design_checks_to
         .unwrap();
     let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
     let outputs = json!({"ux_design":{"checkable_items":[{"id":"focus","screenId":"invoices","expectation":"Show keyboard focus"}]}});
-    for (preview, reason) in [(" ", "no_ui_detected"), ("serve", "no_app_to_test")] {
-        std::fs::write(
-            repo.join("package.json"),
-            json!({"scripts":{"dev":" ", "preview":preview}}).to_string(),
-        )
-        .unwrap();
+    for (pkg, reason) in [
+        (
+            json!({"scripts":{"dev":" ", "preview":"serve"}}),
+            "no_ui_detected",
+        ),
+        (
+            json!({"dependencies":{"react":"19.0.0"}, "scripts":{"dev":" "}}),
+            "no_app_to_test",
+        ),
+    ] {
+        std::fs::write(repo.join("package.json"), pkg.to_string()).unwrap();
         let started = wf
             .workflow_start(
                 json!({"definition_id":"adl.issue-to-pr","repo_path":repo,"wait":false}),

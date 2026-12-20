@@ -135,6 +135,15 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
             q["id"].as_str().unwrap_or_default(),
             clip(q["text"].as_str().unwrap_or_default())
         ));
+        let opts: Vec<&str> = q["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|o| o.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .collect();
+        if !opts.is_empty() {
+            text.push_str(&format!(" (suggested answers: {})", opts.join(" | ")));
+        }
     }
     if ask.draft_document.is_some_and(|d| !d.trim().is_empty()) {
         text.push_str(
@@ -142,7 +151,7 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
         );
     }
     text.push_str(&format!(
-        "\nAnswer it yourself with workflow.answer (workflow_id {wf_id}, choice one of [{options}], and answers [{{question_id, answer}}] or note with your guidance) whenever the request, the run's documents or your own knowledge settle it; the run goes on at once. Only when a decision is genuinely the person's (a product choice only they can make), ask them in chat with chat.ask and pass their answer on with workflow.answer, or give them the card with workflow.ask_person (workflow_id {wf_id}). Never tell the person to answer a card for you.",
+        "\nAnswer it yourself with workflow.answer (workflow_id {wf_id}, choice one of [{options}], and answers [{{question_id, answer}}] or note with your guidance) whenever the request, the run's documents or your own knowledge settle it; the run goes on at once. When answering any detail the person did not specify, never invent extra blocking or rejection rules that narrow an explicit rule or rejection list in the original request. Only when a decision is genuinely the person's (a product choice only they can make), ask them in chat with chat.ask (passing structured questions and suggested options) and pass their answer on with workflow.answer, or give them the card with workflow.ask_person (workflow_id {wf_id}). Never tell the person to answer a card for you.",
         wf_id = wf.workflow_id,
         options = ask.options.join(", ")
     ));
@@ -199,6 +208,20 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
 pub(crate) fn held(conn: &Connection, kind: &str, id: &str, wait_id: &str) -> Result<bool> {
     Ok(crate::inputs::kept(conn, SCOPE, &key(kind, id))?
         .is_some_and(|e| e["wait_id"].as_str() == Some(wait_id)))
+}
+
+/// Whether the wait `wait_id` of `(kind, id)` is currently shown to the person (either not held
+/// for the Orchestrator, or held while the Orchestrator awaits their reply in chat).
+pub(crate) fn awaiting_person(
+    conn: &Connection,
+    kind: &str,
+    id: &str,
+    wait_id: &str,
+) -> Result<bool> {
+    Ok(match crate::inputs::kept(conn, SCOPE, &key(kind, id))? {
+        Some(e) if e["wait_id"].as_str() == Some(wait_id) => e["awaiting_chat"] == true,
+        _ => true,
+    })
 }
 
 /// Drops the hold on `(kind, id)`: it was answered.
@@ -268,10 +291,11 @@ fn target(conn: &Connection, workflow_id: &str, run_id: Option<&str>) -> Result<
         .collect::<std::result::Result<Vec<_>, _>>()?;
     for id in runs.iter().filter(|id| picks(id)) {
         let row = crate::requirements::store::load(conn, id)?;
-        // A Tamma AI run's wait is answered by the person only.
-        if let Some(wait) = row.wait.as_ref().filter(|_| {
-            row.phase == crate::requirements::store::phase::HUMAN && row.engine == "local"
-        }) {
+        if let Some(wait) = row
+            .wait
+            .as_ref()
+            .filter(|_| row.phase == crate::requirements::store::phase::HUMAN)
+        {
             return Ok(Some(Target::Requirements(id.clone(), wait.wait_id.clone())));
         }
     }
@@ -382,8 +406,17 @@ impl Workflows {
             };
             if asked_in_chat {
                 for (k, mut e) in entries {
+                    let already = e["awaiting_chat"] == true;
                     e["awaiting_chat"] = json!(true);
                     crate::inputs::keep(tx, SCOPE, &k, &e)?;
+                    if !already {
+                        crate::engine::set_stage_waiting_on_person(
+                            tx,
+                            e["workflow_id"].as_str(),
+                            true,
+                            "requirements",
+                        )?;
+                    }
                 }
                 return Ok(0);
             }
@@ -459,6 +492,20 @@ impl Workflows {
             }
             Target::Requirements(run_id, wait_id) => {
                 let choice = choice.ok_or_else(|| WorkflowError::invalid("choice is required"))?;
+                // Requirements ask-stage questions are gated by `orc.resolve.ambiguity`
+                // (never applies to devrun waits or escalations). Check here as well as
+                // inside `requirements_answer` so a stale hold cannot be answered by the
+                // Orchestrator when the policy keeps it for the person.
+                self.read(|c| {
+                    let row = crate::requirements::store::load(c, &run_id)?;
+                    if row.stage == crate::requirements::policy::ASK
+                        && (choice == crate::requirements::policy::CHOICE_ANSWER
+                            || choice == crate::requirements::policy::CHOICE_PROCEED)
+                    {
+                        person_only(c, crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY)?;
+                    }
+                    Ok(())
+                })?;
                 let v = self.requirements_answer_by(&run_id, &wait_id, &choice, args, note, BY)?;
                 Ok(json!({"answered": REQUIREMENTS, "run_id": run_id, "answered_by": BY, "run": v}))
             }

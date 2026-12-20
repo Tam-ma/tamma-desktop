@@ -770,39 +770,145 @@ pub struct Declared {
     pub templates: BTreeSet<String>,
 }
 
+/// Parses one or more JS/TS string literals joined by `+` (including across line breaks), e.g.
+/// `'part 1 ' +\n 'part 2'`, starting at `start`. Returns `(unescaped_text, is_template)`.
+fn parse_js_string_concat(src: &str, mut pos: usize) -> Option<(String, bool)> {
+    const MAX_PARTS: usize = 16;
+    let bytes = src.as_bytes();
+    let mut joined = String::new();
+    let mut is_template = false;
+    let mut parts = 0usize;
+    loop {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let quote = *bytes.get(pos)?;
+        if !matches!(quote, b'\'' | b'"' | b'`') {
+            return None;
+        }
+        pos += 1;
+        let lit_start = pos;
+        let mut closed = false;
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if b == b'\\' {
+                pos = (pos + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'\n' && quote != b'`' {
+                break;
+            }
+            if b == quote {
+                let raw = &src[lit_start..pos];
+                if quote == b'`' && raw.contains("${") {
+                    is_template = true;
+                }
+                joined.push_str(&unescape(raw));
+                pos += 1;
+                closed = true;
+                break;
+            }
+            pos += 1;
+        }
+        if !closed {
+            return None;
+        }
+        parts += 1;
+        if parts >= MAX_PARTS {
+            break;
+        }
+        let after_lit = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if bytes.get(pos) == Some(&b'+') {
+            pos += 1;
+        } else {
+            let _ = after_lit;
+            break;
+        }
+    }
+    Some((joined, is_template))
+}
+
 /// The tests the added lines declare (see [`Declared`]).
 pub fn declared_tests(added: &str) -> Declared {
     use regex::Regex;
+    use std::collections::BTreeMap;
     use std::sync::OnceLock;
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(
-            r#"(?x)
-            \b(?:fn|def|func|void|fun)\s+([A-Za-z_][A-Za-z0-9_]*)
-            | \b(?:test|it)(?:\.(?:only|concurrent|failing))?\s*\(\s*
-              (?:'((?:[^'\\\n]|\\.)*)'|"((?:[^"\\\n]|\\.)*)"|`((?:[^`\\\n]|\\.)*)`)
-            "#,
-        )
-        .ok()
+    static FN_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static BIND_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static CALL_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static IDENT_ARG_RE: OnceLock<Option<Regex>> = OnceLock::new();
+
+    let fn_re = FN_RE
+        .get_or_init(|| Regex::new(r"\b(?:fn|def|func|void|fun)\s+([A-Za-z_][A-Za-z0-9_]*)").ok());
+    let bind_re = BIND_RE.get_or_init(|| {
+        Regex::new(r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*").ok()
     });
+    let call_re = CALL_RE
+        .get_or_init(|| Regex::new(r"\b(?:test|it)(?:\.(?:only|concurrent|failing))?\s*\(").ok());
+    let ident_arg_re =
+        IDENT_ARG_RE.get_or_init(|| Regex::new(r"^\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*[,)]").ok());
+
     let mut declared = Declared::default();
-    let Some(re) = re else {
-        return declared;
+    if let Some(re) = fn_re {
+        for c in re.captures_iter(added) {
+            if let Some(n) = c
+                .get(1)
+                .map(|m| m.as_str().trim())
+                .filter(|n| !n.is_empty())
+            {
+                declared.names.insert(n.to_owned());
+            }
+        }
+    }
+
+    // Collect simple static string bindings (`const TITLE = 'a' +\n 'b'`) so `test(TITLE, ...)`
+    // resolves to its exact literal title (common when linters wrap long test titles).
+    let mut bindings: BTreeMap<&str, Vec<(String, bool)>> = BTreeMap::new();
+    if let Some(re) = bind_re {
+        for c in re.captures_iter(added) {
+            let Some(name) = c.get(1).map(|m| m.as_str()) else {
+                continue;
+            };
+            let Some(val_start) = c.get(0).map(|m| m.end()) else {
+                continue;
+            };
+            if let Some(parsed) = parse_js_string_concat(added, val_start) {
+                bindings.entry(name).or_default().push(parsed);
+            }
+        }
+    }
+
+    let mut record = |raw: String, is_template: bool| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if is_template {
+            declared.templates.insert(trimmed.to_owned());
+        } else {
+            declared.names.insert(trimmed.to_owned());
+        }
     };
-    for c in re.captures_iter(added) {
-        // Only a backtick title is a template literal; in quotes `${x}` is plain text.
-        if let Some(t) = c
-            .get(4)
-            .map(|m| m.as_str().trim())
-            .filter(|t| t.contains("${"))
-        {
-            declared.templates.insert(unescape(t));
-        } else if let Some(n) = (1..=4)
-            .find_map(|i| c.get(i))
-            .map(|m| unescape(m.as_str().trim()))
-            .filter(|n| !n.is_empty())
-        {
-            declared.names.insert(n);
+
+    if let Some(re) = call_re {
+        for m in re.find_iter(added) {
+            let arg_start = m.end();
+            if let Some((text, is_template)) = parse_js_string_concat(added, arg_start) {
+                record(text, is_template);
+            } else if let Some(ident_re) = ident_arg_re {
+                if let Some(c) = ident_re.captures(&added[arg_start..]) {
+                    if let Some(name) = c.get(1).map(|m| m.as_str()) {
+                        if let Some(vals) = bindings.get(name) {
+                            for (text, is_template) in vals {
+                                record(text.clone(), *is_template);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     declared
@@ -911,7 +1017,7 @@ fn unescape(title: &str) -> String {
 }
 
 /// The name a failing test has in its file: after the last `::`, ` › ` or ` > `.
-fn leaf_of(name: &str) -> &str {
+pub(crate) fn leaf_of(name: &str) -> &str {
     [" › ", " > ", "::"]
         .iter()
         .fold(name, |n, sep| n.rsplit(sep).next().unwrap_or(n))
@@ -2025,7 +2131,7 @@ fn lf_only(bytes: &[u8]) -> Vec<u8> {
 
 /// The part of a file that holds its tests: all of a test file; in another file, its
 /// [`test_code`], or the whole file when it has none.
-fn test_part(path: &str, bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn test_part(path: &str, bytes: &[u8]) -> Vec<u8> {
     if is_test_path(path) {
         return bytes.to_vec();
     }
@@ -2119,6 +2225,145 @@ fn without_shebang(text: &str) -> &str {
     } else {
         text
     }
+}
+
+/// Clean Rust source text of every test item in `text` (without frame headers or NUL separators),
+/// or `None` when `text` has no Rust test items (or cannot be parsed). Used for test-level
+/// diffing of inline Rust tests without touching production code above `#[cfg(test)]`.
+pub(crate) fn rust_inline_test_source(text: &str) -> Option<String> {
+    std::thread::scope(|scope| {
+        let nesting = std::thread::Builder::new()
+            .name("rust-test-nesting-src".into())
+            .spawn_scoped(scope, || nesting(without_shebang(text)))
+            .ok()?
+            .join()
+            .ok()??;
+        if nesting.cost > MAX_NESTING_COST || nesting.depth > MAX_BRACKET_DEPTH {
+            return None;
+        }
+        std::thread::Builder::new()
+            .name("rust-test-src".into())
+            .stack_size(BASE_STACK + nesting.cost * STACK_PER_NESTING)
+            .spawn_scoped(scope, || parsed_inline_test_source(text))
+            .ok()?
+            .join()
+            .ok()?
+    })
+}
+
+fn parsed_inline_test_source(text: &str) -> Option<String> {
+    let file = syn::parse_file(text).ok()?;
+    if file.attrs.iter().any(names_test) {
+        return Some(text.to_owned());
+    }
+    let mut found = TestSpans::default();
+    found.within("file", "", &file.attrs, |found| {
+        syn::visit::Visit::visit_file(found, &file);
+    });
+    if !found.tests {
+        return None;
+    }
+    let skipped = if text.starts_with('\u{feff}') { 3 } else { 0 }
+        + file.shebang.as_ref().map_or(0, String::len);
+    let mut out = String::new();
+    for (_, r) in &found.pieces {
+        if let Some(slice) = text.get(skipped + r.start..skipped + r.end) {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(slice);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Replaces ONLY the inline test spans in `base_rs` with the inline test spans from `now_rs`,
+/// keeping every production item in `base_rs` intact. Used during base-implementation verification
+/// so editing both a Rust function and its inline `#[test]` tests the new test against the BASE
+/// implementation rather than copying the new implementation into scratch.
+pub(crate) fn overlay_rust_inline_tests(base_rs: &str, now_rs: &str) -> Option<String> {
+    let now_tests = rust_inline_test_source(now_rs)?;
+    overlay_rust_inline_test_text(base_rs, &now_tests)
+}
+
+/// Replaces the inline test spans of `base_rs` with `replacement_tests`, keeping every
+/// non-test production item of `base_rs` verbatim.
+pub(crate) fn overlay_rust_inline_test_text(
+    base_rs: &str,
+    replacement_tests: &str,
+) -> Option<String> {
+    std::thread::scope(|scope| {
+        let nesting = std::thread::Builder::new()
+            .name("rust-test-overlay-nest".into())
+            .spawn_scoped(scope, || nesting(without_shebang(base_rs)))
+            .ok()?
+            .join()
+            .ok()??;
+        if nesting.cost > MAX_NESTING_COST || nesting.depth > MAX_BRACKET_DEPTH {
+            return None;
+        }
+        std::thread::Builder::new()
+            .name("rust-test-overlay".into())
+            .stack_size(BASE_STACK + nesting.cost * STACK_PER_NESTING)
+            .spawn_scoped(scope, || {
+                let file = syn::parse_file(base_rs).ok()?;
+                if file.attrs.iter().any(names_test) {
+                    return Some(replacement_tests.to_owned());
+                }
+                let mut found = TestSpans::default();
+                found.within("file", "", &file.attrs, |found| {
+                    syn::visit::Visit::visit_file(found, &file);
+                });
+                let skipped = if base_rs.starts_with('\u{feff}') {
+                    3
+                } else {
+                    0
+                } + file.shebang.as_ref().map_or(0, String::len);
+                let mut ranges: Vec<(usize, usize)> = found
+                    .pieces
+                    .iter()
+                    .filter_map(|(_, r)| {
+                        let s = skipped + r.start;
+                        let e = skipped + r.end;
+                        (s <= e && e <= base_rs.len()).then_some((s, e))
+                    })
+                    .collect();
+                ranges.sort_by_key(|(s, e)| (*s, *e));
+                // Merge overlapping/nested spans so we never splice twice.
+                let mut merged: Vec<(usize, usize)> = Vec::new();
+                for (s, e) in ranges {
+                    if let Some((_, last_e)) = merged.last_mut() {
+                        if s <= *last_e {
+                            *last_e = (*last_e).max(e);
+                            continue;
+                        }
+                    }
+                    merged.push((s, e));
+                }
+                let mut out = String::with_capacity(base_rs.len() + replacement_tests.len() + 2);
+                let mut cursor = 0usize;
+                for (s, e) in merged {
+                    if cursor < s {
+                        out.push_str(&base_rs[cursor..s]);
+                    }
+                    cursor = cursor.max(e);
+                }
+                if cursor < base_rs.len() {
+                    out.push_str(&base_rs[cursor..]);
+                }
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(replacement_tests);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                Some(out)
+            })
+            .ok()?
+            .join()
+            .ok()?
+    })
 }
 
 /// [`rust_test_code`] on the thread that reads it.
@@ -2712,6 +2957,16 @@ const SOURCE_EXTENSIONS: &[&str] = &[
     "rs", "py", "js", "jsx", "mjs", "cjs", "ts", "tsx", "go", "cs", "java", "kt", "swift", "rb",
     "php", "ex", "exs",
 ];
+
+/// Whether `bytes` of a file at `path` holds tests (same rule as [`holds_tests`], operating on
+/// in-memory bytes such as a git base blob or pre-run snapshot).
+pub(crate) fn holds_tests_bytes(path: &str, bytes: &[u8]) -> bool {
+    let source = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SOURCE_EXTENSIONS.contains(&e));
+    is_test_path(path) || (source && test_code(path, bytes).is_some())
+}
 
 /// Whether the file at `path` in `root` holds tests: [`is_test_path`] names it, or it is a
 /// source file with [`test_code`] in it (a test line, a test module whatever attribute its
@@ -9443,6 +9698,40 @@ mod tests {
             ("src/a.ts", "  update(name: string): void {"),
             ("src/a.js", "window.postMessage(data, '*');"),
         ]);
+    }
+
+    #[test]
+    fn declared_tests_parses_multiline_concatenated_and_const_js_titles() {
+        let js = r#"
+const LONG_TITLE =
+  'We split a $0.05 tip by shares 1:1:1 and each of us was charged 2 cents, ' +
+  'so the balances no longer add up to zero.';
+
+test(
+  'ac1_multiline_concat ' +
+    'title wrapped for lint',
+  () => {},
+);
+
+t.test(LONG_TITLE, () => {});
+it("plain title", () => {});
+test(`case ${currency}`, () => {});
+test('dynamic ' + suffix, () => {});
+"#;
+        let d = declared_tests(js);
+        assert!(
+            d.names
+                .contains("We split a $0.05 tip by shares 1:1:1 and each of us was charged 2 cents, so the balances no longer add up to zero."),
+            "{d:?}"
+        );
+        assert!(
+            d.names
+                .contains("ac1_multiline_concat title wrapped for lint"),
+            "{d:?}"
+        );
+        assert!(d.names.contains("plain title"), "{d:?}");
+        assert!(d.templates.contains("case ${currency}"), "{d:?}");
+        assert!(!d.names.contains("dynamic"), "{d:?}");
     }
 }
 

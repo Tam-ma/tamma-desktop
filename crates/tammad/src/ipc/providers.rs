@@ -16,7 +16,7 @@
 //! | `provider.routing.chain.set` / `remove` / `simulate` / `select` | Ordered chains, tiers, policies, admission and a person's one-turn pick (D3-4) |
 //! | `provider.routing.switching.set` | "When one runs out" settings on every chain, never touching rankings |
 //! | `provider.sandbox.local_server` / `.set` | Whether agent commands may run local servers and reach them (action `net.listen.local`, on by default, never asked), and what the sandbox gives them; set is the off switch (Desktop session only) |
-//! | `provider.roles.get` / `set` | Each kind of work (role) and its ranked accounts and models, with a suggested ranking per role (`suggested_by_role`, from signed-in accounts and the models they list) |
+//! | `provider.roles.get` / `set` | Each canonical role the active tier's implemented flows run AI turns as (`tier`: local, lite or full) and its ranked accounts and models, with a suggested ranking per role (`suggested_by_role`, from signed-in accounts and the models they list) |
 //! | `provider.turn.run` | Fenced dispatch with automatic failover, handoff and budget admission (blocking, unchanged) |
 //! | `provider.mcp.handshake` | `tamma mcp` reports that the harness asked for its tool list (`nonce`, `tools`). Only a nonce a running attempt armed counts, once; unknown nonces are ignored. A completed OpenCode turn that never listed Tamma's tools marks the account (#677) |
 //! | `provider.account.setup.check` | Explicit binary / profile / auth / endpoint check with ToS-safe setup steps (Wave 13D) |
@@ -73,7 +73,7 @@ pub(crate) fn require_rankings(
 ) -> Result<(), RpcError> {
     // Injected workflow ports (not the accounts) do this work.
     let only: Option<&[&str]> = match method {
-        "orc.chat" => Some(&["chat"]),
+        "orc.chat" => Some(&["orchestrator"]),
         _ => return Ok(()),
     };
     if !state.workflows_use_accounts {
@@ -457,6 +457,15 @@ fn call(
                 params(raw)?,
             );
         }
+        "provider.cli.install.direct" => {
+            let gate = install_gate(state);
+            return super::cli_install::start_direct(
+                hub,
+                gate,
+                tamma_providers::cli_install::running_elevated(),
+                params(raw)?,
+            );
+        }
         "provider.account.login.terminal" => {
             let p: LoginTerminalParams = params(raw)?;
             let Some(launch) = hub
@@ -557,7 +566,16 @@ fn call(
         }
         "provider.routing.chain.remove" => hub.remove_chain(params::<ChainRemoveSpec>(raw)?),
         "provider.routing.simulate" => hub.simulate(params::<RouteSpec>(raw)?),
-        "provider.roles.get" => Ok(hub.roles(params::<RolesGetSpec>(raw)?)),
+        // The page lists exactly the roles the active tier's implemented flows run AI turns
+        // as (CT-2), and says which tier that is.
+        "provider.roles.get" => {
+            let mut spec = params::<RolesGetSpec>(raw)?;
+            let tier = crate::flow_roles::active_tier(state.brain.as_deref());
+            spec.visible = Some(crate::flow_roles::settings_roles(tier));
+            let mut view = hub.roles(spec);
+            view["tier"] = json!(tier);
+            Ok(view)
+        }
         "provider.roles.set" => hub.set_roles(params::<RolesSetSpec>(raw)?),
         "provider.routing.select" => hub.select(params::<RouteSpec>(raw)?),
         // Desktop only (see `governance::required_action`): the person takes the account

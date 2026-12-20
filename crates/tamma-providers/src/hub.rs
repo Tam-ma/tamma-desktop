@@ -57,6 +57,10 @@ use crate::usage::{PlanLimit, ProbeApply, Unavailability, UsageSample, UsageStat
 /// 2: removing an account frees its id (version 1 kept a tombstone that blocked it forever).
 const STATE_VERSION: u32 = 2;
 
+/// Beside `state.json`: the file as a version from before the 15 canonical roles saved it,
+/// kept once when this version first moves its rankings, so that version can be restored.
+pub const PRE_CANONICAL_BACKUP: &str = "state.pre-roles-canonical.json";
+
 /// Where provider processes inherit their base environment from.
 #[derive(Debug, Clone)]
 pub enum AmbientEnv {
@@ -515,10 +519,10 @@ impl RouteSpec {
 pub struct TurnPlace {
     /// The step inside the stage (`assess-1`, `design-1`, `produce:r0:a1`).
     pub step_id: Option<String>,
-    /// The role that does the step, when it is not the routing role (`role`): a requirements
-    /// step is the `product_owner`'s, a coding step the `developer`'s, `tester`'s or
-    /// `senior_developer`'s, while their turns route by the `planner` or `implementer` ranking.
-    pub step_role: Option<String>,
+    /// The stage label when it differs from `stage_id` (e.g. coding stage `design`, `red`, `green`).
+    pub stage: Option<String>,
+    /// The Brain step's original raw role (e.g. `planner`, `implementer`), for debugging only.
+    pub brain_role: Option<String>,
     /// The agent's sub-thread.
     pub sub_thread_id: Option<String>,
     /// The turn registry's id for the live turn (its streamed and act events' `turnId`).
@@ -735,9 +739,10 @@ pub const CONTEXT_TOO_SMALL: &str = "context_too_small";
 
 /// Planning and coding: work a weak model never does unless the person ranked it by name.
 fn plans_or_codes(routing_role: Option<&str>) -> bool {
+    // DevOps shared the developer's ranking on the grouped Roles page, and still counts.
     matches!(
-        crate::roles::work_role_id(routing_role),
-        "architect" | "developer"
+        crate::roles::recorded_role(routing_role).as_str(),
+        "architect" | "developer" | "devops"
     )
 }
 
@@ -962,6 +967,109 @@ fn pin_option_name(id: &str) -> &'static str {
     }
 }
 
+/// Resolves the `ModelOption` list used for automatic role-default `TurnOptions` when the
+/// selected chain entry left `model` blank (meaning "use the account's default model").
+///
+/// Explicit user pins are still validated against `model_options(..., &selection.model)`; this
+/// fallback only lets unpinned turns pick their role's default reasoning effort when an account
+/// like `claude-Hamza` runs on its CLI default model (`selection.model == ""`).
+fn default_turn_option_candidates(
+    inst: &ProviderInstance,
+    selected_model: &str,
+) -> Vec<crate::driver::ModelOption> {
+    if !selected_model.trim().is_empty() {
+        return model_options(&inst.driver, &inst.config, selected_model);
+    }
+    if let Some(m) = inst
+        .default_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        return model_options(&inst.driver, &inst.config, m);
+    }
+    if let Some(m) = inst
+        .config
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        return model_options(&inst.driver, &inst.config, m);
+    }
+    match inst.driver {
+        DriverKind::ClaudeAgent => {
+            if inst.models.is_empty()
+                || inst
+                    .models
+                    .iter()
+                    .any(|m| !model_options(&inst.driver, &inst.config, m).is_empty())
+            {
+                // `claude::model_options` also gates on `StreamJson` transport, so the
+                // `agent_sdk` bridge still returns `Vec::new()`.
+                model_options(&inst.driver, &inst.config, "opus")
+            } else {
+                Vec::new()
+            }
+        }
+        DriverKind::Codex => inst
+            .models
+            .iter()
+            .find_map(|m| {
+                let opts = model_options(&inst.driver, &inst.config, m);
+                (!opts.is_empty()).then_some(opts)
+            })
+            .unwrap_or_else(|| {
+                if inst.models.is_empty() {
+                    model_options(&inst.driver, &inst.config, "gpt-5")
+                } else {
+                    Vec::new()
+                }
+            }),
+        _ => Vec::new(),
+    }
+}
+
+/// Default reasoning effort when the caller did not pin explicit `TurnOptions`, by the
+/// canonical role the turn routes as (older names such as `implementer`, `planner`,
+/// `security` or `lead` read as theirs: [`crate::roles::routing_role`]):
+/// - Structured, non-coding roles (`orchestrator`, `product_owner`, `architect`, `reviewer`,
+///   `researcher`, `ux_designer`, `tech_writer`, `scrum_master`, `support`): `"low"` whenever
+///   the selected model advertises it, so chat, requirements, planning briefs and diff reviews
+///   stay responsive instead of spending heavy reasoning budgets on small structured turns.
+/// - Roles that code, test or operate systems (`developer`, `devops`, `sre`, `dba`, `tester`)
+///   and security review (`pentester`, where shallow reasoning costs the most): `"medium"`
+///   whenever the model advertises it (the catalog default for Claude Opus 5.5 and Codex
+///   GPT-5/6, so CLI defaults do not silently escalate unpinned coding turns to
+///   `high`/`xhigh`).
+fn default_role_turn_options(
+    role: Option<&str>,
+    supported: &[crate::driver::ModelOption],
+) -> Option<TurnOptions> {
+    use crate::roles::CanonicalRole as R;
+    let role = role.map(str::trim).filter(|r| !r.is_empty())?;
+    let desired = match crate::roles::routing_role(role)? {
+        R::Orchestrator
+        | R::ProductOwner
+        | R::Architect
+        | R::Reviewer
+        | R::Researcher
+        | R::UxDesigner
+        | R::TechWriter
+        | R::ScrumMaster
+        | R::Support => "low",
+        R::Developer | R::Devops | R::Sre | R::Dba | R::Tester | R::Pentester => "medium",
+    };
+    let has_desired = supported
+        .iter()
+        .find(|opt| opt.id == "reasoning_effort")
+        .is_some_and(|opt| opt.choice_ids().contains(&desired));
+    has_desired.then(|| TurnOptions {
+        reasoning_effort: Some(desired.into()),
+        fast_mode: None,
+    })
+}
+
 /// Key of one `(account, model)` entry in a turn's exclusion set (an account alone is its
 /// fold key).
 fn entry_key(inst: &ProviderInstance, model: &str) -> String {
@@ -972,11 +1080,14 @@ fn entry_key_of(instance_id: &str, model: &str) -> String {
     format!("{}\u{0}{model}", instance_id.to_ascii_lowercase())
 }
 
-/// A review turn: it names the authors, or it is reviewer work. Reviews never resume or are
-/// handed another session's conversation.
+/// A review turn: it names the authors, or it is reviewer or `pentester` (security review)
+/// work. Reviews never resume or are handed another session's conversation.
 fn is_review(spec: &TurnSpec) -> bool {
     !spec.review_authors.is_empty()
-        || crate::roles::work_role_id(spec.role.as_deref()) == "reviewer"
+        || matches!(
+            crate::roles::recorded_role(spec.role.as_deref()).as_str(),
+            "reviewer" | "pentester"
+        )
 }
 
 /// A review attempt that changed nothing, so its work can always be given to the next reviewer,
@@ -1141,13 +1252,18 @@ pub struct ChainSetSpec {
 pub struct RolesGetSpec {
     #[serde(default)]
     pub project_id: Option<String>,
+    /// The roles the page lists: the active tier's (`SettingsRoles(T)`, set by the daemon from
+    /// its flow registry, never by the caller). `None` lists all 15.
+    #[serde(skip)]
+    pub visible: Option<Vec<crate::roles::CanonicalRole>>,
 }
 
 /// One kind of work's ranking (`provider.roles.set`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoleRanking {
-    /// A work role id (`developer`, `reviewer`, …; see [`crate::roles::WORK_ROLES`]).
+    /// A canonical role id (`developer`, `product_owner`, …; see
+    /// [`crate::roles::CanonicalRole`]).
     pub role: String,
     pub entries: Vec<crate::chains::ChainEntry>,
     /// The role's allow / deny rules. Omitted: the rules already saved are kept.
@@ -1420,7 +1536,7 @@ fn switch_chain(state: &HubState, request: &RoutingRequest) -> Result<ProviderCh
     if !state.chains.is_ranked(request) {
         return Err(crate::roles::needs_ranking(
             request.project.as_deref(),
-            &[crate::roles::work_role_id(request.role.as_deref())],
+            &[&crate::roles::recorded_role(request.role.as_deref())],
         ));
     }
     state.resolve_turn_chain(request, None, &[], &[], false)
@@ -1575,7 +1691,10 @@ fn preview_route_switch(
         }
     });
     let mut matching = candidates.iter().filter(|d| {
-        d.instance_id.eq_ignore_ascii_case(target) && requested_model.is_none_or(|m| m == d.model)
+        d.instance_id.eq_ignore_ascii_case(target)
+            && requested_model.is_none_or(|m| {
+                m == d.model || instance.effective_model(&d.model).is_some_and(|em| em == m)
+            })
     });
     if let Some(first) = matching.next() {
         let mut entries = std::iter::once(first).chain(matching);
@@ -2084,6 +2203,34 @@ fn limits_exclusion(d: &CandidateDecision) -> bool {
     })
 }
 
+/// The record of a higher-ranked account/model being skipped because its driver cannot enforce
+/// the turn's tool allowlist or turn budget: closed metadata only (account ids, models, role,
+/// chain, reason — never free-form task or prompt text).
+fn restrictions_skipped_event(
+    e: &Episode,
+    from: &CandidateDecision,
+    to: &Selection,
+) -> ProviderEvent {
+    ProviderEvent::new(
+        ev::RESTRICTIONS_SKIPPED,
+        json!({
+            "workflowId": e.workflow_id,
+            "role": crate::roles::recorded_role(e.role.as_deref()),
+            "chainId": e.chain_id,
+            "chainRevision": e.chain_revision,
+            "fromAccountId": from.instance_id,
+            "fromModel": from.model,
+            "fromPosition": from.position,
+            "toAccountId": to.instance_id,
+            "toModel": to.model,
+            "toPosition": to.position,
+            "reason": "restrictions_unenforced",
+        }),
+    )
+    .tag(ev::TAG_WORKFLOW, e.workflow_id.as_str())
+    .tag(ev::TAG_INSTANCE, from.instance_id.as_str())
+}
+
 /// The record of work moving off a used-up account: account ids, model, window and reset time
 /// only (never an account label or email).
 fn fell_back_event(
@@ -2103,7 +2250,7 @@ fn fell_back_event(
     ProviderEvent::new(
         ev::QUOTA_FELL_BACK,
         json!({
-            "workflowId": e.workflow_id, "role": e.role, "mode": mode,
+            "workflowId": e.workflow_id, "role": crate::roles::recorded_role(e.role.as_deref()), "mode": mode,
             "fromAccountId": from.instance_id, "fromModel": from.model, "fromReason": reason,
             "toAccountId": to.instance_id, "toModel": to.model, "toPosition": to.position,
             "window": window, "resetsAt": resets_at,
@@ -2363,9 +2510,9 @@ fn suspension(
     }
 }
 
-/// The role a turn is recorded under: the role that does its step, else its routing role.
+/// The canonical role whose model list ran the turn ([`crate::roles::recorded_role`]).
 fn recorded_role(spec: &TurnSpec) -> String {
-    crate::turn_usage::canonical_role(spec.place.step_role.as_deref().or(spec.role.as_deref()))
+    crate::roles::recorded_role(spec.role.as_deref())
 }
 
 /// The usage record's [`crate::turn_usage::TurnTrace`]: where the turn sat in its run and how
@@ -2374,18 +2521,45 @@ fn turn_trace(
     spec: &TurnSpec,
     d: &Dispatch,
     record: &crate::turn_usage::TurnUsageRecord,
+    outcome: &TurnOutcome,
 ) -> crate::turn_usage::TurnTrace {
-    let routing = crate::turn_usage::canonical_role(spec.role.as_deref());
     let nonempty = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
+    let mut aux: Vec<String> = outcome
+        .aux_models
+        .iter()
+        .filter(|m| {
+            !m.is_empty()
+                && (record.model_source != crate::turn_usage::ModelSource::Reported
+                    || m.as_str() != record.model.as_str())
+        })
+        .cloned()
+        .collect();
+    aux.sort();
+    aux.dedup();
+    let launched_model = outcome
+        .launched_model
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!d.request.model.is_empty()).then(|| d.request.model.clone()));
+    let reported_model = (record.model_source == crate::turn_usage::ModelSource::Reported)
+        .then(|| record.model.clone());
     crate::turn_usage::TurnTrace {
         live_turn_id: nonempty(&spec.place.live_turn_id),
         sub_thread_id: nonempty(&spec.place.sub_thread_id),
         stage_id: nonempty(&spec.stage_id),
         step_id: nonempty(&spec.place.step_id),
-        routing_role: (recorded_role(spec) != routing).then(|| routing.clone()),
-        work_role: crate::roles::work_role_of(&routing).map(|w| w.id.to_owned()),
+        stage: nonempty(&spec.place.stage),
+        brain_role: nonempty(&spec.place.brain_role),
+        legacy_work_role: None,
+        legacy_routing_role: None,
         requested_model: (!d.selection.model.is_empty() && d.selection.model != record.model)
             .then(|| d.selection.model.clone()),
+        launched_model,
+        reported_model,
+        aux_models: aux,
+        model_usage: record.trace.model_usage.clone(),
+        token_breakdown: record.trace.token_breakdown,
+        cost_source: record.trace.cost_source,
         resumed: d
             .request
             .native_thread_id
@@ -2395,6 +2569,42 @@ fn turn_trace(
         fallback_reason: d.fallback_reason.clone(),
         person_wait_ms: (d.person_wait_ms > 0).then_some(d.person_wait_ms),
     }
+}
+
+/// Populates cost, breakdown, and three-kind model fields on `PROVIDER_RUN.FINISH.SUCCEEDED` /
+/// `PROVIDER_RUN.FINISH.FAILED` from the turn's single computed [`TurnUsageRecord`].
+fn attach_finish_cost_and_models(
+    payload: &mut Value,
+    record: &crate::turn_usage::TurnUsageRecord,
+    d: &Dispatch,
+    inst: &ProviderInstance,
+) -> crate::model_kinds::TurnModels {
+    record.apply_to_finish_payload(payload);
+    // The three kinds of model, never filled from one another (`crate::model_kinds`).
+    let (resolved, resolved_source) = crate::turn_usage::resolve_model(
+        None,
+        &d.selection.model,
+        inst.default_model.as_deref(),
+        &inst.models,
+        &inst.driver.display_provider(),
+    );
+    let resolved =
+        (resolved_source != crate::turn_usage::ModelSource::Unresolved).then_some(resolved);
+    let reported = (record.model_source == crate::turn_usage::ModelSource::Reported)
+        .then(|| record.model.clone());
+    let models = crate::model_kinds::TurnModels::new(
+        Some(&d.selection.model),
+        resolved.as_deref(),
+        reported.as_deref(),
+    );
+    if let Some(m) = &models.requested {
+        payload["requestedModel"] = json!(m);
+    }
+    if let Some(m) = &models.resolved {
+        payload["resolvedModel"] = json!(m);
+    }
+    payload["resolvedModelSource"] = json!(resolved_source);
+    models
 }
 
 /// `COST.TURN.RECORDED` for one turn's usage record, tagged with its account, run and project.
@@ -2415,17 +2625,17 @@ fn usage_recorded(
 }
 
 /// The structured fail-closed error for a restricted turn no account can enforce.
-/// Run history for one completed turn: the role, the work role it belongs to, the account
+/// Run history for one completed turn: the owner's role whose model list ran it, the account
 /// that did it (and its place in the ranking) and its models by kind. Metadata only.
 fn role_resolved_event(
     spec: &TurnSpec,
     d: &Dispatch,
     inst: &ProviderInstance,
     models: &crate::model_kinds::TurnModels,
+    trace: &crate::turn_usage::TurnTrace,
     review: Option<crate::roles::IndependenceCheck>,
     reviewer_model_listed: Option<bool>,
 ) -> ProviderEvent {
-    let routing = crate::turn_usage::canonical_role(spec.role.as_deref());
     let role = recorded_role(spec);
     let mut e = ProviderEvent::new(
         ev::ROLE_RESOLVED,
@@ -2433,7 +2643,6 @@ fn role_resolved_event(
             "workflowId": spec.workflow_id,
             "runId": spec.run_id,
             "role": role,
-            "workRole": crate::roles::work_role_of(&routing).map(|w| w.id),
             "accountId": inst.instance_id,
             "provider": inst.driver.display_provider(),
             "requestedModel": models.requested,
@@ -2447,8 +2656,23 @@ fn role_resolved_event(
             "reviewer_model_listed": reviewer_model_listed,
         }),
     );
-    if role != routing {
-        e.payload["routingRole"] = json!(routing);
+    if let Some(m) = trace.launched_model.as_deref().filter(|s| !s.is_empty()) {
+        e.payload["launchedModel"] = json!(m);
+    }
+    if !trace.aux_models.is_empty() {
+        e.payload["auxModels"] = json!(&trace.aux_models);
+    }
+    if let Some(brain_role) = spec.place.brain_role.as_deref().filter(|s| !s.is_empty()) {
+        e.payload["brainRole"] = json!(brain_role);
+    }
+    if let Some(stage) = spec
+        .place
+        .stage
+        .as_deref()
+        .or(spec.stage_id.as_deref())
+        .filter(|s| !s.is_empty())
+    {
+        e.payload["stage"] = json!(stage);
     }
     e = e
         .tag(
@@ -2463,6 +2687,14 @@ fn role_resolved_event(
         e = e.tag(ev::TAG_PROJECT, p.clone());
     }
     e
+}
+
+/// A `TAMMA_SANDBOX_WRITE_ROOTS` value Tamma refuses: the error names the folder at fault.
+fn write_roots_refused(err: &tamma_core::sandbox_write_roots::WriteRootsError) -> HubError {
+    HubError::invalid(format!("{err}; the turn did not start")).with_data(json!({
+        "code": err.code(),
+        "path": err.path().to_string_lossy(),
+    }))
 }
 
 fn restrictions_unenforced(attempts: &[Value]) -> HubError {
@@ -2546,6 +2778,29 @@ impl HubState {
             return total;
         };
         let account = inst.instance_id.fold_key();
+        // Incremental turn costs (e.g. summed assistant `costUSD` without a session-wide
+        // `total_cost_usd`) are already per-turn: never subtract a prior session watermark, and
+        // advance the cumulative session watermark by known incremental charges so a subsequent
+        // cumulative `total_cost_usd` still computes the exact delta.
+        if outcome.reported_cost_is_incremental {
+            let next_watermark = match (resumable, total, resumed_session) {
+                (true, Some(inc), None) => Some(inc),
+                (true, Some(inc), Some(resumed)) if resumed == session => dispatch
+                    .prior_watermark
+                    .map(|prev| prev.saturating_add(inc)),
+                _ => None,
+            };
+            if let Some(wm) = next_watermark {
+                self.claude_cost_totals
+                    .entry(account)
+                    .or_default()
+                    .insert(session.to_owned(), wm);
+            } else {
+                self.take_claude_watermark(&account, session);
+            }
+            self.prune_claude_watermarks(inst, Some(session));
+            return total;
+        }
         if let Some(total) = total.filter(|_| resumable) {
             self.claude_cost_totals
                 .entry(account)
@@ -2794,7 +3049,7 @@ impl HubState {
         }
         chains.sort_by_key(|c| {
             (
-                crate::roles::work_role_id(c.scope.role.as_deref()) != "chat",
+                crate::roles::recorded_role(c.scope.role.as_deref()) != "orchestrator",
                 c.scope.project.is_some(),
                 c.id.clone(),
             )
@@ -2805,7 +3060,7 @@ impl HubState {
             .filter(|e| !e.instance_id.eq_ignore_ascii_case(me))
             .filter_map(|e| self.registry.live(&e.instance_id).ok())
             .find(|other| {
-                account_can_run(self, other)
+                account_can_run(self, other, now)
                     && !self
                         .health_issue(other, now)
                         .is_some_and(crate::health::HealthIssue::blocks_work)
@@ -2815,7 +3070,7 @@ impl HubState {
 
     fn account_status(&self, inst: &ProviderInstance, now: i64) -> &'static str {
         let u = self.usage.get(&inst.instance_id.fold_key());
-        if u.is_some_and(|u| u.cannot_run.is_some()) {
+        if u.is_some_and(|u| u.cannot_run_at(now).is_some()) {
             "cannot_run"
         } else if u.is_some_and(|u| u.hard_block.is_some()) {
             "exhausted"
@@ -3387,13 +3642,16 @@ impl HubState {
                     Some(&SwitchContext {
                         from: fi,
                         from_tier: cur.tier.clone(),
-                        // An account that cannot serve its model or was excluded for this turn is
-                        // out the same way a used-up one is: its siblings may take over.
+                        // An account that cannot serve its model, was excluded for this turn, or
+                        // was refused by its own tool (billing, sign-in) is out the same way a
+                        // used-up one is: its siblings may take over.
                         exhausted: curd.exclusions.iter().any(|e| {
                             matches!(
                                 e,
                                 Exclusion::QuotaExhausted { .. }
                                     | Exclusion::ModelUnavailable { .. }
+                                    | Exclusion::CannotRun { .. }
+                                    | Exclusion::AuthRequired
                             )
                         }) || inp
                             .budget_excluded
@@ -3783,6 +4041,83 @@ impl HubState {
         })
     }
 
+    /// Every account a turn could have run on and why it can't now, in ranking order, one
+    /// entry per account: `{account_id, provider, name, state, code?, resets_at_ms?}`.
+    /// `provider` is the product ("Claude"), so the chat can list accounts per provider;
+    /// `state` is `out`, `cannot_run` (with `code`, e.g. `billing_past_due`), `sign_in`,
+    /// `unreachable`, `model_unavailable`, `budget`, `off`, `near` or `unavailable`. Empty when
+    /// the turn stopped for a question to the person (an offer, a weaker model, a prompt too
+    /// big), which says so itself.
+    fn unavailable_accounts(&self, e: &Episode, now: i64) -> Vec<Value> {
+        let Outcome::Suspended { suspension, .. } = &e.outcome else {
+            return Vec::new();
+        };
+        if matches!(
+            suspension.reason.as_str(),
+            SWITCH_OFFERED | WEAKER_MODEL_ONLY | CONTEXT_TOO_SMALL | "approval_required"
+        ) {
+            return Vec::new();
+        }
+        // (rank, state, code, until): the lower the rank, the more it says about the account.
+        type Why = (u8, &'static str, Option<String>, Option<i64>);
+        let why = |d: &CandidateDecision| -> Option<Why> {
+            d.exclusions
+                .iter()
+                .map(|x| match x {
+                    Exclusion::CannotRun { code } => (0, "cannot_run", Some(code.clone()), None),
+                    Exclusion::AuthRequired | Exclusion::SignOutPending => {
+                        (1, "sign_in", None, None)
+                    }
+                    Exclusion::QuotaExhausted { resets_at_ms, .. } => {
+                        (2, "out", None, *resets_at_ms)
+                    }
+                    Exclusion::CircuitOpen { until_ms } => {
+                        (3, "unreachable", None, Some(*until_ms))
+                    }
+                    Exclusion::ModelUnavailable { until_ms } => {
+                        (4, "model_unavailable", None, Some(*until_ms))
+                    }
+                    Exclusion::BudgetDenied { .. } => (5, "budget", None, None),
+                    Exclusion::Disabled => (6, "off", None, None),
+                    Exclusion::OverThreshold { .. } => (8, "near", None, None),
+                    _ => (7, "unavailable", None, None),
+                })
+                .min_by_key(|w| w.0)
+        };
+        let mut out: Vec<(String, Why)> = Vec::new();
+        for d in &suspension.decisions {
+            let Some(w) = why(d) else { continue };
+            let key = d.instance_id.to_ascii_lowercase();
+            match out.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, kept)) if w.0 < kept.0 => *kept = w,
+                Some(_) => {}
+                None => out.push((key, w)),
+            }
+        }
+        out.into_iter()
+            .filter_map(|(key, (_, state, code, until))| {
+                let inst = self.registry.get(&key)?;
+                // A used-up account's reset: the one its exclusion gave, else its block's.
+                let block = self
+                    .usage
+                    .get(&inst.instance_id.fold_key())
+                    .and_then(|u| u.hard_block.as_ref())
+                    .and_then(|b| b.resets_at_ms);
+                let until = until
+                    .or(if state == "out" { block } else { None })
+                    .filter(|t| *t > now);
+                Some(json!({
+                    "account_id": inst.instance_id,
+                    "provider": inst.driver.product_name(),
+                    "name": named_account(inst).display_name(),
+                    "state": state,
+                    "code": code,
+                    "resets_at_ms": until,
+                }))
+            })
+            .collect()
+    }
+
     /// [`Self::quota_notice`] for a turn that stopped because its account (or every account)
     /// is out of usage; `None` when it stopped for another reason.
     fn episode_quota_notice(&self, e: &Episode, now: i64) -> Option<Value> {
@@ -3906,15 +4241,55 @@ impl HubState {
                             if let Some(passed_over) = Self::work_left(e, to) {
                                 out.push(fell_back_event(e, passed_over, to, "automatic"));
                             }
+                            if let Some(skipped) = e.decisions.iter().find(|d| {
+                                d.position < to.position
+                                    && !d.eligible
+                                    && d.exclusions
+                                        .iter()
+                                        .any(|x| matches!(x, Exclusion::RestrictionsUnenforced))
+                            }) {
+                                out.push(restrictions_skipped_event(e, skipped, to));
+                            }
                         }
                     }
                     (Some(from), Some(reason)) => {
-                        if matches!(
-                            reason,
-                            SwitchReason::Exhausted
-                                | SwitchReason::Preemptive
-                                | SwitchReason::Error
-                        ) {
+                        let restrictions_skipped = e
+                            .decisions
+                            .iter()
+                            .find(|d| {
+                                d.position == from.position
+                                    && !d.eligible
+                                    && d.exclusions
+                                        .iter()
+                                        .any(|x| matches!(x, Exclusion::RestrictionsUnenforced))
+                            })
+                            .or_else(|| {
+                                e.decisions.iter().find(|d| {
+                                    d.position < to.position
+                                        && !d.eligible
+                                        && d.exclusions
+                                            .iter()
+                                            .any(|x| matches!(x, Exclusion::RestrictionsUnenforced))
+                                })
+                            });
+                        let from_only_restrictions = restrictions_skipped.is_some_and(|d| {
+                            d.position == from.position
+                                && !d.exclusions.is_empty()
+                                && d.exclusions
+                                    .iter()
+                                    .all(|x| matches!(x, Exclusion::RestrictionsUnenforced))
+                        });
+                        if let Some(skipped) = restrictions_skipped {
+                            out.push(restrictions_skipped_event(e, skipped, to));
+                        }
+                        if !from_only_restrictions
+                            && matches!(
+                                reason,
+                                SwitchReason::Exhausted
+                                    | SwitchReason::Preemptive
+                                    | SwitchReason::Error
+                            )
+                        {
                             let mut t = audit.clone();
                             if let Some(o) = t.as_object_mut() {
                                 o.insert("from".into(), json!(from.instance_id));
@@ -3972,6 +4347,7 @@ impl HubState {
                                     );
                                 }
                             }
+                            _ if from_only_restrictions => {}
                             _ => {
                                 out.push(
                                     ProviderEvent::new(
@@ -4022,7 +4398,7 @@ impl HubState {
                             ProviderEvent::new(
                                 ev::QUOTA_SWITCH_OFFERED,
                                 json!({
-                                    "workflowId": wf, "role": e.role,
+                                    "workflowId": wf, "role": crate::roles::recorded_role(e.role.as_deref()),
                                     "fromAccountId": b.instance_id, "fromModel": b.model,
                                     "toAccountId": to.instance_id, "toModel": to.model,
                                     "toPosition": to.position,
@@ -4203,6 +4579,13 @@ pub struct ProviderHub {
     /// Startup-verified OS command sandbox (macOS Seatbelt when `tammad`'s self-test passed).
     /// `None` on unsupported OSes or when verification failed (strict fail-closed).
     sandbox: std::sync::RwLock<Option<Arc<crate::sandbox::CommandSandbox>>>,
+    /// Set by [`ProviderHub::close`] once the daemon drains: nothing is written to
+    /// `state.json` after it, so a thread still running (a model refresh past the drain's
+    /// timeout, a sign-in) can't overwrite what the next daemon on this folder opens and saves.
+    closed: std::sync::atomic::AtomicBool,
+    /// Model refreshes started in the background after an account change, which
+    /// [`ProviderHub::close`] waits for.
+    background_refreshes: Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// Mirrors `HubState::local_test_server_off`, read at dispatch without the hub lock.
     local_test_server_off: std::sync::atomic::AtomicBool,
 }
@@ -4237,6 +4620,10 @@ struct Dispatch {
     /// The selected entry stands [`Standing::Weak`]: a review on it records
     /// [`crate::roles::ReviewerIndependence::WeakFallback`].
     weak: bool,
+    /// The canonical role this attempt was admitted as: the role of the routing request its
+    /// episode resolved the ranking for (each failover attempt is admitted anew). `None` only
+    /// for a name that is no role (a turn routed by a custom name such as `decisions`).
+    executed_role: Option<crate::roles::CanonicalRole>,
     /// Candidate `(sandbox, run_root, scratch)` for this dispatch when the daemon holds a
     /// verified sandbox and the selected driver supports command wrapping. Verified outside the
     /// hub lock right before dispatch.
@@ -4252,8 +4639,12 @@ impl ProviderHub {
     ) -> Result<Self, HubError> {
         let layout = ProfileLayout::new(config.providers_dir.clone())?;
         let state_path = config.providers_dir.join("state.json");
+        // The file as an older version saved it, kept once before the roles move to the 15
+        // canonical roles (see below).
+        let mut older_bytes: Option<Vec<u8>> = None;
         let mut state: HubState = match std::fs::read(&state_path) {
             Ok(b) => {
+                older_bytes = Some(b.clone());
                 let mut saved: Value = serde_json::from_slice(&b)?;
                 // Checked before reading the rest: a newer version may have changed its shape.
                 if saved["version"]
@@ -4355,6 +4746,8 @@ impl ProviderHub {
             sign_in_keychain: config.sign_in_keychain,
             unattended: std::sync::atomic::AtomicBool::new(false),
             sandbox: std::sync::RwLock::new(None),
+            closed: std::sync::atomic::AtomicBool::new(false),
+            background_refreshes: Mutex::new(Vec::new()),
             local_test_server_off,
         };
         {
@@ -4379,6 +4772,27 @@ impl ProviderHub {
             hub.retry_purges(&mut inner);
             hub.retry_secret_deletes(&mut inner);
             let mut setup = migrated;
+            // Once: rankings saved under older role names move to the canonical roles before
+            // anything reads them as roles. The older version cannot read what this writes,
+            // so its file is kept first, once, for it to be restored.
+            if !inner.state.chains.roles_canonical {
+                if let Some(bytes) = &older_bytes {
+                    // Kept once: a copy already there is never replaced. Anything else under
+                    // its name fails the write, and the hub does not open rather than move the
+                    // rankings with no copy kept.
+                    let backup = hub.state_path.with_file_name(PRE_CANONICAL_BACKUP);
+                    if !backup.is_file() {
+                        crate::persist::write_bytes_atomic(&backup, bytes).map_err(|e| {
+                            HubError::internal(format!(
+                                "could not keep {PRE_CANONICAL_BACKUP} before moving the roles: {}",
+                                e.message
+                            ))
+                        })?;
+                    }
+                }
+            }
+            drop(older_bytes);
+            crate::roles::migrate_legacy_roles(&mut inner.state.chains);
             setup.extend(Self::set_up_roles(&mut inner.state.chains));
             // Once: what each saved role was already offered, so only accounts in no role yet
             // (and accounts added from now on) are appended to the saved rankings.
@@ -4413,7 +4827,7 @@ impl ProviderHub {
         let mut work: Vec<String> = Vec::new();
         for chain in &added {
             let role = chain.scope.role.clone().unwrap_or_default();
-            let id = crate::roles::work_role_id(Some(&role)).to_owned();
+            let id = crate::roles::canonical_role(&role);
             if !work.contains(&id) {
                 work.push(id);
             }
@@ -4453,7 +4867,62 @@ impl ProviderHub {
     }
 
     fn save(&self, inner: &Inner) -> Result<(), HubError> {
+        // Closed (checked under the hub lock `inner` comes from, which `close` takes to set
+        // it): the folder may already belong to the next daemon.
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            tracing::debug!("provider state not saved: the hub is closed");
+            return Ok(());
+        }
         crate::persist::write_atomic(&self.state_path, &inner.state)
+    }
+
+    /// Ends this hub's writes, for a daemon that is draining, within about `timeout`:
+    /// - waits for the model refreshes [`Self::schedule_catalog_refresh`] started, so what
+    ///   they found is saved;
+    /// - from then on never writes `state.json`; other threads still running (a sign-in, say)
+    ///   are not waited for, only kept from saving;
+    /// - waits for a save already under way to end, by taking the hub lock.
+    ///
+    /// Each wait gives up at the deadline with a warning, so a stuck refresh or lock holder
+    /// can't hang the drain. Without this a refresh (or a sign-in) finishing after the drain
+    /// saved this hub's state over the folder the next daemon had opened.
+    pub fn close(&self, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        let running = std::mem::take(
+            &mut *self
+                .background_refreshes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        for refresh in running {
+            while !refresh.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if refresh.is_finished() {
+                let _ = refresh.join();
+            } else {
+                tracing::warn!("a model refresh was still running when the provider hub closed");
+            }
+        }
+        // Set before the lock is taken: every save checks it under the lock, so one that
+        // starts from here on writes nothing, and the lock below waits out one under way.
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        loop {
+            match self.inner.try_lock() {
+                Ok(_) | Err(std::sync::TryLockError::Poisoned(_)) => return,
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            if std::time::Instant::now() >= deadline {
+                tracing::warn!("the provider hub was still locked when it closed");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Whether [`Self::close`] has run: the hub no longer writes `state.json`.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn emit(&self, events: Vec<ProviderEvent>) {
@@ -4804,6 +5273,7 @@ impl ProviderHub {
             cwd: None,
             mcp_servers: self.default_mcp_servers.clone(),
             agent_pids: self.agent_pids.clone(),
+            sandbox_write_roots: Vec::new(),
         })
     }
 
@@ -5942,7 +6412,7 @@ impl ProviderHub {
             "renewal": u.renewal,
             // An account that cannot run says so (and why) instead of any older reason; a
             // signed-out account says it needs sign-in even before a usage check noticed.
-            "unavailable": match &u.cannot_run {
+            "unavailable": match u.cannot_run_at(now) {
                 Some(code) => json!({"reason": "cannot_run", "code": code}),
                 None if inst.state == InstanceState::AuthRequired => {
                     json!(Unavailability::AuthRequired)
@@ -6009,10 +6479,19 @@ impl ProviderHub {
                 crate::limits::status(u, &inst.plan_limits, now).resets_at_ms
             })
             .flatten();
+        // Why an account can't run (e.g. `billing_past_due`), so the chat names it.
+        let code = (issue == Some(crate::health::HealthIssue::CannotRun))
+            .then(|| {
+                st.usage
+                    .get(&inst.instance_id.fold_key())
+                    .and_then(|u| u.cannot_run_at(now).map(str::to_owned))
+            })
+            .flatten();
         Some(crate::health::AccountHealth {
             account: named_account(inst),
             enabled: inst.enabled,
             issue,
+            code,
             resets_at_ms,
             // Tamma keeps using an account that hides its tools: nothing takes its work.
             fallback: issue
@@ -6047,7 +6526,7 @@ impl ProviderHub {
                     "provider": inst.driver.display_provider(),
                     "driver": inst.driver.wire(),
                     "inFallbackList": in_fallback_list,
-                    "canRun": account_can_run(&inner.state, inst),
+                    "canRun": account_can_run(&inner.state, inst, now),
                     "state": s.state,
                     "usedPct": s.used_pct.map(f64::round),
                     "window": s.window,
@@ -6151,7 +6630,7 @@ impl ProviderHub {
                     "account": account_label(inst),
                     "provider": inst.driver.display_provider(),
                     "driver": inst.driver.wire(),
-                    "canRun": account_can_run(&inner.state, inst),
+                    "canRun": account_can_run(&inner.state, inst, self.now()),
                     "inFallbackList": in_fallback_list,
                     "models": models,
                     "defaultModel": inst.default_model.as_deref().filter(|m| safe_model_metadata(m)),
@@ -6531,8 +7010,15 @@ impl ProviderHub {
         let mut reset = None;
         // The probe got as far as the tool (whatever it answered): the account can run again,
         // e.g. after agy was downgraded. A refusal records its reason below.
-        // An unsupported check never ran the tool, so it says nothing either way.
+        // An unsupported check never ran the tool, so it says nothing either way. A billing
+        // refusal stays: a usage read can work while the tool still refuses every turn.
         if !matches!(&result, Err(e) if matches!(e.kind, ErrorKind::CannotRun | ErrorKind::Unsupported))
+            && !inner
+                .state
+                .usage
+                .get(&current.instance_id.fold_key())
+                .and_then(|u| u.cannot_run.as_deref())
+                .is_some_and(crate::driver::is_billing_refusal)
         {
             inner.state.usage_mut(&current).cannot_run = None;
         }
@@ -6571,10 +7057,13 @@ impl ProviderHub {
                 ErrorKind::CannotRun => {
                     let usage = inner.state.usage_mut(&current);
                     usage.last_checked_ms = Some(now);
-                    usage.cannot_run = Some(
-                        e.code
-                            .map_or("cannot_run", crate::driver::ReasonCode::as_str)
-                            .to_owned(),
+                    usage.set_cannot_run(
+                        Some(
+                            e.code
+                                .map_or("cannot_run", crate::driver::ReasonCode::as_str)
+                                .to_owned(),
+                        ),
+                        now,
                     );
                 }
                 ErrorKind::AuthExpired => {
@@ -6960,7 +7449,7 @@ impl ProviderHub {
         unranked.then(|| {
             crate::roles::needs_ranking(
                 req.project.as_deref(),
-                &[crate::roles::work_role_id(req.role.as_deref())],
+                &[&crate::roles::recorded_role(req.role.as_deref())],
             )
         })
     }
@@ -7174,13 +7663,18 @@ impl ProviderHub {
         self.emit(events);
     }
 
-    /// `provider.roles.get`: each kind of work with its saved ranking (or none), its allow /
+    /// `provider.roles.get`: each role the page lists (`spec.visible`, in
+    /// [`crate::roles::CanonicalRole::ALL`]'s order) with its saved ranking (or none), its allow /
     /// deny rules, and what is suggested for it (`suggested_by_role`, from the signed-in
     /// accounts and the models they list; see [`crate::suggestions`]). `suggested` is the
     /// signed-in order on each account's default model: what a role the rule table does not
     /// match falls back to, kept for older readers.
     pub fn roles(&self, spec: RolesGetSpec) -> Value {
-        use crate::roles::WORK_ROLES;
+        use crate::roles::CanonicalRole;
+        let visible: Vec<CanonicalRole> = CanonicalRole::ALL
+            .into_iter()
+            .filter(|r| spec.visible.as_ref().is_none_or(|v| v.contains(r)))
+            .collect();
         let base = RoutingRequest {
             project: spec.project_id.clone(),
             ..RoutingRequest::default()
@@ -7206,10 +7700,7 @@ impl ProviderHub {
                 .state
                 .chains
                 .resolve_role_ranking(&RoutingRequest {
-                    role: WORK_ROLES
-                        .iter()
-                        .find(|w| w.id == "developer")
-                        .map(|w| w.routing_roles[0].to_owned()),
+                    role: Some(CanonicalRole::Developer.as_str().to_owned()),
                     ..base.clone()
                 })
                 .and_then(|c| c.entries.first())
@@ -7238,41 +7729,24 @@ impl ProviderHub {
         };
         let entry_view =
             |e: &crate::chains::ChainEntry| json!({"instance_id": e.instance_id, "model": e.model});
-        let roles: Vec<Value> = WORK_ROLES
+        let roles: Vec<Value> = visible
             .iter()
-            .map(|work| {
-                let each: Vec<_> = work.routing_roles.iter().map(|r| saved_for(r)).collect();
-                // What the page shows: the primary step's order, else any step's saved order.
-                let shown = each.iter().flatten().next().copied();
-                let primary = each[0].or(shown);
-                // Steps whose order differs from the one shown (including steps with none):
-                // saving the role gives them all the same order.
-                let older: Vec<&str> = if shown.is_some() {
-                    work.routing_roles
-                        .iter()
-                        .zip(&each)
-                        .filter(|(_, c)| c.map(|c| &c.entries) != primary.map(|c| &c.entries))
-                        .map(|(r, _)| *r)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+            .map(|role| {
+                let saved = saved_for(role.as_str());
                 json!({
-                    "id": work.id,
-                    "routing_roles": work.routing_roles,
-                    "saved": each.iter().all(Option::is_some),
-                    "entries": primary.map_or_else(Vec::new, |c| c.entries.iter().map(entry_view).collect()),
-                    "rules": primary.and_then(|c| c.policy.role_models.clone()),
-                    "older_orders": older,
+                    "id": role.as_str(),
+                    "saved": saved.is_some(),
+                    "entries": saved.map_or_else(Vec::new, |c| c.entries.iter().map(entry_view).collect()),
+                    "rules": saved.and_then(|c| c.policy.role_models.clone()),
                 })
             })
             .collect();
         let needs_ranking = roles.iter().any(|r| r["saved"] == false);
         let fallback: Vec<Value> = suggested.iter().map(entry_view).collect();
-        let suggested_by_role: serde_json::Map<String, Value> = WORK_ROLES
+        let suggested_by_role: serde_json::Map<String, Value> = visible
             .iter()
-            .map(|work| {
-                let s = by_role.get(work.id).cloned().unwrap_or_default();
+            .map(|role| {
+                let s = by_role.get(role.as_str()).cloned().unwrap_or_default();
                 let specific = s.family.is_some();
                 let entries = if s.entries.is_empty() {
                     fallback.clone()
@@ -7280,7 +7754,7 @@ impl ProviderHub {
                     s.entries.iter().map(|e| json!(e)).collect()
                 };
                 (
-                    work.id.to_owned(),
+                    role.as_str().to_owned(),
                     json!({
                         "entries": entries,
                         "specific": specific,
@@ -7302,10 +7776,17 @@ impl ProviderHub {
             "setup_unused_projects": chains.roles_setup_unused_projects,
             // Accounts recently appended as the last fallback of saved roles (the app says so once).
             "appended": chains.roles_appended,
+            // Older orders that became one role's ranking on upgrade, each as saved: the app
+            // shows them until the person saves their roles.
+            "merged": chains
+                .roles_merged
+                .iter()
+                .map(|m| json!({"role": m.scope.role, "project": m.scope.project, "orders": m.orders}))
+                .collect::<Vec<_>>(),
         })
     }
 
-    /// Work roles (of `only`, or all) with a step that no saved chain routes for this project.
+    /// Roles (canonical ids in `only`, or all 15) that no saved chain routes for this project.
     /// Work that needs one of them must not start: see [`crate::roles::NEEDS_RANKING`].
     /// With no account at all there is nothing to rank: the work itself reports that no
     /// account is ready (Settings → AI accounts → Accounts).
@@ -7318,23 +7799,21 @@ impl ProviderHub {
         if inner.state.registry.list(false).is_empty() {
             return Vec::new();
         }
-        crate::roles::WORK_ROLES
-            .iter()
-            .filter(|w| only.is_none_or(|ids| ids.contains(&w.id)))
-            .filter(|w| {
-                w.routing_roles.iter().any(|r| {
-                    !inner.state.chains.is_ranked(&RoutingRequest {
-                        project: project_id.map(str::to_owned),
-                        role: Some((*r).to_owned()),
-                        ..RoutingRequest::default()
-                    })
+        crate::roles::CanonicalRole::ALL
+            .into_iter()
+            .map(crate::roles::CanonicalRole::as_str)
+            .filter(|id| only.is_none_or(|ids| ids.contains(id)))
+            .filter(|id| {
+                !inner.state.chains.is_ranked(&RoutingRequest {
+                    project: project_id.map(str::to_owned),
+                    role: Some((*id).to_owned()),
+                    ..RoutingRequest::default()
                 })
             })
-            .map(|w| w.id)
             .collect()
     }
 
-    /// Fails with [`crate::roles::NEEDS_RANKING`] when any of these work roles (or all, when
+    /// Fails with [`crate::roles::NEEDS_RANKING`] when any of these roles (or all, when
     /// `None`) has no saved ranking for the project.
     pub fn require_rankings(
         &self,
@@ -7349,10 +7828,10 @@ impl ProviderHub {
         }
     }
 
-    /// For one workflow or Tamma AI run: fails when no account exists at all, or when a
-    /// routing role its steps use (`implementer`, `reviewer`, …) has no ranking for the
-    /// project (`None`: the global rankings). Only those roles: work never waits on a kind of
-    /// work it does not do.
+    /// For one workflow or Tamma AI run: fails when no account exists at all, or when a role
+    /// its steps use (any name: `implementer` is `developer`) has no ranking for the project
+    /// (`None`: the global rankings). Only those roles: work never waits on a kind of work it
+    /// does not do.
     pub fn require_ready_for(
         &self,
         project_id: Option<&str>,
@@ -7362,7 +7841,7 @@ impl ProviderHub {
         if inner.state.registry.list(false).is_empty() {
             return Err(no_ready_provider());
         }
-        let mut missing: Vec<&'static str> = Vec::new();
+        let mut missing: Vec<crate::roles::CanonicalRole> = Vec::new();
         for role in routing_roles {
             let ranked = inner.state.chains.is_ranked(&RoutingRequest {
                 project: project_id.map(str::to_owned),
@@ -7370,9 +7849,9 @@ impl ProviderHub {
                 ..RoutingRequest::default()
             });
             if !ranked {
-                if let Some(work) = crate::roles::work_role_of(role) {
-                    if !missing.contains(&work.id) {
-                        missing.push(work.id);
+                if let Some(canonical) = crate::roles::routing_role(role) {
+                    if !missing.contains(&canonical) {
+                        missing.push(canonical);
                     }
                 }
             }
@@ -7380,9 +7859,10 @@ impl ProviderHub {
         if missing.is_empty() {
             Ok(())
         } else {
-            // Named in the Roles page's order, Chat first.
-            missing.sort_by_key(|id| crate::roles::WORK_ROLES.iter().position(|w| w.id == *id));
-            Err(crate::roles::needs_ranking(project_id, &missing))
+            // Named in the Roles page's order, the orchestrator first.
+            missing.sort();
+            let ids: Vec<&str> = missing.iter().map(|r| r.as_str()).collect();
+            Err(crate::roles::needs_ranking(project_id, &ids))
         }
     }
 
@@ -7506,6 +7986,8 @@ impl ProviderHub {
                                         e,
                                         Exclusion::QuotaExhausted { .. }
                                             | Exclusion::ModelUnavailable { .. }
+                                            | Exclusion::CannotRun { .. }
+                                            | Exclusion::AuthRequired
                                     )
                                 }) || excluded
                                     .contains(&cur.instance_id.to_ascii_lowercase())
@@ -7575,13 +8057,12 @@ impl ProviderHub {
         self.require_rankings(project_id, only)
     }
 
-    /// `provider.roles.set`: saves one or more kinds of work's rankings (each written to all of
-    /// its routing roles, keeping their switching policy, and their allow / deny rules unless
-    /// new ones are given), and/or the switching policy of every saved role ranking — which
+    /// `provider.roles.set`: saves one or more roles' rankings (each keeping its switching
+    /// policy, and its allow / deny rules unless new ones are given), and/or the switching policy of every saved role ranking — which
     /// never changes who is ranked.
     pub fn set_roles(&self, spec: RolesSetSpec) -> Result<Value, HubError> {
-        if spec.roles.is_empty() || spec.roles.len() > crate::roles::WORK_ROLES.len() {
-            return Err(HubError::invalid("choose a ranking for 1-8 roles"));
+        if spec.roles.is_empty() || spec.roles.len() > crate::roles::CanonicalRole::ALL.len() {
+            return Err(HubError::invalid("choose a ranking for 1-15 roles"));
         }
         // The person has now chosen their roles: the setup notice has done its job, and every
         // account they could choose from counts as offered (left out on purpose stays out).
@@ -7597,28 +8078,26 @@ impl ProviderHub {
             |inner| {
                 let mut chains = Vec::new();
                 for ranking in &spec.roles {
-                    let work = crate::roles::work_role(&ranking.role).ok_or_else(|| {
-                        HubError::invalid(format!("unknown role `{}`", ranking.role))
-                    })?;
-                    if chains.iter().any(|c: &ProviderChain| {
-                        c.scope.role.as_deref() == Some(work.routing_roles[0])
-                    }) {
+                    // Only a canonical name: an older one (`lead`, `chat`, `triager`) may
+                    // stand for several roles or none the page lists.
+                    let role =
+                        crate::roles::CanonicalRole::parse(&ranking.role).ok_or_else(|| {
+                            HubError::invalid(format!("unknown role `{}`", ranking.role))
+                        })?;
+                    if chains
+                        .iter()
+                        .any(|c: &ProviderChain| c.scope.role.as_deref() == Some(role.as_str()))
+                    {
                         return Err(HubError::invalid("each role can be ranked once"));
                     }
                     // A first ranking takes the switching settings already chosen.
-                    let mut written = crate::roles::ranking_chains(work, &ranking.entries, |id| {
-                        Some(inner.state.chains.chains.get(id).map_or_else(
-                            || inner.state.chains.default_policy.clone(),
-                            |c| c.policy.clone(),
-                        ))
-                    });
+                    let mut written =
+                        crate::roles::ranking_chain(&inner.state.chains, role, &ranking.entries);
                     if let Some(rules) = &ranking.rules {
                         let any = !rules.allow.is_empty() || !rules.deny.is_empty();
-                        for chain in &mut written {
-                            chain.policy.role_models = any.then(|| rules.clone());
-                        }
+                        written.policy.role_models = any.then(|| rules.clone());
                     }
-                    chains.extend(written);
+                    chains.push(written);
                 }
                 let first = chains.remove(0);
                 Ok(ChainSetSpec {
@@ -7643,6 +8122,7 @@ impl ProviderHub {
                     .collect();
                 config.roles_setup_notice.clear();
                 config.roles_setup_unused_projects.clear();
+                config.roles_merged.clear();
                 for ranking in &spec.roles {
                     let chosen = ranking.entries.iter().filter_map(|e| {
                         ProviderInstanceId::parse(&e.instance_id)
@@ -7691,7 +8171,9 @@ impl ProviderHub {
         json!({"enabled": self.local_test_server_enabled(), "reach": reach})
     }
 
-    fn local_test_server_enabled(&self) -> bool {
+    /// Whether a turn's confined commands, and Tamma's own confined runs of the project
+    /// checks, may run local servers and reach them (the person's setting, on by default).
+    pub fn local_test_server_enabled(&self) -> bool {
         !self
             .local_test_server_off
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -7720,6 +8202,20 @@ impl ProviderHub {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// The sandbox that confines what runs agent-written code on this host: the agent's own
+    /// shell commands (a turn whose driver wraps them) and Tamma's own runs of the project
+    /// checks (TAM-110). `None` where neither is confined: no sandbox passed the startup
+    /// self-test, or Windows, where the backend starts but a turn's commands are never
+    /// confined (`verify_turn` is Unix only). Where this is `None`, a check of code an agent
+    /// may have written must not run at `test.run` unasked.
+    pub fn confining_sandbox(&self) -> Option<Arc<crate::sandbox::CommandSandbox>> {
+        if cfg!(unix) {
+            self.sandbox()
+        } else {
+            None
+        }
     }
 
     /// Whether `spec` stops and offers the next account when its account runs out.
@@ -8013,7 +8509,7 @@ impl ProviderHub {
             ev::ROUTE_SWITCHED,
             json!({
                 "workflowId": spec.workflow_id, "projectId": switch.project_id,
-                "stageId": switch.stage_id, "role": switch.role,
+                "stageId": switch.stage_id, "role": crate::roles::recorded_role(Some(&switch.role)),
                 "instanceId": switch.selection.instance_id, "switchKind": switch.kind,
                 "scheduledForNextTurn": in_flight,
             }),
@@ -8071,9 +8567,18 @@ impl ProviderHub {
                         .filter(|r| !r.one_turn)
                         .and_then(|r| r.current.as_ref())
                 })
-                .map(|selection| ModelPin {
-                    instance_id: selection.instance_id.clone(),
-                    model: selection.model.clone(),
+                .map(|selection| {
+                    let model = inner
+                        .state
+                        .registry
+                        .get(&selection.instance_id)
+                        .and_then(|inst| inst.effective_model(&selection.model))
+                        .unwrap_or(&selection.model)
+                        .to_owned();
+                    ModelPin {
+                        instance_id: selection.instance_id.clone(),
+                        model,
+                    }
                 })
         } else {
             None
@@ -8625,7 +9130,21 @@ impl ProviderHub {
                     self.emit(events);
                     if let Some(o) = v.as_object_mut() {
                         o.insert("attempts".into(), json!(attempts));
-                        if let Some(q) = inner.state.episode_quota_notice(&e, now) {
+                        // No account can run the turn: every one of them and why, so the person
+                        // hears it in the chat at once ([`HubState::unavailable_accounts`]).
+                        let accounts = inner.state.unavailable_accounts(&e, now);
+                        let mut quota = inner.state.episode_quota_notice(&e, now);
+                        if !accounts.is_empty() {
+                            if let Some(q) = quota.as_mut() {
+                                q["accounts"] = json!(accounts);
+                            }
+                            o.insert(
+                                "accounts_text".into(),
+                                json!(crate::health::accounts_lines(&accounts)),
+                            );
+                            o.insert("accounts".into(), json!(accounts));
+                        }
+                        if let Some(q) = quota {
                             o.insert("quota".into(), q);
                         }
                     }
@@ -8658,11 +9177,18 @@ impl ProviderHub {
                         }
                         kept
                     }
-                    other => {
-                        if let Some(options) = other {
-                            check_turn_options(options, &supported).map_err(HubError::invalid)?;
-                        }
-                        other.clone()
+                    Some(options) => {
+                        check_turn_options(options, &supported).map_err(HubError::invalid)?;
+                        Some(options.clone())
+                    }
+                    None => {
+                        let default_supported =
+                            if supported.is_empty() && selection.model.trim().is_empty() {
+                                default_turn_option_candidates(&inst, &selection.model)
+                            } else {
+                                supported
+                            };
+                        default_role_turn_options(spec.role.as_deref(), &default_supported)
                     }
                 };
                 let fence = inner.attempts.begin(
@@ -8726,6 +9252,31 @@ impl ProviderHub {
                     }
                 };
                 ctx.cwd = cwd.clone();
+                // `TAMMA_SANDBOX_WRITE_ROOTS`, read for each attempt. A value that names a
+                // folder that is not absolute or not there refuses the turn (fail closed).
+                match tamma_core::sandbox_write_roots::from_env() {
+                    Ok(roots) => {
+                        ctx.sandbox_write_roots = roots.unwrap_or_default();
+                        // Only Claude Code (its shell commands, on macOS) and Codex take the
+                        // roots; say so when another driver runs a turn with them set.
+                        if !ctx.sandbox_write_roots.is_empty()
+                            && !matches!(inst.driver, DriverKind::ClaudeAgent | DriverKind::Codex)
+                        {
+                            tracing::warn!(
+                                instance_id = inst.instance_id.as_str(),
+                                driver = ?inst.driver,
+                                "TAMMA_SANDBOX_WRITE_ROOTS is set but this driver cannot cap writes; the turn runs without the cap"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        let _ = inner.attempts.finish(&fence);
+                        inner.state.cost.release(&fence.attempt_id);
+                        self.save(inner)?;
+                        self.emit(events);
+                        return Err(write_roots_refused(&err));
+                    }
+                }
                 // A4: the run's scratch folder is the agent's temporary folder, so its temp
                 // files stay in the run's data; the real `/tmp` stays outside the run.
                 let scratch_dir = spec
@@ -8873,10 +9424,14 @@ impl ProviderHub {
                 }
                 let local_server = self.local_test_server_enabled();
                 let tools_enabled = spec.allowed_tools.as_deref() != Some(&[]);
+                let launched_model = inst
+                    .effective_model(&selection.model)
+                    .unwrap_or(&selection.model)
+                    .to_owned();
                 let request = TurnRequest {
                     workflow_id: spec.workflow_id.clone(),
                     attempt_id: fence.attempt_id.clone(),
-                    model: selection.model.clone(),
+                    model: launched_model,
                     input: turn_request_input(
                         cwd.as_deref(),
                         tools_enabled,
@@ -8892,6 +9447,8 @@ impl ProviderHub {
                     max_turns: spec.max_turns,
                     options,
                     no_native_agents: spec.role.as_deref() == Some(ORCHESTRATOR_ROLE),
+                    own_mcp_only: crate::roles::recorded_role(spec.role.as_deref())
+                        != "orchestrator",
                 };
                 if exec.is_some_and(|e| e.cancel.is_cancelled()) {
                     let _ = inner.attempts.finish(&fence);
@@ -8959,6 +9516,8 @@ impl ProviderHub {
                 self.emit(events);
                 let fallback_reason = fallback_reason(&e.decisions, selection.position);
                 let weak = e.standing.get(selection.position) == Some(&Standing::Weak);
+                let executed_role =
+                    crate::roles::routing_role(e.role.as_deref().unwrap_or(ORCHESTRATOR_ROLE));
                 Dispatch {
                     ctx,
                     driver,
@@ -8973,6 +9532,7 @@ impl ProviderHub {
                     person_wait_ms: 0,
                     fallback_reason,
                     weak,
+                    executed_role,
                     sandbox_candidate,
                 }
             };
@@ -8984,7 +9544,9 @@ impl ProviderHub {
                 // reading runs in the background, never on the turn's path).
                 e.record_cli(Self::turn_cli(&dispatch.ctx));
                 if let Some((sb, run_root, scratch)) = dispatch.sandbox_candidate.take() {
-                    match sb.build_policy(&run_root, &scratch) {
+                    let write_roots = &dispatch.ctx.sandbox_write_roots;
+                    let write_roots = (!write_roots.is_empty()).then_some(write_roots.as_slice());
+                    match sb.build_turn_policy(&run_root, &scratch, write_roots) {
                         Ok((policy, read_only)) => match sb.verify_turn(&policy) {
                             Ok(receipt) => {
                                 tracing::debug!(
@@ -9059,15 +9621,15 @@ impl ProviderHub {
             let empty_reply = (!tool_events || is_read_only_review(&spec, exec))
                 && matches!(&result, Ok(outcome) if contentless(&outcome.output));
             let empty_no_work = empty_reply && safe_to_replay;
-            let result = if empty_reply {
+            let (result, failed_outcome) = if empty_reply {
                 let mut err = ProviderError::new(
                     ErrorKind::Unavailable,
                     "provider completed with an empty reply",
                 );
                 err.outcome_uncertain = !empty_no_work;
-                Err(err)
+                (Err(err), result.ok())
             } else {
-                result
+                (result, None)
             };
             // A tool-using attempt that stopped partway: what it did, read before the hub lock
             // (Git runs here), for whichever account takes the request next. Not when a person
@@ -9217,6 +9779,8 @@ impl ProviderHub {
                             self.record_interruption(inner, &spec, &dispatch, run)?;
                         }
                     }
+                    let failed_outcome =
+                        failed_outcome.or_else(|| err.partial_outcome.take().map(|b| *b));
                     let rotate = self.settle_failure(
                         inner,
                         &spec,
@@ -9228,6 +9792,7 @@ impl ProviderHub {
                         tool_activity && !hands_over,
                         read_only_review,
                         spent,
+                        failed_outcome,
                     )?;
                     let mut attempt = json!({"instance_id": dispatch.selection.instance_id, "outcome": "failed", "error": err});
                     if empty_reply {
@@ -9459,17 +10024,15 @@ impl ProviderHub {
                     .claude_turn_cost(d, &outcome, !review && !spec.ephemeral);
         }
         let mut events = Vec::new();
-        // Usage: Tier 2 headers, Tier 3 sample, success clears the transient streak; a
-        // successful bounded recovery trial is verified recovery.
-        let cost_estimate = inner
-            .state
-            .cost
-            .price_book
-            .models
-            .get(&d.selection.model)
-            .and_then(|p| p.cost(&outcome.usage));
+        // Single pricing pass for this turn: `turn_usage_record` computes per-model harness costs
+        // (honoring provider-reported cost -> per-model rates -> unknown), and feeds the ledger,
+        // `COST.TURN.RECORDED`, and `PROVIDER_RUN.FINISH.SUCCEEDED` with that exact same result.
+        let effective_pricing = self.pricing_with_price_book(&inner.state.cost.price_book);
+        let record =
+            self.turn_usage_record_with_pricing(&effective_pricing, spec, d, &inst, &outcome, now);
+        let stored_cost = record.effective_cost_micros();
         let cash = match inst.billing {
-            Billing::Api => outcome.reported_cost_micros.or(cost_estimate).unwrap_or(0),
+            Billing::Api => stored_cost.unwrap_or(0),
             _ => 0,
         };
         let recovered = {
@@ -9500,71 +10063,24 @@ impl ProviderHub {
                 .state
                 .limit_notices(&inst, recovered.clone(), recovered.is_some(), now);
         let recovered = recovered.is_some();
-        // Cost ledger.
-        let usage_id = outcome
-            .usage_id
-            .clone()
-            .unwrap_or_else(|| format!("attempt:{}", d.fence.attempt_id));
-        let attr = Attribution {
-            attempt_id: &d.fence.attempt_id,
-            instance_id: inst.instance_id.as_str(),
-            workflow_id: &spec.workflow_id,
-            project_id: spec.project_id.as_deref(),
-        };
-        let price_version =
-            Some(inner.state.cost.price_book.version.clone()).filter(|v| !v.is_empty());
-        let mut ledger = None;
-        match inst.billing {
-            Billing::Api => {
-                let (bucket, amount) = match (outcome.reported_cost_micros, cost_estimate) {
-                    (Some(a), _) => (Some(Bucket::ActualUsd), a),
-                    (None, Some(e)) => (Some(Bucket::EstimatedUsd), e),
-                    (None, None) => (None, 0),
-                };
-                if let Some(b) = bucket {
-                    inner.state.cost.record(
-                        &attr,
-                        &usage_id,
-                        b,
-                        amount,
-                        price_version.clone(),
-                        now,
-                    );
-                    ledger = Some((b, amount));
-                }
-                for alert in inner.state.cost.settle(&attr, now) {
-                    events.push(
-                        ProviderEvent::new(
-                            ev::BUDGET_ALERTED,
-                            json!({"alert": alert, "workflowId": spec.workflow_id}),
-                        )
-                        .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone()),
-                    );
-                }
-            }
-            Billing::Subscription => {
-                if let Some(v) = cost_estimate.or(outcome.reported_cost_micros) {
-                    inner.state.cost.record(
-                        &attr,
-                        &usage_id,
-                        Bucket::ImputedSubscriptionValueUsd,
-                        v,
-                        if cost_estimate.is_some() {
-                            price_version.clone()
-                        } else {
-                            None
-                        },
-                        now,
-                    );
-                    ledger = Some((Bucket::ImputedSubscriptionValueUsd, v));
-                }
-            }
-            Billing::Local => {}
-        }
+        let mut ledger_events = Vec::new();
+        self.settle_turn_ledger(
+            inner,
+            spec,
+            d,
+            &inst,
+            &outcome,
+            &record,
+            now,
+            false,
+            &mut events,
+            &mut ledger_events,
+        );
         let mut completed = ProviderEvent::new(
                 ev::TURN_COMPLETED,
                 json!({
                     "workflowId": spec.workflow_id, "accountId": inst.instance_id, "model": d.selection.model,
+                    "role": recorded_role(spec),
                     "attemptId": d.fence.attempt_id, "ordinal": ordinal, "usage": outcome.usage,
                     "handoffId": d.request.handoff.as_ref().map(|h| h.handoff_id.clone()),
                     "resumedNativeThread": d.request.native_thread_id.is_some(),
@@ -9576,41 +10092,7 @@ impl ProviderHub {
             completed.payload["why_this_model"] = payload["why_this_model"].clone();
             completed.payload["operation_id"] = payload["operation_id"].clone();
         }
-        let record = self.turn_usage_record(spec, d, &inst, &outcome, now);
-        // The three kinds of model, never filled from one another (`crate::model_kinds`).
-        // `model` (kept for older readers) and `requestedModel` are what routing chose;
-        // `resolvedModel` is what Tamma asked the tool for, with `resolvedModelSource` saying
-        // how it was known (absent when nothing was: a placeholder is not a model);
-        // `actualModel` is present only when the tool reported the model it ran. `modelSource`
-        // is the source of the usage record's model (the reported model, else the resolved
-        // one or a placeholder).
-        let (resolved, resolved_source) = crate::turn_usage::resolve_model(
-            None,
-            &d.selection.model,
-            inst.default_model.as_deref(),
-            &inst.models,
-            &inst.driver.display_provider(),
-        );
-        let resolved =
-            (resolved_source != crate::turn_usage::ModelSource::Unresolved).then_some(resolved);
-        let reported = (record.model_source == crate::turn_usage::ModelSource::Reported)
-            .then(|| record.model.clone());
-        let models = crate::model_kinds::TurnModels::new(
-            Some(&d.selection.model),
-            resolved.as_deref(),
-            reported.as_deref(),
-        );
-        if let Some(m) = &models.requested {
-            completed.payload["requestedModel"] = json!(m);
-        }
-        if let Some(m) = &models.resolved {
-            completed.payload["resolvedModel"] = json!(m);
-        }
-        completed.payload["resolvedModelSource"] = json!(resolved_source);
-        if let Some(m) = &models.reported {
-            completed.payload["actualModel"] = json!(m);
-        }
-        completed.payload["modelSource"] = json!(record.model_source);
+        let models = attach_finish_cost_and_models(&mut completed.payload, &record, d, &inst);
         let review = inner.state.review_check(
             &inst,
             models.resolved.as_deref().unwrap_or_default(),
@@ -9641,22 +10123,12 @@ impl ProviderHub {
             d,
             &inst,
             &models,
+            &record.trace,
             review,
             reviewer_model_listed,
         ));
         events.push(usage_recorded(&record, spec, &inst));
-        if let Some((bucket, amount)) = ledger {
-            let mut e = ProviderEvent::new(
-                ev::COST_RECORDED,
-                json!({"workflowId": spec.workflow_id, "accountId": inst.instance_id, "usageId": usage_id, "bucket": bucket, "amountMicros": amount, "amountUsd": format_usd(amount), "priceVersion": price_version}),
-            )
-            .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
-            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
-            if let Some(p) = &spec.project_id {
-                e = e.tag(ev::TAG_PROJECT, p.clone());
-            }
-            events.push(e);
-        }
+        events.extend(ledger_events);
         if recovered {
             events.push(inner.state.account_event(
                 ev::QUOTA_RECOVERED,
@@ -9674,6 +10146,8 @@ impl ProviderHub {
             "workflow_id": spec.workflow_id,
             "status": "completed",
             "selected": d.selection,
+            // The role the dispatch that ran was admitted as (D15-1 `executed_role`).
+            "executed_role": d.executed_role,
             "provider": inst.driver.display_provider(),
             "output": outcome.output,
             "native_thread_id": outcome.native_thread_id,
@@ -9682,7 +10156,9 @@ impl ProviderHub {
             "handoff": applied,
             "model_requested": models.requested,
             "model_resolved": models.resolved,
+            "model_launched": record.trace.launched_model,
             "model_reported": models.reported,
+            "aux_models": record.trace.aux_models,
             "reviewer_independence": review.map(|r| r.independence),
             "reviewer_independence_basis": review.map(|r| r.basis),
             "reviewer_independence_failed": review.map(|r| r.failed),
@@ -9690,10 +10166,156 @@ impl ProviderHub {
         }))
     }
 
+    /// Records one turn's single computed cost into `CostLedger`, settles (or marks uncertain)
+    /// its reservation, and produces any `BUDGET_ALERTED` / `COST.RECORDED` events. Shared by
+    /// both successful turns and failed attempts that spent tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_turn_ledger(
+        &self,
+        inner: &mut Inner,
+        spec: &TurnSpec,
+        d: &Dispatch,
+        inst: &ProviderInstance,
+        outcome: &TurnOutcome,
+        record: &crate::turn_usage::TurnUsageRecord,
+        now: i64,
+        keep_uncertain_hold: bool,
+        alert_events: &mut Vec<ProviderEvent>,
+        cost_events: &mut Vec<ProviderEvent>,
+    ) {
+        let stored_cost = record.effective_cost_micros();
+        let cost_is_provider_reported =
+            record.trace.cost_source == Some(crate::turn_usage::CostSource::ProviderReported);
+        let usage_id = outcome
+            .usage_id
+            .clone()
+            .unwrap_or_else(|| format!("attempt:{}", d.fence.attempt_id));
+        let attr = Attribution {
+            attempt_id: &d.fence.attempt_id,
+            instance_id: inst.instance_id.as_str(),
+            workflow_id: &spec.workflow_id,
+            project_id: spec.project_id.as_deref(),
+        };
+        let price_version = Some(inner.state.cost.price_book.version.clone())
+            .filter(|v| !v.is_empty())
+            .or_else(|| Some(record.price_table_version.clone()));
+        let mut ledger = None;
+        match inst.billing {
+            Billing::Api => {
+                let (bucket, amount) = match stored_cost {
+                    Some(a) if cost_is_provider_reported => (Some(Bucket::ActualUsd), a),
+                    Some(e) => (Some(Bucket::EstimatedUsd), e),
+                    None => (None, 0),
+                };
+                if let Some(b) = bucket {
+                    inner.state.cost.record(
+                        &attr,
+                        &usage_id,
+                        b,
+                        amount,
+                        price_version.clone(),
+                        now,
+                    );
+                    ledger = Some((b, amount));
+                }
+                if keep_uncertain_hold {
+                    inner.state.cost.mark_uncertain(&d.fence.attempt_id);
+                } else {
+                    for alert in inner.state.cost.settle(&attr, now) {
+                        alert_events.push(
+                            ProviderEvent::new(
+                                ev::BUDGET_ALERTED,
+                                json!({"alert": alert, "workflowId": spec.workflow_id}),
+                            )
+                            .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone()),
+                        );
+                    }
+                }
+            }
+            Billing::Subscription => {
+                if keep_uncertain_hold {
+                    inner.state.cost.mark_uncertain(&d.fence.attempt_id);
+                } else {
+                    inner.state.cost.release(&d.fence.attempt_id);
+                }
+                if let Some(v) = stored_cost {
+                    inner.state.cost.record(
+                        &attr,
+                        &usage_id,
+                        Bucket::ImputedSubscriptionValueUsd,
+                        v,
+                        if !cost_is_provider_reported {
+                            price_version.clone()
+                        } else {
+                            None
+                        },
+                        now,
+                    );
+                    ledger = Some((Bucket::ImputedSubscriptionValueUsd, v));
+                }
+            }
+            Billing::Local => {
+                if keep_uncertain_hold {
+                    inner.state.cost.mark_uncertain(&d.fence.attempt_id);
+                } else {
+                    inner.state.cost.release(&d.fence.attempt_id);
+                }
+            }
+        }
+        if let Some((bucket, amount)) = ledger {
+            let mut e = ProviderEvent::new(
+                ev::COST_RECORDED,
+                json!({
+                    "workflowId": spec.workflow_id,
+                    "accountId": inst.instance_id,
+                    "usageId": usage_id,
+                    "bucket": bucket,
+                    "amountMicros": amount,
+                    "amountUsd": format_usd(amount),
+                    "priceVersion": price_version,
+                }),
+            )
+            .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
+            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
+            if let Some(p) = &spec.project_id {
+                e = e.tag(ev::TAG_PROJECT, p.clone());
+            }
+            cost_events.push(e);
+        }
+    }
+
+    fn pricing_with_price_book(&self, book: &crate::cost::PriceBook) -> crate::pricing::Pricing {
+        if book.models.is_empty() {
+            return self.pricing.clone();
+        }
+        let mut overrides = self.pricing.overrides().to_vec();
+        for (model, price) in &book.models {
+            let entry = crate::pricing::PriceOverride {
+                model: model.clone(),
+                prices: crate::pricing::UnitPrices {
+                    input: Some(price.input_per_mtok as f64 / 1_000_000.0),
+                    output: Some(price.output_per_mtok as f64 / 1_000_000.0),
+                    cache_read: Some(price.cached_input_per_mtok as f64 / 1_000_000.0),
+                    cache_write: Some(price.input_per_mtok as f64 / 1_000_000.0),
+                },
+            };
+            if let Some(existing) = overrides
+                .iter_mut()
+                .find(|o| o.model.eq_ignore_ascii_case(model))
+            {
+                *existing = entry;
+            } else {
+                overrides.push(entry);
+            }
+        }
+        crate::pricing::Pricing::new(self.pricing.table().clone(), overrides)
+    }
+
     /// The usage and equivalent-cost record for one turn: completed, or failed after it spent
     /// tokens.
-    fn turn_usage_record(
+    fn turn_usage_record_with_pricing(
         &self,
+        pricing: &crate::pricing::Pricing,
         spec: &TurnSpec,
         d: &Dispatch,
         inst: &ProviderInstance,
@@ -9701,15 +10323,40 @@ impl ProviderHub {
         now: i64,
     ) -> crate::turn_usage::TurnUsageRecord {
         use crate::turn_usage::{
-            canonical_role, price_turn, resolve_model, TurnFacts, TurnTokens, UsageSource,
+            price_turn, resolve_model, resolve_pricing_hint, ModelSource, TurnFacts, TurnTokens,
+            UsageSource,
         };
-        let (model, model_source) = resolve_model(
-            outcome.model.as_deref(),
-            &d.selection.model,
-            inst.default_model.as_deref(),
-            &inst.models,
-            &inst.driver.display_provider(),
-        );
+        let reported = outcome
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let (model, model_source, pricing_model) = match reported {
+            Some(m) => (m, ModelSource::Reported, None),
+            None => {
+                // Never claim a selected, launched, or catalog model actually ran. Keep the
+                // actual model identity "unknown" and pass any launched/configured hint solely
+                // as a separate pricing key (which always marks the cost Estimated).
+                let launched_hint = outcome
+                    .launched_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|m| resolve_pricing_hint(m, &inst.models));
+                let pricing_key = launched_hint.or_else(|| {
+                    let (resolved, src) = resolve_model(
+                        None,
+                        &d.selection.model,
+                        inst.default_model.as_deref(),
+                        &inst.models,
+                        &inst.driver.display_provider(),
+                    );
+                    (src != ModelSource::Unresolved).then_some(resolved)
+                });
+                ("unknown".to_owned(), ModelSource::Unresolved, pricing_key)
+            }
+        };
         let tokens = TurnTokens::from_usage(&outcome.usage, outcome.usage_reported);
         let usage_source = if !tokens.any_reported() {
             UsageSource::None
@@ -9724,13 +10371,13 @@ impl ProviderHub {
             Billing::Local => "local",
         };
         let mut record = price_turn(
-            &self.pricing,
+            pricing,
             TurnFacts {
                 turn_id: d.fence.attempt_id.clone(),
                 at_ms: now,
                 project_id: spec.project_id.clone(),
                 run_id: spec.run_id.clone().filter(|r| !r.is_empty()),
-                role: canonical_role(spec.role.as_deref()),
+                role: recorded_role(spec),
                 agent_id: spec
                     .agent_id
                     .clone()
@@ -9741,6 +10388,10 @@ impl ProviderHub {
                 billing: billing.into(),
                 model,
                 model_source,
+                pricing_model,
+                model_usage: outcome.model_usage.clone(),
+                multi_model_single_total: outcome.model_usage.is_empty()
+                    && !outcome.aux_models.is_empty(),
                 tokens,
                 usage_source,
                 duration_ms: u64::try_from(now.saturating_sub(d.started_at_ms)).ok(),
@@ -9748,8 +10399,7 @@ impl ProviderHub {
                 single_request: outcome.single_request,
             },
         );
-        record.trace = turn_trace(spec, d, &record);
-        record.role = recorded_role(spec);
+        record.trace = turn_trace(spec, d, &record, outcome);
         record
     }
 
@@ -9804,6 +10454,7 @@ impl ProviderHub {
         tool_activity: bool,
         read_only_review: bool,
         spent: Option<TokenUsage>,
+        failed_outcome: Option<TurnOutcome>,
     ) -> Result<bool, HubError> {
         let inst = inner
             .state
@@ -9811,11 +10462,6 @@ impl ProviderHub {
             .get(&d.selection.instance_id)
             .cloned()
             .ok_or_else(|| HubError::internal("instance vanished"))?;
-        if err.outcome_uncertain {
-            inner.state.cost.mark_uncertain(&d.fence.attempt_id);
-        } else {
-            inner.state.cost.release(&d.fence.attempt_id);
-        }
         if let Some(h) = &d.request.handoff {
             let status = if err.outcome_uncertain {
                 HandoffStatus::Pending
@@ -9883,10 +10529,13 @@ impl ProviderHub {
                 }
                 // Set aside (not signed out): the next account takes the work.
                 ErrorKind::CannotRun => {
-                    inner.state.usage_mut(&inst).cannot_run = Some(
-                        err.code
-                            .map_or("cannot_run", crate::driver::ReasonCode::as_str)
-                            .to_owned(),
+                    inner.state.usage_mut(&inst).set_cannot_run(
+                        Some(
+                            err.code
+                                .map_or("cannot_run", crate::driver::ReasonCode::as_str)
+                                .to_owned(),
+                        ),
+                        now,
                     );
                     true
                 }
@@ -9897,10 +10546,13 @@ impl ProviderHub {
                 // The next model or account takes the work; this account is not offered the
                 // model again for a while (not this turn, not the next ones).
                 ErrorKind::ModelUnavailable => {
+                    let unavailable_key = inst
+                        .effective_model(&d.selection.model)
+                        .unwrap_or(&d.selection.model);
                     inner
                         .state
                         .usage_mut(&inst)
-                        .record_model_unavailable(&d.selection.model, now);
+                        .record_model_unavailable(unavailable_key, now);
                     budget_excluded.insert(entry_key(&inst, &d.selection.model));
                     true
                 }
@@ -9924,10 +10576,11 @@ impl ProviderHub {
         };
         // Never replay a turn on another account after tool activity it cannot hand over.
         let rotate = rotate && !tool_activity;
-        let mut events = vec![ProviderEvent::new(
+        let mut failed_ev = ProviderEvent::new(
             ev::TURN_FAILED,
             json!({
                 "workflowId": spec.workflow_id, "accountId": inst.instance_id, "model": d.selection.model,
+                "role": recorded_role(spec),
                 "attemptId": d.fence.attempt_id, "error": err, "failover": rotate,
                 // A full disk says what frees space: never a silent failure.
                 "diskFull": (err.kind == ErrorKind::DiskFull)
@@ -9935,28 +10588,102 @@ impl ProviderHub {
             }),
         )
         .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
-        .tag(ev::TAG_INSTANCE, inst.instance_id.as_str())];
-        // Tokens a failed or cancelled turn already spent are recorded like a finished turn's,
-        // so every cost reader counts them with no second path.
-        if let Some(usage) = spent {
-            let outcome = TurnOutcome {
+        .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
+        let mut alert_events = Vec::new();
+        let mut cost_events = Vec::new();
+        let mut usage_event = None;
+        // Tokens/costs a failed or cancelled turn already spent (including contentless provider
+        // replies that carried a reported model and cost) go through the exact same pricing,
+        // ledger settlement, and finish-event reporting as successful turns.
+        let settled_outcome = match (failed_outcome, spent) {
+            (Some(mut outcome), extra_usage) => {
+                if outcome.usage.total() == 0 {
+                    if let Some(u) = extra_usage {
+                        outcome.usage = u;
+                    }
+                }
+                if inst.driver == DriverKind::ClaudeAgent {
+                    outcome.native_thread_id =
+                        outcome.native_thread_id.take().filter(|s| !s.is_empty());
+                    outcome.reported_cost_micros = inner.state.claude_turn_cost(
+                        d,
+                        &outcome,
+                        !is_review(spec) && !spec.ephemeral,
+                    );
+                }
+                Some(outcome)
+            }
+            (None, Some(usage)) => Some(TurnOutcome {
                 output: String::new(),
                 native_thread_id: None,
                 usage,
                 reported_cost_micros: None,
+                reported_cost_is_incremental: false,
                 headers: Vec::new(),
                 usage_id: None,
                 model: None,
+                launched_model: None,
+                aux_models: Vec::new(),
+                model_usage: Vec::new(),
                 usage_reported: None,
                 usage_from_session_log: false,
                 single_request: false,
                 tool_activity,
-            };
-            let record = self.turn_usage_record(spec, d, &inst, &outcome, now);
-            if record.tokens.any_reported() {
-                events.push(usage_recorded(&record, spec, &inst));
+            }),
+            (None, None) => None,
+        };
+        if let Some(outcome) = settled_outcome {
+            let effective_pricing = self.pricing_with_price_book(&inner.state.cost.price_book);
+            let record = self.turn_usage_record_with_pricing(
+                &effective_pricing,
+                spec,
+                d,
+                &inst,
+                &outcome,
+                now,
+            );
+            if record.tokens.any_reported() || record.effective_cost_micros().is_some() {
+                let cash = match inst.billing {
+                    Billing::Api => record.effective_cost_micros().unwrap_or(0),
+                    _ => 0,
+                };
+                inner.state.usage_mut(&inst).record_sample(UsageSample {
+                    at_ms: now,
+                    tokens: outcome.usage.total(),
+                    requests: 1,
+                    cost_micros: cash,
+                });
+                self.settle_turn_ledger(
+                    inner,
+                    spec,
+                    d,
+                    &inst,
+                    &outcome,
+                    &record,
+                    now,
+                    err.outcome_uncertain,
+                    &mut alert_events,
+                    &mut cost_events,
+                );
+                failed_ev.payload["usage"] = json!(outcome.usage);
+                let _ = attach_finish_cost_and_models(&mut failed_ev.payload, &record, d, &inst);
+                usage_event = Some(usage_recorded(&record, spec, &inst));
+            } else if err.outcome_uncertain {
+                inner.state.cost.mark_uncertain(&d.fence.attempt_id);
+            } else {
+                inner.state.cost.release(&d.fence.attempt_id);
             }
+        } else if err.outcome_uncertain {
+            inner.state.cost.mark_uncertain(&d.fence.attempt_id);
+        } else {
+            inner.state.cost.release(&d.fence.attempt_id);
         }
+        let mut events = alert_events;
+        events.push(failed_ev);
+        if let Some(ev) = usage_event {
+            events.push(ev);
+        }
+        events.extend(cost_events);
         events.extend(inner.state.account_update(inst.instance_id.as_str(), now));
         if err.kind == ErrorKind::QuotaExhausted && !err.outcome_uncertain {
             events.extend(inner.state.limit_notices(&inst, None, false, now));
@@ -10504,7 +11231,13 @@ impl ProviderHub {
 
     fn schedule_catalog_refresh(self: &Arc<Self>, id: ProviderInstanceId) {
         let hub = self.clone();
-        std::thread::spawn(move || hub.refresh_after_change(id.as_str()));
+        let refresh = std::thread::spawn(move || hub.refresh_after_change(id.as_str()));
+        let mut running = self
+            .background_refreshes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        running.retain(|r| !r.is_finished());
+        running.push(refresh);
     }
 
     // Account creation and verified sign-in have already committed. Report catalog
@@ -10863,15 +11596,63 @@ impl ProviderHub {
         let current = current.clone();
         let usage = inner.state.usage_mut(&current);
         let code = code.map(str::to_owned);
-        if usage.cannot_run == code {
+        // A setup check that finds the tool installed says nothing about the account's own
+        // billing: a refusal from its last turn stays until it signs in again.
+        if usage.cannot_run == code
+            || (code.is_none()
+                && usage
+                    .cannot_run
+                    .as_deref()
+                    .is_some_and(crate::driver::is_billing_refusal))
+        {
             return;
         }
-        usage.cannot_run = code;
+        usage.set_cannot_run(code, now);
         let event = inner
             .state
             .account_event(ev::QUOTA_UPDATED, &current, now, json!({}));
         drop(inner);
         self.emit(vec![event]);
+    }
+
+    /// The person pressed Continue or "check again": every account its own tool refused for
+    /// billing ([`crate::driver::is_billing_refusal`]) is tried again on the next turn (they
+    /// may have paid). A new refusal sets it aside again. Returns the accounts lifted.
+    pub fn recheck_refused_accounts(&self) -> Vec<String> {
+        let now = self.now();
+        let mut inner = self.lock();
+        let refused: Vec<ProviderInstance> = inner
+            .state
+            .registry
+            .list(false)
+            .into_iter()
+            .filter(|inst| {
+                inner
+                    .state
+                    .usage
+                    .get(&inst.instance_id.fold_key())
+                    .and_then(|u| u.cannot_run.as_deref())
+                    .is_some_and(crate::driver::is_billing_refusal)
+            })
+            .cloned()
+            .collect();
+        let mut events = Vec::new();
+        for inst in &refused {
+            inner.state.usage_mut(inst).set_cannot_run(None, now);
+            events.push(
+                inner
+                    .state
+                    .account_event(ev::QUOTA_UPDATED, inst, now, json!({})),
+            );
+        }
+        drop(inner);
+        if !events.is_empty() {
+            self.emit(events);
+        }
+        refused
+            .into_iter()
+            .map(|i| i.instance_id.to_string())
+            .collect()
     }
 
     fn observe_cli_auth(
@@ -11174,6 +11955,37 @@ impl ProviderHub {
             .ok_or_else(crate::cli_install::no_recipe)
     }
 
+    /// Whether direct verified installation for `driver` requires terms-on-install confirmation.
+    /// Fails closed (`true`) if the recipe table cannot be read for this platform.
+    pub fn cli_install_direct_terms_on_install(driver: &str) -> Result<bool, HubError> {
+        let parsed = crate::ids::DriverKind::parse(driver)?;
+        if !crate::direct_install::is_supported(&parsed) {
+            return Err(HubError::not_found(
+                "Direct verified installation is only available for Antigravity and Codex.",
+            ));
+        }
+        Ok(Self::cli_install_recipe(driver)
+            .map(|r| r.terms_on_install)
+            .unwrap_or(true))
+    }
+
+    /// Downloads, verifies (SHA-512/SHA-256), and installs the official CLI binary for `driver`
+    /// (`antigravity` or `codex`) into the standard per-user tool directory.
+    pub fn cli_install_direct(
+        &self,
+        driver: &str,
+    ) -> Result<crate::direct_install::DirectInstallResult, HubError> {
+        let parsed = crate::ids::DriverKind::parse(driver)?;
+        let target =
+            crate::direct_install::DirectDriver::from_driver(&parsed).ok_or_else(|| {
+                HubError::not_found(
+                    "Direct verified installation is only available for Antigravity and Codex.",
+                )
+            })?;
+        let env = self.ambient_vars();
+        crate::direct_install::install(target, &env)
+    }
+
     /// Prepares an isolated PTY launch for running an instance's official CLI login command.
     pub fn login_terminal_launch(&self, id: &str) -> Result<LoginTerminalLaunch, HubError> {
         self.prepare_login_terminal(id)?
@@ -11340,13 +12152,13 @@ fn account_visibility(
     }
 }
 
-fn account_can_run(state: &HubState, inst: &ProviderInstance) -> bool {
+fn account_can_run(state: &HubState, inst: &ProviderInstance, now: i64) -> bool {
     inst.enabled
         && inst.state == InstanceState::Active
         && state
             .usage
             .get(&inst.instance_id.fold_key())
-            .is_none_or(|u| u.cannot_run.is_none())
+            .is_none_or(|u| u.cannot_run_at(now).is_none())
 }
 
 fn named_account(inst: &ProviderInstance) -> crate::health::NamedAccount {
@@ -11827,6 +12639,116 @@ mod account_reuse_tests {
         .unwrap();
     }
 
+    /// Closing the hub (the daemon's drain) waits for a model refresh still running, so what it
+    /// found is saved, and from then on never writes `state.json`. A save after the drain wrote
+    /// this hub's state over the folder the next daemon had opened (`roles_required`
+    /// `a_projects_order_without_a_role_stays_unused_after_the_upgrade` on Windows, where the
+    /// refresh outlived the drain).
+    #[test]
+    fn closing_waits_for_a_running_refresh_and_then_never_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = crate::drivers::ScriptedFactory::new();
+        let (hub, refreshed) = hub_reporting_refreshes(dir.path(), factory.clone());
+        let (started_tx, started) = std::sync::mpsc::channel::<()>();
+        let (finish_tx, finish) = std::sync::mpsc::channel::<()>();
+        factory.account("claude").during_next_discovery(move || {
+            started_tx.send(()).unwrap();
+            let _ = finish.recv_timeout(std::time::Duration::from_secs(30));
+        });
+        add(&hub, "claude");
+        started
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        let closer = {
+            let hub = hub.clone();
+            std::thread::spawn(move || hub.close(std::time::Duration::from_secs(30)))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            !closer.is_finished(),
+            "the hub closed while a model refresh was still running"
+        );
+        finish_tx.send(()).unwrap();
+        closer.join().unwrap();
+        // The refresh finished before the close returned.
+        wait_for_refresh(&refreshed, "claude");
+
+        // The next daemon owns the file now: nothing this hub does changes it.
+        let state_path = dir.path().join("providers").join("state.json");
+        let next = br#"{"written_by":"the next daemon"}"#;
+        std::fs::write(&state_path, next).unwrap();
+        hub.set_local_test_server(false).unwrap();
+        assert!(!hub.local_test_server_enabled());
+        assert_eq!(std::fs::read(&state_path).unwrap(), next);
+    }
+
+    /// A refresh still running at the drain's deadline is left behind with a warning: `close`
+    /// returns at its timeout, and what the refresh finds later is not saved.
+    #[test]
+    fn closing_leaves_a_refresh_past_its_timeout_behind_and_it_saves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = crate::drivers::ScriptedFactory::new();
+        let (hub, refreshed) = hub_reporting_refreshes(dir.path(), factory.clone());
+        let (started_tx, started) = std::sync::mpsc::channel::<()>();
+        let (finish_tx, finish) = std::sync::mpsc::channel::<()>();
+        factory.account("claude").during_next_discovery(move || {
+            started_tx.send(()).unwrap();
+            let _ = finish.recv_timeout(std::time::Duration::from_secs(30));
+        });
+        add(&hub, "claude");
+        started
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        let state_path = dir.path().join("providers").join("state.json");
+        let before = std::fs::read(&state_path).unwrap();
+        let began = std::time::Instant::now();
+        hub.close(std::time::Duration::from_millis(200));
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(10),
+            "close waited {:?} past its 200 ms timeout",
+            began.elapsed()
+        );
+        assert!(hub.is_closed());
+        // The refresh ends now; its save comes before its event, and writes nothing.
+        finish_tx.send(()).unwrap();
+        wait_for_refresh(&refreshed, "claude");
+        assert_eq!(std::fs::read(&state_path).unwrap(), before);
+    }
+
+    /// A thread holding the hub lock (stuck, or slow) can't hang the drain: `close` gives up on
+    /// the lock at its timeout, and the holder's own save, if it makes one, writes nothing.
+    #[test]
+    fn closing_returns_while_another_thread_holds_the_hub_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let (held_tx, held) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let hub = hub.clone();
+            std::thread::spawn(move || {
+                let inner = hub.lock();
+                held_tx.send(()).unwrap();
+                let _ = release.recv_timeout(std::time::Duration::from_secs(30));
+                hub.save(&inner)
+            })
+        };
+        held.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        let state_path = dir.path().join("providers").join("state.json");
+        let before = std::fs::read(&state_path).unwrap();
+        let began = std::time::Instant::now();
+        hub.close(std::time::Duration::from_millis(200));
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(10),
+            "close waited {:?} for the hub lock past its 200 ms timeout",
+            began.elapsed()
+        );
+        assert!(hub.is_closed());
+        release_tx.send(()).unwrap();
+        holder.join().unwrap().unwrap();
+        assert_eq!(std::fs::read(&state_path).unwrap(), before);
+    }
+
     #[test]
     fn an_account_that_cannot_run_says_why_in_the_chat_note() {
         let code = crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE;
@@ -11867,7 +12789,7 @@ mod account_reuse_tests {
         wait_for_refresh(&refreshed, "claude");
         hub.set_roles(
             serde_json::from_value(json!({"roles": [
-                {"role": "chat", "entries": [{"instance_id": "first", "model": ""}]}
+                {"role": "orchestrator", "entries": [{"instance_id": "first", "model": ""}]}
             ]}))
             .unwrap(),
         )
@@ -12956,5 +13878,138 @@ mod r17_findings {
                 s.detail
             );
         }
+    }
+
+    #[test]
+    fn default_role_turn_options_sets_low_for_non_coding_and_medium_for_coding_when_supported() {
+        let codex_opts = model_options(&DriverKind::Codex, &json!({}), "gpt-6.2-astra");
+        for role in [
+            "orchestrator",
+            "orc",
+            "chat",
+            "product_owner",
+            "planner",
+            "reviewer",
+            "reviewer-1",
+            "researcher",
+            "analyst",
+            "triager",
+            "lead",
+            "architect",
+            "ux_designer",
+            "ux-designer",
+            "writer",
+            "tech-writer",
+            "tech_writer",
+            "scrum_master",
+            "support",
+        ] {
+            assert_eq!(
+                default_role_turn_options(Some(role), &codex_opts),
+                Some(TurnOptions {
+                    reasoning_effort: Some("low".into()),
+                    fast_mode: None,
+                }),
+                "role={role}"
+            );
+        }
+        for role in [
+            "developer",
+            "implementer",
+            "debugger",
+            "repairer",
+            "devops",
+            "tester",
+            "qa",
+            "qa-lead",
+            "coder",
+            "security",
+            "SECURITY",
+            "pentester",
+            "sre",
+            "dba",
+        ] {
+            assert_eq!(
+                default_role_turn_options(Some(role), &codex_opts),
+                Some(TurnOptions {
+                    reasoning_effort: Some("medium".into()),
+                    fast_mode: None,
+                }),
+                "role={role}"
+            );
+        }
+        assert_eq!(default_role_turn_options(None, &codex_opts), None);
+        assert_eq!(default_role_turn_options(Some(""), &codex_opts), None);
+        assert_eq!(
+            default_role_turn_options(Some("decisions"), &codex_opts),
+            None
+        );
+        let unsupported = model_options(&DriverKind::Codex, &json!({}), "gpt-4o");
+        assert_eq!(
+            default_role_turn_options(Some("orchestrator"), &unsupported),
+            None
+        );
+        assert_eq!(
+            default_role_turn_options(Some("developer"), &unsupported),
+            None
+        );
+    }
+
+    #[test]
+    fn default_turn_option_candidates_resolves_empty_model_for_stream_json_and_respects_bridge() {
+        let claude_inst: ProviderInstance = serde_json::from_value(json!({
+            "instance_id": "claude-default",
+            "driver": "claudeAgent",
+            "display_name": "Claude Default",
+            "account_label": "default",
+            "plan": "max",
+            "billing": "subscription",
+            "enabled": true,
+            "models": ["claude-opus-5-5", "claude-sonnet-5-5"],
+            "default_model": null,
+            "config": {},
+            "config_generation": 1,
+            "credential_generation": 1,
+            "state": "active",
+            "created_at_ms": 0
+        }))
+        .unwrap();
+
+        // Empty selected model on Claude StreamJson resolves effort options so role defaults apply.
+        let opts = default_turn_option_candidates(&claude_inst, "");
+        assert_eq!(
+            default_role_turn_options(Some("architect"), &opts),
+            Some(TurnOptions {
+                reasoning_effort: Some("low".into()),
+                fast_mode: None,
+            })
+        );
+        assert_eq!(
+            default_role_turn_options(Some("implementer"), &opts),
+            Some(TurnOptions {
+                reasoning_effort: Some("medium".into()),
+                fast_mode: None,
+            })
+        );
+        assert_eq!(
+            default_role_turn_options(Some("developer"), &opts),
+            Some(TurnOptions {
+                reasoning_effort: Some("medium".into()),
+                fast_mode: None,
+            })
+        );
+
+        // Bridge transport (`agent_sdk`) still offers no effort options.
+        let mut bridge_inst = claude_inst.clone();
+        bridge_inst.config = json!({"transport": "agent_sdk"});
+        assert!(default_turn_option_candidates(&bridge_inst, "").is_empty());
+
+        // Unsupported explicit `default_model` stays empty (never guesses).
+        let mut legacy_inst = claude_inst.clone();
+        legacy_inst.default_model = Some("claude-3-opus".into());
+        assert!(default_turn_option_candidates(&legacy_inst, "").is_empty());
+
+        // Unsupported explicit `selected_model` stays empty.
+        assert!(default_turn_option_candidates(&claude_inst, "claude-3-opus").is_empty());
     }
 }

@@ -17,11 +17,14 @@ mod brain_keychain;
 mod brain_requirements;
 pub mod client;
 pub mod daemon;
+pub mod flow_roles;
 mod github_host;
 mod handoff_host;
 pub mod ipc;
 pub mod lock;
 pub mod logging;
+#[cfg(target_os = "macos")]
+pub mod macos_tmpdir;
 #[cfg(unix)]
 pub mod parent_pipe;
 pub mod parent_watch;

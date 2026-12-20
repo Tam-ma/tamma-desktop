@@ -89,8 +89,16 @@ impl RequirementsBackend for Directory {
     fn cancel(&self, t: &str) -> Result<Advance> {
         self.0.cancel(t)
     }
-    fn respond(&self, t: &str, w: &str, c: &str, n: i64) -> Result<Advance> {
-        self.0.respond(t, w, c, n)
+    fn respond(
+        &self,
+        run_id: &str,
+        t: &str,
+        w: &str,
+        c: &str,
+        by: Option<&str>,
+        n: i64,
+    ) -> Result<Advance> {
+        self.0.respond(run_id, t, w, c, by, n)
     }
     fn active(&self, thread: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
         Ok(Some(if thread == Some("present") {
@@ -412,7 +420,7 @@ fn unreadable_local_checkpoints_report_a_store_error_for_every_incoming_operatio
             .next_step(token, 1, "assess", &ReqReceipt::succeeded(), 0)
             .unwrap_err(),
         requirements
-            .respond(token, "wait", "answer", 0)
+            .respond("req-1", token, "wait", "answer", None, 0)
             .unwrap_err(),
         requirements.cancel(token).unwrap_err(),
     ] {
@@ -423,6 +431,7 @@ fn unreadable_local_checkpoints_report_a_store_error_for_every_incoming_operatio
         let policy = DevPolicy {
             kind,
             wait_secs: 60,
+            review_round_cap: tamma_workflows::devruns::coding::DEFAULT_REVIEW_ROUND_CAP,
         };
         for error in [
             policy

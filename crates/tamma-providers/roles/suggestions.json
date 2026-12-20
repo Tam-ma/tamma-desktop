@@ -15,13 +15,16 @@
     {"id": "kimi-k2", "label": "Kimi K2", "context_tokens": 131072, "prefixes": ["kimi-k2"], "reason": "Kimi's lowest-cost models"}
   ],
   "roles": {
-    "chat": {"order": "listed", "families": ["opus-5.5", "gpt-6.2-sol", "gemini-4-neon", "kimi-k3.1-pro"]},
-    "lead": {"order": "listed", "families": ["opus-5.5", "gpt-6.2-astra", "gemini-4-neon", "kimi-k3.1-pro"]},
+    "orchestrator": {"order": "listed", "families": ["opus-5.5", "gpt-6.2-sol", "gemini-4-neon", "kimi-k3.1-pro"]},
+    "product_owner": {"order": "listed", "families": ["opus-5.5", "gpt-6.2-astra", "gemini-4-neon", "kimi-k3.1-pro"]},
+    "researcher": {"order": "listed", "families": ["opus-5.5", "gpt-6.2-astra", "gemini-4-neon", "kimi-k3.1-pro"]},
     "architect": {"order": "listed", "families": ["fable-5.2", "gpt-6.2-astra", "opus-5.5", "gemini-4-carbon", "gemini-4-neon"]},
     "developer": {"order": "listed", "families": ["opus-5.5", "gpt-6.2-sol", "gemini-4-neon", "kimi-k3.1-pro"]},
+    "devops": {"order": "listed", "families": ["opus-5.5", "gpt-6.2-sol", "gemini-4-neon", "kimi-k3.1-pro"]},
     "tester": {"order": "cheapest", "families": ["sonnet-5.5", "gpt-6.2-sol", "gemini-4-hydrogen", {"family": "kimi-k3.1-pro", "reason": "Strong on terminal tasks"}]},
     "reviewer": {"order": "listed", "families": ["fable-5.2", "gpt-6.2-astra", "opus-5.5", "gemini-4-neon"]},
-    "writer": {"order": "cheapest", "families": ["sonnet-5.5", "gpt-6.1-terra", "gemini-4-hydrogen", "kimi-k2"]},
+    "pentester": {"order": "listed", "families": ["fable-5.2", "gpt-6.2-astra", "opus-5.5", "gemini-4-neon"]},
+    "tech_writer": {"order": "cheapest", "families": ["sonnet-5.5", "gpt-6.1-terra", "gemini-4-hydrogen", "kimi-k2"]},
     "ux_designer": {"order": "listed", "families": ["opus-5.5", "gpt-6.2-sol", "gemini-4-neon"]}
   }
 }

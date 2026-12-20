@@ -5,6 +5,7 @@ async fn discontinued_waits_never_acknowledge_an_answer() {
     let waits = HumanWaits::default();
     let pending = PendingHuman {
         run_id: "run".into(),
+        root_run_id: None,
         wait_id: "wait".into(),
         step_seq: 2,
         stage_id: "review".into(),

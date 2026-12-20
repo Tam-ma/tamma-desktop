@@ -101,6 +101,13 @@ pub struct CallOutcome {
     /// When unset, the driver derives it from `status` and `note` (see
     /// [`derive_action_outcome`]).
     pub action_outcome: Option<ActionOutcome>,
+    /// `file_issue`: the issue filed or reused.
+    pub filed_issue: Option<crate::protocol::FiledIssue>,
+    /// A provider turn: the role the hub admitted it as (see
+    /// [`crate::protocol::StepReceipt::executed_role`]). `None` for every other call, and for
+    /// a turn no account ran: refused before admission, or every ranked account failed or ran
+    /// out, so no role was admitted.
+    pub executed_role: Option<crate::protocol::CanonicalRole>,
 }
 
 impl CallOutcome {
@@ -131,6 +138,12 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
     /// (`desktop-coding` under an issue cycle: Desktop measures what the flow trusts).
     fn takes_child(&self, _workflow_id: &str) -> bool {
         false
+    }
+
+    /// Text this computer shows under the Brain's question when the run waits for the person
+    /// (for example which done checks a delivery failed). Local only: never sent to the Brain.
+    fn wait_note(&self, _wait: &AwaitHumanDirective) -> Option<String> {
+        None
     }
 
     /// Drives a child run it takes to its end (blocking) and returns how it ended with its
@@ -216,7 +229,15 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
     let mut documents = Vec::new();
     let (mut tests, mut lint, mut review, mut changed) = (None, None, None, None);
     let mut notes: Vec<String> = Vec::new();
+    let mut filed_issue = None;
+    // The last AI turn's admitted role: a step's calls run in order, so a later turn (a
+    // retry, or the turn after a check) is the one whose role the step ends on.
+    let mut executed_role = None;
     for o in outcomes {
+        executed_role = o.executed_role.or(executed_role);
+        if o.status == CallStatus::Succeeded {
+            filed_issue = o.filed_issue.clone().or(filed_issue);
+        }
         let s = match o.status {
             CallStatus::Succeeded => ReceiptStatus::Succeeded,
             CallStatus::NeedsRevision => ReceiptStatus::NeedsRevision,
@@ -269,6 +290,9 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         requirements: None,
         debug: None,
         coding: None,
+        review_issues: None,
+        filed_issue,
+        executed_role,
     }
 }
 
@@ -354,10 +378,17 @@ fn clip_text(s: &str, max: usize) -> String {
         .collect()
 }
 
+/// Bound for the text this computer adds under a wait's question ([`ExactCallExecutor::wait_note`]).
+const MAX_LOCAL_NOTE_CHARS: usize = 4_000;
+
 /// A question or approval a paused run waits on, as shown to the person. Held in memory only.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct PendingHuman {
     pub run_id: String,
+    /// Root run id when this wait belongs to a child sub-workflow, so the thread note posted
+    /// for the root run can surface and answer the child's wait inline too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_run_id: Option<String>,
     pub wait_id: String,
     pub step_seq: u32,
     pub stage_id: String,
@@ -389,6 +420,7 @@ impl PendingHuman {
     pub fn from_directive(run_id: &str, d: AwaitHumanDirective) -> Self {
         PendingHuman {
             run_id: run_id.to_owned(),
+            root_run_id: None,
             wait_id: d.wait_id,
             step_seq: d.step_seq,
             stage_id: clip(&d.stage_id, limits::MAX_ID_CHARS),
@@ -408,6 +440,23 @@ impl PendingHuman {
             action_key: d.action_key.filter(|k| is_delivery_action(k)),
             expires_at_ms: d.expires_at_ms,
         }
+    }
+
+    /// Sets the root run id when this wait belongs to a child sub-workflow.
+    pub fn with_root_run_id(mut self, root_run_id: Option<String>) -> Self {
+        self.root_run_id = root_run_id.filter(|r| r != &self.run_id);
+        self
+    }
+
+    /// The question with this computer's note under it (bounded, no control characters).
+    pub fn with_local_note(mut self, note: Option<&str>) -> Self {
+        let note = note
+            .map(|n| clip_text(n.trim(), MAX_LOCAL_NOTE_CHARS))
+            .filter(|n| !n.trim().is_empty());
+        if let Some(note) = note {
+            self.question = format!("{}\n\n{note}", self.question);
+        }
+        self
     }
 }
 
@@ -529,7 +578,10 @@ impl HumanWaits {
             .unwrap_or_else(|_| Err(BrainClientError::Local("the run stopped waiting".into())))
     }
 
-    fn register(&self, pending: PendingHuman) -> oneshot::Receiver<(HumanAnswer, Delivered)> {
+    pub(crate) fn register(
+        &self,
+        pending: PendingHuman,
+    ) -> oneshot::Receiver<(HumanAnswer, Delivered)> {
         let (tx, rx) = oneshot::channel();
         if let Ok(mut g) = self.0.lock() {
             g.insert(pending.run_id.clone(), WaitSlot { pending, tx });
@@ -963,6 +1015,9 @@ impl RemoteRunDriver {
             requirements: None,
             debug: None,
             coding: None,
+            review_issues: None,
+            filed_issue: None,
+            executed_role: None,
         })
     }
 
@@ -1013,6 +1068,11 @@ impl RemoteRunDriver {
                     }
                     _ if o.action_outcome.is_some() && is_delivery_action(&stage_id) => {
                         Some(stage_id.as_str())
+                    }
+                    // `file_issue` reports its own outcome (done, needs_approval, denied); a
+                    // client that cannot file says `blocked` with the note `unsupported`.
+                    ExactCall::FileIssue(_) if o.action_outcome.is_some() => {
+                        Some(crate::protocol::file_issue::ACTION_KEY)
                     }
                     _ => None,
                 };
@@ -1080,7 +1140,8 @@ impl RemoteRunDriver {
                 "await_human carries an invalid wait_id".into(),
             ));
         }
-        let pending = PendingHuman::from_directive(run_id, wait);
+        let note = self.exec.wait_note(&wait);
+        let pending = PendingHuman::from_directive(run_id, wait).with_local_note(note.as_deref());
         let wait_id = pending.wait_id.clone();
         // `expires_at_ms == 0` means no deadline; human waits never expire locally.
         let _has_deadline = pending.expires_at_ms > 0;
@@ -1335,6 +1396,49 @@ mod tests {
         );
     }
 
+    /// What this computer adds under the Brain's question (for example which done checks
+    /// failed) is shown with it, bounded and without control characters.
+    #[test]
+    fn a_local_note_is_shown_under_the_question() {
+        let wait = || AwaitHumanDirective {
+            wait_id: "w1".into(),
+            step_seq: 2,
+            stage_id: "merge_local".into(),
+            kind: HumanWaitKind::Escalation,
+            reason_code: Some("done_checks_failed".into()),
+            question: "Allow one more repair round?".into(),
+            options: vec![],
+            action_key: None,
+            assumed: None,
+            assumption_reason: None,
+            expires_at_ms: 0,
+            questions: Vec::new(),
+        };
+        let pending = PendingHuman::from_directive("run-1", wait())
+            .with_local_note(Some("Failed checks:\n- acceptance\u{7}"));
+        assert_eq!(
+            pending.question,
+            "Allow one more repair round?\n\nFailed checks:\n- acceptance"
+        );
+        let long = "y".repeat(10 * MAX_LOCAL_NOTE_CHARS);
+        let pending = PendingHuman::from_directive("run-1", wait()).with_local_note(Some(&long));
+        assert!(
+            pending.question.chars().count()
+                <= limits::MAX_QUESTION_CHARS + 2 + MAX_LOCAL_NOTE_CHARS
+        );
+        let plain = PendingHuman::from_directive("run-1", wait()).with_local_note(None);
+        assert_eq!(plain.question, "Allow one more repair round?");
+        // A note with nothing to show adds nothing, not even the blank line.
+        for blank in ["", " \n\t ", "\u{7}\u{1b}"] {
+            let pending =
+                PendingHuman::from_directive("run-1", wait()).with_local_note(Some(blank));
+            assert_eq!(
+                pending.question, "Allow one more repair round?",
+                "{blank:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn answers_are_checked_against_the_open_wait() {
         let waits = HumanWaits::default();
@@ -1358,6 +1462,8 @@ mod tests {
                     },
                 ],
                 action_key: Some("merge".into()),
+                assumed: None,
+                assumption_reason: None,
                 expires_at_ms: 1,
                 questions: Vec::new(),
             },
@@ -1461,6 +1567,8 @@ mod tests {
                     },
                 ],
                 action_key: None,
+                assumed: None,
+                assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
             },
@@ -1479,6 +1587,8 @@ mod tests {
                     label: "Approve".into(),
                 }],
                 action_key: Some("merge".into()),
+                assumed: None,
+                assumption_reason: None,
                 expires_at_ms: 1_900_000_000_000,
                 questions: Vec::new(),
             },

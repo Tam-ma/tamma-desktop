@@ -66,13 +66,21 @@ pub enum LocalOp {
     CommitRun,
     CommitPush,
     CommitReport,
+    /// The spec flow writes its accepted documents as files (see [`crate::spec_docs`]).
+    WriteDocs,
+    /// `status-answer` live-source status flow (see [`crate::status_answer`]).
+    StatusClassify,
+    StatusGather,
+    StatusReconcile,
+    StatusAnswer,
+    StatusFixStale,
 }
 
 impl LocalOp {
     pub fn mutating(self) -> bool {
         matches!(
             self,
-            LocalOp::HygieneApply | LocalOp::CommitRun | LocalOp::CommitPush
+            LocalOp::HygieneApply | LocalOp::CommitRun | LocalOp::CommitPush | LocalOp::WriteDocs
         )
     }
 
@@ -83,6 +91,12 @@ impl LocalOp {
             LocalOp::CommitStage => cp::STAGE_KEY,
             LocalOp::CommitApprove | LocalOp::CommitRun => cp::COMMIT_KEY,
             LocalOp::CommitPush => cp::PUSH_KEY,
+            LocalOp::WriteDocs => crate::spec_docs::ACTION_KEY,
+            LocalOp::StatusClassify
+            | LocalOp::StatusGather
+            | LocalOp::StatusReconcile
+            | LocalOp::StatusAnswer
+            | LocalOp::StatusFixStale => "fs.read",
             _ => cp::CHECK_KEY,
         }
     }
@@ -183,6 +197,12 @@ impl Workflows {
             LocalOp::HygieneApprove => self.hygiene_approve(wf, stage_id),
             LocalOp::HygieneApply => self.hygiene_apply(wf),
             LocalOp::HygieneReport => self.hygiene_report(wf, stage_id),
+            LocalOp::WriteDocs => self.write_docs(wf, stage_id),
+            LocalOp::StatusClassify
+            | LocalOp::StatusGather
+            | LocalOp::StatusReconcile
+            | LocalOp::StatusAnswer
+            | LocalOp::StatusFixStale => self.run_status_answer(wf, stage_id, op),
             _ => self.run_commit_push(wf, stage_id, op),
         }
     }

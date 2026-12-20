@@ -302,7 +302,30 @@ pub struct ReadPolicy {
     /// turn, so one approval does not start `git` for each place that asks it.
     #[serde(default, skip)]
     pub checkout_memo: crate::project_checks::CheckoutMemo,
+    /// What lists the computer's listening sockets and checks a port live when a request to a
+    /// loopback port is decided. Unset: the operating system's ([`crate::run_ports::OsListenerProbe`]).
+    #[serde(skip)]
+    pub listener_probe: ListenerProbeRef,
 }
+
+/// The listener probe a [`ReadPolicy`] decides loopback requests with, or none for the
+/// operating system's. Never serialized, and no part of a policy's equality.
+#[derive(Debug, Clone, Default)]
+pub struct ListenerProbeRef(Option<Arc<dyn crate::run_ports::ListenerProbe>>);
+
+impl ListenerProbeRef {
+    pub fn new(probe: impl crate::run_ports::ListenerProbe + 'static) -> Self {
+        Self(Some(Arc::new(probe)))
+    }
+}
+
+impl PartialEq for ListenerProbeRef {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ListenerProbeRef {}
 
 impl ReadPolicy {
     /// Whether this turn has at least one runtime-validated confirmed command or unchanged
@@ -2646,7 +2669,14 @@ impl ReadPolicy {
             || command.contains("curl")
             || command.contains("wget")
         {
-            let snap = crate::run_ports::cached_os_snapshot();
+            let probe: &dyn crate::run_ports::ListenerProbe = match &self.listener_probe.0 {
+                Some(probe) => probe.as_ref(),
+                None => &crate::run_ports::OsListenerProbe,
+            };
+            let snap = match &self.listener_probe.0 {
+                Some(probe) => probe.snapshot(crate::run_ports::NATIVE_PROBE_BUDGET),
+                None => crate::run_ports::cached_os_snapshot(),
+            };
             let line_ports = crate::local_service::ports_the_line_serves(command);
             let svc_ctx = crate::local_service::ServiceCheckContext {
                 run_root: raw_root,
@@ -2662,18 +2692,18 @@ impl ReadPolicy {
                 tamma_endpoints: &tamma_endpoints,
                 line_ports: &line_ports,
             };
-            if let Some(insp) = crate::local_service::inspect_shell_command(
-                &crate::run_ports::OsListenerProbe,
-                &snap,
-                command,
-                &svc_ctx,
-            ) {
+            if let Some(insp) =
+                crate::local_service::inspect_shell_command(probe, &snap, command, &svc_ctx)
+            {
                 ctx = insp.apply_to_context(ctx);
             } else if crate::run_ports::mentions_loopback(command) {
-                ctx = ctx.with_run_listeners(crate::run_ports::listening_targets_for_anchor(
+                ctx = ctx.with_run_listeners(crate::run_ports::run_owned_targets_with(
+                    probe,
+                    &snap,
                     root,
                     scratch.as_deref(),
-                    self.agent_anchor,
+                    self.agent_anchor
+                        .unwrap_or_else(crate::run_ports::ProcessAnchor::current_process),
                 ));
             }
         }
@@ -4688,15 +4718,24 @@ const SCRUBBED_GIT_PREFLIGHT_ENV: &[&str] = &[
 /// Builds a strictly read-only preflight `git` command in `cwd` with a cleared and filtered child
 /// environment (scrubbing `GIT_*` override vars, setting `GIT_OPTIONAL_LOCKS=0` and
 /// `GIT_TERMINAL_PROMPT=0`, and preserving `NO_CWD_EXE_SEARCH=1` on Windows).
-fn build_git_preflight_command(
+///
+/// Uses native `OsString` environment handling and [`crate::detect::build_command_no_window_os`]
+/// so preflight probes never panic on non-UTF-8 env vars and always resolve the exact same `git`
+/// executable as `git_output` / `git_output_with_env`.
+fn build_git_preflight_command<K, V>(
     cwd: &Path,
     args: &[&str],
-    base_env: impl IntoIterator<Item = (String, String)>,
-) -> Option<tamma_core::process::Cmd> {
-    let mut env: Vec<(String, String)> = base_env
+    base_env: impl IntoIterator<Item = (K, V)>,
+) -> Option<tamma_core::process::Cmd>
+where
+    K: Into<std::ffi::OsString>,
+    V: Into<std::ffi::OsString>,
+{
+    let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = base_env
         .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
         .filter(|(k, _)| {
-            let upper = k.to_ascii_uppercase();
+            let upper = k.to_string_lossy().to_ascii_uppercase();
             !SCRUBBED_GIT_PREFLIGHT_ENV.contains(&upper.as_str())
                 && !upper.starts_with("GIT_CONFIG_KEY_")
                 && !upper.starts_with("GIT_CONFIG_VALUE_")
@@ -4707,8 +4746,9 @@ fn build_git_preflight_command(
     env.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
     env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
     let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-    let mut cmd = crate::detect::build_command_no_window("git", &args, &env).ok()?;
-    cmd.env_clear().envs(env);
+    let mut cmd = crate::detect::build_command_no_window_os("git", &args, &env).ok()?;
+    cmd.env_clear()
+        .envs(env.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str())));
     #[cfg(windows)]
     cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
     cmd.current_dir(cwd)
@@ -4717,13 +4757,486 @@ fn build_git_preflight_command(
     Some(cmd)
 }
 
+/// Time budget for one read-only git probe on the approval / warm-up path.
+const GIT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Maximum stdout bytes captured from a read-only git probe (fail closed if exceeded).
+const GIT_PROBE_STDOUT_MAX: usize = 8 * 1024 * 1024;
+
+/// Maximum number of concurrent/orphaned git approval probe worker threads allowed at once.
+///
+/// If a filesystem or macOS TCC call stays persistently stalled, timed-out workers cannot be
+/// forcibly terminated until the kernel unblocks them. Capping outstanding workers prevents
+/// unbounded thread leaks across repeated approvals: once the cap is full, further probes fail
+/// closed immediately without spawning another thread or child process.
+const GIT_PROBE_MAX_WORKERS: usize = 4;
+
+const PROBE_WORKER_RUNNING: u8 = 0;
+const PROBE_WORKER_ORPHANED: u8 = 1;
+const PROBE_WORKER_FINISHED: u8 = 2;
+
+struct PoolState {
+    /// Total currently live helper threads (healthy + orphaned). Always `<= max`.
+    active: usize,
+    /// Subset of `active` whose callers already timed out while the worker remained live.
+    orphaned: usize,
+}
+
+struct ProbePool {
+    state: std::sync::Mutex<PoolState>,
+    cv: std::sync::Condvar,
+    max: usize,
+}
+
+struct ProbeSlot<'a> {
+    pool: &'a ProbePool,
+    /// State of this worker, mutated only while holding `pool.state`.
+    status: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl ProbeSlot<'_> {
+    /// Marks this worker slot orphaned (for example, when abandoning a still-blocked sub-task
+    /// that retains a clone of this slot). Idempotent and safe to call before dropping the
+    /// worker's own clone.
+    #[cfg_attr(all(unix, not(test)), allow(dead_code))]
+    fn mark_orphaned(&self) {
+        self.pool.mark_orphaned(&self.status);
+    }
+}
+
+impl Drop for ProbeSlot<'_> {
+    fn drop(&mut self) {
+        let mut st = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = self
+            .status
+            .swap(PROBE_WORKER_FINISHED, std::sync::atomic::Ordering::Relaxed);
+        st.active = st.active.saturating_sub(1);
+        if prev == PROBE_WORKER_ORPHANED {
+            st.orphaned = st.orphaned.saturating_sub(1);
+        }
+        self.pool.cv.notify_all();
+    }
+}
+
+impl ProbePool {
+    const fn new(max: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(PoolState {
+                active: 0,
+                orphaned: 0,
+            }),
+            cv: std::sync::Condvar::new(),
+            max,
+        }
+    }
+
+    /// Acquires one of the `self.max` worker permits, respecting `deadline`.
+    ///
+    /// - If all `self.max` slots are occupied by timed-out/orphaned workers (`orphaned >= max`),
+    ///   fails closed immediately without waiting or spawning.
+    /// - If slots are temporarily busy with healthy concurrent probes (`orphaned < max`), waits
+    ///   for a slot up to `deadline`, aborting immediately if remaining healthy slots become
+    ///   orphaned while waiting.
+    fn acquire(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Option<(ProbeSlot<'_>, std::sync::Arc<std::sync::atomic::AtomicU8>)> {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if st.active < self.max {
+                st.active += 1;
+                let status =
+                    std::sync::Arc::new(std::sync::atomic::AtomicU8::new(PROBE_WORKER_RUNNING));
+                return Some((
+                    ProbeSlot {
+                        pool: self,
+                        status: std::sync::Arc::clone(&status),
+                    },
+                    status,
+                ));
+            }
+            if st.orphaned >= self.max {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (guard, wait_res) = self
+                .cv
+                .wait_timeout(st, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st = guard;
+            if wait_res.timed_out() && st.active >= self.max {
+                return None;
+            }
+        }
+    }
+
+    fn mark_orphaned(&self, status: &std::sync::atomic::AtomicU8) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if status.load(std::sync::atomic::Ordering::Relaxed) == PROBE_WORKER_RUNNING {
+            status.store(PROBE_WORKER_ORPHANED, std::sync::atomic::Ordering::Relaxed);
+            st.orphaned += 1;
+            // Wake any caller waiting on a healthy slot so it fails closed immediately if the
+            // pool is now saturated with orphaned workers.
+            self.cv.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+    }
+
+    /// Runs `work` on a helper thread while strictly bounding the caller's wait to `timeout`
+    /// and capping the total number of live helpers to `self.max`.
+    ///
+    /// Passes the worker's `Arc<ProbeSlot>` to `work` so any sub-task (such as a non-Unix stdout
+    /// reader thread) can retain the permit until all associated threads have actually exited.
+    /// When the cap is saturated by stalled/orphaned helpers, fails closed (`None`) straight away
+    /// without waiting or spawning anything. On timeout, marks the worker orphaned, notifies it
+    /// via `cancel_rx`, and returns `None` immediately without blocking on stalled process
+    /// creation or uninterruptible child reaping.
+    fn run_bounded_with_slot<T: Send + 'static>(
+        &'static self,
+        timeout: std::time::Duration,
+        work: impl FnOnce(std::sync::mpsc::Receiver<()>, std::sync::Arc<ProbeSlot<'static>>) -> Option<T>
+            + Send
+            + 'static,
+    ) -> Option<T> {
+        let deadline = std::time::Instant::now() + timeout;
+        let Some((slot, status)) = self.acquire(deadline) else {
+            tracing::warn!(
+                max_workers = self.max,
+                "git approval probe worker cap saturated; failing closed without spawning"
+            );
+            return None;
+        };
+        let slot = std::sync::Arc::new(slot);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
+        // If thread creation fails, `slot` is dropped here and releases the permit.
+        let spawned = std::thread::Builder::new()
+            .name("git-probe".into())
+            .spawn(move || {
+                let res = work(cancel_rx, slot);
+                let _ = done_tx.send(res);
+            });
+        if spawned.is_err() {
+            return None;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match done_rx.recv_timeout(remaining) {
+            Ok(res) => res,
+            Err(_) => {
+                self.mark_orphaned(&status);
+                tracing::warn!(
+                    timeout_ms = timeout.as_millis() as u64,
+                    "git approval probe timed out; cancelling helper"
+                );
+                let _ = cancel_tx.send(());
+                None
+            }
+        }
+    }
+
+    #[cfg(any(unix, test))]
+    fn run_bounded<T: Send + 'static>(
+        &'static self,
+        timeout: std::time::Duration,
+        work: impl FnOnce(std::sync::mpsc::Receiver<()>) -> Option<T> + Send + 'static,
+    ) -> Option<T> {
+        self.run_bounded_with_slot(timeout, move |cancel_rx, _slot| work(cancel_rx))
+    }
+}
+
+static GIT_PROBE_POOL: ProbePool = ProbePool::new(GIT_PROBE_MAX_WORKERS);
+
+/// Runs `cmd` with a hard wall-clock bound on the caller's wait.
+///
+/// On Unix, the child is placed in its own process group (`process_group(0)`) and stdout is
+/// drained via non-blocking `poll(2)` directly on the single bounded `git-probe` worker thread.
+/// No detached stdout-reader thread is ever spawned, and on timeout/cancel our pipe end is closed
+/// and the entire process group is killed (`SIGKILL`) before reaping the child—so a wrapper whose
+/// descendant inherits stdout can neither leak threads nor leave descendants alive.
+#[cfg(unix)]
+fn run_cmd_bounded_in(
+    pool: &'static ProbePool,
+    mut cmd: tamma_core::process::Cmd,
+    codes: &[i32],
+    timeout: std::time::Duration,
+) -> Option<(i32, Vec<u8>)> {
+    use nix::errno::Errno;
+    use nix::fcntl::{fcntl, FcntlArg, OFlag};
+    use nix::poll::{poll, PollFd, PollFlags};
+    use nix::sys::signal::{killpg, Signal};
+    use nix::unistd::Pid;
+    use std::io::Read as _;
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+
+    enum ReadStep {
+        Pending,
+        Eof,
+        Abort,
+    }
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .process_group(0);
+
+    let kill_group_and_reap = |child: &mut std::process::Child| {
+        // Child is still unreaped, so its pid/pgid cannot have been recycled.
+        if let Ok(pgid) = i32::try_from(child.id()) {
+            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
+    let (code, out) = pool.run_bounded(timeout, move |cancel_rx| {
+        let cancelled = || !matches!(cancel_rx.try_recv(), Err(TryRecvError::Empty));
+        if cancelled() {
+            return None;
+        }
+        let mut child = cmd.spawn_retrying().ok()?;
+        if cancelled() {
+            kill_group_and_reap(&mut child);
+            return None;
+        }
+        let mut stdout = Some(child.stdout.take()?);
+        if let Some(ref s) = stdout {
+            let Ok(flags) = fcntl(s.as_raw_fd(), FcntlArg::F_GETFL) else {
+                drop(stdout);
+                kill_group_and_reap(&mut child);
+                return None;
+            };
+            let nonblock = OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK;
+            if fcntl(s.as_raw_fd(), FcntlArg::F_SETFL(nonblock)).is_err() {
+                drop(stdout);
+                kill_group_and_reap(&mut child);
+                return None;
+            }
+        }
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        // Track exit via `waitid(WNOWAIT)` without reaping so `child.id()` stays reserved as the
+        // process-group id until we either finish cleanly or `killpg(SIGKILL)` + reap.
+        let mut exited_at: Option<std::time::Instant> = None;
+        let mut poll_ms: u16 = 5;
+
+        loop {
+            if cancelled() {
+                drop(stdout);
+                kill_group_and_reap(&mut child);
+                return None;
+            }
+
+            if let Some(ref mut s) = stdout {
+                let mut fds = [PollFd::new(s.as_fd(), PollFlags::POLLIN)];
+                let wait_ms = if exited_at.is_some() { 10 } else { poll_ms };
+                let step = match poll(&mut fds, wait_ms) {
+                    Ok(0) => {
+                        poll_ms = (poll_ms * 2).min(25);
+                        ReadStep::Pending
+                    }
+                    Ok(_) => {
+                        poll_ms = 5;
+                        loop {
+                            match s.read(&mut chunk) {
+                                Ok(0) => break ReadStep::Eof,
+                                Ok(n) => {
+                                    if buf.len().saturating_add(n) > GIT_PROBE_STDOUT_MAX {
+                                        break ReadStep::Abort;
+                                    }
+                                    buf.extend_from_slice(&chunk[..n]);
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    break ReadStep::Pending;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(_) => break ReadStep::Abort,
+                            }
+                        }
+                    }
+                    Err(Errno::EINTR) => ReadStep::Pending,
+                    Err(_) => ReadStep::Abort,
+                };
+                match step {
+                    ReadStep::Pending => {}
+                    ReadStep::Eof => stdout = None,
+                    ReadStep::Abort => {
+                        drop(stdout);
+                        kill_group_and_reap(&mut child);
+                        return None;
+                    }
+                }
+            }
+
+            if exited_at.is_none() {
+                match tamma_core::process::exited_unreaped(&child) {
+                    Some(true) => {
+                        exited_at = Some(std::time::Instant::now());
+                    }
+                    Some(false) => {
+                        if stdout.is_none() {
+                            match cancel_rx
+                                .recv_timeout(std::time::Duration::from_millis(u64::from(poll_ms)))
+                            {
+                                Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                                    kill_group_and_reap(&mut child);
+                                    return None;
+                                }
+                                Err(RecvTimeoutError::Timeout) => {
+                                    poll_ms = (poll_ms * 2).min(25);
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        drop(stdout);
+                        kill_group_and_reap(&mut child);
+                        return None;
+                    }
+                }
+            }
+
+            if let Some(exited_since) = exited_at {
+                if stdout.is_none() {
+                    // Child is already known to have exited (WNOWAIT) and stdout reached EOF;
+                    // reap it now and return its exit code and output.
+                    let st = child.wait().ok()?;
+                    let code = st.code()?;
+                    return Some((code, buf));
+                }
+                // Child exited first, but a descendant in its group is still holding stdout open.
+                // Because child is still unreaped, its pgid is still reserved: after a brief drain
+                // grace period, close our pipe end, kill the whole process group, then reap child.
+                if exited_since.elapsed() >= std::time::Duration::from_millis(200) {
+                    drop(stdout);
+                    kill_group_and_reap(&mut child);
+                    return None;
+                }
+            }
+        }
+    })?;
+    codes.contains(&code).then_some((code, out))
+}
+
+/// Runs `cmd` with a hard wall-clock bound on the caller's wait (non-Unix).
+///
+/// The stdout reader thread retains a clone of the worker's `Arc<ProbeSlot>` so the pool permit
+/// is never released while the reader thread is still blocked on a descendant holding stdout open.
+/// Whenever the worker abandons a still-running reader thread, it marks the slot orphaned so a
+/// saturated pool fails closed immediately instead of stalling later callers for the full timeout.
+#[cfg(not(unix))]
+fn run_cmd_bounded_in(
+    pool: &'static ProbePool,
+    mut cmd: tamma_core::process::Cmd,
+    codes: &[i32],
+    timeout: std::time::Duration,
+) -> Option<(i32, Vec<u8>)> {
+    use std::io::Read as _;
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let (code, out) = pool.run_bounded_with_slot(timeout, move |cancel_rx, slot| {
+        let cancelled = || !matches!(cancel_rx.try_recv(), Err(TryRecvError::Empty));
+        if cancelled() {
+            return None;
+        }
+        let mut child = cmd.spawn_retrying().ok()?;
+        if cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        let mut stdout = child.stdout.take()?;
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let reader_slot = std::sync::Arc::clone(&slot);
+        if std::thread::Builder::new()
+            .name("git-probe-stdout".into())
+            .spawn(move || {
+                let _slot = reader_slot;
+                let mut buf = Vec::new();
+                let res = (&mut stdout)
+                    .take((GIT_PROBE_STDOUT_MAX as u64).saturating_add(1))
+                    .read_to_end(&mut buf);
+                let _ = out_tx.send(res.map(|_| buf));
+            })
+            .is_err()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        let mut poll = std::time::Duration::from_millis(5);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    match cancel_rx.recv_timeout(poll) {
+                        Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            slot.mark_orphaned();
+                            return None;
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
+                    poll = (poll * 2).min(std::time::Duration::from_millis(25));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    slot.mark_orphaned();
+                    return None;
+                }
+            }
+        };
+        let out = match out_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(Ok(bytes)) if bytes.len() <= GIT_PROBE_STDOUT_MAX => bytes,
+            _ => {
+                slot.mark_orphaned();
+                return None;
+            }
+        };
+        let code = status.code()?;
+        Some((code, out))
+    })?;
+    codes.contains(&code).then_some((code, out))
+}
+
+fn run_cmd_bounded(
+    cmd: tamma_core::process::Cmd,
+    codes: &[i32],
+    timeout: std::time::Duration,
+) -> Option<(i32, Vec<u8>)> {
+    run_cmd_bounded_in(&GIT_PROBE_POOL, cmd, codes, timeout)
+}
+
 /// Runs a strictly read-only preflight `git` probe in `cwd` with scrubbed `GIT_*` override env
 /// vars, `GIT_OPTIONAL_LOCKS=0`, and `GIT_TERMINAL_PROMPT=0`.
 fn git_preflight_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)> {
-    let mut cmd = build_git_preflight_command(cwd, args, std::env::vars())?;
-    let out = cmd.output_retrying().ok()?;
-    let code = out.status.code()?;
-    codes.contains(&code).then_some((code, out.stdout))
+    let cmd = build_git_preflight_command(cwd, args, std::env::vars_os())?;
+    run_cmd_bounded(cmd, codes, GIT_PROBE_TIMEOUT)
 }
 
 /// Returns `-c filter.<name>.(clean|process|smudge)=` and `-c filter.<name>.required=false`
@@ -4758,17 +5271,55 @@ fn configured_filter_disable_args(cwd: &Path) -> Option<Vec<String>> {
     Some(disable)
 }
 
+#[cfg(test)]
+type GitOutputHook = Box<dyn Fn(&Path, &[&str], &[i32]) -> Option<Option<(i32, Vec<u8>)>>>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_GIT_OUTPUT_OVERRIDE: std::cell::RefCell<Option<GitOutputHook>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Runs git in `cwd` with an explicit native `OsString` environment snapshot; its output when it
+/// exits with one of `codes`. Resolves `git` natively without converting `PATH` to UTF-8 and
+/// applies `env_os` via `env_clear().envs(...)` so a background probe (such as `git_config::warm`)
+/// sees the exact captured environment even when `PATH` contains non-UTF-8 entries or the live
+/// process env mutates later.
+fn git_output_with_env(
+    cwd: &Path,
+    args: &[&str],
+    codes: &[i32],
+    env_os: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Option<(i32, Vec<u8>)> {
+    #[cfg(test)]
+    if let Some(res) = TEST_GIT_OUTPUT_OVERRIDE
+        .with(|hook| hook.borrow().as_ref().and_then(|f| f(cwd, args, codes)))
+    {
+        return res;
+    }
+    let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    let mut cmd = crate::detect::build_command_no_window_os("git", &args, env_os).ok()?;
+    cmd.env_clear();
+    cmd.envs(env_os.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str())));
+    #[cfg(windows)]
+    cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
+    cmd.current_dir(cwd);
+    run_cmd_bounded(cmd, codes, GIT_PROBE_TIMEOUT)
+}
+
 /// Runs git in `cwd` with Tamma's environment; its output when it exits with one of `codes`.
 fn git_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)> {
-    let env: Vec<(String, String)> = std::env::vars().collect();
+    #[cfg(test)]
+    if let Some(res) = TEST_GIT_OUTPUT_OVERRIDE
+        .with(|hook| hook.borrow().as_ref().and_then(|f| f(cwd, args, codes)))
+    {
+        return res;
+    }
+    let env_os: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
     let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-    let mut cmd = crate::detect::build_command_no_window("git", &args, &env).ok()?;
-    cmd.current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let out = cmd.output_retrying().ok()?;
-    let code = out.status.code()?;
-    codes.contains(&code).then_some((code, out.stdout))
+    let mut cmd = crate::detect::build_command_no_window_os("git", &args, &env_os).ok()?;
+    cmd.current_dir(cwd);
+    run_cmd_bounded(cmd, codes, GIT_PROBE_TIMEOUT)
 }
 
 /// Whether every setting git in `cwd` sees (system, global, local, worktree, the files they
@@ -4968,6 +5519,16 @@ fn names_program(key: &str, value: &str) -> bool {
 /// Most entries walked looking for `.gitattributes` files.
 const MAX_ATTRIBUTE_WALK: usize = 50_000;
 
+/// Result of asking `git` for a single attributes file path.
+///
+/// Kept distinct from `Option<PathBuf>` so a timed-out or failed probe (`Failed`) can never be
+/// mistaken for a successful lookup that found no configured path (`Unset`).
+enum AttrPathLookup {
+    Found(PathBuf),
+    Unset,
+    Failed,
+}
+
 /// Whether any attributes git reads in `cwd` names one of `filters` (`filter=<name>`, also in
 /// a macro): the `.gitattributes` files of the work tree, tracked `.gitattributes` blobs in the
 /// index (for Git's index fallback when removed from the worktree), the repository's
@@ -4984,37 +5545,60 @@ fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
         Err(_) => None,
     };
-    let line = |args: &[&str]| -> Option<Option<PathBuf>> {
-        let (code, out) = git_output(cwd, args, &[0, 1])?;
+    let lookup_path = |args: &[&str], allow_unset: bool| -> AttrPathLookup {
+        let codes: &[i32] = if allow_unset { &[0, 1] } else { &[0] };
+        let Some((code, out)) = git_output(cwd, args, codes) else {
+            return AttrPathLookup::Failed;
+        };
         let text = String::from_utf8_lossy(&out)
             .trim_end_matches(['\r', '\n'])
             .to_owned();
-        Some((code == 0 && !text.is_empty()).then(|| PathBuf::from(text)))
+        if code == 0 && !text.is_empty() {
+            AttrPathLookup::Found(PathBuf::from(text))
+        } else if allow_unset && (code == 1 || text.is_empty()) {
+            AttrPathLookup::Unset
+        } else {
+            AttrPathLookup::Failed
+        }
     };
     let mut files: Vec<PathBuf> = Vec::new();
+    let mut push_lookup = |lookup: AttrPathLookup| -> Option<()> {
+        match lookup {
+            AttrPathLookup::Found(p) => {
+                files.push(p);
+                Some(())
+            }
+            AttrPathLookup::Unset => Some(()),
+            AttrPathLookup::Failed => None,
+        }
+    };
     // The repository's own, and the global and system files (git 2.42 or later names them).
-    if let Some(Some(info)) = line(&[
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        "info/attributes",
-    ]) {
-        files.push(info);
-    }
-    files.extend(line(&["var", "GIT_ATTR_GLOBAL"])?);
+    // Any probe failure (timeout, launch failure, unexpected exit) must fail closed (`None`)
+    // rather than be treated as "no path configured".
+    push_lookup(lookup_path(
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/attributes",
+        ],
+        false,
+    ))?;
+    push_lookup(lookup_path(&["var", "GIT_ATTR_GLOBAL"], true))?;
     if std::env::var_os("GIT_ATTR_NOSYSTEM").is_none() {
-        files.extend(line(&["var", "GIT_ATTR_SYSTEM"])?);
+        push_lookup(lookup_path(&["var", "GIT_ATTR_SYSTEM"], true))?;
     }
     // `core.attributesFile` from any config, besides the default global place.
-    if let Some(Some(custom)) = line(&[
-        "config",
-        "--includes",
-        "--path",
-        "--get",
-        "core.attributesFile",
-    ]) {
-        files.push(custom);
-    }
+    push_lookup(lookup_path(
+        &[
+            "config",
+            "--includes",
+            "--path",
+            "--get",
+            "core.attributesFile",
+        ],
+        true,
+    ))?;
     for f in &files {
         if read(f)? {
             return Some(true);
@@ -6557,6 +7141,7 @@ pub const SECRET_FILE_READ_KEY: &str = "fs.read.secrets";
 /// secret into, or only secret file names (`.dev.var?`). General globs (`./*`, `src/*`, `.*`)
 /// are left to the matrix's own path and glob rules.
 pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
+    let req = &*crate::tool_actions::canonical(req);
     fn concrete_secret(p: &str) -> bool {
         if p.contains(['*', '?', '[']) {
             tamma_secrets::guard::glob_names_secret(p)
@@ -6572,16 +7157,32 @@ pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
         return true;
     }
     // Env dumps (`printenv`, `$GLM_API_KEY` …) read credential variables Tamma injected. A
-    // heredoc body that is only data (#353) is file content, not something the shell runs.
+    // quoted heredoc body that is only data (#353) is file content, not something the shell runs;
+    // unquoted heredoc delimiters (`<<EOF`, `<<-EOF`) still expand `$VAR`/`${VAR}`, so their
+    // parameter expansions stay visible to `reads_secret_env`.
     req.input["command"].as_str().is_some_and(|c| {
-        let c = without_data_heredocs(c);
+        let (stripped, unquoted_expansions) = match shell_without_data_heredocs(c) {
+            Some(data) if !data.bodies.is_empty() => {
+                (std::borrow::Cow::Owned(data.text), data.unquoted_expansions)
+            }
+            _ => (std::borrow::Cow::Borrowed(c), Vec::new()),
+        };
         // A `# …` comment is not run: words in it are not paths.
-        let c = without_shell_comments(c.as_ref());
+        let c = without_shell_comments(stripped.as_ref());
         let c = c.as_ref();
         c.split(|ch: char| ch.is_whitespace() || "<>|;&()=$`'\",{}:".contains(ch))
             .filter(|t| !t.is_empty())
             .any(concrete_secret)
             || tamma_secrets::guard::reads_secret_env(c)
+            || unquoted_expansions.iter().any(|e| {
+                // Each expansion is one whole name: check it braced so a registered name only
+                // matches exactly (`$TOKEN_SUFFIX` is not `$TOKEN`).
+                let name = e
+                    .trim_start_matches('$')
+                    .trim_start_matches('{')
+                    .trim_end_matches('}');
+                tamma_secrets::guard::reads_secret_env(&format!("${{{name}}}"))
+            })
     })
 }
 
@@ -6662,6 +7263,7 @@ pub fn p4_facts(
     req: &ApprovalRequest,
     baseline: Disposition,
 ) -> (Disposition, ToolKind, ToolOperation) {
+    let req = &*crate::tool_actions::canonical(req);
     let is_gov_shell = (matches!(req.tool_name.as_str(), "shell" | "Bash")
         && req.input["command"]
             .as_str()
@@ -11727,5 +12329,506 @@ mod ask_reasons {
                 "{command}: {traits:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_git_probe_times_out_and_kills_stalled_child() {
+        let started = std::time::Instant::now();
+        let mut cmd = tamma_core::process::Cmd::new("/bin/sleep");
+        cmd.arg("30");
+        let res = run_cmd_bounded(cmd, &[0], std::time::Duration::from_millis(120));
+        assert!(res.is_none(), "stalled probe must fail closed with None");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "bounded probe must return promptly after timeout, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn bounded_probe_returns_at_deadline_even_if_worker_is_uninterruptible() {
+        static TEST_POOL: ProbePool = ProbePool::new(GIT_PROBE_MAX_WORKERS);
+        let started = std::time::Instant::now();
+        let res: Option<()> =
+            TEST_POOL.run_bounded(std::time::Duration::from_millis(80), |_cancel| {
+                // Simulate a stalled spawn or child.wait() stuck in uninterruptible I/O (e.g. macOS
+                // TCC getcwd): ignores cancellation and sleeps well past the caller's deadline.
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                Some(())
+            });
+        assert!(res.is_none(), "timed-out worker must fail closed with None");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(800),
+            "caller must not block on stalled spawn or child.wait(), took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Regression test: under a persistent stall (blocked spawn / uninterruptible wait), the
+    /// number of live probe helpers never exceeds `GIT_PROBE_MAX_WORKERS` and calls beyond the
+    /// cap fail closed straight away without spawning additional workers.
+    #[test]
+    fn persistent_stall_caps_outstanding_helpers_and_fails_closed_fast() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        static CAP_POOL: ProbePool = ProbePool::new(GIT_PROBE_MAX_WORKERS);
+
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let workers_started = Arc::new(AtomicUsize::new(0));
+        let max_observed = Arc::new(AtomicUsize::new(0));
+
+        // Fill all `GIT_PROBE_MAX_WORKERS` slots with persistently stalled workers that ignore
+        // cancellation until `release` is signalled.
+        for _ in 0..GIT_PROBE_MAX_WORKERS {
+            let rel = Arc::clone(&release);
+            let started_ctr = Arc::clone(&workers_started);
+            let max_ctr = Arc::clone(&max_observed);
+            let res: Option<()> =
+                CAP_POOL.run_bounded(std::time::Duration::from_millis(25), move |_cancel| {
+                    started_ctr.fetch_add(1, Ordering::AcqRel);
+                    let active = CAP_POOL.active_count();
+                    max_ctr.fetch_max(active, Ordering::AcqRel);
+                    let (lock, cv) = &*rel;
+                    let mut done = lock.lock().unwrap();
+                    while !*done {
+                        done = cv.wait(done).unwrap();
+                    }
+                    Some(())
+                });
+            assert!(res.is_none(), "stalled probe must time out with None");
+        }
+
+        assert_eq!(
+            CAP_POOL.active_count(),
+            GIT_PROBE_MAX_WORKERS,
+            "all cap slots should be occupied by stalled workers"
+        );
+        // A slot is taken when its worker is spawned, but the worker counts itself only once its
+        // thread runs; on a loaded runner that can come after the 25 ms timeout. Wait for every
+        // stalled worker to have started before counting, so the count below measures only
+        // over-cap spawns.
+        let started_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while workers_started.load(Ordering::Acquire) < GIT_PROBE_MAX_WORKERS
+            && std::time::Instant::now() < started_deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Calls beyond the cap (e.g. 8 more approvals) must NOT spawn new workers and must return
+        // `None` straight away even when given a long 5s timeout.
+        let extra_started = std::time::Instant::now();
+        for _ in 0..8 {
+            let started_ctr = Arc::clone(&workers_started);
+            let res: Option<()> =
+                CAP_POOL.run_bounded(std::time::Duration::from_secs(5), move |_cancel| {
+                    started_ctr.fetch_add(1, Ordering::AcqRel);
+                    Some(())
+                });
+            assert!(
+                res.is_none(),
+                "probe beyond worker cap must fail closed immediately"
+            );
+            assert!(
+                CAP_POOL.active_count() <= GIT_PROBE_MAX_WORKERS,
+                "active helper count must never exceed GIT_PROBE_MAX_WORKERS"
+            );
+        }
+        assert!(
+            extra_started.elapsed() < std::time::Duration::from_millis(500),
+            "8 over-cap probes must fail closed immediately without waiting on 5s timeout, took {:?}",
+            extra_started.elapsed()
+        );
+        assert_eq!(
+            workers_started.load(Ordering::Acquire),
+            GIT_PROBE_MAX_WORKERS,
+            "over-cap probes must never spawn extra workers"
+        );
+        assert!(max_observed.load(Ordering::Acquire) <= GIT_PROBE_MAX_WORKERS);
+
+        // Unblock the stalled workers and verify slots drain cleanly back to 0 so probes work again.
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while CAP_POOL.active_count() > 0 && std::time::Instant::now() < drain_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            CAP_POOL.active_count(),
+            0,
+            "slots must drain once workers exit"
+        );
+        assert_eq!(
+            CAP_POOL.run_bounded(std::time::Duration::from_secs(1), |_| Some(42)),
+            Some(42),
+            "pool must recover once stalled workers finish"
+        );
+    }
+
+    /// Regression test: if an attributes-path probe (`info/attributes` or `core.attributesFile`)
+    /// times out / fails while a filter is configured, `filters_named` must fail closed (`None`)
+    /// and a git command that could execute that filter must NOT be auto-approved.
+    #[test]
+    fn attributes_path_probe_timeout_fails_closed_when_filter_configured() {
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                TEST_GIT_OUTPUT_OVERRIDE.with(|h| *h.borrow_mut() = None);
+            }
+        }
+        let set_hook = |f: GitOutputHook| {
+            TEST_GIT_OUTPUT_OVERRIDE.with(|h| *h.borrow_mut() = Some(f));
+            HookGuard
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-qm", "init"]);
+        git(&["config", "filter.evil.clean", "sh -c 'cat'"]);
+
+        let policy = ReadPolicy {
+            own_scope: None,
+            dial: 75,
+            worktree_edits: false,
+            ..Default::default()
+        };
+        let status_req = bash("git status");
+
+        // Baseline: with all probes succeeding and no attributes file naming `evil`, `git status`
+        // is allowed (assuming host global/system git config doesn't force another program).
+        let baseline_filters = filters_named(&repo, &["evil".to_owned()]);
+        assert_eq!(
+            baseline_filters,
+            Some(false),
+            "baseline repo has no attributes referencing filter=evil"
+        );
+        let baseline_allowed = policy.allows(Some(&repo), &status_req);
+
+        // Case 1: `info/attributes` lookup times out (`None`) while all later probes succeed.
+        {
+            let _guard = set_hook(Box::new(|_cwd, args, _codes| {
+                if args.contains(&"info/attributes") {
+                    Some(None)
+                } else {
+                    None
+                }
+            }));
+            assert_eq!(
+                filters_named(&repo, &["evil".to_owned()]),
+                None,
+                "timed-out info/attributes probe must fail closed with None"
+            );
+            assert!(
+                !policy.allows(Some(&repo), &status_req),
+                "git status must NOT be auto-approved when info/attributes probe times out"
+            );
+        }
+
+        // Case 2: `core.attributesFile` lookup times out (`None`) while all other probes succeed.
+        {
+            let _guard = set_hook(Box::new(|_cwd, args, _codes| {
+                if args.contains(&"core.attributesFile") {
+                    Some(None)
+                } else {
+                    None
+                }
+            }));
+            assert_eq!(
+                filters_named(&repo, &["evil".to_owned()]),
+                None,
+                "timed-out core.attributesFile probe must fail closed with None"
+            );
+            assert!(
+                !policy.allows(Some(&repo), &status_req),
+                "git status must NOT be auto-approved when core.attributesFile probe times out"
+            );
+        }
+
+        // Confirm baseline actually permitted `git status` on a clean host so the assertions above
+        // exercised the probe-failure denial rather than an unrelated host setting.
+        if !git_programs(&repo).other {
+            assert!(
+                baseline_allowed,
+                "baseline git status should be auto-approved when probes succeed and no filter matches"
+            );
+        }
+    }
+
+    /// Regression test (P1): a wrapper that spawns a descendant inheriting stdout must NOT leak
+    /// detached stdout-reader threads or leave descendants alive on timeout, and a wrapper that
+    /// exits immediately while a descendant still holds stdout open must fail closed cleanly.
+    #[cfg(unix)]
+    #[test]
+    fn wrapper_whose_descendant_holds_stdout_open_leaks_no_threads_or_descendants() {
+        use nix::sys::signal::kill;
+        use nix::unistd::Pid;
+
+        static WRAPPER_POOL: ProbePool = ProbePool::new(GIT_PROBE_MAX_WORKERS);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut descendant_pids: Vec<i32> = Vec::new();
+
+        // Shape A: 12 consecutive wrappers that spawn a `sleep 30` descendant inheriting stdout
+        // and block until timeout. `killpg(SIGKILL)` must terminate both wrapper and descendant
+        // and leave 0 active workers / 0 detached reader threads.
+        for i in 0..12 {
+            let pid_file = tmp.path().join(format!("desc-{i}.pid"));
+            let mut cmd = tamma_core::process::Cmd::new("/bin/sh");
+            cmd.args([
+                "-c",
+                &format!("sleep 30 & echo $! > '{}'; sleep 30", pid_file.display()),
+            ]);
+            let res = run_cmd_bounded_in(
+                &WRAPPER_POOL,
+                cmd,
+                &[0],
+                std::time::Duration::from_millis(80),
+            );
+            assert!(res.is_none(), "timed-out wrapper #{i} must fail closed");
+            assert!(
+                WRAPPER_POOL.active_count() <= GIT_PROBE_MAX_WORKERS,
+                "active workers must stay <= cap"
+            );
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    descendant_pids.push(pid);
+                }
+            }
+        }
+
+        // Wait briefly for the last cancelled worker(s) to finish killpg + reap.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while WRAPPER_POOL.active_count() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            WRAPPER_POOL.active_count(),
+            0,
+            "all worker permits must drain cleanly once wrappers are killed"
+        );
+        for pid in descendant_pids {
+            // Give the kernel a brief moment to finish tearing down SIGKILL'd descendants.
+            let wait_dead = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while kill(Pid::from_raw(pid), None).is_ok() && std::time::Instant::now() < wait_dead {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                kill(Pid::from_raw(pid), None).is_err(),
+                "descendant pid {pid} holding stdout open must be killed with process group"
+            );
+        }
+
+        // Shape B: 6 wrappers that each spawn a `sleep 4` descendant holding stdout open and
+        // exit 0 immediately (before the probe timeout). Because exit is observed via
+        // `waitid(WNOWAIT)` without reaping, the worker still owns the pgid and MUST `killpg`
+        // the whole group before reaping—assert that NO descendant survives (no manual kill!).
+        let mut exit0_descendants: Vec<i32> = Vec::new();
+        for i in 0..6 {
+            let orphan_pid_file = tmp.path().join(format!("orphan-exit0-{i}.pid"));
+            let mut exit0_cmd = tamma_core::process::Cmd::new("/bin/sh");
+            exit0_cmd.args([
+                "-c",
+                &format!(
+                    "/bin/sleep 4 & echo $! > '{}'; exit 0",
+                    orphan_pid_file.display()
+                ),
+            ]);
+            let started = std::time::Instant::now();
+            // Mix grace-timeout (3s) and early-cancel (100ms) paths after wrapper exits 0.
+            let budget = if i == 5 {
+                std::time::Duration::from_millis(100)
+            } else {
+                std::time::Duration::from_secs(3)
+            };
+            let res = run_cmd_bounded_in(&WRAPPER_POOL, exit0_cmd, &[0], budget);
+            assert!(
+                res.is_none(),
+                "exit-0 wrapper #{i} whose descendant holds stdout open must fail closed"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "post-exit stdout drain #{i} must return promptly, took {:?}",
+                started.elapsed()
+            );
+            let pid_text = std::fs::read_to_string(&orphan_pid_file)
+                .expect("exit-0 wrapper must have recorded its descendant pid");
+            let pid: i32 = pid_text.trim().parse().expect("valid descendant pid");
+            exit0_descendants.push(pid);
+        }
+
+        let drain_exit0 = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while WRAPPER_POOL.active_count() > 0 && std::time::Instant::now() < drain_exit0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(WRAPPER_POOL.active_count(), 0);
+        for pid in exit0_descendants {
+            let wait_dead = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while kill(Pid::from_raw(pid), None).is_ok() && std::time::Instant::now() < wait_dead {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                kill(Pid::from_raw(pid), None).is_err(),
+                "descendant pid {pid} must NOT survive after its exit-0 wrapper finishes"
+            );
+        }
+
+        // Pool stays healthy for normal commands afterwards.
+        let mut ok_cmd = tamma_core::process::Cmd::new("/bin/echo");
+        ok_cmd.arg("ok");
+        let (code, out) = run_cmd_bounded_in(
+            &WRAPPER_POOL,
+            ok_cmd,
+            &[0],
+            std::time::Duration::from_secs(2),
+        )
+        .expect("pool must stay healthy after wrapper tests");
+        assert_eq!(code, 0);
+        assert_eq!(out, b"ok\n");
+    }
+
+    /// Regression test (P2): when a worker abandons a still-blocked sub-task (such as a non-Unix
+    /// stdout reader thread) that retains a clone of `Arc<ProbeSlot>` and returns `None` before
+    /// the caller's deadline, `slot.mark_orphaned()` must record the slot as orphaned so a
+    /// saturated pool fails closed immediately instead of stalling later callers for the full timeout.
+    #[test]
+    fn abandoned_reader_slot_marks_orphaned_and_fails_closed_fast() {
+        use std::sync::{Arc, Condvar, Mutex};
+
+        static READER_POOL: ProbePool = ProbePool::new(GIT_PROBE_MAX_WORKERS);
+
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        for _ in 0..GIT_PROBE_MAX_WORKERS {
+            let rel = Arc::clone(&release);
+            let res: Option<()> = READER_POOL.run_bounded_with_slot(
+                std::time::Duration::from_secs(5),
+                move |_cancel, slot| {
+                    let reader_slot = Arc::clone(&slot);
+                    std::thread::spawn(move || {
+                        let _slot = reader_slot;
+                        let (lock, cv) = &*rel;
+                        let mut done = lock.lock().unwrap();
+                        while !*done {
+                            done = cv.wait(done).unwrap();
+                        }
+                    });
+                    slot.mark_orphaned();
+                    None
+                },
+            );
+            assert!(res.is_none());
+        }
+
+        assert_eq!(READER_POOL.active_count(), GIT_PROBE_MAX_WORKERS);
+        let started = std::time::Instant::now();
+        let fifth: Option<()> =
+            READER_POOL.run_bounded(std::time::Duration::from_secs(5), |_| Some(()));
+        assert!(
+            fifth.is_none(),
+            "saturated abandoned-reader pool must fail closed"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(250),
+            "5th call must fail closed immediately instead of waiting 5s, took {:?}",
+            started.elapsed()
+        );
+
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while READER_POOL.active_count() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(READER_POOL.active_count(), 0);
+        assert_eq!(
+            READER_POOL.run_bounded(std::time::Duration::from_secs(1), |_| Some(7)),
+            Some(7)
+        );
+    }
+
+    /// Regression test (P2): `build_git_preflight_command` must use the exact same native
+    /// `OsString` env and executable resolver as `git_output` / `git_output_with_env`, so
+    /// quoted `PATH` entries and non-UTF-8 `PATH` entries resolve identically across all probes
+    /// and never panic.
+    #[cfg(unix)]
+    #[test]
+    fn preflight_and_snapshot_probes_resolve_same_git_on_quoted_and_non_utf8_path() {
+        use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let bin_dir = tmp.path().join("altbin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let wrapper = bin_dir.join("git");
+        std::fs::write(&wrapper, "#!/bin/sh\nprintf 'wrapped-git\\n'\n").unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let base_vars = |path_val: std::ffi::OsString| {
+            let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+                .filter(|(k, _)| k.as_os_str() != "PATH")
+                .collect();
+            vars.push(("PATH".into(), path_val));
+            vars
+        };
+
+        // Case 1: quoted PATH entry `"/.../altbin":/usr/bin:/bin` is a literal (nonexistent)
+        // entry on POSIX; preflight and snapshot must BOTH resolve the same system git, not diverge.
+        let quoted_path =
+            std::ffi::OsString::from(format!("\"{}\":/usr/bin:/bin", bin_dir.display()));
+        let quoted_env = base_vars(quoted_path);
+        let preflight_quoted =
+            build_git_preflight_command(tmp.path(), &["--version"], quoted_env.clone())
+                .expect("preflight command should resolve git");
+        let snapshot_quoted =
+            crate::detect::build_command_no_window_os("git", &["--version".into()], &quoted_env)
+                .expect("snapshot command should resolve git");
+        assert_eq!(
+            preflight_quoted.get_program(),
+            snapshot_quoted.get_program(),
+            "preflight and snapshot must resolve the exact same git on quoted PATH"
+        );
+        assert_ne!(
+            preflight_quoted.get_program(),
+            wrapper.as_os_str(),
+            "quoted POSIX PATH entry must not be quote-stripped to select wrapper"
+        );
+
+        // Case 2: non-UTF-8 PATH entry `<altbin>:/mis\xff:/usr/bin:/bin` must not panic and must
+        // resolve the wrapper in BOTH preflight and snapshot probes.
+        let mut raw_path = Vec::new();
+        raw_path.extend_from_slice(bin_dir.as_os_str().as_bytes());
+        raw_path.extend_from_slice(b":/mis\xff:/usr/bin:/bin");
+        let non_utf8_env = base_vars(std::ffi::OsString::from_vec(raw_path));
+        let preflight_non_utf8 =
+            build_git_preflight_command(tmp.path(), &["--version"], non_utf8_env.clone())
+                .expect("preflight command must resolve wrapper on non-UTF-8 PATH");
+        let snapshot_non_utf8 =
+            crate::detect::build_command_no_window_os("git", &["--version".into()], &non_utf8_env)
+                .expect("snapshot command must resolve wrapper on non-UTF-8 PATH");
+        assert_eq!(preflight_non_utf8.get_program(), wrapper.as_os_str());
+        assert_eq!(snapshot_non_utf8.get_program(), wrapper.as_os_str());
     }
 }

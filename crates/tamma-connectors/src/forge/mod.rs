@@ -37,6 +37,9 @@ pub struct PullRequest {
     pub mergeable: String,
     pub url: String,
     pub updated_at: String,
+    /// The login that opened it, when the forge's reply names it (GitHub only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +234,34 @@ pub trait ForgeConnector: Send + Sync + std::fmt::Debug {
     fn checks(&self, api: &Api<'_>, repo: &str, sha: &str) -> Result<Vec<CheckRun>>;
     fn job_log(&self, api: &Api<'_>, repo: &str, job_id: &str) -> Result<String>;
     fn rerun_job(&self, api: &Api<'_>, repo: &str, job_id: &str) -> Result<()>;
+    /// The labels on a pull request.
+    fn pr_labels(&self, _api: &Api<'_>, _repo: &str, _number: u64) -> Result<Vec<String>> {
+        Err(unsupported(self.kind(), "pull request labels"))
+    }
+    /// Whether the repository has a label named `name` (a label is never created here).
+    fn repo_label_exists(&self, _api: &Api<'_>, _repo: &str, _name: &str) -> Result<bool> {
+        Err(unsupported(self.kind(), "pull request labels"))
+    }
+    /// Puts existing labels on a pull request, keeping its others; returns its labels after.
+    fn add_pr_labels(
+        &self,
+        _api: &Api<'_>,
+        _repo: &str,
+        _number: u64,
+        _labels: &[String],
+    ) -> Result<Vec<String>> {
+        Err(unsupported(self.kind(), "pull request labels"))
+    }
+    /// Takes one label off a pull request, keeping its others; returns its labels after.
+    fn remove_pr_label(
+        &self,
+        _api: &Api<'_>,
+        _repo: &str,
+        _number: u64,
+        _name: &str,
+    ) -> Result<Vec<String>> {
+        Err(unsupported(self.kind(), "pull request labels"))
+    }
 }
 
 /// The adapter for a forge kind.
@@ -355,6 +386,7 @@ mod tests {
             mergeable: "clean".into(),
             url: String::new(),
             updated_at: String::new(),
+            author: None,
         }
     }
 

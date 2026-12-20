@@ -23,6 +23,15 @@ pub struct GhPr {
     pub merge_sha: Option<String>,
     pub updated_at: String,
     pub merge_attempts: u32,
+    pub labels: Vec<String>,
+    /// How many PATCH requests reached it (for idempotency tests).
+    pub patches: u32,
+    /// Someone else edits the description once this many more reads have been served.
+    pub edited_after_reads: Option<u32>,
+    /// The login that opened it.
+    pub author: String,
+    /// Taking this label off is refused (`422`) this many more times.
+    pub label_removal_refused: Option<(String, u32)>,
 }
 
 /// A fake check run (a GitHub Actions job when `actions`).
@@ -45,6 +54,8 @@ pub struct GhIssue {
     pub body: String,
     pub open: bool,
     pub labels: Vec<String>,
+    /// The login that opened it.
+    pub author: String,
     /// `(author, body)` in posting order.
     pub comments: Vec<(String, String)>,
     /// Pull request numbers (same repository) that cross-reference the issue.
@@ -63,6 +74,8 @@ struct Repo {
     /// Open Dependabot alert numbers with their update times.
     alerts: BTreeMap<u64, String>,
     next_comment: u64,
+    /// The repository's labels. GitHub creates a missing one when it is put on an issue.
+    labels: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -90,8 +103,10 @@ fn pr_json(repo: &str, p: &GhPr) -> Value {
         "mergeable": true, "mergeable_state": "clean",
         "head": {"ref": p.head_ref, "sha": p.head_sha},
         "base": {"ref": p.base_ref},
+        "user": {"login": p.author},
         "html_url": format!("https://github.com/{repo}/pull/{}", p.number),
         "updated_at": p.updated_at,
+        "labels": p.labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
     })
 }
 
@@ -100,6 +115,7 @@ fn issue_json(repo: &str, i: &GhIssue) -> Value {
         "number": i.number, "title": i.title, "body": i.body,
         "state": if i.open { "open" } else { "closed" },
         "labels": i.labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
+        "user": {"login": i.author},
         "html_url": format!("https://github.com/{repo}/issues/{}", i.number),
         "updated_at": i.updated_at,
     })
@@ -175,6 +191,98 @@ impl GitHub {
             .collect()
     }
 
+    pub(super) fn add_repo_label(&mut self, repo: &str, name: &str) {
+        let r = self.repos.entry(repo.to_owned()).or_default();
+        if !r.labels.iter().any(|l| l.eq_ignore_ascii_case(name)) {
+            r.labels.push(name.to_owned());
+        }
+    }
+
+    pub(super) fn repo_labels(&self, repo: &str) -> Vec<String> {
+        self.repos
+            .get(repo)
+            .map(|r| r.labels.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn set_pr_text(&mut self, repo: &str, number: u64, body: &str, labels: &[&str]) {
+        let p = self
+            .repos
+            .entry(repo.to_owned())
+            .or_default()
+            .prs
+            .entry(number)
+            .or_insert_with(|| GhPr {
+                number,
+                title: format!("PR {number}"),
+                body: String::new(),
+                open: true,
+                draft: false,
+                head_ref: format!("pr-{number}"),
+                head_sha: fake_sha(&format!("{repo}#{number}")),
+                base_ref: "main".into(),
+                merged: false,
+                merge_sha: None,
+                updated_at: String::new(),
+                merge_attempts: 0,
+                labels: Vec::new(),
+                patches: 0,
+                edited_after_reads: None,
+                author: "someone-else".into(),
+                label_removal_refused: None,
+            });
+        body.clone_into(&mut p.body);
+        p.labels = labels.iter().map(|l| (*l).to_owned()).collect();
+    }
+
+    pub(super) fn edit_pr_after_reads(&mut self, repo: &str, number: u64, reads: u32) {
+        if let Some(p) = self
+            .repos
+            .get_mut(repo)
+            .and_then(|r| r.prs.get_mut(&number))
+        {
+            p.edited_after_reads = Some(reads);
+        }
+    }
+
+    /// Gives pull request `number` (added when missing) other branches and another author,
+    /// as a pull request with the same number in a recreated repository would have.
+    pub(super) fn replace_pr(
+        &mut self,
+        repo: &str,
+        number: u64,
+        head: &str,
+        base: &str,
+        author: &str,
+    ) {
+        self.set_pr_text(repo, number, "", &[]);
+        if let Some(p) = self
+            .repos
+            .get_mut(repo)
+            .and_then(|r| r.prs.get_mut(&number))
+        {
+            head.clone_into(&mut p.head_ref);
+            base.clone_into(&mut p.base_ref);
+            author.clone_into(&mut p.author);
+        }
+    }
+
+    pub(super) fn refuse_label_removal(
+        &mut self,
+        repo: &str,
+        number: u64,
+        label: &str,
+        times: u32,
+    ) {
+        if let Some(p) = self
+            .repos
+            .get_mut(repo)
+            .and_then(|r| r.prs.get_mut(&number))
+        {
+            p.label_removal_refused = Some((label.to_owned(), times));
+        }
+    }
+
     pub(super) fn set_pr_merge_sha(&mut self, repo: &str, number: u64, sha: &str) {
         if let Some(r) = self.repos.get_mut(repo) {
             if let Some(p) = r.prs.get_mut(&number) {
@@ -198,10 +306,12 @@ impl GitHub {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn add_issue(
         &mut self,
         repo: &str,
         number: u64,
+        author: &str,
         title: &str,
         body: &str,
         labels: &[&str],
@@ -219,6 +329,7 @@ impl GitHub {
                     body: body.to_owned(),
                     open: true,
                     labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+                    author: author.to_owned(),
                     comments: Vec::new(),
                     linked_prs: Vec::new(),
                     updated_at: now.to_owned(),
@@ -385,6 +496,11 @@ pub(super) fn handle_rest(
                 merge_sha: None,
                 updated_at: now.to_owned(),
                 merge_attempts: 0,
+                labels: Vec::new(),
+                patches: 0,
+                edited_after_reads: None,
+                author: user.login.clone(),
+                label_removal_refused: None,
             };
             let v = pr_json(&repo, &pr);
             r.prs.insert(number, pr);
@@ -398,7 +514,19 @@ pub(super) fn handle_rest(
             else {
                 return err_resp(404, "Not Found");
             };
+            if m == "GET" {
+                match p.edited_after_reads {
+                    Some(0) => {
+                        p.body.push_str("\nedited by someone else");
+                        p.updated_at = now.to_owned();
+                        p.edited_after_reads = None;
+                    }
+                    Some(k) => p.edited_after_reads = Some(k - 1),
+                    None => {}
+                }
+            }
             if m == "PATCH" {
+                p.patches += 1;
                 if let Some(t) = body["title"].as_str() {
                     p.title = t.to_owned();
                 }
@@ -461,8 +589,44 @@ pub(super) fn handle_rest(
                                    "comment_ids": (1..=n_comments).map(|i| base + i).collect::<Vec<_>>()}),
             )
         }
+        ("POST", ["issues"]) => {
+            let Some(title) = body["title"].as_str().filter(|t| !t.is_empty()) else {
+                return err_resp(422, "title is required");
+            };
+            let r = gh.repos.entry(repo.clone()).or_default();
+            let number = r
+                .issues
+                .keys()
+                .chain(r.prs.keys())
+                .max()
+                .copied()
+                .unwrap_or(0)
+                + 1;
+            let labels: Vec<String> = body["labels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l.as_str().map(str::to_owned))
+                .collect();
+            let issue = GhIssue {
+                number,
+                title: title.to_owned(),
+                body: body["body"].as_str().unwrap_or_default().to_owned(),
+                open: true,
+                labels,
+                author: user.login.clone(),
+                comments: Vec::new(),
+                linked_prs: Vec::new(),
+                updated_at: String::new(),
+                patches: 0,
+            };
+            let v = issue_json(&repo, &issue);
+            r.issues.insert(number, issue);
+            json_resp(201, &v)
+        }
         ("GET", ["issues"]) => {
             let state = query_param(query, "state").unwrap_or_else(|| "open".into());
+            let creator = query_param(query, "creator").map(|c| percent_decode(&c));
             let want: Vec<String> = query_param(query, "labels")
                 .map(|l| l.split(',').map(percent_decode).collect())
                 .unwrap_or_default();
@@ -478,14 +642,94 @@ pub(super) fn handle_rest(
                     _ => true,
                 })
                 .filter(|i| want.iter().all(|w| i.labels.iter().any(|l| l == w)))
+                .filter(|i| {
+                    creator
+                        .as_ref()
+                        .is_none_or(|c| i.author.eq_ignore_ascii_case(c))
+                })
                 .map(|i| issue_json(&repo, i))
                 .collect();
             // GitHub lists pull requests as issues too; callers must skip them.
-            items.extend(r.prs.values().filter(|p| p.open).map(|p| {
-                json!({"number": p.number, "title": p.title, "state": "open", "labels": [],
-                       "pull_request": {"url": "pr"}, "updated_at": p.updated_at})
-            }));
+            if creator.is_none() {
+                items.extend(r.prs.values().filter(|p| p.open).map(|p| {
+                    json!({"number": p.number, "title": p.title, "state": "open", "labels": [],
+                           "pull_request": {"url": "pr"}, "updated_at": p.updated_at})
+                }));
+            }
+            // Pages, when the caller asks for one: `per_page` (at most 100) from `page` 1.
+            if let Some(page) = query_param(query, "page").and_then(|p| p.parse::<usize>().ok()) {
+                let per_page = query_param(query, "per_page")
+                    .and_then(|p| p.parse::<usize>().ok())
+                    .unwrap_or(30)
+                    .clamp(1, 100);
+                items = items
+                    .into_iter()
+                    .skip(page.saturating_sub(1) * per_page)
+                    .take(per_page)
+                    .collect();
+            }
             json_resp(200, &Value::Array(items))
+        }
+        ("GET", ["labels", name]) => {
+            let name = percent_decode(name);
+            match gh
+                .repos
+                .get(&repo)
+                .and_then(|r| r.labels.iter().find(|l| l.eq_ignore_ascii_case(&name)))
+            {
+                Some(l) => json_resp(200, &json!({"name": l})),
+                None => err_resp(404, "Not Found"),
+            }
+        }
+        (m @ ("POST" | "DELETE"), ["issues", n, "labels", rest @ ..]) => {
+            let Some(r) = gh.repos.get_mut(&repo) else {
+                return err_resp(404, "Not Found");
+            };
+            let Ok(n) = n.parse::<u64>() else {
+                return err_resp(404, "Not Found");
+            };
+            let labels = match (r.prs.get_mut(&n), r.issues.get_mut(&n)) {
+                (Some(p), _) => {
+                    if let (true, [name], Some((l, times))) =
+                        (m == "DELETE", rest, p.label_removal_refused.as_mut())
+                    {
+                        if *times > 0 && l.eq_ignore_ascii_case(&percent_decode(name)) {
+                            *times -= 1;
+                            return err_resp(422, "Validation Failed");
+                        }
+                    }
+                    p.patches += 1;
+                    &mut p.labels
+                }
+                (None, Some(i)) => {
+                    i.patches += 1;
+                    &mut i.labels
+                }
+                (None, None) => return err_resp(404, "Not Found"),
+            };
+            if m == "POST" {
+                for l in body["labels"].as_array().into_iter().flatten() {
+                    let Some(l) = l.as_str() else { continue };
+                    if !labels.iter().any(|x| x.eq_ignore_ascii_case(l)) {
+                        labels.push(l.to_owned());
+                    }
+                    if !r.labels.iter().any(|x| x.eq_ignore_ascii_case(l)) {
+                        r.labels.push(l.to_owned());
+                    }
+                }
+            } else {
+                let [name] = rest else {
+                    return err_resp(404, "Not Found");
+                };
+                let name = percent_decode(name);
+                let had = labels.len();
+                labels.retain(|x| !x.eq_ignore_ascii_case(&name));
+                if labels.len() == had {
+                    return err_resp(404, "Label does not exist");
+                }
+            }
+            let out: Vec<Value> = labels.iter().map(|l| json!({"name": l})).collect();
+            json_resp(200, &Value::Array(out))
         }
         (m, ["issues", n]) => {
             let Ok(n) = n.parse::<u64>() else {
@@ -494,7 +738,17 @@ pub(super) fn handle_rest(
             let Some(r) = gh.repos.get_mut(&repo) else {
                 return err_resp(404, "Not Found");
             };
-            if let Some(p) = r.prs.get(&n) {
+            if let Some(p) = r.prs.get_mut(&n) {
+                if m == "PATCH" {
+                    if let Some(l) = body["labels"].as_array() {
+                        p.labels = l
+                            .iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect();
+                    }
+                    p.patches += 1;
+                    p.updated_at = now.to_owned();
+                }
                 let mut v = pr_json(&repo, p);
                 v["pull_request"] = json!({"url": "pr"});
                 return json_resp(200, &v);

@@ -645,25 +645,53 @@ pub fn run_with_report(
     argv: &[String],
     timeout: Duration,
 ) -> CommandOutcome {
-    let Ok(dir) = tempfile::Builder::new().prefix("tamma-report-").tempdir() else {
-        return runner.run(root, argv, timeout);
+    run_with_report_cancellable(runner, root, argv, timeout, &|| false)
+}
+
+/// Like [`run_with_report`], propagating `cancelled` to the underlying [`CommandRunner`] so a
+/// cancelled run stops the test process promptly instead of waiting for `timeout`.
+pub fn run_with_report_cancellable(
+    runner: &dyn CommandRunner,
+    root: &Path,
+    argv: &[String],
+    timeout: Duration,
+    cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> CommandOutcome {
+    // Check whether this command even uses a temp report folder before touching `TMPDIR`.
+    // Commands that fall back to heuristics (e.g. `npm run test` wrapping `node --test`) or read
+    // stdout/existing report directories (`cargo test`, `go test`, `mvn`, `gradle`) need no temp
+    // directory at all.
+    let Some(probe) = plan(root, argv, Path::new("")) else {
+        return runner.run_cancellable_with(root, argv, timeout, cancelled);
     };
-    let Some(plan) = plan(root, argv, dir.path()) else {
-        return runner.run(root, argv, timeout);
+    let (_dir, plan) = match probe.source {
+        Source::File(_) | Source::TrxDir(_) => {
+            let Ok(dir) = tempfile::Builder::new().prefix("tamma-report-").tempdir() else {
+                return runner.run_cancellable_with(root, argv, timeout, cancelled);
+            };
+            let Some(plan) = plan(root, argv, dir.path()) else {
+                return runner.run_cancellable_with(root, argv, timeout, cancelled);
+            };
+            (Some(dir), plan)
+        }
+        Source::Output | Source::JunitDirs(_) => (None, probe),
     };
     // The report files a maven or gradle run finds already there are an earlier run's.
     let before = match &plan.source {
         Source::JunitDirs(dirs) => snapshot(dirs),
         _ => Default::default(),
     };
-    let mut outcome = runner.run(root, &plan.argv, timeout);
+    let mut outcome = runner.run_cancellable_with(root, &plan.argv, timeout, cancelled);
+    if cancelled() {
+        return outcome;
+    }
     let report = read(&plan, &mut outcome, root, &before);
     if report.is_none() && plan.injected && rejected_a_flag(&plan, &outcome) {
         tracing::info!(
             runner = plan.runner.as_str(),
             "the test runner rejected its reporter's flags; running the command as given"
         );
-        return runner.run(root, argv, timeout);
+        return runner.run_cancellable_with(root, argv, timeout, cancelled);
     }
     outcome.report = report.map(|r| Arc::new(r.finish()));
     outcome

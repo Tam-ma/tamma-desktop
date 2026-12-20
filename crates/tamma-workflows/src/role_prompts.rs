@@ -85,6 +85,15 @@ pub fn issue_is_bug(params: &Value) -> bool {
     })
 }
 
+/// Shared by coding runs and the built-in implementer, even with a custom role prompt.
+pub(crate) const KEEP_EXISTING_BEHAVIOUR: &str = "\
+Before editing, check each asked item and acceptance criterion against the current code. \
+Where it already meets the request, leave that code alone. When writing tests, pin that \
+behaviour with the planned guard test or, if none is listed, an assertion in a test for missing \
+behaviour; when implementing or fixing, keep those tests passing without editing them. Do not \
+rewrite the spec to describe an outcome other than the one the request asks for; update it only \
+where the request changes behaviour.";
+
 /// Built-in prompt cell for `("developer", "implement-tdd")` (one-session TDD coding run).
 ///
 /// Used directly by Desktop's one-session coding stage (`coding::SESSION = "tdd"`, local only).
@@ -95,15 +104,24 @@ pub const IMPLEMENT_TDD_PROMPT: &str = "\
 Implement the task test-first in a single session.\n\
 \n\
 1. Design: read the surrounding code and repository conventions, then decide error handling \
-(no swallowed errors), structured logging without secrets or personal data, observability, \
-and data safety (state changes only after writes succeed).\n\
-2. Red: write failing tests covering every acceptance criterion (named with its \
-criterion id, e.g. AC-1 -> `ac1_...`), edge cases, invalid input, failure paths, and logs \
-or traces where the project tests them. Tests must not read git history (such as \
-`git show`), the network, or files outside the project; verify existing behaviour by \
-running it. Run the project's test command to confirm every \
-new test fails because the behaviour is missing. Do not commit: the run's git folder is \
-read-only to you. Tamma measures red on the base code plus your new test files and makes \
+(no swallowed errors), structured logging without secrets or personal data (when the project has \
+structured logging or request-id helpers, echo the request-id header on HTTP responses and \
+include entity IDs and failure reasons/error codes in 4xx/5xx error logs), observability, \
+and data safety. Treat query parameters on list/GET \
+endpoints as optional filters unless explicitly required, and accept optional metadata fields on \
+document/file formats as absent or default rather than rejecting valid inputs.\n\
+2. Red: write lean, fast, in-process failing tests for missing behaviour matching the project's \
+existing test style covering every acceptance criterion (named with its criterion id, e.g. AC-1 -> \
+`ac1_...`), edge cases, invalid input, failure paths, and logs or traces where the project tests \
+them, honoring any minimum new-test count explicitly requested in the ticket (keep distinct \
+behaviors as separate test cases rather than merging below the requested count). Test \
+modules, HTTP handlers, Worker fetch/Durable Objects, and UI logic directly via in-process calls \
+or lightweight stubs instead of writing custom headless-browser/CDP harnesses or spawning dev \
+servers (`wrangler dev`, `vite`, etc.) inside unit tests. Tests must not read git history (such \
+as `git show`), the network, or files outside the project; verify existing behaviour by running \
+it. Run the project's test command. The plan's guards must pass before and after the change. \
+Every other new test must fail first for missing behaviour. Do not commit: the run's git folder \
+is read-only to you. Tamma measures red on the base code plus your new test files and makes \
 the commits itself.\n\
 3. Green: implement the change against your design decisions so every test passes. Do not \
 edit the red tests; if a red test is genuinely wrong, explain why in \
@@ -111,7 +129,12 @@ edit the red tests; if a red test is genuinely wrong, explain why in \
 4. Refactor: clean up the implementation for clarity without changing behaviour, keeping \
 every test green and leaving the red tests untouched.\n\
 5. Self-review (docs and config): update docs and comments where behaviour or usage changed, \
-and verify config or environment changes are documented with safe defaults.\n\
+and verify config or environment changes are documented with safe defaults. Once the project's \
+full test suite and linter pass once cleanly and docs/config are updated, finish promptly — do not \
+run repeated multi-iteration test soak loops, launch dev servers (such as `npm start` or `wrangler dev`) \
+for manual loopback smoke checks, or reorganize already-passing test helpers. Keep your final \
+`document` summary compact (~1–2 KiB bullet summary of design choices and changed files; Tamma reads \
+the git diff and test output directly).\n\
 \n\
 Verify via the project's test suite, linter, and fast in-process checks. Do not leave background \
 servers running or spend turns probing external/browser MCP tools — Tamma runs automated visual \
@@ -320,6 +343,7 @@ mod tests {
     fn implement_step(phase: ImplementPhase, role_prompt: &str) -> String {
         ImplementRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             project_id: "p".into(),
             workflow_id: "wf".into(),
@@ -1029,13 +1053,90 @@ mod tests {
     }
 
     #[test]
+    fn the_plan_and_work_brief_distinguish_working_behaviour_from_missing_behaviour() {
+        for key in [DocumentTypeKey::WorkBrief, DocumentTypeKey::Plan] {
+            let prompt = document_step(key, Some(&pinned("architect", "plan-system-design")));
+            assert!(
+                prompt.contains(
+                    "check each asked item and acceptance criterion against the current code"
+                ),
+                "{key:?}"
+            );
+            assert!(
+                prompt.contains("preserve that behaviour without changing the code or spec"),
+                "{key:?}"
+            );
+            assert!(!prompt.contains("plan a test in `testIntent`"), "{key:?}");
+            assert!(
+                prompt.contains("do not plan a separate passing test for it"),
+                "{key:?}"
+            );
+            assert!(
+                prompt.contains("the whole criterion already holds"),
+                "{key:?}"
+            );
+            assert!(prompt.contains("`\"constraint\": true`"), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn coding_and_implement_prompts_protect_behaviour_that_already_meets_the_request() {
+        let check = |prompt: &str| {
+            for rule in [
+                "Before editing, check each asked item and acceptance criterion against the current code",
+                "leave that code alone",
+                "pin that behaviour with the planned guard test",
+                "an assertion in a test for missing behaviour",
+                "keep those tests passing without editing them",
+                "an outcome other than the one the request asks for",
+                "update it only where the request changes behaviour",
+            ] {
+                assert!(prompt.contains(rule), "missing {rule} in {prompt}");
+            }
+        };
+        for stage in [coding::SESSION, coding::DESIGN, coding::RED, coding::GREEN] {
+            check(&devrun_step(Kind::Coding, stage, "Project role prompt"));
+        }
+        for phase in [
+            ImplementPhase::Red,
+            ImplementPhase::Green,
+            ImplementPhase::Fix,
+        ] {
+            check(&implement_step(phase, "Project role prompt"));
+        }
+    }
+
+    #[test]
+    fn the_session_prompt_allows_guards_and_distinguishes_committed_state_from_unsaved_work() {
+        let prompt = devrun::prompt(
+            Kind::Coding,
+            coding::SESSION,
+            builtin_cell("developer", "implement-tdd"),
+            &coding::State::initial_session(&[], 0).brief(),
+            &devrun::PromptInputs::default(),
+        );
+        assert!(prompt.contains("committed state changes only after the write succeeds"));
+        assert!(prompt.contains("Preserve existing behaviour for unsaved work"));
+        assert!(prompt.contains("edits the person made that are not yet written"));
+        assert!(prompt.contains("The plan's guards must pass before and after the change"));
+        assert!(!prompt.contains("every new test fails"));
+        assert!(!prompt.contains("(state changes only after writes succeed)"));
+        assert!(!prompt.contains("a write that fails leaves no change visible"));
+    }
+
+    #[test]
     fn implement_tdd_builtin_cell_composes_without_reply_shape() {
         let prompt = builtin_cell("developer", "implement-tdd").expect("implement-tdd cell");
         assert!(prompt.contains("Do not commit"));
         assert!(!prompt.contains("commit A"));
         assert!(prompt.contains("Refactor"));
         assert!(prompt.contains("docs and config"));
+        assert!(prompt.contains("optional filters"));
+        assert!(prompt.contains("echo the request-id header"));
+        assert!(prompt.contains("minimum new-test count"));
         assert!(prompt.contains("automated visual browser verification"));
+        assert!(prompt.contains("lean, fast, in-process failing tests"));
+        assert!(prompt.contains("finish promptly"));
         assert_eq!(reply_block_problem(prompt), None);
 
         let composed = devrun_step(Kind::Coding, coding::SESSION, prompt);
