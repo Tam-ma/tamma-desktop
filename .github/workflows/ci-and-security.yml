@@ -22,7 +22,9 @@ jobs:
   changes:
     name: Detect changed paths
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # The checkout and selection steps have their own, shorter limits: a step that runs out
+    # fails by itself (and means the whole workspace) rather than failing this job.
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -30,6 +32,11 @@ jobs:
       # rust implies code, so a docs/spec-only change still runs the Rust jobs.
       code: ${{ steps.code.outputs.code == 'true' || steps.rust.outputs.rust == 'true' }}
       rust: ${{ steps.rust.outputs.rust }}
+      # Which crates' tests a PR runs (scripts/ci/select-crates.py): all, some (the crates in
+      # rust_packages) or none. Only a selection step that succeeded answers; anything else
+      # is all.
+      rust_tests: ${{ steps.select.outcome == 'success' && steps.select.outputs.scope || 'all' }}
+      rust_packages: ${{ steps.select.outcome == 'success' && steps.select.outputs.packages || '' }}
     steps:
       # code: anything except docs, Markdown and the mobile apps (they have their own workflows).
       - uses: dorny/paths-filter@v3
@@ -64,6 +71,42 @@ jobs:
               - '.cargo/**'
               - '.config/nextest.toml'
               - '.github/workflows/ci-and-security.yml'
+      # Nothing from here on can fail this job (and so skip the jobs that need it): a failed
+      # checkout or selection gives no answer, and no answer means the whole workspace.
+      - uses: actions/checkout@v4
+        id: checkout
+        continue-on-error: true
+        timeout-minutes: 4
+        with:
+          # The selection diffs the PR's base and head, so a PR needs the history: commits and
+          # trees only (blob:none); the checked-out files are fetched as needed. (Quoted: a
+          # bare 0 is falsy in an expression and would fall through to 1.)
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          filter: blob:none
+          # The selection runs the PR's own Python.
+          persist-credentials: false
+      - name: Select the crates a PR's Rust tests run for
+        id: select
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        run: >-
+          python3 -I scripts/ci/select-crates.py --event "${{ github.event_name }}"
+          --base "${{ github.event.pull_request.base.sha }}"
+          --head "${{ github.event.pull_request.head.sha }}"
+      - name: Say when the selection gave no answer
+        if: steps.select.outcome != 'success' || steps.select.outputs.scope == ''
+        run: echo "::warning::The crate selection failed or gave no answer (step ${{ steps.select.outcome }}); every crate's tests run."
+
+  # The selection script's tests, apart from "Detect changed paths" so a failure here can't
+  # stop the selection (or skip the jobs that need it).
+  crate-selection-tests:
+    name: Crate selection tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -I scripts/ci/test-select-crates.py
 
   secret-and-instance-guard:
     name: No-Secret & No-Instance Guard
@@ -296,10 +339,19 @@ jobs:
         env:
           TAMMA_REQUIRE_HEADLESS_CHROME: "1"
           TAMMA_HEADLESS_ALLOW_NO_SANDBOX: "1"
+          RUST_TESTS: ${{ needs.changes.outputs.rust_tests }}
+          RUST_PACKAGES: ${{ needs.changes.outputs.rust_packages }}
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace
+          # A PR tests only the crates it affects (the "Detect changed paths" job says which).
+          case "$RUST_TESTS" in
+            none) echo "No crate's tests are affected." ;;
+            some)
+              read -ra crates <<< "$RUST_PACKAGES"
+              cargo test --locked "${crates[@]/#/--package=}" ;;
+            *) cargo test --locked --workspace ;;
+          esac
       # #316: the Linux sandbox's escape tests must run, not skip. First as the runner comes
       # (no bubblewrap: the Landlock + seccomp mechanism), then with bubblewrap installed and
       # unprivileged user namespaces allowed, where the full level must pass too.
@@ -497,15 +549,23 @@ jobs:
       # Real `git commit`s run the hook through Git for Windows' sh and the built tamma.exe.
       - run: cargo test --locked -p tamma-cli --test hook_pre_commit
 
+  # The full workspace on Windows: one job builds every test into a nextest archive, six jobs
+  # each run a sixth of the tests from it, one job runs the doc tests beside them, and
+  # "Rust Tests (Windows, full workspace)" passes only when all of them did. The build job's id
+  # stays so the Rust cache key stays warm.
   rust-workspace-windows:
-    name: Rust Tests (Windows, full workspace)
+    name: Rust Tests (Windows, build)
     needs: changes
     # Windows on PRs only when Rust (platform) code changed; always on main.
     if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
-    # A full run takes about an hour (6,600 tests, ~15 min of it the build); a cold cache and
-    # tests that hang until nextest ends them (4 min each) need the room.
-    timeout-minutes: 120
+    # About 20 min warm (check, test build, archive); a cold cache needs the room.
+    timeout-minutes: 60
+    outputs:
+      archived: ${{ steps.upload.outcome == 'success' }}
+    env:
+      RUST_TESTS: ${{ needs.changes.outputs.rust_tests }}
+      RUST_PACKAGES: ${{ needs.changes.outputs.rust_packages }}
     defaults:
       run:
         shell: bash
@@ -513,6 +573,98 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # Every target that does not build on Windows, in one pass.
+      - name: Build all tests
+        run: cargo check --locked --workspace --all-targets --keep-going
+      # The runner image's bash sometimes fails to start the install (partner-runner-images#169);
+      # a second try gets past it.
+      - name: Install cargo-nextest
+        id: nextest
+        continue-on-error: true
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.154
+      - name: Install cargo-nextest (second try)
+        if: steps.nextest.outcome == 'failure'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.154
+      # A test build leaves the uniffi cdylib only in target/debug/deps; building the library
+      # puts it at target/debug, where the archive (.config/nextest.toml) picks it up for
+      # tamma-saqr-ffi's bindings tests.
+      # Built for every selection, so the archive always has it (the include must exist).
+      - name: Build the saqr-ffi library
+        if: env.RUST_TESTS != 'none'
+        run: cargo build --locked -p tamma-saqr-ffi --lib
+      # The archive holds the test binaries, the workspace's own binaries and what
+      # .config/nextest.toml adds for the ci profile; the shards extract it at the same path.
+      # A PR archives only the crates it affects; with none, no shard runs.
+      - name: Archive tests
+        if: env.RUST_TESTS != 'none'
+        run: |
+          case "$RUST_TESTS" in
+            some) read -ra crates <<< "$RUST_PACKAGES"; set -- "${crates[@]/#/--package=}" ;;
+            *) set -- --workspace ;;
+          esac
+          cargo nextest archive --locked "$@" --profile ci --archive-file nextest-archive.tar.zst
+      - name: Upload test archive
+        id: upload
+        if: env.RUST_TESTS != 'none'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextest-archive-windows
+          path: nextest-archive.tar.zst
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          # "Re-run failed jobs" builds and uploads the archive again under the same name.
+          overwrite: true
+
+  # nextest does not run doc tests: they build and run here, beside the shards.
+  rust-workspace-windows-doc:
+    name: Rust Doc Tests (Windows)
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      RUST_TESTS: ${{ needs.changes.outputs.rust_tests }}
+      RUST_PACKAGES: ${{ needs.changes.outputs.rust_packages }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Doc tests
+        if: env.RUST_TESTS != 'none'
+        run: |
+          case "$RUST_TESTS" in
+            some) read -ra crates <<< "$RUST_PACKAGES"; set -- "${crates[@]/#/--package=}" ;;
+            *) set -- --workspace ;;
+          esac
+          cargo test --locked "$@" --doc
+
+  rust-workspace-windows-shards:
+    name: Rust Tests (Windows, shard ${{ matrix.shard }}/6)
+    needs: [changes, rust-workspace-windows]
+    if: ${{ !cancelled() && needs.rust-workspace-windows.outputs.archived == 'true' }}
+    runs-on: windows-latest
+    # A shard runs about 1,400 tests; tests that hang until nextest ends them (4 min each)
+    # need the room.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The tests read repository files (fixtures, docs/spec) and some compile or call rustc.
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       # As in the Desktop Host job: Tamma drops folders other accounts can change from the PATH
       # it gives the programs it starts, so node and python run from per-user copies.
       - name: Run node and python from per-user folders
@@ -525,24 +677,68 @@ jobs:
             Copy-Item $from $to -Recurse
             $to >> $env:GITHUB_PATH
           }
-      # Every target that does not build on Windows, in one pass.
-      - name: Build all tests
-        id: build
-        run: cargo check --locked --workspace --all-targets --keep-going
-      - uses: taiki-e/install-action@v2
+      # The runner image's bash sometimes fails to start the install (partner-runner-images#169);
+      # a second try gets past it.
+      - name: Install cargo-nextest
+        id: nextest
+        continue-on-error: true
+        uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.154
+      - name: Install cargo-nextest (second try)
+        if: steps.nextest.outcome == 'failure'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.154
+      - uses: actions/download-artifact@v4
+        with:
+          name: nextest-archive-windows
       # One process per test with a time limit (see .config/nextest.toml): a test that hangs
-      # fails by itself and the rest of the suite still runs.
+      # fails by itself and the rest of the shard still runs. The archive is extracted into
+      # this checkout's target folder, the same path the build job used, so paths compiled
+      # into the tests (env!("CARGO_BIN_EXE_..."), env!("CARGO_MANIFEST_DIR")) still hold.
+      # A PR's selection can leave a shard without tests; that shard passes. The whole
+      # workspace always has tests in every shard, so there an empty shard still fails.
       - name: Test
         env:
           TAMMA_REQUIRE_HEADLESS_CHROME: "1"
-        run: cargo nextest run --locked --workspace --profile ci
-      # nextest does not run doc tests. They run after failing tests too, but not when the
-      # build already failed: they would only repeat its errors.
-      - name: Doc tests
-        if: (success() || failure()) && steps.build.outcome == 'success'
-        run: cargo test --locked --workspace --doc
+          NO_TESTS: ${{ needs.changes.outputs.rust_tests == 'some' && 'pass' || 'fail' }}
+        run: >-
+          cargo nextest run --profile ci
+          --archive-file nextest-archive.tar.zst
+          --extract-to . --extract-overwrite
+          --workspace-remap .
+          --partition hash:${{ matrix.shard }}/6
+          --no-tests "$NO_TESTS"
+
+  # The one check that reports the Windows full workspace: skipped exactly when the build is
+  # (the path filter, or a failed change detection), otherwise it fails unless the build and
+  # every shard succeeded.
+  rust-workspace-windows-result:
+    name: Rust Tests (Windows, full workspace)
+    needs: [changes, rust-workspace-windows, rust-workspace-windows-doc, rust-workspace-windows-shards]
+    if: >-
+      always() && needs.changes.result == 'success' &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Build and every shard passed
+        env:
+          BUILD: ${{ needs.rust-workspace-windows.result }}
+          DOC: ${{ needs.rust-workspace-windows-doc.result }}
+          SHARDS: ${{ needs.rust-workspace-windows-shards.result }}
+          ARCHIVED: ${{ needs.rust-workspace-windows.outputs.archived }}
+          RUST_TESTS: ${{ needs.changes.outputs.rust_tests }}
+        run: |
+          echo "tests: $RUST_TESTS, build: $BUILD, doc tests: $DOC, archived: $ARCHIVED, shards: $SHARDS"
+          [ "$BUILD" = success ] && [ "$DOC" = success ] || exit 1
+          # Shards are skipped only when the PR affects no crate's tests.
+          if [ "$RUST_TESTS" = none ] && [ "$ARCHIVED" != true ]; then
+            [ "$SHARDS" = skipped ]
+          else
+            [ "$SHARDS" = success ]
+          fi
 
   # apps/desktop/src-tauri is its own Cargo project (not a workspace member).
   # Two static jobs (not a matrix) so the Windows check is always created and
