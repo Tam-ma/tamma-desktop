@@ -1,6 +1,9 @@
 {
   "id": "project.processes.stop",
-  "version": 1,
+  "version": "1.0.0",
+  "requires": {
+    "engine": ">=1"
+  },
   "title": "Stop the processes Tamma's runs left behind",
   "description": "End the processes Tamma started for a project and recorded (preview and dev servers, test runners, browsers, emulators, daemons) once the run that started them has ended. Each one is matched by its recorded process id and start time, asked to stop first and ended only after the wait. A process Tamma did not start is never touched.",
   "triggers": {

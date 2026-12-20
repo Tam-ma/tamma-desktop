@@ -137,8 +137,8 @@ fn a_process_a_run_left_behind_is_stopped_and_each_stop_is_an_event() {
     let stopped = h.events_of(STOPPED_EVENT);
     assert_eq!(stopped.len(), 1);
     let e = &stopped[0];
-    assert_eq!(e["flow"], STOP_FLOW);
-    assert_eq!(e["flowVersion"], 1);
+    assert_eq!(e["flowId"], STOP_FLOW);
+    assert_eq!(e["flowVersion"], "1.0.0");
     assert_eq!(e["trigger"], "person-request");
     assert_eq!(e["recordId"], id);
     assert_eq!(e["kind"], "preview");
@@ -224,7 +224,7 @@ fn a_flow_asking_for_more_than_the_ceilings_gets_the_ceilings() {
     let wf = open(&h);
     wf.set_process_control(Os::with(&[]));
     let mut def: Value =
-        serde_json::from_str(include_str!("../flows/project.processes.stop.json")).unwrap();
+        serde_json::from_str(include_str!("../flows/project.processes.stop/1.0.0.json")).unwrap();
     def["stages"][0]["params"]["max_processes"] = json!(100_000);
     def["stages"][1]["params"]["grace_ms"] = json!(3_600_000);
     def["stages"][1]["params"]["kill_confirm_ms"] = json!(3_600_000);

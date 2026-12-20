@@ -54,13 +54,16 @@ pub struct Ambient {
 }
 
 impl Ambient {
-    /// Reads the process environment (and the default kube config when `kube` is set).
+    /// Reads the process environment (and the default kube config when `kube` is set), through
+    /// [`crate::matrix::host_disk`]: a reader gone offline sees none.
     pub fn from_process(kube: bool) -> Self {
-        let db_env = std::env::vars_os().any(|(k, _)| {
-            let k = k.to_string_lossy().to_ascii_uppercase();
-            k.starts_with("PG") || k.starts_with("MYSQL")
-        });
-        let kube_override = std::env::var_os("KUBECONFIG").is_some();
+        let db_env = crate::matrix::host_disk::vars_os()
+            .into_iter()
+            .any(|(k, _)| {
+                let k = k.to_string_lossy().to_ascii_uppercase();
+                k.starts_with("PG") || k.starts_with("MYSQL")
+            });
+        let kube_override = crate::matrix::host_disk::var_os("KUBECONFIG").is_some();
         let current_context = if kube && !kube_override {
             super::kube_current_context()
         } else {
