@@ -4804,10 +4804,15 @@ fn preview_commands_fingerprint_with_home(
     }
 }
 
+/// The fingerprint used to tell whether two checkouts differ: only files git does not ignore
+/// (`unignored`, every file when `None`), each regular file hashed as git stores it (`git`
+/// applies the checkout's line-ending and clean filters), so a CRLF checkout of LF content does
+/// not count as a difference.
 fn preview_commands_fingerprint_unignored_only_with_cache(
     inspect_root: Option<&Path>,
     commands: &[Vec<String>],
     unignored: Option<&UnignoredFiles>,
+    git: Option<&tamma_git::Git>,
     shared_cache: Option<&mut RepoManifestCache>,
 ) -> PreviewFingerprintResult {
     let home = fingerprint_home_dir();
@@ -4818,8 +4823,52 @@ fn preview_commands_fingerprint_unignored_only_with_cache(
         MAX_WORKSPACE_PACKAGES,
         MAX_FINGERPRINT_STEPS,
         shared_cache,
-        unignored,
+        CheckoutComparison { unignored, git },
     )
+}
+
+/// Git's blob ids for the regular files `rels` (relative to `root`), as `git hash-object` computes
+/// them with the path's filters (line endings, `.gitattributes`). Files that are not regular
+/// (missing, symlinks, directories) or whose path holds a newline are left out, and so is every
+/// file when git fails: the caller hashes those bytes as they are.
+fn git_normalized_blob_ids(
+    git: &tamma_git::Git,
+    root: &Path,
+    rels: &std::collections::BTreeSet<String>,
+) -> std::collections::HashMap<String, String> {
+    let regular: Vec<&String> = rels
+        .iter()
+        .filter(|rel| !rel.contains('\n'))
+        .filter(|rel| std::fs::symlink_metadata(root.join(rel.as_str())).is_ok_and(|m| m.is_file()))
+        .collect();
+    if regular.is_empty() {
+        return Default::default();
+    }
+    let mut stdin = Vec::new();
+    for rel in &regular {
+        stdin.extend_from_slice(rel.as_bytes());
+        stdin.push(b'\n');
+    }
+    // `--stdin-paths` prints one id per path, in order, or fails as a whole.
+    let Some(out) = git
+        .cmd(root)
+        .args(["hash-object", "--stdin-paths"])
+        .stdin(stdin)
+        .run_allow_fail()
+        .ok()
+        .filter(tamma_git::runner::GitOutput::success)
+    else {
+        return Default::default();
+    };
+    regular
+        .into_iter()
+        .cloned()
+        .zip(
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::to_owned),
+        )
+        .collect()
 }
 
 /// The files git does not ignore in the two checkouts compared for "checkout differs": tracked
@@ -5056,8 +5105,17 @@ fn preview_commands_fingerprint_checked_with_caps_and_cache(
         max_packages,
         max_steps,
         shared_cache,
-        None,
+        CheckoutComparison::default(),
     )
+}
+
+/// How a fingerprint taken to compare two checkouts differs from the approval fingerprint: only
+/// the `unignored` files count (every file when `None`), and `git` hashes each regular file as
+/// git stores it. Both `None` for the approval fingerprint.
+#[derive(Debug, Default, Clone, Copy)]
+struct CheckoutComparison<'a> {
+    unignored: Option<&'a UnignoredFiles>,
+    git: Option<&'a tamma_git::Git>,
 }
 
 fn preview_commands_fingerprint_checked_inner(
@@ -5067,8 +5125,12 @@ fn preview_commands_fingerprint_checked_inner(
     _max_packages: usize,
     max_steps: usize,
     shared_cache: Option<&mut RepoManifestCache>,
-    unignored: Option<&UnignoredFiles>,
+    comparison: CheckoutComparison<'_>,
 ) -> PreviewFingerprintResult {
+    let CheckoutComparison {
+        unignored,
+        git: git_normalize,
+    } = comparison;
     use sha2::{Digest, Sha256};
     use tamma_core::check_definitions as defs;
 
@@ -5625,8 +5687,16 @@ fn preview_commands_fingerprint_checked_inner(
             h.update([0]);
         }
 
+        files.retain(|rel| is_unignored(rel));
+        let blob_ids = git_normalize
+            .map(|git| git_normalized_blob_ids(git, &root, &files))
+            .unwrap_or_default();
         for rel in files {
-            if !is_unignored(&rel) {
+            if let Some(oid) = blob_ids.get(&rel) {
+                h.update(rel.as_bytes());
+                h.update(b"\0git-blob\0");
+                h.update(oid.as_bytes());
+                h.update([0]);
                 continue;
             }
             let is_pkg = rel == "package.json" || rel.ends_with("/package.json");
@@ -6465,6 +6535,7 @@ impl Workflows {
                                 inspect_root,
                                 &inspect_argvs,
                                 files,
+                                self.cfg.ports.workspace.as_ref().map(|ws| ws.git()),
                                 manifest_cache.as_mut(),
                             )
                         }
@@ -6473,6 +6544,7 @@ impl Workflows {
                                 preview_root,
                                 &command_argvs,
                                 files,
+                                self.cfg.ports.workspace.as_ref().map(|ws| ws.git()),
                                 preview_manifest_cache.as_mut(),
                             )
                         }
@@ -21546,5 +21618,119 @@ mod probes_r6 {
                 || format!("{:?}", res.findings).contains("worktree"),
             "expected the worktree failure to be reported: {res:?}"
         );
+    }
+
+    /// With `core.autocrlf=true` (the Windows default), the committed checkout gets CRLF text
+    /// files while the working copy keeps the LF bytes it was written with. Git sees no change,
+    /// so "checkout differs" must not either: files are compared as git stores them, not byte for
+    /// byte (Windows CI run 50589051771 asked for approval at dial 100 on `bun.lock` and
+    /// `yarn.lock`).
+    #[test]
+    fn line_ending_conversion_alone_does_not_trigger_checkout_differs() {
+        for (case, lock, lock_body) in [
+            ("bun", "bun.lock", "{\n  \"lockfileVersion\": 1\n}\n"),
+            (
+                "yarn",
+                "yarn.lock",
+                "# yarn lockfile v1\n\n\"vite@^5\":\n  version \"5.0.0\"\n",
+            ),
+            (
+                "pnpm",
+                "pnpm-lock.yaml",
+                "lockfileVersion: '9.0'\n\nimporters: {}\n",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            let g = git_repo(&repo);
+            g(&["init", "-b", "main"]);
+            g(&["config", "core.autocrlf", "true"]);
+            std::fs::write(repo.join("index.html"), "<button>Add</button>\n").unwrap();
+            std::fs::write(
+                repo.join("package.json"),
+                "{\n  \"name\": \"a\",\n  \"scripts\": {\"dev\": \"vite\"}\n}\n",
+            )
+            .unwrap();
+            std::fs::write(repo.join(lock), lock_body).unwrap();
+            let head = commit_all(&g);
+            drop(g);
+            let ws = Arc::new(
+                tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                    .unwrap(),
+            );
+            let s = svc(tmp.path(), 100, Some(ws), None);
+            let row = insert(
+                &s,
+                &format!("wf-autocrlf-{case}"),
+                json!({"brief": "Add a todo", "repo_path": repo}),
+                json!({"implement": {"head": head}}),
+            );
+            let (step, task) = run_at_100(&s, &row);
+            assert!(
+                matches!(step, crate::engine::Step::Done { .. }),
+                "{case}: line-ending conversion alone must not pause at dial 100; pending task {task:?}"
+            );
+        }
+    }
+
+    /// `git_normalized_blob_ids` gives a file git's blob id under the checkout's filters: with
+    /// `core.autocrlf=true` a CRLF copy and an LF copy of the same text get the same id, the id
+    /// git stores. Missing files, symlinks, directories and paths with a newline are left out,
+    /// and so is everything when git cannot read a file.
+    #[test]
+    fn normalized_blob_ids_follow_git_filters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("dir")).unwrap();
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        g(&["config", "core.autocrlf", "true"]);
+        std::fs::write(repo.join("lf.lock"), "a\nb\n").unwrap();
+        std::fs::write(repo.join("crlf.lock"), "a\r\nb\r\n").unwrap();
+        let stored = g(&["hash-object", "--no-filters", "lf.lock"]);
+        let raw_crlf = g(&["hash-object", "--no-filters", "crlf.lock"]);
+        assert_ne!(stored, raw_crlf);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("lf.lock", repo.join("link.lock")).unwrap();
+            std::fs::write(repo.join("new\nline.lock"), "x").unwrap();
+        }
+        let git = tamma_git::Git::system().unwrap();
+        let rels: std::collections::BTreeSet<String> = [
+            "lf.lock",
+            "crlf.lock",
+            "missing.lock",
+            "dir",
+            "link.lock",
+            "new\nline.lock",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let ids = git_normalized_blob_ids(&git, &repo, &rels);
+        let mut keys: Vec<&str> = ids.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["crlf.lock", "lf.lock"]);
+        assert_eq!(ids["lf.lock"], stored);
+        assert_eq!(ids["crlf.lock"], stored);
+        assert!(git_normalized_blob_ids(&git, &repo, &Default::default()).is_empty());
+
+        // A file git cannot read: nothing is normalized, so every file is hashed as it is.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let locked = repo.join("locked.lock");
+            std::fs::write(&locked, "x").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read(&locked).is_err() {
+                let rels: std::collections::BTreeSet<String> = ["lf.lock", "locked.lock"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                assert!(git_normalized_blob_ids(&git, &repo, &rels).is_empty());
+            }
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
     }
 }
