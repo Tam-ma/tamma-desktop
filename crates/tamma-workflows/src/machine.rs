@@ -937,18 +937,39 @@ impl std::fmt::Debug for LoadGate {
 struct GateState {
     running: u32,
     by_kind: BTreeMap<HeavyKind, u32>,
-    /// Waiting steps, oldest first: only the first may read and take a place.
-    queue: VecDeque<u64>,
+    /// Waiting steps and their kinds, oldest first. A step may read and take a place once every
+    /// step before it is of another kind and held only by its own kind's count: steps of one
+    /// kind keep their order, and a kind with no room holds up no other kind.
+    queue: VecDeque<(u64, HeavyKind)>,
+    /// The waiting steps whose last look found only their own kind's count crossed.
+    kind_only: BTreeSet<u64>,
     next_ticket: u64,
     /// The last reading, what it was asked for and when it was taken (clock ms): reused until
     /// the flow's next look, for the same volumes and process count only (another project's
     /// disk is another reading).
     last: Option<(GateKey, i64, Arc<LoadReading>)>,
-    /// Limits a step already waited out: a later step crossing only these waits one look, not
-    /// the whole wait again, until a reading shows them met.
+    /// Measured limits a step already waited out: a later step crossing only these waits one
+    /// look, not the whole wait again, until a reading shows them met. A count is never here:
+    /// every step waits out a count in full.
     exhausted: BTreeSet<Limit>,
     /// The daemon is shutting down: nothing more is let in.
     closed: bool,
+}
+
+impl GateState {
+    fn leave_line(&mut self, ticket: u64) {
+        self.queue.retain(|(t, _)| *t != ticket);
+        self.kind_only.remove(&ticket);
+    }
+
+    /// Whether `ticket` (of `kind`) may look now: every step before it is of another kind and
+    /// was held only by its own kind's count.
+    fn may_look(&self, ticket: u64, kind: HeavyKind) -> bool {
+        self.queue
+            .iter()
+            .take_while(|(t, _)| *t != ticket)
+            .all(|(t, k)| *k != kind && self.kind_only.contains(t))
+    }
 }
 
 /// The volumes (with none for a folder not known) and the process count a gate reading is of.
@@ -1187,9 +1208,7 @@ struct InLine {
 
 impl Drop for InLine {
     fn drop(&mut self) {
-        crate::service::lock(&self.gate.state)
-            .queue
-            .retain(|t| *t != self.ticket);
+        crate::service::lock(&self.gate.state).leave_line(self.ticket);
         self.gate.changed.notify_all();
     }
 }
@@ -1487,7 +1506,7 @@ impl Workflows {
             }
             let ticket = state.next_ticket;
             state.next_ticket += 1;
-            state.queue.push_back(ticket);
+            state.queue.push_back((ticket, kind));
             ticket
         };
         // However this ends (a place, a refusal, a panic), the ticket leaves the line.
@@ -1510,14 +1529,14 @@ impl Workflows {
                 drop(state);
                 return leave("closed", held.as_ref().unwrap_or(&Judged::default()));
             }
-            if state.queue.front() != Some(&ticket) {
+            if !state.may_look(ticket, kind) {
                 if !queued {
                     drop(state);
                     self.gate_event(&asking, "queued", &Judged::default(), 0);
                     queued = true;
                     continue;
                 }
-                // Not first: any step leaving or ending wakes this.
+                // Held up by a step before it: any step leaving or ending wakes this.
                 let wait = Duration::from_millis(limits.recheck_ms);
                 drop(match gate.changed.wait_timeout(state, wait) {
                     Ok((s, _)) => s,
@@ -1569,6 +1588,14 @@ impl Workflows {
             judged.unknown = go;
             // A limit met again is no longer waited out.
             state.exhausted.retain(|l| judged.over.contains(l));
+            if judged.over == [Limit::HeavyKind(kind)] {
+                // Steps of other kinds behind this one may look now.
+                if state.kind_only.insert(ticket) {
+                    gate.changed.notify_all();
+                }
+            } else {
+                state.kind_only.remove(&ticket);
+            }
             let now = self.clock_ms();
             if judged.over.is_empty() {
                 self.admit(&gate, state, ticket, kind, run);
@@ -1605,7 +1632,14 @@ impl Workflows {
                     drop(state);
                     return leave("failed", &judged);
                 }
-                state.exhausted.extend(judged.over.iter().copied());
+                // Counts are never relaxed: only a measured limit is waited out for later steps.
+                state.exhausted.extend(
+                    judged
+                        .over
+                        .iter()
+                        .copied()
+                        .filter(|l| matches!(l, Limit::Of(_))),
+                );
                 self.admit(&gate, state, ticket, kind, run);
                 self.gate_event(&asking, "waited_out", &judged, now - started);
                 return Ok(self.permit(gate, kind, run));
@@ -1638,7 +1672,7 @@ impl Workflows {
         kind: HeavyKind,
         run: Option<&str>,
     ) {
-        state.queue.retain(|t| *t != ticket);
+        state.leave_line(ticket);
         state.running += 1;
         *state.by_kind.entry(kind).or_insert(0) += 1;
         drop(state);
