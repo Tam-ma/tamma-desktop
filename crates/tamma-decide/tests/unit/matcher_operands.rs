@@ -1370,10 +1370,15 @@ fn git_wildmatch_follows_gits_pathname_rules() {
     // lowercase letter whose uppercase form it holds; set letters and escaped letters are compared
     // as written (wildmatch.c).
     assert_eq!(
-        wm("[A-z]x", "_x", true),
+        wm("[A-Z]x", "qx", true),
         Some(true),
-        "`_` lies between `A` and `z`"
+        "`q` matches through its uppercase form"
     );
+    assert_eq!(wm("[A-Z]x", "qx", false), Some(false));
+    // git compares a range's low end on its own first: `[c-a]` is empty as a range, yet
+    // matches `c`.
+    assert_eq!(wm("[c-a]", "c", false), Some(true));
+    assert_eq!(wm("[c-a]", "b", false), Some(false));
     assert_eq!(wm("[Z-a]", "z", true), Some(true), "`Z` is in `Z-a`");
     assert_eq!(wm("[Z-a]", "A", true), Some(true), "`A` folds to `a`");
     assert_eq!(wm("[Z-a]", "b", true), Some(false));

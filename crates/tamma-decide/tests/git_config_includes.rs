@@ -688,19 +688,11 @@ fn a_git_command_in_an_unknown_folder_fails_closed() {
 #[test]
 fn an_include_in_the_sandboxed_tmp_fails_closed() {
     let f = Fixture::new("sandboxed-tmp");
-    let dir = Path::new("/tmp").join(format!(
-        "tamma-decide-incl-{}-{}",
-        std::process::id(),
-        f.home.display().to_string().len()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    struct Clean(PathBuf);
-    impl Drop for Clean {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _clean = Clean(dir.clone());
+    let tmp = tempfile::Builder::new()
+        .prefix("tamma-decide-incl-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let dir = tmp.path();
     std::fs::write(dir.join("x.inc"), "[user]\n\tname = Someone\n").unwrap();
     f.write(
         ".gitconfig",
@@ -782,5 +774,87 @@ fn a_global_config_moved_by_the_command_is_not_trusted() {
     ] {
         let (id, lv) = level(&f.ctx(), &cmd);
         assert_eq!(lv, 101, "`{cmd}`: got {id} ({lv})");
+    }
+}
+
+/// A command run from a folder in the run's scope (the sandbox's private `/tmp`, or the scratch
+/// folder) that names the run's repo uses the run's remotes. Nothing else raises it there, so an
+/// `origin` that is a folder outside the run and project must still make the fetch and the push
+/// writes outside:
+/// - `--git-dir`/`GIT_DIR` name the repo even when the folder is a repo of its own, with a
+///   network `origin` that would otherwise be checked instead;
+/// - `GIT_DIR` from a sourced file isn't in the command's own environment, and the folder holds
+///   no repo: the fetch check falls back to the run's repo. (A push there fails the same-repo
+///   guard and is already at the highest level.)
+#[test]
+fn a_git_dir_from_another_folder_uses_that_repos_remotes() {
+    let f = Fixture::new("git-dir-elsewhere");
+    let remote = f.outside.join("up");
+    std::fs::create_dir_all(&remote).unwrap();
+    let git = |dir: &Path, args: &[&std::ffi::OsStr]| {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?}");
+    };
+    git(
+        &f.repo,
+        &[
+            "remote".as_ref(),
+            "set-url".as_ref(),
+            "origin".as_ref(),
+            remote.as_os_str(),
+        ],
+    );
+    let g = f.repo.join(".git");
+    let g = g.display();
+    std::fs::write(f.repo.join("env.sh"), format!("export GIT_DIR='{g}'\n")).unwrap();
+    let check = |c: &MatchContext, base: &Path, label: &str| {
+        let plain = base.join("plain");
+        let own = base.join("own");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        git(&own, &["init".as_ref(), "-q".as_ref()]);
+        git(
+            &own,
+            &[
+                "remote".as_ref(),
+                "add".as_ref(),
+                "origin".as_ref(),
+                "https://example.com/own.git".as_ref(),
+            ],
+        );
+        let (p, o) = (plain.display(), own.display());
+        for cmd in [
+            format!("cd '{o}' && git --git-dir='{g}' push origin"),
+            format!("cd '{o}' && git --git-dir='{g}' fetch origin"),
+            format!("cd '{o}' && GIT_DIR='{g}' git push origin"),
+            format!("cd '{o}' && GIT_DIR='{g}' git fetch origin"),
+            format!("cd '{p}' && git --git-dir='{g}' fetch origin"),
+            format!("source ./env.sh && cd '{p}' && git fetch origin"),
+            format!("source ./env.sh && cd '{p}' && git pull origin"),
+            format!("source ./env.sh && cd '{p}' && git ls-remote origin"),
+            format!("source ./env.sh && cd '{p}' && git push origin main"),
+        ] {
+            let (id, lv) = level(c, &cmd);
+            assert!(lv >= 101, "{label}: `{cmd}`: got {id} ({lv})");
+        }
+    };
+    let scratch = f.home.parent().unwrap().join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    check(&f.ctx().with_scratch_root(&scratch), &scratch, "scratch");
+    #[cfg(unix)]
+    {
+        let tmp = tempfile::Builder::new()
+            .prefix("tamma-decide-gitdir-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let c = f
+            .ctx()
+            .with_sandbox_verified(true)
+            .with_private_tmp_mounted(true);
+        check(&c, tmp.path(), "private /tmp");
     }
 }
