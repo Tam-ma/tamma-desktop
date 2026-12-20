@@ -2680,6 +2680,10 @@ impl Workflows {
                 p.visual_verify = Some(config["visual_verify"].clone());
             }
         }
+        if let Some(visual_verify) = &p.visual_verify {
+            crate::visual_verify::preview_start_budget(visual_verify)
+                .map_err(WorkflowError::invalid)?;
+        }
         if let Some(url) = &p.preview_url {
             if url.len() > 2048
                 || url.chars().any(char::is_control)
