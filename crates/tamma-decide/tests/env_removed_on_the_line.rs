@@ -144,13 +144,23 @@ fn each_part_is_read_without_what_an_earlier_unset_removed() {
     assert_eq!(both.len(), 2);
     assert_eq!(both[0], 101, "{both:?}");
     assert!(both[1] < 101, "{both:?}");
-    // Control: an `unset` that may not have run removes nothing from the part after it.
-    let skipped = git_part_levels(
-        &l,
-        inherited(),
+    // Controls: an `unset` that may not have run, or ran in another shell, removes nothing
+    // from the part after it.
+    for command in [
         "false || unset GIT_CONFIG_GLOBAL; git fetch gl",
-    );
-    assert_eq!(skipped, vec![101]);
+        "( unset GIT_CONFIG_GLOBAL ); git fetch gl",
+        "unset GIT_CONFIG_GLOBAL | git fetch gl",
+        "unset GIT_CONFIG_GLOBAL & git fetch gl",
+        "f() { unset GIT_CONFIG_GLOBAL; }; f; git fetch gl",
+        "bash -c 'unset GIT_CONFIG_GLOBAL'; git fetch gl",
+        "eval '(unset GIT_CONFIG_GLOBAL)'; git fetch gl",
+    ] {
+        assert_eq!(
+            git_part_levels(&l, inherited(), command),
+            vec![101],
+            "{command}"
+        );
+    }
 }
 
 /// `unset NAME` before the command, in its shell: the command does not inherit it. A
@@ -261,6 +271,13 @@ fn an_unset_that_may_not_reach_the_command_removes_nothing() {
         "unset GIT_CONFIG_GLOBAL; read -r \"$n\" < f; git fetch gl",
         "unset GIT_CONFIG_GLOBAL; mapfile -t \"$n\" < f; git fetch gl",
         "true && unset GIT_CONFIG_GLOBAL && . ./env.sh && git fetch gl",
+        // An `eval` of more than plain commands: flattened, its brackets and keywords are gone.
+        "eval '(unset GIT_CONFIG_GLOBAL)'; git fetch gl",
+        "eval '{ (unset GIT_CONFIG_GLOBAL); }'; git fetch gl",
+        "eval 'unset GIT_CONFIG_GLOBAL &'; git fetch gl",
+        "eval 'if false; then unset GIT_CONFIG_GLOBAL; fi'; git fetch gl",
+        "eval 'for i in 1; do unset GIT_CONFIG_GLOBAL; done'; git fetch gl",
+        "eval 'f() { unset GIT_CONFIG_GLOBAL; }'; git fetch gl",
     ] {
         assert_eq!(level(&l, inherited(), command), 101, "{command}");
     }
