@@ -4817,6 +4817,10 @@ impl Workflows {
                     if !tracked_refused && (raw_reason.is_some() || hash_changed) {
                         keep_red_snapshot(git, root, facts, false);
                     }
+                    facts.red_edit_changes = checked_hash
+                        .clone()
+                        .filter(|_| hash_changed)
+                        .and_then(|sha| red_edit_summary(git, root, facts, &sha));
                     if !tracked_refused && raw_reason.is_some() {
                         if let Some(sha) = checked_hash.as_ref() {
                             if facts.red_tests_sha256.as_ref() != Some(sha) {
@@ -5786,6 +5790,11 @@ impl Workflows {
         if !tracked_refused && (raw_reason.is_some() || hash_changed) {
             keep_red_snapshot(git, root, facts, false);
         }
+        facts.red_edit_changes = c
+            .head_red_tests_sha256
+            .clone()
+            .filter(|_| hash_changed)
+            .and_then(|sha| red_edit_summary(git, root, facts, &sha));
         if !tracked_refused && raw_reason.is_some() {
             if let Some(sha) = c.head_red_tests_sha256.as_ref() {
                 if facts.red_tests_sha256.as_ref() != Some(sha) {
@@ -6284,6 +6293,18 @@ impl Workflows {
                         w.options.retain(|o| o.id != coding::CHOICE_APPROVE_RED_EDIT);
                         w.question = format!("{} Tamma's own check refused the change to the tests (see the last notes), or did not check this change, so it cannot be approved: restore them and try again, or stop.", w.question);
                     }
+                    // What the edit changed, so the decider sees what it decides on.
+                    if kind == Kind::Coding
+                        && coding::is_red_edit_decision(w.reason_code.as_deref())
+                    {
+                        if let Some(changes) = data.facts.red_edit_changes.as_ref().filter(|c| {
+                            local_coding_state(&row)
+                                .and_then(|s| s.unreasoned_red_tests_sha256)
+                                .is_some_and(|sha| sha == c.sha256)
+                        }) {
+                            w.question = format!("{} {}", w.question, changes.text);
+                        }
+                    }
                     // What Tamma itself saw of the tests, so the card never says more than it saw.
                     if handoff && fresh && kind == Kind::Coding {
                         w.question = format!("{} {}", test_results_sentence(&data.facts), w.question);
@@ -6315,6 +6336,8 @@ impl Workflows {
                     if fresh {
                         let note = match reason.as_deref() {
                             Some(coding::NEEDS_DEBUG) => "The change did not get through its attempts. Tamma is handing it to debugging; the card says what failed and what the tests showed.",
+                            Some(coding::RED_TESTS_EDITED) => "The change passes its tests, but the attempts edited the failing tests written first without saying why. The card shows what changed: restore the tests and try again, have the change reviewed, or stop.",
+                            r if coding::is_review_decision(r) => "The self-review keeps finding problems the fixes have not settled. The card lists the findings and the ways on.",
                             Some(debug::REPEATING) => "Tamma got the same result again and again, so it stopped instead of trying again the same way. Tell it what to change, or stop.",
                             Some(missing_tool::MISSING_TOOL) => "A step needs a program Tamma could not install. The card says which and why: skip the checks that need it, use an alternative, or stop.",
                             Some("not_reproduced") => "Tamma could not reproduce the bug. Add information, go on without a reproduction, or hand it to a person.",
@@ -7542,6 +7565,128 @@ fn keep_red_snapshot(git: Option<&tamma_git::Git>, root: &Path, facts: &mut Fact
 /// Past [`store::RedSnapshot::MAX_KEPT`], drops the oldest snapshot no step may be held to:
 /// never red's (the first), the one just kept (the last), or `held`, the hash the run is held
 /// to now (a change the reviewer accepted).
+/// The kept snapshot `sha` of the red tests as text, file by file (a file missing from it is
+/// empty). `None` when Tamma kept no such snapshot or git cannot read it.
+fn red_snapshot_texts(
+    git: &tamma_git::Git,
+    root: &Path,
+    facts: &Facts,
+    sha: &str,
+) -> Option<Vec<(String, String)>> {
+    let snap = facts.red_snapshots.iter().find(|s| s.sha256 == sha)?;
+    let specs: Vec<(String, String)> = snap
+        .files
+        .iter()
+        .filter_map(|(p, oid)| Some((p.clone(), oid.clone()?)))
+        .collect();
+    let blobs = tracked_guard::git_batch_read_blobs(git, root, &specs).ok()?;
+    Some(
+        snap.files
+            .iter()
+            .map(|(p, _)| {
+                let text = blobs
+                    .get(p)
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+                (p.clone(), text)
+            })
+            .collect(),
+    )
+}
+
+/// What an edit of the red tests changed (the kept snapshot `edited`) against the tests the run
+/// is held to, in words for the decision on it. `None` when either snapshot cannot be read or
+/// nothing differs.
+fn red_edit_summary(
+    git: Option<&tamma_git::Git>,
+    root: &Path,
+    facts: &Facts,
+    edited: &str,
+) -> Option<store::RedEditChanges> {
+    let git = git?;
+    let held = red_snapshot_texts(git, root, facts, facts.red_tests_sha256.as_deref()?)?;
+    let edit = red_snapshot_texts(git, root, facts, edited)?;
+    Some(store::RedEditChanges {
+        sha256: edited.to_owned(),
+        text: red_edit_changes(&held, &edit)?,
+    })
+}
+
+/// Each changed file with the lines it removed and added (a few of each, at most three files),
+/// from the files `held` and `edit` as text. `None` when nothing differs.
+fn red_edit_changes(held: &[(String, String)], edit: &[(String, String)]) -> Option<String> {
+    const FILES: usize = 3;
+    const LINES: usize = 4;
+    let text = |files: &[(String, String)], p: &str| {
+        files
+            .iter()
+            .find(|(f, _)| f == p)
+            .map(|(_, t)| t.clone())
+            .unwrap_or_default()
+    };
+    let mut paths: Vec<&str> = held.iter().chain(edit).map(|(p, _)| p.as_str()).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    // Lines in `a` not matched by a line in `b` (as a multiset), trimmed and in order.
+    let only_in = |a: &str, b: &str| -> Vec<String> {
+        let mut rest: Vec<&str> = b.lines().map(str::trim).collect();
+        a.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .filter(|l| match rest.iter().position(|r| r == l) {
+                Some(i) => {
+                    rest.swap_remove(i);
+                    false
+                }
+                None => true,
+            })
+            .map(|l| clip(l, 160))
+            .collect()
+    };
+    let show = |lines: &[String]| {
+        let mut out: Vec<String> = lines.iter().take(LINES).map(|l| format!("`{l}`")).collect();
+        if lines.len() > LINES {
+            out.push(format!("and {} more", lines.len() - LINES));
+        }
+        out.join(", ")
+    };
+    let changed: Vec<String> = paths
+        .into_iter()
+        .filter_map(|p| {
+            let (before, after) = (text(held, p), text(edit, p));
+            if before == after {
+                return None;
+            }
+            let (removed, added) = (only_in(&before, &after), only_in(&after, &before));
+            let mut d = format!("`{p}`");
+            if !removed.is_empty() {
+                d.push_str(&format!(" removed {}", show(&removed)));
+            }
+            if !added.is_empty() {
+                d.push_str(&format!(
+                    "{} added {}",
+                    if removed.is_empty() { "" } else { ";" },
+                    show(&added)
+                ));
+            }
+            Some(d)
+        })
+        .collect();
+    if changed.is_empty() {
+        return None;
+    }
+    let more = changed.len().saturating_sub(FILES);
+    let mut out = format!(
+        "What changed in the tests: {}",
+        changed[..changed.len().min(FILES)].join(". ")
+    );
+    if more > 0 {
+        out.push_str(&format!(". And {more} more files"));
+    }
+    out.push('.');
+    Some(out)
+}
+
 fn prune_red_snapshots(snapshots: &mut Vec<store::RedSnapshot>, held: Option<&str>) {
     while snapshots.len() > store::RedSnapshot::MAX_KEPT {
         let last = snapshots.len() - 1;
@@ -9001,8 +9146,8 @@ fn review_loop_events(
 }
 
 /// The decisions on red tests edited without a reason between two states of a local coding run:
-/// `RED.EDIT.RESOLVED` per decision, with who decided and what. An approval is recorded in the
-/// facts as an approving red review's is: the run is held to the approved tests from now on.
+/// `RED.EDIT.RESOLVED` per decision, with who decided and what. An approval proposes the edit to
+/// the review of a test change, as an edit with a reason does: the facts carry it there.
 fn red_edit_events(
     tx: &Connection,
     row: &DevRunRow,
@@ -9022,10 +9167,12 @@ fn red_edit_events(
             json!({"decision": r.decision, "decidedBy": r.by}),
         )?;
         if r.decision == coding::CHOICE_APPROVE_RED_EDIT {
-            if let Some(approved) = after.approved_red_changes.last() {
-                facts.approved_red_changes.push(approved.clone());
-                facts.red_tests_sha256 = Some(approved.sha256.clone());
-            }
+            facts
+                .proposed_red_tests_sha256
+                .clone_from(&after.proposed_red_tests_sha256);
+            facts
+                .proposed_red_change_reason
+                .clone_from(&after.proposed_red_change_reason);
         }
     }
     Ok(())
@@ -9036,9 +9183,45 @@ fn red_edit_events(
 mod tests {
     use super::*;
 
-    /// An issue cycle's coding child that escalates does not wait for anyone: its note says
-    /// Tamma AI decides how the work goes on and the changes so far stay. A run of its own
-    /// still says it needs input.
+    /// The changes an edit of the red tests made, as the decision's question shows them: per
+    /// file, a few removed and added lines; files no edit touched left out; at most three files.
+    #[test]
+    fn an_edit_s_changes_name_the_files_and_the_lines() {
+        let files = |fs: &[(&str, &str)]| -> Vec<(String, String)> {
+            fs.iter()
+                .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
+                .collect()
+        };
+        let red = files(&[
+            ("a.rs", "keep\n  assert_eq!(x, 1);\n"),
+            ("b.rs", "same\n"),
+            ("c.rs", "1\n2\n3\n4\n5\n6\n"),
+        ]);
+        let edit = files(&[
+            ("a.rs", "keep\n  assert!(x > 0);\n"),
+            ("b.rs", "same\n"),
+            ("c.rs", ""),
+            ("d.rs", "new\n"),
+        ]);
+        assert_eq!(
+            red_edit_changes(&red, &edit).unwrap(),
+            "What changed in the tests: `a.rs` removed `assert_eq!(x, 1);`; added `assert!(x > 0);`. `c.rs` removed `1`, `2`, `3`, `4`, and 2 more. `d.rs` added `new`."
+        );
+        // Past three files, the rest are counted.
+        let more = files(&[
+            ("a.rs", "x\n"),
+            ("b.rs", "same\n"),
+            ("c.rs", "x\n"),
+            ("d.rs", "x\n"),
+            ("e.rs", "x\n"),
+        ]);
+        let more = red_edit_changes(&red, &more).unwrap();
+        assert!(more.ends_with(". And 1 more files."), "{more}");
+        assert!(!more.contains("e.rs"), "{more}");
+        // Nothing different: nothing to show.
+        assert_eq!(red_edit_changes(&red, &red), None);
+    }
+
     #[test]
     fn a_cycle_childs_escalation_note_does_not_claim_it_needs_input() {
         let child = escalation_note(

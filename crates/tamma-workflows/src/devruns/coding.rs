@@ -686,10 +686,10 @@ pub struct State {
     /// Cleared by any other result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreasoned_red_tests_sha256: Option<String>,
-    /// Restore directions the Orchestrator has given this run (it may give one; then it
-    /// approves, or a person decides).
-    #[serde(default)]
-    pub red_edit_orc_directions: u32,
+    /// The hashes of the unreasoned edits restored so far, in order. An edit made again is no
+    /// progress: the Orchestrator may restore only an edit not among them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub red_edit_restored: Vec<String>,
     /// Every resolved [`RED_TESTS_EDITED`] decision, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub red_edit_resolutions: Vec<RedEditResolution>,
@@ -989,7 +989,7 @@ impl State {
             review_orc_directions: 0,
             review_answer_by: None,
             unreasoned_red_tests_sha256: None,
-            red_edit_orc_directions: 0,
+            red_edit_restored: Vec::new(),
             red_edit_resolutions: Vec::new(),
             review_resolutions: Vec::new(),
             review_decision: None,
@@ -2679,7 +2679,7 @@ impl State {
         self.stage = if self.single_session { SESSION } else { GREEN }.into();
         self.is_revision = true;
         let question = format!(
-            "{prefix}{} The last attempt passed the tests but changed the failing tests written first, which are frozen, without saying why. Restore them and try again with a direction, or approve the change with its reason, as the review of a test change would?",
+            "{prefix}{} The last attempt passed the tests but changed the failing tests written first, which are frozen, without saying why. Restore them and try again with a direction, or approve the change with its reason for the review of a test change to judge?",
             self.green_failures_text()
         );
         self.pending = Some(PendingWait {
@@ -2701,16 +2701,24 @@ impl State {
         self
     }
 
-    /// Whether the Orchestrator can do anything with this red-edit decision: give its one
-    /// restore direction, or approve (`approvable`: the wait still offers it). If not, the card
-    /// goes straight to the person.
+    /// The last attempt made an edit already restored before: restoring it again is no
+    /// progress.
+    fn red_edit_repeats(&self) -> bool {
+        self.unreasoned_red_tests_sha256
+            .as_ref()
+            .is_some_and(|sha| self.red_edit_restored.contains(sha))
+    }
+
+    /// Whether the Orchestrator can do anything with this red-edit decision: restore an edit
+    /// not restored before, or approve (`approvable`: the wait still offers it). If not, the
+    /// card goes straight to the person.
     pub fn orchestrator_can_settle_red_edit(&self, approvable: bool) -> bool {
-        self.red_edit_orc_directions == 0 || approvable
+        !self.red_edit_repeats() || approvable
     }
 
     /// The Orchestrator's answer to a red-edit decision, checked against its authority (as a
-    /// stuck review's): a person-only cancel; a direction or a reason as its note; one restore
-    /// direction per run. `Err` says why, in words for its next turn.
+    /// stuck review's): a person-only cancel; a direction or a reason as its note; no restore of
+    /// an edit restored before. `Err` says why, in words for its next turn.
     pub fn orchestrator_may_decide_red_edit(
         &self,
         choice: &str,
@@ -2722,8 +2730,8 @@ impl State {
             CHOICE_RESTORE_RED_TESTS | CHOICE_APPROVE_RED_EDIT if note.is_none() => Err(
                 "Give your direction (restore) or the reason the change is right (approve) as the note.".into(),
             ),
-            CHOICE_RESTORE_RED_TESTS if self.red_edit_orc_directions > 0 => Err(
-                "You had this run restore the tests once already: approve the change (if it is right) or give it to the person with workflow.ask_person.".into(),
+            CHOICE_RESTORE_RED_TESTS if self.red_edit_repeats() => Err(
+                "The tests were restored from this same change before, and the attempts made it again: approve the change (if it is right) or give it to the person with workflow.ask_person.".into(),
             ),
             CHOICE_RESTORE_RED_TESTS | CHOICE_APPROVE_RED_EDIT => Ok(()),
             _ => Err("That is not one of the choices.".into()),
@@ -2732,8 +2740,8 @@ impl State {
 
     /// The answer to a [`RED_TESTS_EDITED`] decision. Restore: green (or the session) runs
     /// again with a fresh budget, the tests put back by Tamma first, told the direction.
-    /// Approve: the edited tests are held from now on, with the reason, as an approving red
-    /// review records them, and the run goes on from the stage that refused the edit. A
+    /// Approve: the edit goes to the review of a test change with the reason, as an edit that
+    /// came with one does; accepted, the run is held to it, rejected, green goes again. A
     /// reason-less approval, a typo or an empty answer asks again.
     fn apply_red_edit_decision(mut self, choice: &str, answer: Option<&str>) -> State {
         let by = self
@@ -2751,15 +2759,14 @@ impl State {
         };
         match choice {
             CHOICE_RESTORE_RED_TESTS => {
-                if by == BY_ORCHESTRATOR {
-                    self.red_edit_orc_directions += 1;
+                if let Some(sha) = self.unreasoned_red_tests_sha256.take() {
+                    self.red_edit_restored.push(sha);
                 }
                 self.red_edit_resolutions.push(RedEditResolution {
                     decision: CHOICE_RESTORE_RED_TESTS.into(),
                     by: by.clone(),
                     note: text.clone(),
                 });
-                self.unreasoned_red_tests_sha256 = None;
                 let mut n = format!("The {who} decided that the failing tests written first stay as red wrote them: Tamma restores them before this attempt. Make them pass by changing the code; do not edit them.");
                 if let Some(d) = &text {
                     n.push_str(&format!(" Direction from the {who}: {d}"));
@@ -2787,18 +2794,13 @@ impl State {
                     by,
                     note: Some(reason.clone()),
                 });
-                self.approved_red_changes
-                    .push(super::store::ApprovedRedChange {
-                        sha256: sha.clone(),
-                        reason: format!("Approved by the {who}: {reason}"),
-                    });
-                self.red_tests_sha256 = Some(sha);
-                self.red_tests_changed = true;
+                self.proposed_red_tests_sha256 = Some(sha);
+                self.proposed_red_change_reason = Some(format!("{reason} (approved by the {who})"));
+                // A rejected review sends green back on a fresh budget, never to debugging.
                 self.attempts.insert(GREEN.into(), 0);
                 self.failures.remove(GREEN);
-                // On as after an approving red review: to the refactor, or to verify again when
-                // the refactor is done (verify refused the edit).
-                self.after_green()
+                self.is_revision = false;
+                self.go(RED_REVIEW)
             }
             CHOICE_ABORT => self.terminal(HALT, "stopped", "Stopped by the person."),
             other => {
@@ -3201,6 +3203,7 @@ mod tests {
 
     const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const SHA2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const SHA3: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
     fn checks(stage: &str) -> Vec<CodingCheck> {
         required_checks(stage)
@@ -5969,7 +5972,7 @@ mod tests {
             "red's tests still hold"
         );
         assert_eq!(r.unreasoned_red_tests_sha256, None);
-        assert_eq!(r.red_edit_orc_directions, 1);
+        assert_eq!(r.red_edit_restored, [SHA2]);
         assert_eq!(rerun(&r), (Some("red_tests_restored"), None, 0));
         let notes = r.last_notes.clone().unwrap();
         assert!(
@@ -5984,9 +5987,9 @@ mod tests {
                 note: Some(d.into())
             }]
         );
-        // The person may restore without words; the run counts no Orchestrator direction.
+        // The person may restore without words.
         let p = decide(&s, BY_PERSON, CHOICE_RESTORE_RED_TESTS, Some("  "));
-        assert_eq!(p.red_edit_orc_directions, 0);
+        assert_eq!(p.red_edit_restored, [SHA2]);
         let notes = p.last_notes.clone().unwrap();
         assert!(
             notes.contains("The person decided") && !notes.contains("Direction"),
@@ -5996,23 +5999,43 @@ mod tests {
         assert_eq!(r.review_answer_by, None);
     }
 
+    /// Approving does not stand in for the review of a test change: the edit goes to that
+    /// review with the decider's reason, as an edit that came with a reason does, and the
+    /// reviewer judges it. Accepted, the run is held to it; rejected, green goes again.
     #[test]
-    fn approving_holds_the_edited_tests_as_an_approving_red_review_does() {
+    fn approving_sends_the_edit_to_the_review_of_a_test_change() {
         let s = edited_three_times();
         let why = "AC-2 asks only for a non-empty greeting.";
         let a = decide(&s, BY_ORCHESTRATOR, CHOICE_APPROVE_RED_EDIT, Some(why));
         assert!(a.pending.is_none());
-        assert_eq!(a.stage, REFACTOR);
-        assert_eq!(a.red_tests_sha256.as_deref(), Some(SHA2));
-        assert!(a.red_tests_changed);
-        assert_eq!(a.approved_red_changes.len(), 1);
-        assert_eq!(a.approved_red_changes[0].sha256, SHA2);
-        assert!(a.approved_red_changes[0].reason.contains(why));
-        assert!(a.approved_red_changes[0].reason.contains("Orchestrator"));
-        assert_eq!(a.attempts[GREEN], 0);
+        assert_eq!(a.stage, RED_REVIEW);
+        assert_eq!(a.proposed_red_tests_sha256.as_deref(), Some(SHA2));
+        let reason = a.proposed_red_change_reason.clone().unwrap();
+        assert!(
+            reason.contains(why) && reason.contains("Orchestrator"),
+            "{reason}"
+        );
+        assert!(a.brief().contains(why));
+        assert_eq!(
+            a.red_tests_sha256.as_deref(),
+            Some(SHA),
+            "held to red's tests until the review accepts the edit"
+        );
+        assert!(a.approved_red_changes.is_empty());
         assert_eq!(a.red_edit_resolutions[0].decision, CHOICE_APPROVE_RED_EDIT);
-        // The run is held to the approved tests from now on.
-        let r = a.advance(
+        let review = |approved: bool| StepReceipt {
+            review_approved: Some(approved),
+            ..ok(RED_REVIEW, CodingReceipt::default())
+        };
+        // Accepted: the run is held to the edited tests from now on.
+        let accepted = a.advance(Some(&review(true)), 0);
+        assert_eq!(accepted.stage, REFACTOR);
+        assert_eq!(accepted.red_tests_sha256.as_deref(), Some(SHA2));
+        assert!(accepted.red_tests_changed);
+        assert_eq!(accepted.approved_red_changes.len(), 1);
+        assert_eq!(accepted.approved_red_changes[0].sha256, SHA2);
+        assert!(accepted.approved_red_changes[0].reason.contains(why));
+        let r = accepted.advance(
             Some(&StepReceipt {
                 tests_passed: Some(true),
                 ..ok(
@@ -6026,6 +6049,16 @@ mod tests {
             0,
         );
         assert_eq!(r.stage, VERIFY);
+        // Rejected: back to green the usual way, on a fresh budget, never to debugging.
+        let rejected = a.advance(Some(&review(false)), 0);
+        assert!(rejected.pending.is_none());
+        assert_eq!(rejected.stage, GREEN);
+        assert_eq!(
+            rerun(&rejected),
+            (Some("needs_revision"), Some(RED_REVIEW), 1)
+        );
+        assert_eq!(rejected.red_tests_sha256.as_deref(), Some(SHA));
+        assert!(rejected.approved_red_changes.is_empty());
     }
 
     #[test]
@@ -6088,33 +6121,50 @@ mod tests {
             .is_ok());
         assert!(s.orchestrator_can_settle_red_edit(true));
         assert!(s.orchestrator_can_settle_red_edit(false));
-        // After its one restore direction it may still approve, or give it to the person.
-        let mut again = decide(&s, BY_ORCHESTRATOR, CHOICE_RESTORE_RED_TESTS, Some("d"));
-        for _ in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
-            again = again.advance(Some(&green(true, SHA2)), 0);
-        }
-        assert_eq!(
-            again.pending.as_ref().unwrap().reason_code,
-            RED_TESTS_EDITED
+        // It may restore again while the attempts make a new edit each time ...
+        let restore_then = |by: &str, sha: &str| {
+            let mut again = decide(&s, by, CHOICE_RESTORE_RED_TESTS, Some("d"));
+            for _ in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
+                again = again.advance(Some(&green(true, sha)), 0);
+            }
+            assert_eq!(
+                again.pending.as_ref().unwrap().reason_code,
+                RED_TESTS_EDITED
+            );
+            again
+        };
+        let new_edit = restore_then(BY_ORCHESTRATOR, SHA3);
+        assert!(new_edit
+            .orchestrator_may_decide_red_edit(CHOICE_RESTORE_RED_TESTS, Some("d"))
+            .is_ok());
+        assert!(new_edit.orchestrator_can_settle_red_edit(false));
+        let third = decide(
+            &new_edit,
+            BY_ORCHESTRATOR,
+            CHOICE_RESTORE_RED_TESTS,
+            Some("d"),
         );
-        let refused = again
+        assert_eq!(third.red_edit_restored, [SHA2, SHA3]);
+        // ... but the same edit made again is no progress: approve it, or the person decides.
+        let same = restore_then(BY_ORCHESTRATOR, SHA2);
+        let refused = same
             .orchestrator_may_decide_red_edit(CHOICE_RESTORE_RED_TESTS, Some("d"))
             .unwrap_err();
         assert!(refused.contains("workflow.ask_person"), "{refused}");
-        assert!(again
+        assert!(same
             .orchestrator_may_decide_red_edit(CHOICE_APPROVE_RED_EDIT, Some("r"))
             .is_ok());
-        assert!(again.orchestrator_can_settle_red_edit(true));
-        assert!(!again.orchestrator_can_settle_red_edit(false));
-        // A person's restore does not spend it.
-        let by_person = decide(&s, BY_PERSON, CHOICE_RESTORE_RED_TESTS, None);
-        assert!(by_person
+        assert!(same.orchestrator_can_settle_red_edit(true));
+        assert!(!same.orchestrator_can_settle_red_edit(false));
+        // Whoever restored it: the person's restore of that edit counts too.
+        let after_person = restore_then(BY_PERSON, SHA2);
+        assert!(after_person
             .orchestrator_may_decide_red_edit(CHOICE_RESTORE_RED_TESTS, Some("d"))
-            .is_ok());
+            .is_err());
     }
 
     #[test]
-    fn an_edit_verify_refused_with_passing_tests_is_decided_and_approved_into_verify() {
+    fn an_edit_verify_refused_with_passing_tests_is_decided_and_reviewed_back_into_verify() {
         let verify_edit = |passed: Option<bool>| StepReceipt {
             tests_passed: passed,
             ..ok(
@@ -6138,7 +6188,17 @@ mod tests {
         assert_eq!(s.failures[GREEN], ["verify:red_tests_edited"; 3]);
         assert_eq!(s.pending.as_ref().unwrap().reason_code, RED_TESTS_EDITED);
         assert_eq!(s.unreasoned_red_tests_sha256.as_deref(), Some(SHA2));
+        // Approved, it goes to the review of a test change, and accepted, back to verify (the
+        // refactor is done).
         let a = decide(&s, BY_PERSON, CHOICE_APPROVE_RED_EDIT, Some("fine"));
+        assert_eq!(a.stage, RED_REVIEW);
+        let a = a.advance(
+            Some(&StepReceipt {
+                review_approved: Some(true),
+                ..ok(RED_REVIEW, CodingReceipt::default())
+            }),
+            0,
+        );
         assert_eq!(
             (a.stage.as_str(), a.red_tests_sha256.as_deref()),
             (VERIFY, Some(SHA2))

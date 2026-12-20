@@ -598,6 +598,10 @@ pub struct Facts {
     /// with another hash, such as one verify refused, may only be restored).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub red_edit_approvable: Option<String>,
+    /// What the last green or session attempt's edit of the red tests changed, in words, for
+    /// the decision on it (see [`RedEditChanges`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_edit_changes: Option<RedEditChanges>,
     /// Every test-contract change approved by `red_review` on this run, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approved_red_changes: Vec<ApprovedRedChange>,
@@ -757,6 +761,15 @@ pub struct Facts {
 pub struct BaseVerifyJournal {
     pub worktree: String,
     pub entries: Vec<(String, Option<String>)>,
+}
+
+/// An edit of the red tests, in words: the files it changed and a few of the lines each
+/// removed and added, against the tests the run was held to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedEditChanges {
+    /// The edit's guarded-test hash.
+    pub sha256: String,
+    pub text: String,
 }
 
 /// The guarded test files at one red hash: each file's git blob (`None`: the file was missing).

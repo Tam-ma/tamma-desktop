@@ -2256,6 +2256,13 @@ fn a_session_that_edits_the_red_tests_is_decided_and_held_to_an_approved_edit() 
         .map(|o| o["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, ["restore_red_tests", "approve_red_edit", "abort"]);
+    // The decider sees what the session changed in the tests.
+    let question = run["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.contains("`tests/greet_test.rs`")
+            && question.contains("assert!(!greet().is_empty());"),
+        "{question}"
+    );
     assert!(
         !wf.devruns_list(json!({"open_only": false})).unwrap()["runs"]
             .as_array()
@@ -2264,8 +2271,18 @@ fn a_session_that_edits_the_red_tests_is_decided_and_held_to_an_approved_edit() 
             .any(|r| r["kind"] == "debug")
     );
 
-    // Approved: Tamma's verify fails once, and the session that follows puts red's original
-    // back without a reason; Tamma restores the approved tests before the next turn.
+    // Approved: the review of the test change accepts it. Tamma's verify then fails once, and
+    // the session that follows puts red's original back without a reason; Tamma restores the
+    // approved tests before the next turn.
+    agent.push(|turn| {
+        assert_eq!(turn.stage, coding::RED_REVIEW);
+        assert!(
+            turn.prompt.contains("AC-2 asks only for a non-empty greeting."),
+            "{}",
+            turn.prompt
+        );
+        Ok(json!({"status": "succeeded", "review_approved": true, "document": "Coverage kept.", "checks": ok_checks(coding::RED_REVIEW)}))
+    });
     runner.push_test_override(CommandOutcome {
         exit_code: Some(1),
         timed_out: false,
@@ -2299,7 +2316,7 @@ fn a_session_that_edits_the_red_tests_is_decided_and_held_to_an_approved_edit() 
         std::fs::read_to_string(repo.join("tests/greet_test.rs")).unwrap(),
         RED_TEST_EDITED
     );
-    assert_eq!(agent.turns().len(), 5);
+    assert_eq!(agent.turns().len(), 6);
     assert_eq!(
         h.events_of("RED.EDIT.RESOLVED")[0]["decision"],
         "approve_red_edit"

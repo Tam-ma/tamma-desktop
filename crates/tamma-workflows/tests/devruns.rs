@@ -12584,6 +12584,15 @@ fn a_critical_stuck_review_is_accepted_only_by_the_person() {
     assert!(resolved(&f, &id).is_empty());
     let r = get(&wf, &id);
     assert_eq!(r["waiting_for_you"], true, "{r}");
+    // The thread says the card is about the self-review, not that a bug has questions.
+    let notes = thread_notes(&f.h);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("The self-review keeps finding problems")),
+        "{notes:?}"
+    );
+    assert!(!notes.iter().any(|n| n.contains("about this bug")), "{notes:?}");
 
     // The person accepts it as a known issue: recorded as theirs.
     wf.devruns_respond(
@@ -13232,9 +13241,23 @@ fn the_orchestrator_may_approve_the_red_test_edit_as_the_red_review_would() {
     let _woken = recording_waker(&wf);
     let work = orchestrators_run(&f, &wf);
     let id = green_that_edits_red_tests_three_times(&f, &work, &wf);
-    let (message_id, _) = ask_for(&f, &id);
+    let (message_id, ask) = ask_for(&f, &id);
+    // The decider sees what changed in the tests: the file, and the lines removed and added.
+    let question = ask["question"].as_str().unwrap();
+    assert!(
+        question.contains("`tests/greet_test.rs`")
+            && question.contains("assert_eq!(greet(), \"hi\");")
+            && question.contains("assert!(!greet().is_empty());"),
+        "{question}"
+    );
 
     let reason = "AC-2 only asks for a non-empty greeting; red's exact \"hi\" over-specified it.";
+    // The approval goes to the review of a test change, which accepts it.
+    f.agent.on(
+        Kind::Coding,
+        coding::RED_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "The change keeps AC-2 covered.", "checks": ok_checks_coding(coding::RED_REVIEW)}),
+    );
     // The refactor puts red's original back (no reason): refused, and Tamma restores the
     // approved tests, not red's, before the refactor runs again.
     f.agent.on_with_files(
@@ -13264,9 +13287,18 @@ fn the_orchestrator_may_approve_the_red_test_edit_as_the_red_review_would() {
         3,
         "approval does not send green round again"
     );
+    // The approval does not stand in for the review: the reviewer judged the change, with
+    // its diff and the Orchestrator's reason.
+    let reviews: Vec<_> = calls
+        .iter()
+        .filter(|c| c.stage == coding::RED_REVIEW)
+        .collect();
+    assert_eq!(reviews.len(), 1, "the review of the test change ran");
     assert!(
-        !calls.iter().any(|c| c.stage == coding::RED_REVIEW),
-        "the Orchestrator's approval stands in for the red review"
+        reviews[0].prompt.contains(reason)
+            && reviews[0].prompt.contains("assert!(!greet().is_empty())"),
+        "{}",
+        reviews[0].prompt
     );
     let refactors: Vec<_> = calls
         .iter()
@@ -13333,6 +13365,18 @@ fn without_an_orchestrator_the_person_decides_the_red_test_edit() {
     let r = get(&wf, &id);
     assert_eq!(r["wait"]["reason_code"], "red_tests_edited", "{r}");
     assert_eq!(r["waiting_for_you"], true, "{r}");
+    // The thread says what the card is about, not that a bug has questions.
+    let notes = thread_notes(&f.h);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("edited the failing tests written first")),
+        "{notes:?}"
+    );
+    assert!(
+        !notes.iter().any(|n| n.contains("about this bug")),
+        "{notes:?}"
+    );
     assert!(!devruns(&wf).iter().any(|d| d["kind"] == "debug"));
     // A restore without words is a plain retry with the tests restored.
     f.agent.on_with_files(
@@ -13766,4 +13810,130 @@ fn an_edit_verify_made_may_only_be_restored() {
         .map(|o| o["id"].as_str().unwrap())
         .collect();
     assert_eq!(options, ["restore_red_tests", "abort"], "{r}");
+}
+
+/// The Orchestrator approved an edit of the red tests and the review of the test change
+/// rejects it: green goes again the usual way, with red's tests put back, never to debugging.
+#[test]
+fn a_rejected_review_of_an_approved_edit_sends_green_back_with_red_s_tests() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = green_that_edits_red_tests_three_times(&f, &work, &wf);
+    let (message_id, _) = ask_for(&f, &id);
+    f.agent.on(
+        Kind::Coding,
+        coding::RED_REVIEW,
+        json!({"status": "succeeded", "review_approved": false, "document": "AC-2 asks for \"hi\": the loosened assertion drops it.", "checks": ok_checks_coding(coding::RED_REVIEW)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    f.runner.push(0, PASS32);
+    script_coding_rest(&f.agent, 0);
+    orc_says(
+        &f,
+        "The edit looks fine.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "approve_red_edit", "note": "fine"}),
+        )],
+    );
+    orc_says(&f, "Approved.", vec![]);
+    let out = wf.orc_wake("proj", &message_id).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert!(!devruns(&wf).iter().any(|d| d["kind"] == "debug"), "{r}");
+    let calls = f.agent.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.stage == coding::RED_REVIEW)
+            .count(),
+        1
+    );
+    let greens: Vec<_> = calls.iter().filter(|c| c.stage == coding::GREEN).collect();
+    assert_eq!(
+        greens.len(),
+        4,
+        "three refused attempts and one after the review"
+    );
+    assert!(
+        greens[3].prompt.contains(coding::RED_TESTS_RESTORED),
+        "{}",
+        greens[3].prompt
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/greet_test.rs")).unwrap(),
+        RED_TEST,
+        "red's tests hold"
+    );
+}
+
+/// Three green attempts that pass but make `edit` to red's tests: the run waits again.
+fn three_more_passing_edits(f: &Fx, edit: &str) {
+    for _ in 0..3 {
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+            &[
+                ("tests/greet_test.rs", edit),
+                (
+                    "src/greet.rs",
+                    "pub fn greet() -> &'static str { \"hi\" }\n",
+                ),
+            ],
+        );
+        f.runner.push(0, PASS32);
+    }
+}
+
+/// The Orchestrator may restore the red tests again while the attempts make a new edit each
+/// time; the same edit made again is no progress, so it may not restore that one: it approves,
+/// or the person decides.
+#[test]
+fn the_orchestrator_restores_again_only_an_edit_not_restored_before() {
+    let f = fx();
+    let wf = f.open();
+    let id = green_that_edits_red_tests_three_times(&f, "wf-none", &wf);
+    let restore = |wf: &Workflows, note: &str| {
+        let r = get(wf, &id);
+        assert_eq!(r["wait"]["reason_code"], "red_tests_edited", "{r}");
+        wf.devruns_answer_as_orchestrator_for_tests(json!({
+            "run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "restore_red_tests", "note": note
+        }))
+    };
+    const OTHER_EDIT: &str = "#[test]\nfn greets() { assert!(greet().len() > 1); }\n#[test]\nfn greets_twice() { assert_eq!(greet(), greet()); }\n";
+    // The first edit is restored; the attempts then make another edit, new, so the
+    // Orchestrator may restore that one too.
+    three_more_passing_edits(&f, OTHER_EDIT);
+    restore(&wf, "Keep greets() exact.").unwrap();
+    wf.devrun_drive(&id).unwrap();
+    three_more_passing_edits(&f, OTHER_EDIT);
+    restore(&wf, "Still exact: return \"hi\".").unwrap();
+    wf.devrun_drive(&id).unwrap();
+    // The attempts made that same edit again: no progress, so no restore by the Orchestrator,
+    // and the run still waits for a decision.
+    let r = get(&wf, &id);
+    let e = restore(&wf, "Exact, again.").unwrap_err();
+    assert!(e.message.contains("workflow.ask_person"), "{}", e.message);
+    assert_eq!(get(&wf, &id)["wait"]["wait_id"], r["wait"]["wait_id"]);
+    // Approving stays the Orchestrator's to give, and the person may still restore.
+    let options = wait_options(&r);
+    assert!(
+        options.iter().any(|o| o == "approve_red_edit"),
+        "{options:?}"
+    );
+    respond(&wf, &id, "restore_red_tests");
+    assert_eq!(get(&wf, &id)["wait"], Value::Null);
 }
