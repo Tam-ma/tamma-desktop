@@ -40,6 +40,12 @@ pub mod codes {
     pub const NOT_READY: &str = "FORGE.NOT_READY";
     pub const STALE_ANCHOR: &str = "FORGE.STALE_ANCHOR";
     pub const NOT_MERGEABLE: &str = "FORGE.NOT_MERGEABLE";
+    /// A pull request this connector did not open (its description is not Tamma's to edit).
+    pub const NOT_OWN_PR: &str = "FORGE.NOT_OWN_PR";
+    /// A pull request that changed between the read and the write.
+    pub const PR_CHANGED: &str = "FORGE.PR_CHANGED";
+    /// A label the repository does not have.
+    pub const LABEL_MISSING: &str = "FORGE.LABEL_MISSING";
     pub const STACK_CYCLE: &str = "STACK.CYCLE";
     pub const STACK_STALE: &str = "STACK.STALE_GENERATION";
     pub const STACK_DRIFT: &str = "STACK.DRIFT";

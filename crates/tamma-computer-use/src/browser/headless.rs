@@ -384,8 +384,10 @@ struct RequestMethodTracker {
     /// Active isolated-world `executionContextId` for [`DECLARED_ICONS_WORLD_NAME`] per `frameId`.
     icon_worlds_by_frame: HashMap<String, i64>,
     /// Chrome's own favicon requests (browser-initiated `GET`, resource type `Other`) for the
-    /// current document that have started but not finished, by request id, with their URL.
-    favicon_fetches_in_flight: HashMap<String, String>,
+    /// current document that have started but not finished, by request id, with their URL and
+    /// when the backend first saw them start (when it drained `Network.requestWillBeSent`, which
+    /// can be a little after Chrome sent them).
+    favicon_fetches_in_flight: HashMap<String, (String, Instant)>,
     /// True once one of Chrome's favicon requests for the current document has finished, with
     /// any status. See [`HeadlessChromiumBackend::wait_for_document_favicon`].
     favicon_fetch_finished: bool,
@@ -476,14 +478,19 @@ impl RequestMethodTracker {
             // keep the URL Chrome first asked for, which is the one it will not ask for again.
             self.favicon_fetches_in_flight
                 .entry(request_id.to_owned())
-                .or_insert_with(|| strip_fragment(url.unwrap_or_default()).to_owned());
+                .or_insert_with(|| {
+                    (
+                        strip_fragment(url.unwrap_or_default()).to_owned(),
+                        Instant::now(),
+                    )
+                });
         }
     }
 
     /// Notes that a request finished or failed. A cancelled favicon request has no result, so
     /// Chrome will request that icon again: it neither ends the wait nor counts as fetched.
     fn note_request_done(&mut self, request_id: &str, canceled: bool) {
-        if let Some(url) = self.favicon_fetches_in_flight.remove(request_id) {
+        if let Some((url, _)) = self.favicon_fetches_in_flight.remove(request_id) {
             if canceled {
                 return;
             }
@@ -493,6 +500,15 @@ impl RequestMethodTracker {
             }
             self.fetched_icon_urls.insert(url);
         }
+    }
+
+    /// Whether one of Chrome's favicon requests for the current document is in flight and the
+    /// backend saw it start less than `max_age` ago. One that has taken longer is not waited for
+    /// again, so a single hung icon is waited for once.
+    fn favicon_fetch_pending(&self, now: Instant, max_age: Duration) -> bool {
+        self.favicon_fetches_in_flight
+            .values()
+            .any(|(_, started)| now.saturating_duration_since(*started) < max_age)
     }
 
     #[cfg(test)]
@@ -1105,6 +1121,7 @@ struct HeadlessTab {
     /// True when `Page.addScriptToEvaluateOnNewDocument` installed [`DECLARED_ICONS_OBSERVER_JS`]
     /// in [`DECLARED_ICONS_WORLD_NAME`] (always true in production `open_tab`).
     observer_installed: bool,
+    favicon_wait: FaviconWaitLimits,
 }
 
 impl HeadlessTab {
@@ -1271,11 +1288,31 @@ struct HeadlessState {
     tabs: HashMap<String, HeadlessTab>,
 }
 
+/// How long the backend waits for Chrome's favicon requests. Production always uses
+/// [`FaviconWaitLimits::DEFAULT`].
+#[derive(Debug, Clone, Copy)]
+struct FaviconWaitLimits {
+    /// The longest a new document's first favicon request is waited for, and the longest one
+    /// favicon request is waited for, counted from when the backend saw it start.
+    per_request: Duration,
+    /// The longest a settle waits past its own cap for favicon requests, however many the page
+    /// starts.
+    past_settle_cap: Duration,
+}
+
+impl FaviconWaitLimits {
+    const DEFAULT: Self = Self {
+        per_request: FAVICON_FETCH_MAX_WAIT,
+        past_settle_cap: FAVICON_FETCH_MAX_WAIT,
+    };
+}
+
 /// Headless Chromium backend implementing [`BrowserBackend`].
 #[derive(Debug, Clone)]
 pub struct HeadlessChromiumBackend {
     binary: Option<PathBuf>,
     state: Arc<Mutex<HeadlessState>>,
+    favicon_wait: FaviconWaitLimits,
 }
 
 impl HeadlessChromiumBackend {
@@ -1289,7 +1326,27 @@ impl HeadlessChromiumBackend {
         HeadlessChromiumBackend {
             binary,
             state: Arc::new(Mutex::new(HeadlessState::default())),
+            favicon_wait: FaviconWaitLimits::DEFAULT,
         }
+    }
+
+    /// Replaces the favicon waits of tabs opened from now on (both 5 s in production), so a
+    /// test can put the times at which it passes and fails far apart.
+    /// - `per_request`: how long one of Chrome's favicon requests is waited for, from when the
+    ///   backend saw it start, and how long a new document's first one is waited for.
+    /// - `past_settle_cap`: how long a settle waits in all, past its own cap, for them.
+    #[cfg(feature = "test-fixtures")]
+    #[must_use]
+    pub fn with_favicon_wait_limits(
+        mut self,
+        per_request: Duration,
+        past_settle_cap: Duration,
+    ) -> Self {
+        self.favicon_wait = FaviconWaitLimits {
+            per_request,
+            past_settle_cap,
+        };
+        self
     }
 
     /// The resolved Chromium/Chrome executable path, if present on this host.
@@ -1357,11 +1414,22 @@ impl HeadlessChromiumBackend {
     }
 
     /// Bounded settle wait after navigation or user interaction:
-    /// 1. waits for in-flight HTTP/fetch requests to go quiet (bounded);
+    /// 1. waits for in-flight HTTP/fetch requests to go quiet (bounded by `max_wait`), and past
+    ///    that bound for Chrome's own favicon requests that are in flight, each until
+    ///    [`FAVICON_FETCH_MAX_WAIT`] after the backend saw it start, and in all until `max_wait`
+    ///    plus [`FAVICON_FETCH_MAX_WAIT`] (both from the tab's [`FaviconWaitLimits`]);
     /// 2. waits for `document.readyState === 'complete'`, `document.fonts.ready`,
     ///    non-infinite CSS animations/transitions, and two animation frames.
+    ///
+    /// A page can change its icons at any time after `load`, and Chrome then requests the new
+    /// icon. Its 404 is a finding only once it is in the console, so a favicon request Chrome
+    /// has already sent is waited for even past `max_wait`. One that Chrome has not sent yet
+    /// when the settle ends is not: nothing says it is coming. The total bound stops a page
+    /// that keeps pointing its icon at new URLs that never answer from holding the settle.
     fn wait_for_settle(t: &mut HeadlessTab, max_wait: Duration) {
         let deadline = Instant::now() + max_wait;
+        let limits = t.favicon_wait;
+        let hard_deadline = deadline + limits.past_settle_cap;
         let mut quiet_since: Option<Instant> = None;
         loop {
             t.drain_cdp();
@@ -1373,7 +1441,14 @@ impl HeadlessChromiumBackend {
             } else {
                 quiet_since = None;
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= hard_deadline
+                || (now >= deadline
+                    && !t
+                        .process
+                        .request_methods
+                        .favicon_fetch_pending(now, limits.per_request))
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -1535,10 +1610,11 @@ const FAVICON_FETCH_MAX_WAIT: Duration = Duration::from_secs(5);
 /// The longest a click waits for a navigation it started to commit after its first settle. A
 /// page whose subresource hangs never stops loading, so this must stay short.
 ///
-/// The cost: a click whose navigation takes longer to commit than the first settle (at most
-/// 1.5 s) plus this wait, about 4.5 s in all, returns without the new document's `load` and
-/// favicon wait. That document's icon 404 is logged only later, and the next call sees the
-/// committed page.
+/// The cost: a click whose navigation takes longer to commit than the first settle plus this
+/// wait returns without the new document's `load` and favicon wait. The first settle takes at
+/// most 1.5 s, or up to 6.5 s while one of Chrome's favicon requests is in flight, so that is
+/// a commit later than about 4.5 s, or up to 9.5 s. That document's icon 404 is logged only
+/// later, and the next call sees the committed page.
 const LATE_COMMIT_MAX_WAIT: Duration = Duration::from_secs(3);
 
 /// Icon URLs remembered per tab before the set starts over.
@@ -1576,12 +1652,15 @@ const SETTLE_JS: &str = r##"(async () => {
 })()"##;
 
 const SNAPSHOT_JS: &str = r##"(() => {
+  for (const prev of document.querySelectorAll('[data-tamma-node]')) {
+    prev.removeAttribute('data-tamma-node');
+  }
   const sel = 'button, a[href], input:not([type="hidden"]), select, textarea, [role="button"], [role="link"], [role="textbox"], [role="combobox"], [role="checkbox"], [role="radio"]';
   const nodes = [];
   let idx = 0;
   for (const el of Array.from(document.querySelectorAll(sel)).slice(0, 200)) {
     const st = window.getComputedStyle(el);
-    if (st.display === 'none') continue;
+    if (st.display === 'none' || st.visibility === 'hidden' || el.getClientRects().length === 0) continue;
     idx += 1;
     const nodeId = 'n' + idx;
     el.setAttribute('data-tamma-node', nodeId);
@@ -1602,14 +1681,22 @@ const SNAPSHOT_JS: &str = r##"(() => {
       const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
       if (lbl) labelText = (lbl.innerText || lbl.textContent || '').trim();
     }
+    if (!labelText) {
+      const wrap = el.closest('label');
+      if (wrap) {
+        const clone = wrap.cloneNode(true);
+        clone.querySelectorAll('select, input, textarea, button').forEach((c) => c.remove());
+        labelText = (clone.innerText || clone.textContent || '').trim();
+      }
+    }
     const name = (
       el.getAttribute('aria-label') ||
       labelText ||
-      el.innerText ||
-      el.textContent ||
+      (tag === 'select' ? '' : (el.innerText || el.textContent)) ||
       el.getAttribute('placeholder') ||
       el.getAttribute('title') ||
       el.getAttribute('name') ||
+      el.id ||
       ''
     ).trim().slice(0, 160);
     const value = (tag === 'input' || tag === 'textarea' || tag === 'select')
@@ -1750,6 +1837,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
                 network: Vec::new(),
                 in_flight: HashSet::new(),
                 observer_installed: true,
+                favicon_wait: self.favicon_wait,
             },
         );
         Ok(tab_id)
@@ -1837,7 +1925,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
                 if t.observer_installed && !t.process.request_methods.has_snapshotted_loader(lid) {
                     t.snapshot_declared_icons_now();
                 }
-                Self::wait_for_document_favicon(t, FAVICON_FETCH_MAX_WAIT);
+                Self::wait_for_document_favicon(t, t.favicon_wait.per_request);
             }
             Self::wait_for_settle(t, Duration::from_millis(1500));
             let current_url = Self::eval_in_tab(t, "window.location.href", false)?
@@ -1909,7 +1997,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
             // A click that loaded a new document gets the same wait as `navigate` for that
             // document's `load` and favicon request, then settles again.
             if t.process.request_methods.document_commits != commits_before {
-                Self::wait_for_document_favicon(t, FAVICON_FETCH_MAX_WAIT);
+                Self::wait_for_document_favicon(t, t.favicon_wait.per_request);
                 Self::wait_for_settle(t, Duration::from_millis(1500));
             }
             if let Ok(href_val) = Self::eval_in_tab(t, "window.location.href", false) {
@@ -2551,6 +2639,43 @@ mod tests {
     }
 
     #[test]
+    fn a_favicon_request_is_pending_only_while_in_flight_and_younger_than_the_cap() {
+        let mut tracker = RequestMethodTracker {
+            current_loader_id: Some("doc".to_owned()),
+            ..RequestMethodTracker::default()
+        };
+        let now = Instant::now();
+        let cap = FAVICON_FETCH_MAX_WAIT;
+        assert!(!tracker.favicon_fetch_pending(now, cap), "nothing was sent");
+        tracker.note_request_started(
+            "icon",
+            Some("GET"),
+            Some("https://fixture.invalid/icon.png"),
+            Some("Other"),
+            Some("other"),
+            Some("doc"),
+        );
+        assert!(tracker.favicon_fetch_pending(Instant::now(), cap));
+        // A request that has been in flight for the whole cap is not waited for again.
+        assert!(!tracker.favicon_fetch_pending(Instant::now() + cap, cap));
+        tracker.note_request_done("icon", false);
+        assert!(
+            !tracker.favicon_fetch_pending(Instant::now(), cap),
+            "it finished"
+        );
+        // A page's own request is not one of Chrome's favicon requests.
+        tracker.note_request_started(
+            "app",
+            Some("GET"),
+            Some("https://fixture.invalid/data.json"),
+            Some("Fetch"),
+            Some("script"),
+            Some("doc"),
+        );
+        assert!(!tracker.favicon_fetch_pending(Instant::now(), cap));
+    }
+
+    #[test]
     fn a_document_with_both_a_data_icon_and_an_http_icon_still_expects_a_request() {
         let mut tracker = RequestMethodTracker {
             current_loader_id: Some("doc".to_owned()),
@@ -2716,6 +2841,7 @@ mod tests {
             network: Vec::new(),
             in_flight: HashSet::new(),
             observer_installed: false,
+            favicon_wait: FaviconWaitLimits::DEFAULT,
         };
         tab.ingest(vec![CdpEvent {
             session_id: Some("session".to_owned()),
@@ -2820,6 +2946,24 @@ mod tests {
             "ERROR:browser_main_loop.cc: segmentation fault"
         ));
         assert!(!is_sandbox_launch_failure("timed out waiting for DevTools"));
+    }
+
+    #[test]
+    fn snapshot_js_clears_stale_node_ids_before_retagging_visible_elements() {
+        let clear_pos = SNAPSHOT_JS
+            .find("removeAttribute('data-tamma-node')")
+            .expect("SNAPSHOT_JS must clear stale data-tamma-node ids");
+        let assign_pos = SNAPSHOT_JS
+            .find("setAttribute('data-tamma-node'")
+            .expect("SNAPSHOT_JS must assign fresh data-tamma-node ids");
+        assert!(
+            clear_pos < assign_pos,
+            "stale data-tamma-node attributes must be cleared before assigning new ids so hidden elements never collide with visible ones"
+        );
+        assert!(
+            SNAPSHOT_JS.contains("document.querySelectorAll('[data-tamma-node]')"),
+            "clearing pass must cover all previously tagged nodes, including hidden ones"
+        );
     }
 }
 

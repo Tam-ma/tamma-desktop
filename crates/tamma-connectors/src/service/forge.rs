@@ -12,7 +12,7 @@ use crate::error::{codes, ConnectorError, Result};
 use crate::events::ev;
 use crate::forge::{
     adapter, latest_attempts, readiness, CheckRun, ForgeConnector, InlineComment, MergeStrategy,
-    NewPr, PullRequest, Reply, ReviewEvent, ReviewSubmission,
+    NewPr, PrUpdate, PullRequest, Reply, ReviewEvent, ReviewSubmission,
 };
 use crate::ids::validate_repo;
 
@@ -104,6 +104,7 @@ pub(crate) fn load_pr(
                     mergeable: r.get(9)?,
                     url: r.get(10)?,
                     updated_at: r.get(11)?,
+                    author: None,
                 },
                 r.get(12)?,
             ))
@@ -139,6 +140,7 @@ fn load_prs_for_head(
             mergeable: r.get(9)?,
             url: r.get(10)?,
             updated_at: r.get(11)?,
+            author: None,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -313,6 +315,99 @@ struct RespondParams {
     command_id: Option<String>,
     #[serde(default)]
     confirmed: bool,
+}
+
+/// One line of a description to replace.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LineReplace {
+    from: String,
+    to: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PrEditParams {
+    #[serde(flatten)]
+    sel: Sel,
+    repo: String,
+    number: u64,
+    replace: LineReplace,
+    #[serde(default)]
+    command_id: Option<String>,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct PrLabelsParams {
+    #[serde(flatten)]
+    sel: Sel,
+    repo: String,
+    number: u64,
+    #[serde(default)]
+    add: Vec<String>,
+    #[serde(default)]
+    remove: Vec<String>,
+    #[serde(default)]
+    command_id: Option<String>,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+/// Longest description line `forge.pr.edit` replaces, and longest label name.
+const MAX_EDIT_LINE: usize = 1000;
+const MAX_LABEL: usize = 100;
+const MAX_LABELS: usize = 20;
+
+fn validate_line(field: &str, line: &str) -> Result<()> {
+    if line.contains(['\n', '\r']) || line.len() > MAX_EDIT_LINE {
+        return Err(ConnectorError::invalid(format!(
+            "`{field}` must be one line of at most {MAX_EDIT_LINE} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// `body` with the one line equal to `from` (its line ending, `\r` included, apart and kept)
+/// replaced by `to`. `None` when no line equals it; an error when more than one does.
+fn replace_whole_line(body: &str, from: &str, to: &str) -> Result<Option<String>> {
+    let mut out = String::with_capacity(body.len() + to.len());
+    let mut hits = 0;
+    for seg in body.split_inclusive('\n') {
+        // Only the last segment can end without `\n`, and then perhaps with a lone `\r`.
+        let eol = ["\r\n", "\n", "\r"]
+            .into_iter()
+            .find(|e| seg.ends_with(e))
+            .unwrap_or("");
+        let content = &seg[..seg.len() - eol.len()];
+        if content == from {
+            hits += 1;
+            out.push_str(to);
+            out.push_str(eol);
+        } else {
+            out.push_str(seg);
+        }
+    }
+    match hits {
+        0 => Ok(None),
+        1 => Ok(Some(out)),
+        _ => Err(ConnectorError::invalid(
+            "the line is in the description more than once; nothing was changed",
+        )),
+    }
+}
+
+fn validate_labels(field: &str, labels: &[String]) -> Result<()> {
+    if labels.len() > MAX_LABELS
+        || labels
+            .iter()
+            .any(|l| l.trim().is_empty() || l.len() > MAX_LABEL || l.chars().any(char::is_control))
+    {
+        return Err(ConnectorError::invalid(format!(
+            "`{field}` takes at most {MAX_LABELS} label names of 1-{MAX_LABEL} printable bytes"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -766,6 +861,247 @@ impl Connectors {
                     .tag("repo", &repo)
                     .emit(tx)
                 });
+                Ok((response, commit))
+            },
+        )
+    }
+
+    /// Whether this computer's connector opened pull request `number` of `repo` with
+    /// `account_id`: a `forge.pr.create` it recorded that created the pull request (see
+    /// [`Self::own_pr_branches`]).
+    pub fn pr_created_here(&self, account_id: &str, repo: &str, number: u64) -> Result<bool> {
+        Ok(self.own_pr_branches(account_id, repo, number)?.is_some())
+    }
+
+    /// The `(head, base)` branches pull request `number` of `repo` was opened with, when this
+    /// computer's connector opened it with `account_id`: a `forge.pr.create` receipt that
+    /// names the pull request and did not adopt it. A pull request found already open on the
+    /// branches (`reconciled`) may be someone else's, so it does not count, nor does a
+    /// create whose reply was lost and was later settled by finding the pull request.
+    fn own_pr_branches(
+        &self,
+        account_id: &str,
+        repo: &str,
+        number: u64,
+    ) -> Result<Option<(String, String)>> {
+        let prefix = format!("pr:{account_id}:{repo}:");
+        self.read(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT m.target, r.response FROM receipts r
+                 JOIN outbox_mutations m ON m.scope = r.scope AND m.command_id = r.command_id
+                 WHERE r.scope = 'forge.pr.create' AND m.account_id = ?1
+                   AND substr(m.target, 1, length(?2)) = ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![account_id, prefix], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows.into_iter().find_map(|(target, response)| {
+                let v = serde_json::from_str::<Value>(&response).ok()?;
+                if v["pr"]["number"].as_u64() != Some(number)
+                    || v["reconciled"].as_bool() != Some(false)
+                {
+                    return None;
+                }
+                // `pr:{account}:{repo}:{head}:{base}`; a branch name has no `:`.
+                let (head, base) = target.get(prefix.len()..)?.split_once(':')?;
+                Some((head.to_owned(), base.to_owned()))
+            }))
+        })
+    }
+
+    /// Replaces one line of the description of a pull request this connector opened. Not an
+    /// RPC method: only the workflow runtime calls it, after its own action gate allowed the
+    /// edit (`forge.pr.edit`, which covers the run's own pull request only).
+    ///
+    /// `replace.from` must equal one whole line of the description (a trailing `\r` is
+    /// ignored), exactly once. When no line equals it (already replaced, or changed by
+    /// someone else) nothing is written and `changed` is false. The description is read
+    /// again just before the write, and the write is refused when it moved meanwhile.
+    pub fn workflow_pr_edit(&self, raw: Value) -> Result<Value> {
+        self.pr_edit(raw, "workflow")
+    }
+
+    /// Takes labels off and puts existing labels on a pull request. Not an RPC method: only
+    /// the workflow runtime calls it, after its own action gate allowed it (`forge.pr.label`).
+    /// A label the repository does not have is refused (never created); labels compare
+    /// without case; labels someone else put on stay.
+    pub fn workflow_pr_labels(&self, raw: Value) -> Result<Value> {
+        self.pr_labels(raw, "workflow")
+    }
+
+    fn pr_edit(&self, raw: Value, principal: &str) -> Result<Value> {
+        let raw_params = raw.clone();
+        let p: PrEditParams = parse(raw)?;
+        validate_repo(&p.repo)?;
+        validate_line("replace.from", &p.replace.from)?;
+        validate_line("replace.to", &p.replace.to)?;
+        if p.replace.from.trim().is_empty() || p.replace.from == p.replace.to {
+            return Err(ConnectorError::invalid(
+                "`replace.from` must be a non-empty line that differs from `replace.to`",
+            ));
+        }
+        let account = self.resolve(&p.sel, "forge")?;
+        let forge = forge_of(&account)?;
+        account.require_writable("pull_requests")?;
+        let not_own = || {
+            ConnectorError::conflict(
+                codes::NOT_OWN_PR,
+                "Tamma did not open this pull request; its description is not Tamma's to edit",
+            )
+        };
+        let (head, base) = self
+            .own_pr_branches(&account.account_id, &p.repo, p.number)?
+            .ok_or_else(not_own)?;
+        let target = format!("pr:{}:{}:{}", account.account_id, p.repo, p.number);
+        let account_id = account.account_id.clone();
+        let (repo, number) = (p.repo.clone(), p.number);
+        self.mutate(
+            Mutation {
+                scope: "forge.pr.edit",
+                principal,
+                command_id: p.command_id.clone(),
+                params: &raw_params,
+                action_key: "forge.pr.edit",
+                confirmed: p.confirmed,
+                account: &account,
+                target,
+                metadata: Some(json!({"repo": repo, "number": number})),
+            },
+            || {
+                let read = || self.with_api(&account, None, |api| forge.get_pr(api, &repo, number));
+                let pr = read()?;
+                // The number alone is not enough: the live pull request must still be the
+                // one Tamma opened, on the same branches and by the bound account.
+                // The sign-in name as issues.rs reads it; a blank one matches no author.
+                let own = account.principal_login.trim();
+                let by_account = !own.is_empty()
+                    && pr
+                        .author
+                        .as_deref()
+                        .is_some_and(|a| a.trim().eq_ignore_ascii_case(own));
+                if !by_account || pr.head_ref != head || pr.base_ref != base {
+                    return Err(not_own());
+                }
+                let Some(body) = replace_whole_line(&pr.body, &p.replace.from, &p.replace.to)?
+                else {
+                    let response = json!({"pr": pr_json(&pr), "changed": false});
+                    let commit: Commit = Box::new(|_| Ok(()));
+                    return Ok((response, commit));
+                };
+                // Narrow the window between this read and the write: a description that
+                // moved since it was read is not overwritten.
+                let again = read()?;
+                if again.updated_at != pr.updated_at || again.body != pr.body {
+                    return Err(ConnectorError::conflict(
+                        codes::PR_CHANGED,
+                        "the pull request changed while it was being edited; nothing was written",
+                    ));
+                }
+                let update = PrUpdate {
+                    body: Some(body),
+                    ..PrUpdate::default()
+                };
+                let pr = self.with_api(&account, None, |api| {
+                    forge.update_pr(api, &repo, number, &update)
+                })?;
+                let response = json!({"pr": pr_json(&pr), "changed": true});
+                let commit: Commit = Box::new(move |tx| {
+                    upsert_pr(tx, &account_id, &repo, &pr, &tamma_core::now_rfc3339())?;
+                    Ok(())
+                });
+                Ok((response, commit))
+            },
+        )
+    }
+
+    fn pr_labels(&self, raw: Value, principal: &str) -> Result<Value> {
+        let raw_params = raw.clone();
+        let p: PrLabelsParams = parse(raw)?;
+        validate_repo(&p.repo)?;
+        validate_labels("add", &p.add)?;
+        validate_labels("remove", &p.remove)?;
+        if p.add.is_empty() && p.remove.is_empty() {
+            return Err(ConnectorError::invalid("pass `add` or `remove`"));
+        }
+        let account = self.resolve(&p.sel, "forge")?;
+        let forge = forge_of(&account)?;
+        account.require_writable("pull_requests")?;
+        let target = format!("pr:{}:{}:{}", account.account_id, p.repo, p.number);
+        let (repo, number) = (p.repo.clone(), p.number);
+        self.mutate(
+            Mutation {
+                scope: "forge.pr.labels",
+                principal,
+                command_id: p.command_id.clone(),
+                params: &raw_params,
+                action_key: "forge.pr.label",
+                confirmed: p.confirmed,
+                account: &account,
+                target,
+                metadata: Some(json!({"repo": repo, "number": number})),
+            },
+            || {
+                let api = |f: &dyn Fn(&crate::http::Api<'_>) -> Result<Vec<String>>| {
+                    self.with_api(&account, None, |a| f(a))
+                };
+                let had = api(&|a| forge.pr_labels(a, &repo, number))?;
+                let on =
+                    |labels: &[String], l: &str| labels.iter().any(|h| h.eq_ignore_ascii_case(l));
+                let to_add: Vec<String> = p.add.iter().filter(|l| !on(&had, l)).cloned().collect();
+                let to_remove: Vec<&String> = p.remove.iter().filter(|l| on(&had, l)).collect();
+                if to_add.is_empty() && to_remove.is_empty() {
+                    let response = json!({"labels": had, "changed": false});
+                    let commit: Commit = Box::new(|_| Ok(()));
+                    return Ok((response, commit));
+                }
+                // GitHub creates a missing label when it is put on: never here.
+                for l in &to_add {
+                    if !self.with_api(&account, None, |a| forge.repo_label_exists(a, &repo, l))? {
+                        return Err(ConnectorError::conflict(
+                            codes::LABEL_MISSING,
+                            "the repository has no such label; none was created",
+                        ));
+                    }
+                }
+                let mut labels = had;
+                // Once something was written, a refused step leaves the swap half done (both
+                // labels on): that is retried, and the next pass finishes it.
+                let mut wrote = false;
+                if !to_add.is_empty() {
+                    labels = api(&|a| forge.add_pr_labels(a, &repo, number, &to_add))?;
+                    if !to_add.iter().all(|l| on(&labels, l)) {
+                        return Err(ConnectorError::coded(
+                            tamma_core::ErrorCode::Internal,
+                            codes::UNCERTAIN,
+                            "the provider did not report the label as added",
+                        ));
+                    }
+                    wrote = true;
+                }
+                for l in to_remove {
+                    labels =
+                        match api(&|a| forge.remove_pr_label(a, &repo, number, l)) {
+                            Ok(labels) => labels,
+                            Err(_) if wrote => return Err(ConnectorError::coded(
+                                tamma_core::ErrorCode::Internal,
+                                codes::UNCERTAIN,
+                                "a label was changed but another could not be removed; try again",
+                            )),
+                            Err(e) => return Err(e),
+                        };
+                    if on(&labels, l) {
+                        return Err(ConnectorError::coded(
+                            tamma_core::ErrorCode::Internal,
+                            codes::UNCERTAIN,
+                            "the provider did not report the label as removed",
+                        ));
+                    }
+                    wrote = true;
+                }
+                let response = json!({"labels": labels, "changed": true});
+                let commit: Commit = Box::new(|_| Ok(()));
                 Ok((response, commit))
             },
         )

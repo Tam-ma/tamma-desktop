@@ -3080,6 +3080,15 @@ fn headless_sync_head_base_mutation_blocks_and_prior_base_does_not_false_positiv
 /// same-turn removal or `replaceState` supersedes it, even under Windows CI CPU contention.
 /// The spin is network-quiet, so pages that use it run their scenario through
 /// [`icon_scenario_script`].
+///
+/// It is still a timing assumption. On a Mac with a load average of 70 to 80, spin cases
+/// failed twice in three runs of the icon tests: once Chrome sent no `/favicon.ico` at all
+/// (`headless_base_reorder_and_replace_state_same_turn_icon_checks`, replaceState case), and
+/// once the request reached the server but no 404 was collected
+/// (`headless_roundtrip_replace_state_and_frozen_base_icon_checks`, case 12). A synchronous
+/// `XMLHttpRequest` that waits for the server to answer the icon is not a fix: it made
+/// `headless_base_target_and_detached_base_icon_checks` report the automatic probe's 404 as a
+/// declared icon's (2/2 runs, against 2/2 passes with the spin).
 const SAME_TURN_ICON_SPIN_JS: &str =
     "(() => { const t0 = performance.now(); while (performance.now() - t0 < 80) {} })()";
 
@@ -3103,11 +3112,16 @@ const SAME_TURN_ICON_SPIN_JS: &str =
 ///   returns at once when the path was already answered, so the page is not quiet in the turn
 ///   where the scenario changes its icons.
 ///
-/// Neither wait is unbounded: the backend's 1.5 s settle cap still bounds the whole chain. On a
-/// slow enough runner the `wait_for` fetch can return after that cap, so the check runs before
-/// the scenario has. A test that expects no findings would then pass without testing anything,
-/// so the script ends the scenario with a request for [`SCENARIO_DONE_PATH`], and such tests call
-/// [`assert_scenario_ran`].
+/// The backend holds collection for the rest. It waits (up to 5 s) for Chrome's first favicon
+/// request after `load` to finish, which is `wait_for` here, and its settle waits (up to 5 s
+/// past its 1.5 s cap) for any favicon request Chrome has already sent, so the scenario's icon
+/// 404 is collected even when it is answered after that cap. What stays bounded by the 1.5 s
+/// cap is the scenario's request being *sent*.
+///
+/// Neither wait is unbounded. On a slow enough runner the `wait_for` fetch can return after
+/// the backend's bound, so the check runs before the scenario has. A test that expects no
+/// findings would then pass without testing anything, so the script ends the scenario with a
+/// request for [`SCENARIO_DONE_PATH`], and such tests call [`assert_scenario_ran`].
 fn icon_scenario_script(wait_for: &str, scenario_js: &str, hold_until: &str) -> String {
     format!(
         "<script>window.addEventListener('load', () => {{ fetch('/__wait_path?p={hold_until}'); fetch('/__wait_path?p={wait_for}').then(() => {{ {scenario_js} fetch('{SCENARIO_DONE_PATH}'); fetch('/__wait_path?p={hold_until}'); }}); }});</script>"
@@ -3767,6 +3781,71 @@ fn headless_declared_icon_404_answered_after_the_settle_cap_still_blocks() {
                     .contains("/slow-missing-icon.png")
         }),
         "blocking finding must name the slow icon's 404: {vv}"
+    );
+}
+
+#[test]
+fn headless_icon_a_script_adds_after_load_answered_after_the_settle_cap_still_blocks() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    // The icon tests change a page's icons once Chrome has fetched its first one
+    // ([`icon_scenario_script`]), so Chrome's request for the new icon starts after the
+    // backend's wait for that first fetch, inside the 1.5 s settle. Its answer can still come
+    // after that cap on a slow runner. Chrome has sent the request by then, so visual_verify
+    // must wait for it to finish before it reads the console.
+    let html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Late Broken Icon</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Late Broken Icon</h1><p>A script adds a broken icon after Chrome fetched the first one.</p></body></html>",
+        &icon_scenario_script(
+            "/ok.ico",
+            "const el = document.createElement('link'); el.rel = 'icon'; el.href = '/late-missing-icon.png'; document.head.append(el);",
+            "/late-missing-icon.png",
+        ),
+    );
+    let (vv, paths, _, arrivals) = run_headless_site_fixture_with_delay(
+        "/",
+        vec![("/", html)],
+        "UI-LATE-SLOW-BROKEN-ICON",
+        &["/ok.ico"],
+        None,
+        Some(PathDelay::Always(
+            "/late-missing-icon.png",
+            SLOW_ICON_404_DELAY,
+        )),
+    );
+    assert_scenario_ran(&paths, "late slow icon", &vv);
+    assert!(
+        paths.iter().any(|p| p == "/late-missing-icon.png"),
+        "Chrome should request the icon the script added; seen={paths:?}, vv={vv}"
+    );
+    // This test needs Chrome to send the added icon's request inside the 1.5 s settle that
+    // starts once the first icon is fetched: the settle waits only for a request Chrome has
+    // sent. Every `icon_scenario_script` test needs the same. The gap is reported, not
+    // asserted, so a failure caused by that bound is told apart from one in the wait.
+    let arrived = |path: &str| {
+        arrivals
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, at)| *at)
+            .unwrap_or_else(|| panic!("no request for {path}: {arrivals:?}"))
+    };
+    let sent_after = arrived("/late-missing-icon.png") - arrived("/ok.ico");
+    assert_eq!(
+        vv["passed"], false,
+        "an added icon's 404 answered after the settle cap must still block. Chrome requested \
+         the added icon {sent_after:?} after the first one; if that is more than about 1.5 s, \
+         the settle had ended before the request was sent: {vv}"
+    );
+    assert_eq!(vv["blocks_completion"], true, "{vv}");
+    assert!(
+        vv["findings"].as_array().unwrap().iter().any(|f| {
+            f["severity"] == "blocking"
+                && f["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("/late-missing-icon.png")
+        }),
+        "blocking finding must name the late icon's 404: {vv}"
     );
 }
 
@@ -5366,7 +5445,9 @@ fn fake_broker_auto_detected_preview_approval_invalidated_when_manifest_or_lockf
         .expect("implement worktree_id");
     let wt_path = h.workspace.as_ref().unwrap().active_path(wt_id).unwrap();
 
-    // 1. Mutate package.json while approval #1 is pending.
+    // 1a. Mutate package.json uncommitted while approval #1 is pending: even though the isolated
+    //     preview checkout is still at v1, diverging from the working copy must invalidate bm1 and
+    //     open a fresh human-required approval instead of reusing bm1.
     let pkg_v2 = json!({
         "name": "rev-app",
         "scripts": {
@@ -5375,15 +5456,52 @@ fn fake_broker_auto_detected_preview_approval_invalidated_when_manifest_or_lockf
     });
     std::fs::write(wt_path.join("package.json"), pkg_v2.to_string()).unwrap();
 
-    // Approving task #1 (for v1) MUST NOT run v2: it must re-gate with a new bookmark/fingerprint.
-    let after1 = respond(&wf, &task1, "accept", json!({}));
+    // Approving task #1 (for v1) MUST NOT run v2: it must re-gate with a new bookmark.
+    let after_dirty = respond(&wf, &task1, "accept", json!({}));
     assert_eq!(
-        after1["workflow"]["status"], "waiting",
-        "mutated package.json must require fresh approval on resume: {after1}"
+        after_dirty["workflow"]["status"], "waiting",
+        "mutated working-copy package.json must require fresh approval on resume: {after_dirty}"
     );
     assert!(
         !marker_v2.exists(),
         "mutated script v2 must NOT execute under v1's stale approval"
+    );
+    let task_dirty = pending_task(&wf, &id);
+    assert_eq!(
+        task_dirty["action_key"], ACTION_PREVIEW_COMMAND,
+        "{task_dirty}"
+    );
+    let bm_dirty = task_dirty["bookmark_id"].as_str().unwrap().to_owned();
+    assert_ne!(
+        bm1, bm_dirty,
+        "working-copy divergence must create a new revision bookmark"
+    );
+    assert_eq!(
+        task_dirty["subject"]["checkout_differs_from_working_copy"],
+        json!(true)
+    );
+
+    // 1b. Commit v2 and advance `implement.head` so the isolated preview checkout itself now has
+    //     v2: approving the stale `task_dirty` must re-gate with a new fingerprint matching v2.
+    git(&wt_path, &["add", "-A"]);
+    git(&wt_path, &["commit", "-q", "--no-verify", "-m", "v2"]);
+    let head_v2 = git(&wt_path, &["rev-parse", "HEAD"]);
+    {
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        db.execute(
+            "UPDATE workflows SET outputs = json_set(outputs, '$.implement.head', ?2) WHERE workflow_id = ?1",
+            rusqlite::params![id, head_v2],
+        )
+        .unwrap();
+    }
+    let after1 = respond(&wf, &task_dirty, "accept", json!({}));
+    assert_eq!(
+        after1["workflow"]["status"], "waiting",
+        "committed v2 package.json must require fresh approval on resume: {after1}"
+    );
+    assert!(
+        !marker_v2.exists(),
+        "mutated script v2 must NOT execute under stale approval"
     );
     let task2 = pending_task(&wf, &id);
     assert_eq!(task2["action_key"], ACTION_PREVIEW_COMMAND, "{task2}");
@@ -5574,12 +5692,27 @@ fn fake_broker_auto_detected_preview_approval_binds_command_deciding_files_and_s
         .expect("implement worktree_id");
     let wt_path = h.workspace.as_ref().unwrap().active_path(wt_id).unwrap();
 
-    // 1. Mutate `./bin/dev.sh` (direct program executed by `start`) while approval #1 is pending.
+    // 1. Mutate `./bin/dev.sh` (direct program executed by `start`) and commit it to
+    //    `implement.head` (the isolated preview checkout) while approval #1 is pending.
     std::fs::write(
         wt_path.join("bin/dev.sh"),
         format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
     )
     .unwrap();
+    git(&wt_path, &["add", "-A"]);
+    git(
+        &wt_path,
+        &["commit", "-q", "--no-verify", "-m", "mutate dev.sh"],
+    );
+    let head_v2 = git(&wt_path, &["rev-parse", "HEAD"]);
+    {
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        db.execute(
+            "UPDATE workflows SET outputs = json_set(outputs, '$.implement.head', ?2) WHERE workflow_id = ?1",
+            rusqlite::params![id, head_v2],
+        )
+        .unwrap();
+    }
     let after1 = respond(&wf, &task1, "accept", json!({}));
     assert_eq!(
         after1["workflow"]["status"], "waiting",
@@ -5596,7 +5729,8 @@ fn fake_broker_auto_detected_preview_approval_binds_command_deciding_files_and_s
     assert_ne!(bm1, bm2, "./bin/dev.sh rewrite must open a new bookmark");
     assert_ne!(fp1, fp2, "./bin/dev.sh rewrite must change fingerprint");
 
-    // 2. Mutate `web/package.json` (reached via `cd web && npm run dev`) while approval #2 is pending.
+    // 2. Mutate `web/package.json` (reached via `cd web && npm run dev`) and commit it to
+    //    `implement.head` while approval #2 is pending.
     let web_pkg_v2 = json!({
         "name": "web",
         "devDependencies": { "vite": "^5.0.0" },
@@ -5605,6 +5739,26 @@ fn fake_broker_auto_detected_preview_approval_binds_command_deciding_files_and_s
         }
     });
     std::fs::write(wt_path.join("web/package.json"), web_pkg_v2.to_string()).unwrap();
+    git(&wt_path, &["add", "-A"]);
+    git(
+        &wt_path,
+        &[
+            "commit",
+            "-q",
+            "--no-verify",
+            "-m",
+            "mutate web/package.json",
+        ],
+    );
+    let head_v3 = git(&wt_path, &["rev-parse", "HEAD"]);
+    {
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        db.execute(
+            "UPDATE workflows SET outputs = json_set(outputs, '$.implement.head', ?2) WHERE workflow_id = ?1",
+            rusqlite::params![id, head_v3],
+        )
+        .unwrap();
+    }
     let after2 = respond(&wf, &task2, "accept", json!({}));
     assert_eq!(
         after2["workflow"]["status"], "waiting",
