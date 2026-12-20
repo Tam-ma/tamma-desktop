@@ -301,6 +301,41 @@ pub struct MatchContext {
     /// Optional tighter walk cap for latency-bounded paths (e.g. held tool-call rules gate).
     /// Can only shorten the walk budget; never exceeds `MAX_WALK_DURATION`.
     walk_cap: Option<std::time::Duration>,
+    /// The first check that stopped at its walk deadline ([`OutOfTime`]). Shared by every clone,
+    /// so it outlives each classification's fresh [`PathEvalState`]: build one context per
+    /// request to read it for that request.
+    out_of_time: Arc<std::sync::OnceLock<OutOfTime>>,
+}
+
+/// A check that stopped at the walk deadline before it finished. Its answer then fails closed
+/// (a walk reads as escaping, a git file as unreadable, the index as holding a secret), so
+/// a call a quiet machine allows can be refused on a busy one. [`MatchContext::out_of_time`]
+/// tells the caller the refusal is about time, not the call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutOfTime {
+    /// The walk for links that leave the folder (reading a directory).
+    LinkWalk,
+    /// The walk of a folder's files (secret files, ignored files).
+    FolderWalk,
+    /// The repository's `packed-refs`.
+    GitRefsRead,
+    /// The repository's or the person's git settings.
+    GitConfigRead,
+    /// The scan of the git index for secret files.
+    GitIndexCheck,
+}
+
+impl OutOfTime {
+    /// A short name for the check, for messages and audit rows.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::LinkWalk => "link walk",
+            Self::FolderWalk => "folder walk",
+            Self::GitRefsRead => "git refs read",
+            Self::GitConfigRead => "git config read",
+            Self::GitIndexCheck => "git index check",
+        }
+    }
 }
 
 impl Default for MatchContext {
@@ -347,6 +382,7 @@ impl Default for MatchContext {
             #[cfg(any(test, feature = "test-fixtures"))]
             walk_budget: MAX_WALK_DURATION,
             walk_cap: None,
+            out_of_time: Arc::new(std::sync::OnceLock::new()),
         }
     }
 }
@@ -480,6 +516,35 @@ impl MatchContext {
         c.xdg_config_home = c.xdg_config_home.map(canonicalize_if_exists);
         c.eval_state = Arc::new(Mutex::new(PathEvalState::default()));
         c
+    }
+
+    /// The first check of this context's classifications that stopped at its walk deadline, if
+    /// any. A context built for one request answers for that request.
+    pub fn out_of_time(&self) -> Option<OutOfTime> {
+        self.out_of_time.get().copied()
+    }
+
+    /// This context, recording the checks that stop at their deadline where `other` does, so
+    /// a caller that classifies one request on several contexts reads them all from one.
+    #[must_use]
+    pub fn sharing_out_of_time_with(mut self, other: &MatchContext) -> Self {
+        self.out_of_time = Arc::clone(&other.out_of_time);
+        self
+    }
+
+    /// Records that `check` stopped at the walk deadline (the first such check is kept).
+    fn note_out_of_time(&self, check: OutOfTime) {
+        let _ = self.out_of_time.set(check);
+    }
+
+    /// Whether `deadline` has passed, recording `check` as stopped by it when it has. For a
+    /// check that failed closed without saying why: past its deadline, time is why.
+    fn past_walk_deadline(&self, deadline: std::time::Instant, check: OutOfTime) -> bool {
+        let past = std::time::Instant::now() >= deadline;
+        if past {
+            self.note_out_of_time(check);
+        }
+        past
     }
 
     fn is_path_budget_exceeded(&self) -> bool {
@@ -12233,7 +12298,8 @@ fn walk_for_escaping_symlinks(
                 for entry in entries.flatten() {
                     visited_entries += 1;
                     let timed_out = (visited_entries & 255) == 0
-                        && walk_deadline.is_some_and(|d| std::time::Instant::now() >= d);
+                        && walk_deadline
+                            .is_some_and(|d| ctx.past_walk_deadline(d, OutOfTime::LinkWalk));
                     if visited_entries > MAX_SYMLINK_WALK_ENTRIES || timed_out {
                         if root_outcome == SymlinkWalkOutcome::Clean {
                             root_outcome = SymlinkWalkOutcome::Outside;
@@ -12544,7 +12610,7 @@ fn walk_single_root_for_sensitive_files(
         })
         .unwrap_or_else(|| (0, ctx.walk_deadline_from_now()));
 
-    if prior_entries >= entry_cap || std::time::Instant::now() >= walk_deadline {
+    if prior_entries >= entry_cap || ctx.past_walk_deadline(walk_deadline, OutOfTime::FolderWalk) {
         if let Ok(mut s) = ctx.eval_state.lock() {
             s.tree_walk_cache.insert(
                 (root_key, follow_links, skip_dotfiles),
@@ -12569,7 +12635,8 @@ fn walk_single_root_for_sensitive_files(
         for entry in entries.flatten() {
             local_entries += 1;
             let over_count = prior_entries.saturating_add(local_entries) > entry_cap;
-            let timed_out = (local_entries & 63) == 0 && std::time::Instant::now() >= walk_deadline;
+            let timed_out = (local_entries & 63) == 0
+                && ctx.past_walk_deadline(walk_deadline, OutOfTime::FolderWalk);
             if over_count || timed_out {
                 outcome = TreeWalkOutcome::OverBudget;
                 break 'bfs;
@@ -17518,7 +17585,7 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
         })
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
-    if std::time::Instant::now() >= walk_deadline {
+    if ctx.past_walk_deadline(walk_deadline, OutOfTime::GitRefsRead) {
         if let Ok(mut s) = ctx.eval_state.lock() {
             s.git_packed_refs_cache
                 .insert(repo.common_dir.clone(), None);
@@ -17536,7 +17603,9 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
             .and_then(|content| {
                 let mut refs = HashSet::new();
                 for (line_idx, line) in content.lines().enumerate() {
-                    if (line_idx & 1023) == 0 && std::time::Instant::now() >= walk_deadline {
+                    if (line_idx & 1023) == 0
+                        && ctx.past_walk_deadline(walk_deadline, OutOfTime::GitRefsRead)
+                    {
                         return None;
                     }
                     let t = line.trim();
@@ -17928,6 +17997,7 @@ fn load_global_git_url_rules(
                 &mut rules.push_instead_of,
                 walk_deadline,
             ) {
+                ctx.past_walk_deadline(walk_deadline, OutOfTime::GitConfigRead);
                 rules.failed_closed = true;
                 break;
             }
@@ -18026,6 +18096,7 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
         &mut cfg.push_instead_of,
         walk_deadline,
     ) {
+        ctx.past_walk_deadline(walk_deadline, OutOfTime::GitConfigRead);
         cfg.failed_closed = true;
     }
     if !cfg.failed_closed
@@ -18040,6 +18111,7 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
             walk_deadline,
         )
     {
+        ctx.past_walk_deadline(walk_deadline, OutOfTime::GitConfigRead);
         cfg.failed_closed = true;
     }
 
@@ -18150,7 +18222,7 @@ fn evaluate_configured_remote_url_risk(
         }
     } else {
         for (idx, (urls, pushurls)) in cfg.remotes.values().enumerate() {
-            if (idx & 255) == 0 && std::time::Instant::now() >= walk_deadline {
+            if (idx & 255) == 0 && ctx.past_walk_deadline(walk_deadline, OutOfTime::GitConfigRead) {
                 return worse_remote_url_risk(worst, RemoteUrlRisk::InsideProjectOrLocal);
             }
             for u in urls {
@@ -18261,6 +18333,9 @@ fn repo_index_check_sensitive(repo: &GitRepoInfo, ctx: &MatchContext) -> IndexCh
         })
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
     let outcome = scan_git_index_for_sensitive_paths(&repo.git_dir.join("index"), walk_deadline);
+    if matches!(outcome, IndexCheckOutcome::MayContainSensitive) {
+        ctx.past_walk_deadline(walk_deadline, OutOfTime::GitIndexCheck);
+    }
     if let Ok(mut s) = ctx.eval_state.lock() {
         s.git_index_check_cache
             .insert(repo.git_dir.clone(), outcome);

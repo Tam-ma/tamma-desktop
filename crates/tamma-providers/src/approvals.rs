@@ -136,6 +136,10 @@ pub struct Classified {
     /// Whether this request satisfied [`ReadPolicy::in_scope`] during the single classification
     /// pass (including `shell_stays_in_folder` for shell commands without a second walk).
     pub in_scope: bool,
+    /// The first check that stopped at the walk deadline (`walk_cap` / `walk_deadline`) before
+    /// it finished. Its answer failed closed, so `request` and `in_scope` may say less than a
+    /// check with time would have: a refusal then is about time, not the call.
+    pub out_of_time: Option<tamma_decide::matrix::OutOfTime>,
 }
 
 #[cfg(test)]
@@ -412,12 +416,13 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> Classified {
-        let (request, reason, in_scope) =
+        let (request, reason, in_scope, out_of_time) =
             self.classify_decision_inner(project_id, run_id, root, req);
         Classified {
             request,
             reason,
             in_scope,
+            out_of_time,
         }
     }
 
@@ -487,7 +492,12 @@ impl ReadPolicy {
         run_id: &str,
         root: Option<&Path>,
         req: &ApprovalRequest,
-    ) -> (DecisionRequest, Option<AskReason>, bool) {
+    ) -> (
+        DecisionRequest,
+        Option<AskReason>,
+        bool,
+        Option<tamma_decide::matrix::OutOfTime>,
+    ) {
         #[cfg(test)]
         CLASSIFIER_RUNS.with(|n| n.set(n.get() + 1));
         // Every driver's tool names one of the shapes below, or an action of its own.
@@ -1100,6 +1110,7 @@ impl ReadPolicy {
                         command,
                         posix_shell(req),
                         self.effective_sandbox_verified(req),
+                        Some(&match_ctx),
                     ),
                     _ => (self.classify_shell(&match_ctx, command), None),
                 };
@@ -1408,7 +1419,12 @@ impl ReadPolicy {
             abstract_view,
             choices: ChoiceSet::tool_approval(),
         };
-        (request, ask_reason, request_in_scope)
+        (
+            request,
+            ask_reason,
+            request_in_scope,
+            match_ctx.out_of_time(),
+        )
     }
 
     /// True when the environment access floor denies this request: no person may allow it.
@@ -1959,7 +1975,7 @@ impl ReadPolicy {
     /// unread is all it asks about: the list names every path the call opens, and each is classed
     /// against the floor. Whatever else the floor asks about is ([`Self::floor_beyond_reading`]).
     pub(crate) fn held_beyond_reading(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        let (request, reason, _) = self.classify_decision_inner("", "", root, req);
+        let (request, reason, _, _) = self.classify_decision_inner("", "", root, req);
         let action = &request.action;
         let holds = |e: &ActionEntry| {
             !crate::env_access::is_unresolved(e)
@@ -1992,7 +2008,7 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> Option<AskReason> {
-        let (request, reason, _) = self.classify_decision_inner("", "", root, req);
+        let (request, reason, _, _) = self.classify_decision_inner("", "", root, req);
         let reason = reason?;
         let soft = reason.is_soft_scope_guard();
         let action = &request.action;
@@ -2296,6 +2312,7 @@ impl ReadPolicy {
             command,
             true,
             self.effective_sandbox_verified(req),
+            None,
         );
         shell_guard.is_none().then(|| (cls, command.to_owned()))
     }
@@ -2915,6 +2932,7 @@ impl ReadPolicy {
     ///   that would start a program its config names or reach a folder outside the run;
     ///   [`AskReason::ShellOutsideCheckout`] for a word with an unquoted `\` before a letter
     ///   or digit, which Git Bash and Windows read as different paths.
+    #[allow(clippy::too_many_arguments)]
     fn shell_decision(
         &self,
         root: &Path,
@@ -2923,9 +2941,13 @@ impl ReadPolicy {
         command: &str,
         posix: bool,
         sandbox_verified: bool,
+        out_of_time: Option<&MatchContext>,
     ) -> (Classification, Option<AskReason>) {
         let roots = self.readable_roots(root);
-        let ctx = self.shell_context(root, raw_root, cwd, command, &roots, sandbox_verified);
+        let mut ctx = self.shell_context(root, raw_root, cwd, command, &roots, sandbox_verified);
+        if let Some(sink) = out_of_time {
+            ctx = ctx.sharing_out_of_time_with(sink);
+        }
         let cls = self.classify_shell(&ctx, command);
         if ambiguous_backslash(&without_data_heredocs(command)) {
             return (cls, Some(AskReason::ShellOutsideCheckout));

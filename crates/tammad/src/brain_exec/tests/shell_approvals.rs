@@ -14,7 +14,7 @@ fn argv(words: &[&str]) -> Vec<String> {
     words.iter().map(|s| (*s).to_owned()).collect()
 }
 
-fn bash(command: &str) -> ApprovalRequest {
+pub(super) fn bash(command: &str) -> ApprovalRequest {
     ApprovalRequest {
         request_id: "r".into(),
         tool_name: "Bash".into(),
@@ -39,7 +39,10 @@ pub(super) fn node_worktree() -> (tempfile::TempDir, PathBuf) {
 }
 
 /// A step's policy with the confirmed checks, pinned as `wt` is now (`None`: no pin).
-fn step_policy(edits: bool, pin_of: Option<&Path>) -> tamma_providers::approvals::ReadPolicy {
+pub(super) fn step_policy(
+    edits: bool,
+    pin_of: Option<&Path>,
+) -> tamma_providers::approvals::ReadPolicy {
     tamma_providers::approvals::ReadPolicy {
         worktree_edits: edits,
         commands: vec![argv(&["npm", "run", "test"]), argv(&["npm", "run", "lint"])],
@@ -521,7 +524,7 @@ async fn a_verify_gate_skips_the_missing_build_and_gates_and_runs_each_check_at_
 }
 
 /// A git repository with a Node project committed, the run's base.
-fn node_repo() -> (tempfile::TempDir, PathBuf) {
+pub(super) fn node_repo() -> (tempfile::TempDir, PathBuf) {
     let repo_dir = tempfile::tempdir().unwrap();
     let repo = std::fs::canonicalize(repo_dir.path()).unwrap();
     std::fs::write(
