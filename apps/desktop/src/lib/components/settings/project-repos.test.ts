@@ -53,10 +53,32 @@ it.each([
   expect(Boolean(screen.queryByTestId("project-repo-remove-web"))).toBe(removable);
 });
 
-it("says so when nothing was found", async () => {
-  host({ project_repos_list: () => ({ repos: [] }) });
+it.each([
+  ["completed", "changed", en["repos.none"]],
+  ["completed", "failed", en["repos.searchFailed"]],
+  ["cancelled", "", en["repos.searchFailed"]],
+])("an empty list says nothing was found only after a search looked (%s, %s)", async (status, outcome, words) => {
+  host({
+    project_repos_list: () => ({ repos: [] }),
+    project_repos_discover: () => ({ skipped: false, workflow_id: "wf", status, outputs: { report: { outcome } } }),
+  });
   render(ProjectRepos, { projectId: "p" });
-  expect(await screen.findByText(en["repos.none"])).toBeVisible();
+  // Nothing has searched this project yet, so nothing is claimed about it.
+  expect(await screen.findByTestId("project-repos-empty")).toHaveTextContent(en["repos.notSearched"]);
+  expect(screen.getByTestId("project-repos-scan")).toBeEnabled();
+  await fireEvent.click(screen.getByTestId("project-repos-scan"));
+  await waitFor(() => expect(screen.getByTestId("project-repos-empty")).toHaveTextContent(words));
+});
+
+it("an empty list during a search says only that it is going", async () => {
+  host({
+    project_repos_list: () => ({ repos: [] }),
+    project_repos_discover: () => ({ skipped: false, workflow_id: "wf", status: "waiting", outputs: {} }),
+  });
+  render(ProjectRepos, { projectId: "p" });
+  await fireEvent.click(await screen.findByTestId("project-repos-scan"));
+  expect(await screen.findByTestId("project-repos-pending")).toHaveTextContent(en["repos.waiting"]);
+  expect(screen.queryByTestId("project-repos-empty")).toBeNull();
 });
 
 it("a failed read shows a fixed line, not the raw reply and not an alert", async () => {
@@ -149,9 +171,61 @@ it("a search that opening the project started shows as waiting in the list", asy
       status: "idle", activeSubThreads: 0, pendingDecisions: 0, currentTask: "" },
   ];
   daemon.selectProject("p");
-  await waitFor(() => expect(daemon.state.repoDiscovery["p"]).toEqual({ workflowId: "wf", status: "waiting" }));
+  await waitFor(() => expect(daemon.state.repoDiscovery["p"]).toEqual({ workflowId: "wf", status: "waiting", failed: false }));
   render(ProjectRepos, { projectId: "p" });
   expect(await screen.findByTestId("project-repos-pending")).toHaveTextContent(en["repos.waiting"]);
+});
+
+const OFF_REPLY = { flow_id: "project.repos.discover", skipped: true, reason: "flow_unavailable", workflow_id: null };
+function refusedAsOff(): never {
+  throw Object.assign(new Error("The shared flow is off"), { code: "WORKFLOW.SHARED_FLOW.DISABLED" });
+}
+function openShop() {
+  daemon.state.projects = [
+    { id: "p", name: "Shop", scratch: false, registered: true, completed: false, branch: null, pr: null,
+      status: "idle", activeSubThreads: 0, pendingDecisions: 0, currentTask: "" },
+  ];
+  daemon.selectProject("p");
+}
+
+it.each([
+  ["is not on this computer", () => OFF_REPLY, en["repos.scanOff"]],
+  ["has a definition that did not load", refusedAsOff, en["repos.scanDisabled"]],
+])("when the search flow %s, opening and Scan again say only that, never that nothing was found", async (_, discover, words) => {
+  host({ project_repos_list: () => ({ repos: [] }), project_repos_discover: discover });
+  openShop();
+  render(ProjectRepos, { projectId: "p" });
+  expect(await screen.findByTestId("project-repos-scan-off")).toHaveTextContent(words);
+  await waitFor(() => expect(screen.queryByText(en["repos.loading"])).toBeNull());
+  expect(screen.queryByText(en["repos.none"])).toBeNull();
+  await fireEvent.click(screen.getByTestId("project-repos-scan"));
+  await waitFor(() => expect(screen.getByTestId("project-repos-scan")).toHaveTextContent(en["repos.scan"]));
+  expect(screen.getByTestId("project-repos-scan-off")).toHaveTextContent(words);
+  expect(screen.queryByText(en["repos.none"])).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("a search that runs again clears the off line, and then nothing found is said", async () => {
+  let reply: unknown = OFF_REPLY;
+  host({ project_repos_list: () => ({ repos: [] }), project_repos_discover: () => reply });
+  openShop();
+  render(ProjectRepos, { projectId: "p" });
+  await screen.findByTestId("project-repos-scan-off");
+  reply = { skipped: false, reason: null, workflow_id: "wf", status: "completed", outputs: { find: { limited: null } } };
+  await fireEvent.click(screen.getByTestId("project-repos-scan"));
+  expect(await screen.findByText(en["repos.none"])).toBeVisible();
+  expect(screen.queryByTestId("project-repos-scan-off")).toBeNull();
+});
+
+it("any other refusal of Scan again is shown as an error, not as a search that is off", async () => {
+  host({
+    project_repos_list: () => ({ repos: [] }),
+    project_repos_discover: () => { throw Object.assign(new Error("The daemon is busy"), { code: "DAEMON.BUSY" }); },
+  });
+  render(ProjectRepos, { projectId: "p" });
+  await fireEvent.click(await screen.findByTestId("project-repos-scan"));
+  expect(await screen.findByRole("alert")).toHaveTextContent("The daemon is busy");
+  expect(screen.queryByTestId("project-repos-scan-off")).toBeNull();
 });
 
 it("a finished search shows no pending line", async () => {
