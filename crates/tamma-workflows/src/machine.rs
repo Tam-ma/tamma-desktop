@@ -2731,11 +2731,16 @@ mod tests {
                 .map(|p| p.cpu_percent)
                 .collect()
         };
-        // The first scan (after the pause) starts the window.
+        // The first read pauses for the CPU's second sample (1000 → 1200); its scan, timed after
+        // the pause, starts the window at 1200.
         assert!(shares(&os).iter().all(Option::is_none));
-        // 100 ms on, the CPU sample pauses again; the scan comes 300 ms after the last one.
-        SCAN_CLOCK_MS.fetch_add(100, Ordering::SeqCst);
+        // 900 ms on, the CPU sample from 1200 is in the window, so this read does not pause. Its
+        // scan is 900 ms after the last one (inside the window); timed before the pause, the
+        // last one would be at 1000 and this one 1100 ms after it, past the window.
+        SCAN_CLOCK_MS.fetch_add(900, Ordering::SeqCst);
+        let before = scan_clock();
         let measured = shares(&os);
+        assert_eq!(scan_clock(), before, "the second read paused");
         assert!(!measured.is_empty());
         assert!(measured.iter().all(Option::is_some), "{measured:?}");
     }
