@@ -152,6 +152,44 @@ fn input_is_taken_only_where_each_start_is_its_own_run() {
     assert_eq!(input["own_run"], false, "{input}");
 }
 
+/// #967 review, item 8: a run's step names one primitive the code knows, every one by name; a
+/// stored step naming any other action fails the run, never runs another primitive.
+#[test]
+fn a_step_naming_an_action_the_code_does_not_know_fails_its_run() {
+    let h = harness();
+    let root = project(&h);
+    let (wf, registry) = open(&h, &root, true);
+    let started = start(&wf, "project-added", false);
+    let id = started["workflow_id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE workflows SET graph = json_set(graph, '$[0].action', 'repos.vanish')
+             WHERE workflow_id = ?1",
+            [id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let said = match wf.shared_flow_run(
+        json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "project-added", "wait": true}),
+        "local:test",
+    ) {
+        Ok(out) => {
+            assert_ne!(out["status"], "completed", "{out}");
+            common::status(&wf, id).to_string()
+        }
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        said.contains("no primitive action named repos.vanish"),
+        "{said}"
+    );
+    assert!(
+        registry.calls.lock().unwrap().is_empty(),
+        "another primitive ran"
+    );
+}
+
 /// The sample flow's definition, to change for one test.
 fn sample_value() -> serde_json::Value {
     let text = std::fs::read_to_string(samples().join("sample.repos.scan/1.0.0.json")).unwrap();
