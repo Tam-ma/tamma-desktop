@@ -3426,15 +3426,19 @@ mod tests {
         flow.to_string()
     }
 
+    /// The workflows in `dir`, where every project is one the person has, in `dir`.
     fn open_wfs(dir: &tempfile::TempDir) -> Workflows {
-        Workflows::open(
+        let wfs = Workflows::open(
             WorkflowsConfig::new(
                 dir.path().to_path_buf(),
                 tamma_core::agent_pids::AgentPidRegistry::new(),
             ),
             null_sink(),
         )
-        .unwrap()
+        .unwrap();
+        let folder = dir.path().to_path_buf();
+        wfs.set_registered_project_folder(std::sync::Arc::new(move |_| Ok(Some(folder.clone()))));
+        wfs
     }
 
     /// A claim no source read in the run backs: the answer's check never passes.

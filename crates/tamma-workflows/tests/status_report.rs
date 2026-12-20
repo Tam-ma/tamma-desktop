@@ -42,6 +42,17 @@ fn sample() -> Loaded {
     loaded
 }
 
+/// The workflows of `h` where project `p` is one the person has, in a folder of its own.
+fn open(h: &Harness) -> Workflows {
+    let wf = h.open();
+    let folder = h.config().dir.join("p");
+    std::fs::create_dir_all(&folder).unwrap();
+    wf.set_registered_project_folder(std::sync::Arc::new(move |project| {
+        Ok((project == "p").then(|| folder.clone()))
+    }));
+    wf
+}
+
 /// Asks the sample flow `question` and waits for its answer.
 fn ask(wf: &Workflows, question: &str) -> Value {
     wf.shared_flow_run(
@@ -286,7 +297,7 @@ fn a_trigger_that_runs_each_start_never_also_skips() {
 #[test]
 fn each_question_is_its_own_run_and_gives_back_its_own_answer() {
     let h = Harness::new();
-    let wf = h.open();
+    let wf = open(&h);
     wf.set_shared_flows(sample());
     let first = ask(&wf, "Is the login fix done?");
     let second = ask(&wf, "Is the billing page done?");
@@ -326,7 +337,7 @@ fn each_question_is_its_own_run_and_gives_back_its_own_answer() {
 #[test]
 fn a_question_is_never_answered_with_another_questions_run() {
     let h = Harness::new();
-    let wf = h.open();
+    let wf = open(&h);
     wf.set_shared_flows(sample());
     let start = || {
         wf.shared_flow_run(
@@ -347,18 +358,38 @@ fn a_question_is_never_answered_with_another_questions_run() {
     assert_eq!(gone["reason"], "flow_unavailable", "{gone}");
 }
 
+/// #967 review, item 6: a project the person does not have starts no flow, whether or not the
+/// flow reads its folder; a flow that does not read the folder is not given it.
 #[test]
-fn a_flow_that_reads_the_projects_folder_still_needs_one() {
-    let h = Harness::new();
-    let wf = h.open();
-    let text = edited(|f| {
-        f.as_object_mut().unwrap().remove("needs_project_folder");
-    });
-    wf.set_shared_flows(load(&[(SAMPLE_ID, &text)]));
-    let out = ask(&wf, "Is it done?");
-    assert_eq!(out["skipped"], true, "{out}");
-    assert_eq!(out["reason"], "no_project", "{out}");
-    assert!(h.events_of("WORKFLOW.RUN.STARTED").is_empty());
+fn a_project_the_person_does_not_have_starts_no_flow() {
+    for needs_folder in [false, true] {
+        let h = Harness::new();
+        let wf = open(&h);
+        let text = edited(|f| f["needs_project_folder"] = json!(needs_folder));
+        wf.set_shared_flows(load(&[(SAMPLE_ID, &text)]));
+        let out = wf
+            .shared_flow_run(
+                json!({"flow_id": SAMPLE_ID, "project_id": "gone", "trigger": "person-request",
+                       "input": {"question": "Is it done?"}, "wait": true}),
+                "local:test",
+            )
+            .unwrap();
+        assert_eq!(out["skipped"], true, "{needs_folder}: {out}");
+        assert_eq!(out["reason"], "no_project", "{needs_folder}: {out}");
+        assert!(h.events_of("WORKFLOW.RUN.STARTED").is_empty());
+        // The person's project runs; its folder goes to the run only when the flow reads it.
+        let out = ask(&wf, "Is it done?");
+        assert_eq!(out["status"], "completed", "{needs_folder}: {out}");
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        let folder: Option<String> = db
+            .query_row(
+                "SELECT json_extract(params, '$.repo_path') FROM workflows WHERE workflow_id = ?1",
+                [out["workflow_id"].as_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(folder.is_some(), needs_folder, "{needs_folder}: {folder:?}");
+    }
 }
 
 /// #967 review, item 5: a status primitive runs once a flow; a second one is refused by name.
@@ -392,7 +423,7 @@ fn a_question_flow_whose_trigger_does_not_run_each_start_is_refused() {
 #[test]
 fn a_secret_in_a_thread_note_never_reaches_the_reply() {
     let h = Harness::new();
-    let wf = h.open();
+    let wf = open(&h);
     wf.set_shared_flows(sample());
     let token = format!("ghp_{}", "x1".repeat(18));
     let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
