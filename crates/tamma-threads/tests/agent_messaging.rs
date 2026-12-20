@@ -927,14 +927,258 @@ fn another_repositorys_no_stops_a_cross_project_message_even_when_the_computer_s
         unreadable();
         std::fs::remove_file(&dir).unwrap();
         // A folder that cannot be listed (an account that reads everything sees it anyway).
+        // Its permissions come back even if the check fails, so the folder can be removed.
+        struct Restore(std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
         std::fs::create_dir(&dir).unwrap();
+        let restore = Restore(dir.clone());
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::read_dir(&dir).is_err() {
             unreadable();
         }
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        drop(restore);
     }
     ok(&h.t, "thread.send", message(&target, &token));
+    h.end(join);
+}
+
+/// The refusal of a message whose repository `name` cannot be read: it may have said no to any
+/// message, so the first check refuses it.
+fn cannot_be_read(name: &str) -> (String, String) {
+    (
+        "AGENT_MESSAGING_DISABLED".to_owned(),
+        format!(
+            "agent messaging is disabled: the repository {name} has a .tamma/local.toml that \
+             cannot be read"
+        ),
+    )
+}
+
+#[test]
+fn a_repository_of_the_project_that_is_gone_or_a_link_still_says_no() {
+    let h = Harness::with(Arc::new(AllowAll));
+    let (child, _) = child_in_api(&h);
+    let web = h.fx.repo.join("services/web");
+    std::fs::create_dir_all(&web).unwrap();
+    common::git(&web, &["init", "-q", "-b", "main"]);
+    let project = ok(&h.t, "thread.get", json!({"thread_id": child}))["thread"]["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let added = ok(
+        &h.t,
+        "project.repos.add",
+        json!({"project_id": project, "path": web}),
+    );
+    let target = h.root("another-project");
+    set_cross_project(&h, None, true);
+    set_cross_project(&h, Some(&web), false);
+    let (join, req) = h.start(&child);
+    let token = req.agent_token.unwrap().expose().to_owned();
+    assert_eq!(
+        refusal(&h, &target, &token),
+        off("the repository services/web turns it off")
+    );
+    // Moved away, its no may still stand.
+    let moved = h.fx.base.join("moved-web");
+    std::fs::rename(&web, &moved).unwrap();
+    assert_eq!(refusal(&h, &target, &token), cannot_be_read("services/web"));
+    std::fs::rename(&moved, &web).unwrap();
+    // Swapped for a link to a repository outside the project that says yes.
+    #[cfg(unix)]
+    {
+        let outside = h.fx.base.join("outside-web");
+        std::fs::create_dir_all(outside.join(".tamma")).unwrap();
+        common::git(&outside, &["init", "-q", "-b", "main"]);
+        std::fs::write(
+            outside.join(".tamma/local.toml"),
+            "[agents.messaging]\ncross_project = true\n",
+        )
+        .unwrap();
+        std::fs::rename(&web, &moved).unwrap();
+        std::os::unix::fs::symlink(&outside, &web).unwrap();
+        assert_eq!(refusal(&h, &target, &token), cannot_be_read("services/web"));
+        std::fs::remove_file(&web).unwrap();
+        std::fs::rename(&moved, &web).unwrap();
+    }
+    // Taken off the project's list, it has no say.
+    ok(
+        &h.t,
+        "project.repos.remove",
+        json!({"project_id": project, "name": added["name"]}),
+    );
+    ok(&h.t, "thread.send", message(&target, &token));
+    h.end(join);
+}
+
+/// Runs `change` once, the next time agent messaging is worked out for a thread: after the
+/// files are read and before the transaction that relies on them.
+fn once_after_read(h: &Harness, change: impl Fn(&Threads) + Send + Sync + 'static) {
+    let (t, done) = (
+        h.t.clone(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    h.fx.faults.on(
+        "messaging.after_read",
+        Arc::new(move || {
+            if !done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                change(&t);
+            }
+        }),
+    );
+}
+
+/// The refusal when something it depends on changed while a message was checked.
+fn changed() -> (String, String) {
+    (
+        "AGENT_MESSAGING_DISABLED".to_owned(),
+        "agent messaging is disabled: the project's repositories or messaging settings changed \
+         while this was checked; try again"
+            .to_owned(),
+    )
+}
+
+#[test]
+fn a_messaging_setting_changed_while_a_message_is_checked_refuses_it() {
+    let h = Harness::with(Arc::new(AllowAll));
+    let (child, api) = child_in_api(&h);
+    let target = h.root("another-project");
+    set_cross_project(&h, None, true);
+    let (join, req) = h.start(&child);
+    let token = req.agent_token.unwrap().expose().to_owned();
+    ok(&h.t, "thread.send", message(&target, &token));
+    // What the person sets for one repository folder, kept by Tamma.
+    once_after_read(&h, move |t| {
+        ok(
+            t,
+            "config.set_local",
+            json!({"repo_path": api, "path": "agents.messaging.cross_project", "value": true,
+                   "scope": "runtime"}),
+        );
+    });
+    assert_eq!(refusal(&h, &target, &token), changed());
+    ok(&h.t, "thread.send", message(&target, &token));
+    // The switch for the whole computer.
+    once_after_read(&h, |t| {
+        ok(
+            t,
+            "config.set_local",
+            json!({"path": "agents.messaging.cross_project", "value": false}),
+        );
+    });
+    assert_eq!(refusal(&h, &target, &token), changed());
+    assert_eq!(
+        refusal(&h, &target, &token),
+        off("it is off in Settings → Agents")
+    );
+    h.end(join);
+}
+
+#[test]
+fn the_threads_repositories_changed_while_a_message_is_checked_refuse_it() {
+    let h = Harness::with(Arc::new(AllowAll));
+    let (child, _) = child_in_api(&h);
+    let target = h.root("another-project");
+    set_cross_project(&h, None, true);
+    let (join, req) = h.start(&child);
+    let token = req.agent_token.unwrap().expose().to_owned();
+    let db = h.fx.home.join("threads/threads.sqlite");
+    let id = child.clone();
+    once_after_read(&h, move |_| {
+        let db = rusqlite::Connection::open(&db).unwrap();
+        db.execute(
+            "UPDATE threads SET options = json_set(options, '$.rules_repo_ids', json('[]'))
+             WHERE thread_id = ?1",
+            [&id],
+        )
+        .unwrap();
+    });
+    assert_eq!(refusal(&h, &target, &token), changed());
+    ok(&h.t, "thread.send", message(&target, &token));
+    h.end(join);
+}
+
+#[test]
+fn a_wait_whose_messaging_settings_changed_while_it_was_checked_is_refused() {
+    let h = Harness::with(Arc::new(AllowAll));
+    let (child, _) = child_in_api(&h);
+    let target = h.root("p");
+    let (join, req) = h.start(&child);
+    let token = req.agent_token.unwrap().expose().to_owned();
+    once_after_read(&h, |t| {
+        ok(
+            t,
+            "config.set_local",
+            json!({"path": "agents.messaging.cross_project", "value": true}),
+        );
+    });
+    let e =
+        h.t.call(
+            "thread.wait",
+            "test",
+            json!({"thread_id": target, "agent_token": token, "timeout_ms": 1000}),
+        )
+        .expect_err("the wait is refused");
+    assert_eq!(
+        (
+            e.stable_code().unwrap_or_default().to_owned(),
+            e.message.clone()
+        ),
+        changed()
+    );
+    h.end(join);
+}
+
+#[test]
+fn a_turn_whose_messaging_settings_changed_while_they_were_checked_gets_no_token() {
+    let h = Harness::with(Arc::new(AllowAll));
+    let (child, _) = child_in_api(&h);
+    once_after_read(&h, |t| {
+        ok(
+            t,
+            "config.set_local",
+            json!({"path": "agents.messaging.enabled", "value": true}),
+        );
+    });
+    let (join, req) = h.start(&child);
+    assert!(req.agent_token.is_none());
+    h.end(join);
+}
+
+#[test]
+fn a_setting_that_cannot_be_worked_out_counts_only_when_it_is_asked() {
+    let h = Harness::with(Arc::new(AllowAll));
+    // The person turned agent messaging on for this project, so that setting needs nothing else.
+    ok(
+        &h.t,
+        "config.set_local",
+        json!({"repo_path": h.fx.repo, "path": "agents.messaging.enabled", "value": true,
+               "scope": "runtime"}),
+    );
+    let (_, token, join) = h.agent();
+    let peer = |project: &str| {
+        ok(
+            &h.t,
+            "thread.create",
+            json!({"title": "Peer", "project_id": project}),
+        )["thread_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (same, other) = (peer("p"), peer("q"));
+    // The project's config now breaks a governance floor: whether cross-project messages are
+    // allowed cannot be worked out.
+    let file = h.fx.repo.join(".tamma/local.toml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "governance = \"none\"\n").unwrap();
+    ok(&h.t, "thread.send", message(&same, &token));
+    assert_eq!(refusal(&h, &other, &token).0, "CONFIG.GOVERNANCE_FLOOR");
+    std::fs::remove_file(&file).unwrap();
     h.end(join);
 }
 

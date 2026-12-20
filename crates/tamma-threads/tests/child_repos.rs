@@ -748,14 +748,17 @@ fn work_whose_role_a_repository_now_defines_differently_stops() {
     );
 }
 
-/// Work in `api` that ran one turn, then `change` happens, then a person's next message.
-fn next_message_after(change: impl FnOnce(&Fx, &tamma_threads::Threads, &str, &Path)) -> Value {
+/// Work in `api` that ran one turn, then `change` happens (given the project id, `api` and the
+/// child's id), then a person's next message.
+fn next_message_after(
+    change: impl FnOnce(&Fx, &tamma_threads::Threads, &str, &Path, &str),
+) -> Value {
     let fx = Fx::new();
     let t = threads(&fx);
     let (project, parent, api) = project_with_api(&fx, &t);
     let child = child_in_api(&t, &parent, &api, false);
     ok(&t, "thread.drive", json!({"thread_id": child}));
-    change(&fx, &t, &project, &api);
+    change(&fx, &t, &project, &api, &child);
     ok(
         &t,
         "thread.queue",
@@ -769,6 +772,7 @@ fn next_message_after(change: impl FnOnce(&Fx, &tamma_threads::Threads, &str, &P
 fn stopped_because(got: &Value, why: &str) {
     let row = &got["thread"];
     assert_eq!(row["work_state"], "failed", "{got}");
+    assert_eq!(row["last_error_code"], "THREAD.RESUME_BLOCKED", "{got}");
     let error = row["last_error"].as_str().unwrap_or_default();
     assert!(
         error.contains("the repository it works in changed and needs a look first")
@@ -784,28 +788,74 @@ fn stopped_because(got: &Value, why: &str) {
     );
 }
 
+/// A message an agent left for `thread`'s next turn (`pending`, as a steer to an idle thread
+/// would be once its turn ended): its id.
+fn agent_message_waiting(fx: &Fx, thread: &str) -> String {
+    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    let id = format!("agent-note-{thread}");
+    db.execute(
+        "INSERT INTO thread_messages (message_id, thread_id, ordinal, mode, body, state, generation,
+            created_at, sender_kind)
+         SELECT ?1, ?2, COALESCE(MAX(ordinal), 0) + 1, 'steer', 'look at the API too', 'pending',
+            (SELECT generation FROM threads WHERE thread_id = ?2), '2026-12-20T00:00:00Z', 'agent'
+         FROM thread_messages WHERE thread_id = ?2",
+        [&id, thread],
+    )
+    .unwrap();
+    id
+}
+
 #[test]
 fn work_in_a_repository_taken_off_the_list_stops_at_its_next_message() {
-    let got = next_message_after(|_, t, project, _| {
+    let waiting = std::cell::RefCell::new(None);
+    let got = next_message_after(|fx, t, project, _, child| {
         ok(
             t,
             "project.repos.remove",
             json!({"project_id": project, "name": "api"}),
         );
+        *waiting.borrow_mut() = Some(agent_message_waiting(fx, child));
     });
     stopped_because(&got, "no longer in the project's list");
+    // What an agent left for its next turn stays waiting: a person who runs it again has it.
+    let waiting = waiting.into_inner().unwrap();
+    let left = got["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["message_id"] == waiting)
+        .unwrap_or_else(|| panic!("{got}"));
+    assert_eq!(left["state"], "pending", "{got}");
+}
+
+#[test]
+fn work_whose_project_folder_is_gone_stops_at_its_next_message() {
+    let got = next_message_after(|fx, _, _, _, _| {
+        std::fs::rename(&fx.repo, fx.base.join("moved-away")).unwrap();
+    });
+    stopped_because(&got, "the project folder is not there");
+}
+
+#[test]
+fn work_whose_project_is_gone_stops_at_its_next_message() {
+    let got = next_message_after(|fx, _, project, _, _| {
+        let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+        db.execute("DELETE FROM projects WHERE id = ?1", [project])
+            .unwrap();
+    });
+    stopped_because(&got, "project");
 }
 
 #[test]
 fn work_in_a_repository_whose_folder_is_gone_stops_at_its_next_message() {
-    let got = next_message_after(|_, _, _, api| std::fs::remove_dir_all(api).unwrap());
+    let got = next_message_after(|_, _, _, api, _| std::fs::remove_dir_all(api).unwrap());
     stopped_because(&got, "no longer a checkout inside the project");
 }
 
 #[cfg(unix)]
 #[test]
 fn work_in_a_repository_swapped_for_a_link_stops_at_its_next_message() {
-    let got = next_message_after(|fx, _, _, api| {
+    let got = next_message_after(|fx, _, _, api, _| {
         let outside = fx.base.join("outside");
         committed_repo(&outside, "other.rs");
         std::fs::remove_dir_all(api).unwrap();
