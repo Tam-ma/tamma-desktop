@@ -3478,31 +3478,16 @@ mod tests {
     }
 
     #[test]
-    fn a_flow_asking_for_more_rows_than_the_ceiling_reads_the_ceiling() {
-        let dir = tempfile::tempdir().unwrap();
-        let wfs = open_wfs(&dir);
-        seed_events(&wfs, EVENT_ROWS + 1);
-        let text = edited(|f| f["stages"][1]["params"]["event_rows"] = json!(1_000_000));
-        let id = start(&wfs, &text, json!({"question": OVERVIEW_QUESTION}));
-        let row = finish(&wfs, &id);
-        let notes = row.outputs["read"]["notes"].to_string();
-        assert!(
-            notes.contains(&format!("Searched the newest {EVENT_ROWS} events only.")),
-            "{notes}"
-        );
-    }
-
-    #[test]
     fn a_flow_asking_for_fewer_rows_reads_fewer() {
         let dir = tempfile::tempdir().unwrap();
         let wfs = open_wfs(&dir);
-        seed_events(&wfs, 5);
-        let text = edited(|f| f["stages"][1]["params"]["event_rows"] = json!(2));
+        seed_events(&wfs, 7);
+        let text = edited(|f| f["stages"][1]["params"]["event_rows"] = json!(5));
         let id = start(&wfs, &text, json!({"question": OVERVIEW_QUESTION}));
         let row = finish(&wfs, &id);
         let notes = row.outputs["read"]["notes"].to_string();
         assert!(
-            notes.contains("Searched the newest 2 events only."),
+            notes.contains("Searched the newest 5 events only."),
             "{notes}"
         );
     }
@@ -3725,24 +3710,6 @@ mod tests {
             assert!(whole.contains(claim.statement.trim()), "{whole}");
         }
         assert!(!whole.contains("more\n"), "{whole}");
-    }
-
-    #[test]
-    fn answer_limits_stay_between_one_and_the_ceilings() {
-        let over = AnswerParams {
-            max_gather_loops: 1_000,
-            max_claims_per_section: 1_000,
-            max_claim_chars: 1_000_000,
-        };
-        assert_eq!(over.clamped(), AnswerParams::CEILINGS);
-        let none = AnswerParams {
-            max_gather_loops: 0,
-            max_claims_per_section: 0,
-            max_claim_chars: 0,
-        }
-        .clamped();
-        assert_eq!(none.max_gather_loops, 0);
-        assert_eq!((none.max_claims_per_section, none.max_claim_chars), (1, 1));
     }
 
     #[test]

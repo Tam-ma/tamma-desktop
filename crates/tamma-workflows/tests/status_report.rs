@@ -153,17 +153,96 @@ fn every_limit_is_the_flows_to_give() {
     }
 }
 
+/// #967 review, item 4: a limit past its ceiling or under the code's floor is refused when the
+/// flow loads, by name, never clamped: rows read per source at least 5, a claim at least 80
+/// characters, a section at least 1 claim.
 #[test]
-fn a_flow_asking_for_more_rows_than_the_ceilings_gets_the_ceilings() {
-    let ask = GatherParams {
-        task_rows: 1_000_000,
-        run_rows: 0,
-        ..GatherParams::CEILINGS
+fn a_limit_past_its_ceiling_or_under_its_floor_is_refused_by_name() {
+    use tamma_workflows::status_answer::AnswerParams;
+    let rows = GatherParams::CEILINGS;
+    let answer = AnswerParams::CEILINGS;
+    for (step, limit, bad, between) in [
+        (
+            1,
+            "task_rows",
+            json!(4),
+            format!("between 5 and {}", rows.task_rows),
+        ),
+        (
+            1,
+            "task_rows",
+            json!(rows.task_rows + 1),
+            format!("between 5 and {}", rows.task_rows),
+        ),
+        (
+            1,
+            "run_rows",
+            json!(0),
+            format!("between 5 and {}", rows.run_rows),
+        ),
+        (
+            1,
+            "event_rows",
+            json!(1_000_000),
+            format!("between 5 and {}", rows.event_rows),
+        ),
+        (
+            1,
+            "note_rows",
+            json!(4),
+            format!("between 5 and {}", rows.note_rows),
+        ),
+        (
+            1,
+            "link_rows",
+            json!(rows.link_rows + 1),
+            format!("between 5 and {}", rows.link_rows),
+        ),
+        (
+            3,
+            "max_claim_chars",
+            json!(79),
+            format!("between 80 and {}", answer.max_claim_chars),
+        ),
+        (
+            3,
+            "max_claim_chars",
+            json!(answer.max_claim_chars + 1),
+            format!("between 80 and {}", answer.max_claim_chars),
+        ),
+        (
+            3,
+            "max_claims_per_section",
+            json!(0),
+            format!("between 1 and {}", answer.max_claims_per_section),
+        ),
+        (
+            3,
+            "max_claims_per_section",
+            json!(answer.max_claims_per_section + 1),
+            format!("between 1 and {}", answer.max_claims_per_section),
+        ),
+        (
+            3,
+            "max_gather_loops",
+            json!(answer.max_gather_loops + 1),
+            format!("between 0 and {}", answer.max_gather_loops),
+        ),
+    ] {
+        let reason = refused(&edited(|f| {
+            f["stages"][step]["params"][limit] = bad.clone()
+        }));
+        assert!(reason.contains(limit), "{limit}: {reason}");
+        assert!(reason.contains(&between), "{limit} {bad}: {reason}");
     }
-    .clamped();
-    assert_eq!(ask.task_rows, GatherParams::CEILINGS.task_rows);
-    // Never zero rows: a source is always read.
-    assert_eq!(ask.run_rows, 1);
+    // The floors and the ceilings themselves load.
+    let at_bounds = edited(|f| {
+        f["stages"][1]["params"] = json!({"task_rows": 5, "run_rows": rows.run_rows,
+            "event_rows": 5, "note_rows": rows.note_rows, "link_rows": 5});
+        f["stages"][3]["params"] = json!({"max_gather_loops": 0, "max_claims_per_section": 1,
+            "max_claim_chars": 80});
+    });
+    assert!(load(&[(SAMPLE_ID, &at_bounds)]).broken.is_empty());
 }
 
 #[test]
