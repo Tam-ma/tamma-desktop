@@ -1018,11 +1018,15 @@ impl Workflows {
                 "reason": skipped,
                 "workflow_id": workflow_id,
                 "status": run["status"],
-                // The run's facts (counts and the bounds that applied; never a path).
-                "outputs": run["outputs"],
+                // Each step's counts; the steps' own outputs stay in the run.
+                "steps": step_counts(&run["outputs"]),
+                // The one step the flow delivers, scrubbed of anything secret-looking.
                 "deliverable": startable
                     .and_then(|(flow, _)| flow.deliverable.as_ref())
-                    .map(|step| &run["outputs"][step]),
+                    .map(|step| tamma_core::redact::scrub_history_json(
+                        run["outputs"][step].clone(),
+                        DELIVERABLE_STRING_BUDGET,
+                    )),
             }))
         };
         let workflow_id = {
@@ -1130,10 +1134,34 @@ impl Workflows {
     }
 }
 
-/// Each step's counts for `workflow.shared.run`'s reply.
-fn step_counts(_outputs: &Value) -> Value {
-    json!({})
+/// Each step's counts for `workflow.shared.run`'s reply: the numbers, flags and short codes
+/// (an outcome, a reason, a limit) at the top of its output. Text, lists and nested facts stay in
+/// the run, so nothing a step read (a note, a folder, a title) reaches the caller this way.
+fn step_counts(outputs: &Value) -> Value {
+    let is_code = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b))
+    };
+    let counts = |output: &Value| -> Value {
+        let kept = output
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, v)| match v {
+                Value::Number(_) | Value::Bool(_) => true,
+                Value::String(s) => is_code(s),
+                _ => false,
+            });
+        Value::Object(kept.map(|(k, v)| (k.clone(), v.clone())).collect())
+    };
+    let steps = outputs.as_object().into_iter().flatten();
+    Value::Object(steps.map(|(id, out)| (id.clone(), counts(out))).collect())
 }
+
+/// The longest string the reply's deliverable carries, after scrubbing.
+const DELIVERABLE_STRING_BUDGET: usize = 64 * 1024;
 
 #[cfg(test)]
 mod tests {
