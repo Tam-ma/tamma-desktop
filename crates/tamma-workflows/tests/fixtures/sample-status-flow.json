@@ -23,8 +23,7 @@
       "params": {
         "max_gather_loops": 1,
         "max_claims_per_section": 2,
-        "max_claim_chars": 90,
-        "max_question_words": 6
+        "max_claim_chars": 90
       }
     },
     { "kind": "action", "stage_id": "tidy", "action": "status.fix_stale", "params": {} }

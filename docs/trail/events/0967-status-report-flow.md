@@ -20,7 +20,7 @@ split in two: the steps here, the switch of the callers later. Status questions 
 built-in `status-answer`.
 
 Every limit is now a parameter with the old constant as its ceiling: rows per source, loop-backs
-to gather, claims per section, characters per claim, words per question. The built-in flow uses
+to gather, claims per section, characters per claim. The built-in flow uses
 the ceilings, so nothing changed for it. A step whose parameters do not parse fails; the ceilings
 never stand in for them.
 
@@ -32,8 +32,10 @@ Steps find each other by what they do, not by step id, and each primitive lists 
 so the loader refuses a wrong order. Events carry the flow and the version the run pinned; a run
 of the built-in flow leaves the version out.
 
-A link in an answer is never cut by the flow's line length, and stale sources past the section
-limit are counted: before, they were dropped without a word.
+A link in an answer is never cut by the flow's line length.
+
+The first version also let the live router follow the flow's question length as soon as a
+definition was provided. Review took it out: the router would have switched before the rest.
 
 ## What we learned
 A rule that suits one shared flow (one run per project at a time) can be wrong for the next.
@@ -45,8 +47,12 @@ unused, then the switch once the other system delivers.
 When a limit becomes a parameter, look at everything it cut: one length for claims and their
 links was harmless until a flow could make it short.
 
+A code-only half changes nothing live: look for every place that reads the new definition.
+
 ## Open
-- The switch: callers, the old ids' starts, and a coded error for a skipped start. It waits for
+- The switch: callers, the old ids' starts, a coded error for a skipped start, the question length
+  (every limit read from one place), and counting the stale sources past the section limit, which
+  the answer drops without a word today. It waits for
   the definitions to reach the app.
 - Lite and Full call it by id (TAM-128).
 - Whether the status steps keep level 0 for every source is #968.

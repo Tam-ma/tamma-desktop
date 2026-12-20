@@ -130,7 +130,6 @@ fn every_limit_is_the_flows_to_give() {
                 "max_gather_loops",
                 "max_claims_per_section",
                 "max_claim_chars",
-                "max_question_words",
             ][..],
         ),
     ] {

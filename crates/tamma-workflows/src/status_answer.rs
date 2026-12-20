@@ -396,9 +396,6 @@ pub struct AnswerParams {
     pub max_claims_per_section: usize,
     /// Longest single claim line, after redaction. Source links are not shortened by it.
     pub max_claim_chars: usize,
-    /// Longest message (in words) still read as a status question: a long message is a request
-    /// that may mention status, not a question about it.
-    pub max_question_words: usize,
 }
 
 impl AnswerParams {
@@ -407,7 +404,6 @@ impl AnswerParams {
         max_gather_loops: MAX_LOOP_BACKS,
         max_claims_per_section: MAX_CLAIMS_PER_SECTION,
         max_claim_chars: MAX_CLAIM_CHARS,
-        max_question_words: MAX_STATUS_QUESTION_WORDS,
     };
 
     pub fn clamped(&self) -> Self {
@@ -418,7 +414,6 @@ impl AnswerParams {
                 .max_claims_per_section
                 .clamp(1, c.max_claims_per_section),
             max_claim_chars: self.max_claim_chars.clamp(1, c.max_claim_chars),
-            max_question_words: self.max_question_words.clamp(1, c.max_question_words),
         }
     }
 }
@@ -461,7 +456,8 @@ pub(crate) fn output_of<'a>(wf: &'a WorkflowRow, action: &str) -> Option<&'a Val
 #[serde(deny_unknown_fields)]
 pub struct NoParams {}
 
-/// The ceiling of `max_question_words`.
+/// Longest message (in words) still read as a status question: a long message is a request
+/// that may mention status, not a question about it.
 const MAX_STATUS_QUESTION_WORDS: usize = 24;
 
 /// Orchestrator flow-selection rule: returns `true` for status-shaped questions asked by a
@@ -470,7 +466,7 @@ const MAX_STATUS_QUESTION_WORDS: usize = 24;
 /// A wrong route (a coding question answered from project records) costs more than a miss (a
 /// status question answered by the normal turn), so when in doubt this says no. A status
 /// question:
-/// - is at most `max_words` long, makes no request ("make …", "… can you fix it", "please fix …"; a trailing
+/// - is short, makes no request ("make …", "… can you fix it", "please fix …"; a trailing
 ///   "please" is fine), and is not about the product's status UI or about code;
 /// - has one of these shapes, matched word by word:
 ///   - an opening phrase ("what's waiting", "why did the run fail", "where are we", "what's
@@ -489,14 +485,14 @@ const MAX_STATUS_QUESTION_WORDS: usize = 24;
 ///
 /// The work is a work noun ("the PR", "the project", "the pull request"; not "the request")
 /// or an id (`D15`, `D15-26`, `#855`, `ISSUE-7`; not `s3`, `x86` or `i18n`).
-pub fn is_status_question_within(text: &str, max_words: usize) -> bool {
+pub fn is_status_question(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return false;
     }
     let lower = trimmed.to_lowercase();
     let lower = lower.replace(['’', '‘'], "'");
-    if lower.split_whitespace().count() > max_words || lower.contains('\n') {
+    if lower.split_whitespace().count() > MAX_STATUS_QUESTION_WORDS || lower.contains('\n') {
         return false;
     }
 
@@ -1922,12 +1918,6 @@ pub fn render_answer(
                 clean(&s.stale_claim)
             ));
         }
-        if reconciled.stale_items.len() > listed {
-            out.push_str(&format!(
-                "- …and {} more\n",
-                reconciled.stale_items.len() - listed
-            ));
-        }
     }
     out.push_str(&footer);
     out.trim_end().to_owned()
@@ -2417,7 +2407,10 @@ fn gather_issue_links(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<S
         let pr_url = pr
             .as_deref()
             .filter(|p| p.starts_with("https://") || p.starts_with("http://"));
-        let link = pr_url.map_or_else(|| desktop_link(None, None), clean);
+        let link = pr_url.map_or_else(
+            || desktop_link(None, None),
+            |url| clean(url, MAX_CLAIM_CHARS),
+        );
         let norm_state = match state.trim().to_ascii_lowercase().as_str() {
             "done" => "done",
             "needs_you" => "waiting",
@@ -2876,23 +2869,6 @@ impl Workflows {
         }))
     }
 
-    /// Whether the chat sends `text` to the status flow: a status-shaped question no longer
-    /// than the provided `status.report` asks for (its `status.answer` step's
-    /// `max_question_words`), or than the code's ceiling when none is provided.
-    pub(crate) fn is_status_question(&self, text: &str) -> bool {
-        let flows = self.shared_flows();
-        let asked = flows.flow(SHARED_FLOW_ID).and_then(|flow| {
-            flow.stages.iter().find_map(|s| match s {
-                StageDef::Action { action, params, .. } if action == "status.answer" => {
-                    serde_json::from_value::<AnswerParams>(params.clone()).ok()
-                }
-                _ => None,
-            })
-        });
-        let limits = asked.map_or(AnswerParams::CEILINGS, |p| p.clamped());
-        is_status_question_within(text, limits.max_question_words)
-    }
-
     /// Orchestrator chat entrypoint for status-shaped questions: starts and drives a real
     /// `status-answer` workflow run against live sources, posts the reply to the main chat,
     /// and never invokes the LLM directly from memory or asks the person.
@@ -3002,11 +2978,6 @@ impl Workflows {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The router's rule at the code's longest question.
-    fn is_status_question(text: &str) -> bool {
-        is_status_question_within(text, MAX_STATUS_QUESTION_WORDS)
-    }
     use crate::ports::{ChatModel, ChatReply, ChatRequest, PortError, TurnModels};
     use crate::{null_sink, WorkflowsConfig};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3673,85 +3644,21 @@ mod tests {
     }
 
     #[test]
-    fn stale_sources_past_the_limit_are_counted() {
-        let mut status = many_claims(1, 10);
-        status.stale_items = (0..4)
-            .map(|i| StaleSourceFinding {
-                entity_key: format!("e{i}"),
-                stale_source_id: format!("pr-{i}"),
-                stale_link: format!("https://example.test/pr/{i}"),
-                stale_claim: "open".into(),
-                live_source_id: format!("live-{i}"),
-                live_link: format!("https://example.test/live/{i}"),
-                live_state: "done".into(),
-                suggested_action: "update".into(),
-                stale_state: "open".into(),
-                target: None,
-            })
-            .collect();
-        let limits = AnswerParams {
-            max_claims_per_section: 3,
-            ..AnswerParams::CEILINGS
-        };
-        let out = render_answer(&status, "status?", &limits);
-        assert!(out.contains("https://example.test/pr/2"), "{out}");
-        assert!(!out.contains("https://example.test/pr/3"), "{out}");
-        assert!(out.contains("- …and 1 more"), "{out}");
-    }
-
-    #[test]
     fn answer_limits_stay_between_one_and_the_ceilings() {
         let over = AnswerParams {
             max_gather_loops: 1_000,
             max_claims_per_section: 1_000,
             max_claim_chars: 1_000_000,
-            max_question_words: 1_000,
         };
         assert_eq!(over.clamped(), AnswerParams::CEILINGS);
         let none = AnswerParams {
             max_gather_loops: 0,
             max_claims_per_section: 0,
             max_claim_chars: 0,
-            max_question_words: 0,
         }
         .clamped();
         assert_eq!(none.max_gather_loops, 0);
-        assert_eq!(
-            (
-                none.max_claims_per_section,
-                none.max_claim_chars,
-                none.max_question_words
-            ),
-            (1, 1, 1)
-        );
-    }
-
-    #[test]
-    fn the_chat_takes_questions_as_long_as_the_provided_flow_asks_for() {
-        let dir = tempfile::tempdir().unwrap();
-        let wfs = open_wfs(&dir);
-        let question = "Is the PR merged into the release branch?";
-        assert_eq!(question.split_whitespace().count(), 8);
-        // None provided: the code's ceiling.
-        assert!(wfs.is_status_question(question));
-        let provide = |words: usize| {
-            let text = edited(|f| {
-                f["id"] = json!(SHARED_FLOW_ID);
-                f["stages"][3]["params"]["max_question_words"] = json!(words);
-            });
-            let flows = crate::shared_flows::load(&[(SHARED_FLOW_ID, &text)]);
-            assert!(flows.broken.is_empty(), "{:?}", flows.broken);
-            wfs.set_shared_flows(flows);
-        };
-        provide(7);
-        assert!(!wfs.is_status_question(question));
-        provide(8);
-        assert!(wfs.is_status_question(question));
-        // Past the ceiling is the ceiling.
-        provide(1_000);
-        let long = format!("any news{}", " yet".repeat(MAX_STATUS_QUESTION_WORDS));
-        assert!(is_status_question_within(&long, usize::MAX), "{long}");
-        assert!(!wfs.is_status_question(&long));
+        assert_eq!((none.max_claims_per_section, none.max_claim_chars), (1, 1));
     }
 
     #[test]
