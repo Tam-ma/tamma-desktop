@@ -2465,6 +2465,13 @@ impl tamma_providers::driver::ApprovalHandler for BrainStepApprovals {
                         u64::try_from(gate_ctx.started_at.elapsed().as_millis())
                             .unwrap_or(u64::MAX),
                     );
+                } else {
+                    tracing::warn!(
+                        tool = %violation.tool_name,
+                        decision_key = gate.decision_key(),
+                        "held tool call denied with no decision row written: the workflow store \
+                         is closed"
+                    );
                 }
                 return (ApprovalDecision::deny(reason), false);
             }
@@ -2646,7 +2653,13 @@ fn decide_outside_allowlist_call(
     use tamma_workflows::engine::{HeldDenial, HeldToolCall, HeldToolDecision};
 
     let Some(w) = workflows.upgrade() else {
-        // The workflow store is closed (the daemon is stopping): there is nowhere to write.
+        // The workflow store is closed (the daemon is stopping): there is nowhere to write, so
+        // the call is denied (the safe outcome) and the missing row is logged.
+        tracing::warn!(
+            tool = %violation.tool_name,
+            decision_key = gate.decision_key(),
+            "held tool call denied with no decision row written: the workflow store is closed"
+        );
         return ApprovalDecision::deny(violation.denial_message());
     };
     // Each denial here is written (a terminal row under the gate's decision key) before it is

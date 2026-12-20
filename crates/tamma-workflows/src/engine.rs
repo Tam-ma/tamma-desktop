@@ -7766,7 +7766,7 @@ impl Workflows {
         // written before it is answered.
         enum Settled {
             Refuse(String),
-            Ask(WorkflowRow),
+            Ask(Box<WorkflowRow>),
         }
         enum Verdict {
             Allow,
@@ -7859,7 +7859,7 @@ impl Workflows {
                     audit.outcome = DecisionOutcome::Escalate;
                     audit.choice = None;
                     Verdict::Settled(match workflow {
-                        Some(wf) => Settled::Ask(wf.clone()),
+                        Some(wf) => Settled::Ask(Box::new(wf.clone())),
                         // No run inbox to ask the person in: refused.
                         None if storage_trouble => {
                             Settled::Refuse(crate::held_record::STORAGE_TROUBLE_NO_INBOX.to_owned())
