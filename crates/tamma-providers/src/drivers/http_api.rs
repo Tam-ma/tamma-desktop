@@ -25,8 +25,10 @@
 //! `function` tools); each call the model makes is first decided by the turn's approvals as
 //! `mcp__tamma__<tool>`, exactly as a harness's call is, then run by the `tamma` server, and
 //! its result goes back to the model. The person's added MCP servers are reached only through
-//! `tamma`'s `tamma_mcp_*` tools. The loop is bounded by the turn's `max_turns` (or
-//! [`MAX_TOOL_ROUNDS`]); the last request offers no tools, so the model must answer.
+//! `tamma`'s `tamma_mcp_*` tools. When the turn carries an explicit `max_turns`, the loop is
+//! bounded by it (the last request offers no tools, so the model must answer); when `max_turns`
+//! is unset, the loop runs without a hidden round cap until the model answers or the turn is
+//! cancelled.
 //!
 //! The driver contract is blocking, so each call runs its own single-threaded Tokio runtime on a
 //! scoped worker thread (safe to call from inside or outside an existing runtime).
@@ -1606,14 +1608,27 @@ impl Framer {
 // The turn.
 // ---------------------------------------------------------------------------------------------
 
-async fn read_error_body(resp: reqwest::Response, control: &TurnControl) -> String {
+async fn read_error_body(
+    resp: reqwest::Response,
+    control: &TurnControl,
+    deadline: tokio::time::Instant,
+) -> Result<String, ProviderError> {
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::new();
+    let read_cap = (tokio::time::Instant::now() + Duration::from_secs(10)).min(deadline);
     loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+        }
         let next = tokio::select! {
             n = stream.next() => n,
-            () = wait_cancelled(control) => None,
-            () = tokio::time::sleep(Duration::from_secs(10)) => None,
+            () = wait_cancelled(control) => return Err(cancelled_error(false)),
+            () = tokio::time::sleep_until(read_cap) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+                }
+                None
+            }
         };
         match next {
             Some(Ok(chunk)) => {
@@ -1626,7 +1641,7 @@ async fn read_error_body(resp: reqwest::Response, control: &TurnControl) -> Stri
             _ => break,
         }
     }
-    String::from_utf8_lossy(&buf).into_owned()
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 async fn stream_turn(
@@ -1635,9 +1650,17 @@ async fn stream_turn(
     sink: &dyn TurnEventSink,
     control: &TurnControl,
     limits: HttpLimits,
+    remaining: Duration,
 ) -> Result<(TurnOutcome, Vec<ToolCall>), ProviderError> {
-    let deadline = tokio::time::Instant::now() + limits.turn_timeout;
-    let client = client(limits)?;
+    if remaining.is_zero() {
+        return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+    }
+    let deadline = tokio::time::Instant::now() + remaining;
+    let bounded_limits = HttpLimits {
+        connect_timeout: limits.connect_timeout.min(remaining),
+        ..limits
+    };
+    let client = client(bounded_limits)?;
     let model = requested_model(&plan);
     let send = client
         .post(&plan.url)
@@ -1657,7 +1680,7 @@ async fn stream_turn(
         sink.on_event(e);
     }
     if !(200..300).contains(&status) {
-        let body = read_error_body(resp, control).await;
+        let body = read_error_body(resp, control, deadline).await?;
         if control.is_cancelled() {
             return Err(cancelled_error(false));
         }
@@ -1767,8 +1790,6 @@ async fn stream_turn(
 // Tamma's own tool loop.
 // ---------------------------------------------------------------------------------------------
 
-/// The most model requests one turn makes when the turn names no `max_turns`.
-pub const MAX_TOOL_ROUNDS: u16 = 24;
 /// The most tool calls one model reply may ask for.
 const MAX_CALLS_PER_REPLY: usize = 16;
 /// The longest tool result handed back to the model.
@@ -2029,8 +2050,12 @@ impl HttpApiDriver {
         let first = self.plan(ctx, req)?;
         let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
         validate_servers(&servers)?;
-        let budget = req.max_turns.unwrap_or(MAX_TOOL_ROUNDS).max(1);
-        let tools_allowed = req.allowed_tools.is_none() && budget > 1;
+        let budget = req.max_turns.map(|n| u64::from(n.max(1)));
+        let tools_allowed = req.allowed_tools.is_none() && budget.is_none_or(|b| b > 1);
+        // One absolute deadline across the entire turn (tool host setup, all HTTP rounds,
+        // error body reads, approvals, and tool executions). Rounds inside this window are
+        // unlimited when `max_turns` is `None`.
+        let loop_deadline = std::time::Instant::now() + self.limits.turn_timeout;
         let mut host = if tools_allowed {
             self.tools.open(ctx, &servers)?
         } else {
@@ -2089,7 +2114,42 @@ impl HttpApiDriver {
                 tool_activity,
             })
         };
-        for round in 0..budget {
+        let mut round: u64 = 0;
+        loop {
+            if exec.cancel.is_cancelled() {
+                let mut e = cancelled_error(tool_activity);
+                if let Some(partial) = build_partial(
+                    usage,
+                    cost,
+                    cost_incomplete,
+                    reported,
+                    &models,
+                    &per_model_usage,
+                    &launched_model,
+                    tool_activity,
+                ) {
+                    e = e.with_partial_outcome(partial);
+                }
+                return Err(e);
+            }
+            let remaining = loop_deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                let mut e =
+                    ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain();
+                if let Some(partial) = build_partial(
+                    usage,
+                    cost,
+                    cost_incomplete,
+                    reported,
+                    &models,
+                    &per_model_usage,
+                    &launched_model,
+                    tool_activity,
+                ) {
+                    e = e.with_partial_outcome(partial);
+                }
+                return Err(e);
+            }
             let mut this = match plan.take() {
                 Some(p) => p,
                 None => match self.plan(ctx, req) {
@@ -2111,7 +2171,7 @@ impl HttpApiDriver {
                     }
                 },
             };
-            let last = round + 1 >= budget;
+            let last = budget.is_some_and(|b| round + 1 >= b);
             convo.apply(
                 &mut this.body,
                 (!catalog.is_empty() && !last).then_some(&offered),
@@ -2122,7 +2182,7 @@ impl HttpApiDriver {
             let limits = self.limits;
             let api = self.api;
             let (mut outcome, calls) = match run_isolated(move || async move {
-                stream_turn(api, this, sink.as_ref(), &control, limits).await
+                stream_turn(api, this, sink.as_ref(), &control, limits, remaining).await
             })
             .map_err(|e| scrub_error(e, scrub.as_deref()))
             {
@@ -2214,9 +2274,33 @@ impl HttpApiDriver {
                 outcome.tool_activity = tool_activity;
                 return Ok(outcome);
             };
-            if exec.cancel.is_cancelled() {
-                let mut e = cancelled_error(tool_activity);
+            let attach_partial = |mut e: ProviderError,
+                                  usage: TokenUsage,
+                                  cost: Option<i64>,
+                                  cost_incomplete: bool,
+                                  reported: crate::driver::UsageReported,
+                                  models: &crate::driver::TurnModelTracker,
+                                  per_model_usage: &[crate::driver::ModelTokenUsage],
+                                  launched_model: &Option<String>,
+                                  tool_activity: bool|
+             -> ProviderError {
                 if let Some(partial) = build_partial(
+                    usage,
+                    cost,
+                    cost_incomplete,
+                    reported,
+                    models,
+                    per_model_usage,
+                    launched_model,
+                    tool_activity,
+                ) {
+                    e = e.with_partial_outcome(partial);
+                }
+                e
+            };
+            if exec.cancel.is_cancelled() {
+                return Err(attach_partial(
+                    cancelled_error(tool_activity),
                     usage,
                     cost,
                     cost_incomplete,
@@ -2225,10 +2309,20 @@ impl HttpApiDriver {
                     &per_model_usage,
                     &launched_model,
                     tool_activity,
-                ) {
-                    e = e.with_partial_outcome(partial);
-                }
-                return Err(e);
+                ));
+            }
+            if std::time::Instant::now() >= loop_deadline {
+                return Err(attach_partial(
+                    ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
+                    usage,
+                    cost,
+                    cost_incomplete,
+                    reported,
+                    &models,
+                    &per_model_usage,
+                    &launched_model,
+                    tool_activity,
+                ));
             }
             let calls = calls
                 .into_iter()
@@ -2243,10 +2337,56 @@ impl HttpApiDriver {
                 .collect::<Vec<_>>();
             let mut results = Vec::with_capacity(calls.len());
             for call in &calls {
+                if exec.cancel.is_cancelled() {
+                    return Err(attach_partial(
+                        cancelled_error(tool_activity),
+                        usage,
+                        cost,
+                        cost_incomplete,
+                        reported,
+                        &models,
+                        &per_model_usage,
+                        &launched_model,
+                        tool_activity,
+                    ));
+                }
+                if std::time::Instant::now() >= loop_deadline {
+                    return Err(attach_partial(
+                        ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
+                        usage,
+                        cost,
+                        cost_incomplete,
+                        reported,
+                        &models,
+                        &per_model_usage,
+                        &launched_model,
+                        tool_activity,
+                    ));
+                }
                 tool_activity = true;
-                results.push(run_tool(exec, tools.as_mut(), &catalog, call));
+                let res = match run_tool(exec, tools.as_mut(), &catalog, call, loop_deadline) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return Err(attach_partial(
+                            e,
+                            usage,
+                            cost,
+                            cost_incomplete,
+                            reported,
+                            &models,
+                            &per_model_usage,
+                            &launched_model,
+                            tool_activity,
+                        ));
+                    }
+                };
+                results.push(res);
             }
             convo.push_round(&outcome.output, &calls, &results);
+            round += 1;
+            if budget.is_some_and(|b| round >= b) {
+                break;
+            }
         }
         let mut e = ProviderError::new(
             ErrorKind::Unknown,
@@ -2270,19 +2410,25 @@ impl HttpApiDriver {
 
 /// Runs one tool the model asked for: the turn's approvals decide it as
 /// `mcp__tamma__<tool>` (as any harness would ask), then the `tamma` server runs it. Returns
-/// the text handed back to the model and whether it is an error.
+/// the text handed back to the model and whether it is an error, or a timeout error if
+/// `loop_deadline` is reached.
 fn run_tool(
     exec: &TurnExecutionContext,
     host: &mut dyn ToolHost,
     catalog: &[McpTool],
     call: &ToolCall,
-) -> (String, bool) {
+    loop_deadline: std::time::Instant,
+) -> Result<(String, bool), ProviderError> {
     if !catalog.iter().any(|t| t.name == call.name) {
-        return (format!("unknown tool `{}`", call.name), true);
+        return Ok((format!("unknown tool `{}`", call.name), true));
     }
     let Ok(arguments) = call_arguments(&call.arguments) else {
-        return ("the tool arguments are not a JSON object".to_owned(), true);
+        return Ok(("the tool arguments are not a JSON object".to_owned(), true));
     };
+    let remaining = loop_deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+    }
     let name = format!("{TAMMA_TOOL_PREFIX}{}", call.name);
     let req = crate::driver::ApprovalRequest {
         request_id: format!("http-{}", uuid::Uuid::new_v4().simple()),
@@ -2297,10 +2443,13 @@ fn run_tool(
     let decision = if exec.cancel.is_cancelled() {
         crate::driver::ApprovalDecision::deny("the turn is being cancelled")
     } else {
-        exec.decide(&req)
+        exec.decide_within(&req, remaining)
     };
+    if std::time::Instant::now() >= loop_deadline {
+        return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+    }
     if let crate::driver::ApprovalDecision::Deny { reason } = decision {
-        return (format!("Tamma did not allow this call: {reason}"), true);
+        return Ok((format!("Tamma did not allow this call: {reason}"), true));
     }
     exec.sink.on_event(TurnEvent::ToolCallStarted {
         call_id: call.id.clone(),
@@ -2308,14 +2457,17 @@ fn run_tool(
         input: arguments.clone(),
         tool_set: None,
     });
-    // A cancelled turn stops waiting on the call (an approval the server is waiting for
-    // included) within a moment.
+    // A cancelled or timed-out turn stops waiting on the call within a moment.
     let cancel = &exec.cancel;
-    let (text, is_error) =
-        match host.call_cancellable(&call.name, &arguments, &|| cancel.is_cancelled()) {
-            Ok(r) => (r.text(), r.is_error),
-            Err(e) => (e.to_string(), true),
-        };
+    let (text, is_error) = match host.call_cancellable(&call.name, &arguments, &|| {
+        cancel.is_cancelled() || std::time::Instant::now() >= loop_deadline
+    }) {
+        Ok(r) => (r.text(), r.is_error),
+        Err(e) => (e.to_string(), true),
+    };
+    if std::time::Instant::now() >= loop_deadline {
+        return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+    }
     let text = tamma_core::redact::truncate_to_budget(&text, MAX_TOOL_RESULT).into_owned();
     exec.sink.on_event(TurnEvent::ToolCallCompleted {
         call_id: call.id.clone(),
@@ -2323,7 +2475,7 @@ fn run_tool(
         is_error,
         exit_code: None,
     });
-    (text, is_error)
+    Ok((text, is_error))
 }
 
 /// `reasoning_effort` for OpenAI's reasoning models (`o1`/`o3`/`o4`/`gpt-5` and later) on

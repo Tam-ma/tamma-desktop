@@ -148,6 +148,18 @@ Shepherd rulings on the re-review at `e1b77291a`:
   there: Tamma can't place it, so the rule fails closed, stricter than Git for Windows, which
   reads it as `NUL`. A test that means "an empty config" makes an empty file.
 
+- Merging #860 (step tool allowlists) had one text conflict and several faults git could not
+  show. Its held-call commit guard and its one-pass in-scope check called functions that now
+  take an environment (compile errors). Two more compiled and were silently weaker: a Tamma AI
+  step's approvals never got the environment the hub launches its agent with (the hub recorded
+  it in a slot nothing read, so `ReadPolicy::shell_env()` there meant tammad's own), and the
+  Codex read check for a turn with no policy of its own had the same gap. Both now read the
+  launch's. After merging a change to a function's signature, also look for places that build
+  the value with `..Default::default()`: the compiler can't name those.
+- A held `git commit` is refused by the rules (101) before the commit guard is asked, so a test
+  that only sends one passes with the guard broken. `held_inherited_env` starts past the rules
+  (an answer worked out beforehand, a recorded allow) and keeps a control that is allowed.
+
 - The mutation run at `9061d9d30` (25 mutations, one per rule this PR adds) turned a test red
   every time, after the rounds that were checked by compiling only: baseline 858/858 in
   tamma-decide and 30/30 in the providers tests this PR touches.

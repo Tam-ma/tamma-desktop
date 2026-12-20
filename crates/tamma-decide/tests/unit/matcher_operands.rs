@@ -1233,7 +1233,8 @@ fn a_directory_created_since_path_lookup_is_included_in_the_recursive_search_bud
         &super::ShippedLevels,
     )
     .unwrap();
-    assert_eq!(result.action_id, "shell.run");
+    assert_eq!(result.action_id, "unknown");
+    assert_eq!(result.level, crate::decision::ALWAYS_HUMAN);
 }
 
 /// With no home folder of its own, the context finds git's home settings through `HOME` in its
@@ -1779,5 +1780,94 @@ fn a_line_value_overrides_by_the_platforms_spelling_rule() {
         assert_eq!(other_spelling, Some(vec![some("/x"), some("/inherited")]));
     } else {
         assert_eq!(other_spelling, Some(vec![some("/inherited")]));
+    }
+}
+
+/// R6-P2-7: An incomplete sensitive-file walk (entry or time budget exhausted) MUST fail closed
+/// at ALWAYS_HUMAN (101) / `unknown`, NEVER lowering a 101 secret-bearing archive or search down
+/// to level 85 or 90.
+#[test]
+fn incomplete_sensitive_file_walk_never_lowers_level_below_always_human() {
+    const COMMANDS: [&str; 3] = ["tar -cf out.tar .", "rg --hidden KEY .", "grep -r KEY ."];
+    let dir = tempfile::tempdir().unwrap();
+    let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
+    for d in 0..30 {
+        let sub = root.join(format!("pkg-{d:02}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        for f in 0..100 {
+            std::fs::write(sub.join(format!("f_{f:02}.txt")), "x\n").unwrap();
+        }
+    }
+    let matrix = crate::matrix::shipped_matrix();
+    let map = super::CommandMap::builtin_ref();
+    // Nothing is inherited: an unknown environment alone could hold these commands at 101.
+    let known_env = crate::matrix::InheritedEnv::empty_known;
+
+    // Without the secret file, a finished walk leaves every one of these below 101, so the 101s
+    // below are the walk's.
+    for cmd in COMMANDS {
+        let ctx = super::MatchContext::for_run(&root)
+            .with_inherited_env(known_env())
+            .with_walk_budget(std::time::Duration::from_secs(30));
+        let cls = super::classify_call_with_map(
+            matrix,
+            &ctx,
+            &super::ToolCall::Bash {
+                command: cmd.to_owned(),
+            },
+            map,
+            &super::ShippedLevels,
+        );
+        assert!(
+            cls.level < crate::decision::ALWAYS_HUMAN,
+            "`{cmd}` with no secret file and a finished walk: {cls:?}"
+        );
+    }
+
+    // Secret file placed late in the tree (after 3,000 normal files).
+    std::fs::write(root.join("pkg-29/.env"), "API_KEY=secret\n").unwrap();
+
+    // Generous budget finds `.env` in `tar` -> `fs.read.secrets` (101).
+    let generous_ctx = super::MatchContext::for_run(&root)
+        .with_inherited_env(known_env())
+        .with_walk_budget(std::time::Duration::from_secs(30));
+    let tar_full = super::classify_call_with_map(
+        matrix,
+        &generous_ctx,
+        &super::ToolCall::Bash {
+            command: "tar -cf out.tar .".to_owned(),
+        },
+        map,
+        &super::ShippedLevels,
+    );
+    assert_eq!(
+        tar_full.level,
+        crate::decision::ALWAYS_HUMAN,
+        "generous tar walk should hit fs.read.secrets (101): {tar_full:?}"
+    );
+
+    // Exhausted walk (tiny entry cap or 1 ms walk cap) MUST STILL return ALWAYS_HUMAN (101),
+    // never lowering to shell.run (85) or 90.
+    for cmd in COMMANDS {
+        let tight_ctx = super::MatchContext::for_run(&root)
+            .with_inherited_env(known_env())
+            .with_tree_walk_entry_cap(50)
+            .with_walk_cap(std::time::Duration::from_millis(1));
+        let cls = super::classify_call_with_map(
+            matrix,
+            &tight_ctx,
+            &super::ToolCall::Bash {
+                command: cmd.to_owned(),
+            },
+            map,
+            &super::ShippedLevels,
+        );
+        assert_eq!(
+            cls.level,
+            crate::decision::ALWAYS_HUMAN,
+            "incomplete walk for `{cmd}` must fail closed at ALWAYS_HUMAN (101), got {} ({})",
+            cls.action_id,
+            cls.level
+        );
     }
 }

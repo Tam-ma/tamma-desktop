@@ -308,6 +308,9 @@ pub struct MatchContext {
     /// Test builds only: a shipped build always uses `MAX_WALK_DURATION`.
     #[cfg(any(test, feature = "test-fixtures"))]
     walk_budget: std::time::Duration,
+    /// Optional tighter walk cap for latency-bounded paths (e.g. held tool-call rules gate).
+    /// Can only shorten the walk budget; never exceeds `MAX_WALK_DURATION`.
+    walk_cap: Option<std::time::Duration>,
 }
 
 impl Default for MatchContext {
@@ -355,6 +358,7 @@ impl Default for MatchContext {
             tree_walk_entry_cap: MAX_TREE_WALK_ENTRIES,
             #[cfg(any(test, feature = "test-fixtures"))]
             walk_budget: MAX_WALK_DURATION,
+            walk_cap: None,
         }
     }
 }
@@ -440,18 +444,32 @@ impl MatchContext {
         self
     }
 
+    /// Tightens the recursive walk deadline for latency-bounded paths (e.g. the 100 ms
+    /// held-call rules gate). Can only shorten the budget; never exceeds `MAX_WALK_DURATION`.
+    pub fn with_walk_cap(mut self, cap: std::time::Duration) -> Self {
+        self.walk_cap = Some(cap.min(MAX_WALK_DURATION));
+        self
+    }
+
     /// The deadline for walks that start now.
     #[cfg(any(test, feature = "test-fixtures"))]
     fn walk_deadline_from_now(&self) -> std::time::Instant {
         let now = std::time::Instant::now();
-        now.checked_add(self.walk_budget)
+        let budget = match self.walk_cap {
+            Some(cap) => self.walk_budget.min(cap),
+            None => self.walk_budget,
+        };
+        now.checked_add(budget)
             .unwrap_or_else(|| now + MAX_WALK_DURATION)
     }
 
     /// The deadline for walks that start now.
     #[cfg(not(any(test, feature = "test-fixtures")))]
     fn walk_deadline_from_now(&self) -> std::time::Instant {
-        std::time::Instant::now() + MAX_WALK_DURATION
+        let budget = self
+            .walk_cap
+            .map_or(MAX_WALK_DURATION, |cap| cap.min(MAX_WALK_DURATION));
+        std::time::Instant::now() + budget
     }
 
     /// Returns a fresh working clone with canonicalized existing roots and a clean per-call cache/budget.
@@ -12825,8 +12843,7 @@ fn walk_single_root_for_sensitive_files(
         for entry in entries.flatten() {
             local_entries += 1;
             let over_count = prior_entries.saturating_add(local_entries) > entry_cap;
-            let timed_out =
-                (local_entries & 255) == 0 && std::time::Instant::now() >= walk_deadline;
+            let timed_out = (local_entries & 63) == 0 && std::time::Instant::now() >= walk_deadline;
             if over_count || timed_out {
                 outcome = TreeWalkOutcome::OverBudget;
                 break 'bfs;
@@ -13273,7 +13290,6 @@ fn walk_recursive_search_targets(
                             || short_flag_contains(a, 'g')))
             });
     let skip_dotfiles = cmd0 == "rg" && !rg_inspects_hidden;
-    let mut saw_over_budget = false;
     let mut saw_search_sensitive = false;
     let mut seen_roots: BTreeSet<PathBuf> = BTreeSet::new();
 
@@ -13359,17 +13375,17 @@ fn walk_recursive_search_targets(
                     }
                 }
                 TreeWalkOutcome::OverBudget => {
-                    if in_rr {
-                        return Some(unknown_classification(1));
-                    }
-                    saw_over_budget = true;
+                    // An incomplete sensitive-file walk could have missed a secret file (e.g.
+                    // `.env` in an archive or recursive search target); fail closed at
+                    // ALWAYS_HUMAN (101), never downgrade to a lower fallback level (85/90).
+                    return Some(unknown_classification(1));
                 }
                 TreeWalkOutcome::Clean => {}
             }
         }
     }
 
-    if saw_search_sensitive || saw_over_budget {
+    if saw_search_sensitive {
         return Some(bash_fallback(matrix, ctx, resolver, elevated, true, 0, 1));
     }
     None
