@@ -1990,6 +1990,89 @@ fn without_a_usable_stop_flow_leftovers_stay_and_that_is_said() {
     }
 }
 
+/// #966 review, nit: what a hold says (held, leftovers_stop_started, released, and
+/// UNAVAILABLE when no flow stops leftovers) names no process, no folder, nothing of another
+/// project, and nothing of another project's turn.
+#[test]
+fn what_a_hold_says_names_no_process_folder_or_other_project() {
+    for stop_provided in [true, false] {
+        let (h, repo) = Harness::new().with_git();
+        let wf = open(&h);
+        let os = Os::with(&[(RECORDED, 111), (OTHERS, 444), (OTHERS_AGENT, 555)]);
+        use_os(&wf, &os);
+        let mine = live_run(&wf, "proj");
+        let theirs = live_run(&wf, "other");
+        recorded(&wf, "proj", "run-gone", RECORDED);
+        recorded(&wf, "other", &theirs, OTHERS);
+        wf.set_turn_owners(Arc::new(|turn: &str| {
+            (turn == "turn-theirs").then(|| TurnOwner {
+                workflow_id: "devrun-theirs".into(),
+                project_id: Some("other".into()),
+            })
+        }));
+        let _theirs_agent = {
+            let _turn = tamma_core::agent_pids::enter_turn("turn-theirs");
+            wf.config().ports.agent_pids.register(OTHERS_AGENT)
+        };
+        let machine = Machine::new(LoadReading {
+            busiest: Ok(vec![busy(RECORDED), busy(OTHERS), busy(OTHERS_AGENT)]),
+            ..low_memory()
+        });
+        let provided = if stop_provided {
+            flows()
+        } else {
+            common::sample_flows(&[(CHECK_FLOW, &common::sample_check())])
+        };
+        gate(&wf, machine.clone(), provided);
+        let step = {
+            let wf = wf.clone();
+            std::thread::spawn(move || wf.heavy_step(Some(&mine), HeavyKind::TestRun, || ()))
+        };
+        if stop_provided {
+            wait_for(&h, "leftovers_stop_started");
+        } else {
+            h.wait_for_events(|events| {
+                events
+                    .iter()
+                    .find(|e| e.event_type == UNAVAILABLE_EVENT)
+                    .map(|_| ())
+            });
+        }
+        machine.set(calm());
+        later(&h, &wf, LOOK);
+        step.join().unwrap().unwrap();
+        wait_for(&h, "released");
+        let said: Vec<String> = [HELD_EVENT, UNAVAILABLE_EVENT]
+            .into_iter()
+            .flat_map(|ty| h.events_of(ty))
+            .map(|e| e.to_string())
+            .collect();
+        assert!(said.iter().any(|t| t.contains("\"held\"")), "{said:?}");
+        assert_eq!(
+            said.iter().any(|t| t.contains("heavy-hold")),
+            !stop_provided,
+            "{said:?}"
+        );
+        let base = h.base.to_string_lossy().into_owned();
+        let repo = repo.to_string_lossy().into_owned();
+        for text in &said {
+            for pid in [RECORDED, OTHERS, OTHERS_AGENT] {
+                assert!(!text.contains(&pid.to_string()), "{text}");
+            }
+            for theirs in [
+                theirs.as_str(),
+                "\"other\"",
+                "turn-theirs",
+                "devrun-theirs",
+                base.as_str(),
+                repo.as_str(),
+            ] {
+                assert!(!text.contains(theirs), "{text}");
+            }
+        }
+    }
+}
+
 /// A stop run already going answers the start: nothing new started, so nothing says it did.
 #[test]
 fn a_hold_or_a_check_that_joins_a_running_stop_does_not_say_it_started_one() {
