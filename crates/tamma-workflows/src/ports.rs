@@ -2819,6 +2819,51 @@ pub struct EffectRequest {
     pub merge_allowed: bool,
 }
 
+/// One small edit to a stale pull request, made by `status-answer`'s fix-stale step after the
+/// edit's action gate allowed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StaleEdit {
+    /// Replace one line of the description (`from`, found exactly once) with `to`.
+    PrBody {
+        repo: String,
+        number: u64,
+        from: String,
+        to: String,
+    },
+    /// Take the label `remove` off the pull request, and put `add` on it when given.
+    PrLabel {
+        repo: String,
+        number: u64,
+        remove: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        add: Option<String>,
+    },
+}
+
+impl StaleEdit {
+    /// The repository (`owner/name`) and pull request number the edit changes.
+    pub fn pull_request(&self) -> (&str, u64) {
+        match self {
+            Self::PrBody { repo, number, .. } | Self::PrLabel { repo, number, .. } => {
+                (repo, *number)
+            }
+        }
+    }
+}
+
+/// A [`StaleEdit`] with what the forge needs to make it once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleEditRequest {
+    /// Stable idempotency key: the same edit in the same run always has the same key.
+    pub effect_key: String,
+    pub project_id: String,
+    pub workflow_id: String,
+    #[serde(default)]
+    pub repo_path: Option<PathBuf>,
+    pub edit: StaleEdit,
+}
+
 /// Remote forge (Git push, pull requests, merges).
 pub trait Forge: Send + Sync + Debug {
     fn skip(&self, _req: &EffectRequest) -> Result<Option<Value>, PortError> {
@@ -2832,6 +2877,20 @@ pub trait Forge: Send + Sync + Debug {
     /// the fetched remote default branch.
     fn lands_remotely(&self, _project_id: &str, _repo: &std::path::Path) -> bool {
         false
+    }
+    /// Makes one stale-item edit, reading the pull request first: `{"changed": false}` when
+    /// it already says what the edit would make it say (an edit is never made twice).
+    fn edit_stale(&self, _req: &StaleEditRequest) -> Result<Value, PortError> {
+        Err(PortError::fatal(
+            "no forge connector here can edit a pull request",
+        ))
+    }
+    /// Whether Tamma opened the pull request `req` edits (the `pr.author` fact of
+    /// `forge.pr.edit`), as the forge connector recorded it.
+    fn pr_opened_by_tamma(&self, _req: &StaleEditRequest) -> Result<bool, PortError> {
+        Err(PortError::fatal(
+            "no forge connector here can tell who opened a pull request",
+        ))
     }
 }
 
@@ -2852,11 +2911,25 @@ impl Forge for NoForge {
     }
 }
 
+/// A [`RecordingForge`] pull request.
+#[derive(Debug, Clone, Default)]
+struct FakePr {
+    body: String,
+    labels: Vec<String>,
+    by_tamma: bool,
+}
+
 /// Idempotent in-memory forge that records every effect.
 #[derive(Debug, Default)]
 pub struct RecordingForge {
     done: Mutex<Vec<(EffectRequest, Value)>>,
     remote: std::sync::atomic::AtomicBool,
+    /// Pull requests a stale edit may change.
+    prs: Mutex<std::collections::BTreeMap<(String, u64), FakePr>>,
+    /// Stale edits by effect key, with their results.
+    stale_edits: Mutex<Vec<(StaleEditRequest, Value)>>,
+    /// Errors the next stale edits fail with, in order.
+    stale_failures: Mutex<VecDeque<PortError>>,
 }
 
 impl RecordingForge {
@@ -2873,6 +2946,35 @@ impl RecordingForge {
     /// Distinct effects performed, in order.
     pub fn performed(&self) -> Vec<(EffectRequest, Value)> {
         lock(&self.done).clone()
+    }
+
+    /// Adds a pull request that stale edits may change; `by_tamma` when Tamma opened it.
+    pub fn seed_pr(&self, repo: &str, number: u64, body: &str, labels: &[&str], by_tamma: bool) {
+        lock(&self.prs).insert(
+            (repo.to_owned(), number),
+            FakePr {
+                body: body.to_owned(),
+                labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+                by_tamma,
+            },
+        );
+    }
+
+    /// A seeded pull request's description and labels as they are now.
+    pub fn pr(&self, repo: &str, number: u64) -> Option<(String, Vec<String>)> {
+        lock(&self.prs)
+            .get(&(repo.to_owned(), number))
+            .map(|p| (p.body.clone(), p.labels.clone()))
+    }
+
+    /// The next stale edit fails with `error` (writing nothing).
+    pub fn fail_next_stale_edit(&self, error: PortError) {
+        lock(&self.stale_failures).push_back(error);
+    }
+
+    /// Distinct stale edits asked for (one per effect key), in order.
+    pub fn stale_edits(&self) -> Vec<(StaleEditRequest, Value)> {
+        lock(&self.stale_edits).clone()
     }
 }
 
@@ -2902,6 +3004,84 @@ impl Forge for RecordingForge {
 
     fn lands_remotely(&self, _project_id: &str, _repo: &std::path::Path) -> bool {
         self.remote.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn edit_stale(&self, req: &StaleEditRequest) -> Result<Value, PortError> {
+        let mut edits = lock(&self.stale_edits);
+        if let Some((_, v)) = edits.iter().find(|(r, _)| r.effect_key == req.effect_key) {
+            return Ok(v.clone());
+        }
+        if let Some(e) = lock(&self.stale_failures).pop_front() {
+            return Err(e);
+        }
+        let (repo, number) = req.edit.pull_request();
+        let mut prs = lock(&self.prs);
+        let Some(pr) = prs.get_mut(&(repo.to_owned(), number)) else {
+            return Err(PortError::fatal("no such pull request"));
+        };
+        let refused = |code: &str| PortError {
+            reason: Some(code.to_owned()),
+            ..PortError::fatal("refused")
+        };
+        let changed = match &req.edit {
+            StaleEdit::PrBody { from, to, .. } => {
+                if !pr.by_tamma {
+                    return Err(refused("FORGE.NOT_OWN_PR"));
+                }
+                // One whole line, exactly once (as the connector does).
+                let lines: Vec<&str> = pr.body.split('\n').collect();
+                let hits = lines
+                    .iter()
+                    .filter(|l| l.strip_suffix('\r').unwrap_or(l) == from)
+                    .count();
+                match hits {
+                    0 => false,
+                    1 => {
+                        pr.body = lines
+                            .iter()
+                            .map(|l| {
+                                let bare = l.strip_suffix('\r').unwrap_or(l);
+                                if bare == from {
+                                    format!("{to}{}", &l[bare.len()..])
+                                } else {
+                                    (*l).to_owned()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        true
+                    }
+                    _ => {
+                        return Err(PortError::fatal(
+                            "the line is in the description more than once",
+                        ))
+                    }
+                }
+            }
+            StaleEdit::PrLabel { remove, add, .. } => {
+                let had = pr.labels.len();
+                pr.labels.retain(|l| !l.eq_ignore_ascii_case(remove));
+                let mut changed = pr.labels.len() != had;
+                if let Some(add) = add
+                    .as_ref()
+                    .filter(|a| !pr.labels.iter().any(|l| l.eq_ignore_ascii_case(a)))
+                {
+                    pr.labels.push(add.clone());
+                    changed = true;
+                }
+                changed
+            }
+        };
+        let result = json!({"changed": changed});
+        edits.push((req.clone(), result.clone()));
+        Ok(result)
+    }
+
+    fn pr_opened_by_tamma(&self, req: &StaleEditRequest) -> Result<bool, PortError> {
+        let (repo, number) = req.edit.pull_request();
+        Ok(lock(&self.prs)
+            .get(&(repo.to_owned(), number))
+            .is_some_and(|p| p.by_tamma))
     }
 }
 
