@@ -705,13 +705,25 @@ async fn requirements_question_is_answered_on_the_wait_that_produced_it() {
 
     let err = s
         .svc
-        .requirements_respond(&asked.run_token, "wrong-wait", "answer")
+        .requirements_respond(
+            &started.run_id,
+            &asked.run_token,
+            "wrong-wait",
+            "answer",
+            None,
+        )
         .await
         .unwrap_err();
     assert_eq!(err.stable_code(), "BRAIN.STALE_STEP");
     let resumed = s
         .svc
-        .requirements_respond(&asked.run_token, &wait.wait_id, "answer")
+        .requirements_respond(
+            &started.run_id,
+            &asked.run_token,
+            &wait.wait_id,
+            "answer",
+            None,
+        )
         .await
         .unwrap();
     let Decision::Execute(next) = resumed.decision else {
@@ -754,7 +766,13 @@ async fn approving_requirements_hands_the_same_document_to_the_next_workflow() {
     };
     let approved = s
         .svc
-        .requirements_respond(&written.run_token, &wait.wait_id, "approve")
+        .requirements_respond(
+            &started.run_id,
+            &written.run_token,
+            &wait.wait_id,
+            "approve",
+            None,
+        )
         .await
         .unwrap();
     let Decision::Complete(done) = approved.decision else {
@@ -764,4 +782,94 @@ async fn approving_requirements_hands_the_same_document_to_the_next_workflow() {
     assert!(done
         .document
         .is_some_and(|d| d.sha256 == "a".repeat(64) && d.byte_len == 42));
+}
+
+#[tokio::test]
+async fn mock_brain_records_user_skipped_only_when_user_chooses_proceed() {
+    use tamma_brain_client::protocol::{AnsweredBy, Decision, NextStepRequest};
+    let s = seat("pro", Engine::Full).await;
+    s.svc
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap();
+
+    for (cid, answered_by, expected_reason) in [
+        ("proceed-user", Some(AnsweredBy::User), "user_skipped"),
+        (
+            "proceed-auto",
+            Some(AnsweredBy::Auto),
+            "skipped_not_by_person",
+        ),
+        ("proceed-none", None, "skipped_not_by_person"),
+    ] {
+        let started = s.svc.requirements_start(context(), cid).await.unwrap();
+        let assessed = s
+            .svc
+            .requirements_next_step(&NextStepRequest {
+                run_token: started.run_token,
+                step_seq: started.directive.step_seq,
+                stage_id: started.directive.stage_id,
+                receipt: serde_json::from_value(
+                    json!({"status":"succeeded","requirements":{"verdict":"clarify"}}),
+                )
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+        let Decision::Execute(ask) = assessed.decision else {
+            panic!("ask step missing")
+        };
+        let asked = s
+            .svc
+            .requirements_next_step(&NextStepRequest {
+                run_token: assessed.run_token,
+                step_seq: ask.step_seq,
+                stage_id: ask.stage_id,
+                receipt: serde_json::from_value(json!({
+                    "status":"succeeded",
+                    "requirements":{"questions":[{"text":"Format?","options":["CSV","JSON"]}]}
+                }))
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+        let Decision::AwaitHuman(ask_wait) = asked.decision else {
+            panic!("ask wait missing")
+        };
+        let proceeded = s
+            .svc
+            .requirements_respond(
+                &started.run_id,
+                &asked.run_token,
+                &ask_wait.wait_id,
+                "proceed",
+                answered_by,
+            )
+            .await
+            .unwrap();
+        let Decision::Execute(write) = proceeded.decision else {
+            panic!("write step missing")
+        };
+        let doc = json!({"kind":"plan","sha256":"b".repeat(64),"byte_len":64});
+        let written = s
+            .svc
+            .requirements_next_step(&NextStepRequest {
+                run_token: proceeded.run_token,
+                step_seq: write.step_seq,
+                stage_id: write.stage_id,
+                receipt: serde_json::from_value(json!({"status":"succeeded","documents":[doc]}))
+                    .unwrap(),
+            })
+            .await
+            .unwrap();
+        let Decision::AwaitHuman(approve_wait) = written.decision else {
+            panic!("approve wait missing")
+        };
+        assert_eq!(approve_wait.assumed, Some(true));
+        assert_eq!(
+            approve_wait.assumption_reason.as_deref(),
+            Some(expected_reason),
+            "cid={cid}"
+        );
+    }
 }

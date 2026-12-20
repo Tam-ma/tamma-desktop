@@ -20,6 +20,14 @@ fn fixtures_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/document-contracts/fixtures")
 }
 
+/// Desktop-only kinds (`epic`, `stories`) are not in the SaaS contract; their golden fixtures
+/// live in this crate and are checked the same way.
+const DESKTOP_ONLY: &[&str] = &["epic", "stories"];
+
+fn desktop_fixtures_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/documents")
+}
+
 struct Fixture {
     file: String,
     layer: Option<String>,
@@ -28,7 +36,12 @@ struct Fixture {
 }
 
 fn load(contract: &str, category: &str) -> Vec<Fixture> {
-    let dir = fixtures_root().join(contract).join(category);
+    let root = if DESKTOP_ONLY.contains(&contract) {
+        desktop_fixtures_root()
+    } else {
+        fixtures_root()
+    };
+    let dir = root.join(contract).join(category);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };

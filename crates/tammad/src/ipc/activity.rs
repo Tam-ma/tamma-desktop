@@ -626,43 +626,55 @@ fn stage_label(stage: &str) -> String {
 
 fn agent_id_for_stage(stage: &str) -> &'static str {
     match stage {
-        "brief" => "planner",
+        "brief" | "plan" => "architect",
         "research" => "researcher",
-        "ambiguity" => "analyst",
-        "plan" => "planner",
+        "ambiguity" | "triage" => "product_owner",
         "test_spec" | "test_plan" => "tester",
-        "implement" => "implementer",
+        "implement" => "developer",
         "diff_review" | "review" => "reviewer",
         "push" | "pr" | "merge" => "forge",
-        "triage" => "triager",
         _ => "agent",
     }
 }
 
+/// The canonical role an agent id names (`implementer` is `developer`, a record written
+/// before D15-1 as `lead` is `product_owner`), or the id itself when it names no role.
 fn canonical_agent(raw: &str) -> String {
-    match raw {
-        "orc" => "orchestrator".into(),
-        "developer" => "implementer".into(),
-        "qa" => "tester".into(),
-        other => other.into(),
+    match tamma_providers::roles::routing_role(raw) {
+        Some(role) => role.as_str().to_owned(),
+        None => raw.to_owned(),
     }
 }
 
+/// What the activity feed calls an agent: its canonical role's name (any older name reads as
+/// its role), Tamma for the orchestrator and Tamma's own decisions.
 fn agent_label(id: &str) -> String {
-    match id {
-        "orchestrator" | "orc" | "jev" | "decisions" => "Tamma".into(),
-        "implementer" | "developer" => "Developer".into(),
-        "reviewer" => "Reviewer".into(),
-        "tester" | "qa" => "Tester".into(),
-        "planner" => "Planner".into(),
-        "architect" => "Architect".into(),
-        "repairer" => "Fixer".into(),
-        "researcher" => "Researcher".into(),
-        "analyst" => "Analyst".into(),
-        "forge" => "Release agent".into(),
-        "triager" => "Triage agent".into(),
-        _ => "Agent".into(),
+    use tamma_providers::roles::CanonicalRole as R;
+    if matches!(id, "jev" | "decisions") {
+        return "Tamma".into();
     }
+    if id == "forge" {
+        return "Release agent".into();
+    }
+    match tamma_providers::roles::routing_role(id) {
+        Some(R::Orchestrator) => "Tamma",
+        Some(R::ProductOwner) => "Product owner",
+        Some(R::Developer) => "Developer",
+        Some(R::Devops) => "DevOps",
+        Some(R::Sre) => "SRE",
+        Some(R::Tester) => "Tester",
+        Some(R::Architect) => "Architect",
+        Some(R::Reviewer) => "Reviewer",
+        Some(R::Pentester) => "Pentester",
+        Some(R::TechWriter) => "Tech writer",
+        Some(R::UxDesigner) => "UX designer",
+        Some(R::Researcher) => "Researcher",
+        Some(R::Dba) => "DBA",
+        Some(R::ScrumMaster) => "Scrum master",
+        Some(R::Support) => "Support",
+        None => "Agent",
+    }
+    .into()
 }
 
 fn safe_action_label(action_id: Option<&str>) -> String {
@@ -1834,7 +1846,7 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 event,
                 project,
                 run,
-                Some(record.role),
+                Some(record.effective_role()),
                 ActivityCategory::Usage,
                 "Turn usage",
                 Some(detail),
@@ -1891,25 +1903,61 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
         }
         "WORKFLOW.COMPLETION.CHECKED" => {
             let verdict = p.get("verdict").and_then(Value::as_str);
-            let done = verdict == Some("all_done");
+            let outside_checks: Vec<String> = p
+                .get("cannot_check_here")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| {
+                    let text = entry["text"].as_str()?.trim();
+                    if text.is_empty() {
+                        return None;
+                    }
+                    let dep = entry["dependency"].as_str().unwrap_or_default().trim();
+                    let reason = entry["reason"].as_str().unwrap_or_default().trim();
+                    if !dep.is_empty() && !reason.is_empty() {
+                        Some(format!("{text} ({dep}: {reason})"))
+                    } else if !reason.is_empty() {
+                        Some(format!("{text} ({reason})"))
+                    } else {
+                        Some(text.to_owned())
+                    }
+                })
+                .collect();
+            let done_with_outside = verdict == Some("done_with_outside_checks")
+                || (verdict == Some("all_done") && !outside_checks.is_empty());
+            let plain_all_done = verdict == Some("all_done") && outside_checks.is_empty();
             let checks = p
                 .get("checks")
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len);
+            let title = if plain_all_done {
+                "Done — everything you asked for is finished"
+            } else if done_with_outside {
+                "Done — outside checks remain"
+            } else if verdict == Some("ready_to_merge") {
+                "Ready to merge — your work is on its branch"
+            } else {
+                "Completion checked — some work remains"
+            };
+            let detail = if done_with_outside && !outside_checks.is_empty() {
+                format!(
+                    "{checks} completion checks recorded · Can't be checked here: {}",
+                    outside_checks.join("; ")
+                )
+            } else {
+                format!("{checks} completion checks recorded")
+            };
             let mut completion = item(
                 event,
                 project,
                 run,
                 Some("orchestrator".into()),
                 ActivityCategory::Completion,
-                match verdict {
-                    Some("all_done") => "Done — everything you asked for is finished",
-                    Some("ready_to_merge") => "Ready to merge — your work is on its branch",
-                    _ => "Completion checked — some work remains",
-                },
-                Some(format!("{checks} completion checks recorded")),
+                title,
+                Some(detail),
             );
-            completion.done_stamp = done;
+            completion.done_stamp = plain_all_done;
             completion.tamma_decided = true;
             completion
         }
@@ -2306,7 +2354,7 @@ fn matches(item: &ActivityItem, filters: &Filters) -> bool {
         || filters
             .agent
             .as_ref()
-            .is_some_and(|id| item.agent_id.as_ref() != Some(id))
+            .is_some_and(|id| item.agent_id.as_deref() != Some(canonical_agent(id).as_str()))
         || filters.only_tamma && !item.tamma_decided
     {
         return false;
@@ -2962,6 +3010,9 @@ mod tests {
                 billing: "api".into(),
                 model: "claude-sonnet-4-5".into(),
                 model_source: ModelSource::Reported,
+                pricing_model: None,
+                model_usage: Vec::new(),
+                multi_model_single_total: false,
                 tokens: TurnTokens {
                     input: TokenCount::reported(100),
                     output: TokenCount::reported(20),
@@ -3571,7 +3622,7 @@ mod tests {
             (
                 title.to_owned(),
                 category.to_owned(),
-                "implementer".to_owned(),
+                "developer".to_owned(),
             )
         };
         let list = call(
@@ -3745,11 +3796,12 @@ mod tests {
             Some(base(json!({"agent": "implementer", "limit": 20}))),
         )
         .unwrap();
+        assert!(!agent["items"].as_array().unwrap().is_empty());
         assert!(agent["items"]
             .as_array()
             .unwrap()
             .iter()
-            .all(|item| item["agent_id"] == "implementer"));
+            .all(|item| item["agent_id"] == "developer"));
         let other = call(
             &store,
             "activity.list",
@@ -5148,5 +5200,76 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn completion_checked_with_outside_checks_projects_as_finished_with_list() {
+        let mut context = ProjectionContext::default();
+
+        // 1. Distinct `done_with_outside_checks` verdict projects as finished with outside list,
+        //    NOT "Completion checked — some work remains", and never carries the plain all_done stamp.
+        let event = case(
+            "WORKFLOW.COMPLETION.CHECKED",
+            json!({
+                "verdict": "done_with_outside_checks",
+                "checks": [{"id": "tests", "ok": true}, {"id": "ask_completed", "ok": true}],
+                "cannot_check_here": [{
+                    "text": "Verify an in-place refresh in a subscribed calendar",
+                    "dependency": "subscribed calendar",
+                    "limitation": "not_installed",
+                    "reason": "Requires a real third-party calendar app"
+                }]
+            }),
+        );
+        let projected = project_event(&mut context, &event).expect("projected");
+        assert_eq!(projected.title, "Done — outside checks remain");
+        assert!(!projected.done_stamp);
+        let detail = projected.detail.as_deref().unwrap_or_default();
+        assert!(
+            detail.contains("Verify an in-place refresh in a subscribed calendar")
+                && detail.contains("subscribed calendar")
+                && detail.contains("Requires a real third-party calendar app"),
+            "detail must list outside checks: {detail}"
+        );
+
+        // 2. Legacy `all_done` event that carries `cannot_check_here` also projects as
+        //    "Done — outside checks remain" with the outside-check list.
+        let legacy = case(
+            "WORKFLOW.COMPLETION.CHECKED",
+            json!({
+                "verdict": "all_done",
+                "checks": [{"id": "tests", "ok": true}],
+                "cannot_check_here": [{
+                    "text": "Verify PayPal checkout completes",
+                    "dependency": "PayPal",
+                    "limitation": "no_account_or_credentials",
+                    "reason": "No PayPal credentials here"
+                }]
+            }),
+        );
+        let projected_legacy = project_event(&mut context, &legacy).expect("projected");
+        assert_eq!(projected_legacy.title, "Done — outside checks remain");
+        assert!(!projected_legacy.done_stamp);
+        let legacy_detail = projected_legacy.detail.as_deref().unwrap_or_default();
+        assert!(
+            legacy_detail.contains("Verify PayPal checkout completes")
+                && legacy_detail.contains("PayPal")
+                && legacy_detail.contains("No PayPal credentials here"),
+            "legacy detail must list outside checks: {legacy_detail}"
+        );
+    }
+
+    #[test]
+    fn legacy_cost_record_projects_routed_owner_role_in_activity() {
+        let mut context = ProjectionContext::default();
+        let mut payload = usage();
+        payload["role"] = json!("developer");
+        payload["work_role"] = json!("architect");
+        payload["routing_role"] = json!("planner");
+        let projected =
+            project_event(&mut context, &case("COST.TURN.RECORDED", payload)).expect("projected");
+        assert_eq!(projected.agent_id.as_deref(), Some("architect"));
+        assert_eq!(projected.agent_label.as_deref(), Some("Architect"));
+    }
+
     mod decision_records;
 }

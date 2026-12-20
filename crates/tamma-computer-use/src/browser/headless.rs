@@ -29,6 +29,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const NAV_TIMEOUT: Duration = Duration::from_secs(25);
 const SHUTDOWN_CDP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PENDING_REQUEST_METHODS: usize = 1024;
+const MAX_RECENT_FAILED_URLS: usize = 256;
 
 /// Environment variable to override the Chromium / Chrome binary path.
 pub const HEADLESS_BROWSER_ENV: &str = "TAMMA_HEADLESS_BROWSER";
@@ -344,23 +345,218 @@ impl Drop for ChromeProcessGuard {
     }
 }
 
+const MAX_TRACKED_ICON_LOADERS: usize = 32;
+
+#[derive(Debug, Clone)]
+struct PendingRequestMeta {
+    seq: u64,
+    method: String,
+    url: Option<String>,
+    initiator_type: Option<String>,
+    loader_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct FailedResponseInfo {
+    seq: u64,
+    url: String,
+}
+
 #[derive(Debug, Default)]
 struct RequestMethodTracker {
     next_seq: u64,
-    methods: HashMap<String, (u64, String)>,
+    methods: HashMap<String, PendingRequestMeta>,
     order: VecDeque<(u64, String)>,
+    next_failed_seq: u64,
+    recent_failed_responses: HashMap<String, FailedResponseInfo>,
+    failed_order: VecDeque<(u64, String)>,
+    top_frame_id: Option<String>,
+    current_loader_id: Option<String>,
+    declared_icons_by_loader: HashMap<String, HashSet<String>>,
+    declared_icons_bytes_by_loader: HashMap<String, usize>,
+    /// Loaders for which an earlier declared-icon snapshot failed, timed out, overflowed its
+    /// count/byte cap, or had a missing observer — treated as "unknown" so collection fails
+    /// closed (404 blocks) rather than assuming no icon was declared.
+    uncertain_icon_loaders: HashSet<String>,
+    uncertain_without_loader: bool,
+    snapshotted_icon_loaders: HashSet<String>,
+    declared_loader_order: VecDeque<String>,
+    /// Active isolated-world `executionContextId` for [`DECLARED_ICONS_WORLD_NAME`] per `frameId`.
+    icon_worlds_by_frame: HashMap<String, i64>,
+    /// Chrome's own favicon requests (browser-initiated `GET`, resource type `Other`) for the
+    /// current document that have started but not finished, by request id, with their URL and
+    /// when the backend first saw them start (when it drained `Network.requestWillBeSent`, which
+    /// can be a little after Chrome sent them).
+    favicon_fetches_in_flight: HashMap<String, (String, Instant)>,
+    /// True once one of Chrome's favicon requests for the current document has finished, with
+    /// any status. See [`HeadlessChromiumBackend::wait_for_document_favicon`].
+    favicon_fetch_finished: bool,
+    /// Icon URLs (without fragment) whose favicon request finished in this tab, with any status.
+    /// Chrome remembers the outcome and does not request them again for later documents.
+    fetched_icon_urls: HashSet<String>,
+    /// Top-level documents committed in this tab (counts `loaderId` changes).
+    document_commits: u64,
+    /// True once the current top-level document fired `load`.
+    document_loaded: bool,
+    /// True between `Page.frameStartedLoading` and `Page.frameStoppedLoading` of the top frame.
+    top_frame_loading: bool,
+    /// The loader whose declared-icons read saw an icon link with a non-http(s) URL, such as a
+    /// `data:` icon (the read lists http(s) icons only).
+    non_http_icon_loader: Option<String>,
 }
 
 impl RequestMethodTracker {
+    /// Forgets the current document's favicon and `load` progress before a new document loads.
+    /// Icon URLs fetched for earlier documents are kept.
+    fn reset_favicon_fetch(&mut self) {
+        self.favicon_fetches_in_flight.clear();
+        self.favicon_fetch_finished = false;
+        self.document_loaded = false;
+    }
+
+    /// Whether Chrome is still expected to request an icon for the current document at
+    /// `page_url`: an http(s) page whose icon candidates (its declared http(s) icons, or
+    /// `/favicon.ico` of its origin when it declares none) include none that Chrome already
+    /// fetched in this tab. Chrome requests no icon for other pages, `data:` icons, or an icon
+    /// whose result it remembers from an earlier document.
+    fn favicon_fetch_expected(&self, page_url: &str) -> bool {
+        let origin = origin_of(page_url);
+        if origin == "null" {
+            return false;
+        }
+        let Some(loader_id) = self.current_loader_id.as_deref() else {
+            return true;
+        };
+        // Without a declared-icons read for this document, what it declares is unknown.
+        if self.uncertain_icon_loaders.contains(loader_id)
+            || !self.has_snapshotted_loader(loader_id)
+        {
+            return true;
+        }
+        let declared = self.declared_icons_for(loader_id);
+        let candidates: Vec<String> = if declared.is_empty() {
+            // Chrome probes `/favicon.ico` only while no icon is declared; a document whose only
+            // icons are `data:` (or other non-http) URLs declares one but needs no request.
+            if self.non_http_icon_loader.as_deref() == Some(loader_id) {
+                return false;
+            }
+            vec![format!("{origin}/favicon.ico")]
+        } else {
+            declared
+                .iter()
+                .filter(|url| origin_of(url) != "null")
+                .map(|url| strip_fragment(url).to_owned())
+                .collect()
+        };
+        !candidates.is_empty()
+            && !candidates
+                .iter()
+                .any(|url| self.fetched_icon_urls.contains(url))
+    }
+
+    /// Notes a request that is one of Chrome's own favicon fetches for the current document: a
+    /// browser-initiated (`initiator.type == "other"`) `GET` of resource type `Other`.
+    fn note_request_started(
+        &mut self,
+        request_id: &str,
+        method: Option<&str>,
+        url: Option<&str>,
+        resource_type: Option<&str>,
+        initiator_type: Option<&str>,
+        loader_id: Option<&str>,
+    ) {
+        let is_favicon_like = method.is_none_or(|m| m.eq_ignore_ascii_case("GET"))
+            && resource_type.is_some_and(|t| t.eq_ignore_ascii_case("other"))
+            && initiator_type.is_some_and(|t| t.eq_ignore_ascii_case("other"))
+            && non_empty_url(loader_id).is_none_or(|lid| {
+                self.current_loader_id
+                    .as_deref()
+                    .is_none_or(|cur| cur == lid)
+            });
+        if is_favicon_like {
+            // A redirect sends `requestWillBeSent` again with the same id and the target URL;
+            // keep the URL Chrome first asked for, which is the one it will not ask for again.
+            self.favicon_fetches_in_flight
+                .entry(request_id.to_owned())
+                .or_insert_with(|| {
+                    (
+                        strip_fragment(url.unwrap_or_default()).to_owned(),
+                        Instant::now(),
+                    )
+                });
+        }
+    }
+
+    /// Notes that a request finished or failed. A cancelled favicon request has no result, so
+    /// Chrome will request that icon again: it neither ends the wait nor counts as fetched.
+    fn note_request_done(&mut self, request_id: &str, canceled: bool) {
+        if let Some((url, _)) = self.favicon_fetches_in_flight.remove(request_id) {
+            if canceled {
+                return;
+            }
+            self.favicon_fetch_finished = true;
+            if self.fetched_icon_urls.len() >= MAX_FETCHED_ICON_URLS {
+                self.fetched_icon_urls.clear();
+            }
+            self.fetched_icon_urls.insert(url);
+        }
+    }
+
+    /// Whether one of Chrome's favicon requests for the current document is in flight and the
+    /// backend saw it start less than `max_age` ago. One that has taken longer is not waited for
+    /// again, so a single hung icon is waited for once.
+    fn favicon_fetch_pending(&self, now: Instant, max_age: Duration) -> bool {
+        self.favicon_fetches_in_flight
+            .values()
+            .any(|(_, started)| now.saturating_duration_since(*started) < max_age)
+    }
+
+    #[cfg(test)]
     fn record(&mut self, request_id: &str, method: &str) {
-        let method = method.trim();
-        if method.is_empty() {
+        self.record_request(request_id, Some(method), None, None, None);
+    }
+
+    fn record_request(
+        &mut self,
+        request_id: &str,
+        method: Option<&str>,
+        url: Option<&str>,
+        initiator_type: Option<&str>,
+        loader_id: Option<&str>,
+    ) {
+        let method = method.map(str::trim).filter(|m| !m.is_empty());
+        let url = url.map(str::trim).filter(|u| !u.is_empty());
+        let initiator_type = initiator_type.map(str::trim).filter(|t| !t.is_empty());
+        let loader_id = loader_id.map(str::trim).filter(|l| !l.is_empty());
+        if method.is_none() && url.is_none() && initiator_type.is_none() && loader_id.is_none() {
             return;
         }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
-        self.methods
-            .insert(request_id.to_owned(), (seq, method.to_owned()));
+        let prev = self.methods.get(request_id);
+        let resolved_method = method
+            .map(str::to_owned)
+            .or_else(|| prev.map(|m| m.method.clone()))
+            .unwrap_or_else(|| "GET".to_owned());
+        let resolved_url = url
+            .map(str::to_owned)
+            .or_else(|| prev.and_then(|m| m.url.clone()));
+        let resolved_initiator = initiator_type
+            .map(str::to_owned)
+            .or_else(|| prev.and_then(|m| m.initiator_type.clone()));
+        let resolved_loader = loader_id
+            .map(str::to_owned)
+            .or_else(|| prev.and_then(|m| m.loader_id.clone()));
+        self.methods.insert(
+            request_id.to_owned(),
+            PendingRequestMeta {
+                seq,
+                method: resolved_method,
+                url: resolved_url,
+                initiator_type: resolved_initiator,
+                loader_id: resolved_loader,
+            },
+        );
         self.order.push_back((seq, request_id.to_owned()));
         while self.methods.len() > MAX_PENDING_REQUEST_METHODS {
             let Some((oldest_seq, oldest_id)) = self.order.pop_front() else {
@@ -369,7 +565,7 @@ impl RequestMethodTracker {
             if self
                 .methods
                 .get(&oldest_id)
-                .is_some_and(|(current_seq, _)| *current_seq == oldest_seq)
+                .is_some_and(|meta| meta.seq == oldest_seq)
             {
                 self.methods.remove(&oldest_id);
             }
@@ -377,14 +573,168 @@ impl RequestMethodTracker {
         self.compact_order_if_needed();
     }
 
+    fn record_failed_response(&mut self, request_id: &str, url: &str) {
+        let url = url.trim();
+        if url.is_empty() {
+            return;
+        }
+        let seq = self.next_failed_seq;
+        self.next_failed_seq = self.next_failed_seq.wrapping_add(1);
+        self.recent_failed_responses.insert(
+            request_id.to_owned(),
+            FailedResponseInfo {
+                seq,
+                url: url.to_owned(),
+            },
+        );
+        self.failed_order.push_back((seq, request_id.to_owned()));
+        while self.recent_failed_responses.len() > MAX_RECENT_FAILED_URLS {
+            let Some((oldest_seq, oldest_id)) = self.failed_order.pop_front() else {
+                break;
+            };
+            if self
+                .recent_failed_responses
+                .get(&oldest_id)
+                .is_some_and(|info| info.seq == oldest_seq)
+            {
+                self.recent_failed_responses.remove(&oldest_id);
+            }
+        }
+        if self.failed_order.len() > MAX_RECENT_FAILED_URLS * 2 {
+            self.failed_order.retain(|(seq, id)| {
+                self.recent_failed_responses
+                    .get(id)
+                    .is_some_and(|info| info.seq == *seq)
+            });
+        }
+    }
+
     fn get(&self, request_id: &str) -> Option<&str> {
+        self.methods.get(request_id).map(|m| m.method.as_str())
+    }
+
+    fn initiator_type(&self, request_id: &str) -> Option<&str> {
         self.methods
             .get(request_id)
-            .map(|(_, method)| method.as_str())
+            .and_then(|m| m.initiator_type.as_deref())
+    }
+
+    fn loader_id(&self, request_id: &str) -> Option<&str> {
+        self.methods
+            .get(request_id)
+            .and_then(|m| m.loader_id.as_deref())
+    }
+
+    fn ensure_icon_loader_tracked(&mut self, loader_id: &str) {
+        let already_tracked = self.declared_icons_by_loader.contains_key(loader_id)
+            || self.uncertain_icon_loaders.contains(loader_id)
+            || self.snapshotted_icon_loaders.contains(loader_id);
+        if !already_tracked {
+            self.declared_loader_order.push_back(loader_id.to_owned());
+            while self.declared_loader_order.len() > MAX_TRACKED_ICON_LOADERS {
+                let Some(oldest) = self.declared_loader_order.pop_front() else {
+                    break;
+                };
+                self.declared_icons_by_loader.remove(&oldest);
+                self.declared_icons_bytes_by_loader.remove(&oldest);
+                self.uncertain_icon_loaders.remove(&oldest);
+                self.snapshotted_icon_loaders.remove(&oldest);
+            }
+        }
+    }
+
+    fn record_declared_icons(&mut self, loader_id: &str, urls: impl IntoIterator<Item = String>) {
+        if loader_id.is_empty() {
+            return;
+        }
+        self.ensure_icon_loader_tracked(loader_id);
+        self.snapshotted_icon_loaders.insert(loader_id.to_owned());
+        if self.uncertain_icon_loaders.contains(loader_id) {
+            return;
+        }
+        let set = self
+            .declared_icons_by_loader
+            .entry(loader_id.to_owned())
+            .or_default();
+        let bytes = self
+            .declared_icons_bytes_by_loader
+            .entry(loader_id.to_owned())
+            .or_insert(0);
+        for url in urls {
+            let trimmed = url.trim();
+            if trimmed.is_empty() || set.contains(trimmed) {
+                continue;
+            }
+            if set.len() >= MAX_DECLARED_ICONS_PER_LOADER
+                || bytes.saturating_add(trimmed.len()) > MAX_DECLARED_ICONS_BYTES_PER_LOADER
+            {
+                self.uncertain_icon_loaders.insert(loader_id.to_owned());
+                break;
+            }
+            *bytes += trimmed.len();
+            set.insert(trimmed.to_owned());
+        }
+    }
+
+    fn mark_declared_icons_unknown(&mut self, loader_id: Option<&str>) {
+        match loader_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(lid) => {
+                self.ensure_icon_loader_tracked(lid);
+                self.uncertain_icon_loaders.insert(lid.to_owned());
+            }
+            None => {
+                self.uncertain_without_loader = true;
+            }
+        }
+    }
+
+    fn is_declared_icons_unknown(&self, loader_id: Option<&str>) -> bool {
+        match loader_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(lid) => self.uncertain_icon_loaders.contains(lid),
+            None => self.uncertain_without_loader,
+        }
+    }
+
+    fn has_snapshotted_loader(&self, loader_id: &str) -> bool {
+        self.snapshotted_icon_loaders.contains(loader_id)
+    }
+
+    fn record_icon_world(&mut self, frame_id: &str, context_id: i64) {
+        if !frame_id.is_empty() {
+            self.icon_worlds_by_frame
+                .insert(frame_id.to_owned(), context_id);
+        }
+    }
+
+    fn remove_icon_world(&mut self, context_id: i64) {
+        self.icon_worlds_by_frame
+            .retain(|_, cid| *cid != context_id);
+    }
+
+    fn clear_icon_worlds(&mut self) {
+        self.icon_worlds_by_frame.clear();
+    }
+
+    fn icon_world_for_frame(&self, frame_id: &str) -> Option<i64> {
+        self.icon_worlds_by_frame.get(frame_id).copied()
+    }
+
+    fn declared_icons_for(&self, loader_id: &str) -> Vec<String> {
+        self.declared_icons_by_loader
+            .get(loader_id)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn url(&self, request_id: &str) -> Option<&str> {
+        self.recent_failed_responses
+            .get(request_id)
+            .map(|info| info.url.as_str())
+            .or_else(|| self.methods.get(request_id).and_then(|m| m.url.as_deref()))
     }
 
     fn remove(&mut self, request_id: &str) -> Option<String> {
-        let removed = self.methods.remove(request_id).map(|(_, method)| method);
+        let removed = self.methods.remove(request_id).map(|m| m.method);
         if self.methods.is_empty() {
             self.order.clear();
         } else {
@@ -395,13 +745,27 @@ impl RequestMethodTracker {
 
     fn compact_order_if_needed(&mut self) {
         if self.order.len() > MAX_PENDING_REQUEST_METHODS * 2 {
-            self.order.retain(|(seq, id)| {
-                self.methods
-                    .get(id)
-                    .is_some_and(|(current_seq, _)| current_seq == seq)
-            });
+            self.order
+                .retain(|(seq, id)| self.methods.get(id).is_some_and(|meta| meta.seq == *seq));
         }
     }
+}
+
+/// `url` without its `#fragment`.
+fn strip_fragment(url: &str) -> &str {
+    url.split_once('#').map_or(url, |(head, _)| head)
+}
+
+fn non_empty_url(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn first_frame_url(stack_trace: &Value) -> Option<String> {
+    stack_trace["callFrames"]
+        .as_array()
+        .and_then(|frames| frames.iter().find_map(|f| non_empty_url(f["url"].as_str())))
 }
 
 struct TabSessionRef<'a> {
@@ -415,9 +779,19 @@ struct TabSessionRef<'a> {
 }
 
 impl TabSessionRef<'_> {
-    fn push_response(&mut self, req_id: Option<&str>, rtype: Option<&str>, resp: &Value) {
+    fn push_response(
+        &mut self,
+        req_id: Option<&str>,
+        rtype: Option<&str>,
+        event_loader_id: Option<&str>,
+        resp: &Value,
+    ) -> bool {
         let url = resp["url"].as_str().unwrap_or_default().to_owned();
         let status = resp["status"].as_u64().unwrap_or(0) as u16;
+        let status_text = resp
+            .get("statusText")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let resource_type = rtype
             .filter(|s| !s.is_empty())
             .unwrap_or("other")
@@ -426,18 +800,50 @@ impl TabSessionRef<'_> {
             .and_then(|id| self.request_methods.get(id))
             .unwrap_or("GET")
             .to_owned();
+        let initiator_type = req_id
+            .and_then(|id| self.request_methods.initiator_type(id))
+            .map(str::to_owned);
+        let loader_id = non_empty_url(event_loader_id).or_else(|| {
+            req_id
+                .and_then(|id| self.request_methods.loader_id(id))
+                .map(str::to_owned)
+        });
+        let mut saw_favicon_candidate = false;
         if !url.is_empty() {
+            if status >= 400 {
+                if let Some(id) = req_id {
+                    self.request_methods.record_failed_response(id, &url);
+                }
+            }
+            if is_browser_favicon_probe_network(
+                &method,
+                &url,
+                status,
+                &resource_type,
+                initiator_type.as_deref(),
+            ) && (loader_id.is_none()
+                || loader_id.as_deref() == self.request_methods.current_loader_id.as_deref())
+            {
+                saw_favicon_candidate = true;
+            }
             self.network.push(NetworkEntry {
                 method,
                 url,
                 status,
+                status_text,
                 resource_type,
                 request_headers: Vec::new(),
+                request_id: non_empty_url(req_id),
+                initiator_type,
+                loader_id,
             });
         }
+        saw_favicon_candidate
     }
 
-    fn ingest(&mut self, events: Vec<CdpEvent>) {
+    fn ingest(&mut self, events: Vec<CdpEvent>) -> bool {
+        let start_console_len = self.console.len();
+        let mut saw_favicon_candidate = false;
         for ev in events {
             if ev.session_id.as_deref() != Some(self.session_id) {
                 continue;
@@ -475,10 +881,13 @@ impl TabSessionRef<'_> {
                                 .join(" ")
                         })
                         .unwrap_or_default();
+                    let url = first_frame_url(&ev.params["stackTrace"]);
                     if !text.is_empty() {
                         self.console.push(ConsoleEntry {
                             level: level.to_owned(),
                             text,
+                            url,
+                            request_id: None,
                         });
                     }
                 }
@@ -489,19 +898,33 @@ impl TabSessionRef<'_> {
                         .or_else(|| details["text"].as_str())
                         .unwrap_or("uncaught exception")
                         .to_owned();
+                    let url = non_empty_url(details["url"].as_str())
+                        .or_else(|| first_frame_url(&details["stackTrace"]));
                     self.console.push(ConsoleEntry {
                         level: "error".to_owned(),
                         text,
+                        url,
+                        request_id: None,
                     });
                 }
                 "Log.entryAdded" => {
                     let entry = &ev.params["entry"];
                     let level = entry["level"].as_str().unwrap_or("info");
                     let text = entry["text"].as_str().unwrap_or_default();
-                    let url = entry["url"].as_str().unwrap_or_default();
-                    // Ignore automatic browser /favicon.ico 404 probes on local dev servers.
-                    let is_favicon_probe = url.ends_with("/favicon.ico") && text.contains("404");
-                    if !text.is_empty() && !is_favicon_probe {
+                    let network_req_id = non_empty_url(entry["networkRequestId"].as_str());
+                    let network_req_url = network_req_id
+                        .as_deref()
+                        .and_then(|id| self.request_methods.url(id))
+                        .map(str::to_owned);
+                    let url = non_empty_url(entry["url"].as_str())
+                        .or(network_req_url)
+                        .or_else(|| first_frame_url(&entry["stackTrace"]));
+                    // Always preserve `Log.entryAdded` entries (resolving `url` from
+                    // `networkRequestId` when known and keeping `request_id`). Do NOT drop
+                    // `/favicon.ico` 404s here: Chrome emits identical CDP metadata for its
+                    // automatic probe and for a page-declared `<link rel="icon" href="/favicon.ico">`,
+                    // so suppression requires checking the document's declared icons at collection time.
+                    if !text.is_empty() {
                         self.console.push(ConsoleEntry {
                             level: if level == "error" {
                                 "error".to_owned()
@@ -509,42 +932,77 @@ impl TabSessionRef<'_> {
                                 level.to_owned()
                             },
                             text: text.to_owned(),
+                            url,
+                            request_id: network_req_id,
                         });
                     }
                 }
                 "Network.requestWillBeSent" => {
                     let rtype = ev.params["type"].as_str();
                     let req_id = ev.params["requestId"].as_str();
+                    let loader_id = ev.params["loaderId"].as_str();
                     if let Some(redirect) =
                         ev.params.get("redirectResponse").filter(|v| v.is_object())
                     {
-                        self.push_response(req_id, rtype, redirect);
+                        if self.push_response(req_id, rtype, loader_id, redirect) {
+                            saw_favicon_candidate = true;
+                        }
                     }
                     if let Some(req_id) = req_id {
                         if !matches!(rtype.unwrap_or_default(), "WebSocket" | "EventSource") {
                             self.in_flight.insert(req_id.to_owned());
                         }
-                        if let Some(method) = ev.params["request"]["method"].as_str() {
-                            self.request_methods.record(req_id, method);
-                        }
+                        self.request_methods.note_request_started(
+                            req_id,
+                            ev.params["request"]["method"].as_str(),
+                            ev.params["request"]["url"].as_str(),
+                            rtype,
+                            ev.params["initiator"]["type"].as_str(),
+                            loader_id,
+                        );
+                        self.request_methods.record_request(
+                            req_id,
+                            ev.params["request"]["method"].as_str(),
+                            ev.params["request"]["url"].as_str(),
+                            ev.params["initiator"]["type"].as_str(),
+                            loader_id,
+                        );
                     }
                 }
                 "Network.loadingFinished" => {
                     if let Some(req_id) = ev.params["requestId"].as_str() {
                         self.in_flight.remove(req_id);
+                        self.request_methods.note_request_done(req_id, false);
                         self.request_methods.remove(req_id);
                     }
                 }
                 "Network.responseReceived" => {
-                    self.push_response(
+                    if self.push_response(
                         ev.params["requestId"].as_str(),
                         ev.params["type"].as_str(),
+                        ev.params["loaderId"].as_str(),
                         &ev.params["response"],
-                    );
+                    ) {
+                        saw_favicon_candidate = true;
+                    }
                 }
                 "Network.loadingFailed" => {
-                    let method = ev.params["requestId"]
-                        .as_str()
+                    let req_id_str = ev.params["requestId"].as_str();
+                    if let Some(req_id) = req_id_str {
+                        self.request_methods.note_request_done(
+                            req_id,
+                            ev.params["canceled"].as_bool() == Some(true),
+                        );
+                    }
+                    let initiator_type = req_id_str
+                        .and_then(|id| self.request_methods.initiator_type(id))
+                        .map(str::to_owned);
+                    let loader_id = non_empty_url(ev.params["loaderId"].as_str()).or_else(|| {
+                        req_id_str
+                            .and_then(|id| self.request_methods.loader_id(id))
+                            .map(str::to_owned)
+                    });
+                    let method = req_id_str
                         .and_then(|req_id| {
                             self.in_flight.remove(req_id);
                             self.request_methods.remove(req_id)
@@ -559,21 +1017,92 @@ impl TabSessionRef<'_> {
                         method,
                         url: format!("failed:{err}"),
                         status: 0,
+                        status_text: None,
                         resource_type: rtype,
                         request_headers: Vec::new(),
+                        request_id: non_empty_url(req_id_str),
+                        initiator_type,
+                        loader_id,
                     });
                 }
+                "Runtime.executionContextCreated" => {
+                    let ctx = &ev.params["context"];
+                    let is_icon_world = ctx["name"].as_str() == Some(DECLARED_ICONS_WORLD_NAME)
+                        && ctx["auxData"]["isDefault"].as_bool() == Some(false);
+                    if is_icon_world {
+                        if let (Some(cid), Some(fid)) = (
+                            ctx["id"].as_i64(),
+                            non_empty_url(ctx["auxData"]["frameId"].as_str()),
+                        ) {
+                            self.request_methods.record_icon_world(&fid, cid);
+                        }
+                    }
+                }
+                "Runtime.executionContextDestroyed" => {
+                    if let Some(cid) = ev.params["executionContextId"].as_i64() {
+                        self.request_methods.remove_icon_world(cid);
+                    }
+                }
+                "Runtime.executionContextsCleared" => {
+                    self.request_methods.clear_icon_worlds();
+                }
+                "Page.domContentEventFired"
+                | "Page.loadEventFired"
+                | "Page.navigatedWithinDocument" => {
+                    if ev.method == "Page.loadEventFired" {
+                        self.request_methods.document_loaded = true;
+                    }
+                    saw_favicon_candidate = true;
+                }
+                "Page.frameStartedLoading" | "Page.frameStoppedLoading" => {
+                    let frame_id = ev.params["frameId"].as_str();
+                    if frame_id.is_some()
+                        && frame_id == self.request_methods.top_frame_id.as_deref()
+                    {
+                        self.request_methods.top_frame_loading =
+                            ev.method == "Page.frameStartedLoading";
+                    }
+                }
                 "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
+                    let mut changed = false;
+                    if let Some(fid) = non_empty_url(ev.params["frame"]["id"].as_str()) {
+                        self.request_methods.top_frame_id = Some(fid);
+                    }
                     if let Some(u) = ev.params["frame"]["url"].as_str() {
                         if u != *self.url {
                             *self.url = u.to_owned();
-                            *self.document_seq += 1;
+                            changed = true;
                         }
+                    }
+                    if let Some(lid) = non_empty_url(ev.params["frame"]["loaderId"].as_str()) {
+                        if self.request_methods.current_loader_id.as_deref() != Some(lid.as_str()) {
+                            self.request_methods.current_loader_id = Some(lid);
+                            self.request_methods.uncertain_without_loader = false;
+                            self.request_methods.reset_favicon_fetch();
+                            self.request_methods.document_commits += 1;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        *self.document_seq += 1;
                     }
                 }
                 _ => {}
             }
         }
+
+        // Backfill missing `url` on any newly-appended console entries from this batch whose
+        // `networkRequestId` arrived before its `Network.requestWillBeSent` / `responseReceived`.
+        if self.console.len() > start_console_len {
+            for entry in &mut self.console[start_console_len..] {
+                if entry.url.is_none() {
+                    if let Some(req_id) = entry.request_id.as_deref() {
+                        entry.url = self.request_methods.url(req_id).map(str::to_owned);
+                    }
+                }
+            }
+        }
+        saw_favicon_candidate
     }
 }
 
@@ -589,11 +1118,15 @@ struct HeadlessTab {
     console: Vec<ConsoleEntry>,
     network: Vec<NetworkEntry>,
     in_flight: HashSet<String>,
+    /// True when `Page.addScriptToEvaluateOnNewDocument` installed [`DECLARED_ICONS_OBSERVER_JS`]
+    /// in [`DECLARED_ICONS_WORLD_NAME`] (always true in production `open_tab`).
+    observer_installed: bool,
+    favicon_wait: FaviconWaitLimits,
 }
 
 impl HeadlessTab {
     fn ingest(&mut self, events: Vec<CdpEvent>) {
-        TabSessionRef {
+        let should_snapshot_icons = TabSessionRef {
             session_id: &self.session_id,
             url: &mut self.url,
             document_seq: &mut self.document_seq,
@@ -603,6 +1136,128 @@ impl HeadlessTab {
             request_methods: &mut self.process.request_methods,
         }
         .ingest(events);
+        if should_snapshot_icons && self.observer_installed {
+            self.snapshot_declared_icons_now();
+        }
+    }
+
+    /// Reads declared `<link rel~="icon">` URLs from the [`DECLARED_ICONS_WORLD_NAME`] isolated
+    /// world for the top-level frame. When [`Self::observer_installed`] is true, reads the
+    /// pre-document observer's accumulated history plus a fresh scan and fails closed if the
+    /// observer is missing or reported an internal error.
+    fn eval_declared_icons_isolated(&mut self, timeout: Duration) -> Result<Vec<String>> {
+        let frame_id = match self.process.request_methods.top_frame_id.clone() {
+            Some(fid) => fid,
+            None => {
+                let tree = self.cdp.send_with_timeout(
+                    Some(&self.session_id),
+                    "Page.getFrameTree",
+                    json!({}),
+                    timeout,
+                )?;
+                let Some(fid) = non_empty_url(tree["frameTree"]["frame"]["id"].as_str()) else {
+                    return Err(CuError::internal("CDP Page.getFrameTree missing frame.id"));
+                };
+                self.process.request_methods.top_frame_id = Some(fid.clone());
+                fid
+            }
+        };
+        let context_id = match self.process.request_methods.icon_world_for_frame(&frame_id) {
+            Some(cid) => cid,
+            None => {
+                let world = self.cdp.send_with_timeout(
+                    Some(&self.session_id),
+                    "Page.createIsolatedWorld",
+                    json!({
+                        "frameId": frame_id,
+                        "worldName": DECLARED_ICONS_WORLD_NAME,
+                    }),
+                    timeout,
+                )?;
+                let Some(cid) = world.get("executionContextId").and_then(Value::as_i64) else {
+                    return Err(CuError::internal(
+                        "CDP Page.createIsolatedWorld missing executionContextId",
+                    ));
+                };
+                self.process
+                    .request_methods
+                    .record_icon_world(&frame_id, cid);
+                cid
+            }
+        };
+        let expression = if self.observer_installed {
+            DECLARED_ICONS_READ_JS
+        } else {
+            DECLARED_ICONS_JS
+        };
+        let res = self.cdp.send_with_timeout(
+            Some(&self.session_id),
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "contextId": context_id,
+                "returnByValue": true,
+                "awaitPromise": false,
+            }),
+            timeout,
+        )?;
+        if let Some(exc) = res.get("exceptionDetails") {
+            let msg = exc["exception"]["description"]
+                .as_str()
+                .or_else(|| exc["text"].as_str())
+                .unwrap_or("isolated declared icon evaluation failed");
+            return Err(CuError::internal(format!("headless eval error: {msg}")));
+        }
+        let val = &res["result"]["value"];
+        if val.get("non_http").and_then(Value::as_bool) == Some(true) {
+            self.process.request_methods.non_http_icon_loader =
+                self.process.request_methods.current_loader_id.clone();
+        }
+        let arr = if self.observer_installed {
+            if val.get("ok").and_then(Value::as_bool) != Some(true) {
+                let reason = if val.get("missing_observer").and_then(Value::as_bool) == Some(true) {
+                    "declared icon observer did not run in isolated world"
+                } else {
+                    "declared icon observer reported an error"
+                };
+                return Err(CuError::internal(reason));
+            }
+            val.get("urls").and_then(Value::as_array).ok_or_else(|| {
+                CuError::internal("declared icon observer did not return a urls array")
+            })?
+        } else {
+            val.as_array().ok_or_else(|| {
+                CuError::internal("declared icon inspection did not return a JSON array")
+            })?
+        };
+        Ok(arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Reads declared `<link rel~="icon">` URLs in the isolated world on page load or when a
+    /// candidate `/favicon.ico` 404 arrives (without recursing into `drain_cdp`), caching the
+    /// per-document union keyed by `loader_id`. Any eval error or timeout marks the loader as
+    /// unknown so collection fails closed instead of treating the failure as "no declared icon".
+    fn snapshot_declared_icons_now(&mut self) {
+        let loader_id = self.process.request_methods.current_loader_id.clone();
+        match self.eval_declared_icons_isolated(Duration::from_secs(2)) {
+            Ok(urls) => {
+                if let Some(lid) = loader_id {
+                    self.process
+                        .request_methods
+                        .record_declared_icons(&lid, urls);
+                }
+            }
+            Err(_) => {
+                self.process
+                    .request_methods
+                    .mark_declared_icons_unknown(loader_id.as_deref());
+            }
+        }
     }
 
     fn drain_cdp(&mut self) {
@@ -633,11 +1288,31 @@ struct HeadlessState {
     tabs: HashMap<String, HeadlessTab>,
 }
 
+/// How long the backend waits for Chrome's favicon requests. Production always uses
+/// [`FaviconWaitLimits::DEFAULT`].
+#[derive(Debug, Clone, Copy)]
+struct FaviconWaitLimits {
+    /// The longest a new document's first favicon request is waited for, and the longest one
+    /// favicon request is waited for, counted from when the backend saw it start.
+    per_request: Duration,
+    /// The longest a settle waits past its own cap for favicon requests, however many the page
+    /// starts.
+    past_settle_cap: Duration,
+}
+
+impl FaviconWaitLimits {
+    const DEFAULT: Self = Self {
+        per_request: FAVICON_FETCH_MAX_WAIT,
+        past_settle_cap: FAVICON_FETCH_MAX_WAIT,
+    };
+}
+
 /// Headless Chromium backend implementing [`BrowserBackend`].
 #[derive(Debug, Clone)]
 pub struct HeadlessChromiumBackend {
     binary: Option<PathBuf>,
     state: Arc<Mutex<HeadlessState>>,
+    favicon_wait: FaviconWaitLimits,
 }
 
 impl HeadlessChromiumBackend {
@@ -651,7 +1326,27 @@ impl HeadlessChromiumBackend {
         HeadlessChromiumBackend {
             binary,
             state: Arc::new(Mutex::new(HeadlessState::default())),
+            favicon_wait: FaviconWaitLimits::DEFAULT,
         }
+    }
+
+    /// Replaces the favicon waits of tabs opened from now on (both 5 s in production), so a
+    /// test can put the times at which it passes and fails far apart.
+    /// - `per_request`: how long one of Chrome's favicon requests is waited for, from when the
+    ///   backend saw it start, and how long a new document's first one is waited for.
+    /// - `past_settle_cap`: how long a settle waits in all, past its own cap, for them.
+    #[cfg(feature = "test-fixtures")]
+    #[must_use]
+    pub fn with_favicon_wait_limits(
+        mut self,
+        per_request: Duration,
+        past_settle_cap: Duration,
+    ) -> Self {
+        self.favicon_wait = FaviconWaitLimits {
+            per_request,
+            past_settle_cap,
+        };
+        self
     }
 
     /// The resolved Chromium/Chrome executable path, if present on this host.
@@ -689,12 +1384,52 @@ impl HeadlessChromiumBackend {
         Ok(res["result"]["value"].clone())
     }
 
+    /// Waits, bounded by `max_wait`, until the current document has fired `load` and Chrome's
+    /// favicon request for it has finished, or until no such request is coming.
+    ///
+    /// Chrome fetches a page's icon (a declared `<link rel=icon>`, or `/favicon.ico` when none is
+    /// declared) only after `load`, and only after its own favicon bookkeeping, which sends no
+    /// network traffic. [`Self::wait_for_settle`] ends after 80 ms with no request in flight, so
+    /// on a slow machine it could end, and the console be read, before that request started. A
+    /// broken icon's 404 then passed unseen, depending only on Chrome's timing. Once the request
+    /// has finished, its response and console error are in the tab's logs.
+    ///
+    /// Chrome requests no icon for non-http(s) pages or `data:` icons, nor again for an icon
+    /// whose result it remembers from an earlier document in the tab, so the wait ends as soon
+    /// as the document has loaded in those cases (see
+    /// [`RequestMethodTracker::favicon_fetch_expected`]). `max_wait` bounds the rest.
+    fn wait_for_document_favicon(t: &mut HeadlessTab, max_wait: Duration) {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            t.drain_cdp();
+            let tracker = &t.process.request_methods;
+            if tracker.favicon_fetch_finished
+                || (tracker.document_loaded && !tracker.favicon_fetch_expected(&t.url))
+                || Instant::now() >= deadline
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     /// Bounded settle wait after navigation or user interaction:
-    /// 1. waits for in-flight HTTP/fetch requests to go quiet (bounded);
+    /// 1. waits for in-flight HTTP/fetch requests to go quiet (bounded by `max_wait`), and past
+    ///    that bound for Chrome's own favicon requests that are in flight, each until
+    ///    [`FAVICON_FETCH_MAX_WAIT`] after the backend saw it start, and in all until `max_wait`
+    ///    plus [`FAVICON_FETCH_MAX_WAIT`] (both from the tab's [`FaviconWaitLimits`]);
     /// 2. waits for `document.readyState === 'complete'`, `document.fonts.ready`,
     ///    non-infinite CSS animations/transitions, and two animation frames.
+    ///
+    /// A page can change its icons at any time after `load`, and Chrome then requests the new
+    /// icon. Its 404 is a finding only once it is in the console, so a favicon request Chrome
+    /// has already sent is waited for even past `max_wait`. One that Chrome has not sent yet
+    /// when the settle ends is not: nothing says it is coming. The total bound stops a page
+    /// that keeps pointing its icon at new URLs that never answer from holding the settle.
     fn wait_for_settle(t: &mut HeadlessTab, max_wait: Duration) {
         let deadline = Instant::now() + max_wait;
+        let limits = t.favicon_wait;
+        let hard_deadline = deadline + limits.past_settle_cap;
         let mut quiet_since: Option<Instant> = None;
         loop {
             t.drain_cdp();
@@ -706,7 +1441,14 @@ impl HeadlessChromiumBackend {
             } else {
                 quiet_since = None;
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= hard_deadline
+                || (now >= deadline
+                    && !t
+                        .process
+                        .request_methods
+                        .favicon_fetch_pending(now, limits.per_request))
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -862,6 +1604,22 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
+/// The longest [`HeadlessChromiumBackend::wait_for_document_favicon`] waits.
+const FAVICON_FETCH_MAX_WAIT: Duration = Duration::from_secs(5);
+
+/// The longest a click waits for a navigation it started to commit after its first settle. A
+/// page whose subresource hangs never stops loading, so this must stay short.
+///
+/// The cost: a click whose navigation takes longer to commit than the first settle plus this
+/// wait returns without the new document's `load` and favicon wait. The first settle takes at
+/// most 1.5 s, or up to 6.5 s while one of Chrome's favicon requests is in flight, so that is
+/// a commit later than about 4.5 s, or up to 9.5 s. That document's icon 404 is logged only
+/// later, and the next call sees the committed page.
+const LATE_COMMIT_MAX_WAIT: Duration = Duration::from_secs(3);
+
+/// Icon URLs remembered per tab before the set starts over.
+const MAX_FETCHED_ICON_URLS: usize = 512;
+
 const SETTLE_JS: &str = r##"(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const deadline = Date.now() + 2000;
@@ -894,12 +1652,15 @@ const SETTLE_JS: &str = r##"(async () => {
 })()"##;
 
 const SNAPSHOT_JS: &str = r##"(() => {
+  for (const prev of document.querySelectorAll('[data-tamma-node]')) {
+    prev.removeAttribute('data-tamma-node');
+  }
   const sel = 'button, a[href], input:not([type="hidden"]), select, textarea, [role="button"], [role="link"], [role="textbox"], [role="combobox"], [role="checkbox"], [role="radio"]';
   const nodes = [];
   let idx = 0;
   for (const el of Array.from(document.querySelectorAll(sel)).slice(0, 200)) {
     const st = window.getComputedStyle(el);
-    if (st.display === 'none') continue;
+    if (st.display === 'none' || st.visibility === 'hidden' || el.getClientRects().length === 0) continue;
     idx += 1;
     const nodeId = 'n' + idx;
     el.setAttribute('data-tamma-node', nodeId);
@@ -920,14 +1681,22 @@ const SNAPSHOT_JS: &str = r##"(() => {
       const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
       if (lbl) labelText = (lbl.innerText || lbl.textContent || '').trim();
     }
+    if (!labelText) {
+      const wrap = el.closest('label');
+      if (wrap) {
+        const clone = wrap.cloneNode(true);
+        clone.querySelectorAll('select, input, textarea, button').forEach((c) => c.remove());
+        labelText = (clone.innerText || clone.textContent || '').trim();
+      }
+    }
     const name = (
       el.getAttribute('aria-label') ||
       labelText ||
-      el.innerText ||
-      el.textContent ||
+      (tag === 'select' ? '' : (el.innerText || el.textContent)) ||
       el.getAttribute('placeholder') ||
       el.getAttribute('title') ||
       el.getAttribute('name') ||
+      el.id ||
       ''
     ).trim().slice(0, 160);
     const value = (tag === 'input' || tag === 'textarea' || tag === 'select')
@@ -1034,6 +1803,14 @@ impl BrowserBackend for HeadlessChromiumBackend {
         cdp.send(Some(&session_id), "Network.enable", json!({}))?;
         cdp.send(
             Some(&session_id),
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({
+                "source": DECLARED_ICONS_OBSERVER_JS,
+                "worldName": DECLARED_ICONS_WORLD_NAME,
+            }),
+        )?;
+        cdp.send(
+            Some(&session_id),
             "Emulation.setDeviceMetricsOverride",
             json!({
                 "width": viewport.width,
@@ -1059,6 +1836,8 @@ impl BrowserBackend for HeadlessChromiumBackend {
                 console: Vec::new(),
                 network: Vec::new(),
                 in_flight: HashSet::new(),
+                observer_installed: true,
+                favicon_wait: self.favicon_wait,
             },
         );
         Ok(tab_id)
@@ -1077,6 +1856,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
                 url: t.url.clone(),
                 document_id: format!("{tab}#doc{}", t.document_seq),
                 origin: origin_of(&t.url),
+                loader_id: t.process.request_methods.current_loader_id.clone(),
             })
         })
     }
@@ -1094,6 +1874,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
             t.console.clear();
             t.network.clear();
             t.in_flight.clear();
+            t.process.request_methods.reset_favicon_fetch();
             // Do not clear `t.process.request_methods`: an in-flight request (e.g. a POST
             // spanning a same-document `#fragment` navigation) still needs its original method
             // when `Network.responseReceived` / `Network.loadingFailed` arrives afterwards.
@@ -1107,13 +1888,22 @@ impl BrowserBackend for HeadlessChromiumBackend {
                     "navigation failed: {err_text}"
                 )));
             }
+            if let Some(fid) = non_empty_url(nav.get("frameId").and_then(Value::as_str)) {
+                t.process.request_methods.top_frame_id = Some(fid);
+            }
             // Same-document navigations (e.g. `#hash` fragment changes) omit `loaderId` in CDP
             // and never emit `Page.loadEventFired`; skip the full load wait when it is absent.
-            let has_loader_id = nav
+            let nav_loader_id = nav
                 .get("loaderId")
                 .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty());
-            if has_loader_id {
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(lid) = nav_loader_id.clone() {
+                t.process.request_methods.current_loader_id = Some(lid);
+                t.process.request_methods.uncertain_without_loader = false;
+            }
+            if let Some(ref lid) = nav_loader_id {
                 let (loaded, events) =
                     t.cdp
                         .wait_for_event(&t.session_id, "Page.loadEventFired", NAV_TIMEOUT);
@@ -1127,7 +1917,15 @@ impl BrowserBackend for HeadlessChromiumBackend {
                             crate::redact::strip_url_credentials(url)
                         )));
                     }
+                    // Accepted while a subresource still hangs: the top frame may never report
+                    // that it stopped loading, so stop treating it as mid-navigation.
+                    t.process.request_methods.top_frame_loading = false;
                 }
+                t.process.request_methods.document_loaded = true;
+                if t.observer_installed && !t.process.request_methods.has_snapshotted_loader(lid) {
+                    t.snapshot_declared_icons_now();
+                }
+                Self::wait_for_document_favicon(t, t.favicon_wait.per_request);
             }
             Self::wait_for_settle(t, Duration::from_millis(1500));
             let current_url = Self::eval_in_tab(t, "window.location.href", false)?
@@ -1140,6 +1938,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
                 url: t.url.clone(),
                 document_id: format!("{tab}#doc{}", t.document_seq),
                 origin: origin_of(&t.url),
+                loader_id: t.process.request_methods.current_loader_id.clone(),
             })
         })
     }
@@ -1177,6 +1976,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
             }})()"#
         );
         self.with_tab(tab, |t| {
+            let commits_before = t.process.request_methods.document_commits;
             let res = Self::eval_in_tab(t, &script, false)?;
             if res["ok"] != true {
                 return Err(CuError::not_found(
@@ -1184,6 +1984,22 @@ impl BrowserBackend for HeadlessChromiumBackend {
                 ));
             }
             Self::wait_for_settle(t, Duration::from_millis(1500));
+            // A navigation the click started can commit after that settle: while the top frame is
+            // still loading and nothing has committed, keep waiting (bounded) for the commit.
+            let nav_deadline = Instant::now() + LATE_COMMIT_MAX_WAIT;
+            while t.process.request_methods.document_commits == commits_before
+                && t.process.request_methods.top_frame_loading
+                && Instant::now() < nav_deadline
+            {
+                std::thread::sleep(Duration::from_millis(25));
+                t.drain_cdp();
+            }
+            // A click that loaded a new document gets the same wait as `navigate` for that
+            // document's `load` and favicon request, then settles again.
+            if t.process.request_methods.document_commits != commits_before {
+                Self::wait_for_document_favicon(t, t.favicon_wait.per_request);
+                Self::wait_for_settle(t, Duration::from_millis(1500));
+            }
             if let Ok(href_val) = Self::eval_in_tab(t, "window.location.href", false) {
                 if let Some(href) = href_val.as_str() {
                     if href != t.url {
@@ -1406,6 +2222,72 @@ impl BrowserBackend for HeadlessChromiumBackend {
         self.with_tab(tab, |t| Self::eval_in_tab(t, script, true))
     }
 
+    fn declared_icon_urls(&self, tab: &str) -> Result<DeclaredIconsSnapshot> {
+        self.with_tab(tab, |t| {
+            t.drain_cdp();
+            let loader_before = t.process.request_methods.current_loader_id.clone();
+            if t.observer_installed {
+                if loader_before.is_none() {
+                    return Err(CuError::internal(
+                        "cannot verify declared icons without document loader id",
+                    ));
+                }
+                if t.process
+                    .request_methods
+                    .is_declared_icons_unknown(loader_before.as_deref())
+                {
+                    return Err(CuError::internal(
+                        "declared icon state is unknown after an earlier snapshot error or timeout",
+                    ));
+                }
+            }
+            let live = match t.eval_declared_icons_isolated(Duration::from_secs(5)) {
+                Ok(urls) => urls,
+                Err(e) => {
+                    t.process
+                        .request_methods
+                        .mark_declared_icons_unknown(loader_before.as_deref());
+                    return Err(e);
+                }
+            };
+            t.drain_cdp();
+            let loader_after = t.process.request_methods.current_loader_id.clone();
+            if loader_after != loader_before {
+                return Err(CuError::internal(
+                    "document changed during declared icon inspection",
+                ));
+            }
+            if t.observer_installed
+                && t.process
+                    .request_methods
+                    .is_declared_icons_unknown(loader_after.as_deref())
+            {
+                return Err(CuError::internal(
+                    "declared icon state became unknown during collection",
+                ));
+            }
+            let urls = if let Some(ref lid) = loader_after {
+                t.process.request_methods.record_declared_icons(lid, live);
+                if t.observer_installed
+                    && t.process
+                        .request_methods
+                        .is_declared_icons_unknown(Some(lid.as_str()))
+                {
+                    return Err(CuError::internal(
+                        "declared icon history exceeded per-document limit",
+                    ));
+                }
+                t.process.request_methods.declared_icons_for(lid)
+            } else {
+                live
+            };
+            Ok(DeclaredIconsSnapshot {
+                loader_id: loader_after,
+                urls,
+            })
+        })
+    }
+
     fn console(&self, tab: &str) -> Result<Vec<ConsoleEntry>> {
         self.with_tab(tab, |t| {
             t.drain_cdp();
@@ -1498,6 +2380,312 @@ mod tests {
         assert!(caps.headless);
         assert!(!caps.persistent_profiles);
         assert!(caps.reason.is_some());
+    }
+
+    #[test]
+    fn favicon_fetch_finishes_only_for_chromes_own_icon_requests_of_the_current_document() {
+        let mut url = "about:blank".to_owned();
+        let mut document_seq = 0;
+        let mut console = Vec::new();
+        let mut network = Vec::new();
+        let mut in_flight = HashSet::new();
+        let mut request_methods = RequestMethodTracker {
+            current_loader_id: Some("doc-1".to_owned()),
+            ..RequestMethodTracker::default()
+        };
+        let event = |method: &str, params: Value| CdpEvent {
+            session_id: Some("session".to_owned()),
+            method: method.to_owned(),
+            params,
+        };
+        let mut ingest = |request_methods: &mut RequestMethodTracker, events: Vec<CdpEvent>| {
+            TabSessionRef {
+                session_id: "session",
+                url: &mut url,
+                document_seq: &mut document_seq,
+                console: &mut console,
+                network: &mut network,
+                in_flight: &mut in_flight,
+                request_methods,
+            }
+            .ingest(events);
+        };
+        let started = |id: &str, rtype: &str, initiator: &str, loader: &str| {
+            event(
+                "Network.requestWillBeSent",
+                json!({
+                    "requestId": id,
+                    "type": rtype,
+                    "loaderId": loader,
+                    "initiator": {"type": initiator},
+                    "request": {"method": "GET", "url": format!("https://fixture.invalid/{id}")}
+                }),
+            )
+        };
+
+        // A page script's fetch, a parser-loaded image, a script-initiated request of type
+        // `Other`, a browser-initiated document request and a favicon-shaped request of another
+        // document finishing do not count as the current document's favicon request.
+        ingest(
+            &mut request_methods,
+            vec![
+                started("app-fetch", "Fetch", "script", "doc-1"),
+                started("logo", "Image", "parser", "doc-1"),
+                started("beacon", "Other", "script", "doc-1"),
+                started("frame-doc", "Document", "other", "doc-1"),
+                started("old-icon", "Other", "other", "doc-0"),
+                event("Network.loadingFinished", json!({"requestId": "app-fetch"})),
+                event("Network.loadingFinished", json!({"requestId": "logo"})),
+                event("Network.loadingFinished", json!({"requestId": "beacon"})),
+                event("Network.loadingFinished", json!({"requestId": "frame-doc"})),
+                event("Network.loadingFinished", json!({"requestId": "old-icon"})),
+            ],
+        );
+        assert!(!request_methods.favicon_fetch_finished);
+
+        // Chrome's own icon request finishing, even with a failure, does.
+        ingest(
+            &mut request_methods,
+            vec![started("icon", "Other", "other", "doc-1")],
+        );
+        assert!(!request_methods.favicon_fetch_finished);
+        ingest(
+            &mut request_methods,
+            vec![event(
+                "Network.loadingFailed",
+                json!({"requestId": "icon", "type": "Other", "errorText": "net::ERR_FAILED"}),
+            )],
+        );
+        assert!(request_methods.favicon_fetch_finished);
+
+        // A new top-level document starts over.
+        ingest(
+            &mut request_methods,
+            vec![event(
+                "Page.frameNavigated",
+                json!({"frame": {"id": "main", "url": "https://fixture.invalid/next", "loaderId": "doc-2"}}),
+            )],
+        );
+        assert!(!request_methods.favicon_fetch_finished);
+    }
+
+    #[test]
+    fn favicon_request_is_expected_only_for_icons_chrome_has_not_fetched_in_the_tab() {
+        let mut url = "about:blank".to_owned();
+        let mut document_seq = 0;
+        let mut console = Vec::new();
+        let mut network = Vec::new();
+        let mut in_flight = HashSet::new();
+        let mut tracker = RequestMethodTracker {
+            top_frame_id: Some("main".to_owned()),
+            current_loader_id: Some("doc-1".to_owned()),
+            ..RequestMethodTracker::default()
+        };
+        let event = |method: &str, params: Value| CdpEvent {
+            session_id: Some("session".to_owned()),
+            method: method.to_owned(),
+            params,
+        };
+        let mut ingest = |tracker: &mut RequestMethodTracker, events: Vec<CdpEvent>| {
+            TabSessionRef {
+                session_id: "session",
+                url: &mut url,
+                document_seq: &mut document_seq,
+                console: &mut console,
+                network: &mut network,
+                in_flight: &mut in_flight,
+                request_methods: tracker,
+            }
+            .ingest(events);
+        };
+        let icon_fetched = |id: &str, icon_url: &str, loader: &str| {
+            vec![
+                event(
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": id,
+                        "type": "Other",
+                        "loaderId": loader,
+                        "initiator": {"type": "other"},
+                        "request": {"method": "GET", "url": icon_url}
+                    }),
+                ),
+                event("Network.loadingFinished", json!({"requestId": id})),
+            ]
+        };
+        let page = "https://fixture.invalid/one";
+        let navigated = |id: &str, url: &str, loader: &str| {
+            event(
+                "Page.frameNavigated",
+                json!({"frame": {"id": id, "url": url, "loaderId": loader}}),
+            )
+        };
+
+        // First document: before its declared icons are read, a request is expected. Then, with
+        // no icon declared, Chrome's `/favicon.ico` probe is expected until it has finished.
+        assert!(tracker.favicon_fetch_expected(page));
+        tracker.record_declared_icons("doc-1", Vec::new());
+        assert!(tracker.favicon_fetch_expected(page));
+        ingest(
+            &mut tracker,
+            icon_fetched("probe", "https://fixture.invalid/favicon.ico", "doc-1"),
+        );
+        assert!(!tracker.favicon_fetch_expected(page));
+        ingest(&mut tracker, vec![event("Page.loadEventFired", json!({}))]);
+        assert!(tracker.document_loaded);
+
+        // A later document of the origin: unknown until read; then the remembered probe is not
+        // requested again, but a newly declared icon is, until it was fetched once.
+        let two = "https://fixture.invalid/two";
+        ingest(
+            &mut tracker,
+            vec![
+                event("Page.frameStartedLoading", json!({"frameId": "main"})),
+                navigated("main", two, "doc-2"),
+            ],
+        );
+        assert_eq!(tracker.document_commits, 1);
+        assert!(tracker.top_frame_loading);
+        assert!(!tracker.document_loaded);
+        assert!(!tracker.favicon_fetch_finished);
+        assert!(tracker.favicon_fetch_expected(two));
+        tracker.record_declared_icons("doc-2", Vec::new());
+        assert!(!tracker.favicon_fetch_expected(two));
+        tracker.record_declared_icons("doc-2", ["https://fixture.invalid/new.png#frag".to_owned()]);
+        assert!(tracker.favicon_fetch_expected(two));
+        ingest(
+            &mut tracker,
+            icon_fetched("new", "https://fixture.invalid/new.png", "doc-2"),
+        );
+        assert!(!tracker.favicon_fetch_expected(two));
+        ingest(
+            &mut tracker,
+            vec![
+                event("Page.loadEventFired", json!({})),
+                event("Page.frameStoppedLoading", json!({"frameId": "main"})),
+            ],
+        );
+        assert!(tracker.document_loaded);
+        assert!(!tracker.top_frame_loading);
+
+        // Another origin is expected; pages that are not http(s) never are; nor is a document
+        // whose read saw only a non-http(s) icon (the read lists none, and Chrome sends no
+        // `/favicon.ico` probe while an icon is declared).
+        let other = "https://other.invalid/";
+        ingest(&mut tracker, vec![navigated("main", other, "doc-3")]);
+        tracker.record_declared_icons("doc-3", Vec::new());
+        assert!(tracker.favicon_fetch_expected(other));
+        assert!(!tracker.favicon_fetch_expected("data:text/html,hi"));
+        assert!(!tracker.favicon_fetch_expected("about:blank"));
+        tracker.non_http_icon_loader = Some("doc-3".to_owned());
+        assert!(!tracker.favicon_fetch_expected(other));
+
+        // A redirected probe is remembered under the URL Chrome asked for, not its target.
+        let third = "https://third.invalid/";
+        ingest(&mut tracker, vec![navigated("main", third, "doc-4")]);
+        tracker.record_declared_icons("doc-4", Vec::new());
+        let probe = |url: &str, redirect: Option<&str>| {
+            let mut params = json!({
+                "requestId": "redirected",
+                "type": "Other",
+                "loaderId": "doc-4",
+                "initiator": {"type": "other"},
+                "request": {"method": "GET", "url": url}
+            });
+            if let Some(from) = redirect {
+                params["redirectResponse"] = json!({"url": from, "status": 301});
+            }
+            event("Network.requestWillBeSent", params)
+        };
+        ingest(
+            &mut tracker,
+            vec![
+                probe("https://third.invalid/favicon.ico", None),
+                probe(
+                    "https://third.invalid/real.png",
+                    Some("https://third.invalid/favicon.ico"),
+                ),
+                event(
+                    "Network.loadingFinished",
+                    json!({"requestId": "redirected"}),
+                ),
+            ],
+        );
+        assert!(!tracker.favicon_fetch_expected(third));
+
+        // A cancelled icon request has no result: it neither ends the wait nor is remembered.
+        let fourth = "https://fourth.invalid/";
+        ingest(&mut tracker, vec![navigated("main", fourth, "doc-5")]);
+        tracker.record_declared_icons("doc-5", Vec::new());
+        let mut cancelled =
+            icon_fetched("cancelled", "https://fourth.invalid/favicon.ico", "doc-5");
+        cancelled[1] = event(
+            "Network.loadingFailed",
+            json!({"requestId": "cancelled", "type": "Other", "errorText": "net::ERR_ABORTED", "canceled": true}),
+        );
+        ingest(&mut tracker, cancelled);
+        assert!(!tracker.favicon_fetch_finished);
+        assert!(tracker.favicon_fetch_expected(fourth));
+
+        // Loading events of a child frame do not count.
+        ingest(
+            &mut tracker,
+            vec![event(
+                "Page.frameStartedLoading",
+                json!({"frameId": "child"}),
+            )],
+        );
+        assert!(!tracker.top_frame_loading);
+    }
+
+    #[test]
+    fn a_favicon_request_is_pending_only_while_in_flight_and_younger_than_the_cap() {
+        let mut tracker = RequestMethodTracker {
+            current_loader_id: Some("doc".to_owned()),
+            ..RequestMethodTracker::default()
+        };
+        let now = Instant::now();
+        let cap = FAVICON_FETCH_MAX_WAIT;
+        assert!(!tracker.favicon_fetch_pending(now, cap), "nothing was sent");
+        tracker.note_request_started(
+            "icon",
+            Some("GET"),
+            Some("https://fixture.invalid/icon.png"),
+            Some("Other"),
+            Some("other"),
+            Some("doc"),
+        );
+        assert!(tracker.favicon_fetch_pending(Instant::now(), cap));
+        // A request that has been in flight for the whole cap is not waited for again.
+        assert!(!tracker.favicon_fetch_pending(Instant::now() + cap, cap));
+        tracker.note_request_done("icon", false);
+        assert!(
+            !tracker.favicon_fetch_pending(Instant::now(), cap),
+            "it finished"
+        );
+        // A page's own request is not one of Chrome's favicon requests.
+        tracker.note_request_started(
+            "app",
+            Some("GET"),
+            Some("https://fixture.invalid/data.json"),
+            Some("Fetch"),
+            Some("script"),
+            Some("doc"),
+        );
+        assert!(!tracker.favicon_fetch_pending(Instant::now(), cap));
+    }
+
+    #[test]
+    fn a_document_with_both_a_data_icon_and_an_http_icon_still_expects_a_request() {
+        let mut tracker = RequestMethodTracker {
+            current_loader_id: Some("doc".to_owned()),
+            ..RequestMethodTracker::default()
+        };
+        // The read lists the http(s) icon and reports that it also saw a `data:` one. Chrome may
+        // still fetch the http(s) icon, so its request is expected until it was fetched.
+        tracker.record_declared_icons("doc", ["https://fixture.invalid/icon.png".to_owned()]);
+        tracker.non_http_icon_loader = Some("doc".to_owned());
+        assert!(tracker.favicon_fetch_expected("https://fixture.invalid/"));
     }
 
     #[test]
@@ -1652,6 +2840,8 @@ mod tests {
             console: Vec::new(),
             network: Vec::new(),
             in_flight: HashSet::new(),
+            observer_installed: false,
+            favicon_wait: FaviconWaitLimits::DEFAULT,
         };
         tab.ingest(vec![CdpEvent {
             session_id: Some("session".to_owned()),
@@ -1756,6 +2946,24 @@ mod tests {
             "ERROR:browser_main_loop.cc: segmentation fault"
         ));
         assert!(!is_sandbox_launch_failure("timed out waiting for DevTools"));
+    }
+
+    #[test]
+    fn snapshot_js_clears_stale_node_ids_before_retagging_visible_elements() {
+        let clear_pos = SNAPSHOT_JS
+            .find("removeAttribute('data-tamma-node')")
+            .expect("SNAPSHOT_JS must clear stale data-tamma-node ids");
+        let assign_pos = SNAPSHOT_JS
+            .find("setAttribute('data-tamma-node'")
+            .expect("SNAPSHOT_JS must assign fresh data-tamma-node ids");
+        assert!(
+            clear_pos < assign_pos,
+            "stale data-tamma-node attributes must be cleared before assigning new ids so hidden elements never collide with visible ones"
+        );
+        assert!(
+            SNAPSHOT_JS.contains("document.querySelectorAll('[data-tamma-node]')"),
+            "clearing pass must cover all previously tagged nodes, including hidden ones"
+        );
     }
 }
 

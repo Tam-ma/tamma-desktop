@@ -200,6 +200,11 @@ export class DemoTransport implements Transport {
     this.ops.healthFindings = findings;
   }
 
+  /** What the next `workflow.status_answer` answers (fields over the demo default). */
+  setStatusAnswer(answer: Record<string, unknown> | null): void {
+    this.ops.statusAnswer = answer;
+  }
+
   /** Delivers one engine event as if tammad sent it (screenshot harness scenes). */
   inject(event: DaemonEvent): void {
     this.emit(event);

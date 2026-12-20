@@ -59,15 +59,19 @@ fn answer(req: &TurnRequest) -> TurnOutcome {
 }
 
 /// A finished turn that answered `output`.
-fn reply(output: String) -> TurnOutcome {
+pub(super) fn reply(output: String) -> TurnOutcome {
     TurnOutcome {
         output,
         native_thread_id: None,
         usage: TokenUsage::default(),
         reported_cost_micros: None,
+        reported_cost_is_incremental: false,
         headers: Vec::new(),
         usage_id: None,
         model: None,
+        launched_model: None,
+        aux_models: Vec::new(),
+        model_usage: Vec::new(),
         usage_reported: None,
         usage_from_session_log: false,
         single_request: false,
@@ -75,11 +79,13 @@ fn reply(output: String) -> TurnOutcome {
     }
 }
 
-struct World {
+pub(super) struct World {
     _dir: tempfile::TempDir,
-    wf: Arc<Workflows>,
-    hub: Arc<ProviderHub>,
-    account: Arc<ScriptedAccount>,
+    /// The run store's database, for reading what a gate recorded.
+    pub(super) workflows_db: PathBuf,
+    pub(super) wf: Arc<Workflows>,
+    pub(super) hub: Arc<ProviderHub>,
+    pub(super) account: Arc<ScriptedAccount>,
     issues: Arc<RecordingIssues>,
     mock: MockBrain,
     svc: BrainService,
@@ -88,11 +94,23 @@ struct World {
     pids: tamma_core::agent_pids::AgentPidRegistry,
 }
 
-async fn world() -> World {
+pub(super) async fn world() -> World {
     world_with(None).await
 }
 
+/// [`world`] with a workspace for the runs' managed checkouts.
+pub(super) async fn world_with_checkouts() -> World {
+    world_built(None, true).await
+}
+
 async fn world_with(decisions: Option<Arc<dyn tamma_decide::DecisionEngine>>) -> World {
+    world_built(decisions, false).await
+}
+
+async fn world_built(
+    decisions: Option<Arc<dyn tamma_decide::DecisionEngine>>,
+    checkouts: bool,
+) -> World {
     let dir = tempfile::tempdir().unwrap();
     let root = tamma_core::StateRoot::open(&dir.path().join("state")).unwrap();
     let mut cfg = crate::DaemonConfig::new(root);
@@ -106,7 +124,16 @@ async fn world_with(decisions: Option<Arc<dyn tamma_decide::DecisionEngine>>) ->
     if let Some(decisions) = decisions {
         cfg.workflows.ports.decisions = decisions;
     }
+    if checkouts {
+        cfg.workflows.ports.workspace = Some(Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(
+                dir.path().join("worktrees"),
+            ))
+            .unwrap(),
+        ));
+    }
     tamma_workflows::tutorial::testing::seed_finished(&cfg.workflows.dir).unwrap();
+    let workflows_db = cfg.workflows.dir.join("workflows.sqlite");
     let hub = Arc::new(
         ProviderHub::open(
             cfg.providers,
@@ -126,7 +153,7 @@ async fn world_with(decisions: Option<Arc<dyn tamma_decide::DecisionEngine>>) ->
         serde_json::from_value(json!({"roles": [
             {"role": "architect", "entries": entries},
             {"role": "reviewer", "entries": entries},
-            {"role": "chat", "entries": entries},
+            {"role": "orchestrator", "entries": entries},
         ]}))
         .unwrap(),
     )
@@ -190,6 +217,7 @@ async fn world_with(decisions: Option<Arc<dyn tamma_decide::DecisionEngine>>) ->
     std::fs::write(checkout.join("README.md"), "person's file\n").unwrap();
     World {
         _dir: dir,
+        workflows_db,
         wf,
         hub,
         account,
@@ -237,7 +265,7 @@ impl World {
         }
     }
 
-    fn executor(&self, reference: &str) -> Arc<DaemonExecutor> {
+    pub(super) fn executor(&self, reference: &str) -> Arc<DaemonExecutor> {
         let exec = DaemonExecutor::new(
             Some(self.hub.clone()),
             Some(self.checkout.clone()),
@@ -773,4 +801,47 @@ async fn a_restarted_triage_run_keeps_the_split_cap_of_the_size_fork() {
     );
     assert_eq!(created.triage.as_ref().and_then(|t| t.child_count), Some(2));
     assert_eq!(w.issues.creates().len(), 2, "nothing filed twice");
+}
+
+/// D15-1: a step that ran an AI turn reports the canonical role the hub admitted its dispatch
+/// as (`planner` is admitted as `architect`); a bookkeeping step (marking, writing labels)
+/// admits no turn and reports none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_reports_the_role_it_was_admitted_as_and_bookkeeping_reports_none() {
+    use tamma_brain_client::protocol::CanonicalRole;
+    let w = world().await;
+    w.issues.add(issue("acme/ledger#31", &["bug"]));
+    let exec = w.executor("acme/ledger#31");
+    let turns = || w.account.counters().turns;
+    let mark = step(&exec, "triage-run-31", "triage.mark", Role::Orchestrator);
+    assert_eq!(mark.status, CallStatus::Succeeded, "{mark:?}");
+    assert_eq!(mark.executed_role, None);
+    assert_eq!(turns(), 0, "a bookkeeping step called a provider");
+
+    w.account.next_turn_from(|_| {
+        reply(
+            json!({"kind": "backend-bug", "priority": "p1", "automation": "auto", "split": false})
+                .to_string(),
+        )
+    });
+    let drafted = step(&exec, "triage-run-31", "decision.draft", Role::Planner);
+    assert_eq!(drafted.status, CallStatus::Succeeded, "{drafted:?}");
+    assert_eq!(drafted.executed_role, Some(CanonicalRole::Architect));
+    assert_eq!(turns(), 1);
+
+    w.account
+        .next_turn_from(|_| reply(json!({"verdict": "approve", "issues": []}).to_string()));
+    let review = step(
+        &exec,
+        "triage-run-31",
+        "decision.review.developer",
+        Role::Reviewer,
+    );
+    assert_eq!(review.review_approved, Some(true), "{review:?}");
+    assert_eq!(review.executed_role, Some(CanonicalRole::Reviewer));
+
+    let wrote = step(&exec, "triage-run-31", "labels.write", Role::Orchestrator);
+    assert_eq!(wrote.status, CallStatus::Succeeded, "{wrote:?}");
+    assert_eq!(wrote.executed_role, None);
+    assert_eq!(turns(), 2, "a bookkeeping step called a provider");
 }

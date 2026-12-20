@@ -44,7 +44,7 @@ async fn every_entry_point_asks_for_a_ranking_before_starting_work() {
             .unwrap_err(),
     );
     assert_eq!(data["project_id"], "shop");
-    assert_eq!(data["roles"], json!(["chat"]));
+    assert_eq!(data["roles"], json!(["orchestrator"]));
     let data = needs_ranking(
         c.call("orc.chat", json!({"text": "hello"}))
             .await
@@ -80,19 +80,19 @@ async fn every_entry_point_asks_for_a_ranking_before_starting_work() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    for needed in ["chat", "lead", "architect"] {
+    for needed in ["orchestrator", "researcher", "product_owner", "architect"] {
         assert!(named.contains(&needed), "{data}");
     }
-    for unused in ["tester", "developer", "writer", "ux_designer"] {
+    for unused in ["tester", "developer", "tech_writer", "ux_designer"] {
         assert!(!named.contains(&unused), "{data}");
     }
 
     // One role it uses still missing: that role is named, and nothing starts.
     let entries = json!([{"instance_id": "work", "model": ""}]);
-    let roles: Vec<Value> = tamma_providers::roles::WORK_ROLES
+    let roles: Vec<Value> = tamma_providers::roles::CanonicalRole::ALL
         .iter()
-        .filter(|w| w.id != "architect")
-        .map(|w| json!({"role": w.id, "entries": entries}))
+        .filter(|r| r.as_str() != "architect")
+        .map(|r| json!({"role": r.as_str(), "entries": entries}))
         .collect();
     c.call("provider.roles.set", json!({"roles": roles}))
         .await
@@ -192,7 +192,7 @@ async fn a_schedule_never_starts_work_that_nobody_ranked() {
     .unwrap();
     c.call(
         "provider.roles.set",
-        json!({"roles": [{"role": "chat", "entries": [{"instance_id": "work", "model": ""}]}]}),
+        json!({"roles": [{"role": "orchestrator", "entries": [{"instance_id": "work", "model": ""}]}]}),
     )
     .await
     .unwrap();
@@ -289,27 +289,25 @@ async fn an_upgrade_from_v0_1_12_keeps_saved_work_starting() {
     assert_eq!(view["needs_ranking"], false, "{view}");
     assert_eq!(
         view["setup_notice"],
-        json!(["developer", "reviewer", "ux_designer"]),
+        json!(["devops", "pentester", "ux_designer"]),
         "{view}"
     );
-    // Each new step took its own kind of work's order (security: the reviewer's).
+    // Each role that had no order of its own took the one it used to share (the pentester:
+    // the reviewer's; devops: the developer's); the UX designer took the developer's.
     let chain_of = |c: &Value, role: &str| {
         c["roles"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|r| {
-                r["routing_roles"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|x| x == role)
-            })
+            .find(|r| r["id"] == role)
             .unwrap()["entries"][0]["instance_id"]
             .clone()
     };
-    assert_eq!(chain_of(&view, "security"), "spare");
-    assert_eq!(chain_of(&view, "ux-designer"), "work");
+    assert_eq!(chain_of(&view, "pentester"), "spare");
+    assert_eq!(chain_of(&view, "devops"), "work");
+    assert_eq!(chain_of(&view, "ux_designer"), "work");
+    // No older name is left as a role.
+    assert!(!view["roles"].to_string().contains("triager"), "{view}");
     let revision = view["revision"].clone();
 
     // Their workflow and their schedule start.

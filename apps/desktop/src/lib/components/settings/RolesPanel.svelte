@@ -37,7 +37,7 @@
     suggestionFor,
     type RoleRules,
     type RolesView,
-    type WorkRoleId,
+    type RoleId,
   } from "../../settings/roles";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
@@ -46,18 +46,18 @@
 
   let view = $state<RolesView | null>(null);
   let choices = $state<ModelChoice[]>([]);
-  let draft = $state<Partial<Record<WorkRoleId, SettingsEntry[]>>>({});
-  let rulesDraft = $state<Partial<Record<WorkRoleId, RoleRules>>>({});
-  let editingRules = $state<WorkRoleId | null>(null);
+  let draft = $state<Partial<Record<RoleId, SettingsEntry[]>>>({});
+  let rulesDraft = $state<Partial<Record<RoleId, RoleRules>>>({});
+  let editingRules = $state<RoleId | null>(null);
   let loading = $state(true);
   let loadError = $state<string | null>(null);
   let saving = $state(false);
   let error = $state<string | null>(null);
   let status = $state<string | null>(null);
   let announcement = $state("");
-  let dragging = $state<{ role: WorkRoleId; index: number } | null>(null);
+  let dragging = $state<{ role: RoleId; index: number } | null>(null);
   /** The role whose "Add" is open, and the account picked so far. */
-  let adding = $state<{ role: WorkRoleId; account: string | null } | null>(null);
+  let adding = $state<{ role: RoleId; account: string | null } | null>(null);
   let list: HTMLElement | undefined = $state();
 
   const defaultModel = $derived(i18n.t("roles.defaultModel"));
@@ -73,7 +73,7 @@
     }
     return [...out].map(([value, text]) => ({ value, text }));
   });
-  const roleName = (id: WorkRoleId) => i18n.t(roleNameKey(id));
+  const roleName = (id: RoleId) => i18n.t(roleNameKey(id));
   const label = (e: SettingsEntry) => entryLabel(e, choices, defaultModel);
   const account = (e: Pick<SettingsEntry, "instance_id">) => accountName(e, choices);
   /** The models picker values: `m:` + the model, `m:` alone for the account's default model. */
@@ -129,19 +129,19 @@
     });
   });
 
-  function setRole(role: WorkRoleId, entries: SettingsEntry[]): void {
+  function setRole(role: RoleId, entries: SettingsEntry[]): void {
     draft = { ...draft, [role]: entries };
     status = null;
   }
 
-  async function focusEntry(role: WorkRoleId, index: number): Promise<void> {
+  async function focusEntry(role: RoleId, index: number): Promise<void> {
     await tick();
     const entries = list?.querySelectorAll<HTMLElement>(`[data-role="${role}"][data-index]`);
     if (entries && entries.length) entries[Math.max(0, Math.min(entries.length - 1, index))]?.focus();
     else list?.querySelector<HTMLElement>(`[data-testid="role-${role}-add"]`)?.focus();
   }
 
-  async function move(role: WorkRoleId, from: number, to: number, refocus = true): Promise<void> {
+  async function move(role: RoleId, from: number, to: number, refocus = true): Promise<void> {
     const entries = draft[role] ?? [];
     if (to < 0 || to >= entries.length || to === from) return;
     const next = moveEntry(entries, from, to);
@@ -151,7 +151,7 @@
     if (refocus) await focusEntry(role, to);
   }
 
-  function onKey(role: WorkRoleId, index: number, event: KeyboardEvent): void {
+  function onKey(role: RoleId, index: number, event: KeyboardEvent): void {
     // Keys pressed on the buttons inside an entry are theirs, not a reorder.
     if (event.target !== event.currentTarget) return;
     const moved = reorderByKey(draft[role] ?? [], index, event.key);
@@ -160,7 +160,7 @@
     void move(role, index, moved.index);
   }
 
-  function remove(role: WorkRoleId, index: number): void {
+  function remove(role: RoleId, index: number): void {
     const entries = draft[role] ?? [];
     const gone = entries[index];
     setRole(role, entries.filter((_, i) => i !== index));
@@ -173,28 +173,28 @@
     list?.querySelector<HTMLElement>(selector)?.focus();
   }
 
-  function startAdd(role: WorkRoleId): void {
+  function startAdd(role: RoleId): void {
     adding = { role, account: null };
     void focusIn(`[data-testid="role-${role}-add-account"]`);
   }
 
-  function cancelAdd(role: WorkRoleId): void {
+  function cancelAdd(role: RoleId): void {
     adding = null;
     void focusIn(`[data-testid="role-${role}-add"]`);
   }
 
-  function escapeAdd(role: WorkRoleId, event: KeyboardEvent): void {
+  function escapeAdd(role: RoleId, event: KeyboardEvent): void {
     if (event.key !== "Escape") return;
     event.preventDefault();
     cancelAdd(role);
   }
 
-  function pickAccount(role: WorkRoleId, instanceId: string): void {
+  function pickAccount(role: RoleId, instanceId: string): void {
     adding = { role, account: instanceId || null };
     if (instanceId) void focusIn(`[data-testid="role-${role}-add-model"]`);
   }
 
-  function add(role: WorkRoleId, instanceId: string, model: string): void {
+  function add(role: RoleId, instanceId: string, model: string): void {
     const entry = { instance_id: instanceId, model };
     if ((draft[role] ?? []).some((e) => entryKey(e) === entryKey(entry))) return;
     const next = [...(draft[role] ?? []), entry];
@@ -205,13 +205,13 @@
   }
 
   /** Puts a role's suggestion in its list; saving keeps it, like any other change. */
-  function useSuggestion(role: WorkRoleId, entries: readonly SettingsEntry[]): void {
+  function useSuggestion(role: RoleId, entries: readonly SettingsEntry[]): void {
     setRole(role, entries.map((e) => ({ instance_id: e.instance_id, model: e.model })));
     announcement = i18n.t("roles.suggestedUsed", { role: roleName(role) });
   }
 
   /** Changes one entry's model where it stands: same position, same account. */
-  function changeModel(role: WorkRoleId, index: number, model: string): void {
+  function changeModel(role: RoleId, index: number, model: string): void {
     const entries = draft[role] ?? [];
     const before = entries[index];
     if (!before || before.model === model) return;
@@ -221,14 +221,14 @@
     void focusIn(`[data-role="${role}"][data-index="${index}"] [data-testid="role-entry-model"]`);
   }
 
-  function setRule(role: WorkRoleId, kind: "allow" | "deny", rules: string[]): void {
+  function setRule(role: RoleId, kind: "allow" | "deny", rules: string[]): void {
     // reset() gives every role its rules before the editor that calls this renders.
     const current = rulesDraft[role]!;
     rulesDraft = { ...rulesDraft, [role]: { ...current, [kind]: rules } };
     status = null;
   }
 
-  async function persist(roles: { role: WorkRoleId; entries: SettingsEntry[]; rules?: RoleRules }[]): Promise<void> {
+  async function persist(roles: { role: RoleId; entries: SettingsEntry[]; rules?: RoleRules }[]): Promise<void> {
     if (!view || saving || roles.length === 0) return;
     if (roles.some((r) => r.entries.length === 0)) {
       error = i18n.t("roles.empty");
@@ -270,6 +270,16 @@
         {i18n.t("roles.setupBanner", { roles: view.setupNotice.map((id) => i18n.t(roleNameKey(id))).join(" · ") })}
       </p>
     {/if}
+    {#each view.merged as merged (`${merged.role}@${merged.project ?? ""}`)}
+      <div class="card p-3 text-xs text-muted" data-testid="roles-merged-notice" role="status">
+        <p>{i18n.t(merged.project ? "roles.mergedBannerProject" : "roles.mergedBanner", { count: merged.orders.length, role: roleName(merged.role), project: merged.project ?? "" })}</p>
+        <ul class="mt-1 list-inside list-disc">
+          {#each merged.orders as order, i (i)}
+            <li>{i18n.t("roles.mergedOrder", { step: order.from, order: order.entries.map((e) => account(e)).join(" → ") })}</li>
+          {/each}
+        </ul>
+      </div>
+    {/each}
     {#if view.unusedProjectOrders.length}
       <p class="card p-3 text-xs text-muted" data-testid="roles-unused-project-orders" role="status">
         {i18n.t("roles.unusedProjectsBanner", { projects: view.unusedProjectOrders.join(" · ") })}
@@ -369,7 +379,6 @@
         {/if}
         {#if row.id === "reviewer"}<p class="text-xs text-muted">{i18n.t("roles.reviewer.rule")}</p>{/if}
         {#if !row.saved}<p class="text-xs text-warn" data-testid="role-{row.id}-unset">{i18n.t("roles.notSet")}</p>{/if}
-        {#if row.olderOrders.length}<p class="text-xs text-muted" data-testid="role-{row.id}-older">{i18n.t("roles.older")}</p>{/if}
 
         <p id="{listId}-hint" class="sr-only">{i18n.t("roles.reorderHint")}</p>
         <ol class="flex flex-col gap-1" aria-label={roleName(row.id)} aria-describedby="{listId}-hint">

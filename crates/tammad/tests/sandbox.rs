@@ -756,6 +756,7 @@ fn unsupported_providers_stay_unverified_even_with_live_daemon_sandbox() {
             cwd: Some(f.run.clone()),
             mcp_servers: Vec::new(),
             agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            sandbox_write_roots: Vec::new(),
         }
     };
     let codex_ctx = dummy_inst("codex", json!({}));
@@ -882,11 +883,18 @@ fn launcher_failure_latches_sandbox_unverified_mid_turn() {
         Some(guard.seen_marker_id()),
         guard.seen_nonce().to_owned(),
     );
-    // Before the wrapper actually executes a confined command, `is_verified()` stays `false`.
+    // Before the wrapper actually executes a confined command, `confinement()` reports `Pending`
+    // (never `Verified`), and the one-time pending handshake retry fires once.
+    assert_eq!(
+        ctl.confinement(),
+        tamma_providers::sandbox::TurnConfinement::Pending
+    );
     assert!(
         !ctl.is_verified(),
         "sandbox must stay unverified until the wrapper-seen handshake completes"
     );
+    assert!(ctl.take_pending_handshake_retry());
+    assert!(!ctl.take_pending_handshake_retry());
 
     // Running a benign confined command completes the live wrapper handshake.
     let ok = std::process::Command::new(guard.script_path())
@@ -895,13 +903,18 @@ fn launcher_failure_latches_sandbox_unverified_mid_turn() {
         .output()
         .unwrap();
     assert!(ok.status.success(), "{ok:?}");
+    assert_eq!(
+        ctl.confinement(),
+        tamma_providers::sandbox::TurnConfinement::Verified
+    );
     assert!(
         ctl.is_verified(),
         "sandbox should become verified after the wrapper-seen handshake"
     );
 
     // Invoking the launcher from an outside working folder fails closed (`ProgramRejected`)
-    // and writes the failure marker, immediately latching `ctl.is_verified()` to `false`.
+    // and writes the failure marker; a single `confinement()` call atomically returns `Failed`
+    // (never `Unsandboxed` or `Verified`).
     let out = std::process::Command::new(guard.script_path())
         .current_dir(&f.outside)
         .arg("echo should-not-run")
@@ -917,6 +930,10 @@ fn launcher_failure_latches_sandbox_unverified_mid_turn() {
             .unwrap()
             .is_empty(),
         "failure marker must contain a closed error code"
+    );
+    assert_eq!(
+        ctl.confinement(),
+        tamma_providers::sandbox::TurnConfinement::Failed
     );
     assert!(!ctl.is_verified());
     assert!(ctl.is_latched_failed());
@@ -1120,6 +1137,136 @@ print(json.dumps({
         "a Claude binary that ignores CLAUDE_CODE_SHELL_PREFIX must never get relaxed approvals: {summary}"
     );
     assert_eq!(asked, vec!["req-inline".to_owned()]);
+}
+
+/// Confinement credit (`sandbox_verified`) must come strictly from the current turn's own live
+/// wrapper handshake: neither a subsequent turn on the same account/binary nor a different account
+/// sharing the binary may inherit an earlier turn's handshake credit.
+#[cfg(target_os = "macos")]
+#[test]
+fn subsequent_turn_and_other_account_require_own_live_handshake() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = SandboxFixture::new();
+    let sb = Arc::new(
+        CommandSandbox::start(tamma_sandbox::SandboxConfig {
+            probe: tammad_bin(),
+            state_root: f.state.clone(),
+            home: f.home.clone(),
+        })
+        .expect("Seatbelt startup self-test"),
+    );
+
+    let bin_dir = tempfile::tempdir().unwrap();
+    let fake_claude = bin_dir.path().join("fake-claude-per-turn");
+    // When the prompt contains "handshake", run `ls` through `$CLAUDE_CODE_SHELL_PREFIX` first;
+    // otherwise immediately request `python3 -c 'print(42)'` without a live handshake in this turn.
+    let script = r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+prompt_line = sys.stdin.readline()
+prefix = os.environ.get("CLAUDE_CODE_SHELL_PREFIX")
+
+def ask_bash(req_id, tool_use_id, command):
+    print(json.dumps({
+        "type": "control_request",
+        "request_id": req_id,
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "tool_use_id": tool_use_id,
+            "input": {"command": command},
+        },
+    }), flush=True)
+    resp = json.loads(sys.stdin.readline())
+    return resp.get("response", {}).get("response", {}).get("behavior", "deny")
+
+if "handshake" in prompt_line:
+    ls_behavior = ask_bash("req-ls", "tu-ls", "ls")
+    if ls_behavior == "allow" and prefix:
+        subprocess.run([prefix, "ls"], capture_output=True, text=True)
+
+inline_behavior = ask_bash("req-inline", "tu-inline", "python3 -c 'print(42)'")
+print(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "session_id": "sess-per-turn",
+    "result": json.dumps({"inline_behavior": inline_behavior}),
+}), flush=True)
+"#;
+    std::fs::write(&fake_claude, script).unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (hub, turns) = open_hub_with_sandbox(&f, Some(sb), Vec::new());
+    register_claude_account(&hub, "claude-acct-a", &fake_claude);
+
+    // Turn 1 on account A: completes this turn's live wrapper handshake, then auto-allows inline code.
+    let mut turn1 = make_turn_spec(&f, "wf-pt-1", 75);
+    turn1.input = "run handshake".into();
+    turn1.model = Some(tamma_providers::hub::ModelPin {
+        instance_id: "claude-acct-a".into(),
+        model: String::new(),
+    });
+    turn1.strict_pin = true;
+    let (res1, asked1) = run_owned_denying_asks(&turns, &hub, turn1);
+    assert_eq!(res1["status"], json!("completed"), "{res1}");
+    assert_eq!(
+        res1["selected"]["instance_id"],
+        json!("claude-acct-a"),
+        "{res1}"
+    );
+    assert!(asked1.is_empty(), "turn 1 should not ask: {asked1:?}");
+    let out1: Value = serde_json::from_str(res1["output"].as_str().unwrap()).unwrap();
+    assert_eq!(out1["inline_behavior"], json!("allow"), "{out1}");
+
+    // Turn 2 on the same account & binary without its own handshake must NOT reuse Turn 1's credit.
+    let mut turn2 = make_turn_spec(&f, "wf-pt-2", 75);
+    turn2.input = "direct".into();
+    turn2.model = Some(tamma_providers::hub::ModelPin {
+        instance_id: "claude-acct-a".into(),
+        model: String::new(),
+    });
+    turn2.strict_pin = true;
+    let (res2, asked2) = run_owned_denying_asks(&turns, &hub, turn2);
+    assert_eq!(res2["status"], json!("completed"), "{res2}");
+    assert_eq!(
+        res2["selected"]["instance_id"],
+        json!("claude-acct-a"),
+        "{res2}"
+    );
+    let out2: Value = serde_json::from_str(res2["output"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        out2["inline_behavior"],
+        json!("deny"),
+        "a new turn must not inherit an earlier turn's handshake credit: {out2}"
+    );
+    assert_eq!(asked2, vec!["req-inline".to_owned()]);
+
+    // Turn 3 explicitly pinned to a second account (separate isolated home) sharing the binary
+    // must select account B and also require its own live handshake before getting credit.
+    register_claude_account(&hub, "claude-acct-b", &fake_claude);
+    let mut turn3 = make_turn_spec(&f, "wf-pt-3", 75);
+    turn3.input = "direct".into();
+    turn3.model = Some(tamma_providers::hub::ModelPin {
+        instance_id: "claude-acct-b".into(),
+        model: String::new(),
+    });
+    turn3.strict_pin = true;
+    let (res3, asked3) = run_owned_denying_asks(&turns, &hub, turn3);
+    assert_eq!(res3["status"], json!("completed"), "{res3}");
+    assert_eq!(
+        res3["selected"]["instance_id"],
+        json!("claude-acct-b"),
+        "{res3}"
+    );
+    let out3: Value = serde_json::from_str(res3["output"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        out3["inline_behavior"],
+        json!("deny"),
+        "account B must not inherit account A's handshake credit: {out3}"
+    );
+    assert_eq!(asked3, vec!["req-inline".to_owned()]);
 }
 
 #[cfg(target_os = "macos")]

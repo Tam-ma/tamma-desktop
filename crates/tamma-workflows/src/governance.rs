@@ -191,6 +191,8 @@ pub struct ActionLevelEntry {
     pub id: String,
     pub level: u8,
     pub shipped_level: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_level: Option<u8>,
     pub source: LevelSource,
     pub group: String,
     pub about: String,
@@ -207,18 +209,24 @@ fn plain_english_about(about: &str) -> String {
 
 /// Full list of v2 actions with their effective levels (via the `effective_level` hook).
 pub fn action_levels_list() -> Vec<ActionLevelEntry> {
+    action_levels_list_with(&ShippedLevels)
+}
+
+/// Full list of v2 actions with their effective levels resolved through `resolver`.
+pub fn action_levels_list_with(resolver: &dyn LevelResolver) -> Vec<ActionLevelEntry> {
     let matrix = shipped_matrix();
     matrix
         .actions
         .iter()
         .map(|a| {
             let (lvl, src) = matrix
-                .effective_level(&a.id)
+                .effective_level_with(&a.id, resolver)
                 .unwrap_or((a.level, LevelSource::Shipped));
             ActionLevelEntry {
                 id: a.id.clone(),
                 level: lvl,
                 shipped_level: a.level,
+                min_level: a.min_level,
                 source: src,
                 group: a.traits.group.clone(),
                 about: plain_english_about(&a.about),
@@ -627,15 +635,23 @@ pub fn resolve_threshold_with(
             LevelSource::Override => ThresholdSource::ActionOverride,
         },
     );
-    // Built-in levels only: saved per-action custom levels were removed.
-
-    let is_locked = matrix.action_by_id(canonical).is_some_and(|a| a.locked);
+    // Built-in levels only, except for actions that explicitly declare a `min_level` override
+    // floor in the shipped matrix (today only `orc.resolve.ambiguity`) or an explicit caller
+    // `LevelResolver` override on non-floored actions. Shipped 101 floors are skipped only for
+    // actions declaring `min_level`.
+    let matrix_action = matrix.action_by_id(canonical);
+    let is_locked = matrix_action.is_some_and(|a| a.locked);
+    let allows_shipped_floor_override =
+        !is_locked && matrix_action.is_some_and(|a| a.min_level.is_some());
     let floored = is_locked
-        || (eff_source == LevelSource::Shipped && desc.shipped_min_autonomy == ALWAYS_HUMAN)
-        || policy
-            .always_escalate
-            .iter()
-            .any(|f| matches_action_key(&f.action_key, canonical));
+        || (desc.shipped_min_autonomy == ALWAYS_HUMAN
+            && !(eff_source == LevelSource::Override && allows_shipped_floor_override))
+        || policy.always_escalate.iter().any(|f| {
+            matches_action_key(&f.action_key, canonical)
+                && !(eff_source == LevelSource::Override
+                    && allows_shipped_floor_override
+                    && f.source == "shipped")
+        });
     if floored && ALWAYS_HUMAN > min {
         (min, source) = (ALWAYS_HUMAN, ThresholdSource::AlwaysEscalateFloor);
     }
@@ -778,7 +794,7 @@ mod tests {
     ];
 
     /// Port of `gen/check.py` for Desktop: every existing Desktop catalog key (55 explicit +
-    /// 18 document types = 73) must map to **exactly one** v2 entry via `aliases`.
+    /// 20 document types = 75) must map to **exactly one** v2 entry via `aliases`.
     #[test]
     fn every_desktop_v1_key_maps_to_exactly_one_v2_entry() {
         let matrix = shipped_matrix();
@@ -789,7 +805,7 @@ mod tests {
         for doc in DocumentTypeKey::ALL {
             all_desktop_keys.push(doc.action_key());
         }
-        assert_eq!(all_desktop_keys.len(), 73);
+        assert_eq!(all_desktop_keys.len(), 75);
 
         for key in &all_desktop_keys {
             let mut hits: Vec<&str> = Vec::new();
@@ -841,7 +857,7 @@ mod tests {
     #[test]
     fn shipped_catalog_is_exhaustive_and_clean() {
         let cat = shipped_catalog();
-        assert_eq!(cat.catalog_version, 2);
+        assert_eq!(cat.catalog_version, 3);
         // One descriptor per matrix action; the matrix's own test pins how many there are.
         assert_eq!(cat.descriptors.len(), shipped_matrix().actions.len());
         assert_eq!(validate_catalog(cat), Vec::<Violation>::new());

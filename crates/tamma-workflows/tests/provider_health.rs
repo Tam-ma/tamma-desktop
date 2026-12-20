@@ -26,6 +26,7 @@ fn out(fallback: Option<NamedAccount>) -> ProviderNotice {
         account: named("kimi-code"),
         enabled: true,
         issue: Some(HealthIssue::Out),
+        code: None,
         resets_at_ms: Some(1_797_620_400_000),
         fallback,
     })
@@ -149,6 +150,7 @@ fn the_last_state_of_every_account_is_kept_for_a_restart() {
         account: named("gemini-ultra"),
         enabled: true,
         issue: Some(HealthIssue::Unreachable),
+        code: None,
         resets_at_ms: None,
         fallback: None,
     });
@@ -163,4 +165,68 @@ fn the_last_state_of_every_account_is_kept_for_a_restart() {
             ("kimi-code".into(), "back".into()),
         ]
     );
+}
+
+#[test]
+fn restrictions_skipped_posts_plain_notice_and_dedupes_across_roles() {
+    let h = Harness::new();
+    let wf = h.open();
+    chat(&h, &wf, "proj");
+    let planner = ProviderNotice::RestrictionsSkipped {
+        from: named("codex"),
+        from_model: "gpt-6.2-astra".into(),
+        to: named("claude-Hamza"),
+        to_model: "opus".into(),
+        role: "planner".into(),
+    };
+    let implementer = ProviderNotice::RestrictionsSkipped {
+        from: named("codex"),
+        from_model: "gpt-6.2-astra".into(),
+        to: named("claude-Hamza"),
+        to_model: "opus".into(),
+        role: "implementer".into(),
+    };
+    assert!(wf.post_provider_notice(&planner).unwrap().is_some());
+    // Same skipped account+model -> same fallback account+model doesn't spam a second message.
+    assert!(wf.post_provider_notice(&implementer).unwrap().is_none());
+
+    // Changing the destination model on the same fallback account (e.g. Opus -> Sonnet -> Opus)
+    // MUST notify on each real change while deduping consecutive identical destinations.
+    let sonnet = ProviderNotice::RestrictionsSkipped {
+        from: named("codex"),
+        from_model: "gpt-6.2-astra".into(),
+        to: named("claude-Hamza"),
+        to_model: "sonnet".into(),
+        role: "tester".into(),
+    };
+    assert!(wf.post_provider_notice(&sonnet).unwrap().is_some());
+    assert!(wf.post_provider_notice(&sonnet).unwrap().is_none());
+    let back_to_opus = ProviderNotice::RestrictionsSkipped {
+        from: named("codex"),
+        from_model: "gpt-6.2-astra".into(),
+        to: named("claude-Hamza"),
+        to_model: "opus".into(),
+        role: "repairer".into(),
+    };
+    assert!(wf.post_provider_notice(&back_to_opus).unwrap().is_some());
+
+    let msgs = health_messages(&h);
+    assert_eq!(msgs.len(), 3, "{msgs:?}");
+    let text = msgs[0]["text"].as_str().unwrap();
+    assert!(text.contains("codex (gpt-6.2-astra)"), "{text}");
+    assert!(text.contains("planner"), "{text}");
+    assert!(text.contains("tool allowlists or turn limits"), "{text}");
+    assert!(text.contains("claude-Hamza (opus)"), "{text}");
+    assert_eq!(msgs[0]["providerHealth"]["event"], "restrictions_skipped");
+    assert_eq!(msgs[0]["providerHealth"]["fromModel"], "gpt-6.2-astra");
+    assert_eq!(msgs[0]["providerHealth"]["toModel"], "opus");
+    assert_eq!(msgs[0]["providerHealth"]["role"], "planner");
+
+    let text2 = msgs[1]["text"].as_str().unwrap();
+    assert!(text2.contains("claude-Hamza (sonnet)"), "{text2}");
+    assert_eq!(msgs[1]["providerHealth"]["toModel"], "sonnet");
+
+    let text3 = msgs[2]["text"].as_str().unwrap();
+    assert!(text3.contains("claude-Hamza (opus)"), "{text3}");
+    assert_eq!(msgs[2]["providerHealth"]["toModel"], "opus");
 }

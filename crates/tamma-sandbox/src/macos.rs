@@ -7,7 +7,9 @@
 //! What the profile allows (everything else is denied):
 //! - reading the policy's read roots and the probe binary, never the deny rules, and the
 //!   metadata of the folders above them (path lookups; no listing);
-//! - reading and writing the run and scratch folders, except writing the run's `.git`;
+//! - reading and writing the run and scratch folders, except writing the run's `.git`; with
+//!   write roots ([`Policy::write_roots`], `TAMMA_SANDBOX_WRITE_ROOTS`), reading the run folder
+//!   and reading and writing only those roots and the scratch folder;
 //! - a few device files (`/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`,
 //!   `/dev/fd/*`); never `/dev/tty` or other terminals;
 //! - `fork`/`exec`, signals and process info only within the same sandbox;
@@ -18,7 +20,7 @@
 //!
 //! A policy with local servers ([`crate::Network::local_server`]) also gets, over TCP and UDP,
 //! bind and inbound on any port and outbound to any `localhost` port, plus Unix sockets
-//! (bind, listen, connect) inside the run and scratch folders only. Outbound to any other
+//! (bind, listen, connect) inside the writable folders only. Outbound to any other
 //! address stays refused, and so does every Unix socket elsewhere (Tamma's own, Docker's).
 //! Measured on macOS: `(local ip "localhost:0")` does not compile and port ranges don't
 //! either, and a bind to port 0 is checked as port 0, so no port list covers the port the
@@ -69,6 +71,10 @@ impl Backend for Seatbelt {
 
     fn local_server(&self) -> LocalServerReach {
         LocalServerReach::HostLoopback
+    }
+
+    fn write_roots(&self) -> bool {
+        true
     }
 
     fn check_available(&self) -> Result<(), Unavailable> {
@@ -146,10 +152,14 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
 
     // Lookups of the folders above everything allowed (no listing, no reading).
     let roots = [policy.run_root(), policy.scratch()];
+    let write_roots = policy.write_roots().unwrap_or(&[]);
+    // The run and scratch folders, or the write roots and the scratch folder.
+    let writable = policy.writable_dirs();
     let mut ancestors: Vec<PathBuf> = Vec::new();
     for r in roots
         .iter()
         .copied()
+        .chain(write_roots.iter().map(PathBuf::as_path))
         .chain(policy.write_files().iter().map(PathBuf::as_path))
         .chain(policy.read_roots().iter().map(PathBuf::as_path))
         .chain(policy.read_links().iter().map(PathBuf::as_path))
@@ -204,11 +214,12 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
         lit(probe)?
     );
 
-    // 4. The run and scratch folders, and lookups of the folders above them.
+    // 4. The run and scratch folders (and write roots), and lookups of the folders above them.
     p.push_str("(allow file-read-metadata");
     for r in roots
         .iter()
         .copied()
+        .chain(write_roots.iter().map(PathBuf::as_path))
         .chain(policy.write_files().iter().map(PathBuf::as_path))
     {
         for a in r.ancestors().skip(1) {
@@ -216,8 +227,16 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
         }
     }
     p.push_str(")\n");
+    if policy.write_roots().is_some() {
+        // Write roots: the run folder is read only, unless a root below holds it.
+        let _ = writeln!(
+            p,
+            "(allow file-read* (subpath {}))",
+            lit(policy.run_root())?
+        );
+    }
     p.push_str("(allow file-read* file-write*");
-    for r in roots {
+    for r in &writable {
         let _ = write!(p, " (subpath {})", lit(r)?);
     }
     p.push_str(")\n");
@@ -260,7 +279,8 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
     if policy.network().local_server {
         // Local servers: bind and accept on any port (the kernel picks it for `listen(0)`),
         // connect to any port on this computer's loopback, over TCP and UDP. Unix sockets only
-        // inside the run and scratch folders.
+        // inside the writable folders (the run and scratch folders, or the write roots and
+        // the scratch folder).
         p.push_str(
             "(allow network-bind network-inbound (local tcp \"localhost:*\") \
              (local udp \"localhost:*\"))\n",
@@ -269,7 +289,7 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
             "(allow network-outbound (remote tcp \"localhost:*\") (remote udp \"localhost:*\"))\n",
         );
         p.push_str("(allow network-bind network-inbound network-outbound");
-        for r in roots {
+        for r in &writable {
             let _ = write!(
                 p,
                 " (local unix-socket (subpath {0})) (remote unix-socket (subpath {0}))",

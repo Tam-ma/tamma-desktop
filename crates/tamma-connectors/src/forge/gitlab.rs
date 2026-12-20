@@ -59,6 +59,8 @@ pub(crate) fn map_mr(v: &Value) -> PullRequest {
         mergeable: mergeable.to_owned(),
         url: s(v, "web_url"),
         updated_at: s(v, "updated_at"),
+        // Not read: only GitHub pull requests are edited (`forge.pr.edit`).
+        author: None,
     }
 }
 

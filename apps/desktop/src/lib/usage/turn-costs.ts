@@ -30,6 +30,10 @@ export interface TurnTotals {
   notReportedTurns: number;
   /** Turns whose model has no price in the table yet (their cost is left out). */
   priceUnknownTurns: number;
+  /** Turns with incomplete pricing (some or all contributing models unpriced). */
+  incompletePricingTurns: number;
+  /** Turns with an explicit known cost (reported or priced); 0 with turns > 0 renders "unknown". */
+  costKnownTurns: number;
   unpricedModels: string[];
   durationMs: number;
   priceTableVersions: string[];
@@ -56,9 +60,16 @@ function totals(raw: unknown): TurnTotals {
   const o = obj(raw);
   const t = obj(o["tokens"]);
   const micros = n(o["equivalent_cost_micros"]);
+  const turns = n(o["turns"]);
+  const notReportedTurns = n(o["not_reported_turns"]);
+  const priceUnknownTurns = n(o["price_unknown_turns"]);
+  const costKnownTurns =
+    typeof o["cost_known_turns"] === "number" && Number.isFinite(o["cost_known_turns"])
+      ? Math.max(0, o["cost_known_turns"])
+      : Math.max(0, turns - notReportedTurns - priceUnknownTurns);
   return {
     key: s(o["key"]),
-    turns: n(o["turns"]),
+    turns,
     input: n(t["input"]),
     output: n(t["output"]),
     cacheRead: n(t["cache_read"]),
@@ -71,8 +82,10 @@ function totals(raw: unknown): TurnTotals {
     costUsd: micros / 1e6,
     listPriceTurns: n(o["list_price_turns"]),
     estimatedTurns: n(o["estimated_turns"]),
-    notReportedTurns: n(o["not_reported_turns"]),
-    priceUnknownTurns: n(o["price_unknown_turns"]),
+    notReportedTurns,
+    priceUnknownTurns,
+    incompletePricingTurns: n(o["incomplete_pricing_turns"]),
+    costKnownTurns,
     unpricedModels: arr(o["unpriced_models"]).filter((v): v is string => typeof v === "string"),
     durationMs: n(o["duration_ms"]),
     priceTableVersions: arr(o["price_table_versions"]).filter((v): v is string => typeof v === "string"),
@@ -102,6 +115,7 @@ export function hasUnreported(t: TurnTotals): boolean {
 }
 
 const ROLE_KEYS: Record<string, MessageKey> = {
+  chat: "role.orchestrator",
   orchestrator: "role.orchestrator",
   orc: "role.orchestrator",
   implementer: "role.implementer",
@@ -113,6 +127,20 @@ const ROLE_KEYS: Record<string, MessageKey> = {
   planner: "role.planner",
   architect: "role.architect",
   repairer: "role.repairer",
+  // Canonical roles without a plainer turn label, and the names records kept before D15-1.
+  product_owner: "roles.product_owner",
+  devops: "roles.devops",
+  sre: "roles.sre",
+  pentester: "roles.pentester",
+  tech_writer: "roles.tech_writer",
+  researcher: "roles.researcher",
+  dba: "roles.dba",
+  scrum_master: "roles.scrum_master",
+  support: "roles.support",
+  writer: "roles.tech_writer",
+  lead: "roles.product_owner",
+  triager: "roles.product_owner",
+  security: "roles.pentester",
   decisions: "role.decisions",
   agent: "role.agent",
 };

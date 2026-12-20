@@ -144,6 +144,58 @@ impl SuppliedContext {
         self.sanitize_and_bound()
     }
 
+    /// Enriches a handoff's supplied context with structured Store B (`tamma-context`)
+    /// recall material: working state summary, files touched, and failed attempts not to repeat.
+    pub fn with_recall_snapshot(
+        mut self,
+        summary_markdown: Option<&str>,
+        files_touched: &[String],
+        failed_attempts: &[String],
+    ) -> Self {
+        // Redact existing fields and the recall excerpt separately so a credential in one
+        // cannot erase the other (matching `with_previous`).
+        self = self.sanitize_and_bound();
+        if let Some(md) = summary_markdown.map(str::trim).filter(|s| !s.is_empty()) {
+            let clean_md = context_text(md, 2048);
+            if !clean_md.is_empty() {
+                self.summary = Some(match self.summary.take() {
+                    Some(existing) if !existing.trim().is_empty() => {
+                        format!("{existing}\n\n{clean_md}")
+                    }
+                    _ => clean_md,
+                });
+            }
+        }
+        if !files_touched.is_empty() {
+            let line = format!(
+                "Files touched across prior turns: {}",
+                files_touched
+                    .iter()
+                    .take(25)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let clean_line = context_text(&line, 2048);
+            if !clean_line.is_empty() {
+                self.work_state = Some(match self.work_state.take() {
+                    Some(existing) if !existing.trim().is_empty() => {
+                        format!("{existing}\n{clean_line}")
+                    }
+                    _ => clean_line,
+                });
+            }
+        }
+        for fail in failed_attempts.iter().take(6) {
+            let trimmed = fail.trim();
+            if !trimmed.is_empty() {
+                self.findings
+                    .push(format!("Prior failed attempt (avoid repeating): {trimmed}"));
+            }
+        }
+        self.sanitize_and_bound()
+    }
+
     pub fn render(&self) -> String {
         use std::fmt::Write;
         let context = self.clone().sanitize_and_bound();
@@ -1194,5 +1246,48 @@ mod tests {
         );
         assert!(l.runs[0].output.len() > 5 * 1024 && l.runs[0].output.len() <= 6 * 1024 + 8);
         assert!(l.runs[1].output.len() <= 2 * 1024 + 8);
+    }
+
+    #[test]
+    fn supplied_context_with_recall_snapshot_merges_and_redacts() {
+        let fake_secret = format!("{}{}{}", "sk-", "ant-api03-", "secretvalue1234567890abcdef");
+        let supplied = SuppliedContext {
+            summary: Some("Switch from Claude to Codex.".into()),
+            ..SuppliedContext::default()
+        }
+        .with_recall_snapshot(
+            Some(&format!("## Context Snapshot\nToken {fake_secret}")),
+            &[
+                "crates/tamma-context/src/search.rs".into(),
+                "crates/tamma-context/src/projections.rs".into(),
+            ],
+            &["running sqlite without fts5 failed".into()],
+        );
+        let rendered = supplied.render();
+        assert!(
+            rendered.contains("Switch from Claude to Codex."),
+            "existing summary must survive a redacted recall excerpt: {rendered}"
+        );
+        assert!(
+            !rendered.contains(&fake_secret),
+            "recall snapshot must redact credentials before injection"
+        );
+        assert!(rendered.contains("crates/tamma-context/src/search.rs"));
+        assert!(rendered.contains(
+            "Prior failed attempt (avoid repeating): running sqlite without fts5 failed"
+        ));
+
+        let clean = SuppliedContext {
+            summary: Some("Switch from Claude to Codex.".into()),
+            ..SuppliedContext::default()
+        }
+        .with_recall_snapshot(
+            Some("## Context Snapshot\nPhase 1 FTS5 complete."),
+            &[],
+            &[],
+        );
+        let clean_rendered = clean.render();
+        assert!(clean_rendered.contains("Switch from Claude to Codex."));
+        assert!(clean_rendered.contains("Phase 1 FTS5 complete."));
     }
 }

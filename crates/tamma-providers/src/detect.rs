@@ -796,9 +796,10 @@ pub fn launch_target(
             format!("`{}` was not found", program.trim()),
         )
     })?;
+    let chosen_by_path = !tamma_core::tool_path::is_bare_program_name(program.trim());
     let args_os = || args.iter().map(std::ffi::OsString::from);
     if is_windows && is_windows_batch_shim(&resolved) {
-        match npm_shim_target(&resolved, env, is_windows) {
+        match npm_shim_target_with(&resolved, env, is_windows, chosen_by_path) {
             NpmShimTarget::Run(target, leading) => {
                 return Ok((target, leading.into_iter().chain(args_os()).collect()));
             }
@@ -808,7 +809,11 @@ pub fn launch_target(
                     REFUSED_NPM_SHIM,
                 ));
             }
-            NpmShimTarget::NotNpmShim => {}
+            NpmShimTarget::NotNpmShim => {
+                if let Some(target) = claude_known_shim_target(&resolved) {
+                    return Ok((target, args_os().collect()));
+                }
+            }
         }
         if args.iter().any(|a| a.contains(['\n', '\r'])) {
             return Err(std::io::Error::new(
@@ -928,6 +933,15 @@ pub enum NpmShimTarget {
 /// [`NpmShimTarget::NotNpmShim`] for a hand-written `.cmd`; [`NpmShimTarget::Refused`] for an
 /// npm shim that fails any check, or a `.cmd` that can't be read.
 pub fn npm_shim_target(shim: &Path, env: &[(String, String)], is_windows: bool) -> NpmShimTarget {
+    npm_shim_target_with(shim, env, is_windows, false)
+}
+
+fn npm_shim_target_with(
+    shim: &Path,
+    env: &[(String, String)],
+    is_windows: bool,
+    allow_open_folder: bool,
+) -> NpmShimTarget {
     use NpmShimTarget::{NotNpmShim, Refused, Run};
     const MAX_SHIM: u64 = 64 * 1024;
     let Some(dir) = shim
@@ -952,17 +966,25 @@ pub fn npm_shim_target(shim: &Path, env: &[(String, String)], is_windows: bool) 
     else {
         return NotNpmShim;
     };
-    npm_shim_checked_target(dir, parsed, env, is_windows).map_or(Refused, |(p, a)| Run(p, a))
+    npm_shim_checked_target(dir, parsed, env, is_windows, allow_open_folder)
+        .map_or(Refused, |(p, a)| Run(p, a))
 }
 
 /// [`npm_shim_target`]'s checks for a shim npm wrote, in `dir`; `None` when one fails.
+/// When `allow_open_folder` is true (the person explicitly chose this shim by full path, e.g.
+/// inside a redirected `%APPDATA%` on a secondary Windows drive), `node_modules` containment,
+/// local-absolute, and excluded-root checks stay strictly enforced while the open-folder ACL
+/// check matches [`resolve_chosen_program`].
 fn npm_shim_checked_target(
     dir: &Path,
     parsed: NpmShim,
     env: &[(String, String)],
     is_windows: bool,
+    allow_open_folder: bool,
 ) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
-    use tamma_core::tool_path::{inside_any_with, is_local_absolute, writable_by_others};
+    use tamma_core::tool_path::{
+        inside_any_with, is_local_absolute, writable_by_others, writable_by_others_for_file,
+    };
     let rel = match &parsed {
         NpmShim::Node(rel) | NpmShim::Direct(rel) => rel,
     };
@@ -972,6 +994,7 @@ fn npm_shim_checked_target(
     let real_dir = std::fs::canonicalize(dir).ok()?;
     let modules = std::fs::canonicalize(dir.join("node_modules")).ok()?;
     let real = std::fs::canonicalize(&file).ok()?;
+    let allow_target_open = allow_open_folder && writable_by_others(dir);
     if !is_local_absolute(&real_dir)
         || !is_local_absolute(&modules)
         || !is_local_absolute(&real)
@@ -979,7 +1002,10 @@ fn npm_shim_checked_target(
         || !real.starts_with(&modules)
         || !real.is_file()
         || inside_any_with(&file, Some(&real), &excluded)
-        || real.parent().is_none_or(writable_by_others)
+        || (!allow_target_open
+            && real
+                .parent()
+                .is_none_or(|parent| writable_by_others_for_file(parent, &real)))
     {
         return None;
     }
@@ -992,13 +1018,21 @@ fn npm_shim_checked_target(
             program.then_some((file, Vec::new()))
         }
         NpmShim::Node(_) => {
-            // The Node beside the shim only in a folder others can't change (a shim may sit in
-            // an open folder such as `C:\Users\Public`); else the one found like any tool.
+            // The Node beside the shim only in a folder others can't change (unless the person
+            // explicitly chose this shim by path, in which case `beside` must still stay local
+            // and outside Tamma's excluded folders); else the one found like any tool.
             let beside = dir.join(if is_windows { "node.exe" } else { "node" });
-            let node = if beside.is_file()
-                && tamma_core::tool_path::usable_entry(dir, &excluded)
-                && tamma_core::tool_path::usable_program(&beside)
-            {
+            let beside_ok = beside.is_file()
+                && if allow_open_folder {
+                    std::fs::canonicalize(&beside).is_ok_and(|real_node| {
+                        is_local_absolute(&real_node)
+                            && !inside_any_with(&beside, Some(&real_node), &excluded)
+                    })
+                } else {
+                    tamma_core::tool_path::usable_entry(dir, &excluded)
+                        && tamma_core::tool_path::usable_program(&beside)
+                };
+            let node = if beside_ok {
                 beside
             } else {
                 resolve_executable_in_env("node", env, is_windows)?
@@ -1006,6 +1040,169 @@ fn npm_shim_checked_target(
             Some((node, vec![file.into_os_string()]))
         }
     }
+}
+
+/// Parses a simple single-command Windows `claude.cmd` / `claude.bat` forwarder (such as
+/// WinGet's `Links\claude.cmd` or a minimal npm `.cmd` wrapper) that only runs a package's
+/// `claude.exe` with `%*` and sets no custom env vars, flags, or extra commands.
+///
+/// Returns `Some(relative_path)` when the entire file consists solely of optional `@echo off` /
+/// `rem` comment lines followed by a single quoted `"%~dp0<rel>" %*` invocation pointing to
+/// `claude.exe`. Any custom wrapper (e.g. `SET ANTHROPIC_BASE_URL=...`, extra flags, multiple
+/// commands) returns `None` so Tamma never silently bypasses user-configured wrappers.
+fn parse_simple_claude_cmd_forwarder(text: &str) -> Option<&str> {
+    let mut exec_line: Option<&str> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty()
+            || line.eq_ignore_ascii_case("@echo off")
+            || line.eq_ignore_ascii_case("echo off")
+            || line.to_ascii_lowercase().starts_with("rem ")
+            || line.starts_with("::")
+        {
+            continue;
+        }
+        if exec_line.is_some() {
+            // Multiple commands (e.g. SET env var + invoke) — do not bypass custom wrapper.
+            return None;
+        }
+        exec_line = Some(line);
+    }
+    let line = exec_line?;
+    // Match `"%~dp0<rel>" %*` (optionally prefixed with `call ` or `@`).
+    let line = line.strip_prefix('@').unwrap_or(line).trim_start();
+    let rest = line.strip_prefix('"')?;
+    let (target, tail) = rest.split_once('"')?;
+    if tail.trim() != "%*" {
+        return None;
+    }
+    // Accept `%~dp0\...` or `%~dp0...` (WinGet writes `%~dp0..\Packages\...\claude.exe`).
+    let after_dp0 = if target.len() >= 5 && target[..5].eq_ignore_ascii_case("%~dp0") {
+        &target[5..]
+    } else {
+        return None;
+    };
+    let rel = after_dp0.trim_start_matches('\\');
+    if rel.is_empty() || rel.contains(['%', '/', ':', '*', '?', '<', '>', '|', '"', '\0']) {
+        return None;
+    }
+    Some(rel)
+}
+
+/// Resolves a verified simple Windows `claude.cmd`/`claude.bat` forwarder to its canonical
+/// `claude.exe` so `cmd.exe` never sees the arguments (preventing `MULTILINE_THROUGH_BATCH`):
+///
+/// 1. WinGet: `...\WinGet\Links\claude.cmd` whose body forwards directly to
+///    `..\Packages\<package-dir>\claude.exe`.
+/// 2. Minimal npm forwarder whose body forwards directly to
+///    `node_modules\@anthropic-ai\claude-code\bin\claude.exe`.
+///
+/// Enforces strict lexical checks on `shim`, shim-file content verification (never bypassing
+/// custom wrappers), canonical containment under `WinGet\Packages` or `node_modules`, exclusion
+/// of Tamma's state/worktrees, and safe folder/file permissions on both `dir` and target.
+pub fn claude_known_shim_target(shim: &Path) -> Option<PathBuf> {
+    use tamma_core::tool_path::{
+        inside_any_with, is_local_absolute, lexically_usable, writable_by_others,
+        writable_by_others_for_file,
+    };
+    const MAX_SHIM: u64 = 64 * 1024;
+    if !lexically_usable(shim) {
+        return None;
+    }
+    let name = shim.file_name()?.to_str()?;
+    if !(name.eq_ignore_ascii_case("claude.cmd") || name.eq_ignore_ascii_case("claude.bat")) {
+        return None;
+    }
+    let dir = shim.parent().filter(|d| is_local_absolute(d))?;
+    let real_dir = std::fs::canonicalize(dir).ok()?;
+    if !is_local_absolute(&real_dir) || writable_by_others(dir) || writable_by_others(&real_dir) {
+        return None;
+    }
+    let meta = std::fs::metadata(shim).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SHIM {
+        return None;
+    }
+    let bytes = std::fs::read(shim).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let rel = parse_simple_claude_cmd_forwarder(text)?;
+
+    let excluded = tamma_core::tool_path::excluded_roots();
+    let validate = |file: PathBuf, expected_root: PathBuf| -> Option<PathBuf> {
+        let real_root = std::fs::canonicalize(&expected_root).ok()?;
+        let real = std::fs::canonicalize(&file).ok()?;
+        if !is_local_absolute(&real_root)
+            || !is_local_absolute(&real)
+            || !real.starts_with(&real_root)
+            || !real.is_file()
+            || !real
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("claude.exe"))
+            || inside_any_with(&file, Some(&real), &excluded)
+            || file
+                .parent()
+                .is_none_or(|parent| writable_by_others_for_file(parent, &file))
+            || real
+                .parent()
+                .is_none_or(|parent| writable_by_others_for_file(parent, &real))
+        {
+            return None;
+        }
+        Some(real)
+    };
+
+    // 1. Minimal npm forwarder pointing to `node_modules\@anthropic-ai\claude-code\bin\claude.exe`.
+    if rel.eq_ignore_ascii_case(r"node_modules\@anthropic-ai\claude-code\bin\claude.exe") {
+        let npm_modules = dir.join("node_modules");
+        let real_modules = std::fs::canonicalize(&npm_modules).ok()?;
+        if real_modules.starts_with(&real_dir) {
+            let candidate = npm_modules
+                .join("@anthropic-ai")
+                .join("claude-code")
+                .join("bin")
+                .join("claude.exe");
+            return validate(candidate, npm_modules);
+        }
+        return None;
+    }
+
+    // 2. WinGet `Links\claude.cmd` forwarding to `..\Packages\<plain-pkg-dir>\claude.exe`.
+    if dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("Links"))
+    {
+        let winget_dir = dir.parent()?;
+        if winget_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("WinGet"))
+        {
+            let parts: Vec<&str> = rel.split('\\').collect();
+            // Exactly `..\Packages\<pkg>\claude.exe` with a plain single package directory name.
+            if parts.len() == 4
+                && parts[0] == ".."
+                && parts[1].eq_ignore_ascii_case("Packages")
+                && !parts[2].trim_end_matches(['.', ' ']).is_empty()
+                && parts[2] != "."
+                && parts[2] != ".."
+                && parts[3].eq_ignore_ascii_case("claude.exe")
+            {
+                let real_winget = std::fs::canonicalize(winget_dir).ok()?;
+                if !real_dir.starts_with(&real_winget) {
+                    return None;
+                }
+                let packages = winget_dir.join("Packages");
+                let real_packages = std::fs::canonicalize(&packages).ok()?;
+                if real_packages.starts_with(&real_winget) {
+                    let candidate = packages.join(parts[2]).join("claude.exe");
+                    return validate(candidate, packages);
+                }
+            }
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -1052,6 +1249,222 @@ pub fn build_command_no_window(
         cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
         // A caller that clears the environment sets it again ([`run_probe_command`],
         // `LaunchEnv`).
+        cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
+    }
+    Ok(cmd)
+}
+
+fn env_lookup_os<'a>(
+    env: &'a [(std::ffi::OsString, std::ffi::OsString)],
+    key: &str,
+    is_windows: bool,
+) -> Option<&'a std::ffi::OsStr> {
+    env.iter()
+        .find(|(k, _)| {
+            if is_windows {
+                k.to_str().is_some_and(|s| s.eq_ignore_ascii_case(key))
+            } else {
+                k.as_os_str() == key
+            }
+        })
+        .map(|(_, v)| v.as_os_str())
+        .filter(|v| !v.is_empty())
+}
+
+/// Resolves a bare program name against a native `OsString` environment snapshot.
+///
+/// `PATH` is split natively via [`std::env::split_paths`] so a `PATH` containing non-UTF-8
+/// entries is never dropped or truncated during UTF-8 conversion. If any resolution-critical
+/// variable that must be represented as UTF-8 (`PATHEXT` on Windows, or an install-directory
+/// variable consulted after `PATH`) contains non-UTF-8 data, returns `None` (fail closed)
+/// rather than silently dropping it and selecting the wrong executable.
+pub fn resolve_executable_in_os_env(
+    program: &str,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+    is_windows: bool,
+) -> Option<PathBuf> {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let excluded = tamma_core::tool_path::excluded_roots();
+    if !tamma_core::tool_path::is_bare_program_name(trimmed) {
+        // Explicit path: only `HOME`/`USERPROFILE` (`~` expansion) and `PATHEXT` (Windows) are
+        // resolution-critical; fail closed if any of them is non-UTF-8.
+        let mut critical_env: Vec<(String, String)> = Vec::new();
+        for key in ["HOME", "USERPROFILE", "PATHEXT"] {
+            if let Some(val) = env_lookup_os(env, key, is_windows) {
+                critical_env.push((key.to_owned(), val.to_str()?.to_owned()));
+            }
+        }
+        return resolve_chosen_program(trimmed, &critical_env, is_windows, &excluded).ok();
+    }
+    let pathext = if is_windows {
+        let raw = match env_lookup_os(env, "PATHEXT", is_windows) {
+            Some(v) => Some(v.to_str()?),
+            None => None,
+        };
+        tamma_core::tool_path::launchable_pathext(raw)
+    } else {
+        Vec::new()
+    };
+    let candidates = candidate_filenames(trimmed, &pathext, is_windows);
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut try_dir = |dir: PathBuf| -> Option<PathBuf> {
+        if dir.as_os_str().is_empty() || seen.contains(&dir) {
+            return None;
+        }
+        seen.push(dir.clone());
+        if tamma_core::tool_path::entry_skip_reason(&dir, &excluded).is_some() {
+            return None;
+        }
+        for name in &candidates {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate, is_windows, &pathext)
+                && tamma_core::tool_path::usable_program(&candidate)
+            {
+                return Some(candidate);
+            }
+        }
+        None
+    };
+
+    // 1. Native `PATH` lookup first (preserves non-UTF-8 entries verbatim).
+    if let Some(path_os) = env_lookup_os(env, "PATH", is_windows) {
+        for dir in std::env::split_paths(path_os) {
+            if let Some(found) = try_dir(dir) {
+                return Some(found);
+            }
+        }
+    }
+
+    // 2. Fallback to standard install directories. If any consulted variable is present but
+    //    cannot be represented as UTF-8, fail closed rather than silently dropping it.
+    let unrepresentable = std::cell::Cell::new(false);
+    let install = tamma_core::tool_path::install_dirs(
+        &|k| match env_lookup_os(env, k, is_windows) {
+            Some(v) => match v.to_str() {
+                Some(s) => Some(s.to_owned()),
+                None => {
+                    unrepresentable.set(true);
+                    None
+                }
+            },
+            None => None,
+        },
+        is_windows,
+    );
+    if unrepresentable.get() {
+        return None;
+    }
+    for dir in install {
+        if let Some(found) = try_dir(dir) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Environment variables consulted during executable and Windows npm-shim resolution.
+///
+/// If any of these is present in a native `OsString` environment snapshot but cannot be
+/// represented as UTF-8 when a UTF-8 shim lookup is required, resolution fails closed rather
+/// than silently dropping the variable.
+const RESOLUTION_CRITICAL_ENV_VARS: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "NPM_CONFIG_PREFIX",
+    "NVM_SYMLINK",
+    "NVM_HOME",
+    "FNM_DIR",
+    "MISE_DATA_DIR",
+    "XDG_DATA_HOME",
+    "ASDF_DATA_DIR",
+];
+
+/// Native `OsString`-environment counterpart of [`build_command_no_window`].
+///
+/// Resolves `program` without converting `PATH` to UTF-8 (so a `PATH` containing non-UTF-8
+/// entries is never dropped) and fails closed if any resolution-critical variable required for
+/// Windows batch-shim or fallback lookup cannot be represented.
+pub fn build_command_no_window_os(
+    program: &str,
+    args: &[String],
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> std::io::Result<Cmd> {
+    #[cfg(test)]
+    if program == "git" {
+        GIT_SPAWNS.with(|n| n.set(n.get() + 1));
+        GIT_SPAWN_ARGS.with(|a| a.borrow_mut().push(args.to_vec()));
+    }
+    let is_windows = cfg!(windows);
+    let resolved = resolve_executable_in_os_env(program, env, is_windows).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("`{}` was not found", program.trim()),
+        )
+    })?;
+    let chosen_by_path = !tamma_core::tool_path::is_bare_program_name(program.trim());
+    let args_os = || args.iter().map(std::ffi::OsString::from);
+    let (target, final_args): (PathBuf, Vec<std::ffi::OsString>) = if is_windows
+        && is_windows_batch_shim(&resolved)
+    {
+        // Batch-shim inspection consults `PATH`, `PATHEXT`, and Windows/Unix install-folder
+        // variables; fail closed if any critical variable cannot be represented as UTF-8.
+        let mut shim_env: Vec<(String, String)> = Vec::new();
+        for (k, v) in env {
+            let Some(ks) = k.to_str() else {
+                continue;
+            };
+            if RESOLUTION_CRITICAL_ENV_VARS
+                .iter()
+                .any(|critical| ks.eq_ignore_ascii_case(critical))
+            {
+                let Some(vs) = v.to_str() else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("resolution-critical variable `{ks}` is not valid UTF-8"),
+                    ));
+                };
+                shim_env.push((ks.to_owned(), vs.to_owned()));
+            } else if let Some(vs) = v.to_str() {
+                shim_env.push((ks.to_owned(), vs.to_owned()));
+            }
+        }
+        match npm_shim_target_with(&resolved, &shim_env, is_windows, chosen_by_path) {
+            NpmShimTarget::Run(t, leading) => (t, leading.into_iter().chain(args_os()).collect()),
+            NpmShimTarget::Refused => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    REFUSED_NPM_SHIM,
+                ));
+            }
+            NpmShimTarget::NotNpmShim => {
+                if let Some(t) = claude_known_shim_target(&resolved) {
+                    (t, args_os().collect())
+                } else {
+                    if args.iter().any(|a| a.contains(['\n', '\r'])) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            MULTILINE_THROUGH_BATCH,
+                        ));
+                    }
+                    (resolved, args_os().collect())
+                }
+            }
+        }
+    } else {
+        (resolved, args_os().collect())
+    };
+    let mut cmd = Cmd::new(target);
+    cmd.args(final_args);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
         cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
     }
     Ok(cmd)
@@ -1551,7 +1964,11 @@ pub fn detect_account(
             let err = if out.timed_out {
                 Some("Version check timed out.".to_owned())
             } else if !out.success {
-                Some(format!("`--version` exited with {:?}.", out.code))
+                Some(tamma_core::version_check::failure_detail(
+                    out.code,
+                    &out.stdout,
+                    &out.stderr,
+                ))
             } else {
                 None
             };
@@ -1875,7 +2292,8 @@ fn launch_file(program: PathBuf, env: &[(String, String)], is_windows: bool) -> 
     }
     match npm_shim_target(&program, env, is_windows) {
         NpmShimTarget::Run(target, leading) => leading.first().map_or(target, PathBuf::from),
-        NpmShimTarget::Refused | NpmShimTarget::NotNpmShim => program,
+        NpmShimTarget::NotNpmShim => claude_known_shim_target(&program).unwrap_or(program),
+        NpmShimTarget::Refused => program,
     }
 }
 
@@ -2300,6 +2718,45 @@ example   small-model  16K      4K       no        no";
             npm_shim_target(&shim, &env, true),
             NpmShimTarget::Run(node_dir.join("node.exe"), vec![script.into_os_string()])
         );
+    }
+
+    /// A person who explicitly chooses an npm `.cmd` shim in an open folder (such as a redirected
+    /// `%APPDATA%\fnm` on a secondary Windows drive) can still run its in-folder package and
+    /// beside `node.exe`, while `npm_shim_target` for automatic discovery stays strict.
+    #[cfg(unix)]
+    #[test]
+    fn chosen_npm_shim_in_open_folder_runs_package_and_beside_node() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = neutral_tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (shim, script) = npm_folder(&root, GEMINI_SHIM, true);
+        let dir = shim.parent().unwrap().to_path_buf();
+        let pkg_dir = script.parent().unwrap().to_path_buf();
+        let beside_node = dir.join("node.exe");
+        std::fs::write(&beside_node, b"MZ").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&pkg_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let env = vec![("PATHEXT".to_owned(), ".COM;.EXE;.BAT;.CMD".to_owned())];
+        // Automatic discovery stays strict.
+        assert_eq!(npm_shim_target(&shim, &env, true), NpmShimTarget::Refused);
+        // Explicit path chosen by the person succeeds using the shim's own package and Node.
+        let (prog, args) = launch_target(
+            &shim.display().to_string(),
+            &["--version".to_owned()],
+            &env,
+            true,
+        )
+        .expect("chosen shim in open folder should launch");
+        assert_eq!(prog, beside_node);
+        assert_eq!(
+            args,
+            vec![
+                script.into_os_string(),
+                std::ffi::OsString::from("--version")
+            ]
+        );
+        let _ = std::fs::set_permissions(&pkg_dir, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
     }
 
     /// `launch_target` refuses the npm shim `shim` for a one-line `--version` too, with
@@ -3334,6 +3791,35 @@ example   small-model  16K      4K       no        no";
             .count()
     }
 
+    /// Codex installed by npm without its native package (npm skips an optional dependency it
+    /// couldn't fetch, without an error): the launcher is found, and `--version` fails at once
+    /// with Node's report. The detail says why, not only the exit code.
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_version_check_says_the_clis_reason() {
+        let (tmp, env) = tool_folder();
+        tamma_core::spawn_retry::write_executable(
+            &tmp.path().join("codex"),
+            "#!/bin/sh\n\
+             echo 'file:///npm/node_modules/@openai/codex/bin/codex.js:108' >&2\n\
+             echo '  throw new Error(' >&2\n\
+             echo '' >&2\n\
+             echo 'Error: Missing optional dependency @openai/codex-darwin-arm64. Reinstall Codex: npm install -g @openai/codex@latest' >&2\n\
+             echo '    at findCodexExecutable (file:///npm/codex.js:108:9)' >&2\n\
+             exit 1\n",
+        )
+        .unwrap();
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let found = detect_driver(&DriverKind::Codex, None, &env, None, 0, &pids);
+        assert!(found.installed);
+        assert_eq!(found.version, None);
+        assert_eq!(found.auth_state, AuthState::Unknown);
+        assert_eq!(
+            found.auth_detail,
+            "`--version` failed (exit code 1): Error: Missing optional dependency @openai/codex-darwin-arm64. Reinstall Codex: npm install -g @openai/codex@latest"
+        );
+    }
+
     /// A program that counts its runs and prints `version` for `--version` (exit 3 if `None`).
     #[cfg(unix)]
     fn counting_tool(path: &Path, version: Option<&str>) {
@@ -3899,5 +4385,69 @@ example   small-model  16K      4K       no        no";
         );
         assert_eq!(path_of(&shim), Some(shim.clone()));
         assert_eq!(path_of(&exe), Some(exe));
+    }
+
+    #[test]
+    fn resolves_winget_and_native_npm_claude_cmd_shims_for_multiline_launches() {
+        let tmp = neutral_tempdir().unwrap();
+        // 1. WinGet Links\claude.cmd -> ..\Packages\Anthropic.ClaudeCode_...\claude.exe
+        let winget = tmp.path().join("Microsoft").join("WinGet");
+        let links = winget.join("Links");
+        let pkg = winget
+            .join("Packages")
+            .join("Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe");
+        std::fs::create_dir_all(&links).unwrap();
+        std::fs::create_dir_all(&pkg).unwrap();
+        let shim = links.join("claude.cmd");
+        let exe = pkg.join("claude.exe");
+        std::fs::write(&shim, "@echo off\r\n\"%~dp0..\\Packages\\Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe\\claude.exe\" %*\r\n").unwrap();
+        std::fs::write(&exe, b"MZ").unwrap();
+        let canonical_exe = std::fs::canonicalize(&exe).unwrap();
+
+        assert_eq!(claude_known_shim_target(&shim), Some(canonical_exe.clone()));
+        let env = vec![("PATHEXT".to_owned(), ".EXE;.CMD;.BAT".to_owned())];
+        let (target, args) = launch_target(
+            &shim.to_string_lossy(),
+            &["line1\nline2".to_owned()],
+            &env,
+            true,
+        )
+        .expect("WinGet claude.cmd unwraps to claude.exe and accepts multi-line args");
+        assert_eq!(target, canonical_exe);
+        assert_eq!(args, vec![std::ffi::OsString::from("line1\nline2")]);
+
+        // 2. Minimal npm forwarder beside node_modules\@anthropic-ai\claude-code\bin\claude.exe
+        let npm_dir = tmp.path().join("npm");
+        let npm_bin = npm_dir
+            .join("node_modules")
+            .join("@anthropic-ai")
+            .join("claude-code")
+            .join("bin");
+        std::fs::create_dir_all(&npm_bin).unwrap();
+        let npm_shim = npm_dir.join("claude.cmd");
+        let npm_exe = npm_bin.join("claude.exe");
+        std::fs::write(
+            &npm_shim,
+            "@echo off\r\n\"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\" %*\r\n",
+        )
+        .unwrap();
+        std::fs::write(&npm_exe, b"MZ").unwrap();
+        assert_eq!(
+            claude_known_shim_target(&npm_shim),
+            Some(std::fs::canonicalize(&npm_exe).unwrap())
+        );
+
+        // 3. A user-customized wrapper setting env vars or extra flags is NEVER bypassed
+        std::fs::write(
+            &npm_shim,
+            "@echo off\r\nSET ANTHROPIC_BASE_URL=https://proxy.example\r\n\"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\" %*\r\n",
+        )
+        .unwrap();
+        assert_eq!(claude_known_shim_target(&npm_shim), None);
+
+        // 4. Unrelated .cmd name is ignored
+        let other = links.join("other.cmd");
+        std::fs::write(&other, "@echo off\r\n").unwrap();
+        assert_eq!(claude_known_shim_target(&other), None);
     }
 }

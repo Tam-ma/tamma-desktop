@@ -604,7 +604,8 @@ impl Threads {
             let mut stmt = c.prepare(
                 "SELECT t.ordinal,COALESCE(m.created_at,a.finished_at),t.kind,t.entry_id,
                         COALESCE(m.body,a.output),COALESCE(m.state,a.state),m.sender_kind,
-                        m.sender_thread_id,m.sender_attempt_id,m.hop,m.mode,s.title
+                        m.sender_thread_id,m.sender_attempt_id,m.hop,m.mode,s.title,
+                        a.model_id,a.requested_model
                  FROM thread_transcript t
                  LEFT JOIN thread_messages m ON t.kind='message' AND m.message_id=t.entry_id
                  LEFT JOIN thread_attempts a ON t.kind='attempt' AND a.attempt_id=t.entry_id
@@ -644,6 +645,11 @@ impl Threads {
                             body.as_deref().unwrap_or_default(),
                             4096
                         ));
+                        let reported_model = r.get::<_, Option<String>>(12)?;
+                        let requested_model = r.get::<_, Option<String>>(13)?;
+                        item["model_id"] = json!(reported_model);
+                        item["reported_model"] = json!(reported_model);
+                        item["requested_model"] = json!(requested_model);
                     }
                     Ok(tamma_core::redact::scrub_history_json(item, 32768))
                 },
@@ -819,7 +825,7 @@ impl Threads {
                 "SELECT t.ordinal, COALESCE(m.created_at, a.finished_at), t.kind, t.entry_id,
                         COALESCE(m.body, a.output), COALESCE(m.state, a.state), m.sender_kind,
                         m.sender_thread_id, m.sender_attempt_id, m.hop, m.mode, s.title,
-                        a.provider_instance_id, a.model_id, a.switched_from
+                        a.provider_instance_id, a.model_id, a.switched_from, a.requested_model
                  FROM thread_transcript t
                  LEFT JOIN thread_messages m ON t.kind='message' AND m.message_id=t.entry_id
                  LEFT JOIN thread_attempts a ON t.kind='attempt' AND a.attempt_id=t.entry_id
@@ -864,8 +870,11 @@ impl Threads {
                             16384
                         ));
                         item["provider_instance_id"] = json!(r.get::<_, Option<String>>(12)?);
-                        item["model_id"] = json!(r.get::<_, Option<String>>(13)?);
+                        let reported_model = r.get::<_, Option<String>>(13)?;
+                        item["model_id"] = json!(reported_model);
+                        item["reported_model"] = json!(reported_model);
                         item["switched_from"] = json!(r.get::<_, Option<String>>(14)?);
+                        item["requested_model"] = json!(r.get::<_, Option<String>>(15)?);
                     }
                     Ok(tamma_core::redact::scrub_history_json(item, 32768))
                 },

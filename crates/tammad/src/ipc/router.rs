@@ -176,12 +176,14 @@ impl ServerState {
             .path()
             .join("journal")
             .join("approval-records.jsonl");
+        let turn_archive = state_root.path().join("turn-outputs.sqlite");
         let turns = Arc::new(
             tamma_providers::turns::ActiveTurnRegistry::recording_after_answers(
                 super::provider_store_append(store.clone()),
                 Some(&journal),
                 tamma_providers::turns::store_writer::Retry::default(),
-            ),
+            )
+            .with_archive(&turn_archive),
         );
         let agent_pids = tamma_core::agent_pids::AgentPidRegistry::new();
         let mcp_servers = crate::mcp_servers::McpServers::for_state(&store, state_root.path());
@@ -626,7 +628,8 @@ impl Conn {
                 || super::secrets::handles(m)
                 || super::secret_hooks::handles(m)
                 || super::mcp::handles(m)
-                || super::storage::handles(m) =>
+                || super::storage::handles(m)
+                || super::context::handles(m) =>
             {
                 let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
                     self.out
@@ -997,6 +1000,9 @@ async fn dispatch(
     }
     if method.starts_with("activity.") {
         return super::activity::dispatch(state, method, raw).await;
+    }
+    if super::context::handles(method) {
+        return super::context::dispatch(state, method, raw).await;
     }
     if method.starts_with("provider.") {
         return super::providers::dispatch(state, peer.principal.as_str(), method, raw).await;

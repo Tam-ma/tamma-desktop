@@ -9,6 +9,7 @@ import { KeybindingRegistry, type SetBindingResult, type ShortcutAction } from "
 import type { HandoffReceipt } from "../shell/handoff";
 import type { PolicyChange } from "../ipc/types";
 import type { ChatModelPick } from "../ipc/daemon-ops";
+import type { DraftAttachment } from "../chat/pasted-attachments";
 import type { RightTab } from "./reducer";
 
 import { resolveSettingsTarget, type LegacySettingsSection, type SettingsSectionId } from "../settings/pages";
@@ -43,6 +44,7 @@ interface Persisted {
   dockMode: DockMode;
   dockSplit: boolean;
   rightTab: RightTab;
+  showDiffPrTab: boolean;
   autoOpen: boolean;
   completedOpen: boolean;
   dockPanel: DockPanel;
@@ -55,7 +57,8 @@ const DEFAULTS: Persisted = {
   rightOpen: false,
   dockMode: "open",
   dockSplit: false,
-  rightTab: "lawh",
+  rightTab: "overview",
+  showDiffPrTab: false,
   autoOpen: true,
   completedOpen: false,
   dockPanel: "threads",
@@ -67,33 +70,44 @@ const DOCK_PANELS: readonly DockPanel[] = ["threads", "terminal", "tree"];
 export const THEMES: readonly ThemePref[] = ["system", "dark", "light", "high-contrast"];
 const USAGE_RANGES: readonly UsageRange[] = ["24h", "7d", "30d", "90d"];
 
-const RIGHT_TABS: readonly RightTab[] = ["lawh", "browser", "simulator", "diff"];
+const RIGHT_TABS: readonly RightTab[] = ["overview", "lawh", "browser", "simulator", "diff"];
 const EXPERIMENTAL_RIGHT_TABS: Readonly<Partial<Record<RightTab, string>>> = {
   browser: "browser",
   simulator: "simulator",
 };
 const DOCK_MODES: readonly DockMode[] = ["open", "collapsed", "maximized"];
 
-/** Returns true when `tab` is visible for the active host experimental flags. */
-export function isRightTabEnabled(tab: RightTab, experimental: readonly string[] = i18n.experimental): boolean {
+/** Returns true when `tab` is visible for the active host experimental flags and Settings toggles. */
+export function isRightTabEnabled(
+  tab: RightTab,
+  experimental: readonly string[] = i18n.experimental,
+  showDiffPrTab: boolean = ui.showDiffPrTab,
+): boolean {
+  if (tab === "overview") return true;
   // Lawh is only for signed-in people who turned it on: otherwise, no Decisions tab.
   if (tab === "lawh" && !lawhAccess.on) return false;
+  // Diff / PR tab is hidden by default behind Settings -> Window -> "Show Diff / PR tab".
+  if (tab === "diff") return showDiffPrTab;
   const flag = EXPERIMENTAL_RIGHT_TABS[tab];
   if (!flag) return true;
   return experimental.some((f) => f.trim().toLowerCase() === flag);
 }
 
 /** Resolve a requested or persisted right-pane tab to a visible tab. */
-export function resolveRightTab(tab: RightTab, experimental: readonly string[] = i18n.experimental): RightTab {
-  if (isRightTabEnabled(tab, experimental)) return tab;
-  return RIGHT_TABS.find((t) => isRightTabEnabled(t, experimental)) ?? "diff";
+export function resolveRightTab(
+  tab: RightTab,
+  experimental: readonly string[] = i18n.experimental,
+  showDiffPrTab: boolean = ui.showDiffPrTab,
+): RightTab {
+  if (isRightTabEnabled(tab, experimental, showDiffPrTab)) return tab;
+  return RIGHT_TABS.find((t) => isRightTabEnabled(t, experimental, showDiffPrTab)) ?? "overview";
 }
 
 function sanitize(raw: unknown): Persisted {
   const out = { ...DEFAULTS };
   if (typeof raw !== "object" || raw === null) return out;
   const r = raw as Record<string, unknown>;
-  for (const k of ["leftOpen", "rightOpen", "dockSplit", "autoOpen", "completedOpen"] as const) {
+  for (const k of ["leftOpen", "rightOpen", "dockSplit", "showDiffPrTab", "autoOpen", "completedOpen"] as const) {
     if (typeof r[k] === "boolean") out[k] = r[k];
   }
   if (DOCK_MODES.includes(r["dockMode"] as DockMode)) out.dockMode = r["dockMode"] as DockMode;
@@ -135,7 +149,8 @@ export class UiStore {
   dockMode = $state<DockMode>(DEFAULTS.dockMode);
   dockSplit = $state(DEFAULTS.dockSplit);
   private selectedRightTab = $state<RightTab>(DEFAULTS.rightTab);
-  rightTab = $derived<RightTab>(resolveRightTab(this.selectedRightTab, i18n.experimental));
+  showDiffPrTab = $state<boolean>(DEFAULTS.showDiffPrTab);
+  rightTab = $derived<RightTab>(resolveRightTab(this.selectedRightTab, i18n.experimental, this.showDiffPrTab));
   autoOpen = $state(DEFAULTS.autoOpen);
   completedOpen = $state(DEFAULTS.completedOpen);
   dockPanel = $state<DockPanel>(DEFAULTS.dockPanel);
@@ -204,11 +219,14 @@ export class UiStore {
   /** Composer drafts per project; only cleared on a committed receipt. */
   drafts = $state<Record<string, string>>({});
 
+  /** Pasted text file attachments staged in the composer, per project. */
+  draftAttachments = $state<Record<string, DraftAttachment[]>>({});
+
   /** The account, model and options chosen in the message box, per conversation. */
   chatPicks = $state<Record<string, ChatModelPick | null>>({});
 
   /** Unseen-attention markers for right-pane tabs suppressed by Auto-open off / Zen. */
-  attentionBadges = $state<Record<RightTab, boolean>>({ lawh: false, browser: false, simulator: false, diff: false });
+  attentionBadges = $state<Record<RightTab, boolean>>({ overview: false, lawh: false, browser: false, simulator: false, diff: false });
 
   // Effective visibility (Zen overrides without destroying the saved layout).
   showLeft = $derived(this.leftOpen && !this.zen);
@@ -275,6 +293,7 @@ export class UiStore {
     this.dockMode = p.dockMode;
     this.dockSplit = p.dockSplit;
     this.selectedRightTab = p.rightTab;
+    this.showDiffPrTab = p.showDiffPrTab;
     this.autoOpen = p.autoOpen;
     this.completedOpen = p.completedOpen;
     this.dockPanel = p.dockPanel;
@@ -290,6 +309,7 @@ export class UiStore {
       dockMode: this.dockMode,
       dockSplit: this.dockSplit,
       rightTab: this.selectedRightTab,
+      showDiffPrTab: this.showDiffPrTab,
       autoOpen: this.autoOpen,
       completedOpen: this.completedOpen,
       dockPanel: this.dockPanel,
@@ -353,15 +373,20 @@ export class UiStore {
     this.zen = !this.zen;
   }
 
+  setShowDiffPrTab(enabled: boolean): void {
+    this.showDiffPrTab = enabled;
+    this.save();
+  }
+
   setRightTab(tab: RightTab): void {
-    if (!isRightTabEnabled(tab, i18n.experimental)) return;
+    if (!isRightTabEnabled(tab, i18n.experimental, this.showDiffPrTab)) return;
     this.selectedRightTab = tab;
     this.attentionBadges[tab] = false;
     this.save();
   }
 
   openRight(tab: RightTab): void {
-    if (!isRightTabEnabled(tab, i18n.experimental)) return;
+    if (!isRightTabEnabled(tab, i18n.experimental, this.showDiffPrTab)) return;
     this.leaveZen();
     this.rightOpen = true;
     this.setRightTab(tab);
@@ -377,6 +402,18 @@ export class UiStore {
   }
 
   openCheckpoint(checkpointId: string): void {
+    if (!this.showDiffPrTab) {
+      // Nothing is remembered: turning the tab on later must not jump to this checkpoint.
+      this.notice = {
+        level: "info",
+        message: i18n.t("overview.diffHiddenNotice"),
+        action: {
+          label: i18n.t("overview.diffHiddenAction"),
+          run: () => this.showSettings("appearance", "window"),
+        },
+      };
+      return;
+    }
     this.focusCheckpoint = checkpointId;
     this.focusCheckpointRequest += 1;
     this.openRight("diff");
@@ -514,7 +551,11 @@ export class UiStore {
    * which case the tab is only badged.
    */
   attention(tab: RightTab): void {
-    if (!isRightTabEnabled(tab, i18n.experimental)) return;
+    if (!isRightTabEnabled(tab, i18n.experimental, this.showDiffPrTab)) {
+      // Without Lawh the Decisions tab is off, but a pending decision still shows (and opens) in Overview.
+      if (tab !== "lawh") return;
+      tab = "overview";
+    }
     if (this.autoOpen && !this.zen) {
       this.rightOpen = true;
       this.setRightTab(tab);
@@ -567,6 +608,24 @@ export class UiStore {
 
   setDraft(projectId: string, text: string): void {
     this.drafts[projectId] = text;
+  }
+
+  attachmentsFor(projectId: string | null): DraftAttachment[] {
+    return projectId ? (this.draftAttachments[projectId] ?? []) : [];
+  }
+
+  setAttachments(projectId: string, attachments: DraftAttachment[]): void {
+    if (attachments.length) this.draftAttachments[projectId] = attachments;
+    else delete this.draftAttachments[projectId];
+  }
+
+  addAttachment(projectId: string, attachment: DraftAttachment): void {
+    this.draftAttachments[projectId] = [...(this.draftAttachments[projectId] ?? []), attachment];
+  }
+
+  removeAttachment(projectId: string, id: string): void {
+    const next = (this.draftAttachments[projectId] ?? []).filter((a) => a.id !== id);
+    this.setAttachments(projectId, next);
   }
 
   /** The model this conversation sends with; null follows the project's own default. */

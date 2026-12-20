@@ -113,7 +113,8 @@ impl UsageWindow {
 
     /// Whether the window constrains `model` (unscoped windows constrain every model).
     pub fn applies_to(&self, model: Option<&str>) -> bool {
-        if let (Some(group), Some(m)) = (&self.group, model.filter(|m| !m.is_empty())) {
+        let model = model.map(str::trim).filter(|m| !m.is_empty());
+        if let (Some(group), Some(m)) = (&self.group, model) {
             if !group.models.is_empty() && !group.models.iter().any(|g| g == m) {
                 return false;
             }
@@ -488,6 +489,11 @@ pub struct UsageState {
     /// `agy_sign_in_unconfirmed`). Kept in memory only: it is checked again after a restart.
     #[serde(skip)]
     pub cannot_run: Option<String>,
+    /// When `cannot_run` was last set. A billing refusal ([`crate::driver::is_billing_refusal`])
+    /// lapses [`BILLING_RECHECK_MS`] after it ([`Self::cannot_run_at`]): the person may have
+    /// paid, so one turn tries the account again.
+    #[serde(skip)]
+    pub cannot_run_since_ms: Option<i64>,
     /// The account's harness hides Tamma's own MCP tools from the model (its own plugin or
     /// config), as its last completed turns showed ([`crate::mcp_visibility`]). Cleared by a
     /// turn that sees them.
@@ -538,7 +544,28 @@ pub struct UsageState {
 /// How long a model an account said it cannot serve is set aside on that account.
 pub const MODEL_UNAVAILABLE_FOR_MS: i64 = 60 * 60 * 1000;
 
+/// How long a billing refusal sets an account aside before one turn tries it again (the
+/// person may have paid). A new refusal sets it aside for as long again.
+pub const BILLING_RECHECK_MS: i64 = 15 * 60 * 1000;
+
 impl UsageState {
+    /// Why this account can't run at `now`, if it can't ([`Self::cannot_run`]). A billing
+    /// refusal older than [`BILLING_RECHECK_MS`] no longer counts: the next turn tries it.
+    pub fn cannot_run_at(&self, now: i64) -> Option<&str> {
+        let code = self.cannot_run.as_deref()?;
+        let lapsed = crate::driver::is_billing_refusal(code)
+            && self
+                .cannot_run_since_ms
+                .is_some_and(|since| now.saturating_sub(since) >= BILLING_RECHECK_MS);
+        (!lapsed).then_some(code)
+    }
+
+    /// Sets the account aside (`Some`) or lets it run again (`None`), from `now`.
+    pub fn set_cannot_run(&mut self, code: Option<String>, now: i64) {
+        self.cannot_run_since_ms = code.as_ref().map(|_| now);
+        self.cannot_run = code;
+    }
+
     pub fn new(credential_generation: u64) -> Self {
         UsageState {
             credential_generation,
@@ -785,7 +812,8 @@ impl UsageState {
     /// Whether the window constrains `model`, with every model group in view: a model that
     /// belongs to no group counts against all of them (fail closed).
     pub fn window_applies(&self, w: &UsageWindow, model: Option<&str>) -> bool {
-        match model.filter(|m| !m.is_empty()) {
+        let model = model.map(str::trim).filter(|m| !m.is_empty());
+        match model {
             Some(m) if w.group.is_some() && !self.in_a_group(m) => {
                 w.model_scope.as_deref().is_none_or(|s| s == m)
             }
@@ -1200,6 +1228,7 @@ impl UsageState {
 
     /// Whether a hard block constrains `model`.
     pub fn blocks(&self, model: Option<&str>) -> Option<&HardBlock> {
+        let model = model.map(str::trim).filter(|m| !m.is_empty());
         self.hard_block
             .as_ref()
             .filter(|b| match (&b.model, model) {

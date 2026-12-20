@@ -180,7 +180,7 @@ fn an_agent_falls_back_to_the_next_account_and_the_move_is_recorded() {
     assert_eq!(moved.len(), 1, "{moved:?}");
     let m = &moved[0];
     assert_eq!(m["workflowId"], "wf-dev");
-    assert_eq!(m["role"], "coder");
+    assert_eq!(m["role"], "developer");
     assert_eq!(m["mode"], "automatic");
     assert_eq!(m["fromAccountId"], "a");
     assert_eq!(m["toAccountId"], "b");
@@ -2343,4 +2343,160 @@ fn no_reviewer_left_handles_caller_exclude_accounts_and_mixed_empty_reply_attemp
     assert_eq!(r2["attempts"].as_array().map(Vec::len), Some(2), "{r2}");
     assert!(r2["attempts"][0].get("empty_reply").is_none(), "{r2}");
     assert_eq!(r2["attempts"][1]["empty_reply"], true, "{r2}");
+}
+
+/// What Claude Code printed for the account the benchmark of 2026-12-19 failed over to.
+const PAST_DUE: &str = "Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly), or use an Anthropic API key instead";
+
+fn past_due() -> ProviderError {
+    tamma_providers::drivers::harness::classify_text(PAST_DUE)
+}
+
+/// The account's entry in a stopped turn's per-account list (`accounts`).
+fn listed<'a>(r: &'a Value, id: &str) -> &'a Value {
+    r["accounts"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["account_id"] == id))
+        .unwrap_or_else(|| panic!("{id} is not listed: {r}"))
+}
+
+/// An agent's account refuses the turn for its billing: the account is set aside and the next
+/// ranked account takes the work in the same turn, never a wait.
+#[test]
+fn an_agent_moves_on_from_a_billing_refusal_at_once() {
+    let rig = Rig::new();
+    rig.factory.account("a").fail_next_turn(past_due());
+    let r = rig.agent_turn("wf-brief");
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    // Set aside, with why: the status bar and the next turns see it.
+    let a = &rig.hub.quota_snapshot(Some("a")).unwrap()["accounts"][0];
+    assert_eq!(a["status"], "cannot_run", "{a}");
+    assert_eq!(
+        a["unavailable"],
+        json!({"reason": "cannot_run", "code": "billing_past_due"}),
+        "{a}"
+    );
+    let r = rig.agent_turn("wf-plan");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!(rig.turns("a"), 1, "a refused account is not tried again");
+}
+
+/// The chat's account runs out and the next one refuses for its billing: the turn stops at
+/// once with every account and why it can't run (and when it resets, if known), so the chat
+/// says so instead of "check your provider connection".
+#[test]
+fn a_billing_refusal_after_running_out_lists_every_account_at_once() {
+    let rig = Rig::new();
+    let resets = T0 + 2 * HOUR;
+    rig.factory.account("a").fail_next_turn(weekly_out(resets));
+    rig.factory.account("b").fail_next_turn(past_due());
+    let r = rig.auto_chat_turn();
+    assert_eq!(r["status"], "suspended", "{r}");
+    let a = listed(&r, "a");
+    assert_eq!(
+        (&a["state"], &a["resets_at_ms"], &a["provider"]),
+        (&json!("out"), &json!(resets), &json!("Claude")),
+        "{r}"
+    );
+    let b = listed(&r, "b");
+    assert_eq!(
+        (&b["state"], &b["code"]),
+        (&json!("cannot_run"), &json!("billing_past_due")),
+        "{r}"
+    );
+    // The quota notice the chat shows carries the same list.
+    assert_eq!(r["quota"]["accounts"], r["accounts"], "{r}");
+
+    // The next message stops at once too: the refused account is not tried again.
+    let r = rig.auto_chat_turn();
+    assert_eq!(r["status"], "suspended", "{r}");
+    assert_eq!(rig.turns("b"), 1, "{r}");
+    assert_eq!(listed(&r, "b")["code"], "billing_past_due", "{r}");
+}
+
+/// A quiet usage read that works does not lift a billing refusal: the tool would refuse the
+/// next turn the same way. Signing in again does.
+#[test]
+fn a_billing_refusal_outlasts_a_usage_read_until_the_account_signs_in_again() {
+    let rig = Rig::new();
+    rig.factory.account("a").fail_next_turn(past_due());
+    assert_eq!(rig.agent_turn("wf-brief")["selected"]["instance_id"], "b");
+    let mut s = tamma_providers::usage::UsageSnapshot::new(T0);
+    s.windows = vec![tamma_providers::usage::UsageWindow {
+        id: "weekly".into(),
+        kind: WindowKind::Weekly,
+        label: "Weekly".into(),
+        used_percent: 10.0,
+        resets_at_ms: Some(T0 + 72 * HOUR),
+        window_duration_mins: Some(7 * 24 * 60),
+        model_scope: None,
+        group: None,
+        provenance: tamma_providers::usage::Provenance::UpstreamProbe,
+    }];
+    rig.factory.account("a").set_probe(Ok(s));
+    rig.hub.probe("a").unwrap();
+    assert_eq!(rig.agent_turn("wf-plan")["selected"]["instance_id"], "b");
+    assert_eq!(rig.turns("a"), 1);
+}
+
+/// Review of #897: a billing refusal is not forever. Paying the bill must bring the account
+/// back: after [`tamma_providers::usage::BILLING_RECHECK_MS`] one turn goes to it again (and a
+/// new refusal sets it aside for another while, never a tight loop of retries).
+#[test]
+fn a_billing_refusal_expires_and_the_account_is_tried_again_once() {
+    let rig = Rig::new();
+    rig.factory.account("a").fail_next_turn(past_due());
+    assert_eq!(rig.agent_turn("wf-1")["selected"]["instance_id"], "b");
+    // Before the recheck time: still set aside, however many turns come.
+    rig.clock
+        .set(T0 + tamma_providers::usage::BILLING_RECHECK_MS - 1);
+    for wf in ["wf-2", "wf-3", "wf-4"] {
+        assert_eq!(rig.agent_turn(wf)["selected"]["instance_id"], "b", "{wf}");
+    }
+    assert_eq!(rig.turns("a"), 1, "not retried before the recheck time");
+    // Still refused at the recheck: one turn tried it, then set aside again for a while.
+    rig.clock
+        .set(T0 + tamma_providers::usage::BILLING_RECHECK_MS);
+    rig.factory.account("a").fail_next_turn(past_due());
+    let r = rig.agent_turn("wf-5");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!(rig.turns("a"), 2, "one turn at the recheck");
+    for wf in ["wf-6", "wf-7"] {
+        assert_eq!(rig.agent_turn(wf)["selected"]["instance_id"], "b", "{wf}");
+    }
+    assert_eq!(rig.turns("a"), 2, "no tight loop after a second refusal");
+    // Paid: the next recheck lets the account run, and it stays back.
+    rig.clock
+        .set(T0 + 2 * tamma_providers::usage::BILLING_RECHECK_MS);
+    assert_eq!(rig.agent_turn("wf-8")["selected"]["instance_id"], "a");
+    let a = &rig.hub.quota_snapshot(Some("a")).unwrap()["accounts"][0];
+    assert_ne!(a["status"], "cannot_run", "{a}");
+    assert_eq!(rig.agent_turn("wf-9")["selected"]["instance_id"], "a");
+}
+
+/// Pressing Continue (or "check again") lifts a billing refusal at once: the person says they
+/// paid, so the next turn tries the account.
+#[test]
+fn checking_again_lifts_a_billing_refusal_at_once() {
+    let rig = Rig::new();
+    rig.factory.account("a").fail_next_turn(past_due());
+    assert_eq!(rig.agent_turn("wf-1")["selected"]["instance_id"], "b");
+    assert_eq!(rig.hub.recheck_refused_accounts(), vec!["a".to_owned()]);
+    assert_eq!(rig.agent_turn("wf-2")["selected"]["instance_id"], "a");
+    // Nothing left to lift.
+    assert!(rig.hub.recheck_refused_accounts().is_empty());
+}
+
+/// The chat's account is refused for its billing and a second account of the same tool
+/// (both Claude Code) answers in the same turn.
+#[test]
+fn a_second_account_of_the_same_tool_answers_the_chat_after_a_refusal() {
+    let rig = Rig::new();
+    rig.factory.account("a").fail_next_turn(past_due());
+    let r = rig.auto_chat_turn();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!(rig.turns("a"), 1);
+    assert_eq!(rig.turns("b"), 1);
 }

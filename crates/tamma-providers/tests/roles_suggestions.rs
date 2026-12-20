@@ -82,15 +82,19 @@ fn first(view: &Value, role: &str) -> (String, String) {
         .unwrap_or_else(|| panic!("{role} has a suggestion: {view}"))
 }
 
+/// The roles the shipped table suggests models for.
 const ROLES: &[&str] = &[
-    "chat",
+    "orchestrator",
+    "product_owner",
+    "researcher",
     "developer",
+    "devops",
     "tester",
     "architect",
     "reviewer",
-    "writer",
+    "pentester",
+    "tech_writer",
     "ux_designer",
-    "lead",
 ];
 
 #[test]
@@ -169,7 +173,7 @@ fn with_claude_and_codex_the_reviewer_is_astra_while_the_developer_is_opus() {
     );
     // Writer: cheapest good fit first (terra $5 out before Sonnet $10 out).
     assert_eq!(
-        first(&v, "writer"),
+        first(&v, "tech_writer"),
         ("codex".into(), "gpt-6.1-terra".into())
     );
 }
@@ -236,7 +240,7 @@ fn two_claude_accounts_put_the_developer_and_the_chat_on_different_accounts() {
     add(&factory, &hub, "claude", "claude", &["opus", "sonnet"]);
     add(&factory, &hub, "claude-msd", "claude", &["opus", "sonnet"]);
     let v = view(&hub);
-    let (chat, _) = first(&v, "chat");
+    let (chat, _) = first(&v, "orchestrator");
     let (developer, model) = first(&v, "developer");
     assert_eq!(model, "opus");
     assert_ne!(chat, developer, "{v}");
