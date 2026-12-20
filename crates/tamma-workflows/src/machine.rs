@@ -1653,6 +1653,11 @@ impl Workflows {
                         until,
                         &give_up,
                     ));
+                    // A shutdown or a cancel during the read wins over what the cut-short read
+                    // gave: the loop's top leaves the line, and nothing is kept of the read.
+                    if give_up() {
+                        continue;
+                    }
                     state = crate::service::lock(&gate.state);
                     state.last = Some((key.clone(), self.clock_ms(), r.clone()));
                     r
@@ -1792,6 +1797,11 @@ impl Workflows {
         if closed() {
             return self.leave_gate(asking, "closed", &Judged::default(), started);
         }
+        let cancelled = || {
+            asking
+                .run
+                .is_some_and(|r| !self.run_is_live(r).unwrap_or(true))
+        };
         let until = started.saturating_add(ms(CEILINGS.read_timeout_ms));
         let reading = self.read_load(
             &gate.reader,
@@ -1799,8 +1809,15 @@ impl Workflows {
             volumes,
             gate_processes(MIN_CPU_WINDOW_MS),
             until,
-            &closed,
+            &|| closed() || cancelled(),
         );
+        // A shutdown or a cancel during the read wins over what the cut-short read gave.
+        if closed() {
+            return self.leave_gate(asking, "closed", &Judged::default(), started);
+        }
+        if cancelled() {
+            return self.leave_gate(asking, "cancelled", &Judged::default(), started);
+        }
         let floor = CEILINGS.min_free_disk_mb.saturating_mul(1024 * 1024);
         // A volume the floor cannot read lets the step go, never silently.
         for (role, free) in &reading.volumes {
