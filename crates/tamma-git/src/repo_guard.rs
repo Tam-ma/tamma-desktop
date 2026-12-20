@@ -359,7 +359,8 @@ const NO_NETWORK_OPTIONS: &[&str] = &[
 /// Whether the checkout is a partial clone: `extensions.partialClone` or a promisor remote. In
 /// one, reading a missing object (`cat-file`, `ls-tree`, a checkout) fetches it from the remote,
 /// starting the remote's transport (an SSH command, a remote helper) from the checkout's own
-/// settings. `GIT_NO_LAZY_FETCH` stops that only on git 2.44 and later.
+/// settings. `GIT_NO_LAZY_FETCH` stops that only from git [`LAZY_FETCH_GUARD_MIN`] on, so this
+/// detection is what keeps an older git from fetching.
 fn partial_clone(git: &Git, checkout: &Path) -> Result<bool> {
     let out = git
         .cmd(checkout)
@@ -374,14 +375,71 @@ fn partial_clone(git: &Git, checkout: &Path) -> Result<bool> {
     if !matches!(out.code, Some(0 | 1)) {
         return Err(GitError::Conflict("the settings could not be read".into()));
     }
-    let found = split_nul(&out.stdout).any(|record| {
-        let record = String::from_utf8_lossy(record);
-        let (key, value) = record.split_once('\n').unwrap_or((&record, ""));
-        let value = value.trim().to_ascii_lowercase();
-        key.starts_with("extensions.")
-            || !matches!(value.as_str(), "false" | "no" | "off" | "0" | "")
-    });
+    let found = split_nul(&out.stdout).any(sets_partial_clone);
     Ok(found)
+}
+
+/// Whether one `git config -z --get-regexp` record (`<key>\n<value>`, or `<key>` alone for a
+/// bare key) makes the checkout a partial clone: any `extensions.partialClone`, or a promisor
+/// remote set to true. A bare key is a boolean set to true; an empty value is false.
+fn sets_partial_clone(record: &[u8]) -> bool {
+    let record = String::from_utf8_lossy(record);
+    let Some((key, value)) = record.split_once('\n') else {
+        return true;
+    };
+    let value = value.trim().to_ascii_lowercase();
+    key.starts_with("extensions.") || !matches!(value.as_str(), "false" | "no" | "off" | "0" | "")
+}
+
+/// The first git that honours `GIT_NO_LAZY_FETCH` (and `--no-lazy-fetch`): 2.45.0. See git's
+/// `Documentation/RelNotes/2.45.0.adoc` ("git --no-lazy-fetch cmd" allows to run "cmd" while
+/// disabling lazy fetching) and `Documentation/git.txt` at v2.45.0, which documents the
+/// variable; v2.44.0 has neither.
+pub const LAZY_FETCH_GUARD_MIN: (u32, u32, u32) = (2, 45, 0);
+
+/// `(major, minor, patch)` from `git --version` output: `git version 2.54.0`, Apple's
+/// `git version 2.39.5 (Apple Git-154)`, Git for Windows' `git version 2.47.1.windows.2`, a
+/// release candidate's `git version 2.45.0.rc1`. A missing patch is 0.
+pub fn parse_git_version(text: &str) -> Option<(u32, u32, u32)> {
+    let number = text
+        .trim()
+        .strip_prefix("git version ")?
+        .split_whitespace()
+        .next()?;
+    // Each part's leading digits: `0.rc1`, `0-rc1` and `1.windows` read as 0 and 1.
+    let mut parts = number.split('.');
+    let mut next = || -> Option<u32> {
+        let part = parts.next()?;
+        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    };
+    let major = next()?;
+    let minor = next()?;
+    Some((major, minor, next().unwrap_or(0)))
+}
+
+/// Whether a git reporting `version` (its `git --version` output) honours `GIT_NO_LAZY_FETCH`.
+/// A version that cannot be read counts as too old.
+pub fn lazy_fetch_guard_available(version: &str) -> bool {
+    parse_git_version(version).is_some_and(|v| v >= LAZY_FETCH_GUARD_MIN)
+}
+
+/// Records once per process, as `REPO_GUARD.LAZY_FETCH_GUARD_UNAVAILABLE`, that this git is
+/// older than [`LAZY_FETCH_GUARD_MIN`]: lazy fetching is then kept off only by refusing partial
+/// clones, not also by `GIT_NO_LAZY_FETCH`.
+fn note_lazy_fetch_guard(git: &Git) {
+    static NOTED: std::sync::Once = std::sync::Once::new();
+    if lazy_fetch_guard_available(git.version()) {
+        return;
+    }
+    NOTED.call_once(|| {
+        tracing::warn!(
+            event = "REPO_GUARD.LAZY_FETCH_GUARD_UNAVAILABLE",
+            git_version = git.version(),
+            minimum = "2.45.0",
+            "this git does not honour GIT_NO_LAZY_FETCH; partial clones are still refused"
+        );
+    });
 }
 
 const PARTIAL_CLONE_REFUSAL: &str = "a partial clone could fetch missing objects from its remote";
@@ -394,8 +452,10 @@ pub fn refused_as_partial_clone(error: &GitError) -> bool {
 
 /// Apply the guarded Git defaults to a shell check, which has no trusted baseline. A partial
 /// clone is refused (reading a missing object would fetch it); `GIT_NO_LAZY_FETCH` is set as
-/// well, and without `network` every transport and SSH program is switched off.
+/// well, and without `network` every transport (`GIT_ALLOW_PROTOCOL` empty) and SSH program is
+/// switched off.
 pub fn for_checks(git: &Git, checkout: &Path, network: bool) -> Result<Git> {
+    note_lazy_fetch_guard(git);
     let (_, common_dir) = dirs(git, checkout)?;
     check_grafts(&common_dir)?;
     if partial_clone(git, checkout)? {
@@ -417,7 +477,7 @@ pub fn for_checks(git: &Git, checkout: &Path, network: bool) -> Result<Git> {
     }
     let filters = filters_off(git, checkout)?;
     let no_network = if network { &[][..] } else { NO_NETWORK_OPTIONS };
-    Ok(git
+    let checks = git
         .with_defaults(
             SAFE_OPTIONS
                 .iter()
@@ -425,13 +485,141 @@ pub fn for_checks(git: &Git, checkout: &Path, network: bool) -> Result<Git> {
                 .map(|s| s.to_string())
                 .chain(filters),
         )
-        .with_env("GIT_NO_LAZY_FETCH", "1"))
+        .with_env("GIT_NO_LAZY_FETCH", "1");
+    // A checkout's own `protocol.<name>.allow=always` (for `ftp`, or a `<helper>::` remote
+    // helper) beats `-c protocol.allow=never`; an empty `GIT_ALLOW_PROTOCOL` beats every
+    // setting and allows none.
+    Ok(if network {
+        checks
+    } else {
+        checks.with_env("GIT_ALLOW_PROTOCOL", "")
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{filters_off, guarded, harmless};
     use crate::runner::{Git, EMPTY_ENV};
+
+    /// A bare `promisor` key (no `=`) is true to git, so it is a partial clone too; an empty
+    /// value or a false one is not.
+    #[test]
+    fn partial_clone_records_read_bare_keys_as_true() {
+        for (record, want) in [
+            (&b"remote.origin.promisor"[..], true),
+            (b"remote.origin.promisor\ntrue", true),
+            (b"remote.origin.promisor\nYes", true),
+            (b"remote.origin.promisor\n1", true),
+            (b"remote.origin.promisor\nfalse", false),
+            (b"remote.origin.promisor\nOFF", false),
+            (b"remote.origin.promisor\n0", false),
+            (b"remote.origin.promisor\n", false),
+            (b"extensions.partialclone\norigin", true),
+            (b"extensions.partialclone", true),
+        ] {
+            assert_eq!(
+                super::sets_partial_clone(record),
+                want,
+                "{}",
+                String::from_utf8_lossy(record)
+            );
+        }
+    }
+
+    /// `git --version` as git, Apple Git and Git for Windows print it; 2.45.0 is the first that
+    /// honours `GIT_NO_LAZY_FETCH`.
+    #[test]
+    fn git_versions_parse_and_gate_the_lazy_fetch_guard() {
+        for (text, want) in [
+            ("git version 2.54.0", Some((2, 54, 0))),
+            ("git version 2.39.5 (Apple Git-154)", Some((2, 39, 5))),
+            ("git version 2.47.1.windows.2", Some((2, 47, 1))),
+            ("git version 2.45.0.rc1", Some((2, 45, 0))),
+            ("git version 2.45.0-rc1\n", Some((2, 45, 0))),
+            ("git version 2.45", Some((2, 45, 0))),
+            ("git version 3.0.0", Some((3, 0, 0))),
+            ("git version x", None),
+            ("hg 6.0", None),
+            ("", None),
+        ] {
+            assert_eq!(super::parse_git_version(text), want, "{text:?}");
+        }
+        for (text, want) in [
+            ("git version 2.34.1", false),
+            ("git version 2.44.9", false),
+            ("git version 2.45.0", true),
+            ("git version 2.45.0.windows.1", true),
+            ("git version 2.39.5 (Apple Git-154)", false),
+            ("not git", false),
+        ] {
+            assert_eq!(super::lazy_fetch_guard_available(text), want, "{text:?}");
+        }
+    }
+
+    /// A git that cannot read the settings (here one that exits 2) fails the partial-clone
+    /// check and the filter listing: the checkout is refused, never read as "no such setting".
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_settings_refuse_the_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("git");
+        tamma_core::spawn_retry::write_executable(
+            &fake,
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'git version 2.50.0'; exit 0; fi\nexit 2\n",
+        )
+        .unwrap();
+        let git = Git::with_binary(fake).unwrap();
+        for result in [
+            super::partial_clone(&git, dir.path()).map(|_| ()),
+            super::filters_off(&git, dir.path()).map(|_| ()),
+        ] {
+            assert!(
+                matches!(&result, Err(crate::error::GitError::Conflict(reason)) if reason == "the settings could not be read"),
+                "{result:?}"
+            );
+        }
+    }
+
+    /// A checkout's own `protocol.<name>.allow=always` beats `-c protocol.allow=never`, for a
+    /// transport git knows (`ftp`) and for a `<helper>::` remote helper. Checks without
+    /// `network` set `GIT_ALLOW_PROTOCOL` empty, which beats every setting: neither is tried.
+    #[test]
+    fn checks_refuse_transports_the_checkout_allows() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::system().unwrap();
+        git.cmd(dir.path()).args(["init", "-q"]).run().unwrap();
+        for (proto, url) in [("ftp", "ftp://127.0.0.1:9/x"), ("foo", "foo::bar")] {
+            git.cmd(dir.path())
+                .args(["config", &format!("protocol.{proto}.allow"), "always"])
+                .run()
+                .unwrap();
+            let checks = super::for_checks(&git, dir.path(), false).unwrap();
+            let out = checks
+                .cmd(dir.path())
+                .args(["ls-remote", url])
+                .run_allow_fail()
+                .unwrap();
+            assert!(!out.success(), "{proto}");
+            assert!(
+                out.stderr
+                    .contains(&format!("transport '{proto}' not allowed")),
+                "{proto}: {}",
+                out.stderr
+            );
+            // Without the environment variable the checkout's own setting wins: git tries it.
+            let tried = git
+                .with_defaults(["-c", "protocol.allow=never"])
+                .cmd(dir.path())
+                .args(["ls-remote", url])
+                .run_allow_fail()
+                .unwrap();
+            assert!(
+                !tried.stderr.contains("not allowed"),
+                "{proto}: the case tests nothing: {}",
+                tried.stderr
+            );
+        }
+    }
 
     /// A partial clone (`extensions.partialClone`, or a promisor remote) is refused: reading a
     /// missing object there would fetch it, starting the remote's transport from the checkout's
@@ -452,6 +640,19 @@ mod tests {
         run(&["init", "-q"]);
         assert!(super::for_checks(&git, dir.path(), false).is_ok());
 
+        // A bare key (written into the file: `git config` cannot write one) is true.
+        let config = dir.path().join(".git/config");
+        let before = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            format!("{before}[remote \"origin\"]\n\tpromisor\n"),
+        )
+        .unwrap();
+        assert!(super::for_checks(&git, dir.path(), false)
+            .as_ref()
+            .err()
+            .is_some_and(super::refused_as_partial_clone));
+        std::fs::write(&config, before).unwrap();
         for (key, value, refused) in [
             ("remote.origin.promisor", "true", true),
             ("remote.origin.promisor", "false", false),

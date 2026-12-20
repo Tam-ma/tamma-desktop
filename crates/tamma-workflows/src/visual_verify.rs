@@ -4974,12 +4974,8 @@ fn git_unignored_files_union(
         any_ok = true;
         // `--stage` entries are `<mode> <oid> <stage>\t<path>`; mode 160000 is a gitlink.
         for entry in staged.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-            let tab = entry
-                .iter()
-                .position(|b| *b == b'\t')
-                .expect("git ls-files --stage puts a tab before every path");
-            let path = git_entry_path(&entry[tab + 1..]);
-            if entry.starts_with(b"160000 ") {
+            let (path, gitlink) = staged_entry(entry)?;
+            if gitlink {
                 out.opaque_dirs.push(path);
             } else {
                 out.files.insert(path);
@@ -5001,6 +4997,20 @@ fn git_unignored_files_union(
     } else {
         Err(UnlistedFiles::Failed)
     }
+}
+
+/// The path of one `git ls-files -z --stage` entry (`<mode> <oid> <stage>\t<path>`) and
+/// whether it is a gitlink (mode 160000). An entry without a tab is output this code does not
+/// understand: the listing fails closed.
+fn staged_entry(entry: &[u8]) -> std::result::Result<(String, bool), UnlistedFiles> {
+    let tab = entry
+        .iter()
+        .position(|b| *b == b'\t')
+        .ok_or(UnlistedFiles::Failed)?;
+    Ok((
+        git_entry_path(&entry[tab + 1..]),
+        entry.starts_with(b"160000 "),
+    ))
 }
 
 /// Which checkout a "checkout differs" fingerprint is taken from.
@@ -21152,6 +21162,19 @@ mod probes_r6 {
         assert!(git_unignored_files_union(&git, Some(&a), Some(&b)).is_ok());
         std::fs::write(b.join(".git/index"), b"not an index").unwrap();
         assert!(git_unignored_files_union(&git, Some(&a), Some(&b)) == Err(UnlistedFiles::Failed));
+        // `ls-files --stage` output without a tab is not understood: fail closed.
+        assert_eq!(
+            staged_entry(b"100644 0123 0\tsrc/a.js"),
+            Ok(("src/a.js".to_owned(), false))
+        );
+        assert_eq!(
+            staged_entry(b"160000 0123 0\tvendor/lib"),
+            Ok(("vendor/lib".to_owned(), true))
+        );
+        assert_eq!(
+            staged_entry(b"100644 0123 0 src/a.js"),
+            Err(UnlistedFiles::Failed)
+        );
         // A partial clone is refused, and said to be one.
         let ga = git_repo(&a);
         ga(&["config", "remote.origin.promisor", "true"]);
@@ -21810,9 +21833,27 @@ mod probes_r6 {
     /// dial 100 asks even when nothing differs, and the approval says why in plain words.
     #[test]
     fn partial_clone_asks_and_says_why() {
+        for bare in [false, true] {
+            partial_clone_asks_and_says_why_with(bare);
+        }
+    }
+
+    /// `bare`: the promisor key is written with no value (`promisor` alone), which git reads
+    /// as true.
+    fn partial_clone_asks_and_says_why_with(bare: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let (repo, head, ws) = vite_repo(tmp.path(), ".npmrc\n");
-        git_repo(&repo)(&["config", "remote.origin.promisor", "true"]);
+        if bare {
+            let config = repo.join(".git/config");
+            let before = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(
+                &config,
+                format!("{before}[remote \"origin\"]\n\tpromisor\n"),
+            )
+            .unwrap();
+        } else {
+            git_repo(&repo)(&["config", "remote.origin.promisor", "true"]);
+        }
         let s = svc(tmp.path(), 100, Some(ws), None);
         let row = insert(
             &s,
@@ -21831,7 +21872,10 @@ mod probes_r6 {
             json!(true)
         );
         let summary = task["summary"].as_str().unwrap_or_default();
-        assert!(summary.starts_with(PARTIAL_CLONE_NOTICE), "{summary}");
+        assert!(
+            summary.starts_with(PARTIAL_CLONE_NOTICE),
+            "bare {bare}: {summary}"
+        );
     }
 
     /// When git cannot read `head`, the auto-detected candidates are kept, so the isolated

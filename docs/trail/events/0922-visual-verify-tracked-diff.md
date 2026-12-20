@@ -77,7 +77,38 @@ starts with "This checkout is a partial clone, so Tamma cannot safely compare th
 checkout with your working copy and asks before running it." A safe partial-clone path is
 tracked in #938.
 
+The Linux CI run at 600453284 failed in
+`devruns::trusted::a_missing_object_is_never_fetched_even_past_the_settings_check`: its
+fixture is a real partial clone, which `for_checks` now refuses. The refusal is right. The
+test now asserts it and proves the deeper layer (`GuardedRead` sets `GIT_NO_LAZY_FETCH`
+itself) on the checkout's unguarded git.
+
+Round 6 (review of round 5):
+- **B1:** a bare `promisor` key (no `=`) is true to git, but the parser read it as false,
+  so a real lazy fetch could happen. Records with no value now read as true.
+- **S1:** a checkout's own `protocol.<name>.allow=always` (`ftp`, a `foo::` remote helper)
+  beat `-c protocol.allow=never`. Checks without `network` now set `GIT_ALLOW_PROTOCOL`
+  empty, which beats every setting.
+- **S2:** `GIT_NO_LAZY_FETCH` needs git 2.45.0 (`RelNotes/2.45.0.adoc`; `git.txt` at
+  v2.45.0), not 2.44. Older git is not refused (Ubuntu 22.04 ships 2.34): with complete
+  partial-clone detection a non-partial checkout never lazy-fetches. A git older than
+  2.45.0 is recorded once as `REPO_GUARD.LAZY_FETCH_GUARD_UNAVAILABLE` (a `tracing` event;
+  tamma-git has no workflow event sink), and the deeper-layer test skips below it.
+- **S3:** `GuardedRead::new` had its own stricter promisor check. `for_checks` is now the
+  one detector. A non-partial checkout missing an object is tested through the real
+  `NaRepo::new` path, and the partial-clone test has a control: plain git does fetch.
+- **Nits:** a stale doc fixed; `ls-files --stage` lines without a tab fail closed instead of
+  panicking; the "settings could not be read" arms are tested with a git that exits 2;
+  `partial_clone_asks_and_says_why` also runs with a bare key.
+
 ## What we learned
+- Git reads a bare boolean key (`promisor` with no `=`) as true, and
+  `config -z --get-regexp` prints it with no newline. A parser that treats a missing value
+  as empty reads it as false.
+- `-c protocol.allow=never` does not beat a repository's own per-protocol `allow=always`.
+  Only `GIT_ALLOW_PROTOCOL` beats every setting.
+- Check a version claim against the project's own release notes: the variable this guard
+  relies on arrived one release later than remembered.
 - Two parts of baf3abb72 had no effect on main, and mutation testing showed it:
   - The static-fallback resets of the fallback and skip reasons and the flow flags. The
     reasons are always `None` while a worktree exists, and `fell_back_to_static` (#874)
