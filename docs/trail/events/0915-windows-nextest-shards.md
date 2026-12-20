@@ -52,6 +52,10 @@ Second measurement, run 50649645517 (head 9ed7883b0, with #948 merged, warm buil
 8,612 tests ran, and the build plus the slowest shard took 38 min. Shard 1's one failure was the
 Claude cancel flake (`stream_json_cancel_sends_interrupt_then_reports_cancelled`) that #927 fixes.
 
+#915 includes #927 (https://github.com/Tam-ma/tamma-desktop/pull/927) as reviewed: its branch is
+merged in at 5a24f0f9c with no change to its files, so the shards run with the fix and #915 does
+not wait for #927's own Windows run. Its event is `0927-claude-cancel-grace.md`.
+
 ## What we learned
 - The archive beats building in every shard. A test build on Windows takes about 15 min
   warm, so six shards that each built would spend 6 × 15 min of runner time compiling the
