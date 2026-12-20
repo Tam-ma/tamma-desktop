@@ -6637,8 +6637,75 @@ mod tests {
         }
     }
 
+    /// [`super::split`] in the test's own environment: none of this process's variables, which
+    /// the reader takes for the agent shell's (a set `t` would make `for t in …` not local).
+    fn split(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -> Split {
+        let _env = crate::matrix::host_disk::hermetic_env(&[]);
+        super::split(command, scratch, cwd)
+    }
+
+    /// [`super::flatten`] in the test's own environment, as [`split`].
+    fn flatten(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -> Option<Flat> {
+        f_flat(&[], command, scratch, cwd)
+    }
+
+    /// [`super::flatten`] with `env` as the environment the agent's shell inherits.
+    fn f_flat(
+        env: &[(&str, &str)],
+        command: &str,
+        scratch: Option<&Path>,
+        cwd: Option<&Path>,
+    ) -> Option<Flat> {
+        let _env = crate::matrix::host_disk::hermetic_env(env);
+        super::flatten(command, scratch, cwd)
+    }
+
+    /// [`f`] with `env` as the environment the agent's shell inherits.
+    fn f_in(env: &[(&str, &str)], s: &str) -> Option<String> {
+        f_flat(env, s, Some(Path::new("/run/tmp")), Some(Path::new("/run/wt"))).map(|f| f.joined())
+    }
+
     fn f(s: &str) -> Option<String> {
-        flatten(s, Some(Path::new("/run/tmp")), Some(Path::new("/run/wt"))).map(|f| f.joined())
+        f_in(&[], s)
+    }
+
+    /// The suite's own commands read the same with a script's kind of short names set in this
+    /// process's environment, as a CI job's `env:` set `T`, `t` and `D` (on Windows `T` and `t`
+    /// name one variable): every other test here runs again in a child with them set.
+    #[test]
+    #[allow(clippy::disallowed_types)]
+    fn the_tests_read_the_same_with_short_names_set() {
+        const NAME: &str = "matrix::normalize::tests::the_tests_read_the_same_with_short_names_set";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["matrix::normalize::tests::", "--skip", NAME])
+            .envs([("T", "/tmp/T"), ("t", "/tmp/t"), ("D", "/tmp/D")])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "the tests failed with T, t and D set in the environment:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A script's own short name is not local when the agent's shell inherits it: a program the
+    /// script runs may read it, so the reader fails closed and keeps the `$NAME` word.
+    #[test]
+    fn a_short_name_the_shell_inherits_is_not_local() {
+        {
+            let _env = crate::matrix::host_disk::hermetic_env(&[]);
+            assert!(assignment_is_local("T"));
+            assert!(assignment_is_local("t"));
+        }
+        let inherited = crate::matrix::host_disk::hermetic_env(&[("T", "/tmp/T")]);
+        assert!(!assignment_is_local("T"));
+        // Windows names one variable in any case.
+        assert_eq!(assignment_is_local("t"), !cfg!(windows));
+        assert!(assignment_is_local("D"));
+        drop(inherited);
+        assert_eq!(f("D=1; ls $D").as_deref(), Some("ls 1"));
+        assert_ne!(f_in(&[("D", "/tmp/D")], "D=1; ls $D").as_deref(), Some("ls 1"));
     }
 
     /// The joined parts, and whether any part is marked for line breaks.
@@ -8032,25 +8099,16 @@ mod tests {
 
     /// Bash reads a lowercase `pipestatus` as an ordinary variable: one in the environment
     /// the agent's shell inherits may hold a path. Bash's own `PIPESTATUS` it sets itself.
-    /// Run in a child process so the variable reaches no other test.
     #[test]
-    #[allow(clippy::disallowed_types)]
     fn an_inherited_pipestatus_may_hold_a_path() {
-        const NAME: &str = "matrix::normalize::tests::an_inherited_pipestatus_may_hold_a_path";
-        if std::env::var_os("pipestatus").is_some() {
-            assert!(!f("cat $pipestatus").unwrap().contains(NUMBER_SENTINEL));
-            assert_eq!(f("echo $PIPESTATUS").unwrap(), "echo /tamma-number");
-            return;
-        }
         assert_eq!(f("cat $pipestatus").unwrap(), "cat /tamma-number");
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", NAME, "--nocapture"])
-            .env("pipestatus", "/etc/passwd")
-            .status()
-            .unwrap();
-        assert!(
-            status.success(),
-            "the child with `pipestatus` set failed: {status:?}"
+        let inherited = [("pipestatus", "/etc/passwd")];
+        assert!(!f_in(&inherited, "cat $pipestatus")
+            .unwrap()
+            .contains(NUMBER_SENTINEL));
+        assert_eq!(
+            f_in(&inherited, "echo $PIPESTATUS").unwrap(),
+            "echo /tamma-number"
         );
     }
 

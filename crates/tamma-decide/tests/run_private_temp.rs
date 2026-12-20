@@ -2,12 +2,17 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/foreign_env.rs"]
+mod foreign_env;
 use std::path::PathBuf;
+use tamma_decide::matrix::host_disk::{hermetic_env, HermeticEnv};
 use tamma_decide::matrix::{
     classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
 };
 
 struct Fixture {
+    /// The test's own environment: none of this process's variables (`foreign_env`).
+    _env: HermeticEnv,
     _tmp: tempfile::TempDir,
     wt: PathBuf,
     scratch: PathBuf,
@@ -17,6 +22,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        let env = hermetic_env(&[]);
         let tmp = tempfile::tempdir().unwrap();
         let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let state_root = base.join("state");
@@ -31,6 +37,7 @@ impl Fixture {
         std::fs::write(outside.join("secret.txt"), "top-secret\n").unwrap();
         std::fs::write(state_root.join("tamma.db"), "sqlite\n").unwrap();
         Self {
+            _env: env,
             _tmp: tmp,
             wt,
             scratch,
@@ -1093,4 +1100,11 @@ fn managed_chat_attachments_read_root_allows_reads_only_and_rejects_escapes() {
             "symlinked attachments read_root must stay fs.read.outside"
         );
     }
+}
+
+/// Every other test here reads the same with a script's kind of short names set in this
+/// process's environment (`T`, `t`, `D`, as a CI job's `env:` set them).
+#[test]
+fn the_tests_read_the_same_with_short_names_set() {
+    foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");
 }
