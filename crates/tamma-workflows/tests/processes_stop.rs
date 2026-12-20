@@ -816,6 +816,59 @@ fn a_start_stops_what_ended_runs_left_before_it_once_per_project() {
     assert_eq!(h.events_of(REPORT_EVENT).len(), 2);
 }
 
+/// #965 review, item 4: after a restart no process of the old daemon belongs to a live turn.
+/// At start, a record an earlier instance made is a leftover whatever its run's row says, and
+/// stopped under the same identity checks.
+#[test]
+fn a_start_stops_what_an_earlier_instance_left_even_for_a_run_that_says_running() {
+    let (h, _repo) = Harness::new().with_git();
+    let before = open(&h);
+    let os = Os::with(&[(4242, Seen::Alive(111))]);
+    before.set_process_control(os.clone());
+    let run = live_run(&before);
+    std::mem::forget(recording(before.run_recorder(&run), || {
+        started(ProcessKind::Preview, 4242, true)
+    }));
+    let id = last_record_id(&h);
+    drop(before);
+    set_status(&h, &run, "running");
+
+    let after = open(&h);
+    after.set_process_control(os.clone());
+    after.ask_person_for_tests("effect:project.repos.record");
+    after.recover().unwrap();
+    settle_stops(&h, &after);
+    assert_eq!(row_end(&h, id).as_deref(), Some("stopped"));
+    assert_eq!(os.sent().len(), 1, "{:?}", os.sent());
+}
+
+/// Records this instance made for a live run are kept at its start, and a second `Workflows`
+/// on the same file (a CLI, the tray, a test) never takes them for leftovers when it lists or
+/// stops.
+#[test]
+fn this_instances_records_of_a_live_run_are_kept_at_start_and_by_a_second_opener() {
+    let (h, _repo) = Harness::new().with_git();
+    let wf = open(&h);
+    let os = Os::with(&[(4242, Seen::Alive(111))]);
+    wf.set_process_control(os.clone());
+    let run = live_run(&wf);
+    std::mem::forget(recording(wf.run_recorder(&run), || {
+        started(ProcessKind::Preview, 4242, true)
+    }));
+    let id = last_record_id(&h);
+    wf.recover().unwrap();
+    settle_stops(&h, &wf);
+    assert_eq!(row_end(&h, id), None);
+
+    let second = open(&h);
+    second.set_process_control(os.clone());
+    stop(&second, "person-request");
+    assert!(os.sent().is_empty(), "{:?}", os.sent());
+    assert_eq!(row_end(&h, id), None);
+    let report = h.events_of(REPORT_EVENT);
+    assert_eq!(report.last().unwrap()["keptLive"], 1, "{report:?}");
+}
+
 /// The first start has no definitions yet: nothing is stopped and that is said. When the host
 /// provides the stop flow, what ended runs left is stopped once, also what a run left between
 /// the start and then. Definitions without the stop flow do not use that up.

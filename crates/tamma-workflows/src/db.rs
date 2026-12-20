@@ -1029,6 +1029,7 @@ mod tests {
             "boot_id",
             "process_group",
             "unverifiable_since",
+            "instance_id",
         ] {
             assert!(
                 has_column(&conn, "recorded_processes", column).unwrap(),
