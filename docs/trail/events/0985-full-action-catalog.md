@@ -13,7 +13,8 @@ agent: claude-code
 action of the action matrix, with `callable: false`, so the flow editor can show what Tamma can do
 and what no step does yet. Each action has a description and a group, a step names the matrix
 action its level comes from (`matrix_action`), and `levels` explains 0, 75, 100 and 101. Titles and
-levels come from the labels and the matrix that Settings uses.
+levels come from the labels and the matrix that Settings uses. 19 matrix descriptions were rewritten in
+plain words (matrix version 4); no level changed.
 
 ## What we learned
 Adding entries to a published list breaks readers that took the list to mean "all of these can be
@@ -23,6 +24,10 @@ merge.
 
 15 matrix actions list verbs that disagree with their `read_only` flag. Whether an action changes
 something is read from the flag, never from the verbs.
+
+The matrix's `about` texts are not internal: approval cards, the tutorial and this catalog show them.
+Changing one means a version bump, regenerating `tutorial-levels.json`, and running
+`scripts/act-events-table.py`. No test keeps that script's table current, and it had missed 7 actions.
 
 Two flow steps can share one matrix action, so the matrix's description is not a step's
 description.

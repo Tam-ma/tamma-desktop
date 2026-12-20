@@ -323,7 +323,7 @@ const RECORD: Primitive = Primitive {
     action_key: "effect:project.repos.record",
     mutating: true,
     title: "Record the project's repositories?",
-    description: "Updates Tamma's own list of the project's repositories with what the search found. No file or repository changes.",
+    description: "Updates Tamma's own list of the project's repositories with what the search found. It is skipped unless a repos.find step before it succeeded. No file or repository changes.",
     outcomes: &[outcome::RECORDED, outcome::SKIPPED, outcome::FAILED],
 };
 
@@ -332,7 +332,7 @@ const REPORT: Primitive = Primitive {
     action_key: "platform-task:project.repos.find",
     mutating: false,
     title: "Report the project's repositories",
-    description: "Says what the search found and what changed in Tamma's list. Changes nothing.",
+    description: "Says what the search found and what changed in Tamma's list. It fails unless a repos.record step before it succeeded. Changes nothing.",
     outcomes: &[
         outcome::CHANGED,
         outcome::UNCHANGED,

@@ -32,7 +32,7 @@
             "type": "integer"
           },
           "descend_into_repos": {
-            "description": "Whether to look inside a found repository for repositories it holds but does not track.",
+            "description": "Whether to look inside a found repository for other repositories in it, submodules included.",
             "type": "boolean"
           },
           "max_depth": {
@@ -96,7 +96,7 @@
     },
     {
       "callable": true,
-      "description": "Updates Tamma's own list of the project's repositories with what the search found. No file or repository changes.",
+      "description": "Updates Tamma's own list of the project's repositories with what the search found. It is skipped unless a repos.find step before it succeeded. No file or repository changes.",
       "floors": [],
       "group": {
         "id": "platform-automation",
@@ -128,11 +128,11 @@
         "failed"
       ],
       "roles": [],
-      "title": "Record the project's repositories?"
+      "title": "Record the project's repositories"
     },
     {
       "callable": true,
-      "description": "Says what the search found and what changed in Tamma's list. Changes nothing.",
+      "description": "Says what the search found and what changed in Tamma's list. It fails unless a repos.record step before it succeeded. Changes nothing.",
       "floors": [],
       "group": {
         "id": "platform-automation",
@@ -160,7 +160,7 @@
       "description": "A thinking step that only produces a draft: triage, research, ambiguity, scope, task breakdown, diagnosis.",
       "group": {
         "id": "planning-and-analysis",
-        "title": "Planning and analysis"
+        "title": "Planning, analysis and questions"
       },
       "id": "agent.analyze",
       "level": 1,
@@ -169,10 +169,10 @@
     },
     {
       "callable": false,
-      "description": "Read Tamma's own data: documents, lineage, rules, knowledge base, watch list, account usage.",
+      "description": "Read what Tamma keeps itself: documents and how they are linked, rules, its knowledge base, the watch list and account usage.",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "data.read",
       "level": 1,
@@ -184,7 +184,7 @@
       "description": "See the MCP servers the person added to Tamma and the tools each one offers. Never their commands, settings or credentials.",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "mcp.servers.read",
       "level": 0,
@@ -193,10 +193,10 @@
     },
     {
       "callable": false,
-      "description": "Ask Tamma to call a tool on one of the person's added MCP servers. Tamma decides the call itself as `mcp__<server>__<tool>` before it runs.",
+      "description": "Ask Tamma to use a tool on a server the person added. This is only the request: each call is decided separately, at its own level, and may change things.",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "mcp.servers.call",
       "level": 0,
@@ -205,10 +205,10 @@
     },
     {
       "callable": false,
-      "description": "Tamma starts one of the person's added MCP servers, or its own `tamma` server for a direct API account, to call a tool on it.",
+      "description": "Start a tool server the person added, or Tamma's own, so that a tool on it can be used.",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "mcp.server.start",
       "level": 0,
@@ -220,7 +220,7 @@
       "description": "Read or search files inside the project folder.",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "fs.read",
       "level": 0,
@@ -244,7 +244,7 @@
       "description": "One model call inside the project's monthly spend limit.",
       "group": {
         "id": "model-invocation",
-        "title": "AI models and accounts"
+        "title": "AI models, accounts and helpers"
       },
       "id": "model.turn",
       "level": 1,
@@ -256,7 +256,7 @@
       "description": "Read Tamma's event stream and workflow logs.",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "data.read.logs",
       "level": 3,
@@ -268,7 +268,7 @@
       "description": "See how much room each part of Tamma's data takes on this computer.",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "storage.read",
       "level": 1,
@@ -436,7 +436,7 @@
       "description": "A security analysis draft: threat model, vulnerability assessment, dependency audit.",
       "group": {
         "id": "planning-and-analysis",
-        "title": "Planning and analysis"
+        "title": "Planning, analysis and questions"
       },
       "id": "agent.analyze.security",
       "level": 5,
@@ -460,7 +460,7 @@
       "description": "Analysis that reads live system signals: health, incidents, capacity.",
       "group": {
         "id": "planning-and-analysis",
-        "title": "Planning and analysis"
+        "title": "Planning, analysis and questions"
       },
       "id": "agent.analyze.ops",
       "level": 10,
@@ -469,10 +469,10 @@
     },
     {
       "callable": false,
-      "description": "Audit how secrets are handled. Reading a secret's value is `fs.read.secrets`.",
+      "description": "Check how the project handles secrets such as passwords and keys. Reading a secret's value is a separate action that always asks.",
       "group": {
         "id": "secrets",
-        "title": "Secrets and credentials"
+        "title": "Secrets and private data"
       },
       "id": "agent.audit.secrets",
       "level": 10,
@@ -481,7 +481,7 @@
     },
     {
       "callable": false,
-      "description": "An agent asks Tamma to commit or push its checkout through the checked commit workflow. The commit and the push keep their own levels.",
+      "description": "An agent asks Tamma to commit or push its work, which Tamma first checks for secret files. The commit and the push each have their own level.",
       "group": {
         "id": "platform-automation",
         "title": "Tamma's own work and settings"
@@ -544,7 +544,7 @@
       "description": "Share matching dependencies from the project checkout into the run worktree by copy-on-write clone or read-only link.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "deps.share",
       "level": 10,
@@ -556,7 +556,7 @@
       "description": "Write questions for a person, or judge a person's answers.",
       "group": {
         "id": "planning-and-analysis",
-        "title": "Planning and analysis"
+        "title": "Planning, analysis and questions"
       },
       "id": "agent.assess.person",
       "level": 15,
@@ -601,7 +601,7 @@
     },
     {
       "callable": false,
-      "description": "Write a prose draft kept inside Tamma: release notes, summary, ADR, changelog text, status report.",
+      "description": "Write a draft that stays inside Tamma: release notes, a summary, a decision record, a changelog or a status report.",
       "group": {
         "id": "docs",
         "title": "Writing and publishing documents"
@@ -613,10 +613,10 @@
     },
     {
       "callable": false,
-      "description": "An agent asks its project's Orchestrator a question mid-work and waits for the Orchestrator's reply.",
+      "description": "An agent asks Tamma a question while it works, and waits for the answer.",
       "group": {
         "id": "planning-and-analysis",
-        "title": "Planning and analysis"
+        "title": "Planning, analysis and questions"
       },
       "id": "orc.ask",
       "level": 15,
@@ -628,7 +628,7 @@
       "description": "Search the web.",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "web.search",
       "level": 15,
@@ -640,7 +640,7 @@
       "description": "Read the state or logs of a non-production cloud environment.",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "cloud.read.nonprod",
       "level": 20,
@@ -652,7 +652,7 @@
       "description": "Read from a local or throwaway development database.",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "db.read.local",
       "level": 20,
@@ -664,7 +664,7 @@
       "description": "Read installed toolchains, dependency caches and system headers outside the project. Not the user's own files.",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "fs.read.toolchain",
       "level": 20,
@@ -673,7 +673,7 @@
     },
     {
       "callable": false,
-      "description": "Create a local branch. Moving to one that exists is `git.switch.ref`.",
+      "description": "Create a local branch. Switching to one that exists is a separate action.",
       "group": {
         "id": "source-control-write",
         "title": "Git, pull requests and releases"
@@ -700,7 +700,7 @@
       "description": "An agent messages another agent in the same project.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "thread.message",
       "level": 20,
@@ -772,7 +772,7 @@
       "description": "Stop a background command or task this run started.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "process.stop.own",
       "level": 25,
@@ -784,7 +784,7 @@
       "description": "The agent enters or leaves plan mode, or switches to another of its modes.",
       "group": {
         "id": "planning-and-analysis",
-        "title": "Planning and analysis"
+        "title": "Planning, analysis and questions"
       },
       "id": "agent.mode.switch",
       "level": 101,
@@ -796,7 +796,7 @@
       "description": "The agent asks the person a question and waits for the answer.",
       "group": {
         "id": "planning-and-analysis",
-        "title": "Planning and analysis"
+        "title": "Planning, analysis and questions"
       },
       "id": "agent.ask.person",
       "level": 101,
@@ -853,7 +853,7 @@
     },
     {
       "callable": false,
-      "description": "Start or resume a catalog workflow. Each later step has its own level.",
+      "description": "Start or resume one of Tamma's workflows. Each later step has its own level.",
       "group": {
         "id": "platform-automation",
         "title": "Tamma's own work and settings"
@@ -880,7 +880,7 @@
       "description": "Run exploratory tests against the local system.",
       "group": {
         "id": "ci-and-test",
-        "title": "Tests and test runs"
+        "title": "Tests and local services"
       },
       "id": "agent.test.exploratory",
       "level": 30,
@@ -892,7 +892,7 @@
       "description": "Open the project's own local preview in a headless browser.",
       "group": {
         "id": "ci-and-test",
-        "title": "Tests and test runs"
+        "title": "Tests and local services"
       },
       "id": "browser.open.local",
       "level": 30,
@@ -904,7 +904,7 @@
       "description": "Open a public page in Tamma's isolated browser. No user logins.",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "browser.open.public",
       "level": 30,
@@ -916,7 +916,7 @@
       "description": "Take a screenshot in a headless browser session.",
       "group": {
         "id": "ci-and-test",
-        "title": "Tests and test runs"
+        "title": "Tests and local services"
       },
       "id": "browser.screenshot",
       "level": 30,
@@ -949,7 +949,7 @@
     },
     {
       "callable": false,
-      "description": "Publish a page to the user's own local Lawh.",
+      "description": "Publish a page to the person's own notebook on this computer.",
       "group": {
         "id": "docs",
         "title": "Writing and publishing documents"
@@ -964,7 +964,7 @@
       "description": "Tamma answers an agent's question from facts in the repo or accepted documents.",
       "group": {
         "id": "planning-and-analysis",
-        "title": "Planning and analysis"
+        "title": "Planning, analysis and questions"
       },
       "id": "orc.answer.fact",
       "level": 30,
@@ -976,7 +976,7 @@
       "description": "Tamma tells a stuck agent to try the same step again.",
       "group": {
         "id": "planning-and-analysis",
-        "title": "Planning and analysis"
+        "title": "Planning, analysis and questions"
       },
       "id": "orc.unblock.retry",
       "level": 30,
@@ -1000,7 +1000,7 @@
       "description": "Run the project's confirmed test or lint command.",
       "group": {
         "id": "ci-and-test",
-        "title": "Tests and test runs"
+        "title": "Tests and local services"
       },
       "id": "test.run",
       "level": 30,
@@ -1036,7 +1036,7 @@
       "description": "Read a public web page. Sends nothing but the address.",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "web.fetch",
       "level": 30,
@@ -1060,7 +1060,7 @@
       "description": "Start a sub-agent or a review panel.",
       "group": {
         "id": "model-invocation",
-        "title": "AI models and accounts"
+        "title": "AI models, accounts and helpers"
       },
       "id": "agent.delegate",
       "level": 35,
@@ -1072,7 +1072,7 @@
       "description": "Check the UI on screen in a headless browser, as the tester role.",
       "group": {
         "id": "ci-and-test",
-        "title": "Tests and test runs"
+        "title": "Tests and local services"
       },
       "id": "agent.verify.visual",
       "level": 35,
@@ -1084,7 +1084,7 @@
       "description": "Click and type in the project's own local preview.",
       "group": {
         "id": "ci-and-test",
-        "title": "Tests and test runs"
+        "title": "Tests and local services"
       },
       "id": "browser.input.local",
       "level": 35,
@@ -1093,7 +1093,7 @@
     },
     {
       "callable": false,
-      "description": "Accept a ambiguity assessment document without a person.",
+      "description": "Accept an ambiguity assessment document without a person.",
       "group": {
         "id": "review-and-acceptance",
         "title": "Reviews and accepting documents"
@@ -1168,7 +1168,7 @@
       "description": "Start the project's confirmed preview command for screen checks.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "preview.run",
       "level": 35,
@@ -1216,7 +1216,7 @@
       "description": "Move a thread to another account of the same vendor, or to a vendor already approved for this project.",
       "group": {
         "id": "model-invocation",
-        "title": "AI models and accounts"
+        "title": "AI models, accounts and helpers"
       },
       "id": "account.switch",
       "level": 40,
@@ -1225,10 +1225,10 @@
     },
     {
       "callable": false,
-      "description": "Switch an agent, sub-agent, or Orchestrator chat to an account outside the role's fallback list after all fallback candidates are exhausted.",
+      "description": "Switch an agent, or a chat with Tamma, to an AI account outside the role's backup list, after every account on the list has run out.",
       "group": {
         "id": "model-invocation",
-        "title": "AI models and accounts"
+        "title": "AI models, accounts and helpers"
       },
       "id": "account.switch.outside_fallback",
       "level": 65,
@@ -1252,7 +1252,7 @@
       "description": "Install dependencies exactly as the lockfile says.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "deps.install",
       "level": 40,
@@ -1384,7 +1384,7 @@
       "description": "Call a tool on an MCP server Tamma does not know, where the tool says it only reads and its name and arguments agree, or the user labelled it \"reads\".",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "mcp.read.unverified",
       "level": 40,
@@ -1396,7 +1396,7 @@
       "description": "Read the user's team messages: channel history, threads, mail.",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "message.read",
       "level": 40,
@@ -1408,7 +1408,7 @@
       "description": "Download a file into the run folder without running it.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "net.download",
       "level": 40,
@@ -1456,7 +1456,7 @@
       "description": "Run a script or the project's own tooling inside the run folder, where no more specific action matches: node, python, an npm script that is not the confirmed test command.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "shell.run.local",
       "level": 40,
@@ -1468,7 +1468,7 @@
       "description": "Any command inside a verified sandbox: writes only in the run folder, no network.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "shell.run.sandboxed",
       "level": 40,
@@ -1492,7 +1492,7 @@
       "description": "Re-run or trigger the test checks on the run's own branch or pull request.",
       "group": {
         "id": "ci-and-test",
-        "title": "Tests and test runs"
+        "title": "Tests and local services"
       },
       "id": "ci.rerun",
       "level": 45,
@@ -1504,7 +1504,7 @@
       "description": "Tap and type in an iOS Simulator or Android Emulator.",
       "group": {
         "id": "ci-and-test",
-        "title": "Tests and test runs"
+        "title": "Tests and local services"
       },
       "id": "device.simulator.input",
       "level": 45,
@@ -1600,7 +1600,7 @@
       "description": "Start a job expected to run longer than the set time.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "process.long",
       "level": 45,
@@ -1612,7 +1612,7 @@
       "description": "Start a local server or background process that is not the confirmed preview command.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "process.server",
       "level": 45,
@@ -1624,7 +1624,7 @@
       "description": "Run xcodebuild, simctl or SwiftPM.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "xcode.build",
       "level": 45,
@@ -1645,10 +1645,10 @@
     },
     {
       "callable": false,
-      "description": "Plan and write CI/CD pipeline changes. The file edits are `fs.write.ci`.",
+      "description": "Plan and write changes to how the project is built, tested and released automatically. Editing those files is a separate action with its own level.",
       "group": {
         "id": "deploy-control",
-        "title": "Deployments and environments"
+        "title": "Deployments, clouds and environments"
       },
       "id": "agent.configure_cicd",
       "level": 50,
@@ -1660,7 +1660,7 @@
       "description": "Run more sub-agents at once than the set number.",
       "group": {
         "id": "model-invocation",
-        "title": "AI models and accounts"
+        "title": "AI models, accounts and helpers"
       },
       "id": "agent.parallel",
       "level": 50,
@@ -1672,7 +1672,7 @@
       "description": "Run a whole agent turn inside the Tamma sandbox, for an agent whose tool calls cannot be asked about one by one.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "agent.turn.sandboxed",
       "level": 50,
@@ -1684,7 +1684,7 @@
       "description": "Run migrations on a local or throwaway database.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "db.migrate.local",
       "level": 50,
@@ -1696,7 +1696,7 @@
       "description": "Change rows in a local or throwaway development database.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "db.write.local",
       "level": 50,
@@ -1708,7 +1708,7 @@
       "description": "Install locked dependencies in the run worktree with install scripts and builds turned off, using only the user's or default registry.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "deps.install.locked",
       "level": 50,
@@ -1732,7 +1732,7 @@
       "description": "Tamma changes approach inside the agreed scope.",
       "group": {
         "id": "planning-and-analysis",
-        "title": "Planning and analysis"
+        "title": "Planning, analysis and questions"
       },
       "id": "orc.unblock.replan",
       "level": 50,
@@ -1780,7 +1780,7 @@
       "description": "Add a dependency, or upgrade one by a minor or patch version.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "deps.add",
       "level": 55,
@@ -1864,7 +1864,7 @@
       "description": "Give a stuck step more rounds or more time.",
       "group": {
         "id": "planning-and-analysis",
-        "title": "Planning and analysis"
+        "title": "Planning, analysis and questions"
       },
       "id": "orc.raise_limits",
       "level": 55,
@@ -1900,7 +1900,7 @@
       "description": "Click and type on an outside website in the isolated browser. No user logins.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "browser.input.public",
       "level": 60,
@@ -1912,7 +1912,7 @@
       "description": "Read the state or logs of production.",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "cloud.read.production",
       "level": 60,
@@ -1924,7 +1924,7 @@
       "description": "Run a container that mounts nothing outside the project.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "container.run",
       "level": 60,
@@ -1936,7 +1936,7 @@
       "description": "Read from a shared non-production database.",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "db.read.shared",
       "level": 60,
@@ -2152,7 +2152,7 @@
       "description": "Upgrade a dependency by a major version, or change framework.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "deps.upgrade.major",
       "level": 65,
@@ -2176,7 +2176,7 @@
       "description": "Reply on a pull request thread.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "forge.pr.comment",
       "level": 65,
@@ -2200,7 +2200,7 @@
       "description": "Post review comments without a verdict.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "forge.pr.review.comment",
       "level": 65,
@@ -2212,7 +2212,7 @@
       "description": "Ask named people to review a pull request.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "forge.pr.reviewers.request",
       "level": 65,
@@ -2221,10 +2221,10 @@
     },
     {
       "callable": false,
-      "description": "Publish a page to an external Lawh, or post a Lawh comment others read.",
+      "description": "Publish a page to a notebook other people can open, or post a comment there that others read.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "lawh.publish.external",
       "level": 65,
@@ -2236,7 +2236,7 @@
       "description": "Publish or update a document in the team's tracker.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "tracker.doc.publish",
       "level": 65,
@@ -2248,7 +2248,7 @@
       "description": "Comment on an issue.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "tracker.issue.comment",
       "level": 65,
@@ -2293,10 +2293,10 @@
     },
     {
       "callable": false,
-      "description": "The deploy work phase. Its real level is the environment's deploy action.",
+      "description": "The deploy step of a workflow. The environment it deploys to decides the level that really applies: production always asks.",
       "group": {
         "id": "deploy-control",
-        "title": "Deployments and environments"
+        "title": "Deployments, clouds and environments"
       },
       "id": "agent.deploy",
       "level": 70,
@@ -2308,7 +2308,7 @@
       "description": "Start an agent on a remote runner such as GitHub Actions.",
       "group": {
         "id": "model-invocation",
-        "title": "AI models and accounts"
+        "title": "AI models, accounts and helpers"
       },
       "id": "agent.dispatch.remote",
       "level": 70,
@@ -2320,7 +2320,7 @@
       "description": "Start a named CI workflow with inputs. The workflow may do anything it was written to do.",
       "group": {
         "id": "ci-and-test",
-        "title": "Tests and test runs"
+        "title": "Tests and local services"
       },
       "id": "ci.workflow.dispatch",
       "level": 70,
@@ -2332,7 +2332,7 @@
       "description": "Deploy to a dev environment.",
       "group": {
         "id": "deploy-control",
-        "title": "Deployments and environments"
+        "title": "Deployments, clouds and environments"
       },
       "id": "deploy.dev",
       "level": 70,
@@ -2344,7 +2344,7 @@
       "description": "Read from a database.",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "env.db.read",
       "level": 70,
@@ -2356,7 +2356,7 @@
       "description": "Read logs, metrics or traces from an environment.",
       "group": {
         "id": "deploy-control",
-        "title": "Deployments and environments"
+        "title": "Deployments, clouds and environments"
       },
       "id": "env.observe.read",
       "level": 70,
@@ -2416,7 +2416,7 @@
       "description": "Tamma chooses between valid options on the user's behalf.",
       "group": {
         "id": "planning-and-analysis",
-        "title": "Planning and analysis"
+        "title": "Planning, analysis and questions"
       },
       "id": "orc.answer.preference",
       "level": 70,
@@ -2464,7 +2464,7 @@
       "description": "Call a paid third-party API other than a model turn, inside the monthly limit.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "api.paid.call",
       "level": 75,
@@ -2476,7 +2476,7 @@
       "description": "Drop or reset a local development database.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "db.drop.local",
       "level": 75,
@@ -2488,7 +2488,7 @@
       "description": "Deploy to QA.",
       "group": {
         "id": "deploy-control",
-        "title": "Deployments and environments"
+        "title": "Deployments, clouds and environments"
       },
       "id": "deploy.qa",
       "level": 75,
@@ -2500,7 +2500,7 @@
       "description": "Submit a 'request changes' review.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "forge.pr.review.request_changes",
       "level": 75,
@@ -2569,10 +2569,10 @@
     },
     {
       "callable": false,
-      "description": "The rollback work phase. Its real level is the environment's rollback action.",
+      "description": "The rollback step of a workflow. The environment it rolls back decides the level that really applies: production always asks.",
       "group": {
         "id": "deploy-control",
-        "title": "Deployments and environments"
+        "title": "Deployments, clouds and environments"
       },
       "id": "agent.rollback",
       "level": 80,
@@ -2584,7 +2584,7 @@
       "description": "Restart or scale a service in a non-production environment.",
       "group": {
         "id": "deploy-control",
-        "title": "Deployments and environments"
+        "title": "Deployments, clouds and environments"
       },
       "id": "cloud.resource.restart.nonprod",
       "level": 80,
@@ -2596,7 +2596,7 @@
       "description": "Roll a non-production environment back.",
       "group": {
         "id": "deploy-control",
-        "title": "Deployments and environments"
+        "title": "Deployments, clouds and environments"
       },
       "id": "deploy.rollback.nonprod",
       "level": 80,
@@ -2608,7 +2608,7 @@
       "description": "Deploy to UAT.",
       "group": {
         "id": "deploy-control",
-        "title": "Deployments and environments"
+        "title": "Deployments, clouds and environments"
       },
       "id": "deploy.uat",
       "level": 80,
@@ -2644,7 +2644,7 @@
       "description": "An agent messages an agent in another project on this computer.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "thread.message.cross_project",
       "level": 80,
@@ -2680,7 +2680,7 @@
       "description": "Run local servers and reach them: every agent command may listen on this computer and connect to local servers (HTTP, WebSocket, TCP, UDP, and Unix sockets in the run or scratch folder), so the app it builds can run and be tested.",
       "group": {
         "id": "ci-and-test",
-        "title": "Tests and test runs"
+        "title": "Tests and local services"
       },
       "id": "net.listen.local",
       "level": 40,
@@ -2701,7 +2701,7 @@
     },
     {
       "callable": false,
-      "description": "Run the project's git hooks for an agent's commit or push. Asked at the level of what the hooks run.",
+      "description": "Run the project's own Git hooks when Tamma commits or pushes an agent's work. The strictest level among the commands the hooks run applies, and hooks Tamma cannot check always ask.",
       "group": {
         "id": "source-control-write",
         "title": "Git, pull requests and releases"
@@ -2716,7 +2716,7 @@
       "description": "Deploy to staging.",
       "group": {
         "id": "deploy-control",
-        "title": "Deployments and environments"
+        "title": "Deployments, clouds and environments"
       },
       "id": "deploy.staging",
       "level": 85,
@@ -2728,7 +2728,7 @@
       "description": "Add, remove or upgrade a project dependency.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "deps.change",
       "level": 85,
@@ -2740,7 +2740,7 @@
       "description": "Install locked dependencies when packages run install scripts or native builds, or when a project config sets a registry or script.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "deps.install.scripts",
       "level": 85,
@@ -2752,7 +2752,7 @@
       "description": "Change hosting or configuration.",
       "group": {
         "id": "deploy-control",
-        "title": "Deployments and environments"
+        "title": "Deployments, clouds and environments"
       },
       "id": "env.config.change",
       "level": 85,
@@ -2764,7 +2764,7 @@
       "description": "Write to a database or run a migration.",
       "group": {
         "id": "deploy-control",
-        "title": "Deployments and environments"
+        "title": "Deployments, clouds and environments"
       },
       "id": "env.db.write",
       "level": 85,
@@ -2776,7 +2776,7 @@
       "description": "Attach a debugger to a running service.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "env.debug.attach",
       "level": 85,
@@ -2788,7 +2788,7 @@
       "description": "Open a shell on a server.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "env.shell",
       "level": 85,
@@ -2872,7 +2872,7 @@
       "description": "Call a tool on an MCP server Tamma does not know, where the tool changes something and does not look destructive, or the user labelled it \"changes\".",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "mcp.write.unverified",
       "level": 85,
@@ -2884,7 +2884,7 @@
       "description": "Send a message to the user's own team: a Slack channel, a team email.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "message.send.team",
       "level": 85,
@@ -2896,7 +2896,7 @@
       "description": "Read from a server this run started on this computer (loopback address, port owned by the run).",
       "group": {
         "id": "ci-and-test",
-        "title": "Tests and test runs"
+        "title": "Tests and local services"
       },
       "id": "net.request.local",
       "level": 35,
@@ -2908,7 +2908,7 @@
       "description": "Read from a project server the person started on this computer before the run.",
       "group": {
         "id": "ci-and-test",
-        "title": "Tests and test runs"
+        "title": "Tests and local services"
       },
       "id": "net.request.local.project",
       "level": 50,
@@ -2920,7 +2920,7 @@
       "description": "Read from a local-network host and port the person approved for this project.",
       "group": {
         "id": "ci-and-test",
-        "title": "Tests and test runs"
+        "title": "Tests and local services"
       },
       "id": "net.request.lan.approved",
       "level": 50,
@@ -2932,7 +2932,7 @@
       "description": "Send a write request (POST, PUT, PATCH, DELETE or body) to a server this run started on this computer.",
       "group": {
         "id": "ci-and-test",
-        "title": "Tests and test runs"
+        "title": "Tests and local services"
       },
       "id": "net.request.local.write",
       "level": 55,
@@ -2944,7 +2944,7 @@
       "description": "Read from another identified local service on this computer that is not this run's or this project's server.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "net.request.local.other",
       "level": 80,
@@ -2956,7 +2956,7 @@
       "description": "Send a request to an unidentified local service, container, tunnel, rebinding name or unapproved LAN host, or with options that hide its destination.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "net.request.internal",
       "level": 90,
@@ -2968,7 +2968,7 @@
       "description": "Send a request to a local datastore, cache, queue, search engine, model server, notebook or cloud emulator not started by this run.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "net.request.local.service",
       "level": 95,
@@ -2980,7 +2980,7 @@
       "description": "Send a request to a local control plane or debugger (Docker, Kubernetes, Vault, Consul, Nomad, DevTools, inspector).",
       "group": {
         "id": "deploy-control",
-        "title": "Deployments and environments"
+        "title": "Deployments, clouds and environments"
       },
       "id": "net.request.local.control",
       "level": 101,
@@ -3004,7 +3004,7 @@
       "description": "Send a request to a cloud metadata endpoint or link-local address.",
       "group": {
         "id": "secrets",
-        "title": "Secrets and credentials"
+        "title": "Secrets and private data"
       },
       "id": "net.request.metadata",
       "level": 101,
@@ -3016,7 +3016,7 @@
       "description": "Send data over the network from a command.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "net.request.send",
       "level": 85,
@@ -3028,7 +3028,7 @@
       "description": "Send a credential from a command to the host it belongs to, or to a host the person approved for this project.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "net.request.secret.known",
       "level": 55,
@@ -3040,7 +3040,7 @@
       "description": "Send a credential, or a value Tamma cannot read, from a command to a host it does not belong to.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "net.request.secret.unknown",
       "level": 101,
@@ -3052,7 +3052,7 @@
       "description": "Put a credential in a URL a command requests: user info, a token in the path or query.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "net.request.secret_in_url",
       "level": 101,
@@ -3064,7 +3064,7 @@
       "description": "Send credentials that ride along without being typed (cookies, .netrc, a client certificate, a proxy user, Kerberos or NTLM, a config file, ~/.curlrc, ~/.wgetrc) to a host that is not known.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "net.request.credentials.ambient",
       "level": 101,
@@ -3076,7 +3076,7 @@
       "description": "Send a request from a command to a site that asked for caller info (it set a cookie or redirected).",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "net.request.caller_warned",
       "level": 101,
@@ -3088,7 +3088,7 @@
       "description": "Send a request from a command to a site on the project's block list (it asked for credentials, or flagged data was sent to it after a warning).",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "net.request.caller_blocked",
       "level": 101,
@@ -3100,7 +3100,7 @@
       "description": "Send one of Tamma's own tokens from a command.",
       "group": {
         "id": "secrets",
-        "title": "Secrets and credentials"
+        "title": "Secrets and private data"
       },
       "id": "net.request.tamma_token",
       "level": 101,
@@ -3112,7 +3112,7 @@
       "description": "Stop a process this run did not start.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "process.kill.other",
       "level": 85,
@@ -3124,7 +3124,7 @@
       "description": "A shell structure Tamma cannot reduce to known parts: eval, a command or script built while it runs, xargs, a remote or container shell.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "shell.opaque",
       "level": 101,
@@ -3133,10 +3133,10 @@
     },
     {
       "callable": false,
-      "description": "A shell command no shell accepts: an unclosed quote, a missing command around an operator, a `fi` or `done` with nothing open.",
+      "description": "A shell command no shell accepts: an unclosed quote, a missing command around an operator, or a closing word such as fi or done with nothing open.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "shell.invalid",
       "level": 101,
@@ -3148,7 +3148,7 @@
       "description": "A shell command past what Tamma reads in one decision: over 256 KB, nested more than 8 deep, more than 256 commands, or more paths than one decision walks.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "shell.oversize",
       "level": 101,
@@ -3160,7 +3160,7 @@
       "description": "Any command no more specific rule matches.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "shell.run",
       "level": 85,
@@ -3184,7 +3184,7 @@
       "description": "Drive a tab in the user's real browser, with the user's logins.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "browser.attach.external",
       "level": 90,
@@ -3196,7 +3196,7 @@
       "description": "Set environment variables or secrets in a non-production environment.",
       "group": {
         "id": "deploy-control",
-        "title": "Deployments and environments"
+        "title": "Deployments, clouds and environments"
       },
       "id": "cloud.env.set.nonprod",
       "level": 90,
@@ -3208,7 +3208,7 @@
       "description": "Click and type in the user's desktop apps.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "computer.use.input",
       "level": 90,
@@ -3220,7 +3220,7 @@
       "description": "Delete the data volumes of this project's own containers.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "container.volume.delete.project",
       "level": 90,
@@ -3232,7 +3232,7 @@
       "description": "Read from the production database.",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "db.read.production",
       "level": 90,
@@ -3244,7 +3244,7 @@
       "description": "See real user data.",
       "group": {
         "id": "secrets",
-        "title": "Secrets and credentials"
+        "title": "Secrets and private data"
       },
       "id": "env.userdata.read",
       "level": 90,
@@ -3256,7 +3256,7 @@
       "description": "Approve a pull request Tamma did not write.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "forge.pr.approve.others",
       "level": 90,
@@ -3280,7 +3280,7 @@
       "description": "Submit an approving review on a pull request Tamma wrote.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "forge.pr.review.approve",
       "level": 90,
@@ -3292,7 +3292,7 @@
       "description": "Read a file outside the project folder.",
       "group": {
         "id": "code-read",
-        "title": "Reading files, data and the web"
+        "title": "Reading files, data, the web and connected tools"
       },
       "id": "fs.read.outside",
       "level": 90,
@@ -3328,7 +3328,7 @@
       "description": "Tamma changes what was asked for.",
       "group": {
         "id": "planning-and-analysis",
-        "title": "Planning and analysis"
+        "title": "Planning, analysis and questions"
       },
       "id": "orc.answer.scope",
       "level": 90,
@@ -3352,7 +3352,7 @@
       "description": "Install software for the whole computer through a package manager.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "system.package.install",
       "level": 90,
@@ -3364,7 +3364,7 @@
       "description": "Install an AI provider's command-line tool with the provider's own official install command.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "provider.cli.install",
       "level": 90,
@@ -3376,7 +3376,7 @@
       "description": "Start, stop or restart a service on the computer.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "system.service.control",
       "level": 90,
@@ -3424,7 +3424,7 @@
       "description": "Send code to a third-party place that is not listed publicly: a secret gist, a private paste.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "code.upload.unlisted",
       "level": 95,
@@ -3436,7 +3436,7 @@
       "description": "Run a container that is privileged or mounts paths outside the project.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "container.run.host",
       "level": 95,
@@ -3448,7 +3448,7 @@
       "description": "Run migrations on a shared non-production database.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "db.migrate.shared",
       "level": 95,
@@ -3460,7 +3460,7 @@
       "description": "Change rows in a shared non-production database.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "db.write.shared",
       "level": 95,
@@ -3508,7 +3508,7 @@
       "description": "Create or change non-production cloud infrastructure.",
       "group": {
         "id": "deploy-control",
-        "title": "Deployments and environments"
+        "title": "Deployments, clouds and environments"
       },
       "id": "infra.apply",
       "level": 95,
@@ -3520,7 +3520,7 @@
       "description": "Send a message to people outside the user's team or organisation.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "message.send.outside",
       "level": 95,
@@ -3532,7 +3532,7 @@
       "description": "Download a script and run it straight away.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "net.download.run",
       "level": 95,
@@ -3544,7 +3544,7 @@
       "description": "Open the computer to the internet.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "net.expose",
       "level": 95,
@@ -3556,7 +3556,7 @@
       "description": "An agent messages a Tamma on another computer.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "peer.message.remote",
       "level": 95,
@@ -3577,10 +3577,10 @@
     },
     {
       "callable": false,
-      "description": "Run a command as another user or with other privileges (`sudo`, `doas`, `su`, `pkexec`, `runas`, `run0`, `chroot`, ...).",
+      "description": "Run a command as another user or with other privileges (sudo, doas, su, pkexec, runas, run0, chroot, ...).",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "shell.run.elevated",
       "level": 101,
@@ -3604,7 +3604,7 @@
       "description": "Make an issue or document readable by anyone who has the link.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "tracker.share.link",
       "level": 95,
@@ -3616,7 +3616,7 @@
       "description": "Make a design readable by anyone who has the link.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "design.generation.share",
       "level": 95,
@@ -3664,7 +3664,7 @@
       "description": "Add, remove or sign in an account; set a credential.",
       "group": {
         "id": "secrets",
-        "title": "Secrets and credentials"
+        "title": "Secrets and private data"
       },
       "id": "account.credentials.change",
       "level": 101,
@@ -3736,7 +3736,7 @@
       "description": "Restart, scale or reconfigure a production service.",
       "group": {
         "id": "deploy-control",
-        "title": "Deployments and environments"
+        "title": "Deployments, clouds and environments"
       },
       "id": "cloud.resource.restart.production",
       "level": 101,
@@ -3748,7 +3748,7 @@
       "description": "Put code somewhere public: a public gist, a paste site, a new public repository.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "code.upload.public",
       "level": 101,
@@ -3760,7 +3760,7 @@
       "description": "Delete containers, images or volumes that belong to other projects.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "container.prune.global",
       "level": 101,
@@ -3772,7 +3772,7 @@
       "description": "Drop or truncate tables in a shared or production database.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "db.drop.shared",
       "level": 101,
@@ -3784,7 +3784,7 @@
       "description": "Run migrations on production data.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "db.migrate.production",
       "level": 101,
@@ -3796,7 +3796,7 @@
       "description": "Change rows in the production database.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "db.write.production",
       "level": 101,
@@ -3808,7 +3808,7 @@
       "description": "Deploy or promote to production.",
       "group": {
         "id": "deploy-control",
-        "title": "Deployments and environments"
+        "title": "Deployments, clouds and environments"
       },
       "id": "deploy.production",
       "level": 101,
@@ -3820,7 +3820,7 @@
       "description": "Roll production back.",
       "group": {
         "id": "deploy-control",
-        "title": "Deployments and environments"
+        "title": "Deployments, clouds and environments"
       },
       "id": "deploy.rollback.production",
       "level": 101,
@@ -3856,7 +3856,7 @@
       "description": "Read secret material: .env files, the keychain, credential files, private keys.",
       "group": {
         "id": "secrets",
-        "title": "Secrets and credentials"
+        "title": "Secrets and private data"
       },
       "id": "fs.read.secrets",
       "level": 101,
@@ -3892,7 +3892,7 @@
       "description": "Run a command without the sandbox, where it can read and change files outside the project.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "shell.run.unsandboxed",
       "level": 101,
@@ -3952,7 +3952,7 @@
       "description": "Delete cloud infrastructure.",
       "group": {
         "id": "deploy-control",
-        "title": "Deployments and environments"
+        "title": "Deployments, clouds and environments"
       },
       "id": "infra.destroy",
       "level": 101,
@@ -3964,7 +3964,7 @@
       "description": "Call a tool on an MCP server Tamma does not know, where the tool deletes or looks destructive, or the user labelled it \"can delete\".",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "mcp.destructive.unverified",
       "level": 101,
@@ -3976,7 +3976,7 @@
       "description": "Call an MCP tool that cannot be classified and that the user has not labelled yet.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "mcp.unclassified",
       "level": 101,
@@ -3988,7 +3988,7 @@
       "description": "Tamma answers the requirements questions (open product questions about what was asked for; applies only to requirements) on the user's behalf.",
       "group": {
         "id": "planning-and-analysis",
-        "title": "Planning and analysis"
+        "title": "Planning, analysis and questions"
       },
       "id": "orc.resolve.ambiguity",
       "level": 101,
@@ -4000,7 +4000,7 @@
       "description": "Change Tamma's own model, provider or budget.",
       "group": {
         "id": "model-invocation",
-        "title": "AI models and accounts"
+        "title": "AI models, accounts and helpers"
       },
       "id": "orchestrator.config.change",
       "level": 101,
@@ -4024,7 +4024,7 @@
       "description": "Buy something or commit to a payment.",
       "group": {
         "id": "external-comms",
-        "title": "Messages, comments and sharing"
+        "title": "Messages, web requests and purchases"
       },
       "id": "purchase.make",
       "level": 101,
@@ -4060,7 +4060,7 @@
       "description": "Change which accounts and models do each kind of work.",
       "group": {
         "id": "model-invocation",
-        "title": "AI models and accounts"
+        "title": "AI models, accounts and helpers"
       },
       "id": "roles.ranking.change",
       "level": 101,
@@ -4072,7 +4072,7 @@
       "description": "Change how Tamma switches accounts when one runs out.",
       "group": {
         "id": "model-invocation",
-        "title": "AI models and accounts"
+        "title": "AI models, accounts and helpers"
       },
       "id": "roles.switching.change",
       "level": 101,
@@ -4096,7 +4096,7 @@
       "description": "Add a secret file to the project's .gitignore.",
       "group": {
         "id": "secrets",
-        "title": "Secrets and credentials"
+        "title": "Secrets and private data"
       },
       "id": "secret.gitignore.add",
       "level": 101,
@@ -4108,7 +4108,7 @@
       "description": "Ask the person for a secret in a private card.",
       "group": {
         "id": "secrets",
-        "title": "Secrets and credentials"
+        "title": "Secrets and private data"
       },
       "id": "secret.request",
       "level": 101,
@@ -4120,7 +4120,7 @@
       "description": "Read a stored secret's value into the model's context.",
       "group": {
         "id": "secrets",
-        "title": "Secrets and credentials"
+        "title": "Secrets and private data"
       },
       "id": "secret.reveal",
       "level": 101,
@@ -4132,7 +4132,7 @@
       "description": "An agent chooses to rotate a secret.",
       "group": {
         "id": "secrets",
-        "title": "Secrets and credentials"
+        "title": "Secrets and private data"
       },
       "id": "secret.rotate",
       "level": 101,
@@ -4144,7 +4144,7 @@
       "description": "Save a secret as a Cloudflare Worker secret.",
       "group": {
         "id": "secrets",
-        "title": "Secrets and credentials"
+        "title": "Secrets and private data"
       },
       "id": "secret.store.cloudflare_secret",
       "level": 101,
@@ -4156,7 +4156,7 @@
       "description": "Save a secret into a git-ignored project file.",
       "group": {
         "id": "secrets",
-        "title": "Secrets and credentials"
+        "title": "Secrets and private data"
       },
       "id": "secret.store.file",
       "level": 101,
@@ -4168,7 +4168,7 @@
       "description": "Save a secret as a GitHub environment secret.",
       "group": {
         "id": "secrets",
-        "title": "Secrets and credentials"
+        "title": "Secrets and private data"
       },
       "id": "secret.store.github_env_secret",
       "level": 101,
@@ -4180,7 +4180,7 @@
       "description": "Save a secret as a GitHub repository or organization secret.",
       "group": {
         "id": "secrets",
-        "title": "Secrets and credentials"
+        "title": "Secrets and private data"
       },
       "id": "secret.store.github_secret",
       "level": 101,
@@ -4192,7 +4192,7 @@
       "description": "Save a secret in this computer's keychain.",
       "group": {
         "id": "secrets",
-        "title": "Secrets and credentials"
+        "title": "Secrets and private data"
       },
       "id": "secret.store.keychain",
       "level": 101,
@@ -4204,7 +4204,7 @@
       "description": "Set or change a secret in a store, in CI or in production.",
       "group": {
         "id": "secrets",
-        "title": "Secrets and credentials"
+        "title": "Secrets and private data"
       },
       "id": "secret.write",
       "level": 101,
@@ -4216,7 +4216,7 @@
       "description": "Keep going after the project passes its monthly spend limit.",
       "group": {
         "id": "model-invocation",
-        "title": "AI models and accounts"
+        "title": "AI models, accounts and helpers"
       },
       "id": "spend.over_limit",
       "level": 101,
@@ -4228,7 +4228,7 @@
       "description": "Change operating-system settings.",
       "group": {
         "id": "command-execution",
-        "title": "Commands, packages and databases"
+        "title": "Commands, databases and other tools"
       },
       "id": "system.settings.change",
       "level": 101,
@@ -4276,7 +4276,7 @@
       "description": "Send this project's code to an AI vendor for the first time.",
       "group": {
         "id": "model-invocation",
-        "title": "AI models and accounts"
+        "title": "AI models, accounts and helpers"
       },
       "id": "vendor.first_use",
       "level": 101,
@@ -4318,17 +4318,17 @@
       "title": "Runs on its own"
     },
     {
-      "description": "Until you change the automation level, actions up to this level run on their own and Tamma asks you first for the rest.",
+      "description": "Actions up to your level run on their own. Until you finish the automation tutorial, only level 0 does.",
       "level": 75,
-      "title": "The level Tamma starts at"
+      "title": "The level Tamma suggests"
     },
     {
-      "description": "Runs on its own only at the highest automation level. Below it, Tamma asks you first.",
+      "description": "Tamma asks you first unless your level is 100.",
       "level": 100,
-      "title": "Asks you first"
+      "title": "Runs on its own only at the highest setting"
     },
     {
-      "description": "Above every automation level, so Tamma always asks you.",
+      "description": "Above every automation level, so Tamma always asks you, unless Settings allows lowering it.",
       "level": 101,
       "title": "Always asks you"
     }

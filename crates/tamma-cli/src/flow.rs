@@ -37,6 +37,8 @@ pub fn run(action: &FlowAction) -> Result<Outcome, CliError> {
 }
 
 fn engine() -> Outcome {
+    let catalog = flow_tooling::catalog();
+    let all = catalog["actions"].as_array().map_or(0, Vec::len);
     let body = json!({
         "engineApiVersion": ENGINE_API_VERSION,
         "definitionSchema": {
@@ -44,10 +46,10 @@ fn engine() -> Outcome {
             "file": flow_tooling::SCHEMA_FILE,
             "schema": flow_tooling::definition_schema(),
         },
-        "catalog": flow_tooling::catalog(),
+        "catalog": catalog,
     });
     let human = format!(
-        "engine {ENGINE_API_VERSION}, definition format {}, {} actions",
+        "engine {ENGINE_API_VERSION}, definition format {}, {all} actions, {} of them callable from a flow",
         flow_tooling::DEFINITION_FORMAT,
         tamma_workflows::shared_flows::PRIMITIVES.len()
     );

@@ -1503,9 +1503,27 @@ fn the_catalog_lists_every_matrix_action_once() {
     let expected = matrix.actions.len() - named.len() + steps.len();
     assert_eq!(actions.len(), expected, "an entry is neither");
     for a in actions {
+        // The step's own text, or the matrix's; the group is always the matrix action's.
+        let key = a["matrix_action"].as_str().or(a["id"].as_str()).unwrap();
+        let action = matrix.action_by_id(key).unwrap();
+        assert_eq!(a["group"]["id"], action.traits.group.as_str(), "{key}");
+        assert!(a["group"]["title"].is_string(), "{key}");
         let text = a["description"].as_str().unwrap();
-        assert!(!text.is_empty() && !text.contains("orchestrator"), "{text}");
-        assert!(a["group"]["title"].is_string(), "{}", a["id"]);
+        match tamma_workflows::shared_flows::primitive(a["id"].as_str().unwrap()) {
+            Some(p) => assert_eq!(text, p.description),
+            None => {
+                let about = action.about.replace("The orchestrator", "Tamma");
+                assert_eq!(text, about.replace("the orchestrator", "Tamma"), "{key}");
+            }
+        }
+        for text in [text, a["title"].as_str().unwrap()] {
+            assert!(!text.is_empty() && !text.ends_with('?'), "{key}: {text}");
+            assert!(!text.contains('`'), "{key}: {text}");
+            assert!(
+                !text.to_lowercase().contains("orchestrator"),
+                "{key}: {text}"
+            );
+        }
     }
     // Some of each kind, or the file says nothing.
     assert_eq!(
@@ -1526,9 +1544,12 @@ fn the_catalog_explains_the_levels_a_person_meets() {
         .iter()
         .map(|l| l["level"].as_u64().unwrap())
         .collect();
-    assert_eq!(numbers, [0, 75, 100, 101]);
+    let suggested = u64::from(tamma_workflows::governance::DIAL_DEFAULT);
+    assert_eq!(numbers, [0, suggested, 100, 101]);
     for l in levels {
-        assert!(l["title"].is_string() && l["description"].is_string());
+        for text in [&l["title"], &l["description"]] {
+            assert!(text.as_str().is_some_and(|t| !t.is_empty()), "{l}");
+        }
     }
 }
 
@@ -1540,12 +1561,11 @@ fn an_action_no_step_does_is_refused_by_the_check_and_the_loader() {
     for a in actions.iter().filter(|a| a["callable"] == false) {
         let mut doc = sample("sample.one", "1.0.0");
         doc["stages"][0]["action"] = a["id"].clone();
-        assert!(
-            load(&[("sample.one", &doc.to_string())])
-                .flow("sample.one")
-                .is_none(),
-            "{}",
-            a["id"]
+        let loaded = load(&[("sample.one", &doc.to_string())]);
+        assert!(loaded.flow("sample.one").is_none(), "{}", a["id"]);
+        assert_eq!(
+            loaded.broken("sample.one").unwrap().reason,
+            "a step names an action this engine does not have, at /stages/0/action"
         );
         refused += 1;
     }

@@ -37,13 +37,13 @@ callable, because catalogs from before it listed steps only. Naming any other ac
 | `callable` | Whether a step can name it. `false` means that no flow step does this yet. |
 | `title`, `description` | For someone building a flow. |
 | `group` | `{id, title}`: what kind of action it is. |
-| `level` | The automation level from which it runs on its own. This is the level Tamma ships with; Settings can change it for a few actions. |
+| `level` | The automation level from which it runs on its own. This is the level Tamma ships with; Settings can change it for one action, `orc.resolve.ambiguity`. |
 | `mutating` | Whether it changes something. For an action that is not a step, `false` only when the matrix marks it read-only. |
 | `matrix_action` | Steps only: the matrix action whose level the step runs at. That action has no entry of its own. Two steps can share one. |
 | `inputs`, `outcomes`, `floors`, `roles` | Steps only. Each property of `inputs` has a `description`. |
 
 `levels` explains, as `{level, title, description}`, the levels that mean something to a person:
-0, the one Tamma starts at, 100, and 101, which always asks.
+0, the one Tamma suggests (75), 100, and 101, which always asks.
 
 ## `tamma flow check`
 

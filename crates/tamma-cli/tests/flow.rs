@@ -193,6 +193,10 @@ fn engine_prints_the_version_the_schema_and_the_catalog() {
     let human = tamma(dir.path(), &["flow", "engine"]);
     let text = String::from_utf8(human.stdout).unwrap();
     assert!(text.starts_with(&format!("engine {engine}, ")), "{text}");
+    let actions = body["catalog"]["actions"].as_array().unwrap();
+    let callable = actions.iter().filter(|a| a["callable"] == true).count();
+    let counts = format!("{} actions, {callable} of them callable", actions.len());
+    assert!(text.contains(&counts), "{text}");
 }
 
 /// Definitions that each give one finding, with a sentinel word at the value the check refused.

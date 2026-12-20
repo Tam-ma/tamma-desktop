@@ -113,7 +113,7 @@ fn find_inputs() -> Value {
             "skip_case": {"enum": ["platform", "sensitive", "insensitive"],
                           "description": "Whether capital letters matter in skip: as they do on this computer, always, or never."},
             "descend_into_repos": {"type": "boolean",
-                                   "description": "Whether to look inside a found repository for repositories it holds but does not track."},
+                                   "description": "Whether to look inside a found repository for other repositories in it, submodules included."},
             "max_entries": {"type": "integer", "minimum": 0, "maximum": caps.entries,
                             "description": "The most files and folders to look at before stopping."},
             "deadline_ms": {"type": "integer", "minimum": 0, "maximum": caps.deadline_ms,
@@ -185,18 +185,18 @@ const LEVELS: &[(u8, &str, &str)] = &[
     ),
     (
         DIAL_DEFAULT,
-        "The level Tamma starts at",
-        "Until you change the automation level, actions up to this level run on their own and Tamma asks you first for the rest.",
+        "The level Tamma suggests",
+        "Actions up to your level run on their own. Until you finish the automation tutorial, only level 0 does.",
     ),
     (
         DIAL_MAX,
-        "Asks you first",
-        "Runs on its own only at the highest automation level. Below it, Tamma asks you first.",
+        "Runs on its own only at the highest setting",
+        "Tamma asks you first unless your level is 100.",
     ),
     (
         ALWAYS_HUMAN,
         "Always asks you",
-        "Above every automation level, so Tamma always asks you.",
+        "Above every automation level, so Tamma always asks you, unless Settings allows lowering it.",
     ),
 ];
 
@@ -217,7 +217,8 @@ fn step_entry(p: &Primitive) -> Value {
     json!({
         "id": p.id,
         "callable": true,
-        "title": p.title,
+        // A gate asks the title as a question; here it names the step.
+        "title": p.title.trim_end_matches('?'),
         "description": p.description,
         "group": action.map(group),
         "matrix_action": action.map(|a| &a.id),
