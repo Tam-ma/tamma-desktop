@@ -645,10 +645,6 @@ jobs:
         run: |
           cargo nextest archive --locked --workspace --profile ci --archive-file nextest-archive.tar.zst
           sha=$(sha256sum nextest-archive.tar.zst | cut -d' ' -f1)
-          if [ -z "$sha" ]; then
-            echo "::error::no sha256 for the test archive"
-            exit 1
-          fi
           echo "sha256=$sha" >> "$GITHUB_OUTPUT"
       - name: Upload test archive
         id: upload
@@ -744,17 +740,6 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: nextest-archive-windows
-      # TEMPORARY, removed before merge: shard 1 loses its first copy and shard 2's is cut
-      # short, to show the check and the second download working in both cases.
-      - name: "TEMPORARY: break the first copy on shards 1 and 2"
-        if: matrix.shard <= 2
-        run: |
-          if [ "${{ matrix.shard }}" = 1 ]; then
-            rm nextest-archive.tar.zst
-          else
-            head -c 1000000 nextest-archive.tar.zst > damaged.tar.zst
-            mv damaged.tar.zst nextest-archive.tar.zst
-          fi
       - name: Check test archive
         id: check
         env:
