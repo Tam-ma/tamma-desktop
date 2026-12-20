@@ -14279,25 +14279,36 @@ mod rev580r6 {
             memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
         };
 
+        /// Holds its reply until the test drops the sender (a failed assertion drops it too). The
+        /// limit only turns a call that waits for the reply into a failure instead of a hang.
         #[derive(Debug)]
-        struct SlowChat(std::time::Duration);
-        impl crate::ports::ChatModel for SlowChat {
+        struct HeldChat {
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+            answered: std::sync::atomic::AtomicBool,
+        }
+        impl crate::ports::ChatModel for HeldChat {
             fn reply(
                 &self,
                 _req: &crate::ports::ChatRequest,
             ) -> std::result::Result<crate::ports::ChatReply, crate::ports::PortError> {
-                std::thread::sleep(self.0);
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(60));
+                self.answered
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(crate::ports::ChatReply {
                     text: r#"{"done":true,"passed":true,"summary":"too late"}"#.into(),
                     tool_calls: Vec::new(),
-                    provider_instance_id: Some("slow".into()),
+                    provider_instance_id: Some("held".into()),
                     output_tokens: 1,
                     models: Default::default(),
                 })
             }
         }
 
-        // 1. Slow/hanging chat.reply hits per-turn timeout promptly and marks inconclusive.
+        // 1. A chat.reply that does not come back hits the per-turn timeout and marks inconclusive.
         let tmp = tempfile::tempdir().unwrap();
         let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
         fake.set_console(vec![]);
@@ -14314,7 +14325,12 @@ mod rev580r6 {
             tamma_core::agent_pids::AgentPidRegistry::new(),
         );
         wf_cfg.ports.native = Some(rt.clone());
-        wf_cfg.ports.chat = Arc::new(SlowChat(std::time::Duration::from_millis(300)));
+        let (release, held) = std::sync::mpsc::channel();
+        let held_chat = Arc::new(HeldChat {
+            release: std::sync::Mutex::new(held),
+            answered: std::sync::atomic::AtomicBool::new(false),
+        });
+        wf_cfg.ports.chat = held_chat.clone();
         let wf_svc = Workflows::open(wf_cfg, Arc::new(|_| Ok(()))).unwrap();
         let artifacts = tmp.path().join("artifacts");
         std::fs::create_dir_all(&artifacts).unwrap();
@@ -14362,7 +14378,6 @@ mod rev580r6 {
             interactions_executed: &mut ex,
             shot_index: &mut si,
         };
-        let started = std::time::Instant::now();
         let outcome = wf_svc
             .run_interactive_flow_check_with_budget(
                 &row,
@@ -14375,13 +14390,13 @@ mod rev580r6 {
                 true,
                 "AC-1: Move booking.",
                 &mut state,
-                started + std::time::Duration::from_secs(240),
+                std::time::Instant::now() + std::time::Duration::from_secs(240),
                 std::time::Duration::from_millis(40),
             )
             .unwrap();
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(250),
-            "per-turn timeout must return without waiting for slow chat.reply"
+            !held_chat.answered.load(std::sync::atomic::Ordering::SeqCst),
+            "per-turn timeout must return without waiting for chat.reply, which was still held"
         );
         assert_eq!(f, 1);
         assert!(
@@ -14394,6 +14409,7 @@ mod rev580r6 {
             .summary
             .as_deref()
             .is_some_and(|s| s.contains("timed out")));
+        drop(release);
 
         // 2. Normal turn receives `remaining_seconds` in State JSON.
         let chat = crate::ports::ScriptedChat::new();
@@ -15019,9 +15035,9 @@ mod rev580r6 {
         struct CancelAwareChat {
             cancelled_keys: Mutex<Vec<String>>,
             cancelled: AtomicBool,
-            reply_finished: AtomicBool,
-            forgot_before_finish: AtomicBool,
-            forgot_after_finish: AtomicBool,
+            replying: AtomicBool,
+            forgotten: AtomicBool,
+            forgot_before_reply_ended: AtomicBool,
             done_cv: (Mutex<bool>, std::sync::Condvar),
         }
 
@@ -15030,13 +15046,18 @@ mod rev580r6 {
                 &self,
                 _req: &crate::ports::ChatRequest,
             ) -> std::result::Result<crate::ports::ChatReply, crate::ports::PortError> {
+                self.replying.store(true, Ordering::SeqCst);
+                if self.forgotten.load(Ordering::SeqCst) {
+                    self.forgot_before_reply_ended.store(true, Ordering::SeqCst);
+                }
+                // The limit only ends a reply that is never cancelled, which the test then reports.
                 let start = std::time::Instant::now();
                 while !self.cancelled.load(Ordering::SeqCst)
-                    && start.elapsed() < std::time::Duration::from_secs(2)
+                    && start.elapsed() < std::time::Duration::from_secs(30)
                 {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                self.reply_finished.store(true, Ordering::SeqCst);
+                self.replying.store(false, Ordering::SeqCst);
                 Err(crate::ports::PortError::retryable("cancelled"))
             }
 
@@ -15048,10 +15069,11 @@ mod rev580r6 {
             }
 
             fn forget_turn(&self, _req: &crate::ports::ChatRequest) {
-                if self.reply_finished.load(Ordering::SeqCst) {
-                    self.forgot_after_finish.store(true, Ordering::SeqCst);
-                } else {
-                    self.forgot_before_finish.store(true, Ordering::SeqCst);
+                // On a busy machine the turn can time out before its thread starts. Then there is
+                // no reply to wait for, and forgetting the turn at once is right.
+                self.forgotten.store(true, Ordering::SeqCst);
+                if self.replying.load(Ordering::SeqCst) {
+                    self.forgot_before_reply_ended.store(true, Ordering::SeqCst);
                 }
                 let (lock, cv) = &self.done_cv;
                 *lock.lock().unwrap() = true;
@@ -15062,9 +15084,9 @@ mod rev580r6 {
         let chat = Arc::new(CancelAwareChat {
             cancelled_keys: Mutex::new(Vec::new()),
             cancelled: AtomicBool::new(false),
-            reply_finished: AtomicBool::new(false),
-            forgot_before_finish: AtomicBool::new(false),
-            forgot_after_finish: AtomicBool::new(false),
+            replying: AtomicBool::new(false),
+            forgotten: AtomicBool::new(false),
+            forgot_before_reply_ended: AtomicBool::new(false),
             done_cv: (Mutex::new(false), std::sync::Condvar::new()),
         });
 
@@ -15147,7 +15169,7 @@ mod rev580r6 {
                 true,
                 "AC-1: Move booking.",
                 &mut state,
-                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                std::time::Instant::now() + std::time::Duration::from_secs(240),
                 std::time::Duration::from_millis(30),
             )
             .unwrap();
@@ -15160,7 +15182,7 @@ mod rev580r6 {
         let (lock, cv) = &chat.done_cv;
         let guard = lock.lock().unwrap();
         let _ = cv
-            .wait_timeout_while(guard, std::time::Duration::from_secs(2), |done| !*done)
+            .wait_timeout_while(guard, std::time::Duration::from_secs(60), |done| !*done)
             .unwrap();
 
         let keys = chat.cancelled_keys.lock().unwrap().clone();
@@ -15170,11 +15192,11 @@ mod rev580r6 {
             "timeout must cancel the unique per-call flow turn key: {keys:?}"
         );
         assert!(
-            !chat.forgot_before_finish.load(Ordering::SeqCst),
+            !chat.forgot_before_reply_ended.load(Ordering::SeqCst),
             "forget_turn must never run before reply finishes"
         );
         assert!(
-            chat.forgot_after_finish.load(Ordering::SeqCst),
+            chat.forgotten.load(Ordering::SeqCst),
             "forget_turn must run after the cancelled reply finishes"
         );
     }
