@@ -515,6 +515,12 @@ fn a_repository_caps_the_autonomy_of_work_in_it() {
         .as_u64()
         .unwrap();
     assert!(parent_level > 50, "{parent_level}");
+    // `api`'s own level sits within its bounds (else its config is refused as a whole).
+    ok(
+        &t,
+        "config.set_local",
+        json!({"repo_path": api, "path": "config.autonomy", "value": 50}),
+    );
     governance_file(&api, "max_autonomy = 50\n");
     // Taking its parent's level, the child gets the repository's maximum.
     let d = ok(&t, "thread.delegate", delegate(&parent, &api));
@@ -536,7 +542,16 @@ fn a_repository_floor_above_the_childs_level_is_refused() {
     let fx = Fx::new();
     let t = fx.threads();
     let (_, parent, api) = project_with_api(&fx, &t);
-    governance_file(&api, "min_autonomy = 100\n");
+    let parent_level = thread(&t, &parent)["thread"]["autonomy_level"]
+        .as_u64()
+        .unwrap();
+    assert!(parent_level < 95, "{parent_level}");
+    ok(
+        &t,
+        "config.set_local",
+        json!({"repo_path": api, "path": "config.autonomy", "value": 95}),
+    );
+    governance_file(&api, "min_autonomy = 95\n");
     assert_eq!(
         err_code(&t, "thread.delegate", delegate(&parent, &api)),
         "THREAD.AUTONOMY_FLOOR"

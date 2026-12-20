@@ -232,3 +232,32 @@ fn a_folder_swapped_for_a_link_just_before_the_add_is_refused() {
     );
     fx.outside_untouched();
 }
+
+#[test]
+fn a_git_directory_swapped_for_one_whose_repository_is_outside_is_refused_under_the_lock() {
+    // `.git` stays a folder (so every folder pinned under the lock exists), but it now names the
+    // outside repository as its common directory: only discovering the repository again shows
+    // that Git would write there.
+    let fx = Fx::with_hook(|project, outside| {
+        let (api, common) = (project.join("api"), outside.join(".git"));
+        Some(TestHook(std::sync::Arc::new(move || {
+            let dot_git = api.join(".git");
+            std::fs::remove_dir_all(&dot_git).unwrap();
+            std::fs::create_dir_all(&dot_git).unwrap();
+            std::fs::write(dot_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                dot_git.join("commondir"),
+                format!("{}\n", common.to_string_lossy()),
+            )
+            .unwrap();
+        })))
+    });
+    let api = fx.project.join("api");
+    committed_repo(&api);
+    let refused = fx.create(&api);
+    assert!(
+        matches!(refused, Err(GitError::UnsafePath(_))),
+        "{refused:?}"
+    );
+    fx.outside_untouched();
+}
