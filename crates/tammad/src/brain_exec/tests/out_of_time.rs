@@ -59,8 +59,8 @@ fn a_read_whose_check_ran_out_of_time_is_refused_as_that() {
 
     // The reason is the refusing classification's, never a second one's.
     assert_eq!(
-        refusal_reason(&late, Some(&repo), &call, Some(&classified)),
-        out_of_time_refusal(check),
+        refusal_reason(&late, Some(&repo), &call, &classified),
+        out_of_time_refusal(check, &classified.request),
     );
 }
 
@@ -81,6 +81,88 @@ fn a_held_call_whose_check_ran_out_of_time_is_refused_as_that() {
             classified.reason,
             classified.out_of_time,
         ),
-        out_of_time_refusal(check),
+        out_of_time_refusal(check, &classified.request),
     );
+}
+
+#[test]
+fn trying_again_is_offered_outright_only_when_nothing_is_refused_by_rule() {
+    let (_dir, repo) = node_repo();
+    let late = out_of_time(&step_policy(true, Some(&repo)));
+    let mut classified = late.classify("", "", Some(&repo), &bash("git diff --check"));
+    let check = classified
+        .out_of_time
+        .expect("a check past its deadline did not say it ran out of time");
+    assert!(out_of_time_refusal(check, &classified.request).contains("Try it again"));
+    classified.request.action.primary.refused = true;
+    let refused = out_of_time_refusal(check, &classified.request);
+    assert!(
+        refused.contains("may help") && !refused.contains("Try it again"),
+        "{refused}"
+    );
+}
+
+// The held path (a call outside the step's allowlist), through its real call site.
+
+use super::triage_run::{world, World};
+use tamma_providers::driver::ApprovalHandler;
+use tamma_providers::tool_allowlist::AllowlistGateContext;
+
+/// An implement step's approvals in `repo`, for `workflow`.
+fn step(w: &World, repo: &std::path::Path, workflow: Option<WorkflowRow>) -> BrainStepApprovals {
+    BrainStepApprovals {
+        step: "implement".into(),
+        role: Role::Implementer,
+        in_worktree: true,
+        workflows: Arc::downgrade(&w.wf),
+        workflow,
+        policy: step_policy(true, Some(repo)),
+        scope: Some(repo.to_path_buf()),
+        cancel: CancellationToken::new(),
+        confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+    }
+}
+
+/// A gate whose own classification of `call` ran out of time (its walk deadline already past).
+fn late_gate(
+    step: &BrainStepApprovals,
+    repo: &std::path::Path,
+    call: &ApprovalRequest,
+) -> AllowlistGateContext {
+    let mut gate = AllowlistGateContext::start();
+    let classified = out_of_time(&step.policy).classify("", "", Some(repo), call);
+    assert!(
+        classified.out_of_time.is_some(),
+        "the gate's check did not run out of time"
+    );
+    gate.preclassified = Some(classified);
+    gate
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_call_whose_check_ran_out_of_time_is_refused_as_that_by_the_gate() {
+    use tamma_providers::tool_allowlist::{AllowlistViolation, ToolCategory};
+    let w = world().await;
+    let (_dir, repo) = node_repo();
+    let step = step(&w, &repo, None);
+    let call = bash("git diff --check");
+    let gate_ctx = late_gate(&step, &repo, &call);
+    let classified = gate_ctx.preclassified.clone().unwrap();
+    let check = classified.out_of_time.unwrap();
+    let violation = AllowlistViolation {
+        tool_name: "Bash".into(),
+        category: ToolCategory::Shell,
+        allowed_tools: vec!["Read".into()],
+    };
+    let gate = tamma_providers::driver::ApprovalGate::new();
+
+    let (decision, _) = tokio::task::block_in_place(|| {
+        step.decide_outside_allowlist_with_gate_ctx(&call, &violation, &gate, &gate_ctx)
+    });
+    match decision {
+        ApprovalDecision::Deny { reason } => {
+            assert_eq!(reason, out_of_time_refusal(check, &classified.request));
+        }
+        ApprovalDecision::AllowOnce => panic!("a call whose check ran out of time was allowed"),
+    }
 }
