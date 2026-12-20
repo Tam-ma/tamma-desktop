@@ -747,10 +747,11 @@ impl LoadSource for OsLoad {
                 ProcessRefreshKind::nothing().with_memory().with_cpu(),
             );
             let now = (self.now)();
-            let measured = state
-                .last_scan
-                .replace(now)
-                .is_some_and(|then| now.saturating_sub(then) >= MIN_CPU_WINDOW_MS);
+            // A share over too short a window is noise; over one longer than the flow's, it
+            // says little about now: both are unknown, and the window starts again.
+            let measured = state.last_scan.replace(now).is_some_and(|then| {
+                (MIN_CPU_WINDOW_MS..=processes.cpu_window_ms).contains(&now.saturating_sub(then))
+            });
             let all: Vec<BusyProcess> = state
                 .sys
                 .processes()
