@@ -15,9 +15,10 @@
 //! card a turn makes carries the message's id (`input.queued_message`), so a turn for the same
 //! message never starts or proposes that work a second time while it is open. A turn's other
 //! effects (an answer, a thread launched, a schedule run, a project made) are not keyed to the
-//! message, and Send again can repeat them. A message Tamma answered (`done`) or the person removed keeps its id and
-//! state but not its text or files; one whose turn failed or was refused keeps both. Once the
-//! daemon is stopping nothing more is picked up: what waits is read after the restart.
+//! message, and Send again can repeat them. A message Tamma answered (`done`) or the person
+//! removed keeps its id and state but not its text or files; one whose turn failed or was
+//! refused keeps both. Once the daemon is stopping nothing more is picked up: what waits is read
+//! after the restart.
 //!
 //! A message answers only what was posted before it was written ([`Written`]), however long it
 //! waited and however often it is sent again. An edit is written when its box opened.
@@ -236,8 +237,8 @@ fn list_sql() -> String {
 }
 
 /// The next message of a project's queue (`?1`): one left picked, else the oldest waiting
-/// one unless the queue is paused (`?2`). The work an earlier reply started is looked up for
-/// that one message only.
+/// one unless the queue is paused (`?2`). The work an earlier reply made is looked up by index,
+/// for each message SQLite considers before its `LIMIT`.
 fn next_sql() -> String {
     format!(
         "SELECT queue_id, turn_id, command_id, text, attachments, model, options,

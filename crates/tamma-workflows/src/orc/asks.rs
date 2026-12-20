@@ -328,11 +328,16 @@ pub(crate) fn resume_after_stop(
     let Some(written) = written else {
         return Ok(());
     };
-    let card = wf
-        .escalation
-        .as_ref()
-        .is_some_and(|e| e["user_escalation_bookmark"].is_string());
-    if wf.status == "escalated" && card && !saw_stop(written, wf) {
+    // Exactly the card `done_gates::release` would take as answered: a not-done card of a run
+    // stopped for the person, not one held for the Orchestrator.
+    let card = wf.escalation.as_ref().is_some_and(|e| {
+        e["code"] == crate::done_gates::NOT_DONE && e["user_escalation_bookmark"].is_string()
+    });
+    if wf.status == "escalated"
+        && card
+        && !crate::done_gates::held_for_orchestrator(wf)
+        && !saw_stop(written, wf)
+    {
         return Err(WorkflowError::invalid(WRITTEN_BEFORE));
     }
     Ok(())
@@ -772,4 +777,57 @@ fn release_escalation(tx: &Connection, bookmark: &str, task: &Value, now: &str) 
         now,
     )?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use crate::orc::queue::Written;
+
+    /// #980 fifth review: the floor refuses exactly what `done_gates::release` would consume.
+    #[test]
+    fn a_stale_resume_is_refused_only_for_the_card_release_would_consume() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        let graph =
+            serde_json::to_string(&crate::engine::definition("adl.plan").unwrap().stages).unwrap();
+        let stale = Written {
+            seen_seq: 0,
+            waits: vec![],
+        };
+        let mut n = 0;
+        let mut refused = |escalation: Value| -> bool {
+            n += 1;
+            let id = format!("wf-{n}");
+            conn.execute(
+                "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                    project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                    graph, accepted, outputs, escalation, created_at, updated_at)
+                 VALUES (?1, 'adl.plan', 1, 'T-1', 'proj', 'test', 'escalated', 0, 0, 0, '{}', ?2,
+                    '{}', '{}', ?3, '2026-01-01', '2026-01-01')",
+                params![id, graph, escalation.to_string()],
+            )
+            .unwrap();
+            let wf = crate::engine::load_workflow(&conn, &id).unwrap();
+            assert!(
+                resume_after_stop(&wf, None).is_ok(),
+                "no queued words: {escalation}"
+            );
+            resume_after_stop(&wf, Some(&stale)).is_err()
+        };
+        let not_done = crate::done_gates::NOT_DONE;
+        assert!(refused(
+            json!({"code": not_done, "user_escalation_bookmark": "bm-1"})
+        ));
+        // A person-escalated task card (`tasks`): resume does not answer it, so no floor.
+        assert!(!refused(
+            json!({"user_escalation_bookmark": "bm-2", "task_id": "t-1"})
+        ));
+        // Held for the Orchestrator: release leaves it alone.
+        assert!(!refused(
+            json!({"code": not_done, "user_escalation_bookmark": "bm-3",
+            "decides": crate::done_gates::ORCHESTRATOR})
+        ));
+        assert!(!refused(json!({"code": not_done})));
+    }
 }

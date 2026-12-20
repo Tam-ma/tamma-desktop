@@ -437,8 +437,13 @@ it.each([
   }
 });
 
-it("names no limit it was not given", async () => {
-  mockQueue({}, async () => { throw new TransportError("CHAT.QUEUE.FULL", "daemon words"); });
+it.each([
+  ["no limit", null],
+  ["a limit as text", { limit: "50" }],
+  ["a zero limit", { limit: 0 }],
+  ["a fractional limit", { limit: 1.5 }],
+])("names no limit it was not given as a whole number (%s)", async (_, details) => {
+  mockQueue({}, async () => { throw new TransportError("CHAT.QUEUE.FULL", "daemon words", details); });
   render(Composer);
   await fireEvent.input(screen.getByTestId("composer-input"), { target: { value: "One more" } });
   await fireEvent.click(screen.getByTestId("composer-send"));

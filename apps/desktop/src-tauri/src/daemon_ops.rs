@@ -5273,6 +5273,10 @@ fn client_error(e: ClientError) -> CommandError {
     }
 }
 
+/// The largest limit a chat refusal may name. A safety floor on what reaches the webview, far
+/// above the daemon's real limits (50 waiting messages, 8,000 characters).
+const MAX_REFUSAL_LIMIT: u64 = 10_000_000;
+
 /// The daemon's error `data` keys the webview may see, per surfaced code.
 /// Everything else in `data` stays on this side: it can carry paths,
 /// account names or other text the webview has no use for.
@@ -5286,7 +5290,7 @@ fn error_details(code: &str, e: &ClientError) -> Option<Value> {
         let limit = data
             .get("limit")
             .and_then(Value::as_u64)
-            .filter(|n| (1..=10_000_000).contains(n))?;
+            .filter(|n| (1..=MAX_REFUSAL_LIMIT).contains(n))?;
         return Some(json!({ "limit": limit }));
     }
     if code != "STATUS_ANSWER.INCOMPLETE" {
