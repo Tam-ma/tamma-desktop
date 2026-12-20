@@ -544,12 +544,23 @@ export class DaemonStore {
   async discoverRepositories(projectId: string): Promise<void> {
     const project = this.state.projects.find((p) => p.id === projectId);
     if (!project?.registered || project.scratch) return;
-    this.noteRepoDiscovery(projectId, await this.call({ op: "project_repos_discover", project_id: projectId, trigger: "project-opened" }));
+    await this.searchRepositories(projectId, "project-opened");
   }
 
-  /** Keeps the run a `project_repos_discover` answer names. */
-  noteRepoDiscovery(projectId: string, reply: unknown): void {
-    recordRepoDiscovery(this.state, projectId, obj(reply));
+  /**
+   * Starts the search and keeps what its answer says: the run it names, or why this computer
+   * cannot search. A search that is off answers `null`; any other error is the caller's.
+   */
+  async searchRepositories(projectId: string, trigger: "project-opened" | "person-request"): Promise<Record<string, unknown> | null> {
+    try {
+      const reply = obj(await this.call({ op: "project_repos_discover", project_id: projectId, trigger }));
+      recordRepoDiscovery(this.state, projectId, reply);
+      return reply;
+    } catch (e) {
+      if (toTransportError(e).code !== "WORKFLOW.SHARED_FLOW.DISABLED") throw e;
+      this.state.repoSearchOff = "disabled";
+      return null;
+    }
   }
 
   /** Runs the repository check (`project-opened` is skipped after a recent run). */

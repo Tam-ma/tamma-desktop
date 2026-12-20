@@ -7,7 +7,7 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import { arr, obj, s } from "../../ipc/daemon-ops";
   import { daemon } from "../../stores/daemon.svelte";
-  import { repoDiscoveryPending } from "../../stores/reducer";
+  import { repoDiscoveryPending, type RepoSearchOff } from "../../stores/reducer";
   import { plainText } from "../../text-entry";
 
   let { projectId }: { projectId: string } = $props();
@@ -23,6 +23,13 @@
     missing: "repos.missing",
   };
 
+  // Every reason a search is off has its words.
+  const OFF: Record<RepoSearchOff, "" | "repos.scanOff" | "repos.scanDisabled"> = {
+    "": "",
+    unavailable: "repos.scanOff",
+    disabled: "repos.scanDisabled",
+  };
+
   /** A state this panel does not know is shown as missing: nothing is offered for it. */
   function stateOf(raw: string): RepoState {
     return raw === "active" || raw === "excluded" ? raw : "missing";
@@ -31,8 +38,9 @@
   let loaded = $state(false);
   let busy = $state(false);
   let limited = $state(false);
-  /** The search flow is not on this computer yet: "Scan again" ran nothing, and says so. */
-  let scanOff = $state(false);
+  /** Why this computer cannot search, from opening a project or "Scan again": it is said in
+   *  place of "No repositories found", since nothing was looked for. */
+  const scanOff = $derived(OFF[daemon.state.repoSearchOff]);
   /** A search that is still going or waits on the person: never shown as nothing. It follows
    *  the run's events, so it clears when the run ends, and the list is read again then. */
   const run = $derived(repoDiscoveryPending(daemon.state, projectId));
@@ -85,7 +93,6 @@
     repos = [];
     loaded = false;
     limited = false;
-    scanOff = false;
     unavailable = false;
     error = "";
     void load(id);
@@ -103,11 +110,9 @@
     error = "";
     busy = true;
     try {
-      const out = obj(await daemon.call({ op: "project_repos_discover", project_id: id, trigger: "person-request" }));
-      const find = Object.values(obj(out["outputs"])).map(obj).find((o) => "limited" in o);
+      const out = await daemon.searchRepositories(id, "person-request");
+      const find = Object.values(obj(out?.["outputs"])).map(obj).find((o) => "limited" in o);
       limited = !!find && find["limited"] !== null && find["limited"] !== undefined;
-      scanOff = out["reason"] === "flow_unavailable";
-      daemon.noteRepoDiscovery(id, out);
       await load(id);
     } catch (e) {
       error = message(e);
@@ -146,11 +151,12 @@
   </div>
   {#if error}<p role="alert" class="text-danger">{error}</p>{/if}
   {#if limited}<p class="text-warn" data-testid="project-repos-limited">{i18n.t("repos.limited")}</p>{/if}
-  {#if scanOff}<p class="text-muted" role="status" data-testid="project-repos-scan-off">{i18n.t("repos.scanOff")}</p>{/if}
+  {#if scanOff}<p class="text-muted" role="status" data-testid="project-repos-scan-off">{i18n.t(scanOff)}</p>{/if}
   {#if pending}<p class="text-warn" role="status" data-testid="project-repos-pending">{i18n.t(pending)}</p>{/if}
   {#if unavailable}<p class="text-muted" data-testid="project-repos-unavailable">{i18n.t("repos.unavailable")}</p>
   {:else if !loaded}<p class="text-muted">{i18n.t("repos.loading")}</p>
-  {:else if !repos.length}<p class="text-muted">{i18n.t("repos.none")}</p>
+  {:else if !repos.length}
+    {#if !scanOff}<p class="text-muted">{i18n.t("repos.none")}</p>{/if}
   {:else}
     <ul class="flex flex-col gap-1">
       {#each repos as repo (repo.name)}

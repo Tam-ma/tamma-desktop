@@ -118,6 +118,8 @@ export interface DaemonState {
   commitPush: Record<string, CommitPushState>;
   /** The latest repository search a start answered for, per project (`project_repos_discover`). */
   repoDiscovery: Record<string, RepoDiscoveryState>;
+  /** Why this computer cannot search for repositories, from the last search's answer. */
+  repoSearchOff: RepoSearchOff;
   /**
    * Bumped per project on each `PROJECT.JEV_REASONING.CHANGED`, so an open Settings page reads
    * the switch again (it never trusts the event's value: the daemon's answer is the truth).
@@ -193,6 +195,7 @@ export function initialDaemonState(): DaemonState {
     repoHygiene: {},
     commitPush: {},
     repoDiscovery: {},
+    repoSearchOff: "",
     jevReasoningRevision: {},
     quota: { provider: "—", account: "—", sessionPct: null, weeklyPct: null, level: "unknown" },
     autonomy: 75,
@@ -320,10 +323,17 @@ export function recordRepoHygiene(state: DaemonState, projectId: string, raw: Re
 export type RepoDiscoveryState = { workflowId: string; status: string };
 
 /**
- * Records the run a `project_repos_discover` answer names (started, joined or recent). An
- * answer that names no run (nothing started) leaves the last one.
+ * Why a search cannot run: its flow is not on this computer ("unavailable"), or its definition
+ * did not load ("disabled"). About the computer, so it holds for every project.
+ */
+export type RepoSearchOff = "" | "unavailable" | "disabled";
+
+/**
+ * Records the run a `project_repos_discover` answer names (started, joined or recent), and
+ * whether this computer can search at all. An answer that names no run leaves the last one.
  */
 export function recordRepoDiscovery(state: DaemonState, projectId: string, raw: Record<string, unknown>): void {
+  state.repoSearchOff = raw["reason"] === "flow_unavailable" ? "unavailable" : "";
   const workflowId = raw["workflow_id"];
   const status = raw["status"];
   if (typeof workflowId !== "string" || typeof status !== "string") return;

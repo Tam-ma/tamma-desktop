@@ -3232,11 +3232,12 @@ impl Workflows {
                     "waiting_on": waiting_on(w, tasks, coding.as_ref()), "coding": coding,
                 }));
             }
-            // The shared flows the caller provided are listed too; a plain start refuses them.
+            // The shared flows the host provided are listed too, each once, at the version a
+            // start runs; a plain start refuses them.
             let shared = self.shared_flows();
             let definitions: Vec<Value> = catalog()
                 .into_iter()
-                .chain(shared.flows.iter().map(crate::shared_flows::SharedFlow::definition))
+                .chain(shared.all_startable().into_iter().map(crate::shared_flows::SharedFlow::definition))
                 .map(|d| json!({"id": d.id, "version": d.version, "title": d.title, "description": d.description, "stages": d.stages.iter().map(StageDef::id).collect::<Vec<_>>()}))
                 .collect();
             Ok(json!({"workflows": rows, "definitions": definitions}))
