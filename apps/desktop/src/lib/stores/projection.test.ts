@@ -710,14 +710,15 @@ describe("live projection", () => {
   it("says in the person's language that no flows were downloaded yet", () => {
     const missing = (messageId: string) => ev("ORC.MESSAGE.APPENDED", { projectId: "shop", author: "orc", kind: "flows.missing", messageId, text: "From the daemon." });
     const s = live();
-    const locale = i18n.locale;
     try {
       i18n.setLocale("en");
       applyStoredEvents(s, [missing("m1")], false, []);
+      i18n.setExperimental(["arabic"]);
       i18n.setLocale("ar");
       applyStoredEvents(s, [missing("m2")], false, []);
     } finally {
-      i18n.setLocale(locale);
+      i18n.setLocale("en");
+      i18n.setExperimental([]);
     }
     const texts = (s.threads["shop"] ?? []).flatMap((row) => (row.kind === "message" ? [row.text] : []));
     expect(texts.slice(-2)).toEqual([en["flows.missing"], ar["flows.missing"]]);

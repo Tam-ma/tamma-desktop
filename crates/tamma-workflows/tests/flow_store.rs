@@ -42,6 +42,9 @@ fn flow(id: &str, version: &str) -> Value {
     })
 }
 
+/// A change to a JSON document.
+type Edit<'a> = &'a dyn Fn(&mut Value);
+
 /// A store to publish into: versions, and the index that lists them.
 struct Publisher {
     keys: Vec<(String, SigningKey)>,
@@ -521,7 +524,7 @@ fn nothing_newer_than_active_runs_and_a_flow_with_no_version_left_is_off() {
 
 #[test]
 fn an_unusable_entry_is_only_that_flow() {
-    let edits: [(&str, &dyn Fn(&mut Value)); 9] = [
+    let edits: [(&str, Edit<'_>); 9] = [
         ("a path outside", &|e| {
             e["versions"]["1.0.0"]["path"] = json!("../../x.json")
         }),

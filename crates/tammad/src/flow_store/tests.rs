@@ -180,13 +180,8 @@ async fn a_check_sends_only_what_it_must_and_an_unchanged_index_costs_one_reques
         server.put(path, 200, None, bytes);
     }
     let wf = workflows(dir.path());
-    let open = || {
-        Flows::open(
-            &p.config(&server.address),
-            dir.path().join("flows"),
-            wf.clone(),
-        )
-    };
+    let config = p.config(&server.address);
+    let open = || Flows::open(&config, dir.path().join("flows"), wf.clone());
     let flows = open().await.unwrap();
     assert!(
         lock(&server.requests).is_empty(),
@@ -236,7 +231,8 @@ async fn a_failed_check_keeps_the_saved_flows_and_none_means_none() {
     let (server, p) = (Server::start(), Publisher::new());
     let wf = workflows(dir.path());
     let root = dir.path().join("flows");
-    let flows = Flows::open(&p.config(&server.address), root, wf.clone());
+    let config = p.config(&server.address);
+    let flows = Flows::open(&config, root, wf.clone());
     let flows = flows.await.unwrap();
     let too_big = vec![b' '; MAX_INDEX_BYTES + 1];
     let refuse = [
@@ -277,7 +273,8 @@ async fn a_version_that_does_not_come_holds_its_flow_back_until_it_does() {
     server.put(&path, 200, None, &files[&path]);
     let wf = workflows(dir.path());
     let root = dir.path().join("flows");
-    let flows = Flows::open(&p.config(&server.address), root, wf.clone());
+    let config = p.config(&server.address);
+    let flows = Flows::open(&config, root, wf.clone());
     let flows = flows.await.unwrap();
     assert!(flows.check().await);
     let (index, files) = p.publish(2, &["1.0.0", "1.1.0"]);
