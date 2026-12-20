@@ -20825,7 +20825,7 @@ mod probes_r6 {
         let g = git_repo(&repo);
         g(&["init", "-b", "main"]);
         let git = tamma_git::Git::system().unwrap();
-        let mut commit_pkg = |pkg: Option<&str>| {
+        let commit_pkg = |pkg: Option<&str>| {
             std::fs::write(repo.join("index.html"), format!("<p>{pkg:?}</p>")).unwrap();
             match pkg {
                 Some(body) => std::fs::write(repo.join("package.json"), body).unwrap(),
