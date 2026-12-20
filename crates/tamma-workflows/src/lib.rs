@@ -41,6 +41,7 @@ pub mod evidence;
 pub(crate) mod exact_proof;
 pub(crate) mod expected_literal;
 pub mod fast_path;
+pub mod flow_store;
 pub mod flow_tooling;
 pub mod git_commit_push;
 pub mod governance;

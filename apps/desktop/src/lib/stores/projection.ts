@@ -1641,6 +1641,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (text === null && !hasAttachments) return;
       // A provider notice from the Orchestrator reads in the person's language.
       const health = orc ? providerHealthText(p["providerHealth"]) : null;
+      // So does the message that no flows were downloaded yet.
+      const flowsMissing = orc && p["kind"] === "flows.missing" ? i18n.t("flows.missing") : null;
       const asks = orc && p["asks"] === true;
       const askOptions = asks ? parseAskOptions(p["options"]) : [];
       const askQuestions = asks ? parseAskQuestions(p["questions"]) : [];
@@ -1672,7 +1674,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         role: orc ? "orc" : "user",
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),
         ...(orc && p["kind"] === "run.fixing" && !health ? { repairNotice: true } : {}),
-        text: health ?? text ?? "",
+        text: health ?? flowsMissing ?? text ?? "",
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
         at: timestamp,
         streaming: false,

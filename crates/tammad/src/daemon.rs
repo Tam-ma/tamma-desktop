@@ -85,6 +85,9 @@ pub struct DaemonConfig {
     /// Hosted Lawh app origin (`TAMMA_LAWH_URL`, https; loopback http for tests). `None`: no
     /// hosted mirror, signed-in people use this computer's Lawh only.
     pub lawh_hosted_origin: Option<String>,
+    /// Where the published flow definitions come from ([`crate::flow_store`]). `None` in test
+    /// binaries, so no test asks the live store: no flows unless the test provides them.
+    pub flow_store: Option<crate::flow_store::FlowStoreConfig>,
     /// Tamma Saqr settings (default `TAMMA_HOME/saqr`). Authorized remote commands commit
     /// to the event store under the device's remote principal.
     pub saqr: tamma_saqr::SaqrConfig,
@@ -346,6 +349,11 @@ impl DaemonConfig {
             },
             lawh_sign_in_required: !test_harness,
             lawh_hosted_origin: crate::ipc::lawh_hosted::configured_origin(),
+            flow_store: (!test_harness).then(|| {
+                crate::flow_store::FlowStoreConfig::from_env(
+                    std::env::var(crate::flow_store::ADDRESS_ENV).ok(),
+                )
+            }),
             saqr: tamma_saqr::SaqrConfig::new(state_root.path().join("saqr")),
             native: tamma_computer_use::RuntimeConfig::new(state_root.path().join("native")),
             native_consent_executable: None,
@@ -993,6 +1001,14 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     if let Some(host) = &state.saqr {
         let _ = host.state.set(Arc::downgrade(&state));
     }
+    // The saved flows are in place before the workflows recover: a recovery may start one.
+    let flows = match (&config.flow_store, &state.workflows) {
+        (Some(store), Some(wf)) => {
+            let saved = config.state_root.path().join("flows");
+            crate::flow_store::Flows::open(store, saved, wf.clone()).await
+        }
+        _ => None,
+    };
     let workflow_background = state
         .workflows
         .clone()
@@ -1011,6 +1027,9 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     // out or without a configured hosted origin).
     if let (Some(hosted), Some(_)) = (&state.lawh_hosted, config.schedule_tick) {
         hosted.start(shutdown.clone());
+    }
+    if let (Some(flows), Some(_)) = (flows, config.schedule_tick) {
+        flows.start(shutdown.clone());
     }
     start_watchdog(
         state.clone(),

@@ -341,7 +341,7 @@ pub fn needed_bump(old: &SharedFlow, new: &SharedFlow) -> Bump {
     Bump::Patch
 }
 
-fn hex_sha256(bytes: &[u8]) -> String {
+pub(crate) fn hex_sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
@@ -502,7 +502,7 @@ fn read_dir_sorted(dir: &Path) -> Result<Vec<std::fs::DirEntry>, CheckError> {
 }
 
 /// Whether `id` is a flow id, by the format schema's own rule.
-fn is_flow_id(id: &str) -> bool {
+pub(crate) fn is_flow_id(id: &str) -> bool {
     static V: OnceLock<jsonschema::Validator> = OnceLock::new();
     V.get_or_init(|| {
         jsonschema::validator_for(&schema_validator().0["properties"]["id"])

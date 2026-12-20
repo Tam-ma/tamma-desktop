@@ -536,6 +536,7 @@ export const en = {
   "providerHealth.reason.restrictions_unenforced": "can't enforce limits",
   "providerHealth.openUsage": "Usage & limits",
   "providerHealth.openSettings": "Provider settings",
+  "flows.missing": "I couldn't download Tamma's flows yet, so anything that needs one can't start. Check your internet connection; I'll keep trying.",
   "providerHealth.chat.outUntil": "{account} is out until {time}",
   "providerHealth.chat.out": "{account} is out of usage",
   "providerHealth.chat.sign_in": "{account} needs sign-in",

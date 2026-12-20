@@ -5603,6 +5603,7 @@ name = "tamma-workflows"
 version = "0.1.66"
 dependencies = [
  "base64 0.22.1",
+ "ed25519-dalek",
  "hex",
  "jsonschema",
  "nix 0.28.0",
