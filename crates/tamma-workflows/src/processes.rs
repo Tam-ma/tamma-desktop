@@ -501,6 +501,7 @@ impl Drop for RecordedProcess {
                 ev(
                     CLOSED_EVENT,
                     json!({
+                        "project_id": self.project_id,
                         "projectId": self.project_id,
                         "workflowId": self.workflow_id,
                         "recordId": self.id,
@@ -871,6 +872,7 @@ impl Workflows {
                 ev(
                     NOT_RECORDED_EVENT,
                     json!({
+                        "project_id": owner.project_id,
                         "projectId": owner.project_id,
                         "workflowId": owner.workflow_id,
                         "threadId": owner.thread_id,
@@ -907,6 +909,7 @@ impl Workflows {
             ev(
                 RECORDED_EVENT,
                 json!({
+                    "project_id": owner.project_id,
                     "projectId": owner.project_id,
                     "workflowId": owner.workflow_id,
                     "threadId": owner.thread_id,
@@ -1078,6 +1081,7 @@ impl Workflows {
         }
         let payload = |row: &RecordedRow| {
             json!({
+                "project_id": wf.project_id,
                 "projectId": wf.project_id,
                 "workflowId": wf.workflow_id,
                 "stepId": stage_id,
@@ -1210,6 +1214,7 @@ impl Workflows {
             ev(
                 REPORT_EVENT,
                 json!({
+                    "project_id": wf.project_id,
                     "projectId": wf.project_id,
                     "workflowId": wf.workflow_id,
                     "stepId": stage_id,
