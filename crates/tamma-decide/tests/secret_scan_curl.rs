@@ -6,9 +6,12 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/foreign_env.rs"]
+mod foreign_env;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use tamma_decide::matrix::host_disk::{hermetic_env, HermeticEnv};
 use tamma_decide::matrix::{
     classify_call_with_map, shipped_matrix, Classification, CommandMap, MatchContext,
     ShippedLevels, ToolCall,
@@ -21,6 +24,8 @@ use tamma_decide::netscan::{
 };
 
 struct Run {
+    /// The test's own environment: none of this process's variables (`foreign_env`).
+    _env: HermeticEnv,
     _tmp: tempfile::TempDir,
     wt: PathBuf,
     home: PathBuf,
@@ -28,6 +33,7 @@ struct Run {
 
 impl Run {
     fn new() -> Self {
+        let env = hermetic_env(&[]);
         let tmp = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(tmp.path()).unwrap();
         let wt = base.join("run/worktree");
@@ -36,6 +42,7 @@ impl Run {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(wt.join("body.json"), "{}").unwrap();
         Self {
+            _env: env,
             _tmp: tmp,
             wt,
             home,
@@ -1140,4 +1147,11 @@ fn known_and_approved_hosts_need_https_for_secret_sends() {
             }
         }
     }
+}
+
+/// Every other test here reads the same with every single-letter name set in this process's
+/// environment, as a CI job's `env:` may set `T`.
+#[test]
+fn the_tests_read_the_same_with_short_names_set() {
+    foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");
 }
