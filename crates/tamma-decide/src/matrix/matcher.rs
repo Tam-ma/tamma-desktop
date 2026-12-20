@@ -87,7 +87,8 @@ struct GitConfigRemotes {
     push_instead_of: Vec<(String, String)>,
     /// L3/L4: Set when a config file could not be read/parsed cleanly, contained `[include]`/
     /// `[includeIf]`, exceeded `MAX_GIT_CONFIG_BYTES` (1 MiB) or `MAX_GIT_CONFIG_ENTRIES` (10k),
-    /// or hit the 150ms walk deadline -> fail closed to 85.
+    /// or hit the 150ms walk deadline -> fail closed: scored as a remote outside the project
+    /// (101).
     failed_closed: bool,
 }
 
@@ -18081,17 +18082,11 @@ fn evaluate_configured_remote_url_risk(
 ) -> RemoteUrlRisk {
     let cfg = load_repo_git_config_remotes(repo, ctx);
     let global_rules = load_global_git_url_rules(cmd_env, ctx);
-    // Both loaders above set the shared walk deadline (or hit a cache filled after setting it in
-    // this same per-call state), so it is only read here.
-    let walk_deadline = ctx
-        .eval_state
-        .lock()
-        .ok()
-        .and_then(|s| s.walk_deadline)
-        .unwrap_or_else(|| ctx.walk_deadline_from_now());
-
+    // Both loaders above stop at the shared walk deadline and fail closed. A config Tamma could
+    // not read may name a remote outside the project, so it scores as one (as offline does):
+    // never lower than reading it in time would have.
     let mut worst = if cfg.failed_closed || global_rules.failed_closed {
-        RemoteUrlRisk::InsideProjectOrLocal
+        RemoteUrlRisk::OutsideProject
     } else {
         RemoteUrlRisk::SafeNetwork
     };
@@ -18133,10 +18128,9 @@ fn evaluate_configured_remote_url_risk(
             }
         }
     } else {
-        for (idx, (urls, pushurls)) in cfg.remotes.values().enumerate() {
-            if (idx & 255) == 0 && std::time::Instant::now() >= walk_deadline {
-                return worse_remote_url_risk(worst, RemoteUrlRisk::InsideProjectOrLocal);
-            }
+        // The loaders cap the remotes at `MAX_GIT_CONFIG_ENTRIES`, and the walk stops at the first
+        // one outside the project.
+        for (urls, pushurls) in cfg.remotes.values() {
             for u in urls {
                 worst = worse_remote_url_risk(worst, check_url(u));
             }

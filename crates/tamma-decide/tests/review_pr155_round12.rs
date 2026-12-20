@@ -369,8 +369,9 @@ fn h21_worktree_index_stash_diff_checks_and_path_disambiguation() {
     );
 }
 
-#[test]
-fn l1_configured_remote_urls_and_l2_recurse_submodules() {
+/// Builds the L1 repo: `run` inside `proj`, with the remotes the L1 cases name.
+#[allow(clippy::unwrap_used)]
+fn l1_fixture() -> (Tmp, PathBuf, PathBuf, PathBuf) {
     let tmp = Tmp::new("l1-l2");
     let home = tmp.p().join("home");
     let proj = tmp.p().join("proj");
@@ -435,10 +436,19 @@ fn l1_configured_remote_urls_and_l2_recurse_submodules() {
     );
     std::fs::write(&cfg_path, cfg_text).unwrap();
 
+    (tmp, home, proj, run)
+}
+
+#[test]
+fn l1_configured_remote_urls_and_l2_recurse_submodules() {
+    let (_tmp, home, proj, run) = l1_fixture();
+    // This test checks what the remote walk finds, not how fast it is: a slow runner must not
+    // run out of the 150 ms walk deadline (Windows CI run 50568038613).
     let c = MatchContext::for_run(&run)
         .with_project_root(&proj)
         .with_home_dir(&home)
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
 
     // L1: configured outside local / file:// / insteadOf remotes -> 101 for push/fetch/pull/ls-remote
     // and for `git fetch --all`.
@@ -523,6 +533,31 @@ fn l1_configured_remote_urls_and_l2_recurse_submodules() {
                 "git.push.shell",
                 101,
             ),
+        ],
+    );
+}
+
+/// A classification whose shared walk deadline has passed must not score a configured remote
+/// that leads outside the project lower than one it had time to read. Windows CI run
+/// 50568038613 scored `git fetch --all` at 85 when the deadline passed before the
+/// configured-remote walk of `--all` began.
+#[test]
+fn l1_outside_remote_stays_101_when_the_walk_deadline_has_passed() {
+    let (_tmp, home, proj, run) = l1_fixture();
+    let c = MatchContext::for_run(&run)
+        .with_project_root(&proj)
+        .with_home_dir(&home)
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::ZERO);
+    floor_with(
+        &c,
+        "L1 outside remotes with no walk time left -> 101",
+        101,
+        &[
+            "git fetch --all",
+            "git fetch",
+            "git fetch loc",
+            "git pull loc main",
         ],
     );
 }

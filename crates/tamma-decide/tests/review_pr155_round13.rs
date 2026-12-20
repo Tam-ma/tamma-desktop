@@ -9,9 +9,10 @@
 //!   `--`, disambiguate as a work-tree path only if it exists and is not 4-40 hex, HEAD-like,
 //!   or a loose/packed ref.
 //! - L3: Global `~/.gitconfig` and `~/.config/git/config` `insteadOf`/`pushInsteadOf` applied to
-//!   configured remotes; unreadable or `[include]` configs fail closed to 85.
+//!   configured remotes; unreadable or `[include]` configs fail closed to 101, as a remote
+//!   outside the project would.
 //! - L4: `.git/config` cached per classification and capped at 1 MiB / 10k entries -> fail closed
-//!   to 85 quickly.
+//!   to 101 quickly.
 //! - Over-raises: `git diff --stat origin/main...HEAD` and `git log --follow src/main.rs` -> 1.
 #![allow(clippy::disallowed_types)]
 
@@ -402,7 +403,8 @@ fn l3_global_and_xdg_gitconfig_insteadof_and_fail_closed() {
         ],
     );
 
-    // If `~/.gitconfig` uses `[include]` (cannot be verified without chasing includes) -> 85!
+    // If `~/.gitconfig` uses `[include]` (cannot be verified without chasing includes), any
+    // remote may be rewritten to a path outside the project -> 101.
     std::fs::write(
         home.join(".gitconfig"),
         "[include]\n\tpath = ~/.gitconfig.local\n",
@@ -410,8 +412,8 @@ fn l3_global_and_xdg_gitconfig_insteadof_and_fail_closed() {
     .unwrap();
     floor_with(
         &c,
-        "L3 [include] in ~/.gitconfig fails closed to 85",
-        85,
+        "L3 [include] in ~/.gitconfig fails closed to 101",
+        101,
         &[
             "git fetch origin",
             "git pull origin main",
@@ -444,7 +446,7 @@ fn l4_oversized_git_config_fails_closed_fast() {
     assert!(cfg.len() > 1024 * 1024);
     std::fs::write(&cfg_path, cfg).unwrap();
 
-    // The walks get all the time they want, so the 85 below comes from the size cap and never
+    // The walks get all the time they want, so the 101 below comes from the size cap and never
     // from a walk deadline passing on a slow runner.
     let c = MatchContext::for_run(&run)
         .with_project_root(&run)
@@ -455,8 +457,8 @@ fn l4_oversized_git_config_fails_closed_fast() {
     let ((), reads) = measure_reads(|| {
         floor_with(
             &c,
-            "L4 >1 MiB .git/config fails closed to 85",
-            85,
+            "L4 >1 MiB .git/config fails closed to 101",
+            101,
             &[
                 "git fetch --all",
                 "git fetch origin",
