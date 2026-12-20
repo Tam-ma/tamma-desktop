@@ -23,9 +23,11 @@ const MAX_LISTING_BYTES: usize = 16 * 1024;
 
 /// The `GIT_…` environment variables git reads only to ask for a password, name an author,
 /// open an editor or a pager, or take a lock: none changes what `git ls-files` prints. Any
-/// other one set in this process (which the agent's shell inherits) may name another
-/// repository, index, work tree or config (`GIT_DIR`, `GIT_CONFIG_GLOBAL`,
-/// `GIT_CONFIG_KEY_0`, …), so the listing isn't known.
+/// other one the agent's shell may inherit may name another repository, index, work tree,
+/// config or set of git programs (`GIT_DIR`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_KEY_0`,
+/// `GIT_EXEC_PATH`, …), so the listing isn't known. The one list for both readers of it: the
+/// tracked listing and the shell commit/push guard ([`git_env_set`]). The launcher sets
+/// `GIT_PAGER` itself and passes no other `GIT_…` name through.
 const GIT_ENV_HARMLESS: &[&str] = &[
     "GIT_EDITOR",
     "GIT_SEQUENCE_EDITOR",

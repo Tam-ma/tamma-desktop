@@ -54,7 +54,12 @@ rules and git hooks. The #932 thread-local is gone from the classifier's fixture
 - The shell commit/push guard (`shell_git_guard`) takes the turn's recorded environment, and a
   `GIT_…` variable in it that may name another repository, index or config (anything but the
   author, editor, pager, askpass and lock names) fails the commit or push closed. Before, the
-  guard never looked at an inherited `GIT_DIR`.
+  guard never looked at an inherited `GIT_DIR`. The default turn environment doesn't block an
+  ordinary commit or push: the launcher passes no `GIT_…` name through (`GIT_EXEC_PATH`,
+  `GIT_SSH_COMMAND` and `GIT_ASKPASS` in `launch_env.rs` are names an account may not set, not
+  a pass-through) and sets only `GIT_PAGER`; a desktop started the default way has none. Only a
+  `GIT_…` name in tammad's own environment (started from a shell that exports one) reaches the
+  union and blocks. The guard and the tracked listing share `tracked::GIT_ENV_HARMLESS`.
 - Other code that has no turn reads tammad's environment explicitly, as before (TAM-127 lists
   it).
 - `env_read_sites` also finds a read imported by name (`use std::env::{var_os}`,
@@ -111,6 +116,9 @@ Shepherd rulings on the re-review at `e1b77291a`:
 - The first `unset` rule removed the name for every later part once the line ran in one shell,
   so `false && unset X; git …` lost `X` although the `unset` never ran. Running in one shell is
   not enough: each separator between the `unset` and the command must guarantee it ran.
+
+- Read a list's role before reasoning from it: `FORBIDDEN_EXACT` in `launch_env.rs` names
+  what an account override may not set, which looked like a pass-through list in review.
 
 ## Keep doing
 - Classify with the command map in a rule's test, and check the two sides differ before
