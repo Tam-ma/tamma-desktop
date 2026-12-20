@@ -8,6 +8,8 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/foreign_env.rs"]
+mod foreign_env;
 use std::path::{Path, PathBuf};
 use tamma_decide::governance::is_governance_command;
 use tamma_decide::matrix::{Classification, LocalServiceClass, MatchContext, RunListenerTarget};
@@ -1018,4 +1020,11 @@ fn layer_1_escapes_still_ask() {
     ] {
         asks(&l, &ctx, line);
     }
+}
+
+/// Every other test here reads the same with every single-letter name set in this process's
+/// environment, as a CI job's `env:` may set `T`.
+#[test]
+fn the_tests_read_the_same_with_short_names_set() {
+    foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");
 }
