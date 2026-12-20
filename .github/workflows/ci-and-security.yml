@@ -16,8 +16,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # The one cargo-nextest version: the Windows build job archives with it and the shards run
-  # the archive with it.
+  # The one cargo-nextest version: the Linux shards run with it, the Windows build job
+  # archives with it and the Windows shards run the archive with it.
   NEXTEST_VERSION: 0.9.154
 
 jobs:
@@ -319,7 +319,7 @@ jobs:
           done
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest@0.9.154
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
       # One process per test, several test binaries at once (see .config/nextest.toml).
       # `cargo test` runs the binaries one after another.
       - name: Test

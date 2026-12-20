@@ -16,7 +16,8 @@ step from 2.5 to 6-8 min. Successful PR runs on 2026-12-20 had a median of 38.8 
 #979 runs format, Clippy and doc tests, the nextest shards, and the sandbox escape tests side by
 side. The required check keeps its name, on a job that fails unless all of them succeeded.
 
-First run (head 118e17035, no cache, two shards, 30 min limits):
+First run (head 118e17035, no cache, two shards, 30 min limits; now three shards, because of
+shard 2):
 
 | Job | Wall time | Share of limit | Tests |
 |---|---|---|---|
