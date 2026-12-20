@@ -584,6 +584,18 @@ fn a_built_in_workflows_id_is_a_finding_and_the_loader_refuses_it_too() {
 }
 
 #[test]
+fn an_unknown_triggers_outcomes_are_not_looked_at_so_its_name_is_never_shown() {
+    let mut bad = sample("sample.one", "1.0.0");
+    bad["triggers"] = json!({"project-opend":
+        {"skip_if_completed_within_secs": 600, "outcomes": ["no-such-outcome"]}});
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "sample.one", "1.0.0", &bad);
+    let report = run(&[dir.path()], &[]);
+    let f = only(&report);
+    assert_eq!((f.code, f.at.as_deref()), ("trigger", Some("/triggers")));
+}
+
+#[test]
 fn a_well_formed_trigger_nothing_fires_is_refused_by_both() {
     let known = "one of project-added, project-opened, person-request";
     for name in ["project-opend", "chat-request"] {
