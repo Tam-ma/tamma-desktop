@@ -374,3 +374,75 @@ fn a_child_in_another_repository_never_goes_without_a_checkout() {
     let home = ok(&t, "thread.delegate", scout(&fx.repo));
     assert_eq!(home["thread"]["workspace_mode"], "scratch", "{home}");
 }
+
+/// The thread id of `api`'s child (an implementer working in `api`).
+fn child_in_api(t: &tamma_threads::Threads, parent: &str, api: &Path, one_shot: bool) -> String {
+    let mut d = delegate(parent, api);
+    d["one_shot"] = json!(one_shot);
+    let d = ok(t, "thread.delegate", d);
+    assert_eq!(d["thread"]["workspace_state"], "ready", "{d}");
+    d["thread"]["thread_id"].as_str().unwrap().to_owned()
+}
+
+fn deny_in(t: &tamma_threads::Threads, repo: &Path, key: &str) {
+    ok(
+        t,
+        "config.set_local",
+        json!({"repo_path": repo, "path": "governance.denied_actions", "value": [key]}),
+    );
+}
+
+#[test]
+fn a_grandchild_works_under_the_rules_of_its_parents_repository() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    let child = child_in_api(&t, &parent, &api, true);
+    deny_in(&t, &api, "agent-action:delegate.reviewer");
+    let grandchild = json!({"parent_thread_id": child, "role": "reviewer", "task": "Check it"});
+    assert_eq!(
+        err_code(&t, "thread.delegate", grandchild),
+        "GOVERNANCE.DENIED"
+    );
+    let panel =
+        json!({"parent_thread_id": child, "role": "reviewer", "subject": "Check it", "members": 2});
+    assert_eq!(err_code(&t, "thread.panel", panel), "GOVERNANCE.DENIED");
+    // A reviewer under the project folder's own thread is not under `api`'s rules.
+    let mut home = delegate(&parent, &fx.repo);
+    home["role"] = json!("reviewer");
+    ok(&t, "thread.delegate", home);
+}
+
+#[test]
+fn work_in_another_repository_resumes_only_if_that_repository_still_allows_it() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    let child = child_in_api(&t, &parent, &api, false);
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    assert_eq!(thread(&t, &child)["thread"]["work_state"], "idle");
+    deny_in(&t, &api, "agent-action:delegate.implementer");
+    assert!(!t.resume_one(&child).unwrap());
+    let blocked = fx.events_of("THREAD.RESUME.BLOCKED");
+    assert_eq!(blocked.len(), 1, "{blocked:?}");
+    assert_eq!(blocked[0]["reason"], "the rules no longer allow this work");
+}
+
+#[test]
+fn a_role_the_two_repositories_define_differently_is_refused() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    // In `api`, "developer" names another role than in the project folder.
+    std::fs::create_dir_all(api.join(".tamma")).unwrap();
+    std::fs::write(
+        api.join(".tamma/local.toml"),
+        "[config.aliases]\ndeveloper = \"reviewer\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        err_code(&t, "thread.delegate", delegate(&parent, &api)),
+        "THREAD.SCOPE_MISMATCH"
+    );
+    ok(&t, "thread.delegate", delegate(&parent, &fx.repo));
+}

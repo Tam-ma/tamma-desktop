@@ -81,6 +81,16 @@ pub enum FailPoint {
     AfterWorktreeAdd,
 }
 
+/// A callback a test runs at one moment of a checkout (see [`WorkspaceConfig`]).
+#[derive(Clone)]
+pub struct TestHook(pub std::sync::Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for TestHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestHook")
+    }
+}
+
 /// Workspace limits and location.
 #[derive(Debug, Clone)]
 pub struct WorkspaceConfig {
@@ -96,6 +106,10 @@ pub struct WorkspaceConfig {
     pub max_diff_rows_per_file: usize,
     #[doc(hidden)]
     pub fail_point: Option<FailPoint>,
+    /// Tests only: runs after the first inside-the-folder check (and the origin fetch), just
+    /// before the repository lock and the check made again under it.
+    #[doc(hidden)]
+    pub before_locked_inside_check: Option<TestHook>,
 }
 
 impl WorkspaceConfig {
@@ -107,6 +121,7 @@ impl WorkspaceConfig {
             max_diff_file_bytes: 2 * 1024 * 1024,
             max_diff_rows_per_file: 50_000,
             fail_point: None,
+            before_locked_inside_check: None,
         }
     }
 

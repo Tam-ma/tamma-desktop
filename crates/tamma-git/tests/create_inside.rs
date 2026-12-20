@@ -7,7 +7,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use tamma_git::{CheckoutMode, CreateOptions, CreateRequest, GitError, Workspace, WorkspaceConfig};
+use tamma_git::{
+    CheckoutMode, CreateOptions, CreateRequest, GitError, TestHook, Workspace, WorkspaceConfig,
+};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -49,13 +51,21 @@ struct Fx {
 
 impl Fx {
     fn new() -> Fx {
+        Fx::with_hook(|_, _| None)
+    }
+
+    /// A workspace whose checkouts run `hook(project, outside)` just before the repository
+    /// lock (and the check made again under it).
+    fn with_hook(hook: impl FnOnce(&Path, &Path) -> Option<TestHook>) -> Fx {
         let tmp = tempfile::tempdir().unwrap();
         let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let project = base.join("project");
         let outside = base.join("outside");
         std::fs::create_dir_all(&project).unwrap();
         committed_repo(&outside);
-        let ws = Workspace::open(WorkspaceConfig::new(base.join("worktrees"))).unwrap();
+        let mut config = WorkspaceConfig::new(base.join("worktrees"));
+        config.before_locked_inside_check = hook(&project, &outside);
+        let ws = Workspace::open(config).unwrap();
         Fx {
             _tmp: tmp,
             project,
@@ -121,6 +131,22 @@ fn a_git_file_pointing_at_a_repository_outside_is_refused() {
     )
     .unwrap();
     git(&api, &["config", "core.worktree", &api.to_string_lossy()]);
+    assert!(matches!(fx.create(&api), Err(GitError::UnsafePath(_))));
+    fx.outside_untouched();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_swapped_for_a_link_after_the_first_check_is_refused_under_the_lock() {
+    let fx = Fx::with_hook(|project, outside| {
+        let (api, outside) = (project.join("api"), outside.to_owned());
+        Some(TestHook(std::sync::Arc::new(move || {
+            std::fs::remove_dir_all(&api).unwrap();
+            std::os::unix::fs::symlink(&outside, &api).unwrap();
+        })))
+    });
+    let api = fx.project.join("api");
+    committed_repo(&api);
     assert!(matches!(fx.create(&api), Err(GitError::UnsafePath(_))));
     fx.outside_untouched();
 }

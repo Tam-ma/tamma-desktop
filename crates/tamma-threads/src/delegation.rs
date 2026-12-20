@@ -154,7 +154,15 @@ struct ChildSpec {
     /// Another repository of the project this child works in (its `repo_id`), when the
     /// worktree flow allowed it; `None` is its parent's.
     checkout_repo_id: Option<String>,
+    /// The repository whose rules apply on top of the project's: the one this child works
+    /// in, or the one its parent works under (`None`: the project's rules only).
+    rules_repo_id: Option<String>,
     brief: String,
+}
+
+/// The repository whose rules apply to `row` on top of the project's (`rules_repo_id`).
+fn rules_repo_of(row: &ThreadRow) -> Option<String> {
+    row.options["rules_repo_id"].as_str().map(str::to_owned)
 }
 
 fn options_of(spec: &ChildSpec) -> Value {
@@ -164,6 +172,9 @@ fn options_of(spec: &ChildSpec) -> Value {
     }
     if let Some(id) = &spec.checkout_repo_id {
         o.insert("checkout_repo_id".into(), json!(id));
+    }
+    if let Some(id) = &spec.rules_repo_id {
+        o.insert("rules_repo_id".into(), json!(id));
     }
     o.insert("effective_role".into(), json!(spec.effective_role));
     o.insert("launch".into(), json!("local"));
@@ -320,20 +331,96 @@ impl Threads {
         let Ok(resolved) = self.resolve_for(row.repo_path.as_deref()) else {
             return Ok(Err("the project's settings changed and need fixing first"));
         };
-        if row.autonomy_level < resolved.min_autonomy() {
-            return Ok(Err("its automation level is now below the allowed minimum"));
-        }
-        if row.autonomy_level > resolved.max_autonomy() {
-            return Ok(Err("its automation level is now above the allowed maximum"));
-        }
+        // The rules of another repository it works under apply too; the stricter wins.
+        let Ok(target) = self.repo_rules(&row.project_id, rules_repo_of(&row).as_deref()) else {
+            return Ok(Err(
+                "the repository it works in changed and needs a look first",
+            ));
+        };
         let mut keys = vec!["effect:model.turn.run".to_owned()];
         if row.parent_thread_id.is_some() {
             keys.push(format!("agent-action:delegate.{}", row.role_id));
         }
-        Ok(match self.governance_for(&resolved, &keys).0 {
-            "denied" => Err("the rules no longer allow this work"),
-            "human" => Err("the rules now need your OK before this work continues"),
-            _ => Ok(()),
+        for rules in std::iter::once(&resolved).chain(target.as_ref()) {
+            if row.autonomy_level < rules.min_autonomy() {
+                return Ok(Err("its automation level is now below the allowed minimum"));
+            }
+            if row.autonomy_level > rules.max_autonomy() {
+                return Ok(Err("its automation level is now above the allowed maximum"));
+            }
+            match self.governance_for(rules, &keys).0 {
+                "denied" => return Ok(Err("the rules no longer allow this work")),
+                "human" => return Ok(Err("the rules now need your OK before this work continues")),
+                _ => {}
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    /// The config of the repository whose rules apply on top of the project's, read from the
+    /// project's list: `None` when there is none. A repository no longer in the list is
+    /// refused (fail closed).
+    fn repo_rules(&self, project_id: &str, repo_id: Option<&str>) -> Result<Option<Resolved>> {
+        let Some(id) = repo_id else {
+            return Ok(None);
+        };
+        let (folder, _) = self
+            .read(|c| crate::project_repos::recorded_repo(c, project_id, id))?
+            .ok_or_else(|| {
+                ThreadsError::conflict(
+                    codes::SCOPE,
+                    "the repository is no longer in the project's list",
+                )
+            })?;
+        Ok(Some(self.resolve_for(Some(&folder))?))
+    }
+
+    /// [`Self::admit_child`] under the project's rules and, when given, another repository's:
+    /// both must admit the child, with the same role, at the lower autonomy.
+    fn admit_under_both(
+        &self,
+        resolved: &Resolved,
+        target: Option<&Resolved>,
+        parent: &ThreadRow,
+        role_raw: &str,
+        autonomy: Option<u8>,
+    ) -> Result<(String, u8)> {
+        let (role, autonomy) = self.admit_child(resolved, parent, role_raw, autonomy)?;
+        let Some(there) = target else {
+            return Ok((role, autonomy));
+        };
+        let (role_there, autonomy_there) =
+            self.admit_child(there, parent, role_raw, Some(autonomy))?;
+        if role_there != role {
+            return Err(ThreadsError::conflict(
+                codes::SCOPE,
+                format!(
+                    "the project and the repository it works in define the role `{}` differently",
+                    clip(role_raw, 64)
+                ),
+            ));
+        }
+        Ok((role, autonomy.min(autonomy_there)))
+    }
+
+    /// [`Self::admit_governance`] under the project's rules and, when given, another
+    /// repository's: both must allow it; the stricter decision is kept.
+    fn admit_governance_under_both(
+        &self,
+        resolved: &Resolved,
+        target: Option<&Resolved>,
+        keys: &[String],
+        confirmed: bool,
+    ) -> Result<Value> {
+        let here = self.admit_governance(resolved, keys, confirmed)?;
+        let Some(there) = target else {
+            return Ok(here);
+        };
+        let there = self.admit_governance(there, keys, confirmed)?;
+        Ok(if there["decision"] == "human" {
+            there
+        } else {
+            here
         })
     }
 
@@ -462,20 +549,15 @@ impl Threads {
             .as_ref()
             .map(|(_, f)| f.to_string_lossy().into_owned());
         let resolved = self.resolve_for(parent.repo_path.as_deref())?;
-        let (role, autonomy) = self.admit_child(&resolved, &parent, &p.role, p.autonomy)?;
-        // A child in another repository must also be admitted by that repository's own rules:
-        // they can only tighten the project's (the lower autonomy, the stricter decision).
-        let target = match &other_folder {
-            Some(folder) => Some(self.resolve_for(Some(folder))?),
-            None => None,
-        };
-        let autonomy = match &target {
-            Some(there) => self
-                .admit_child(there, &parent, &p.role, Some(autonomy))?
-                .1
-                .min(autonomy),
-            None => autonomy,
-        };
+        // A child in another repository, or under a parent that works in one, must also be
+        // admitted by that repository's own rules: they can only tighten the project's.
+        let rules_repo_id = other_repo
+            .as_ref()
+            .map(|(id, _)| id.clone())
+            .or_else(|| rules_repo_of(&parent));
+        let target = self.repo_rules(&parent.project_id, rules_repo_id.as_deref())?;
+        let (role, autonomy) =
+            self.admit_under_both(&resolved, target.as_ref(), &parent, &p.role, p.autonomy)?;
         parent_checkout_ready(&parent)?;
         // Thread turns carry no tool restriction, so a role marked read-only can still write:
         // with no explicit choice every child gets its own checkout (only `scratch`, no folder
@@ -532,14 +614,12 @@ impl Threads {
         if isolation == "worktree" {
             keys.push("effect:worktree.create".into());
         }
-        let mut admission =
-            self.admit_governance(&resolved, &keys, p.confirmed.unwrap_or(false))?;
-        if let Some(there) = &target {
-            let stricter = self.admit_governance(there, &keys, p.confirmed.unwrap_or(false))?;
-            if stricter["decision"] == "human" {
-                admission = stricter;
-            }
-        }
+        let mut admission = self.admit_governance_under_both(
+            &resolved,
+            target.as_ref(),
+            &keys,
+            p.confirmed.unwrap_or(false),
+        )?;
         // A child whose kind of work nobody ranked never starts: the caller hears it now, after
         // governance has had its say.
         let routing_role = routing_role_of(&resolved, &role);
@@ -585,6 +665,7 @@ impl Threads {
                 None => self.flow_base_ref(isolation == "worktree")?,
             },
             checkout_repo_id: other_repo.map(|(id, _)| id),
+            rules_repo_id,
             brief: crate::tree::with_supplied_context(task, p.context),
         };
         let child = self.tx(|tx| {
@@ -951,8 +1032,11 @@ impl Threads {
                 "a review panel has {min}-{max} members"
             )));
         }
-        let (role, autonomy) = self.admit_child(
+        let rules_repo_id = rules_repo_of(&parent);
+        let target = self.repo_rules(&parent.project_id, rules_repo_id.as_deref())?;
+        let (role, autonomy) = self.admit_under_both(
             &resolved,
+            target.as_ref(),
             &parent,
             p.role.as_deref().unwrap_or("reviewer"),
             None,
@@ -979,7 +1063,12 @@ impl Threads {
         if member_mode == "worktree" {
             keys.push("effect:worktree.create".into());
         }
-        let admission = self.admit_governance(&resolved, &keys, p.confirmed.unwrap_or(false))?;
+        let admission = self.admit_governance_under_both(
+            &resolved,
+            target.as_ref(),
+            &keys,
+            p.confirmed.unwrap_or(false),
+        )?;
         let routing_role = resolved
             .role(&role)
             .and_then(|r| r["routing_role"].as_str().map(str::to_owned))
@@ -1092,6 +1181,7 @@ impl Threads {
                     fork_point: None,
                     base_ref: base_ref.clone(),
                     checkout_repo_id: None,
+                    rules_repo_id: rules_repo_id.clone(),
                     brief: brief.clone(),
                 };
                 let child = insert_child(tx, &mut parent, &spec, &admission)?;

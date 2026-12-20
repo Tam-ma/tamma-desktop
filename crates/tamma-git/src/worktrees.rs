@@ -627,6 +627,9 @@ impl Workspace {
         } else {
             None
         };
+        if let (Some(hook), Some(_)) = (&self.config.before_locked_inside_check, inside) {
+            (hook.0)();
+        }
         let _guard = self.locks.lock(&repo);
         // Again under the lock: a folder swapped for a link while origin was fetched is refused
         // before any branch or worktree is written.
