@@ -685,6 +685,115 @@ fn each_kind_has_its_own_count() {
     }
 }
 
+/// #966 review, item 3: a step held only by its own kind's count does not hold up a step of
+/// another kind with room; within a kind, steps keep their order.
+#[test]
+fn a_step_held_only_by_its_kinds_count_does_not_hold_up_another_kind() {
+    let h = Harness::new();
+    let wf = open(&h);
+    gate(
+        &wf,
+        Machine::new(calm()),
+        judge_with(|p| {
+            p["max_heavy_steps"] = json!(16);
+            p["heavy"]["build"]["max"] = json!(1);
+        }),
+    );
+    let (inside, go, first) = hold_a_place(&wf, None, HeavyKind::Build);
+    inside.recv().unwrap();
+    let order = Arc::new(Mutex::new(Vec::<&str>::new()));
+    let build = |name: &'static str| {
+        let (wf, order) = (wf.clone(), order.clone());
+        std::thread::spawn(move || {
+            wf.heavy_step(None, HeavyKind::Build, || order.lock().unwrap().push(name))
+        })
+    };
+    let second = build("second");
+    assert_eq!(wait_for(&h, "held")["over"], json!(["heavy_steps.build"]));
+    // A test run has room: it goes at once, past the build that waits for a build's place.
+    let test_run = {
+        let wf = wf.clone();
+        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 3))
+    };
+    assert_eq!(join_within(test_run).unwrap(), 3);
+    // Another build waits behind the first build that waits.
+    let third = build("third");
+    wait_for(&h, "queued");
+    drop(go);
+    first.join().unwrap();
+    join_within(second).unwrap();
+    join_within(third).unwrap();
+    assert_eq!(*order.lock().unwrap(), ["second", "third"]);
+}
+
+/// #966 review, item 4: a count the gate keeps (here builds) is never relaxed by an earlier
+/// wait-out: one look after a wait-out is for measured limits only.
+#[test]
+fn a_count_waited_out_once_is_waited_out_in_full_again() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let machine = Machine::new(calm());
+    gate(
+        &wf,
+        machine.clone(),
+        judge_with(|p| {
+            p["max_heavy_steps"] = json!(16);
+            p["heavy"]["build"]["max"] = json!(1);
+        }),
+    );
+    let (inside, go, first) = hold_a_place(&wf, None, HeavyKind::Build);
+    inside.recv().unwrap();
+    let (second_inside, second_go, second) = hold_a_place(&wf, None, HeavyKind::Build);
+    wait_for(&h, "held");
+    later(&h, &wf, WAIT);
+    second_inside.recv().unwrap();
+    assert_eq!(
+        wait_for(&h, "waited_out")["over"],
+        json!(["heavy_steps.build"])
+    );
+    // What the third build does next, in order: each look reads the machine; running is the
+    // step itself.
+    let (said, next) = channel::<&str>();
+    let reads = machine.on_read();
+    {
+        let said = said.clone();
+        std::thread::spawn(move || {
+            for _ in reads {
+                if said.send("look").is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let third = {
+        let wf = wf.clone();
+        std::thread::spawn(move || {
+            wf.heavy_step(None, HeavyKind::Build, || {
+                let _ = said.send("ran");
+            })
+        })
+    };
+    wait_for_nth(&h, "held", 2);
+    // One look on, the third build looks and still waits for a build's place; a second look
+    // comes only to a step that still waits.
+    later(&h, &wf, LOOK);
+    assert_eq!(next.recv().unwrap(), "look");
+    later(&h, &wf, LOOK);
+    assert_eq!(next.recv().unwrap(), "look");
+    drop(go);
+    drop(second_go);
+    first.join().unwrap();
+    second.join().unwrap();
+    join_within(third).unwrap();
+    let outcomes: Vec<Value> = h
+        .events_of(HELD_EVENT)
+        .iter()
+        .map(|e| e["outcome"].clone())
+        .filter(|o| o == "waited_out" || o == "released")
+        .collect();
+    assert_eq!(outcomes, [json!("waited_out"), json!("released")]);
+}
+
 #[test]
 fn a_step_inside_a_heavy_step_of_the_same_run_uses_its_place() {
     let h = Harness::new();
