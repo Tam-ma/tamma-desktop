@@ -215,17 +215,16 @@ fn each_question_is_its_own_run_and_gives_back_its_own_answer() {
     for (out, subject) in [(&first, "login"), (&second, "billing")] {
         assert_eq!(out["skipped"], false, "{out}");
         assert_eq!(out["status"], "completed", "{out}");
-        // Each step found the one before it by what it does, not by its name.
-        assert!(out["outputs"]["ask"].to_string().contains(subject), "{out}");
-        assert!(
-            out["outputs"]["read"]["sources_checked"].is_array(),
-            "{out}"
-        );
-        // The deliverable is the step the definition names.
-        assert_eq!(out["deliverable"], out["outputs"]["reply"], "{out}");
-        assert_eq!(out["deliverable"]["computed_check"]["ok"], true, "{out}");
-        assert!(out["outputs"]["tidy"].is_object(), "{out}");
         let id = out["workflow_id"].as_str().unwrap();
+        let outputs = &common::status(&wf, id)["outputs"];
+        // Each step found the one before it by what it does, not by its name.
+        assert!(outputs["ask"].to_string().contains(subject), "{outputs}");
+        assert!(outputs["read"]["sources_checked"].is_array(), "{outputs}");
+        // The deliverable is the step the definition names; the reply gives no other step's.
+        assert_eq!(out["deliverable"], outputs["reply"], "{out}");
+        assert_eq!(out["deliverable"]["computed_check"]["ok"], true, "{out}");
+        assert!(out.get("outputs").is_none(), "{out}");
+        assert!(outputs["tidy"].is_object(), "{outputs}");
         let started = h
             .events_of("WORKFLOW.RUN.STARTED")
             .into_iter()
@@ -291,10 +290,36 @@ fn input_is_taken_only_where_each_start_is_its_own_run() {
     wf.set_shared_flows(load(&[(SAMPLE_ID, &text)]));
     let out = ask(&wf, "Is the login fix done?");
     assert_eq!(out["status"], "completed", "{out}");
-    assert!(
-        !out["outputs"]["ask"].to_string().contains("login"),
-        "{out}"
-    );
+    let outputs = &common::status(&wf, out["workflow_id"].as_str().unwrap())["outputs"];
+    assert!(!outputs["ask"].to_string().contains("login"), "{outputs}");
+}
+
+/// `workflow.shared.run` gives back the deliverable and each step's counts, never the steps'
+/// raw outputs: a secret-looking string in a thread note the run read stays in the run.
+#[test]
+fn a_secret_in_a_thread_note_never_reaches_the_reply() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.set_shared_flows(sample());
+    let token = format!("ghp_{}", "x1".repeat(18));
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO orc_messages(message_id,channel,direction,project_id,kind,body,state,created_at)
+         VALUES('note-1','thread','inbound','p','note',?1,'recorded','2026-12-01T00:00:00Z')",
+        [json!({"text": format!("The login fix is done; it used {token}"), "status": "completed"})
+            .to_string()],
+    )
+    .unwrap();
+    let out = ask(&wf, "Is the login fix done?");
+    assert_eq!(out["status"], "completed", "{out}");
+    let id = out["workflow_id"].as_str().unwrap();
+    // The run read the note: its sources hold it.
+    let outputs = &common::status(&wf, id)["outputs"];
+    assert!(outputs["read"].to_string().contains("note-1"), "{outputs}");
+    assert!(!out.to_string().contains(&token), "{out}");
+    // Its steps are given by their counts.
+    assert_eq!(out["steps"]["read"]["loop"], 1, "{out}");
+    assert!(out["steps"]["reply"]["gather_loops"].is_u64(), "{out}");
 }
 
 #[test]

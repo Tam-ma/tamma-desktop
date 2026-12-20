@@ -233,7 +233,7 @@ fn before_the_tutorial_a_first_project_is_recorded_without_a_question() {
     let (wf, registry) = open(&h, &root, true);
     let out = run(&wf, "project-added");
     assert_eq!(out["status"], "completed", "{out}");
-    assert_eq!(out["outputs"]["find"]["found"], 2, "{out}");
+    assert_eq!(out["steps"]["find"]["found"], 2, "{out}");
     assert_eq!(registry.calls.lock().unwrap().len(), 1);
     assert!(
         !h.event_types().iter().any(|t| t == "WORKFLOW.RUN.WAITING"),
@@ -541,7 +541,7 @@ fn every_outcome_a_step_gives_is_one_its_primitive_lists() {
     let mut check = |out: &serde_json::Value| {
         assert_eq!(out["status"], "completed", "{out}");
         for (stage_id, p) in &steps {
-            let said = out["outputs"][stage_id]["outcome"].as_str().unwrap();
+            let said = out["steps"][stage_id]["outcome"].as_str().unwrap();
             assert!(p.outcomes.contains(&said), "{} gave {said}: {out}", p.id);
             given.insert((p.id, said.to_owned()));
         }
@@ -588,8 +588,8 @@ fn a_search_that_stops_at_a_limit_says_which_and_never_counts_as_recent() {
         wf.set_shared_flows(load(&[(SAMPLE, &sample_searching(limit, 0))]));
         let first = run(&wf, "project-opened");
         assert_eq!(first["status"], "completed", "{first}");
-        assert_eq!(first["outputs"]["find"]["limited"], said, "{first}");
-        assert_eq!(first["outputs"]["report"]["outcome"], outcome::LIMITED);
+        assert_eq!(first["steps"]["find"]["limited"], said, "{first}");
+        assert_eq!(first["steps"]["report"]["outcome"], outcome::LIMITED);
         assert_eq!(h.events_of(REPOS_EVENT)[0]["outcome"], outcome::LIMITED);
         assert_eq!(h.events_of(REPOS_EVENT)[0]["limited"], said);
         // The next open searches again at once, though the flow skips after a recent run.
@@ -721,11 +721,11 @@ fn a_run_finishes_on_the_version_it_started_with_when_the_flows_are_swapped() {
     let done = run(&wf, "person-request");
     assert_eq!(done["workflow_id"], first["workflow_id"]);
     assert_eq!(done["status"], "completed", "{done}");
-    assert!(done["outputs"]["report"].is_object(), "{done}");
+    assert!(done["steps"]["report"].is_object(), "{done}");
     // The next run is the new version's.
     let after = run(&wf, "person-request");
     assert_ne!(after["workflow_id"], first["workflow_id"]);
-    assert!(after["outputs"]["tell"].is_object(), "{after}");
+    assert!(after["steps"]["tell"].is_object(), "{after}");
     let calls = registry.calls.lock().unwrap();
     let seen: Vec<_> = calls
         .iter()
@@ -814,7 +814,7 @@ fn without_a_registry_the_run_says_it_recorded_nothing() {
     let wf = plain(&h);
     wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
     let out = run(&wf, "project-added");
-    assert_eq!(out["outputs"]["report"]["reason"], "no_registry", "{out}");
+    assert_eq!(out["steps"]["report"]["reason"], "no_registry", "{out}");
     let report = &h.events_of(REPOS_EVENT)[0];
     assert_eq!(report["outcome"], "failed");
     assert_eq!(report["reason"], "no_registry");
@@ -840,8 +840,8 @@ fn reason_when(h: &Harness, later: Option<PathBuf>) -> serde_json::Value {
     let event = h.events_of(REPOS_EVENT).pop().unwrap();
     assert_eq!(event["outcome"], "failed", "{event}");
     assert_eq!(event["found"], 0);
-    assert_eq!(out["outputs"]["report"]["outcome"], "failed", "{out}");
-    assert_eq!(out["outputs"]["report"]["reason"], event["reason"]);
+    assert_eq!(out["steps"]["report"]["outcome"], "failed", "{out}");
+    assert_eq!(out["steps"]["report"]["reason"], event["reason"]);
     event["reason"].clone()
 }
 

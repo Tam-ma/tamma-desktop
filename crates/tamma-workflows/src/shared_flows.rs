@@ -1130,6 +1130,11 @@ impl Workflows {
     }
 }
 
+/// Each step's counts for `workflow.shared.run`'s reply.
+fn step_counts(_outputs: &Value) -> Value {
+    json!({})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1326,6 +1331,26 @@ mod tests {
             Some(300)
         );
         assert!(flow.triggers.contains_key("project-added"));
+    }
+
+    #[test]
+    fn a_steps_counts_keep_numbers_flags_and_codes_only() {
+        let outputs = json!({
+            "find": {"outcome": "found", "found": 2, "limited": "max_entries", "entries": 40,
+                     "applied": {"roots": 1}, "repos": ["a"]},
+            "report": {"outcome": "failed", "reason": "the folder /x is gone", "ok": false,
+                       "long": "a".repeat(65)},
+            "tell": "a plain string",
+        });
+        assert_eq!(
+            step_counts(&outputs),
+            json!({
+                "find": {"outcome": "found", "found": 2, "limited": "max_entries", "entries": 40},
+                "report": {"outcome": "failed", "ok": false},
+                "tell": {},
+            })
+        );
+        assert_eq!(step_counts(&Value::Null), json!({}));
     }
 
     #[test]
