@@ -101,7 +101,7 @@ fn valid_fixtures_pass_the_gateway_checks() {
         "start_run_response_v3_preflight_wait.json",
     ] {
         let resp: StartRunResponse = serde_json::from_value(load(name)).unwrap();
-        check_start_response(&resp).unwrap();
+        check_start_response(&start, &resp).unwrap();
     }
 }
 
@@ -457,13 +457,69 @@ fn a_start_response_needs_a_decision_and_a_resolved_workflow() {
         decision: None,
         ..exec.clone()
     };
-    assert!(check_start_response(&empty).is_err());
-    for bad in ["auto", ""] {
+    let v3_auto: StartRunRequest =
+        serde_json::from_value(load("start_run_request_v3.json")).unwrap();
+    assert!(check_start_response(&v3_auto, &empty).is_err());
+    let long = "w".repeat(tamma_brain_client::protocol::limits::MAX_ID_CHARS + 1);
+    for bad in [
+        "auto",
+        "",
+        "desktop\nwork",
+        "desktop\u{7}work",
+        long.as_str(),
+    ] {
         let r = StartRunResponse {
             workflow_id: Some(bad.into()),
             ..exec.clone()
         };
-        assert!(check_start_response(&r).is_err(), "{bad:?}");
+        assert!(check_start_response(&v3_auto, &r).is_err(), "{bad:?}");
+    }
+    // At the length bound the resolved id is kept.
+    let at_bound = "w".repeat(tamma_brain_client::protocol::limits::MAX_ID_CHARS);
+    let r = StartRunResponse {
+        workflow_id: Some(at_bound),
+        ..exec.clone()
+    };
+    check_start_response(&v3_auto, &r).unwrap();
+}
+
+#[test]
+fn an_auto_or_v3_start_needs_the_workflow_brain_resolved() {
+    let exec: StartRunResponse =
+        serde_json::from_value(load("start_run_response_v3_execute.json")).unwrap();
+    let unresolved = StartRunResponse {
+        workflow_id: None,
+        ..exec.clone()
+    };
+    let v3_auto: StartRunRequest =
+        serde_json::from_value(load("start_run_request_v3.json")).unwrap();
+    let v3_named = StartRunRequest {
+        workflow_id: "feature.v1".into(),
+        ..v3_auto.clone()
+    };
+    let v2_auto = StartRunRequest {
+        protocol_version: Some(PROTOCOL_VERSION_V2.into()),
+        ..v3_auto.clone()
+    };
+    let v2_named = StartRunRequest {
+        workflow_id: "feature.v1".into(),
+        ..v2_auto.clone()
+    };
+    for (req, refused) in [
+        (&v3_auto, true),
+        (&v3_named, true),
+        (&v2_auto, true),
+        (&v2_named, false),
+    ] {
+        assert_eq!(
+            check_start_response(req, &unresolved).is_err(),
+            refused,
+            "{} {:?}",
+            req.workflow_id,
+            req.protocol_version
+        );
+        // With the resolved id sent, every one of them runs.
+        check_start_response(req, &exec).unwrap();
     }
 }
 
@@ -765,7 +821,8 @@ fn a_start_that_opens_on_a_spawn_or_an_end_records_its_position() {
         ..exec.clone()
     };
     assert_eq!(r.first_position(), ("fan_out", 4));
-    assert_eq!(check_start_response(&r).unwrap(), spawn);
+    let start: StartRunRequest = serde_json::from_value(load("start_run_request_v3.json")).unwrap();
+    assert_eq!(check_start_response(&start, &r).unwrap(), spawn);
     let halt: Decision = serde_json::from_value(
         json!({"kind": "halt", "body": {"code": "cancelled", "message": "x"}}),
     )
@@ -776,5 +833,43 @@ fn a_start_that_opens_on_a_spawn_or_an_end_records_its_position() {
         ..exec
     };
     assert_eq!(r.first_position(), ("", 0));
-    assert_eq!(check_start_response(&r).unwrap(), halt);
+    assert_eq!(check_start_response(&start, &r).unwrap(), halt);
+}
+
+#[test]
+fn a_receipt_checks_its_project_facts_and_its_nested_hygiene_receipt() {
+    let id = uuid::Uuid::now_v7().to_string();
+    let mut ok = StepReceipt::status_only(ReceiptStatus::Succeeded);
+    ok.v3.hygiene = Some(hygiene(&format!("wf-{id}")));
+    let facts: ClientStartFacts = serde_json::from_value(load("client_start_facts.json")).unwrap();
+    ok.v3.project_facts = facts.project_facts.clone();
+    validate_receipt(&ok).unwrap();
+
+    let long = "x".repeat(tamma_brain_client::protocol::limits::MAX_ID_CHARS + 1);
+    let mut bad_languages = ok.clone();
+    bad_languages.v3.project_facts.as_mut().unwrap().languages = vec![long.clone()];
+    assert!(validate_receipt(&bad_languages).is_err());
+    let mut bad_kinds = ok.clone();
+    bad_kinds
+        .v3
+        .project_facts
+        .as_mut()
+        .unwrap()
+        .instruction_kinds = vec![String::new()];
+    assert!(validate_receipt(&bad_kinds).is_err());
+
+    let nested = |f: &dyn Fn(&mut HygieneReceipt)| {
+        let mut r = ok.clone();
+        f(r.v3.hygiene.as_mut().unwrap());
+        r
+    };
+    for bad in [
+        nested(&|h| h.run_id = "wf-not-a-uuid".into()),
+        nested(&|h| h.run_id = uuid::Uuid::new_v4().to_string()),
+        nested(&|h| h.workflow_id = "elsewhere".into()),
+        nested(&|h| h.step_id = "elsewhere".into()),
+        nested(&|h| h.outcome = "maybe".into()),
+    ] {
+        assert!(validate_receipt(&bad).is_err(), "{:?}", bad.v3.hygiene);
+    }
 }

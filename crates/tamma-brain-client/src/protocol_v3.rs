@@ -599,6 +599,12 @@ impl ReceiptV3 {
                 return Err("invalid unsupported_tools");
             }
         }
+        if let Some(pf) = &self.project_facts {
+            pf.validate()?;
+        }
+        if self.hygiene.as_ref().is_some_and(|h| !h.is_contract()) {
+            return Err("invalid hygiene");
+        }
         check_autonomy_dial(self.autonomy_dial)
     }
 

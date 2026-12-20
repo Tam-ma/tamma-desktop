@@ -34,6 +34,17 @@ keeps both main's local-only `executed_role` and #912's flattened `v3` facts.
 - `bound_hygiene` builds a status-only receipt, so it drops the local `executed_role`. That
   is harmless, because the bounded copy is only serialized and `executed_role` is never
   serialized.
+- A review then asked for the checks to know what was asked for. `check_start_response` takes
+  the start request: an `auto` or v3 start must come back with a resolved workflow. The devrun
+  and requirements service starts run the same check and return the first decision. A Lite
+  route refuses a v3 start, and `evaluate` validates its receipt too.
+- `ReceiptV3::validate` had skipped the facts nested inside it (`project_facts` and the nested
+  hygiene receipt). Each nested fact struct needs its own `validate` wired into the parent.
+- `DaemonExecutor` would have run a provider turn without its `timeout_ms`, a git action
+  without its `base_ref` or `allow_detached`, and a verify gate without its `checks`. A call
+  that carries a v3 field the executor cannot honour is now refused as `unsupported`.
+- That round had no local build slot (at most 2 agents build at once), so CI was the first
+  compile.
 
 ## Keep doing
 Run coverage on the added lines and a mutation pass on the key behaviours before calling

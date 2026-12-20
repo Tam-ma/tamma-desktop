@@ -943,6 +943,13 @@ fn bare_run_id<S: serde::Serializer>(v: &str, s: S) -> Result<S::Ok, S::Error> {
 impl HygieneReceipt {
     /// The receipt when every string is one of the contract's; `None` otherwise.
     pub fn sanitize(self) -> Option<Self> {
+        self.is_contract().then_some(self)
+    }
+
+    /// Whether every string is one of the contract's: a known workflow, step and outcome, and
+    /// a UUID v7 run id (with or without `wf-`). The counts are bounded separately
+    /// ([`Self::count_out_of_range`]).
+    pub fn is_contract(&self) -> bool {
         let known = HYGIENE_STEPS.iter().any(|(w, s, outcomes)| {
             *w == self.workflow_id
                 && *s == self.step_id
@@ -951,7 +958,7 @@ impl HygieneReceipt {
         let id = self.run_id.strip_prefix("wf-").unwrap_or(&self.run_id);
         let run_id_ok = uuid::Uuid::parse_str(id).is_ok_and(|u| u.get_version_num() == 7)
             && self.run_id.len() <= 64;
-        (known && run_id_ok).then_some(self)
+        known && run_id_ok
     }
 
     /// Parses and sanitizes one receipt (unknown fields and unknown strings are refused).

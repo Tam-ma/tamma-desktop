@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
-    ActiveRunsRequest, ActiveRunsResponse, AnsweredBy, CancelRunRequest, DocumentSummary,
+    ActiveRunsRequest, ActiveRunsResponse, AnsweredBy, CancelRunRequest, Decision, DocumentSummary,
     IssueContext, NextStepRequest, NextStepResponse, RespondRequest, RunContext, StartRunRequest,
     StartRunResponse, PROTOCOL_VERSION_V2,
 };
@@ -374,14 +374,15 @@ impl BrainService {
     }
 
     /// `POST /v1/workflows/start` for `desktop-debug` or `desktop-coding`. `client_request_id`
-    /// makes a retry return the same run.
+    /// makes a retry return the same run. Returns the response with its first decision, checked
+    /// like every start ([`crate::driver::check_start_response`]).
     pub async fn devrun_start(
         &self,
         workflow_id: &str,
         context: RunContext,
         labels: &[String],
         client_request_id: &str,
-    ) -> BrainResult<StartRunResponse> {
+    ) -> BrainResult<(StartRunResponse, Decision)> {
         self.check_can_run()?;
         if !is_dev_workflow(workflow_id) {
             return Err(BrainClientError::Invalid(
@@ -393,14 +394,10 @@ impl BrainService {
                 "the run context has an empty or overlong id".into(),
             ));
         }
-        self.client()?
-            .start_run(&start_request(
-                workflow_id,
-                context,
-                labels,
-                client_request_id,
-            ))
-            .await
+        let req = start_request(workflow_id, context, labels, client_request_id);
+        let started = self.client()?.start_run(&req).await?;
+        let first = crate::driver::check_start_response(&req, &started)?;
+        Ok((started, first))
     }
 
     /// `POST /v1/workflows/next-step` with a stage's receipt. A receipt part with a value

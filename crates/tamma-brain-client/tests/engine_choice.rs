@@ -162,7 +162,7 @@ async fn a_paid_seat_on_the_full_brain_uses_the_ordinary_paths() {
         let v = s.svc.run_start(start("feature.v1")).await.unwrap();
         assert_eq!(v["status"], "completed", "{v}");
         assert!(s.svc.requirements_available());
-        let req = s.svc.requirements_start(context(), "req-1").await.unwrap();
+        let (req, _) = s.svc.requirements_start(context(), "req-1").await.unwrap();
 
         assert_eq!(s.mock.count("/v1/devices/register"), 1);
         assert_eq!(s.mock.count("/v1/workflows/start"), 2);
@@ -303,7 +303,7 @@ async fn reconciling_lists_full_brain_runs_after_choosing_lite() {
         .register_device(RegisterParams::default())
         .await
         .unwrap();
-    let started = s.svc.requirements_start(context(), "req-1").await.unwrap();
+    let (started, _) = s.svc.requirements_start(context(), "req-1").await.unwrap();
     s.svc
         .configure_and_register(configure(Some(Engine::Lite)))
         .await
@@ -387,7 +387,7 @@ async fn a_repeat_requirements_cancel_answers_halt_again_with_either_token() {
         .register_device(RegisterParams::default())
         .await
         .unwrap();
-    let started = s.svc.requirements_start(context(), "req-c").await.unwrap();
+    let (started, _) = s.svc.requirements_start(context(), "req-c").await.unwrap();
     let first = s.svc.requirements_cancel(&started.run_token).await.unwrap();
     assert!(matches!(first.decision, Decision::Halt(_)));
     // A repeat, with the new token or with the one whose answer was lost: the same end.
@@ -641,7 +641,7 @@ async fn requirements_question_is_answered_on_the_wait_that_produced_it() {
         .register_device(RegisterParams::default())
         .await
         .unwrap();
-    let started = s
+    let (started, _) = s
         .svc
         .requirements_start(context(), "retry-assess")
         .await
@@ -740,7 +740,7 @@ async fn approving_requirements_hands_the_same_document_to_the_next_workflow() {
         .register_device(RegisterParams::default())
         .await
         .unwrap();
-    let started = s
+    let (started, _) = s
         .svc
         .requirements_start(context(), "publish-approval")
         .await
@@ -802,7 +802,7 @@ async fn mock_brain_records_user_skipped_only_when_user_chooses_proceed() {
         ),
         ("proceed-none", None, "skipped_not_by_person"),
     ] {
-        let started = s.svc.requirements_start(context(), cid).await.unwrap();
+        let (started, _) = s.svc.requirements_start(context(), cid).await.unwrap();
         let assessed = s
             .svc
             .requirements_next_step(&NextStepRequest {

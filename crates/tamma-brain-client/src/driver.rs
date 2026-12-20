@@ -167,15 +167,27 @@ pub struct ChildRun {
     pub completion_proof: String,
 }
 
-/// A start response the driver can run: a first decision, and on v3 a resolved workflow id
-/// (never `auto`, never blank). Returns that first decision (v1/v2: the directive; v3: any
-/// decision, a preflight wait included). The server's text is never echoed into the error.
-pub fn check_start_response(resp: &StartRunResponse) -> BrainResult<Decision> {
+/// A start response the driver can run for the start `req` that was sent: a first decision,
+/// and a resolved workflow id (never `auto`, never blank, bounded, no control character)
+/// whenever one is sent, and always when `req` asked for `auto` or for v3. Returns that first
+/// decision (v1/v2: the directive; v3: any decision, a preflight wait included). The server's
+/// text is never echoed into the error.
+pub fn check_start_response(
+    req: &StartRunRequest,
+    resp: &StartRunResponse,
+) -> BrainResult<Decision> {
     let Some(first) = resp.first_decision() else {
         return Err(BrainClientError::Protocol(
             "start response carries no directive or decision".into(),
         ));
     };
+    let needs_resolved = req.workflow_id == "auto"
+        || req.protocol_version.as_deref() == Some(crate::protocol::PROTOCOL_VERSION_V3);
+    if needs_resolved && resp.workflow_id.is_none() {
+        return Err(BrainClientError::Protocol(
+            "start response carries no resolved workflow_id".into(),
+        ));
+    }
     if let Some(id) = resp.workflow_id.as_deref() {
         let ok = !id.is_empty()
             && id != "auto"
@@ -764,7 +776,7 @@ impl RemoteRunDriver {
         let resp = self
             .with_retries(|| self.brain.start_run_on(route, &req))
             .await?;
-        let first = check_start_response(&resp)?;
+        let first = check_start_response(&req, &resp)?;
         let (stage_id, step_seq) = resp.first_position();
         let inserted = self.store.insert_run(&NewRun {
             run_id: &resp.run_id,

@@ -14,6 +14,7 @@ use tamma_brain_client::protocol::{
     ExactCall, NextStepRequest, ReceiptStatus, RunContext, RunOrigin, StepReceipt,
     MAX_HYGIENE_COUNT,
 };
+use tamma_brain_client::Route;
 use tamma_brain_client::{
     BrainConfig, BrainService, BrainStore, CallOutcome, ConfigureParams, DeviceIdentity, Engine,
     ExactCallExecutor, RegisterParams, RemoteWorkflowBrain, RetryPolicy, RunIdParams,
@@ -161,9 +162,10 @@ async fn a_v3_preflight_wait_pauses_at_once_and_keeps_the_resolved_workflow() {
     assert!(exec.calls.lock().unwrap().is_empty());
     assert_eq!(s.mock.count("/v1/workflows/next-step"), 0);
 
-    // Recorded under the workflow Brain resolved, never `auto`.
+    // Recorded and answered under the workflow Brain resolved, never `auto`.
     let record = s.svc.store().run(&run_id).unwrap().expect("a run row");
     assert_eq!(record.workflow_id, V3_AUTO_RESOLVED);
+    assert_eq!(v["workflow_id"], V3_AUTO_RESOLVED, "{v}");
 
     // The answer releases the first real step; the run then completes.
     let answer: RunRespondParams = serde_json::from_value(json!({
@@ -329,4 +331,64 @@ async fn a_receipt_dial_over_100_is_refused_before_it_leaves() {
         "{err:?}"
     );
     assert_eq!(mock.count("/v1/workflows/next-step"), 0);
+}
+
+#[tokio::test]
+async fn an_evaluate_receipt_with_a_dial_over_100_never_leaves() {
+    let fixture = bearer();
+    let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    let store = Arc::new(BrainStore::open_in_memory().unwrap());
+    store.accept_workflow_consent().unwrap();
+    let client = RemoteWorkflowBrain::new(
+        reqwest::Client::new(),
+        mock.url(),
+        Arc::new(DeviceIdentity::ephemeral().unwrap()),
+        Some(zeroize::Zeroizing::new(fixture)),
+        store,
+    );
+    client.register_device(None, None).await.unwrap();
+    let req = |dial: u8| -> tamma_brain_client::protocol::EvaluateRequest {
+        serde_json::from_value(json!({
+            "run_token": "test", "kind": "gate", "autonomy": "guided",
+            "receipt": {"status": "succeeded", "autonomy_dial": dial},
+        }))
+        .unwrap()
+    };
+    let err = client.evaluate(&req(101)).await.unwrap_err();
+    assert!(
+        matches!(err, tamma_brain_client::BrainClientError::Invalid(_)),
+        "{err:?}"
+    );
+    assert_eq!(mock.count("/v1/workflows/evaluate"), 0);
+    client.evaluate(&req(100)).await.unwrap();
+    assert_eq!(mock.count("/v1/workflows/evaluate"), 1);
+}
+
+#[tokio::test]
+async fn a_v3_start_never_goes_to_lite() {
+    let fixture = bearer();
+    let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    let store = Arc::new(BrainStore::open_in_memory().unwrap());
+    store.accept_workflow_consent().unwrap();
+    let client = RemoteWorkflowBrain::new(
+        reqwest::Client::new(),
+        mock.url(),
+        Arc::new(DeviceIdentity::ephemeral().unwrap()),
+        Some(zeroize::Zeroizing::new(fixture)),
+        store,
+    );
+    let v3: tamma_brain_client::protocol::StartRunRequest = serde_json::from_value(json!({
+        "workflow_id": "feature.v1", "issue": {"title": "Fix retry loop"},
+        "protocol_version": "v3",
+    }))
+    .unwrap();
+    for route in [Route::FreeSeat, Route::ChosenLite] {
+        let err = client.start_run_on(route, &v3).await.unwrap_err();
+        assert!(
+            matches!(err, tamma_brain_client::BrainClientError::Invalid(_)),
+            "{route:?}: {err:?}"
+        );
+    }
+    assert_eq!(mock.count("/v1/workflows/start"), 0);
+    assert_eq!(mock.count("/v1/lite/workflows/start"), 0);
 }

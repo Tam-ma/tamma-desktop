@@ -1426,6 +1426,9 @@ impl ExactCallExecutor for DaemonExecutor {
         if ctx.cancel.is_cancelled() {
             return CallOutcome::failed("cancelled");
         }
+        if carries_unhonoured_v3_fields(call) {
+            return CallOutcome::blocked("unsupported");
+        }
         let mut delivery = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
         let outcome = match call {
             _ if tamma_brain_client::is_desktop_triage_stage(&ctx.directive.stage_id) => {
@@ -1955,6 +1958,23 @@ fn run_check_confined(
     {
         let _ = (sandbox, scratch, local_servers, cwd, argv, ctx, agent_pids);
         Err(tamma_providers::sandbox::Unavailable::UnsupportedOs)
+    }
+}
+
+/// Whether `call` carries a v3 field this executor does not honour yet (D14-6): a provider
+/// turn's `timeout_ms`, a git action's `base_ref` or `allow_detached`, a verify gate's `checks`.
+/// Such a call is refused as `unsupported`, never run without its limit or source. Only a v3
+/// run sends these fields, and v3 stays behind the off-by-default rollout gate.
+fn carries_unhonoured_v3_fields(call: &ExactCall) -> bool {
+    match call {
+        ExactCall::ProviderTurn { timeout_ms, .. } => timeout_ms.is_some(),
+        ExactCall::GitAction {
+            base_ref,
+            allow_detached,
+            ..
+        } => base_ref.is_some() || allow_detached.is_some(),
+        ExactCall::VerifyGate { checks, .. } => !checks.is_empty(),
+        _ => false,
     }
 }
 
@@ -3782,6 +3802,98 @@ mod tests {
             );
             assert_eq!(outcome.changed, None, "{}", call.kind());
         }
+    }
+
+    /// A v2 call that carries a v3-only field (a turn time limit, a base ref, a detached-head
+    /// choice, check sources) is refused before it runs: it would run without that limit or
+    /// source. The same call without the field runs as before.
+    #[test]
+    fn calls_with_v3_only_fields_are_blocked_as_unsupported() {
+        use tamma_brain_client::protocol::ModelTier;
+        let dir = tempfile::tempdir().unwrap();
+        let wf = Arc::new(
+            tamma_workflows::Workflows::open(
+                tamma_workflows::WorkflowsConfig::new(
+                    dir.path().into(),
+                    tamma_core::agent_pids::AgentPidRegistry::new(),
+                ),
+                Arc::new(|_| Ok(())),
+            )
+            .unwrap(),
+        );
+        let exec = DaemonExecutor::new(
+            None,
+            None,
+            Arc::downgrade(&wf),
+            None,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let directive = lone_step("implement");
+        let ctx = StepContext {
+            run_id: "run-1",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        let check: tamma_brain_client::protocol::CheckSpec =
+            serde_json::from_value(serde_json::json!({
+                "check_id": "tests", "source": "manifest_discovered", "required": true,
+            }))
+            .unwrap();
+        let v3_calls = [
+            ExactCall::ProviderTurn {
+                role: Role::Implementer,
+                tier: ModelTier::Balanced,
+                allowed_tools: vec!["read_file".into()],
+                max_turns: 4,
+                timeout_ms: Some(60_000),
+            },
+            ExactCall::GitAction {
+                action_key: "status".into(),
+                allow_detached: None,
+                base_ref: Some("origin/main".into()),
+            },
+            ExactCall::GitAction {
+                action_key: "status".into(),
+                allow_detached: Some(false),
+                base_ref: None,
+            },
+            ExactCall::VerifyGate {
+                gate_id: "g1".into(),
+                required_checks: vec!["tests".into()],
+                checks: vec![check],
+            },
+        ];
+        for call in &v3_calls {
+            let outcome = exec.execute(&ctx, call);
+            assert_eq!(outcome.status, CallStatus::Blocked, "{call:?}");
+            assert_eq!(outcome.note.as_deref(), Some("unsupported"), "{call:?}");
+        }
+        // Without the v3 field each call is a v2 call again.
+        let plain = [
+            ExactCall::ProviderTurn {
+                role: Role::Implementer,
+                tier: ModelTier::Balanced,
+                allowed_tools: vec!["read_file".into()],
+                max_turns: 4,
+                timeout_ms: None,
+            },
+            ExactCall::GitAction {
+                action_key: "status".into(),
+                allow_detached: None,
+                base_ref: None,
+            },
+            ExactCall::VerifyGate {
+                gate_id: "g1".into(),
+                required_checks: vec!["tests".into()],
+                checks: Vec::new(),
+            },
+        ];
+        for call in &plain {
+            assert!(!carries_unhonoured_v3_fields(call), "{call:?}");
+        }
+        assert!(v3_calls.iter().all(carries_unhonoured_v3_fields));
     }
 
     fn lone_step(stage: &str) -> tamma_brain_client::protocol::StepDirective {

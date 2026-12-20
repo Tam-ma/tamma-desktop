@@ -365,6 +365,14 @@ impl RemoteWorkflowBrain {
         route: Route,
         req: &StartRunRequest,
     ) -> BrainResult<StartRunResponse> {
+        // Lite (a free seat or a chosen Lite) speaks v2 only: a v3 start never goes there.
+        if route != Route::Full
+            && req.protocol_version.as_deref() == Some(crate::protocol::PROTOCOL_VERSION_V3)
+        {
+            return Err(BrainClientError::Invalid(
+                "Tamma AI Lite does not speak protocol v3".into(),
+            ));
+        }
         let path = route.start_path();
         if req.workflow_id == crate::triage::DESKTOP_TRIAGE_WORKFLOW_ID {
             let safe = StartRunRequest {
@@ -438,6 +446,9 @@ impl RemoteWorkflowBrain {
 
     /// `POST /v1/workflows/evaluate`.
     pub async fn evaluate(&self, req: &EvaluateRequest) -> BrainResult<EvaluateResponse> {
+        if let Some(receipt) = &req.receipt {
+            validate_receipt(receipt)?;
+        }
         self.post(paths::EVALUATE, req, None).await
     }
 

@@ -2610,6 +2610,16 @@ fn dev_start(ctx: &Ctx, st: &mut State, body: &Value, workflow: &str, v2: bool) 
     };
     let wire = dev_wire(ctx, r, &run_id, decision);
     let token = dev_mint(r, &run_id);
+    if wire["kind"] != "execute" {
+        // Opening on another decision (a preflight wait, a halt) is a v3 start: it names the
+        // workflow and carries the decision, with no directive.
+        return (
+            200,
+            json!({"protocol_version": crate::protocol::PROTOCOL_VERSION_V3, "run_id": run_id,
+                   "workflow_id": workflow, "pack_version": "core@2026.11", "workflow_version": "1",
+                   "run_token": token, "decision": wire}),
+        );
+    }
     (
         200,
         json!({"protocol_version": PROTOCOL_VERSION_V2, "run_id": run_id, "pack_version": "core@2026.11",

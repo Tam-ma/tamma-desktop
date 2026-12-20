@@ -240,16 +240,14 @@ impl DevBackend for BrainDev {
         _: i64,
     ) -> Result<DevAdvance> {
         let ctx = self.wire_context(ctx)?;
-        let started = self
+        // The service checks the start: v1/v2 open on the first directive, a v3 start may
+        // open on any decision.
+        let (started, first) = self
             .block(
                 self.service
                     .devrun_start(self.workflow_id(), ctx, &spec.labels, run_id),
             )
             .map_err(remote_error)?;
-        // v1/v2 starts carry the first directive; a v3 start may open on any decision. The
-        // driver's check also refuses a blank or `auto` resolved workflow.
-        let first =
-            tamma_brain_client::driver::check_start_response(&started).map_err(remote_error)?;
         Ok(DevAdvance {
             token: started.run_token,
             decision: decision(first),
@@ -908,6 +906,81 @@ mod tests {
         fn active(&self, _: &str, state: &str) -> serde_json::Value {
             json!({"stage_id": state, "round": 0})
         }
+    }
+
+    /// A coding cell whose start opens on a question (a v3 preflight wait).
+    #[derive(Debug)]
+    struct AskFirst;
+
+    impl tamma_brain_client::mock::DevPolicy for AskFirst {
+        fn start(&self, _: &str, _: &[String], now_ms: u64) -> (String, serde_json::Value) {
+            (
+                "preflight".into(),
+                json!({"kind": "await_human", "body": {
+                    "wait_id": "preflight-1", "step_seq": 0, "stage_id": "preflight",
+                    "kind": "question", "question": "Which part first?",
+                    "options": [{"id": "api", "label": "The API"}, {"id": "ui", "label": "The UI"}],
+                    "expires_at_ms": now_ms + 60_000}}),
+            )
+        }
+        fn next_step(
+            &self,
+            _: &str,
+            _: &str,
+            _: u32,
+            _: &str,
+            _: &serde_json::Value,
+            _: u64,
+        ) -> Option<(String, serde_json::Value)> {
+            None
+        }
+        fn respond(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: u64,
+        ) -> (String, serde_json::Value) {
+            (
+                "done".into(),
+                json!({"kind": "halt", "body": {"code": "cancelled", "message": "stopped"}}),
+            )
+        }
+        fn active(&self, _: &str, state: &str) -> serde_json::Value {
+            json!({"stage_id": state, "round": 0})
+        }
+    }
+
+    /// The tammad side of the start seam: a start that opens on a question hands the run its
+    /// wait at once, with no step sent first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_that_opens_on_a_question_waits_before_any_step() {
+        let (_dir, exec, service) = connected(End::Cancel).await;
+        exec.mock.set_dev_policy(Arc::new(AskFirst));
+        let backend = BrainDev {
+            kind: Kind::Coding,
+            service,
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let ctx = RunContext {
+            device_id: String::new(),
+            thread_id: "thread-ask".into(),
+            project_id: Some("billing".into()),
+            request_id: None,
+            origin: "chat".into(),
+        };
+        let run = backend
+            .start("run-ask", &ctx, &StartSpec::default(), 0)
+            .unwrap();
+        let DevDecision::Await(wait) = run.decision else {
+            panic!("expected the opening question")
+        };
+        assert_eq!(wait.wait_id, "preflight-1");
+        assert_eq!(wait.options.len(), 2);
+        assert!(run.remote_run_id.is_some());
+        assert_eq!(exec.mock.count("/v1/workflows/next-step"), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

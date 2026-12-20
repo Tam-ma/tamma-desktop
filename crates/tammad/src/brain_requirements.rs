@@ -346,13 +346,11 @@ impl RequirementsBackend for BrainRequirements {
     fn start(&self, run_id: &str, ctx: &RunContext, _max_rounds: u32, _: i64) -> Result<Advance> {
         // The round cap of a server run is the server workflow's own setting.
         let ctx = self.wire_context(ctx)?;
-        let started = self
+        // The service checks the start: v1/v2 open on the first directive, a v3 start may
+        // open on any decision.
+        let (started, first) = self
             .block(self.service.requirements_start(ctx, run_id))
             .map_err(remote_error)?;
-        // v1/v2 starts carry the first directive; a v3 start may open on any decision. The
-        // driver's check also refuses a blank or `auto` resolved workflow.
-        let first =
-            tamma_brain_client::driver::check_start_response(&started).map_err(remote_error)?;
         Ok(Advance {
             token: started.run_token,
             decision: decision(first),

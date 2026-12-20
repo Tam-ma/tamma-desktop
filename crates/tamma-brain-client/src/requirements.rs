@@ -7,7 +7,7 @@
 use crate::engine::{Engine, Route};
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
-    ActiveRunsRequest, ActiveRunsResponse, AnsweredBy, CancelRunRequest, IssueContext,
+    ActiveRunsRequest, ActiveRunsResponse, AnsweredBy, CancelRunRequest, Decision, IssueContext,
     NextStepRequest, NextStepResponse, RespondRequest, RunContext, StartRunRequest,
     StartRunResponse, PROTOCOL_VERSION_V2,
 };
@@ -65,12 +65,13 @@ impl BrainService {
     }
 
     /// `POST /v1/workflows/start` for `desktop-requirements`. `client_request_id` makes a
-    /// retry return the same run.
+    /// retry return the same run. Returns the response with its first decision, checked like
+    /// every start ([`crate::driver::check_start_response`]).
     pub async fn requirements_start(
         &self,
         context: RunContext,
         client_request_id: &str,
-    ) -> BrainResult<StartRunResponse> {
+    ) -> BrainResult<(StartRunResponse, Decision)> {
         self.check_can_use(Engine::Full)?;
         if !context.is_bounded() {
             return Err(BrainClientError::Invalid(
@@ -85,16 +86,16 @@ impl BrainService {
                     .into(),
             ));
         }
-        let started = client
-            .start_run_on(route, &start_request(context, client_request_id))
-            .await?;
+        let req = start_request(context, client_request_id);
+        let started = client.start_run_on(route, &req).await?;
+        let first = crate::driver::check_start_response(&req, &started)?;
         self.report_engine(
             DESKTOP_REQUIREMENTS_WORKFLOW_ID,
             route,
             &started.run_id,
             &started.run_token,
         );
-        Ok(started)
+        Ok((started, first))
     }
 
     /// `POST /v1/workflows/next-step` with a stage's receipt.

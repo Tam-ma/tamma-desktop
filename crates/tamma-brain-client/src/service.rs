@@ -1546,9 +1546,12 @@ impl BrainService {
                 .map(|(s, f, i)| (s, f, i, route))?,
             None => driver.start_routed(&req).await?,
         };
+        // The workflow Brain resolved (v3 `auto`), else the one asked for: what the run row,
+        // the engine event and the answer below all name.
+        let workflow_id = started.resolved_workflow_id(&req.workflow_id).to_owned();
         // Also on a replay: the event is recorded once per run (a crash between the start and
         // the record is mended by the retry).
-        self.report_engine(&req.workflow_id, route, &started.run_id, &started.run_token);
+        self.report_engine(&workflow_id, route, &started.run_id, &started.run_token);
         if !inserted {
             // Server replay of client_request_id. Never reset the local receipt or
             // execute the first directive again after a restart or a concurrent retry.
@@ -1589,7 +1592,7 @@ impl BrainService {
         Ok(json!({
             "run_id": run_id,
             "status": status::RUNNING,
-            "workflow_id": req.workflow_id,
+            "workflow_id": workflow_id,
             "pack_version": pack_version,
             "workflow_version": workflow_version,
         }))
