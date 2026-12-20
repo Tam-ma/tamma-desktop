@@ -219,9 +219,10 @@ pub struct Primitive {
     pub title: &'static str,
 }
 
-/// Every primitive a flow that runs as its own run can call, with the gate its step goes
-/// through. The worktree primitives are not here: they run inside a checkout step
-/// ([`crate::worktree_flow`]), under that step's own gate, never as a step of a run.
+/// Every primitive a flow that runs as its own run can call. Each step goes through the gate
+/// of its primitive's action (`action_key`, checked against the shipped matrix when a flow
+/// loads). The worktree primitives are in [`WORKTREE_PRIMITIVES`]: they run only inside a
+/// checkout ([`crate::worktree_flow`]), never as a step of a run.
 pub const PRIMITIVES: &[Primitive] = &[
     Primitive {
         id: "repos.find",
@@ -247,8 +248,10 @@ pub const PRIMITIVES: &[Primitive] = &[
 ];
 
 /// The steps of an inline (worktree) flow, in the order they run; it names every one. Each
-/// goes through its action's gate: finding a checkout is a read, reusing or making one makes
-/// a checkout (`worktree.create`).
+/// names the matrix action it is governed by (`action_key`, checked against the shipped matrix
+/// when a flow loads): finding a checkout is a read, reusing or making one makes a checkout
+/// (`worktree.create`). The checkout step that runs them is admitted under that action
+/// (`effect:worktree.create`), not each step on its own.
 pub const WORKTREE_PRIMITIVES: [Primitive; 3] = [
     Primitive {
         id: "worktree.status",
@@ -280,19 +283,48 @@ pub fn primitive(id: &str) -> Option<&'static Primitive> {
         .find(|p| p.id == id)
 }
 
-/// Whether `p`'s action is in the shipped matrix at the level `p` expects.
+/// Whether `p`'s action is in the shipped matrix at the level `p` expects, and changes
+/// something exactly when `p` says it does (the matrix's `read_only` flag).
 fn in_the_matrix(p: &Primitive) -> std::result::Result<(), String> {
-    match tamma_decide::matrix::shipped_matrix().effective_level(p.action_key) {
-        Some((level, _)) if level == p.level => Ok(()),
-        Some((level, _)) => Err(format!(
-            "{} goes through {}, which is level {level}, not {}",
-            p.id, p.action_key, p.level
-        )),
-        None => Err(format!(
-            "{} goes through {}, which is not an action",
-            p.id, p.action_key
-        )),
+    let matrix = tamma_decide::matrix::shipped_matrix();
+    match matrix.effective_level(p.action_key) {
+        Some((level, _)) if level != p.level => {
+            return Err(format!(
+                "{} goes through {}, which is level {level}, not {}",
+                p.id, p.action_key, p.level
+            ))
+        }
+        Some(_) => {}
+        None => {
+            return Err(format!(
+                "{} goes through {}, which is not an action",
+                p.id, p.action_key
+            ))
+        }
     }
+    let read_only = matrix.resolve_action(p.action_key).is_some_and(|a| {
+        a.traits
+            .flags
+            .contains(&tamma_decide::matrix::MatrixFlag::ReadOnly)
+    });
+    if read_only == p.mutating {
+        return Err(format!(
+            "{} goes through {}, which {}, but the step says it {}",
+            p.id,
+            p.action_key,
+            if read_only {
+                "only reads"
+            } else {
+                "changes something"
+            },
+            if p.mutating {
+                "changes something"
+            } else {
+                "only reads"
+            },
+        ));
+    }
+    Ok(())
 }
 
 /// A definition that did not load, and why. Only that flow is off.
@@ -421,9 +453,9 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
         }
         let at =
             check_params(flow.runs, action, params).map_err(|e| format!("step {stage_id}: {e}"))?;
-        if let Some(p) = primitive(action) {
-            in_the_matrix(p).map_err(|e| format!("step {stage_id}: {e}"))?;
-        }
+        let p = primitive(action)
+            .ok_or_else(|| format!("step {stage_id}: {action} is not a primitive"))?;
+        in_the_matrix(p).map_err(|e| format!("step {stage_id}: {e}"))?;
         if !named.insert(action.as_str()) {
             return Err(format!(
                 "step {stage_id}: {action} is already a step of this flow"

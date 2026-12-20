@@ -7,7 +7,7 @@
 //! * `worktree.status` looks up the checkout already registered for the work, and says which
 //!   repositories a child thread may work in (`child_repos`: only its parent's, or any active
 //!   repository the project recorded);
-//! * `worktree.reuse` adopts the registered checkout (`registered: adopt`), or refuses it;
+//! * `worktree.reuse` adopts the checkout already registered for the same work;
 //! * `worktree.create` makes one: from `base_ref` when the caller names none, from the fetched
 //!   remote as the caller's setting says (`start_from_origin`), with its setup command read
 //!   from the project folder or from the checkout it starts from (`setup_from`).
@@ -50,22 +50,12 @@ pub struct StatusParams {
     pub child_repos: ChildRepos,
 }
 
-/// What to do with a checkout already registered for the work.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Registered {
-    /// Use it (an earlier attempt made it before a restart).
-    Adopt,
-    /// Refuse: the work must start from a new checkout.
-    Refuse,
-}
-
-/// `worktree.reuse`'s parameters.
+/// `worktree.reuse`'s parameters: none. It always adopts the checkout already registered for
+/// the same work (an earlier step of the run, or an attempt before a restart). A parameter
+/// asking for a fresh checkout comes back only with a real case and its test.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ReuseParams {
-    pub registered: Registered,
-}
+pub struct ReuseParams {}
 
 /// Whether a new checkout starts from the fetched remote default branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,7 +94,6 @@ pub struct Plan {
     pub version: crate::shared_flows::FlowVersion,
     triggers: BTreeSet<String>,
     pub status: StatusParams,
-    pub reuse: ReuseParams,
     pub create: CreateParams,
 }
 
@@ -212,7 +201,6 @@ impl Plan {
             version: flow.version,
             triggers: flow.triggers.keys().cloned().collect(),
             status: params(flow, "worktree.status")?,
-            reuse: params(flow, "worktree.reuse")?,
             create: params(flow, "worktree.create")?,
         })
     }
@@ -240,7 +228,11 @@ impl Plan {
             .filter(|_| c.revision.is_none())
             .and_then(|l| l.into_iter().find(|w| w.workflow_id == c.owner));
         match registered {
-            Some(record) => self.reuse(c, record),
+            // `worktree.reuse`: the work's own checkout, adopted.
+            Some(record) => Ok(Prepared {
+                record,
+                reused: true,
+            }),
             None => self.create(ws, c, checked),
         }
     }
@@ -260,20 +252,6 @@ impl Plan {
             None => c.source.to_owned(),
         };
         Ok(Checked { source })
-    }
-
-    /// `worktree.reuse`: the checkout already registered for the work.
-    pub fn reuse(&self, c: &Checkout<'_>, record: WorktreeRecord) -> tamma_git::Result<Prepared> {
-        match self.reuse.registered {
-            Registered::Adopt => Ok(Prepared {
-                record,
-                reused: true,
-            }),
-            Registered::Refuse => Err(GitError::Conflict(format!(
-                "work {} already has a checkout, and the worktree flow makes a new one only",
-                c.owner
-            ))),
-        }
     }
 
     /// `worktree.create`: a new checkout. A new generation's checkout starts from its verified
@@ -353,7 +331,6 @@ mod tests {
             (plan.flow.as_str(), plan.version.to_string().as_str()),
             (WORKTREES_PREPARE, "1.0.0")
         );
-        assert_eq!(plan.reuse.registered, Registered::Adopt);
         assert_eq!(plan.create.base_ref, "HEAD");
         assert_eq!(plan.create.start_from_origin, StartFrom::Setting);
         assert_eq!(plan.create.setup_from, SetupFrom::ProjectFolder);
@@ -454,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn a_registered_checkout_is_adopted_or_refused_as_the_flow_says() {
+    fn a_registered_checkout_is_adopted() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let repo = repo_with_commit(&base, "project");
@@ -466,10 +443,6 @@ mod tests {
         let again = plan.prepare(&ws, &c).unwrap();
         assert!(again.reused);
         assert_eq!(again.record.worktree_id, made.record.worktree_id);
-        let mut flow = shipped_text();
-        flow["stages"][1]["params"]["registered"] = json!("refuse");
-        let err = plan_of(&flow).unwrap().prepare(&ws, &c).unwrap_err();
-        assert!(err.to_string().contains("makes a new one only"), "{err}");
     }
 
     #[cfg(unix)]

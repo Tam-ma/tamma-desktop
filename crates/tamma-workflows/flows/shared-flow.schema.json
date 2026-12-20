@@ -53,7 +53,21 @@
           "stage_id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
           "action": { "type": "string", "pattern": "^[a-z]+(\\.[a-z_]+)+$" },
           "params": { "type": "object" }
-        }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "action": { "const": "worktree.reuse" } } },
+            "then": {
+              "properties": {
+                "params": {
+                  "description": "worktree.reuse takes no parameter: it always adopts the work's own checkout.",
+                  "type": "object",
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        ]
       }
     },
     "runs": {

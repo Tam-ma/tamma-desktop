@@ -235,7 +235,8 @@ fn checkout_with(
         let Some(remediation) = remediation
             .filter(|r| r["previous_worktree_id"].as_str() == Some(record.worktree_id.as_str()))
         else {
-            return Ok(plan.reuse(&checkout, record)?.record);
+            // `worktree.reuse`: the run's own checkout, adopted every time it asks.
+            return Ok(record);
         };
         // A local merge performed by the person can still have its checkout. Remove only the
         // verified, unchanged merged branch. The normal merge path has already removed it.

@@ -24,9 +24,7 @@
       "kind": "action",
       "stage_id": "reuse",
       "action": "worktree.reuse",
-      "params": {
-        "registered": "adopt"
-      }
+      "params": {}
     },
     {
       "kind": "action",
