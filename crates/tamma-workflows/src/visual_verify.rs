@@ -21387,7 +21387,7 @@ mod probes_r6 {
         std::fs::remove_file(repo.join(".git/info/grafts")).unwrap();
 
         // A committed package.json whose blob is gone from the object store: an error.
-        let head = commit_pkg(Some(r#"{"scripts":{"dev":"vite"}}"#));
+        let head = commit_pkg(Some(r#"{"name":"gone","scripts":{"dev":"vite"}}"#));
         let blob = g(&["rev-parse", &format!("{head}:package.json")]);
         std::fs::remove_file(repo.join(".git/objects").join(&blob[..2]).join(&blob[2..])).unwrap();
         assert!(head_has_preview_candidate_scripts(&git, &repo, &head).is_err());
