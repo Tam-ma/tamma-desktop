@@ -60,7 +60,7 @@ fn a_read_whose_check_ran_out_of_time_is_refused_as_that() {
     // The reason is the refusing classification's, never a second one's.
     assert_eq!(
         refusal_reason(&late, Some(&repo), &call, &classified),
-        out_of_time_refusal(check, &classified.request),
+        out_of_time_refusal(check),
     );
 }
 
@@ -81,25 +81,84 @@ fn a_held_call_whose_check_ran_out_of_time_is_refused_as_that() {
             classified.reason,
             classified.out_of_time,
         ),
-        out_of_time_refusal(check, &classified.request),
+        out_of_time_refusal(check),
     );
 }
 
-#[test]
-fn trying_again_is_offered_outright_only_when_nothing_is_refused_by_rule() {
-    let (_dir, repo) = node_repo();
-    let late = out_of_time(&step_policy(true, Some(&repo)));
-    let mut classified = late.classify("", "", Some(&repo), &bash("git diff --check"));
-    let check = classified
-        .out_of_time
-        .expect("a check past its deadline did not say it ran out of time");
-    assert!(out_of_time_refusal(check, &classified.request).contains("Try it again"));
-    classified.request.action.primary.refused = true;
-    let refused = out_of_time_refusal(check, &classified.request);
-    assert!(
-        refused.contains("may help") && !refused.contains("Try it again"),
-        "{refused}"
+/// `call` classified with time, then marked as if one of its checks had run out of time.
+fn classified_as_late(
+    policy: &tamma_providers::approvals::ReadPolicy,
+    repo: &std::path::Path,
+    call: &ApprovalRequest,
+) -> tamma_providers::approvals::Classified {
+    let mut classified = policy.classify("", "", Some(repo), call);
+    classified.out_of_time = Some(tamma_decide::matrix::OutOfTime::FolderWalk);
+    classified
+}
+
+/// What each path tells the agent about `call`, refused with `classified`.
+fn judged_and_held(
+    policy: &tamma_providers::approvals::ReadPolicy,
+    repo: &std::path::Path,
+    call: &ApprovalRequest,
+    classified: &tamma_providers::approvals::Classified,
+) -> (String, String) {
+    let judged = refusal_reason(policy, Some(repo), call, classified);
+    let winning = tamma_decide::decision::DecisionModule::with_rules(policy.dial)
+        .preview(&classified.request);
+    let held = held_refusal_message(
+        &classified.request,
+        &winning,
+        classified.reason,
+        time_is_why(policy, Some(repo), call, classified),
     );
+    (judged, held)
+}
+
+#[test]
+fn a_secret_read_is_refused_as_secret_even_when_a_check_ran_out_of_time() {
+    let (_dir, repo) = node_repo();
+    std::fs::write(repo.join(".env"), "TOKEN=1\n").unwrap();
+    let policy = step_policy(true, Some(&repo));
+    let call = bash("cat .env");
+    let classified = classified_as_late(&policy, &repo, &call);
+
+    assert_eq!(time_is_why(&policy, Some(&repo), &call, &classified), None);
+    let (judged, held) = judged_and_held(&policy, &repo, &call, &classified);
+    assert_eq!(judged, "Refused: this reads a secret file.");
+    assert!(held.contains("secret file"), "{held}");
+    for reason in [judged, held] {
+        assert!(
+            !reason.contains("in time") && !reason.contains("Try it again"),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn a_changed_check_is_refused_as_changed_even_when_a_check_ran_out_of_time() {
+    let (_dir, repo) = node_repo();
+    let policy = step_policy(true, Some(&repo));
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"scripts":{"test":"node other.js","lint":"node -e 0"}}"#,
+    )
+    .unwrap();
+    let call = bash("npm run test");
+    let classified = classified_as_late(&policy, &repo, &call);
+
+    assert_eq!(time_is_why(&policy, Some(&repo), &call, &classified), None);
+    let (judged, held) = judged_and_held(&policy, &repo, &call, &classified);
+    assert!(
+        judged.contains("the project's test script changed in this run"),
+        "{judged}"
+    );
+    for reason in [judged, held] {
+        assert!(
+            !reason.contains("in time") && !reason.contains("Try it again"),
+            "{reason}"
+        );
+    }
 }
 
 // The held path (a call outside the step's allowlist), through its real call site.
@@ -161,7 +220,7 @@ async fn a_held_call_whose_check_ran_out_of_time_is_refused_as_that_by_the_gate(
     });
     match decision {
         ApprovalDecision::Deny { reason } => {
-            assert_eq!(reason, out_of_time_refusal(check, &classified.request));
+            assert_eq!(reason, out_of_time_refusal(check));
         }
         ApprovalDecision::AllowOnce => panic!("a call whose check ran out of time was allowed"),
     }
@@ -213,7 +272,7 @@ async fn by_default_a_call_whose_check_ran_out_of_time_is_refused_and_recorded()
         tokio::task::block_in_place(|| step.decide_judged_with_gate_ctx(&call, &gate));
     match decision {
         ApprovalDecision::Deny { reason } => {
-            assert_eq!(reason, out_of_time_refusal(check, &classified.request));
+            assert_eq!(reason, out_of_time_refusal(check));
         }
         ApprovalDecision::AllowOnce => panic!("a call whose check ran out of time was allowed"),
     }
@@ -310,7 +369,7 @@ async fn a_held_call_refused_because_its_check_ran_out_of_time_records_the_check
     });
     match decision {
         ApprovalDecision::Deny { reason } => {
-            assert_eq!(reason, out_of_time_refusal(check, &classified.request));
+            assert_eq!(reason, out_of_time_refusal(check));
         }
         ApprovalDecision::AllowOnce => panic!("a call whose check ran out of time was allowed"),
     }

@@ -2611,19 +2611,25 @@ fn held_refusal_message(
     ask_reason: Option<tamma_providers::approvals::AskReason>,
     out_of_time: Option<tamma_decide::matrix::OutOfTime>,
 ) -> String {
-    // A check that ran out of time failed closed: the rest may be that, not the call.
-    if let Some(check) = out_of_time {
-        return out_of_time_refusal(check, decision);
-    }
     if decision.action.all_entries().any(|e| e.refused) {
         return format!(
             "Refused by local security bounds ({}). Continue without using it.",
             winning.action_id,
         );
     }
-    if winning.action_id == "fs.read.secrets" || winning.action_id == "fs.write.secrets" {
+    if is_secret(&winning.action_id)
+        || decision
+            .action
+            .all_entries()
+            .any(|e| is_secret(&e.action_id))
+    {
         return "Refused: this targets a secret file. Continue without reading or writing secrets."
             .to_owned();
+    }
+    // Nothing refuses the call: a check that ran out of time failed closed, so the rest may be
+    // that, not the call. (The caller passes it only when [`time_is_why`] says so.)
+    if let Some(check) = out_of_time {
+        return out_of_time_refusal(check);
     }
     if let Some(reason) = ask_reason {
         return format!(
@@ -2758,7 +2764,7 @@ fn decide_outside_allowlist_call(
         "Bash" | "shell" => {
             let classified_all = classify_held(&classify_policy);
             let in_scope = classified_all.in_scope;
-            let out_of_time = classified_all.out_of_time;
+            let out_of_time = time_is_why(&classify_policy, scope, request, &classified_all);
             call_out_of_time = out_of_time;
             let classified = classified_all.request;
             let ask_reason = classified_all.reason;
@@ -2848,7 +2854,7 @@ fn decide_outside_allowlist_call(
             let is_write_tool = matches!(tool, "Write" | "Edit" | "MultiEdit" | "apply_patch");
             let classified_all = classify_held(&classify_policy);
             let in_scope = classified_all.in_scope;
-            let out_of_time = classified_all.out_of_time;
+            let out_of_time = time_is_why(&classify_policy, scope, request, &classified_all);
             call_out_of_time = out_of_time;
             let classified = classified_all.request;
             let ask_reason = classified_all.reason;
@@ -3781,21 +3787,17 @@ const NO_COMMAND_REFUSAL: &str = "Refused: no command found in the call, so Tamm
                                   what it would run. Report it instead.";
 
 /// Why a Tamma AI step's call is refused before any gate, for the agent: it may then report
-/// the blocker rather than retry. Checked in order, the first that applies. `classified` is the
-/// classification the refusal came from, and a check of it that ran out of time comes first.
-/// Its entries are read, never a fresh classification's; the changed-check, rules and floor
-/// lookups after that still make their own checks (with their own time).
+/// the blocker rather than retry. Checked in order, the first that applies; a check that ran
+/// out of time is the reason only when nothing else refuses the call ([`time_is_why`]).
+/// `classified` is the classification the refusal came from: its entries are read, never a
+/// fresh classification's. The changed-check, rules and floor lookups still make their own
+/// checks (with their own time).
 fn refusal_reason(
     policy: &tamma_providers::approvals::ReadPolicy,
     scope: Option<&std::path::Path>,
     request: &ApprovalRequest,
     classified: &tamma_providers::approvals::Classified,
 ) -> String {
-    // A check that ran out of time failed closed: whatever else the classification says may
-    // be that, not the call.
-    if let Some(check) = classified.out_of_time {
-        return out_of_time_refusal(check, &classified.request);
-    }
     if let Some(review) = policy.check_review(scope, request) {
         let mut changed: Vec<String> = review
             .changes
@@ -3813,7 +3815,7 @@ fn refusal_reason(
         );
     }
     let entries: Vec<_> = classified.request.action.all_entries().collect();
-    if entries.iter().any(|e| e.action_id == "fs.read.secrets") {
+    if entries.iter().any(|e| is_secret(&e.action_id)) {
         "Refused: this reads a secret file.".to_owned()
     } else if policy.refused(scope, request)
         || policy.floor_holds(scope, request)
@@ -3821,6 +3823,10 @@ fn refusal_reason(
     {
         "Refused by Tamma's rules: Tamma's own data, a blocked site, or a path it cannot check."
             .to_owned()
+    } else if let Some(check) = classified.out_of_time {
+        // Nothing refuses the call: a check that ran out of time failed closed, so the rest of
+        // what the classification says may be that, not the call.
+        out_of_time_refusal(check)
     } else if entries.iter().any(|e| e.force_human || e.is_always_human()) {
         "Refused: only a person may allow this, and a workflow step cannot ask one. Report it \
          instead."
@@ -3832,21 +3838,39 @@ fn refusal_reason(
     }
 }
 
-/// The refusal of a call one of whose checks stopped at its time budget (`check`): it says time
-/// ran out, not that the call is out of bounds. Trying again is offered outright only when no
-/// part of `decision` is refused by rule; otherwise it may not help.
-fn out_of_time_refusal(
-    check: tamma_decide::matrix::OutOfTime,
-    decision: &tamma_decide::decision::DecisionRequest,
-) -> String {
-    let next = if decision.action.all_entries().any(|e| e.refused) {
-        "Trying it again may help; report it if it keeps happening."
-    } else {
-        "Try it again, or report it if it keeps happening."
-    };
+/// Whether `action_id` reads or writes a secret file.
+fn is_secret(action_id: &str) -> bool {
+    matches!(action_id, "fs.read.secrets" | "fs.write.secrets")
+}
+
+/// The check that ran out of time, when it is why the call is refused: a check of
+/// `classified` stopped at its time budget and nothing else refuses the call (no changed
+/// check, no secret, no rule, floor or refused entry). Otherwise the real reason stands and
+/// time is not mentioned.
+fn time_is_why(
+    policy: &tamma_providers::approvals::ReadPolicy,
+    scope: Option<&std::path::Path>,
+    request: &ApprovalRequest,
+    classified: &tamma_providers::approvals::Classified,
+) -> Option<tamma_decide::matrix::OutOfTime> {
+    let check = classified.out_of_time?;
+    let refused_anyway = classified
+        .request
+        .action
+        .all_entries()
+        .any(|e| e.refused || is_secret(&e.action_id))
+        || policy.check_review(scope, request).is_some()
+        || policy.refused(scope, request)
+        || policy.floor_holds(scope, request);
+    (!refused_anyway).then_some(check)
+}
+
+/// The refusal of a call one of whose checks stopped at its time budget (`check`) and that
+/// nothing else refuses: it says time ran out, not that the call is out of bounds.
+fn out_of_time_refusal(check: tamma_decide::matrix::OutOfTime) -> String {
     format!(
         "Refused: Tamma could not check this call in time (its {} ran out of time), so it was \
-         not allowed. {next}",
+         not allowed. Try it again, or report it if it keeps happening.",
         check.name()
     )
 }

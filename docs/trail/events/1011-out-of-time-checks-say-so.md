@@ -29,6 +29,13 @@ refused. Part 1 of #1008.
 - Report a time-out only where the clock is why a check stopped: inferring it afterwards from
   "failed closed and the deadline has passed" blames time for real refusals.
 
+- Time is the reason only when nothing else refuses the call (no secret, changed check, rule,
+  floor or refused entry). Checking time first hid real refusals and told the agent to try a
+  secret read again.
+- A zero cap fires only a check's entry test. A loop's own time-out needs a deadline that
+  passes at a chosen check (`with_walk_deadline_after_checks`, test fixtures only); with it,
+  the index scan's extension loop turned out to report time as a possible secret.
+
 ## Keep doing
-Test time-outs with a deadline already in the past (zero cap or `Instant::now()`), never with
-load or sleeps.
+Test time-outs with a deadline the test controls (a zero cap, or one that passes after a set
+number of checks), never with load or sleeps.
