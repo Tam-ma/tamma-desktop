@@ -10,8 +10,6 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use tamma_providers::clock::Clock as _;
-
 use super::*;
 
 const ONE: &str = "sample.one";
