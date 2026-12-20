@@ -533,7 +533,15 @@ export class DaemonStore {
       // Each project can chat with its own model, so the composer's label follows it.
       if (changed && this.isLive) void this.loadChatProvider();
       if (changed && this.isLive) void this.checkRepository(projectId, "project-opened").catch(() => {});
+      if (changed && this.isLive) void this.discoverRepositories(projectId).catch(() => {});
     }
+  }
+
+  /** Runs the shared flow that finds the project's repositories; the flow skips it after a recent run. */
+  async discoverRepositories(projectId: string): Promise<void> {
+    const project = this.state.projects.find((p) => p.id === projectId);
+    if (!project?.registered || project.scratch) return;
+    await this.call({ op: "project_repos_discover", project_id: projectId, trigger: "project-opened" });
   }
 
   /** Runs the repository check (`project-opened` is skipped after a recent run). */

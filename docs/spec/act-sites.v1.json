@@ -5669,7 +5669,7 @@
       "site": "tx.execute("
     },
     {
-      "count": 1,
+      "count": 2,
       "events": [],
       "file": "crates/tamma-threads/src/db.rs",
       "function": "open",
@@ -6439,6 +6439,14 @@
       "function": "migrate_2",
       "kind": "durable_state",
       "site": "tx.execute_batch(MIGRATION_2_MAILBOX_INDEXES)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
+      "function": "migrate_20",
+      "kind": "durable_state",
+      "site": "tx.execute_batch("
     },
     {
       "count": 1,

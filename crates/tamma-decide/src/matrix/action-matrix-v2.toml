@@ -1370,6 +1370,34 @@ aliases  = ["tool:git.init"]
 note     = "New. Tamma never makes a repository on its own; this is the person's request (the project_create `git` option, New project's checkbox, Make this a Git repo). In a shell, only a plain `git init` in the run's own folder (no template, separate git dir or bare repository) is this action, through the command map."
 
 [[action]]
+id       = "project.repos.find"
+level    = 0
+about    = "Look for the Git repositories in a project's folder and its subfolders: folder names, default branch and remote only, no file opened."
+examples = ["the project.repos.discover flow finds web and api under the project folder"]
+match    = []
+judged   = true                 # picked by the shared flow project.repos.discover
+traits   = { group = "platform-automation", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "tamma"
+verb     = ["read"]
+where    = ["in"]
+aliases  = ["platform-task:project.repos.find"]
+note     = "New. A read: level 0. The search keeps its own floors (depth, entry and time caps, no links followed, never outside the project folder) whatever the flow asks."
+
+[[action]]
+id       = "project.repos.record"
+level    = 10
+about    = "Record which Git repositories a project holds: the ones a search found, or ones the person adds or takes out."
+examples = ["the project.repos.discover flow records web and api as the project's repositories"]
+match    = []
+judged   = true                 # picked by the shared flow project.repos.discover
+traits   = { group = "platform-automation", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+aliases  = ["effect:project.repos.record"]
+note     = "New. Changes only Tamma's own list of the project's repositories, never a file. A repository the person took out stays out on later searches."
+
+[[action]]
 id       = "watch.cancel"
 level    = 25
 about    = "Cancel one of the project's watchers or wake-ups."

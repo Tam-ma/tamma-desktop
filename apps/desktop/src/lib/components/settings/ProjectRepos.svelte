@@ -1,0 +1,142 @@
+<!--
+  A project's repositories: what the shared flow `project.repos.discover` recorded, with
+  "Scan again", "Remove" and "Add" by path. Folders come from the local-only
+  `project_repos_list` op and are shown only here, on this computer.
+-->
+<script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
+  import { arr, obj, s } from "../../ipc/daemon-ops";
+  import { daemon } from "../../stores/daemon.svelte";
+
+  let { projectId }: { projectId: string } = $props();
+
+  type Repo = { name: string; path: string; branch: string; remote: boolean; state: string };
+  let repos = $state<Repo[]>([]);
+  let loaded = $state(false);
+  let busy = $state(false);
+  let limited = $state(false);
+  let error = $state("");
+  let unavailable = $state(false);
+  let adding = $state("");
+
+  const ERRORS: Record<string, "repos.outside" | "repos.notRepo"> = {
+    "PROJECT.REPO_OUTSIDE": "repos.outside",
+    "PROJECT.NOT_REPO_ROOT": "repos.notRepo",
+  };
+
+  function message(e: unknown): string {
+    const code = e && typeof e === "object" && "code" in e ? String(e.code) : "";
+    const key = ERRORS[code];
+    if (key) return i18n.t(key);
+    return e instanceof Error ? e.message : String(e);
+  }
+
+  function apply(raw: unknown, forId: string) {
+    // An answer for another project (the view moved on) is dropped.
+    if (forId !== projectId) return;
+    repos = arr(obj(raw)["repos"]).map((r) => {
+      const o = obj(r);
+      return {
+        name: s(o["name"]),
+        path: s(o["path"]),
+        branch: s(o["default_branch"]),
+        remote: s(o["remote_url"]) !== "",
+        state: s(o["state"]),
+      };
+    });
+    loaded = true;
+  }
+
+  async function load(id: string) {
+    try {
+      apply(await daemon.call({ op: "project_repos_list", project_id: id }), id);
+      if (id === projectId) unavailable = false;
+    } catch {
+      // A failed read is a fixed line, not the raw reply: it must not repeat another row's error.
+      if (id === projectId) unavailable = true;
+    }
+  }
+
+  $effect(() => {
+    const id = projectId;
+    repos = [];
+    loaded = false;
+    limited = false;
+    unavailable = false;
+    error = "";
+    void load(id);
+  });
+
+  async function scan() {
+    const id = projectId;
+    error = "";
+    busy = true;
+    try {
+      const out = obj(await daemon.call({ op: "project_repos_discover", project_id: id, trigger: "person-request" }));
+      const find = Object.values(obj(out["outputs"])).map(obj).find((o) => "limited" in o);
+      limited = !!find && find["limited"] !== null && find["limited"] !== undefined;
+      await load(id);
+    } catch (e) {
+      error = message(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function remove(name: string) {
+    const id = projectId;
+    error = "";
+    try {
+      await daemon.call({ op: "project_repos_remove", project_id: id, name });
+      await load(id);
+    } catch (e) { error = message(e); }
+  }
+
+  async function add() {
+    const id = projectId;
+    const path = adding.trim();
+    if (!path) return;
+    error = "";
+    try {
+      await daemon.call({ op: "project_repos_add", project_id: id, path });
+      adding = "";
+      await load(id);
+    } catch (e) { error = message(e); }
+  }
+
+  const STATE: Record<string, "repos.missing" | "repos.removed"> = {
+    missing: "repos.missing",
+    excluded: "repos.removed",
+  };
+</script>
+
+<div class="mt-2 flex flex-col gap-2 rounded-lg border border-line bg-surface-2 px-3 py-2 text-xs" data-testid="project-repos-{projectId}">
+  <div class="flex items-center gap-2">
+    <span class="font-medium">{i18n.t("repos.title")}</span>
+    <span class="flex-1"></span>
+    <button type="button" class="text-xs" disabled={!daemon.isLive || busy} onclick={() => void scan()} data-testid="project-repos-scan">{i18n.t(busy ? "repos.scanning" : "repos.scan")}</button>
+  </div>
+  {#if error}<p role="alert" class="text-danger">{error}</p>{/if}
+  {#if limited}<p class="text-warn" data-testid="project-repos-limited">{i18n.t("repos.limited")}</p>{/if}
+  {#if unavailable}<p class="text-muted" data-testid="project-repos-unavailable">{i18n.t("repos.unavailable")}</p>
+  {:else if !loaded}<p class="text-muted">{i18n.t("repos.loading")}</p>
+  {:else if !repos.length}<p class="text-muted">{i18n.t("repos.none")}</p>
+  {:else}
+    <ul class="flex flex-col gap-1">
+      {#each repos as repo (repo.name)}
+        <li class="flex items-center gap-2" data-testid="project-repo" data-state={repo.state}>
+          <span class="font-medium">{repo.name}</span>
+          <span class="min-w-0 flex-1 truncate text-muted" title={repo.path}>{repo.path}</span>
+          {#if repo.branch}<span class="chip !h-5 text-2xs">{repo.branch}</span>{/if}
+          <span class="text-faint">{i18n.t(repo.remote ? "repos.hasRemote" : "repos.localOnly")}</span>
+          {#if STATE[repo.state]}<span class="text-warn">{i18n.t(STATE[repo.state])}</span>
+          {:else}<button type="button" class="text-xs" disabled={!daemon.isLive} onclick={() => void remove(repo.name)} data-testid="project-repo-remove-{repo.name}">{i18n.t("repos.remove")}</button>{/if}
+        </li>
+      {/each}
+    </ul>
+  {/if}
+  <form class="flex items-center gap-2" onsubmit={(e) => { e.preventDefault(); void add(); }}>
+    <input class="min-w-0 flex-1" bind:value={adding} placeholder={i18n.t("repos.addPlaceholder")} aria-label={i18n.t("repos.addPlaceholder")} data-testid="project-repos-add-path" />
+    <button type="submit" class="text-xs" disabled={!daemon.isLive || !adding.trim()} data-testid="project-repos-add">{i18n.t("repos.add")}</button>
+  </form>
+</div>

@@ -346,6 +346,8 @@ pub struct WorkflowState {
     /// The folder of a project that is still registered (no fallback to past runs).
     pub(crate) registered_project: Mutex<Option<ProjectFolder>>,
     pub(crate) project_repos: Mutex<Option<ProjectRepos>>,
+    /// The project repository list the `repos.record` step writes to (installed by the host).
+    pub(crate) repo_registry: Mutex<Option<Arc<dyn crate::shared_flows::RepoRegistry>>>,
     /// Projects and threads for the hand-off tools (installed by the host).
     pub(crate) project_host: Mutex<Option<Arc<dyn crate::handoff::ProjectHost>>>,
     pub(crate) project_config: Mutex<Option<ProjectConfig>>,
@@ -454,6 +456,7 @@ impl Workflows {
             project_folder: Mutex::new(None),
             registered_project: Mutex::new(None),
             project_repos: Mutex::new(None),
+            repo_registry: Mutex::new(None),
             project_host: Mutex::new(None),
             kicker: Mutex::new(None),
             delayed_kicker: Mutex::new(None),
