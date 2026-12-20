@@ -2126,6 +2126,9 @@ const DEVRUNS_CHOICES: &[&str] = &[
     "known_issue_fix_next",
     "tech_debt",
     "tech_debt_fix_next",
+    "restore_red_tests",
+    "approve_red_edit",
+    "back_to_coding",
     "approve",
     "skip",
 ];
