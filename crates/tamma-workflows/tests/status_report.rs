@@ -164,9 +164,9 @@ fn every_limit_is_the_flows_to_give() {
     }
 }
 
-/// #967 review, item 4: a limit past its ceiling or under the code's floor is refused when the
-/// flow loads, by name, never clamped: rows read per source at least 5, a claim at least 80
-/// characters, a section at least 1 claim.
+/// #967 review, item 4, and the shepherd's floor ruling: a limit past its ceiling or under the
+/// code's safety floor is refused when the flow loads, by name, never clamped. The floors are
+/// safety only (at least 1 row a source, 1 claim, 1 character): answer quality is the flow's.
 #[test]
 fn a_limit_past_its_ceiling_or_under_its_floor_is_refused_by_name() {
     use tamma_workflows::status_answer::AnswerParams;
@@ -176,50 +176,50 @@ fn a_limit_past_its_ceiling_or_under_its_floor_is_refused_by_name() {
         (
             1,
             "task_rows",
-            json!(4),
-            format!("between 5 and {}", rows.task_rows),
+            json!(0),
+            format!("between 1 and {}", rows.task_rows),
         ),
         (
             1,
             "task_rows",
             json!(rows.task_rows + 1),
-            format!("between 5 and {}", rows.task_rows),
+            format!("between 1 and {}", rows.task_rows),
         ),
         (
             1,
             "run_rows",
             json!(0),
-            format!("between 5 and {}", rows.run_rows),
+            format!("between 1 and {}", rows.run_rows),
         ),
         (
             1,
             "event_rows",
             json!(1_000_000),
-            format!("between 5 and {}", rows.event_rows),
+            format!("between 1 and {}", rows.event_rows),
         ),
         (
             1,
             "note_rows",
-            json!(4),
-            format!("between 5 and {}", rows.note_rows),
+            json!(0),
+            format!("between 1 and {}", rows.note_rows),
         ),
         (
             1,
             "link_rows",
             json!(rows.link_rows + 1),
-            format!("between 5 and {}", rows.link_rows),
+            format!("between 1 and {}", rows.link_rows),
         ),
         (
             3,
             "max_claim_chars",
-            json!(79),
-            format!("between 80 and {}", answer.max_claim_chars),
+            json!(0),
+            format!("between 1 and {}", answer.max_claim_chars),
         ),
         (
             3,
             "max_claim_chars",
             json!(answer.max_claim_chars + 1),
-            format!("between 80 and {}", answer.max_claim_chars),
+            format!("between 1 and {}", answer.max_claim_chars),
         ),
         (
             3,
@@ -248,10 +248,10 @@ fn a_limit_past_its_ceiling_or_under_its_floor_is_refused_by_name() {
     }
     // The floors and the ceilings themselves load.
     let at_bounds = edited(|f| {
-        f["stages"][1]["params"] = json!({"task_rows": 5, "run_rows": rows.run_rows,
-            "event_rows": 5, "note_rows": rows.note_rows, "link_rows": 5});
+        f["stages"][1]["params"] = json!({"task_rows": 1, "run_rows": rows.run_rows,
+            "event_rows": 1, "note_rows": rows.note_rows, "link_rows": 1});
         f["stages"][3]["params"] = json!({"max_gather_loops": 0, "max_claims_per_section": 1,
-            "max_claim_chars": 80});
+            "max_claim_chars": 1});
     });
     assert!(load(&[(SAMPLE_ID, &at_bounds)]).broken.is_empty());
 }
