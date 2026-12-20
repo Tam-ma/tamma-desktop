@@ -242,7 +242,7 @@ impl LockedRepo {
             .ok_or_else(|| refuse("its HEAD is not a plain file"))?;
         let flag = |name: &str, p: &Path| {
             let mut s = std::ffi::OsString::from(name);
-            s.push(p.as_os_str());
+            s.push(tamma_core::paths::simplified(p));
             s
         };
         let locked = LockedRepo {

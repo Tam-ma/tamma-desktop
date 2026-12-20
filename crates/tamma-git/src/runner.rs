@@ -239,10 +239,13 @@ impl Git {
 
     /// The same git, run in the repository whose Git directory is `git_dir` and common
     /// directory `common_dir`: every command has `GIT_DIR` and `GIT_COMMON_DIR` set to them, so
-    /// Git neither searches for a repository nor follows a `commondir` file.
+    /// Git neither searches for a repository nor follows a `commondir` file. Git joins names
+    /// to them with `/`, which a Windows `\\?\` path does not take as a separator, so they are
+    /// given in their plain form.
     pub fn pinned_to(&self, git_dir: &Path, common_dir: &Path) -> Git {
+        let plain = |p: &Path| tamma_core::paths::simplified(p).to_owned();
         let mut git = self.clone();
-        git.pinned = Some((git_dir.to_owned(), common_dir.to_owned()));
+        git.pinned = Some((plain(git_dir), plain(common_dir)));
         git
     }
 
@@ -323,11 +326,15 @@ impl Git {
                 let (name, kind) = candidates.remove(0);
                 let out = self
                     .cmd(repo)
-                    .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+                    .args(["rev-parse", "--verify", "--end-of-options"])
                     .arg(format!("{name}^{{commit}}"))
                     .run_allow_fail()?;
                 if !out.success() {
-                    return Err(invalid("does not resolve to a commit"));
+                    // With Git's own words: a repository it cannot read fails here too.
+                    return Err(invalid(&format!(
+                        "does not resolve to a commit ({})",
+                        out.stderr.trim()
+                    )));
                 }
                 let oid = out.text();
                 if !is_full_oid(&oid) {

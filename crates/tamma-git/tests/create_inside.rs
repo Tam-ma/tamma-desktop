@@ -130,6 +130,22 @@ impl Fx {
     }
 }
 
+const OUTSIDE: &str = "is not inside the project folder";
+const ANOTHER_REPOSITORY: &str = "Git resolves it to another repository";
+const REPLACED: &str = "a folder was replaced";
+const ANOTHER_COMMON_DIR: &str = "its Git directory names another common directory";
+
+/// The checkout was refused by the safety check, for one of the reasons in `because`: another
+/// failure (Git not reading the repository at all) proves nothing about the check.
+fn refused_because(result: tamma_git::Result<tamma_git::WorktreeRecord>, because: &[&str]) {
+    match result {
+        Err(GitError::UnsafePath(said)) => {
+            assert!(because.iter().any(|why| said.contains(why)), "{said}");
+        }
+        other => panic!("not refused as unsafe: {other:?}"),
+    }
+}
+
 #[test]
 fn a_repository_inside_the_folder_is_checked_out() {
     let fx = Fx::new();
@@ -139,13 +155,31 @@ fn a_repository_inside_the_folder_is_checked_out() {
     assert!(rec.worktree_path.join("f.txt").exists());
 }
 
+#[test]
+fn a_repository_without_a_commit_is_refused_with_gits_own_words() {
+    let fx = Fx::new();
+    let api = fx.project.join("api");
+    std::fs::create_dir_all(&api).unwrap();
+    git(&api, &["init", "-q", "-b", "main"]);
+    match fx.create(&api) {
+        Err(GitError::InvalidRef { reference, reason }) => {
+            assert_eq!(reference, "HEAD");
+            assert!(
+                reason.starts_with("does not resolve to a commit (fatal:"),
+                "{reason}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_folder_that_is_a_link_to_a_repository_outside_is_refused() {
     let fx = Fx::new();
     let api = fx.project.join("api");
     std::os::unix::fs::symlink(&fx.outside, &api).unwrap();
-    assert!(matches!(fx.create(&api), Err(GitError::UnsafePath(_))));
+    refused_because(fx.create(&api), &[OUTSIDE]);
     fx.outside_untouched();
 }
 
@@ -162,7 +196,7 @@ fn a_git_file_pointing_at_a_repository_outside_is_refused() {
     )
     .unwrap();
     git(&api, &["config", "core.worktree", &api.to_string_lossy()]);
-    assert!(matches!(fx.create(&api), Err(GitError::UnsafePath(_))));
+    refused_because(fx.create(&api), &[OUTSIDE]);
     fx.outside_untouched();
 }
 
@@ -178,7 +212,7 @@ fn a_folder_swapped_for_a_link_after_the_first_check_is_refused_under_the_lock()
     });
     let api = fx.project.join("api");
     committed_repo(&api);
-    assert!(matches!(fx.create(&api), Err(GitError::UnsafePath(_))));
+    refused_because(fx.create(&api), &[ANOTHER_REPOSITORY]);
     fx.outside_untouched();
 }
 
@@ -207,10 +241,7 @@ fn a_git_directory_swapped_for_a_file_to_outside_before_the_lock_is_refused_unde
     let api = fx.project.join("api");
     committed_repo(&api);
     let refused = fx.create(&api);
-    assert!(
-        matches!(refused, Err(GitError::UnsafePath(_))),
-        "{refused:?}"
-    );
+    refused_because(refused, &[ANOTHER_REPOSITORY]);
     fx.outside_untouched();
 }
 
@@ -225,10 +256,7 @@ fn a_git_directory_swapped_for_a_file_to_outside_just_before_the_add_is_refused(
     let api = fx.project.join("api");
     committed_repo(&api);
     let refused = fx.create(&api);
-    assert!(
-        matches!(refused, Err(GitError::UnsafePath(_))),
-        "{refused:?}"
-    );
+    refused_because(refused, &[REPLACED]);
     fx.outside_untouched();
 }
 
@@ -248,10 +276,7 @@ fn a_folder_swapped_for_a_link_just_before_the_add_is_refused() {
     let api = fx.project.join("api");
     committed_repo(&api);
     let refused = fx.create(&api);
-    assert!(
-        matches!(refused, Err(GitError::UnsafePath(_))),
-        "{refused:?}"
-    );
+    refused_because(refused, &[REPLACED]);
     fx.outside_untouched();
 }
 
@@ -277,10 +302,7 @@ fn a_git_directory_swapped_for_one_whose_repository_is_outside_is_refused_under_
     let api = fx.project.join("api");
     committed_repo(&api);
     let refused = fx.create(&api);
-    assert!(
-        matches!(refused, Err(GitError::UnsafePath(_))),
-        "{refused:?}"
-    );
+    refused_because(refused, &[ANOTHER_REPOSITORY]);
     fx.outside_untouched();
 }
 
@@ -324,10 +346,8 @@ fn a_git_directory_swapped_before_the_origin_fetch_never_lets_the_fetch_write_ou
     git(&api, &["remote", "add", "origin", &upstream]);
     let before = refs_and_objects(&fx.outside);
     let refused = fx.create_from(&api, true);
-    assert!(
-        matches!(refused, Err(GitError::UnsafePath(_))),
-        "{refused:?}"
-    );
+    // On Unix the new folder is another inode; elsewhere its `commondir` gives it away.
+    refused_because(refused, &[REPLACED, ANOTHER_COMMON_DIR]);
     assert_eq!(refs_and_objects(&fx.outside), before);
     assert!(!fx.outside.join(".git/FETCH_HEAD").exists());
     fx.outside_untouched();
@@ -352,10 +372,7 @@ fn a_commondir_file_written_into_the_git_directory_just_before_the_add_is_refuse
     let outside = fx.outside.to_string_lossy().into_owned();
     git(&fx.project, &["clone", "-q", &outside, "api"]);
     let refused = fx.create(&fx.project.join("api"));
-    assert!(
-        matches!(refused, Err(GitError::UnsafePath(_))),
-        "{refused:?}"
-    );
+    refused_because(refused, &[ANOTHER_COMMON_DIR]);
     fx.outside_untouched();
 }
 
@@ -389,9 +406,6 @@ fn a_git_directory_outside_is_refused_by_the_first_check_before_any_fetch() {
     )
     .unwrap();
     let refused = fx.create(&linked);
-    assert!(
-        matches!(refused, Err(GitError::UnsafePath(_))),
-        "{refused:?}"
-    );
+    refused_because(refused, &[OUTSIDE]);
     assert!(!fired.load(std::sync::atomic::Ordering::SeqCst));
 }

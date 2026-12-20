@@ -68,6 +68,12 @@ both. `messaging_off` reads each repository's own setting and answers with the r
 refusal names the repository. Only what Tamma keeps for the project counts as the person's
 choice: `.tamma/local.toml` sits in the repository, where an agent can write it.
 
+On Windows no checkout inside the folder could be made at all. The pinned Git got its
+directories as `\\?\C:\...` (what `std::fs::canonicalize` gives), and Git joins names to them with
+`/`, which is no separator in such a path, so it could not read `HEAD`. Paths handed to Git are in
+their plain form now. The swap tests accepted any refusal of one kind; each names its reason now,
+because a Git that reads nothing would otherwise look like a check that works.
+
 ## Open
 - B2: multi-repo runs under `runs/<workflow>/<name>/`, all-or-none on failure, cleanup.
 - #955 (after this PR, before B2): the other places that still make a checkout directly
