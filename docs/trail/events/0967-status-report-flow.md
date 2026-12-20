@@ -38,6 +38,12 @@ the flow needs it: an engine-1 build refuses the flow by name (tested through
 `load_for_engine`). #947 had a bug where a start used the shipped graph instead of the loaded
 one; starts now take the loaded definition.
 
+Second review: the alias moved into the engine's one start function, so a Tamma turn's start,
+a start refused while requirements are open and a retried command behave as they did under
+the old id. `started_as` comes only from that start path, never from a caller's input. The
+answer event carries the flow and version too. A step naming no primitive is refused, rather
+than falling through to the last primitive.
+
 ## What we learned
 A rule that suits one shared flow (one run per project at a time) can be wrong for the next.
 Make it a trigger rule the definition sets, not engine behaviour.

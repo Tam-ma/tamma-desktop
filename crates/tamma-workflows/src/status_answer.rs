@@ -287,18 +287,15 @@ pub struct ComputedClaimCheck {
     pub unsourced_claim_ids: Vec<String>,
 }
 
-/// Workflow definition for `status-answer` (5 stages, zero `agent.ask.person` steps).
-/// The run a status start made; an error naming why when it made none.
+/// Whether `alias` is one of the earlier ids of `flow_id`: only `status.report` has any.
+pub(crate) fn is_earlier_id(flow_id: &str, alias: &str) -> bool {
+    flow_id == DEFINITION_ID && LEGACY_IDS.contains(&alias)
+}
+
+/// The run a status start made: `status.report` starts a run on every trigger
+/// (`each_start_runs`) and needs no folder, so a start is never skipped.
 fn started_run(started: &Value) -> Result<String> {
-    started["workflow_id"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            crate::error::WorkflowError::invalid(format!(
-                "the status check did not start ({})",
-                started["reason"].as_str().unwrap_or("unknown")
-            ))
-        })
+    Ok(serde_json::from_value(started["workflow_id"].clone())?)
 }
 
 /// The flow's definition, from its shipped file (`None` when the file did not load).
@@ -2410,7 +2407,7 @@ impl Workflows {
             LocalOp::StatusClassify => self.status_classify(wf, stage_id),
             LocalOp::StatusGather => self.status_gather(wf),
             LocalOp::StatusReconcile => self.status_reconcile(wf),
-            LocalOp::StatusAnswer => self.status_answer_step(wf, stage_id),
+            LocalOp::StatusAnswer => self.status_answer_step(wf, stamp),
             LocalOp::StatusFixStale => self.status_fix_stale(wf, stage_id, stamp),
             _ => unreachable!("non-status LocalOp dispatched to run_status_answer"),
         }
@@ -2625,7 +2622,11 @@ impl Workflows {
         })
     }
 
-    fn status_answer_step(&self, wf: &WorkflowRow, _stage_id: &str) -> Result<Step> {
+    fn status_answer_step(
+        &self,
+        wf: &WorkflowRow,
+        stamp: &crate::shared_flows::FlowStamp,
+    ) -> Result<Step> {
         let gather_out = output_of(wf, "status.gather")
             .cloned()
             .unwrap_or(Value::Null);
@@ -2690,21 +2691,19 @@ impl Workflows {
         let final_check =
             verify_claims_backed_by_gather(&wf.workflow_id, &reconciled.claims, &gathered);
 
+        let mut answered = serde_json::Map::new();
+        answered.insert("projectId".into(), json!(wf.project_id));
+        answered.insert("workflowId".into(), json!(wf.workflow_id));
+        stamp.add_to(&mut answered);
+        answered.insert("claims".into(), json!(reconciled.claims.len()));
+        answered.insert("staleCount".into(), json!(reconciled.stale_items.len()));
+        answered.insert("gatherLoops".into(), json!(loop_num));
+        answered.insert("computedCheckOk".into(), json!(final_check.ok));
         self.tx(|tx| {
-            ev(
-                ANSWERED_EVENT,
-                json!({
-                    "projectId": wf.project_id,
-                    "workflowId": wf.workflow_id,
-                    "claims": reconciled.claims.len(),
-                    "staleCount": reconciled.stale_items.len(),
-                    "gatherLoops": loop_num,
-                    "computedCheckOk": final_check.ok,
-                }),
-            )
-            .tag("projectId", &wf.project_id)
-            .tag("workflowId", &wf.workflow_id)
-            .emit(tx)?;
+            ev(ANSWERED_EVENT, Value::Object(answered.clone()))
+                .tag("projectId", &wf.project_id)
+                .tag("workflowId", &wf.workflow_id)
+                .emit(tx)?;
             Ok(())
         })?;
 
@@ -2794,14 +2793,15 @@ impl Workflows {
         }))
     }
 
-    /// `workflow.start` under one of the flow's earlier ids (`status-answer`): starts
-    /// `status.report` for a person, through the shared flow's own start, and records the id it
-    /// was asked by on the run's start event (`started_as`). Answers like `workflow.start`.
+    /// A start under one of the flow's earlier ids (`status-answer`), on any start path: starts
+    /// `status.report` for a person through the shared flow's own start, on the caller's
+    /// `path`, and records the id it was asked under on the run's start event (`started_as`).
+    /// Answers like `workflow.start`.
     pub(crate) fn status_answer_alias(
         &self,
-        alias: &str,
         raw: &Value,
         principal: &str,
+        path: &crate::shared_flows::StartPath,
     ) -> Result<Value> {
         let mut input = raw["input"].as_object().cloned().unwrap_or_default();
         for key in ["brief", "title"] {
@@ -2809,10 +2809,10 @@ impl Workflows {
                 input.entry(key).or_insert_with(|| json!(v));
             }
         }
-        input.insert("started_as".into(), json!(alias));
         let mut start = json!({
             "flow_id": DEFINITION_ID,
-            "project_id": raw["project_id"],
+            // A start that named no project was the default project's, as before.
+            "project_id": raw["project_id"].as_str().unwrap_or("default"),
             "trigger": "person-request",
             "input": input,
             "wait": raw["wait"].as_bool().unwrap_or(true),
@@ -2820,8 +2820,11 @@ impl Workflows {
         if let Some(issue) = raw["issue_id"].as_str() {
             start["issue_id"] = json!(issue);
         }
-        let started = self.shared_flow_run(start, principal)?;
-        self.workflow_status(json!({"workflow_id": started_run(&started)?}))
+        let started =
+            self.shared_flow_run_by(crate::shared_flows::loaded(), start, principal, path)?;
+        let mut status = self.workflow_status(json!({"workflow_id": started_run(&started)?}))?;
+        status["replayed"] = json!(started["replayed"].as_bool().unwrap_or(false));
+        Ok(status)
     }
 
     /// Orchestrator chat entrypoint for status-shaped questions: starts and drives a real
@@ -3445,24 +3448,70 @@ mod tests {
         );
     }
 
+    /// A stale PR body beside the live decision that replaced it: fix-stale flags the PR.
+    fn stale_pr() -> Value {
+        json!([
+            {
+                "source_id": "pr-855-body", "read_in_run_id": "",
+                "entity_key": "decision:model-routing", "kind": "pull_requests",
+                "tier": "doc_or_pr_body", "seq": 1, "recorded_at": "2026-12-18T10:00:00Z",
+                "state": "awaiting_owner_approval", "title": "PR #855",
+                "summary": "PR body says awaiting approval", "waiting_on": "owner",
+                "link": "https://github.com/Tam-ma/tamma-desktop/pull/855"
+            },
+            {
+                "source_id": "lawh-model-routing", "read_in_run_id": "",
+                "entity_key": "decision:model-routing", "kind": "decision_board",
+                "tier": "live", "seq": 2, "recorded_at": "2026-12-18T12:00:00Z",
+                "state": "decided", "title": "tamma/model-routing",
+                "summary": "Owner approved decisions", "waiting_on": null,
+                "link": "https://lawh.tamma.dev/tamma/model-routing"
+            }
+        ])
+    }
+
+    /// The payloads of `event_type`, oldest first.
+    fn payloads(wfs: &Workflows, event_type: &str) -> Vec<Value> {
+        wfs.read(|c| {
+            let mut stmt =
+                c.prepare("SELECT payload FROM outbox WHERE event_type = ?1 ORDER BY rowid")?;
+            let rows = stmt
+                .query_map([event_type], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows
+                .iter()
+                .map(|p| serde_json::from_str(p).unwrap())
+                .collect())
+        })
+        .unwrap()
+    }
+
+    /// Rewrites run `id` to `graph`, its stored steps.
+    fn set_graph(wfs: &Workflows, id: &str, graph: &[StageDef]) {
+        wfs.tx(|tx| {
+            tx.execute(
+                "UPDATE workflows SET graph = ?2 WHERE workflow_id = ?1",
+                params![id, serde_json::to_string(graph)?],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
     #[test]
     fn a_run_from_before_the_shared_flow_reads_and_loops_with_the_ceilings() {
         let dir = tempfile::tempdir().unwrap();
         let wfs = open_wfs(&dir);
         seed_events(&wfs, EVENT_ROWS + 1);
-        // A flow that would read 2 events and never loop: the old run below has none of it.
-        let text = edited(|f| {
-            f["stages"][1]["params"]["event_rows"] = json!(2);
-            f["stages"][3]["params"]["max_gather_loops"] = json!(0);
-        });
         let id = start(
             &wfs,
-            &text,
-            json!({"question": OVERVIEW_QUESTION,
+            SHIPPED,
+            json!({"question": "What's the status of model-routing?",
+                   "external_sources": stale_pr(),
                    "inject_unsourced_claim_every_pass": unsourced()}),
         );
-        // What a run recorded before #957 looks like: the old id, local steps, no parameters
-        // and no pinned version.
+        // A run recorded before #957 has the old id, local steps (with no parameters) and no
+        // pinned version.
         let legacy: Vec<StageDef> = [
             ("classify", LocalOp::StatusClassify),
             ("gather", LocalOp::StatusGather),
@@ -3476,12 +3525,13 @@ mod tests {
             op,
         })
         .collect();
+        set_graph(&wfs, &id, &legacy);
         wfs.tx(|tx| {
             tx.execute(
-                "UPDATE workflows SET definition_id = 'status-answer', graph = ?2,
+                "UPDATE workflows SET definition_id = 'status-answer',
                     params = json_remove(params, '$.input.flow_version', '$.input.trigger')
                  WHERE workflow_id = ?1",
-                params![id, serde_json::to_string(&legacy)?],
+                [&id],
             )?;
             Ok(())
         })
@@ -3497,6 +3547,142 @@ mod tests {
             row.outputs["answer"]["gather_loops"].as_u64(),
             Some(u64::from(MAX_GATHER_LOOPS))
         );
+        // Its events name the id it ran under and no version: never a null one.
+        let flagged = payloads(&wfs, STALE_FLAGGED_EVENT);
+        let answered = payloads(&wfs, ANSWERED_EVENT);
+        assert_eq!(flagged.len(), 1, "{flagged:?}");
+        assert_eq!(answered.len(), 1, "{answered:?}");
+        for payload in flagged.iter().chain(&answered) {
+            assert_eq!(payload["flowId"], "status-answer", "{payload}");
+            assert!(payload.get("flowVersion").is_none(), "{payload}");
+        }
+    }
+
+    #[test]
+    fn the_answer_and_the_stale_flags_carry_the_flow_and_the_pinned_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = open_wfs(&dir);
+        let id = start(
+            &wfs,
+            SHIPPED,
+            json!({"question": "Did we decide model-routing?", "external_sources": stale_pr()}),
+        );
+        finish(&wfs, &id);
+        let flagged = payloads(&wfs, STALE_FLAGGED_EVENT);
+        let answered = payloads(&wfs, ANSWERED_EVENT);
+        assert_eq!(flagged.len(), 1, "{flagged:?}");
+        assert_eq!(answered.len(), 1, "{answered:?}");
+        for payload in flagged.iter().chain(&answered) {
+            assert_eq!(payload["flowId"], DEFINITION_ID, "{payload}");
+            assert_eq!(payload["flowVersion"], "1.0.0", "{payload}");
+            assert_eq!(payload["workflowId"], id.as_str(), "{payload}");
+        }
+    }
+
+    #[test]
+    fn an_answer_whose_run_lost_its_gather_step_fails_instead_of_looping_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = open_wfs(&dir);
+        let id = start(
+            &wfs,
+            SHIPPED,
+            json!({"question": "Is it done?", "inject_unsourced_claim_every_pass": unsourced()}),
+        );
+        // The load never lets a definition drop its gather: only a changed stored run can.
+        let row = wfs.read(|c| crate::engine::load_workflow(c, &id)).unwrap();
+        let without: Vec<StageDef> = row
+            .graph
+            .into_iter()
+            .filter(|s| s.id() != "gather")
+            .collect();
+        set_graph(&wfs, &id, &without);
+        // The step's error ends the drive: the run holds it, not completed.
+        let _ = wfs.drive(&id);
+        let row = wfs.read(|c| crate::engine::load_workflow(c, &id)).unwrap();
+        assert_ne!(row.status, "completed");
+        let why = format!("{:?}", row.escalation);
+        assert!(
+            why.contains("the status flow has no status.gather step"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_step_naming_no_primitive_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = open_wfs(&dir);
+        let id = start(&wfs, SHIPPED, json!({"question": "Is it done?"}));
+        let mut row = wfs.read(|c| crate::engine::load_workflow(c, &id)).unwrap();
+        if let StageDef::Action { action, .. } = &mut row.graph[0] {
+            *action = "repos.erase".into();
+        }
+        set_graph(&wfs, &id, &row.graph);
+        let _ = wfs.drive(&id);
+        let row = wfs.read(|c| crate::engine::load_workflow(c, &id)).unwrap();
+        assert_ne!(row.status, "completed");
+        let why = format!("{:?}", row.escalation);
+        assert!(
+            why.contains("repos.erase is not a shared flow primitive"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_flow_asking_for_more_rows_of_any_source_than_its_ceiling_reads_the_ceiling() {
+        // (parameter, ceiling, what the note calls the rows, seeds ceiling + 1 rows)
+        let cases: [(&str, usize, &str, &str); 3] = [
+            (
+                "run_rows",
+                RUN_ROWS,
+                "runs",
+                "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                    project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                    graph, accepted, outputs, created_at, updated_at)
+                 SELECT 'wf-seed-' || i, 'adl.plan', 1, 'D' || i, 'proj-1', 'c-' || i,
+                    'completed', 0, 0, 0, '{}', '[]', '{}', '{}',
+                    '2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z' FROM n",
+            ),
+            (
+                "note_rows",
+                NOTE_ROWS,
+                "thread notes",
+                "INSERT INTO orc_messages (message_id, channel, direction, project_id, kind, body,
+                    state, created_at)
+                 SELECT 'm-' || i, 'thread:t-1', 'in', 'proj-1', 'note', '{\"text\":\"note\"}',
+                    'sent', '2026-12-18T00:00:00Z' FROM n",
+            ),
+            (
+                "link_rows",
+                LINK_ROWS,
+                "linked issues",
+                "INSERT INTO issue_links (thread_id, project_id, issue_ref, blocked_by_project_id,
+                    state, created_at, updated_at)
+                 SELECT 't-' || i, 'proj-1', 'I-' || i, 'proj-2', 'open',
+                    '2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z' FROM n",
+            ),
+        ];
+        for (param, ceiling, what, seed) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let wfs = open_wfs(&dir);
+            wfs.tx(|tx| {
+                tx.execute(
+                    &format!(
+                        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) {seed}"
+                    ),
+                    [i64::try_from(ceiling + 1).unwrap()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let text = edited(|f| f["stages"][1]["params"][param] = json!(1_000_000));
+            let id = start(&wfs, &text, json!({"question": OVERVIEW_QUESTION}));
+            let row = finish(&wfs, &id);
+            let notes = row.outputs["gather"]["notes"].to_string();
+            assert!(
+                notes.contains(&format!("Searched the newest {ceiling} {what} only.")),
+                "{param}: {notes}"
+            );
+        }
     }
 
     #[test]

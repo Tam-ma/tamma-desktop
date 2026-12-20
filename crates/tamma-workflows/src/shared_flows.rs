@@ -54,6 +54,9 @@ pub const PINNED_VERSION: &str = "flow_version";
 /// (`requires.engine`), and a newer one than this engine is refused.
 pub const ENGINE_API_VERSION: u32 = 2;
 
+/// The input field naming the earlier id a start was asked under (see [`StartPath`]).
+pub(crate) const STARTED_AS: &str = "started_as";
+
 /// Every shared flow the app ships, as `(id, definition)`: each version is its own file,
 /// `flows/<id>/<major.minor.patch>.json`, never changed once shipped.
 const SHIPPED: &[(&str, &str)] = &[
@@ -397,6 +400,18 @@ fn check(id: &str, text: &str, this_engine: u32) -> std::result::Result<SharedFl
             return Err(format!("the deliverable {deliverable} is not a step"));
         }
     }
+    // The status report's callers read its answer: that step is what it delivers.
+    if flow.id == crate::status_answer::DEFINITION_ID {
+        let answer = flow.stages.iter().find_map(|s| match s {
+            StageDef::Action {
+                stage_id, action, ..
+            } if action == "status.answer" => Some(stage_id.as_str()),
+            _ => None,
+        });
+        if answer.is_none() || flow.deliverable.as_deref() != answer {
+            return Err("the deliverable must be the status.answer step".into());
+        }
+    }
     // A primitive that reads another's output comes after it.
     let actions: Vec<&str> = flow
         .stages
@@ -505,6 +520,31 @@ pub struct FlowStamp {
     pub workflow_id: String,
     /// The trigger `workflow.shared.run` checked against the flow's list.
     pub trigger: Option<String>,
+}
+
+impl FlowStamp {
+    /// Adds `flowId` and `flowVersion` to an event's payload. A run started before its flow
+    /// was a shared flow pinned no version: the field is left out, never null.
+    pub(crate) fn add_to(&self, payload: &mut serde_json::Map<String, Value>) {
+        payload.insert("flowId".into(), json!(self.flow_id));
+        if let Some(version) = &self.flow_version {
+            payload.insert("flowVersion".into(), json!(version));
+        }
+    }
+}
+
+/// What the start path a shared flow was reached by applies to the run, as it would to any
+/// other start made that way: a `workflow.start` under the status flow's earlier ids keeps its
+/// caller's path (a turn's approved start, a start refused while requirements are open, a
+/// retried command). [`Workflows::shared_flow_run`] uses the default: none of them.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StartPath {
+    pub approved_proposal: bool,
+    pub unless_open_on: Option<String>,
+    pub command_id: Option<String>,
+    /// The earlier id the start was asked under; kept only for `status.report` and only when
+    /// it is one of that flow's earlier ids.
+    pub started_as: Option<String>,
 }
 
 /// What `repos.record` changed in a project's repository list. Counts and names only.
@@ -629,7 +669,9 @@ impl Workflows {
         }
     }
 
-    /// Runs one step of a shared flow.
+    /// Runs one step of a shared flow. The run's steps are those of a definition the load
+    /// checked, parameters included; a step naming no primitive (a run whose stored steps were
+    /// changed) is refused.
     pub(crate) fn run_shared_action(
         &self,
         wf: &WorkflowRow,
@@ -637,7 +679,6 @@ impl Workflows {
         action: &str,
         params: &Value,
     ) -> Result<Step> {
-        check_params(action, params)?;
         match action {
             "repos.find" => self.repos_find(wf, params_of(action, params)?),
             "repos.record" => self.repos_record(wf, &params_of::<RecordParams>(action, params)?),
@@ -656,8 +697,10 @@ impl Workflows {
             "status.fix_stale" => {
                 self.run_status_answer(wf, stage_id, LocalOp::StatusFixStale, &stamp(wf))
             }
-            // `check_params` above knows every primitive: what is left is `repos.report`.
-            _ => self.repos_report(wf, stage_id),
+            "repos.report" => self.repos_report(wf, stage_id),
+            other => Err(WorkflowError::invalid(format!(
+                "{other} is not a shared flow primitive"
+            ))),
         }
     }
 
@@ -831,6 +874,17 @@ impl Workflows {
 
     /// [`Self::shared_flow_run`] over the definitions in `flows`.
     pub fn shared_flow_run_in(&self, flows: &Loaded, raw: Value, principal: &str) -> Result<Value> {
+        self.shared_flow_run_by(flows, raw, principal, &StartPath::default())
+    }
+
+    /// [`Self::shared_flow_run_in`] reached by `path`.
+    pub(crate) fn shared_flow_run_by(
+        &self,
+        flows: &Loaded,
+        raw: Value,
+        principal: &str,
+        path: &StartPath,
+    ) -> Result<Value> {
         let flow_id = raw["flow_id"].as_str().unwrap_or_default();
         if let Some(off) = flows.broken(flow_id) {
             // Said once per flow and version while this process runs; every start is refused.
@@ -909,6 +963,16 @@ impl Workflows {
         };
         input.insert("trigger".into(), json!(trigger));
         input.insert(PINNED_VERSION.into(), json!(flow.version.to_string()));
+        // Only the start path says which earlier id a start came under: never the caller's input.
+        input.remove(STARTED_AS);
+        if let Some(alias) = path
+            .started_as
+            .as_deref()
+            .filter(|alias| crate::status_answer::is_earlier_id(&flow.id, alias))
+        {
+            input.insert(STARTED_AS.into(), json!(alias));
+        }
+        let mut replayed = None;
         let workflow_id = {
             let _one_start = crate::service::lock(&self.shared_flow_starts);
             let going = if rule.each_start_runs {
@@ -955,7 +1019,11 @@ impl Workflows {
                 if let Some(issue) = raw["issue_id"].as_str().filter(|_| rule.each_start_runs) {
                     start["issue_id"] = json!(issue);
                 }
-                let started = self.start_shared_flow(start, principal, flow.definition())?;
+                if let Some(command_id) = &path.command_id {
+                    start["command_id"] = json!(command_id);
+                }
+                let started = self.start_shared_flow(start, principal, flow.definition(), path)?;
+                replayed = started["replayed"].as_bool();
                 serde_json::from_value::<String>(started["workflow_id"].clone())?
             }
         };
@@ -963,7 +1031,12 @@ impl Workflows {
         if raw["wait"].as_bool().unwrap_or(false) {
             self.drive(&workflow_id)?;
         }
-        reply(&workflow_id, None)
+        let mut answer = reply(&workflow_id, None)?;
+        // A retried command (only a start path carries one) says it was answered from before.
+        if path.command_id.is_some() {
+            answer["replayed"] = json!(replayed.unwrap_or(false));
+        }
+        Ok(answer)
     }
 }
 

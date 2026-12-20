@@ -2466,13 +2466,6 @@ impl Workflows {
 
     /// `workflow.start`.
     pub fn workflow_start(&self, raw: Value, principal: &str) -> Result<Value> {
-        // The status flow's ids from before it was shared start `status.report` for a person.
-        if let Some(alias) = raw["definition_id"]
-            .as_str()
-            .filter(|id| crate::status_answer::LEGACY_IDS.contains(id))
-        {
-            return self.status_answer_alias(alias, &raw, principal);
-        }
         self.start_workflow(raw, principal, false, None, None)
     }
 
@@ -2487,8 +2480,15 @@ impl Workflows {
         raw: Value,
         principal: &str,
         flow: WorkflowDefinition,
+        path: &crate::shared_flows::StartPath,
     ) -> Result<Value> {
-        self.start_workflow(raw, principal, false, None, Some(flow))
+        self.start_workflow(
+            raw,
+            principal,
+            path.approved_proposal,
+            path.unless_open_on.as_deref(),
+            Some(flow),
+        )
     }
 
     /// A start a Tamma turn makes on its own (#529): refused, in the start's own transaction,
@@ -2522,6 +2522,20 @@ impl Workflows {
         unless_open_on: Option<&str>,
         shared_flow: Option<WorkflowDefinition>,
     ) -> Result<Value> {
+        // The status flow's ids from before it was shared start `status.report`, on every start
+        // path, which still applies to the run as it did.
+        if let Some(alias) = raw["definition_id"]
+            .as_str()
+            .filter(|id| shared_flow.is_none() && crate::status_answer::LEGACY_IDS.contains(id))
+        {
+            let path = crate::shared_flows::StartPath {
+                approved_proposal,
+                unless_open_on: unless_open_on.map(str::to_owned),
+                command_id: raw["command_id"].as_str().map(str::to_owned),
+                started_as: Some(alias.to_owned()),
+            };
+            return self.status_answer_alias(&raw, principal, &path);
+        }
         let mut p: StartParams = parse(raw)?;
         // A shared flow starts only through `workflow.shared.run`, which checks its trigger and
         // its rule; no other start (a person's, a turn's, a schedule's) can run one.
@@ -2840,7 +2854,10 @@ impl Workflows {
                 started["design_step"] = record.clone();
             }
             // A start made under an id the flow had before (`workflow.start status-answer`).
-            if let Some(alias) = wf.params["input"]["started_as"].as_str() {
+            if let Some(alias) = wf.params["input"][crate::shared_flows::STARTED_AS]
+                .as_str()
+                .filter(|alias| crate::status_answer::is_earlier_id(&wf.definition_id, alias))
+            {
                 started["started_as"] = json!(alias);
             }
             // The folders only: where the run's commands may write.

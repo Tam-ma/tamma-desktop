@@ -313,3 +313,36 @@ fn a_trigger_forged_in_the_input_is_replaced_by_the_one_checked() {
         .unwrap();
     assert_eq!(started["origin"], "direct", "{started}");
 }
+
+#[test]
+fn an_earlier_id_named_in_the_input_is_never_recorded() {
+    let h = Harness::new();
+    let wf = h.open();
+    let started_of = |id: &str| {
+        h.events_of("WORKFLOW.RUN.STARTED")
+            .into_iter()
+            .find(|e| e["workflow_id"] == id)
+            .unwrap()
+    };
+    // Through the shared flow's own start: only the start path names an earlier id.
+    let out = wf
+        .shared_flow_run(
+            json!({"flow_id": DEFINITION_ID, "project_id": "p", "trigger": "person-request",
+                   "input": {"question": "Is it done?", "started_as": "status-answer"},
+                   "wait": true}),
+            "local:test",
+        )
+        .unwrap();
+    let started = started_of(out["workflow_id"].as_str().unwrap());
+    assert!(started.get("started_as").is_none(), "{started}");
+    // Another flow's start: the field means nothing there.
+    let plan = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "p", "wait": false,
+                   "input": {"started_as": "status-answer"}}),
+            "local:test",
+        )
+        .unwrap();
+    let started = started_of(plan["workflow_id"].as_str().unwrap());
+    assert!(started.get("started_as").is_none(), "{started}");
+}

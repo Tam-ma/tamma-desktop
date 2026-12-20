@@ -1,7 +1,9 @@
 import type { WorkflowRunState } from "../ipc/types";
 
-/** The `status-answer` flow's definition ids (tammad `status_answer::DEFINITION_ID` and its alias). */
-/** `status.report` is the shared flow; the older ids still name runs recorded before it. */
+/**
+ * The status flow's definition ids: `status.report`, the shared flow (tammad
+ * `status_answer::DEFINITION_ID`), and its earlier ids, which still name runs recorded before it.
+ */
 export const STATUS_ANSWER_DEFINITIONS: readonly string[] = ["status.report", "status-answer", "adl.status-answer"];
 
 /**

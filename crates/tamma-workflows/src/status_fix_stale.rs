@@ -284,11 +284,7 @@ fn base_payload(
     p.insert("projectId".into(), json!(wf.project_id));
     p.insert("workflowId".into(), json!(wf.workflow_id));
     // The flow and the full version the run pinned (`status.report` is a shared local flow).
-    // A run started before it was one pinned no version: the field is left out, never null.
-    p.insert("flowId".into(), json!(stamp.flow_id));
-    if let Some(version) = &stamp.flow_version {
-        p.insert("flowVersion".into(), json!(version));
-    }
+    stamp.add_to(&mut p);
     p.insert("entityKey".into(), json!(item.entity_key));
     p.insert("staleSourceId".into(), json!(item.stale_source_id));
     p.insert("staleLink".into(), json!(item.stale_link));
