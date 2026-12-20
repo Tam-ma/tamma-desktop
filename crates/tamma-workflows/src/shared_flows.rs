@@ -1061,7 +1061,7 @@ impl Workflows {
         reason: &str,
     ) -> Result<()> {
         self.tx(|tx| {
-            ev(
+            let mut e = ev(
                 UNAVAILABLE_EVENT,
                 json!({
                     "flowId": flow_id,
@@ -1069,9 +1069,12 @@ impl Workflows {
                     "trigger": trigger,
                     "reason": reason,
                 }),
-            )
-            .tag("projectId", project_id.unwrap_or_default())
-            .emit(tx)
+            );
+            // A machine-wide flow (no project) is tagged with none.
+            if let Some(project) = project_id {
+                e = e.tag("projectId", project);
+            }
+            e.emit(tx)
         })
     }
 
