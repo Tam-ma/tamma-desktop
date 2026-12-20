@@ -124,7 +124,8 @@ an empty list says "not searched yet" until a search has looked.
   and it takes absolute paths only (#981).
 - The loader still accepts some things the format schema refuses (#978).
 - The SaaS port of shared local flows and of `project_repos` (Tam-ma/tamma).
-- Chat: the model cannot yet start the flow or list repos (`chat-request` is declared, not wired).
+- Chat: the model cannot yet start the flow or list repos. The flow has no `chat-request`
+  trigger until something fires it (TAM-128).
 - Worktree stage `run.worktrees.prepare` (next PR) and per-repo delivery (after it).
 - Copy mode for projects without Git is #942, not part of this stack.
 - #962 W0 TODO: the run row's integer `definition_version` holds only the flow's major; the
