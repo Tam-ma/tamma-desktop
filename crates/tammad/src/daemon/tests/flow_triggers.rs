@@ -1,12 +1,14 @@
 use super::*;
 use serde_json::json;
 use tamma_workflows::shared_flows::{self, trigger, REPOS_DISCOVER};
+use tokio::sync::broadcast::error::RecvError;
 
 /// The made-up flow takes `project-added` only, and a start by any other trigger is refused: a
 /// run of it means adding a project fired that one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adding_a_project_fires_the_project_added_trigger() {
-    let dir = tempfile::tempdir().unwrap();
+    // Not the default `.tmp…` name: a project is never added inside a hidden folder.
+    let dir = tempfile::Builder::new().prefix("flow").tempdir().unwrap();
     let mut config = DaemonConfig::new(StateRoot::open(&dir.path().join("state")).unwrap());
     config.schedule_tick = None;
     config.workflow_ports_injected = true;
@@ -48,7 +50,10 @@ async fn adding_a_project_fires_the_project_added_trigger() {
             if let Some(run) = rows.iter().find(|w| w["definition_id"] == REPOS_DISCOVER) {
                 break run.clone();
             }
-            updates.recv().await.unwrap();
+            // Having missed some updates is as good as one: look again.
+            if let Err(RecvError::Closed) = updates.recv().await {
+                panic!("the store closed");
+            }
         }
     })
     .await

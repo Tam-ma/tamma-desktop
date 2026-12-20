@@ -21,6 +21,11 @@ misspelled step key that the schema refuses, and the check took a start folder o
 that every search refuses. Both now read a definition with one function, and the search and its
 inputs schema share one pattern.
 
+Triggers became a closed list. A published version with a misspelled trigger would never start and
+could not be corrected, because versions are never changed. The loader, the check and
+`workflow.shared.run` now take only the names some call site fires, and each name is one constant
+that the call site uses too.
+
 ## What we learned
 A JSON Schema validator's message quotes the value that failed, and its instance path holds the
 author's own keys. Both can carry a secret into a public CI log, so a finding is a code and a
@@ -35,6 +40,9 @@ variable, so one build and four parallel runs covered 78 of them in about a minu
 and showed missing tests. A test that puts several faults in one definition stops at the first
 check, so each refusal needs its own definition.
 
+`tempfile::tempdir()` makes a folder named `.tmp…`. Adding a project refuses a hidden folder, so a
+test that adds one needs a named prefix.
+
 `apps/desktop/src-tauri` has its own `Cargo.lock`. Moving a test dependency of a workspace crate to
 a normal one changes that file too, and only a `--locked` command there shows it.
 
@@ -42,4 +50,6 @@ CI starts by itself only for pull requests into `main`. A stacked one needs
 `gh workflow run ci-and-security.yml --ref <branch>`.
 
 ## Open
-- The store reader, and resolving a `requires.flows` range when a run starts (#962 W0, second PR).
+- The store reader (#962 W0, second PR).
+- Resolving and pinning a `requires.flows` range when a run starts: with the first action that takes
+  a `flow` parameter.
