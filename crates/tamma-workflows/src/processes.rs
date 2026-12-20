@@ -43,7 +43,7 @@ use tamma_core::long_lived::{RecordSink, Spawned};
 use crate::engine::{Step, WorkflowRow};
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
-use crate::shared_flows::FlowStamp;
+use crate::shared_flows::{trigger, FlowStamp};
 use crate::Workflows;
 
 pub use tamma_core::long_lived::LongLived as ProcessKind;
@@ -102,9 +102,6 @@ pub const REPORT: crate::shared_flows::Primitive = crate::shared_flows::Primitiv
     outcomes: &[outcome::STOPPED, outcome::PARTIAL, outcome::NOTHING],
     after: &["processes.stop"],
 };
-
-/// The trigger a run's end starts the flow with.
-pub const RUN_ENDED: &str = "run-ended";
 
 /// The code's caps. A flow may ask for less, never more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1422,6 +1419,34 @@ impl Workflows {
         self.start_stop_on_run_end(&project);
     }
 
+    /// When Tamma starts: the stop flow starts once for each project with a process still
+    /// recorded open by a run that ended. Such a process outlived the daemon that would have
+    /// stopped it (a crash, or a follow-up of [`StopReruns`], which only memory holds), and no
+    /// later run may end in its project. The host provides the flows before this.
+    pub(crate) fn stop_left_processes_at_start(&self) {
+        let projects: Result<Vec<String>> = self.read(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT DISTINCT p.project_id FROM recorded_processes p
+                 WHERE p.ended_at IS NULL AND NOT {RUN_LIVE} ORDER BY p.project_id"
+            ))?;
+            let rows = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        });
+        match projects {
+            Ok(projects) => {
+                for project in projects {
+                    self.start_stop_on_run_end(&project);
+                }
+            }
+            Err(e) => tracing::warn!(
+                code = e.stable_code().unwrap_or("internal"),
+                "processes left before this start not read"
+            ),
+        }
+    }
+
     /// Starts the stop flow for `project` on `run-ended`. A run of it already going answers
     /// the trigger, but may have listed before this run ended: the trigger then waits for that
     /// run's end, which starts one follow-up for all that wait ([`Self::stop_rerun_after`]).
@@ -1433,7 +1458,7 @@ impl Workflows {
             json!({
                 "flow_id": STOP_FLOW,
                 "project_id": project,
-                "trigger": RUN_ENDED,
+                "trigger": trigger::RUN_ENDED,
                 "wait": false,
             }),
             "tamma:run-end",
@@ -1447,7 +1472,7 @@ impl Workflows {
             _ if reply["reason"] == crate::shared_flows::UNAVAILABLE => self.say_flow_unavailable(
                 STOP_FLOW,
                 Some(project),
-                RUN_ENDED,
+                trigger::RUN_ENDED,
                 crate::shared_flows::UNAVAILABLE,
             ),
             Some(id) if reply["skipped"] == false => {

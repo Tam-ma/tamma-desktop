@@ -37,7 +37,9 @@ use crate::engine::{StageDef, Step, WorkflowRow};
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::processes::{RecordedRow, Seen};
-use crate::shared_flows::{FlowRange, FlowStamp, Loaded, SharedFlow, DISABLED_EVENT, UNAVAILABLE};
+use crate::shared_flows::{
+    trigger, FlowRange, FlowStamp, Loaded, SharedFlow, DISABLED_EVENT, UNAVAILABLE,
+};
 use crate::Workflows;
 
 pub const CHECK_FLOW: &str = "machine.load.check";
@@ -45,11 +47,6 @@ pub const CHECK_FLOW: &str = "machine.load.check";
 pub const CHECKED_EVENT: &str = "MACHINE.LOAD.CHECKED";
 /// Recorded when the gate holds a heavy step, lets it go, or it leaves the queue.
 pub const HELD_EVENT: &str = "MACHINE.LOAD.HELD";
-/// The trigger `load.leftovers` starts its stop flow with.
-pub const LEFTOVERS_TRIGGER: &str = "load-leftovers";
-/// In `load.leftovers`'s `stop_on`: the gate, holding a heavy step, starts the stop flow for
-/// the asking project's leftovers (once per hold).
-pub const HEAVY_HOLD: &str = "heavy-hold";
 /// What asked for the check, in the event that says the gate has none.
 const HEAVY_STEP: &str = "heavy-step";
 
@@ -514,11 +511,11 @@ impl JudgeParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LeftoverParams {
-    /// The flow that stops leftovers (started on [`LEFTOVERS_TRIGGER`]). What it lists is what
+    /// The flow that stops leftovers (started on [`trigger::LOAD_LEFTOVERS`]). What it lists is what
     /// counts as left over.
     pub flow: String,
     /// The triggers on which leftovers start `flow`. On any other trigger they are counted and
-    /// reported, never stopped. [`HEAVY_HOLD`] lets the gate start it when it holds a heavy
+    /// reported, never stopped. [`trigger::HEAVY_HOLD`] lets the gate start it when it holds a heavy
     /// step. Each other entry is one of the check's own triggers.
     pub stop_on: Vec<String>,
 }
@@ -539,10 +536,11 @@ pub(crate) fn check_leftovers(flow: &SharedFlow) -> std::result::Result<(), Stri
     match ask
         .stop_on
         .iter()
-        .find(|t| *t != HEAVY_HOLD && !flow.triggers.contains_key(*t))
+        .find(|t| *t != trigger::HEAVY_HOLD && !flow.triggers.contains_key(*t))
     {
         Some(unknown) => Err(format!(
-            "load.leftovers stops on {unknown}, which is neither {HEAVY_HOLD} nor a trigger of the flow"
+            "load.leftovers stops on {unknown}, which is neither {} nor a trigger of the flow",
+            trigger::HEAVY_HOLD
         )),
         None => Ok(()),
     }
@@ -1054,7 +1052,7 @@ impl LoadGate {
                 read: read.clamped(),
                 judge: judge.clamped(),
                 stop_on_hold: StopFlow::of(flow)
-                    .filter(|(_, ask)| ask.stop_on.iter().any(|t| t == HEAVY_HOLD))
+                    .filter(|(_, ask)| ask.stop_on.iter().any(|t| t == trigger::HEAVY_HOLD))
                     .map(|(stop, _)| stop),
                 version: Some(flow.version.to_string()),
                 off: None,
@@ -1690,7 +1688,8 @@ impl Workflows {
         let list = match stop.lists(&self.shared_flows()) {
             Ok(list) => list,
             Err(why) => {
-                if let Err(e) = self.say_flow_unavailable(&stop.id, Some(project), HEAVY_HOLD, why)
+                if let Err(e) =
+                    self.say_flow_unavailable(&stop.id, Some(project), trigger::HEAVY_HOLD, why)
                 {
                     tracing::warn!(
                         code = e.stable_code().unwrap_or("internal"),
@@ -1730,7 +1729,7 @@ impl Workflows {
             json!({
                 "flow_id": flow,
                 "project_id": project,
-                "trigger": LEFTOVERS_TRIGGER,
+                "trigger": trigger::LOAD_LEFTOVERS,
                 "wait": wait,
             }),
             "tamma:machine-load",

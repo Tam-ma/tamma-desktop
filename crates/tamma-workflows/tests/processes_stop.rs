@@ -565,6 +565,54 @@ fn a_drive_that_fails_still_stops_what_its_ended_run_left() {
     assert_eq!(os.sent()[0].1, Signal::Term);
 }
 
+/// A restart loses the follow-ups that waited, and no later run may end in the project: the
+/// next start stops what ended runs left, once per project. A live run's process stays.
+#[test]
+fn a_start_stops_what_ended_runs_left_before_it_once_per_project() {
+    let (h, _repo) = Harness::new().with_git();
+    let before = open(&h);
+    let pids = [4242, 4343, 5353, 6464];
+    let os = Os::with(&pids.map(|pid| (pid, Seen::Alive(111))));
+    before.set_process_control(os.clone());
+    let left = [
+        left_behind(&h, &before, "one", 4242),
+        left_behind(&h, &before, "one", 4343),
+        left_behind(&h, &before, "two", 5353),
+    ];
+    let live = live_run(&before);
+    std::mem::forget(recording(before.run_recorder(&live), || {
+        started(ProcessKind::Preview, 6464, true)
+    }));
+    let kept = last_record_id(&h);
+    drop(before);
+    assert!(os.sent().is_empty());
+
+    let after = open(&h);
+    after.set_process_control(os.clone());
+    after.recover().unwrap();
+    for id in left {
+        assert_eq!(row_end(&h, id).as_deref(), Some("stopped"));
+    }
+    assert_eq!(row_end(&h, kept), None, "its run goes on");
+    let runs: Vec<(Value, Value)> = h
+        .events_of(REPORT_EVENT)
+        .iter()
+        .map(|e| (e["projectId"].clone(), e["trigger"].clone()))
+        .collect();
+    assert_eq!(
+        runs,
+        [
+            (json!("one"), json!("run-ended")),
+            (json!("two"), json!("run-ended"))
+        ]
+    );
+    // The next start finds nothing left.
+    let again = open(&h);
+    again.set_process_control(os);
+    again.recover().unwrap();
+    assert_eq!(h.events_of(REPORT_EVENT).len(), 2);
+}
+
 /// With no stop flow provided, a run that leaves processes stops nothing, and an event says
 /// the flow is unavailable; a person's start is answered with the same reason. A run that left
 /// nothing says nothing.
