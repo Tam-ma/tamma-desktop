@@ -712,6 +712,13 @@ impl BrainService {
         Ok(self.store.settings()?.tamma_ai_enabled)
     }
 
+    /// The engine new runs use while Tamma AI is on, `None` while it is off (only this
+    /// computer's own flows run then). Local state only: no network I/O, no keychain read.
+    pub fn active_engine(&self) -> BrainResult<Option<Engine>> {
+        let s = self.store.settings()?;
+        Ok(s.tamma_ai_enabled.then(|| s.route().engine()))
+    }
+
     /// `brain.status` — never includes the seat value, refresh value, device code or private
     /// key material.
     pub fn status(&self) -> BrainResult<Value> {

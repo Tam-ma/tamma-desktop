@@ -132,11 +132,6 @@ export type LiveConnectionState = "connected" | "draining" | "disconnected";
 
 export type ExternalTarget = { kind: "url"; url: string } | { kind: "simulator" };
 
-export interface CommandError {
-  code: string;
-  message: string;
-}
-
 // ---------------------------------------------------------------------------
 // Daemon projection types
 // ---------------------------------------------------------------------------

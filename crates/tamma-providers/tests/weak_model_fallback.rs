@@ -133,7 +133,10 @@ impl Rig {
             "workflow_id": wf, "run_id": wf, "role": role, "task": "work",
             "input": "do it", "long_task": true,
         });
-        if tamma_providers::roles::work_role_id(Some(role)) == "reviewer" {
+        if matches!(
+            tamma_providers::roles::recorded_role(Some(role)).as_str(),
+            "reviewer" | "pentester"
+        ) {
             turn["review_authors"] = json!(["claude-msd"]);
             turn["review_author_models"] = json!(["claude-opus-5-5"]);
         }
@@ -162,8 +165,7 @@ fn selected(r: &Value) -> &str {
 /// The whole story for one routing role (see the module docs).
 fn falls_back_to_a_comparable_model(role: &str) {
     let rig = Rig::new();
-    let work_role = tamma_providers::roles::work_role_id(Some(role)).to_owned();
-    rig.rank(&work_role);
+    rig.rank(&tamma_providers::roles::canonical_role(role));
     rig.reads("claude-hamza", 100.0);
     let wf = format!("wf-{role}");
 
@@ -247,10 +249,8 @@ macro_rules! every_role {
         #[test]
         fn every_routing_role_in_the_catalog_is_covered() {
             let covered = [$($role),*];
-            for work in tamma_providers::roles::WORK_ROLES {
-                for role in work.routing_roles {
-                    assert!(covered.contains(role), "no test for `{role}`");
-                }
+            for role in tamma_providers::roles::CanonicalRole::ALL {
+                assert!(covered.contains(&role.as_str()), "no test for `{role}`");
             }
         }
     };
@@ -258,20 +258,29 @@ macro_rules! every_role {
 
 every_role! {
     orchestrator => "orchestrator",
-    planner => "planner",
+    product_owner => "product_owner",
+    developer => "developer",
+    devops => "devops",
+    sre => "sre",
+    tester => "tester",
     architect => "architect",
+    reviewer => "reviewer",
+    pentester => "pentester",
+    tech_writer => "tech_writer",
+    ux_designer => "ux_designer",
+    researcher => "researcher",
+    dba => "dba",
+    scrum_master => "scrum_master",
+    support => "support",
+    // Older names stages and v1/v2 runs still route by.
+    planner => "planner",
     implementer => "implementer",
     debugger => "debugger",
     repairer => "repairer",
-    devops => "devops",
-    researcher => "researcher",
     analyst => "analyst",
-    triager => "triager",
-    ux_designer => "ux-designer",
-    tester => "tester",
-    reviewer => "reviewer",
     security => "security",
-    tech_writer => "tech-writer",
+    older_ux_designer => "ux-designer",
+    older_tech_writer => "tech-writer",
 }
 
 #[test]

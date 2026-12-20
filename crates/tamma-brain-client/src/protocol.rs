@@ -10,6 +10,7 @@
 //! request types that the server marks `deny_unknown_fields` keep that attribute here too.
 
 use serde::{Deserialize, Serialize};
+pub use tamma_core::roles::CanonicalRole;
 
 /// Protocol version string echoed in every response.
 pub const PROTOCOL_VERSION: &str = "v1";
@@ -128,27 +129,114 @@ pub enum CellPool {
     Saas,
 }
 
-/// Agent role a step must be executed as.
+/// Agent role a step must be executed as (D15-1).
+///
+/// The 15 canonical roles ([`tamma_core::roles::CanonicalRole`]) plus the three v1/v2 names a
+/// run started before v3 still sends: `planner`, `implementer` and `repairer`. Those keep
+/// their own name on the wire and their step semantics here (a repairer's step reads the last
+/// check output, a planner's step saves the plan), and route as their canonical role
+/// ([`Role::canonical`]): `architect`, `developer`, `developer`. Any other name, `triager`
+/// included, fails to deserialize, so a directive carrying it is rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
-    Planner,
-    Implementer,
-    Tester,
-    Repairer,
-    Reviewer,
     Orchestrator,
+    ProductOwner,
+    Developer,
+    Devops,
+    Sre,
+    Tester,
+    Architect,
+    Reviewer,
+    Pentester,
+    TechWriter,
+    UxDesigner,
+    Researcher,
+    Dba,
+    ScrumMaster,
+    Support,
+    /// v1/v2: routes as [`Role::Architect`].
+    Planner,
+    /// v1/v2: routes as [`Role::Developer`].
+    Implementer,
+    /// v1/v2: routes as [`Role::Developer`].
+    Repairer,
 }
 
 impl Role {
+    /// The 15 canonical roles, in [`tamma_core::roles::CanonicalRole::ALL`]'s order.
+    pub const ALL_CANONICAL: [Role; 15] = [
+        Role::Orchestrator,
+        Role::ProductOwner,
+        Role::Developer,
+        Role::Devops,
+        Role::Sre,
+        Role::Tester,
+        Role::Architect,
+        Role::Reviewer,
+        Role::Pentester,
+        Role::TechWriter,
+        Role::UxDesigner,
+        Role::Researcher,
+        Role::Dba,
+        Role::ScrumMaster,
+        Role::Support,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Role::Planner => "planner",
             Role::Implementer => "implementer",
-            Role::Tester => "tester",
             Role::Repairer => "repairer",
-            Role::Reviewer => "reviewer",
-            Role::Orchestrator => "orchestrator",
+            other => other.canonical().as_str(),
+        }
+    }
+
+    /// The canonical role this step's turn routes and records as.
+    pub const fn canonical(self) -> CanonicalRole {
+        match self {
+            Role::Orchestrator => CanonicalRole::Orchestrator,
+            Role::ProductOwner => CanonicalRole::ProductOwner,
+            Role::Developer | Role::Implementer | Role::Repairer => CanonicalRole::Developer,
+            Role::Devops => CanonicalRole::Devops,
+            Role::Sre => CanonicalRole::Sre,
+            Role::Tester => CanonicalRole::Tester,
+            Role::Architect | Role::Planner => CanonicalRole::Architect,
+            Role::Reviewer => CanonicalRole::Reviewer,
+            Role::Pentester => CanonicalRole::Pentester,
+            Role::TechWriter => CanonicalRole::TechWriter,
+            Role::UxDesigner => CanonicalRole::UxDesigner,
+            Role::Researcher => CanonicalRole::Researcher,
+            Role::Dba => CanonicalRole::Dba,
+            Role::ScrumMaster => CanonicalRole::ScrumMaster,
+            Role::Support => CanonicalRole::Support,
+        }
+    }
+
+    /// A v1/v2 name (`planner`, `implementer`, `repairer`).
+    pub const fn is_legacy(self) -> bool {
+        matches!(self, Role::Planner | Role::Implementer | Role::Repairer)
+    }
+}
+
+impl From<CanonicalRole> for Role {
+    fn from(role: CanonicalRole) -> Self {
+        match role {
+            CanonicalRole::Orchestrator => Role::Orchestrator,
+            CanonicalRole::ProductOwner => Role::ProductOwner,
+            CanonicalRole::Developer => Role::Developer,
+            CanonicalRole::Devops => Role::Devops,
+            CanonicalRole::Sre => Role::Sre,
+            CanonicalRole::Tester => Role::Tester,
+            CanonicalRole::Architect => Role::Architect,
+            CanonicalRole::Reviewer => Role::Reviewer,
+            CanonicalRole::Pentester => Role::Pentester,
+            CanonicalRole::TechWriter => Role::TechWriter,
+            CanonicalRole::UxDesigner => Role::UxDesigner,
+            CanonicalRole::Researcher => Role::Researcher,
+            CanonicalRole::Dba => Role::Dba,
+            CanonicalRole::ScrumMaster => Role::ScrumMaster,
+            CanonicalRole::Support => Role::Support,
         }
     }
 }
@@ -864,6 +952,17 @@ pub struct StepReceipt {
     /// `file_issue` stage: the issue filed or reused (with `action_outcome: done`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filed_issue: Option<FiledIssue>,
+    /// The role the hub admitted this step's AI turn as (D15-1): read from the dispatch that
+    /// ran it (`ProviderHub::run_turn_streaming` → `run_turn_inner` admission, the last
+    /// attempt after any failover), never copied from the directive. `None` for a
+    /// deterministic or bookkeeping step, which runs no provider turn; that step's logical
+    /// owner is catalog metadata, not a receipt field.
+    ///
+    /// Kept on this computer for now: D15-2 sends it to the Brain once every hop
+    /// (`ALLOWED_RECEIPT_FIELDS`, the gateway, `BrainCellDtos.StepReceipt`,
+    /// `DesktopTriagePolicy.ReceiptJsonFor`) keeps it.
+    #[serde(default, skip_serializing)]
+    pub executed_role: Option<CanonicalRole>,
 }
 
 /// One review finding on the wire: the cell's `ReviewIssueRef` (`id`, `severity`, `category`).

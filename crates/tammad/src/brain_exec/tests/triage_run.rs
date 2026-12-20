@@ -153,7 +153,7 @@ async fn world_built(
         serde_json::from_value(json!({"roles": [
             {"role": "architect", "entries": entries},
             {"role": "reviewer", "entries": entries},
-            {"role": "chat", "entries": entries},
+            {"role": "orchestrator", "entries": entries},
         ]}))
         .unwrap(),
     )
@@ -802,4 +802,47 @@ async fn a_restarted_triage_run_keeps_the_split_cap_of_the_size_fork() {
     );
     assert_eq!(created.triage.as_ref().and_then(|t| t.child_count), Some(2));
     assert_eq!(w.issues.creates().len(), 2, "nothing filed twice");
+}
+
+/// D15-1: a step that ran an AI turn reports the canonical role the hub admitted its dispatch
+/// as (`planner` is admitted as `architect`); a bookkeeping step (marking, writing labels)
+/// admits no turn and reports none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_reports_the_role_it_was_admitted_as_and_bookkeeping_reports_none() {
+    use tamma_brain_client::protocol::CanonicalRole;
+    let w = world().await;
+    w.issues.add(issue("acme/ledger#31", &["bug"]));
+    let exec = w.executor("acme/ledger#31");
+    let turns = || w.account.counters().turns;
+    let mark = step(&exec, "triage-run-31", "triage.mark", Role::Orchestrator);
+    assert_eq!(mark.status, CallStatus::Succeeded, "{mark:?}");
+    assert_eq!(mark.executed_role, None);
+    assert_eq!(turns(), 0, "a bookkeeping step called a provider");
+
+    w.account.next_turn_from(|_| {
+        reply(
+            json!({"kind": "backend-bug", "priority": "p1", "automation": "auto", "split": false})
+                .to_string(),
+        )
+    });
+    let drafted = step(&exec, "triage-run-31", "decision.draft", Role::Planner);
+    assert_eq!(drafted.status, CallStatus::Succeeded, "{drafted:?}");
+    assert_eq!(drafted.executed_role, Some(CanonicalRole::Architect));
+    assert_eq!(turns(), 1);
+
+    w.account
+        .next_turn_from(|_| reply(json!({"verdict": "approve", "issues": []}).to_string()));
+    let review = step(
+        &exec,
+        "triage-run-31",
+        "decision.review.developer",
+        Role::Reviewer,
+    );
+    assert_eq!(review.review_approved, Some(true), "{review:?}");
+    assert_eq!(review.executed_role, Some(CanonicalRole::Reviewer));
+
+    let wrote = step(&exec, "triage-run-31", "labels.write", Role::Orchestrator);
+    assert_eq!(wrote.status, CallStatus::Succeeded, "{wrote:?}");
+    assert_eq!(wrote.executed_role, None);
+    assert_eq!(turns(), 2, "a bookkeeping step called a provider");
 }

@@ -13,6 +13,7 @@ use crate::ipc::CommandError;
 use crate::native_consent::{self, Attestation, ConsentError, ATTESTATION_PARAM};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use tamma_core::roles::CanonicalRole;
 
 const MAX_ID: usize = 128;
 const MAX_PATH: usize = 4096;
@@ -255,18 +256,6 @@ pub struct RoleRanking {
     pub rules: Option<SettingsRoleModels>,
 }
 
-/// The kinds of work the Roles page ranks (mirrors `tamma_providers::roles::WORK_ROLES`).
-const WORK_ROLES: &[&str] = &[
-    "chat",
-    "developer",
-    "tester",
-    "architect",
-    "reviewer",
-    "writer",
-    "ux_designer",
-    "lead",
-];
-
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonOp {
@@ -290,6 +279,10 @@ pub enum DaemonOp {
     },
     WorkflowStatus {
         workflow_id: String,
+    },
+    /// The Overview's status: a `status-answer` run's sourced claims (`workflow.status_answer`).
+    WorkflowStatusAnswer {
+        project_id: String,
     },
     /// Where a run's time went, from the event store (`workflow.timing`).
     WorkflowTiming {
@@ -1888,6 +1881,7 @@ pub fn typed_folder(
     let fail = |code: &str, message: &str| CommandError {
         code: code.into(),
         message: message.into(),
+        details: None,
     };
     let mut p = raw.trim();
     for q in ['"', '\'', '`'] {
@@ -2140,6 +2134,7 @@ fn bad(message: impl Into<String>) -> CommandError {
     CommandError {
         code: "DAEMON_OP.INVALID".into(),
         message: message.into(),
+        details: None,
     }
 }
 
@@ -2460,6 +2455,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::WorkflowStatus { workflow_id } => {
             m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
             "workflow.status"
+        }
+        DaemonOp::WorkflowStatusAnswer { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "workflow.status_answer"
         }
         DaemonOp::WorkflowTiming { workflow_id } => {
             m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
@@ -3621,11 +3620,12 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             roles,
             expected_revision,
         } => {
-            if roles.is_empty() || roles.len() > WORK_ROLES.len() {
-                return Err(bad("choose a ranking for 1-8 roles"));
+            // The 15 canonical roles (D15-1); an older name (`chat`, `lead`, `triager`) is refused.
+            if roles.is_empty() || roles.len() > CanonicalRole::ALL.len() {
+                return Err(bad("choose a ranking for 1-15 roles"));
             }
             for ranking in roles {
-                if !WORK_ROLES.contains(&ranking.role.as_str()) {
+                if CanonicalRole::parse(&ranking.role).is_none() {
                     return Err(bad("unknown role"));
                 }
                 if ranking.entries.is_empty() || ranking.entries.len() > 64 {
@@ -5052,6 +5052,7 @@ fn consent_error(e: ConsentError) -> CommandError {
     CommandError {
         code: e.code().to_owned(),
         message: e.message().to_owned(),
+        details: None,
     }
 }
 
@@ -5078,7 +5079,7 @@ where
 
 /// Daemon error families surfaced to the UI for account, connector, governance, pairing and
 /// role-ranking guidance.
-const SURFACED_CODE_FAMILIES: [&str; 15] = [
+const SURFACED_CODE_FAMILIES: [&str; 16] = [
     // A folder's refusal (inside a repository, a hidden folder, …), shown in the UI's language.
     "PROJECT.",
     "ROLES.",
@@ -5099,6 +5100,8 @@ const SURFACED_CODE_FAMILIES: [&str; 15] = [
     "STORAGE.",
     // Settings → Decisions on the web: export / delete outcomes (e.g. nothing on the web yet).
     "LAWH.HOSTED.",
+    // The Overview's status check did not finish: it keeps its last answer and offers a retry.
+    "STATUS_ANSWER.",
 ];
 
 fn surfaced_code(e: &ClientError) -> Option<String> {
@@ -5134,7 +5137,46 @@ fn client_error(e: ClientError) -> CommandError {
         }
         _ => e.to_string(),
     };
-    CommandError { code, message }
+    let details = error_details(&code, &e);
+    CommandError {
+        code,
+        message,
+        details,
+    }
+}
+
+/// The daemon's error `data` keys the webview may see, per surfaced code.
+/// Everything else in `data` stays on this side: it can carry paths,
+/// account names or other text the webview has no use for.
+fn error_details(code: &str, e: &ClientError) -> Option<Value> {
+    let ClientError::Rpc(rpc) = e else {
+        return None;
+    };
+    let data = rpc.data.as_ref()?.as_object()?;
+    if code != "STATUS_ANSWER.INCOMPLETE" {
+        return None;
+    }
+    let mut out = Map::new();
+    if let Some(id) = data.get("workflow_id").and_then(Value::as_str) {
+        if stable_id(id) {
+            out.insert("workflow_id".into(), Value::String(id.to_owned()));
+        }
+    }
+    if let Some(status) = data.get("status").and_then(Value::as_str) {
+        if status.len() <= 32 && status.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            out.insert("status".into(), Value::String(status.to_owned()));
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+fn stable_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        && !id.contains("..")
 }
 
 fn scrub_op_error(op: &DaemonOp, mut err: CommandError) -> CommandError {
@@ -5260,6 +5302,7 @@ async fn pick_on_main_thread(
     .map_err(|e| CommandError {
         code: "DIALOG.OPEN".into(),
         message: e.to_string(),
+        details: None,
     })?;
     recv.await.map_err(|_| picker_closed())
 }
@@ -5268,6 +5311,7 @@ fn picker_closed() -> CommandError {
     CommandError {
         code: "DIALOG.CLOSED".into(),
         message: "Folder picker closed".into(),
+        details: None,
     }
 }
 
@@ -5297,6 +5341,7 @@ async fn picked_path(
             f.into_path().map_err(|e| CommandError {
                 code: "DIALOG.PATH".into(),
                 message: e.to_string(),
+                details: None,
             })
         })
         .transpose()
@@ -5361,6 +5406,7 @@ pub async fn daemon_call<R: tauri::Runtime>(
             let client = link.client().await.ok_or_else(|| CommandError {
                 code: "DAEMON.NOT_CONNECTED".into(),
                 message: "Tamma isn't connected".into(),
+                details: None,
             })?;
             // `call` waits as long as the method needs (a chat turn can take minutes).
             client.call(method, params).await.map_err(client_error)
@@ -6858,6 +6904,41 @@ mod tests {
     }
 
     #[test]
+    fn an_unfinished_status_check_keeps_its_code() {
+        use crate::daemon_client::RpcError;
+        let err = client_error(ClientError::Rpc(RpcError {
+            code: -32603,
+            message: "the run is running".into(),
+            data: Some(
+                json!({"code": "STATUS_ANSWER.INCOMPLETE", "workflow_id": "wf-1", "status": "running", "other": "dropped"}),
+            ),
+        }));
+        assert_eq!(err.code, "STATUS_ANSWER.INCOMPLETE");
+        // Only the allow-listed keys reach the webview: the run to open and its state.
+        assert_eq!(
+            serde_json::to_value(&err).unwrap(),
+            json!({"code": "STATUS_ANSWER.INCOMPLETE", "message": err.message, "details": {"workflow_id": "wf-1", "status": "running"}})
+        );
+        // A workflow id that is not a stable id is dropped, not passed on.
+        let err = client_error(ClientError::Rpc(RpcError {
+            code: -32603,
+            message: "x".into(),
+            data: Some(
+                json!({"code": "STATUS_ANSWER.INCOMPLETE", "workflow_id": "../../etc", "status": "running"}),
+            ),
+        }));
+        assert_eq!(err.details, Some(json!({"status": "running"})));
+        // Any other error carries no details.
+        let err = client_error(ClientError::Rpc(RpcError {
+            code: -32009,
+            message: "x".into(),
+            data: Some(json!({"code": "STORAGE.ACTIVE", "workflow_id": "wf-1"})),
+        }));
+        assert_eq!(err.details, None);
+        assert!(serde_json::to_value(&err).unwrap().get("details").is_none());
+    }
+
+    #[test]
     fn a_refused_storage_clear_keeps_its_reason() {
         use crate::daemon_client::RpcError;
         let err = client_error(ClientError::Rpc(RpcError {
@@ -7112,6 +7193,7 @@ mod tests {
                 Err(CommandError {
                     code: "DIALOG.CLOSED".into(),
                     message: "Folder picker closed".into(),
+                    details: None,
                 })
             },
             |_method, _params| {
@@ -7414,7 +7496,7 @@ mod tests {
     fn roles_set_names_roles_never_unknown_ones_and_forks_name_no_account() {
         let set = op(json!({"op": "roles_set", "roles": [
             {"role": "reviewer", "entries": [{"instance_id": "codex-1", "model": ""}]},
-            {"role": "chat", "entries": [{"instance_id": "claude-1", "model": "opus"}]}
+            {"role": "orchestrator", "entries": [{"instance_id": "claude-1", "model": "opus"}]}
         ]}))
         .unwrap();
         let (method, params) = plan(&set).unwrap();
@@ -7425,6 +7507,10 @@ mod tests {
         for bad in [
             json!({"op": "roles_set", "roles": []}),
             json!({"op": "roles_set", "roles": [{"role": "pilot", "entries": [{"instance_id": "a", "model": ""}]}]}),
+            // Older names are not roles any more (D15-1).
+            json!({"op": "roles_set", "roles": [{"role": "chat", "entries": [{"instance_id": "a", "model": ""}]}]}),
+            json!({"op": "roles_set", "roles": [{"role": "triager", "entries": [{"instance_id": "a", "model": ""}]}]}),
+            json!({"op": "roles_set", "roles": [{"role": "lead", "entries": [{"instance_id": "a", "model": ""}]}]}),
             json!({"op": "roles_set", "roles": [{"role": "tester", "entries": []}]}),
         ] {
             assert!(plan(&op(bad.clone()).unwrap()).is_err(), "{bad}");
@@ -7488,6 +7574,7 @@ mod tests {
             CommandError {
                 code: "X".into(),
                 message: format!("bad {marker}"),
+                details: None,
             },
         );
         assert!(!err.message.contains(marker));
@@ -7551,6 +7638,7 @@ mod tests {
             CommandError {
                 code: "X".into(),
                 message: format!("refused {secret}"),
+                details: None,
             },
         );
         assert!(!scrubbed.message.contains(secret));
@@ -7589,6 +7677,7 @@ mod tests {
             CommandError {
                 code: "invalid".into(),
                 message: format!("bad code {code}"),
+                details: None,
             },
         );
         assert!(!err.message.contains(code), "{}", err.message);
@@ -7622,6 +7711,7 @@ mod tests {
             CommandError {
                 code: "CONNECTOR.JUICE.SIGN_IN".into(),
                 message: format!("rejected {secret}"),
+                details: None,
             },
         );
         assert_eq!(scrubbed.message, "rejected [redacted]");
@@ -7658,6 +7748,7 @@ mod tests {
             CommandError {
                 code: "MCP.INVALID".into(),
                 message: format!("x: bad value {value} or {token}"),
+                details: None,
             },
         );
         assert!(!scrubbed.message.contains(value), "{}", scrubbed.message);
