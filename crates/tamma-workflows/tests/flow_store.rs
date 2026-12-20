@@ -858,7 +858,11 @@ fn each_notice_is_said_once_until_a_flow_can_run_again() {
         assert!(!again.say_flows(notice).unwrap(), "also after a restart");
     }
     // A flow ran in between, also when that was before a restart: each is told again, once.
+    // Only a change is an event, not every check that finds a flow.
     again.flows_usable().unwrap();
+    again.flows_usable().unwrap();
+    let recovered = h.events_of("ORC.FLOWS.RECOVERED");
+    assert_eq!(recovered, [json!({"notices": 2})]);
     drop(again);
     let later = h.open();
     for notice in both {

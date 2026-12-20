@@ -17,6 +17,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use reqwest::{header, redirect, Client, Error as HttpError, Response, StatusCode};
+use tamma_core::act_own::{self, OwnAct, WebOutcome};
 use tamma_workflows::flow_store::{
     built_in_keys, Chosen, FlowStore, Refused, Skipped, TrustedKey, CHANNELS,
 };
@@ -79,39 +81,63 @@ struct File {
 /// Why a file was not taken. Safe to log: no address, no path and nothing of what was read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 enum Failed {
-    #[error("HTTP {0}")]
-    Http(u16),
-    #[error("{0}")]
-    Network(&'static str),
-    #[error("it is larger than {0} bytes")]
-    TooLarge(usize),
+    #[error(transparent)]
+    Lost(#[from] Lost),
     #[error("{0}")]
     Read(std::io::ErrorKind),
     #[error(transparent)]
     Refused(#[from] Refused),
 }
 
-impl From<reqwest::Error> for Failed {
-    /// Names the kind only: the error's own text holds the address.
-    fn from(e: reqwest::Error) -> Failed {
+/// Why a file did not come, or not whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+enum Lost {
+    #[error("HTTP {0}")]
+    Http(u16),
+    #[error("it is larger than {0} bytes")]
+    TooLarge(usize),
+    #[error("the request timed out")]
+    Timeout,
+    #[error("its host was not found (DNS)")]
+    Dns,
+    #[error("the connection was refused")]
+    Refused,
+    #[error("no secure connection (TLS)")]
+    Tls,
+    #[error("the request failed on the way")]
+    Other,
+}
+
+impl Lost {
+    /// Its code in [`WebOutcome::reason`].
+    fn code(self) -> &'static str {
+        match self {
+            Lost::Http(_) => "http",
+            Lost::TooLarge(_) => "too_large",
+            Lost::Timeout => "timeout",
+            Lost::Dns => "dns",
+            Lost::Refused => "refused",
+            Lost::Tls => "tls",
+            Lost::Other => "other",
+        }
+    }
+
+    /// The kind of a client error only: the error's own text holds the address.
+    fn of(e: &HttpError) -> Lost {
         if e.is_timeout() {
-            return Failed::Network("the request timed out");
+            return Lost::Timeout;
         }
         let mut cause = e.source();
         while let Some(c) = cause {
             // hyper-util's connect error is private; its text is this fixed word.
             if c.to_string() == "dns error" {
-                return Failed::Network("its host was not found (DNS)");
+                return Lost::Dns;
             }
             let io = c.downcast_ref::<std::io::Error>();
             match io.map(std::io::Error::kind) {
-                Some(std::io::ErrorKind::ConnectionRefused) => {
-                    return Failed::Network("the connection was refused");
-                }
+                Some(std::io::ErrorKind::ConnectionRefused) => return Lost::Refused,
                 // What rustls did not accept, a certificate included.
-                Some(std::io::ErrorKind::InvalidData) if e.is_connect() => {
-                    return Failed::Network("no secure connection (TLS)");
-                }
+                Some(std::io::ErrorKind::InvalidData) if e.is_connect() => return Lost::Tls,
                 _ => {}
             }
             // An I/O error's `source` passes over the error it holds.
@@ -120,7 +146,44 @@ impl From<reqwest::Error> for Failed {
                 None => c.source(),
             };
         }
-        Failed::Network("the request failed on the way")
+        Lost::Other
+    }
+}
+
+/// One request to the store, recorded as Tamma's own act once it is over: with how it ended, or
+/// as cut off when it is dropped before that.
+struct Asked {
+    host: String,
+    purpose: &'static str,
+    end: WebOutcome,
+}
+
+impl Asked {
+    fn new(base: &url::Url, path: &str) -> Asked {
+        Asked {
+            host: base.host_str().unwrap_or_default().to_owned(),
+            purpose: if path == INDEX {
+                "flows.index"
+            } else {
+                "flows.version"
+            },
+            end: WebOutcome {
+                status: "cut_off",
+                ..WebOutcome::default()
+            },
+        }
+    }
+
+    fn lost(&mut self, why: Lost) -> Lost {
+        self.end.status = "failed";
+        self.end.reason = Some(why.code());
+        why
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        act_own::record(OwnAct::web_requested(&self.host, self.purpose, self.end));
     }
 }
 
@@ -171,48 +234,65 @@ impl Source {
     }
 
     /// The file at `path`, of at most `cap` bytes.
-    async fn get(&self, http: &reqwest::Client, path: &str, cap: usize) -> Result<File, Failed> {
+    async fn get(&self, http: &Client, path: &str, cap: usize) -> Result<File, Failed> {
         match self {
             Source::Folder(dir) => {
                 let file = dir.join(path);
                 let bytes = blocking(move || read_capped(&file, cap)).await?;
                 Ok(File { bytes, etag: None })
             }
-            Source::Web(base) => file_of(ask(http, base, path, None).await?, cap).await,
+            Source::Web(base) => {
+                let (answer, asked) = ask(http, base, path, None).await?;
+                Ok(file_of(answer, asked, cap).await?)
+            }
         }
     }
 }
 
-/// The answer to the question for `path` under `base`; with `etag`, only if it changed.
+/// Asks for `path` under `base`; with `etag`, only if it changed. The answer, and the request's
+/// record to finish.
 async fn ask(
-    http: &reqwest::Client,
+    http: &Client,
     base: &url::Url,
     path: &str,
     etag: Option<&str>,
-) -> Result<reqwest::Response, Failed> {
+) -> Result<(Response, Asked), Lost> {
     let mut url = base.clone();
     url.set_path(&format!("{}{path}", base.path()));
     let mut request = http.get(url);
     if let Some(etag) = etag {
-        request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+        request = request.header(header::IF_NONE_MATCH, etag);
     }
-    Ok(request.send().await?)
+    let mut asked = Asked::new(base, path);
+    match request.send().await {
+        Ok(answer) => {
+            asked.end.http_status = Some(answer.status().as_u16());
+            Ok((answer, asked))
+        }
+        Err(e) => Err(asked.lost(Lost::of(&e))),
+    }
 }
 
 /// The file in an answer, read no further than `cap` bytes.
-async fn file_of(mut answer: reqwest::Response, cap: usize) -> Result<File, Failed> {
-    if answer.status() != reqwest::StatusCode::OK {
-        return Err(Failed::Http(answer.status().as_u16()));
+async fn file_of(mut answer: Response, mut asked: Asked, cap: usize) -> Result<File, Lost> {
+    if answer.status() != StatusCode::OK {
+        return Err(asked.lost(Lost::Http(answer.status().as_u16())));
     }
-    let etag = answer.headers().get(reqwest::header::ETAG);
+    let etag = answer.headers().get(header::ETAG);
     let etag = etag.and_then(|v| v.to_str().ok()).map(str::to_owned);
     let mut bytes = Vec::new();
-    while let Some(chunk) = answer.chunk().await? {
-        if bytes.len() + chunk.len() > cap {
-            return Err(Failed::TooLarge(cap));
+    loop {
+        match answer.chunk().await {
+            Ok(Some(chunk)) if bytes.len() + chunk.len() > cap => {
+                return Err(asked.lost(Lost::TooLarge(cap)));
+            }
+            Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+            Ok(None) => break,
+            Err(e) => return Err(asked.lost(Lost::of(&e))),
         }
-        bytes.extend_from_slice(&chunk);
     }
+    asked.end.status = "ok";
+    asked.end.bytes = Some(bytes.len());
     Ok(File { bytes, etag })
 }
 
@@ -223,7 +303,7 @@ fn read_capped(file: &std::path::Path, cap: usize) -> Result<Vec<u8>, Failed> {
         .and_then(|f| f.take(cap as u64 + 1).read_to_end(&mut bytes))
         .map_err(|e| Failed::Read(e.kind()))?;
     if bytes.len() > cap {
-        return Err(Failed::TooLarge(cap));
+        return Err(Lost::TooLarge(cap).into());
     }
     Ok(bytes)
 }
@@ -231,7 +311,7 @@ fn read_capped(file: &std::path::Path, cap: usize) -> Result<Vec<u8>, Failed> {
 /// The flow definitions of one daemon.
 pub struct Flows {
     source: Source,
-    http: reqwest::Client,
+    http: Client,
     store: Arc<Mutex<FlowStore>>,
     /// What was logged of each flow: the sha256 of a version passed over, or why the flow is
     /// off. Once each per daemon.
@@ -261,9 +341,9 @@ impl Flows {
                 return None;
             }
         };
-        let http = reqwest::Client::builder()
+        let http = Client::builder()
             .user_agent(concat!("Tamma Desktop/", env!("CARGO_PKG_VERSION")))
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(redirect::Policy::none())
             .timeout(config.request_timeout)
             .build();
         let http = match http {
@@ -353,17 +433,21 @@ impl Flows {
         let mut changed = None;
         let etag = self.with_store(|s| s.etag()).await;
         if let (Source::Web(base), Some(etag)) = (&self.source, etag) {
-            let answer = ask(&self.http, base, INDEX, Some(&etag)).await?;
-            if answer.status() != reqwest::StatusCode::NOT_MODIFIED {
+            let (answer, mut asked) = ask(&self.http, base, INDEX, Some(&etag)).await?;
+            if answer.status() != StatusCode::NOT_MODIFIED {
                 if answer.status().is_client_error() {
                     // The condition itself may be what it refuses.
                     self.with_store(|s| s.drop_etag()).await;
                 }
-                changed = Some(file_of(answer, MAX_INDEX_BYTES).await?);
-            } else if self.with_store(FlowStore::reload).await {
-                return Ok(());
+                changed = Some(file_of(answer, asked, MAX_INDEX_BYTES).await?);
+            } else {
+                asked.end.status = "unchanged";
+                drop(asked);
+                if self.with_store(FlowStore::reload).await {
+                    return Ok(());
+                }
+                // The saved one is damaged: it is fetched whole.
             }
-            // Unchanged, but the saved one is damaged: it is fetched whole.
         }
         let File { bytes, etag } = match changed {
             Some(file) => file,

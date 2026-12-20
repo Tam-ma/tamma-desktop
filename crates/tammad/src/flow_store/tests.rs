@@ -343,7 +343,7 @@ async fn a_body_that_never_ends_is_cut_off() {
     let checked = tokio::time::timeout(Duration::from_secs(30), flows.check()).await;
     assert_eq!(checked, Ok(false));
     let got = flows.source.get(&flows.http, "index.json", 1 << 20).await;
-    assert_eq!(got, Err(Failed::Network("the request timed out")));
+    assert_eq!(got, Err(Failed::Lost(Lost::Timeout)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -378,29 +378,25 @@ async fn a_network_failure_is_named_without_its_address() {
     let not_tls = answering(b"HTTP/1.1 400 X\r\n\r\n");
     let not_http = answering(b"hello hello hello hello\r\n\r\n");
     for (address, why) in [
-        (
-            "https://store.invalid/production/".to_owned(),
-            "its host was not found (DNS)",
-        ),
+        ("https://store.invalid/production/".to_owned(), Lost::Dns),
         (
             format!("http://127.0.0.1:{closed}/production/"),
-            "the connection was refused",
+            Lost::Refused,
         ),
         (
             format!("https://127.0.0.1:{not_tls}/production/"),
-            "no secure connection (TLS)",
+            Lost::Tls,
         ),
         (
             format!("http://127.0.0.1:{not_http}/production/"),
-            "the request failed on the way",
+            Lost::Other,
         ),
     ] {
         let http = reqwest::Client::builder().dns_resolver(Arc::new(NoHost));
         let http = http.no_proxy().build().unwrap();
         let source = Source::parse(&address).unwrap().0;
         let got = source.get(&http, "index.json", 10).await;
-        assert_eq!(got, Err(Failed::Network(why)), "{address}");
-        assert_eq!(Failed::Network(why).to_string(), why);
+        assert_eq!(got, Err(Failed::Lost(why)), "{address}");
     }
 }
 
@@ -486,7 +482,7 @@ async fn a_file_over_its_size_limit_is_not_read_to_its_end() {
         let whole = File { bytes, etag: None };
         assert_eq!(source.get(&http, "index.json", 5).await, Ok(whole));
         let over = source.get(&http, "index.json", 4).await;
-        assert_eq!(over, Err(Failed::TooLarge(4)));
+        assert_eq!(over, Err(Failed::Lost(Lost::TooLarge(4))));
     }
 }
 
@@ -896,4 +892,93 @@ async fn a_shutdown_stops_the_checks_and_waits_for_the_work_that_is_running() {
     let ended = tokio::time::timeout(Duration::from_secs(60), background).await;
     ended.unwrap().unwrap();
     assert!(server.asked().is_empty(), "the check went on");
+}
+
+/// The store's host in this test only: the sink of acts is shared by the whole test process.
+const RECORDED: &str = "localhost";
+
+#[test]
+fn every_request_and_every_saved_file_is_recorded() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (server, p) = (Server::start(), Publisher::new());
+    // Versions as long as no other test's, so the files' sizes are this test's own.
+    let versions = ["70000.0.1", "70000.0.2"];
+    let (first, files) = p.publish(1, &versions[..1]);
+    let (second, more) = p.publish(2, &versions);
+    for (path, bytes) in files.iter().chain(&more) {
+        server.put(path, 200, None, bytes);
+    }
+    let mut config = p.config(&server.address.replace("127.0.0.1", RECORDED));
+    config.request_timeout = Duration::from_secs(5);
+    let wf = workflows(dir.path());
+    let _lock = act_own::test_lock();
+    let (sink, seen) = act_own::collect();
+    runtime.block_on(async {
+        let open = Flows::open(&config, dir.path().join("flows"), wf);
+        let flows = open.await.unwrap();
+        server.put("index.json", 200, Some("\"e1\""), &first);
+        assert!(flows.check().await);
+        // Nothing new: the request is the only act.
+        assert!(flows.check().await);
+        server.put("index.json", 200, None, &second);
+        assert!(flows.check().await);
+        server.put("index.json", 503, None, b"");
+        assert!(!flows.check().await);
+        server.put("index.json", 200, None, &vec![b' '; MAX_INDEX_BYTES + 1]);
+        assert!(!flows.check().await);
+        // A check that is dropped half way, as at shutdown.
+        server.put("index.json", 200, None, ENDLESS);
+        let cut = tokio::time::timeout(Duration::from_millis(500), flows.check()).await;
+        assert!(cut.is_err());
+    });
+    assert!(act_own::flush());
+    drop(sink);
+    let acts = lock(&seen).clone();
+    let of = |ty: &'static str| acts.iter().filter(move |a| a.event_type == ty);
+    let requests: Vec<Value> = of("ACT.WEB.REQUESTED")
+        .filter(|a| a.payload["host"] == RECORDED)
+        .map(|a| {
+            let mut act = a.payload.clone();
+            let fields = act.as_object_mut().unwrap();
+            for same in ["host", "actionId", "level"] {
+                assert!(fields.remove(same).is_some(), "{same}");
+            }
+            act
+        })
+        .collect();
+    let index = |end: Value| {
+        let mut act = json!({"purpose": "flows.index"});
+        let fields = act.as_object_mut().unwrap();
+        fields.extend(end.as_object().unwrap().clone());
+        act
+    };
+    let version = |path: &String| {
+        json!({"purpose": "flows.version", "status": "ok", "httpStatus": 200,
+               "bytes": more[path].len()})
+    };
+    let paths: Vec<&String> = more.keys().collect();
+    assert_eq!(
+        requests,
+        [
+            index(json!({"status": "ok", "httpStatus": 200, "bytes": first.len()})),
+            version(paths[0]),
+            index(json!({"status": "unchanged", "httpStatus": 304})),
+            index(json!({"status": "ok", "httpStatus": 200, "bytes": second.len()})),
+            version(paths[1]),
+            index(json!({"status": "failed", "httpStatus": 503, "reason": "http"})),
+            index(json!({"status": "failed", "httpStatus": 200, "reason": "too_large"})),
+            index(json!({"status": "cut_off", "httpStatus": 200})),
+        ]
+    );
+    let written = |bytes: usize| {
+        let same = of("ACT.STATE.WRITTEN").filter(|a| a.payload["bytes"] == bytes);
+        same.filter(|a| a.payload["status"] == "ok").count()
+    };
+    // Each index once, and each version once: an unchanged index is not written again. The two
+    // versions have the same size.
+    assert_eq!((written(first.len()), written(second.len())), (1, 1));
+    assert_eq!(written(more[paths[0]].len()), 2);
+    // The first version went when the second took its place.
+    assert!(of("ACT.STATE.REMOVED").any(|a| a.payload["status"] == "ok"));
 }

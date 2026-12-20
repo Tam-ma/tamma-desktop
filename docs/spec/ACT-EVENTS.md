@@ -115,7 +115,7 @@ Every payload has `turnId`; the contract test checks the required fields per typ
 | `workflowId` when the `threadId` tag names it (the tag itself, or its part before the first `:` for a stage's sub-thread) | from the tag |
 | `decision: pending` on `ACT.TOOL.STARTED`; `decision: auto` on every other type that carries one | that default |
 | `decidedBy: harness` on an event with the gate's fields | `harness` |
-| `decidedBy: tamma` and `actor: tamma` on Tamma's own acts (`ACT.PROCESS.STARTED`, `ACT.ACTS.DROPPED`) | `tamma` |
+| `decidedBy: tamma` and `actor: tamma` on Tamma's own acts (`ACT.PROCESS.STARTED`, `ACT.STATE.*`, `ACT.WEB.REQUESTED`, `ACT.ACTS.DROPPED`) | `tamma` |
 | `sandboxed: false` on `ACT.TOOL.COMPLETED` | `false` |
 
 Events written before this (every field in full) read the same way, so readers never branch on
@@ -142,7 +142,7 @@ threads. Older events aren't retagged.
 | `ACT.TOOL.STARTED`, `ACT.FILES.CHANGED`, `ACT.GIT.*`, `ACT.SANDBOX.BYPASSED`, `ACT.STORAGE.CLEARED` | all four (the files on a completion's `changed` share the call's) |
 | `ACT.TOOL.COMPLETED` | `decision` only (the final answer; the rest is on its start). A completion with no recorded start carries all four and `toolName`. |
 | turn-level facts (`ACT.SESSION.*`, `ACT.MCP.*`, `ACT.PLUGINS.LOADED`, `ACT.SANDBOX.CREATED`) | none |
-| Tamma's own acts (`ACT.PROCESS.STARTED`, `ACT.ACTS.DROPPED`) | `actionId` and `level`, with `decision` and `decidedBy` restored by `full` ([below](#tammas-own-acts)) |
+| Tamma's own acts (`ACT.PROCESS.STARTED`, `ACT.STATE.*`, `ACT.WEB.REQUESTED`, `ACT.ACTS.DROPPED`) | `actionId` and `level`, with `decision` and `decidedBy` restored by `full` ([below](#tammas-own-acts)) |
 
 The agent's `role`, when the turn has one, is on `ACT.SESSION.STARTED` only.
 
@@ -344,7 +344,8 @@ item the gates keep (its run came back, an agent started) isn't acted on and rec
 One per write of one of Tamma's own state files, written in full and all or nothing
 (`crates/tamma-providers/src/persist.rs`, `write_bytes_atomic`: the provider hub's
 `providers/state.json` after every change, and the copy kept before an upgrade moves its role
-rankings). Tamma's own act, outside any turn: `workflowId`, `turnId` and `toolCallId` are
+rankings; and `crates/tamma-workflows/src/flow_store.rs`, `write`: the published flows kept on
+this computer). Tamma's own act, outside any turn: `workflowId`, `turnId` and `toolCallId` are
 `null`, and it carries no tag. The hub saves after every change, so the site marks the act as
 foldable: a burst of saves of one file is one event per window with `coalesced: n`.
 
@@ -357,6 +358,38 @@ foldable: a burst of saves of one file is one event per window with `coalesced: 
 Gate fields: `actionId` `fs.write`, `level` its level in the shipped matrix, `decision` `auto`,
 `decidedBy` and `actor` `tamma` (stored small, as on Tamma's other own acts), and `coalesced` on
 a folded burst. The file's content is never in the event.
+
+### `ACT.STATE.REMOVED`
+
+One per state file Tamma removes itself (`crates/tamma-workflows/src/flow_store.rs`, `remove`: a
+saved flow version nothing uses any more, and a saved ETag the store refused). A clear on the
+Storage page is `ACT.STORAGE.CLEARED` instead. It carries `path` and `status` (`ok`, or `failed`
+when the file is still there) as `ACT.STATE.WRITTEN` does, the same ids and gate fields, and
+`actionId` `fs.delete`. It is never folded.
+
+### `ACT.WEB.REQUESTED`
+
+One per request Tamma itself sends to a web host, recorded when it is over. Today that is the
+flow store (`crates/tammad/src/flow_store.rs`); the other network sites are still listed gaps in
+[ACT-SITES.md](ACT-SITES.md). Outside any turn, with the same ids as `ACT.STATE.WRITTEN` and no
+tag.
+
+| field | meaning |
+|---|---|
+| `host` | The host only. Never the path, query, headers or credentials: an address can hold a secret |
+| `purpose` | A fixed code for what was asked: `flows.index`, `flows.version` |
+| `status` | `ok`, `unchanged` (a conditional request, and nothing new), `failed`, or `cut_off` (dropped before its end, as at a shutdown) |
+| `httpStatus` | The answer's status, when one came |
+| `reason` | Why it failed, a fixed code: `http`, `too_large`, `timeout`, `dns`, `refused`, `tls`, `other` |
+| `bytes` | How many bytes were taken, when `ok` |
+
+Gate fields: `actionId` `web.fetch`, `level` its level in the shipped matrix, `decision` `auto`,
+`decidedBy` and `actor` `tamma`, and `coalesced` on a folded burst. Requests fold only with ones
+of the same host, purpose, status and reason.
+
+The hourly check of the flow index records this one small event also when nothing changed, as a
+git fetch that changes nothing is recorded: about 24 a day. It writes no file and records no
+other event then. A burst is bounded by the folding.
 
 ### Turn-level facts
 

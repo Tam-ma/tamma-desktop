@@ -28,6 +28,7 @@ use base64::Engine as _;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tamma_core::act_own::{self, OwnAct};
 
 use crate::error::WorkflowError;
 use crate::events::ev;
@@ -251,7 +252,7 @@ impl FlowStore {
 
     /// Forgets the ETag, so the next question has no condition.
     pub fn drop_etag(&self) {
-        if let Err(e) = std::fs::remove_file(self.dir.join("index.etag.json")) {
+        if let Err(e) = remove(&self.dir.join("index.etag.json")) {
             tracing::warn!(error = %e.kind(), "the flow index's ETag was not deleted");
         }
     }
@@ -387,7 +388,7 @@ impl FlowStore {
                 if chosen.used.contains(&key) || running.contains(&key) {
                     continue;
                 }
-                if let Err(e) = std::fs::remove_file(file.path()) {
+                if let Err(e) = remove(&file.path()) {
                     tracing::warn!(flow = %key.0, version = %key.1, error = %e.kind(), "an unused flow version was not deleted");
                 }
             }
@@ -534,7 +535,10 @@ impl Workflows {
     pub fn flows_usable(&self) -> Result<(), WorkflowError> {
         self.tx(|tx| {
             let both = [Notice::Missing.kind(), Notice::Unusable.kind()];
-            tx.execute("DELETE FROM meta WHERE key IN (?1, ?2)", both)?;
+            let told = tx.execute("DELETE FROM meta WHERE key IN (?1, ?2)", both)?;
+            if told > 0 {
+                ev("ORC.FLOWS.RECOVERED", json!({"notices": told})).emit(tx)?;
+            }
             Ok(())
         })
     }
@@ -631,17 +635,29 @@ fn read_capped(path: &Path, cap: usize) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// Writes all of `bytes` or nothing, and has them on disk before returning.
+/// Writes all of `bytes` or nothing, and has them on disk before returning. Recorded as Tamma's
+/// own act, also when it fails.
 fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|e| e.error)?;
-    #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
-    Ok(())
+    let written = (|| -> std::io::Result<()> {
+        let dir = path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    act_own::record(OwnAct::state_written(path, bytes.len(), written.is_ok()));
+    written
+}
+
+/// Removes one saved file, recorded as Tamma's own act, also when it fails.
+fn remove(path: &Path) -> std::io::Result<()> {
+    let removed = std::fs::remove_file(path);
+    act_own::record(OwnAct::state_removed(path, removed.is_ok()));
+    removed
 }
 
 fn entries(dir: &Path) -> impl Iterator<Item = std::fs::DirEntry> {

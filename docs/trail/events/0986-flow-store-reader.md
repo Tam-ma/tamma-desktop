@@ -45,6 +45,10 @@ and a clock that notes what is set when the recovery reads the time.
 Dropping a task does not stop the blocking work it started. The checks' writes are tracked, and the
 drain waits for them before the state folder is released.
 
+Every network request in the app was a listed gap in the act log, so there was no event to reuse.
+The store's requests are the first to record one; the request's record is written when it is
+dropped, so one cut off by a shutdown is not lost.
+
 ## Open
 - The privacy text and at least one published flow must be live before the first release with this.
 - Choosing and pinning a `requires.flows` range when a run starts: with the first action that takes

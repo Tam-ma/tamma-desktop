@@ -33,6 +33,11 @@ daemon's work, before another daemon may use the folder.
 One request takes 30 seconds at most, its body included. A failed check is logged with its kind
 (not found by DNS, refused, no TLS, timed out, or the HTTP status), never with an address.
 
+Each request is recorded as `ACT.WEB.REQUESTED` (host, purpose and how it ended; no path), each
+file written or deleted as `ACT.STATE.WRITTEN` or `ACT.STATE.REMOVED`
+([ACT-EVENTS.md](ACT-EVENTS.md)). An hourly check that finds nothing new is one such event.
+`ORC.FLOWS.RECOVERED` says that a flow can run again after the person was told that none could.
+
 ## What it keeps
 
 `TAMMA_HOME/flows/<hash of the address>/`:
