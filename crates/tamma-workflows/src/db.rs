@@ -754,7 +754,8 @@ fn migrate_20(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
             PRIMARY KEY (workflow_id, rel)
         );
         -- However a discovery run ends (finished, failed or cancelled), the folders it found
-        -- are not kept: the project's own list holds what was recorded.
+        -- are not kept: the project's own list holds what was recorded. A run row is never
+        -- deleted (runs are kept as history), so ending is the only way out.
         CREATE TRIGGER IF NOT EXISTS repos_found_ended
         AFTER UPDATE OF status ON workflows
         WHEN NEW.status NOT IN ('running', 'waiting', 'escalated', 'pending')

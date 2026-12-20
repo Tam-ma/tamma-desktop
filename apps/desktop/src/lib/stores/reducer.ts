@@ -116,6 +116,8 @@ export interface DaemonState {
   repoHygiene: Record<string, RepoHygieneState>;
   /** Latest agent commit per project (`REPO.COMMIT_PUSH.RECORDED`). */
   commitPush: Record<string, CommitPushState>;
+  /** The latest repository search a start answered for, per project (`project_repos_discover`). */
+  repoDiscovery: Record<string, RepoDiscoveryState>;
   /**
    * Bumped per project on each `PROJECT.JEV_REASONING.CHANGED`, so an open Settings page reads
    * the switch again (it never trusts the event's value: the daemon's answer is the truth).
@@ -190,6 +192,7 @@ export function initialDaemonState(): DaemonState {
     workflowRuns: {},
     repoHygiene: {},
     commitPush: {},
+    repoDiscovery: {},
     jevReasoningRevision: {},
     quota: { provider: "—", account: "—", sessionPct: null, weeklyPct: null, level: "unknown" },
     autonomy: 75,
@@ -311,6 +314,33 @@ export function recordRepoHygiene(state: DaemonState, projectId: string, raw: Re
     filesUntracked: num(raw["filesUntracked"] ?? raw["files_untracked"]),
     workflowId: st === "waiting" && typeof wf === "string" ? wf : null,
   };
+}
+
+/** A repository search's run and the status its start answered with. */
+export type RepoDiscoveryState = { workflowId: string; status: string };
+
+/**
+ * Records the run a `project_repos_discover` answer names (started, joined or recent). An
+ * answer that names no run (nothing started) leaves the last one.
+ */
+export function recordRepoDiscovery(state: DaemonState, projectId: string, raw: Record<string, unknown>): void {
+  const workflowId = raw["workflow_id"];
+  const status = raw["status"];
+  if (typeof workflowId !== "string" || typeof status !== "string") return;
+  state.repoDiscovery[projectId] = { workflowId, status };
+}
+
+/**
+ * Whether the project's latest repository search is still going ("running", also when it was
+ * escalated) or waits on the person ("waiting"). The run's own events win over the start's answer,
+ * so the line clears when the run ends.
+ */
+export function repoDiscoveryPending(state: DaemonState, projectId: string): "" | "waiting" | "running" {
+  const found = state.repoDiscovery[projectId];
+  if (!found) return "";
+  const status = state.workflowRuns[found.workflowId]?.status ?? found.status;
+  if (status === "waiting") return "waiting";
+  return status === "running" || status === "escalated" ? "running" : "";
 }
 
 /**

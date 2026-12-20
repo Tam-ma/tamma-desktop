@@ -43,6 +43,14 @@
           "skip_if_completed_within_secs": {
             "type": "integer",
             "minimum": 0
+          },
+          "outcomes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
           }
         }
       }

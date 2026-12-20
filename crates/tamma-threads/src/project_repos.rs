@@ -139,6 +139,12 @@ fn still_there(path: &str, root: &Path) -> bool {
         .is_ok_and(|real| real.starts_with(root) && real.join(".git").symlink_metadata().is_ok())
 }
 
+/// Whether a repository listed at `listed` moves to `here`, another checkout of it: when `here`
+/// is its main checkout and `listed` is not, or when `listed` is gone.
+fn moves_here(here: &Path, listed: &str, root: &Path) -> bool {
+    (is_main_checkout(here) && !is_main_checkout(Path::new(listed))) || !still_there(listed, root)
+}
+
 /// The identities of the repositories in use, and how many there are.
 fn active_ids(tx: &rusqlite::Connection, project_id: &str) -> rusqlite::Result<(u32, Vec<String>)> {
     let mut stmt = tx.prepare(
@@ -243,10 +249,10 @@ impl Threads {
                         }
                     }
                     // The same repository is listed at another folder: one entry, at its main
-                    // checkout when this is it.
+                    // checkout when this is it, or here when the listed folder is gone.
                     (None, Some(r)) => {
                         seen.insert(r.path.clone());
-                        if is_main_checkout(&f.path) && !is_main_checkout(Path::new(&r.path)) {
+                        if moves_here(&f.path, &r.path, &root) {
                             summary.changed += 1;
                             tx.execute(
                                 MOVE_ROW,
@@ -355,7 +361,7 @@ impl Threads {
     /// `project.repos.add {project_id, path}`: the person adds a repository. It must be a
     /// repository's top folder inside the project folder. A linked worktree of a recorded
     /// repository brings that entry back; the main checkout of one recorded by a linked
-    /// worktree takes its place.
+    /// worktree takes its place, and so does any checkout of one whose listed folder is gone.
     pub(crate) fn project_repos_add(&self, raw: Value) -> Result<Value> {
         let id = project_id(&raw)?.to_owned();
         let path = raw["path"]
@@ -410,9 +416,8 @@ impl Threads {
                     (r.name.clone(), changed)
                 }
                 (None, Some(r)) => {
-                    let to_main =
-                        is_main_checkout(&repo.path) && !is_main_checkout(Path::new(&r.path));
-                    if to_main {
+                    let moved = moves_here(&repo.path, &r.path, &root);
+                    if moved {
                         tx.execute(
                             MOVE_ROW,
                             params![
@@ -433,7 +438,7 @@ impl Threads {
                             params![id, r.path, at],
                         )?;
                     }
-                    (r.name.clone(), to_main || r.state != "active")
+                    (r.name.clone(), moved || r.state != "active")
                 }
                 (None, None) => {
                     let taken = existing.iter().map(|r| r.name.clone()).collect();
@@ -603,7 +608,10 @@ mod tests {
 
     #[test]
     fn one_canonical_form_only() {
-        let banned = ["std::fs::", "canonicalize("].concat();
-        assert!(!include_str!("project_repos.rs").contains(&banned));
+        let lines = tamma_core::paths::other_canonicalizers(include_str!("project_repos.rs"));
+        assert!(
+            lines.is_empty(),
+            "project_repos.rs canonicalizes another way on lines {lines:?}"
+        );
     }
 }

@@ -7,6 +7,8 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import { arr, obj, s } from "../../ipc/daemon-ops";
   import { daemon } from "../../stores/daemon.svelte";
+  import { repoDiscoveryPending } from "../../stores/reducer";
+  import { plainText } from "../../text-entry";
 
   let { projectId }: { projectId: string } = $props();
 
@@ -29,8 +31,11 @@
   let loaded = $state(false);
   let busy = $state(false);
   let limited = $state(false);
-  /** A search that is still going or waits on the person: never shown as nothing. */
-  let pending = $state<"" | "repos.waiting" | "repos.running">("");
+  /** A search that is still going or waits on the person: never shown as nothing. It follows
+   *  the run's events, so it clears when the run ends, and the list is read again then. */
+  const run = $derived(repoDiscoveryPending(daemon.state, projectId));
+  const pending = $derived(run === "waiting" ? "repos.waiting" : run === "running" ? "repos.running" : "");
+  let pendingFor = "";
   let error = $state("");
   let unavailable = $state(false);
   let adding = $state("");
@@ -78,10 +83,16 @@
     repos = [];
     loaded = false;
     limited = false;
-    pending = "";
     unavailable = false;
     error = "";
     void load(id);
+  });
+
+  $effect(() => {
+    const id = projectId;
+    const going = run !== "";
+    if (!going && pendingFor === id) void load(id);
+    pendingFor = going ? id : "";
   });
 
   async function scan() {
@@ -92,8 +103,7 @@
       const out = obj(await daemon.call({ op: "project_repos_discover", project_id: id, trigger: "person-request" }));
       const find = Object.values(obj(out["outputs"])).map(obj).find((o) => "limited" in o);
       limited = !!find && find["limited"] !== null && find["limited"] !== undefined;
-      const status = s(out["status"]);
-      pending = status === "waiting" ? "repos.waiting" : status === "running" || status === "escalated" ? "repos.running" : "";
+      daemon.noteRepoDiscovery(id, out);
       await load(id);
     } catch (e) {
       error = message(e);
@@ -151,7 +161,7 @@
     </ul>
   {/if}
   <form class="flex items-center gap-2" onsubmit={(e) => { e.preventDefault(); void add(); }}>
-    <input class="min-w-0 flex-1" bind:value={adding} placeholder={i18n.t("repos.addPlaceholder")} aria-label={i18n.t("repos.addPlaceholder")} data-testid="project-repos-add-path" />
+    <input {...plainText} autocomplete="off" class="min-w-0 flex-1" bind:value={adding} placeholder={i18n.t("repos.addPlaceholder")} aria-label={i18n.t("repos.addPlaceholder")} data-testid="project-repos-add-path" />
     <button type="submit" class="text-xs" disabled={!daemon.isLive || !adding.trim()} data-testid="project-repos-add">{i18n.t("repos.add")}</button>
   </form>
 </div>

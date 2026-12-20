@@ -57,6 +57,17 @@ An exhaustive `match` over stage kinds in a test is a guard worth keeping: addin
 made `workflow_policy_matrix.rs` fail to compile, which forced a decision on the new kind's
 policy instead of a silent default.
 
+A ban test that looks for one spelling misses the others. The canonicalizer ban now goes through
+one lint (`tamma_core::paths::other_canonicalizers`) that finds a method call, any
+`fs::canonicalize`, and a `use` that brings it in, and the lint has its own test.
+
+A test helper that asks for "less than the floor" must be checked to be under the floor: the
+helper asked for a 60 s deadline against a 10 s floor, and the test of "asking for less keeps
+what was asked" failed only on CI. The test now asserts each bound of the ask is under its floor.
+
+A rule that decides whether a run "counts" (the throttle) is policy, so it is a flow parameter
+(`outcomes` on the trigger), not a hard-coded "no step failed".
+
 Two worktree layouts are planned, and the reason belongs here. A single-repo run keeps
 `<repo_id>/<workflow>` so nothing changes for the projects that exist today. A multi-repo run
 needs its worktrees side by side under one folder, `runs/<workflow>/<name>/`, so an agent sees

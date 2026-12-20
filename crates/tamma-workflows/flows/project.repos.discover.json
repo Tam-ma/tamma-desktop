@@ -6,7 +6,11 @@
   "triggers": {
     "project-added": {},
     "project-opened": {
-      "skip_if_completed_within_secs": 600
+      "skip_if_completed_within_secs": 600,
+      "outcomes": [
+        "changed",
+        "unchanged"
+      ]
     },
     "person-request": {},
     "chat-request": {}
