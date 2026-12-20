@@ -79,6 +79,11 @@ pub const STALE_UPDATED_EVENT: &str = "STATUS.STALE.UPDATED";
 pub const ANSWERED_EVENT: &str = "STATUS.ANSWER.COMPLETED";
 /// Maximum gather retries when the deterministic claim-source check finds unsourced claims.
 pub const MAX_GATHER_LOOPS: u32 = 3;
+/// The broad question Tamma Desktop's Overview asks: every part of the answer, no subject.
+pub const OVERVIEW_QUESTION: &str = "What's the status?";
+/// `workflow.status_answer` when its run did not finish: the answer would be empty, not "nothing
+/// recorded", so the caller keeps its last good answer and offers to check again.
+pub const STATUS_INCOMPLETE_CODE: &str = "STATUS_ANSWER.INCOMPLETE";
 
 /// Live source families that `gather` can read in a turn (read-only, level 0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -2585,10 +2590,90 @@ impl Workflows {
                 "reply": reply,
                 "claims": reconciled.claims,
                 "stale_items": reconciled.stale_items,
+                "sources_checked": reconciled.sources_checked,
+                "sources_unread": reconciled.sources_unread,
+                "notes": reconciled.notes,
                 "computed_check": final_check,
                 "gather_loops": loop_num,
             })),
         })
+    }
+
+    /// `workflow.status_answer {project_id}`: Tamma Desktop's Overview status. Runs the same
+    /// `status-answer` flow a chat status question runs, for a broad question ("what's the
+    /// status?"), and returns its reconciled, sourced claims and stale items. Nothing is posted
+    /// to the chat and no model is asked; every claim names the source read in this run.
+    pub fn workflow_status_answer(&self, raw: Value, principal: &str) -> Result<Value> {
+        let project_id = raw["project_id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+            .ok_or_else(|| crate::error::WorkflowError::invalid("project_id is required"))?
+            .to_owned();
+        // Starting drives the run to its end. Its issue id is ours, so a run that started but
+        // failed on the way is still found and reported as unfinished (with its id).
+        let issue_id = format!("status-overview-{}", uuid::Uuid::now_v7());
+        let started = self.workflow_start(
+            json!({
+                "definition_id": DEFINITION_ID,
+                "project_id": project_id,
+                "issue_id": issue_id,
+                "input": { "question": OVERVIEW_QUESTION },
+            }),
+            principal,
+        );
+        let workflow_id = match started {
+            Ok(started) => started["workflow_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            Err(e) => {
+                let found: Option<String> = self.read(|c| {
+                    Ok(c.query_row(
+                        "SELECT workflow_id FROM workflows WHERE issue_id = ?1 AND definition_id = ?2",
+                        params![issue_id, DEFINITION_ID],
+                        |r| r.get(0),
+                    )
+                    .ok())
+                })?;
+                let Some(id) = found else { return Err(e) };
+                tracing::warn!(error = %e, workflow_id = id, "overview status-answer run failed");
+                id
+            }
+        };
+        let wf = self.read(|c| crate::engine::load_workflow(c, &workflow_id))?;
+        if wf.status != "completed" {
+            return Err(crate::error::WorkflowError::new(
+                tamma_core::ErrorCode::Internal,
+                format!(
+                    "The status check did not finish (the run is {}).",
+                    wf.status
+                ),
+            )
+            .with_data(json!({
+                "code": STATUS_INCOMPLETE_CODE,
+                "workflow_id": workflow_id,
+                "status": wf.status,
+            })));
+        }
+        let answer = wf.outputs.get("answer").cloned().unwrap_or(Value::Null);
+        let list = |key: &str| match &answer[key] {
+            Value::Array(items) => Value::Array(items.clone()),
+            _ => json!([]),
+        };
+        Ok(json!({
+            "project_id": project_id,
+            "workflow_id": workflow_id,
+            "status": wf.status,
+            "answered_at": self.now(),
+            "question": OVERVIEW_QUESTION,
+            "claims": list("claims"),
+            "stale_items": list("stale_items"),
+            "sources_checked": list("sources_checked"),
+            "sources_unread": list("sources_unread"),
+            "notes": list("notes"),
+            "computed_check_ok": answer["computed_check"]["ok"].as_bool().unwrap_or(false),
+            "link": desktop_link(Some(&workflow_id), None),
+        }))
     }
 
     /// Orchestrator chat entrypoint for status-shaped questions: starts and drives a real
@@ -3047,6 +3132,114 @@ mod tests {
             })
             .unwrap();
         assert_eq!(retried, 1);
+    }
+
+    #[test]
+    fn the_overview_status_check_returns_sourced_claims_without_posting_to_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut cfg = WorkflowsConfig::new(
+            dir.path().to_path_buf(),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        cfg.ports.chat = Arc::new(CountingChat(calls.clone()));
+        let wfs = Workflows::open(cfg, null_sink()).unwrap();
+        wfs.tx(|tx| {
+            ev(
+                "WORKFLOW.STAGE.COMPLETED",
+                json!({"projectId": "proj-1", "workflowId": "wf-real", "state": "completed"}),
+            )
+            .tag("projectId", "proj-1")
+            .tag("workflowId", "wf-real")
+            .emit(tx)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let out = wfs
+            .workflow_status_answer(json!({"project_id": "proj-1"}), "local:desktop")
+            .unwrap();
+
+        assert_eq!(out["status"].as_str(), Some("completed"), "{out}");
+        assert_eq!(out["project_id"].as_str(), Some("proj-1"));
+        assert_eq!(out["computed_check_ok"].as_bool(), Some(true), "{out}");
+        let claims = out["claims"].as_array().expect("claims");
+        let run = claims
+            .iter()
+            .find(|c| c["entity_key"] == "run:wf-real")
+            .unwrap_or_else(|| panic!("run claim missing: {out}"));
+        // Every line carries the source it was read from in this run.
+        assert_eq!(
+            run["source_link"].as_str(),
+            Some("tamma://workflow/wf-real?cursor=1"),
+            "{run}"
+        );
+        assert!(!run["source_id"].as_str().unwrap_or_default().is_empty());
+        assert!(out["sources_checked"]
+            .as_array()
+            .is_some_and(|s| !s.is_empty()));
+        assert!(out["stale_items"].is_array());
+        assert!(out["answered_at"].as_str().is_some());
+
+        // It is a real status-answer run, it never asks the model, and the chat is untouched.
+        let wf_id = out["workflow_id"].as_str().unwrap().to_owned();
+        let row = wfs
+            .read(|c| crate::engine::load_workflow(c, &wf_id))
+            .unwrap();
+        assert_eq!(row.definition_id, DEFINITION_ID);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let chat: i64 = wfs
+            .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM orc_messages", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(chat, 0);
+    }
+
+    #[test]
+    fn an_unfinished_overview_status_check_is_an_error_not_an_empty_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = WorkflowsConfig::new(
+            dir.path().to_path_buf(),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let faults = cfg.faults.clone();
+        let wfs = Workflows::open(cfg, null_sink()).unwrap();
+        faults.arm("workflow.stage.after_commit", 1);
+        let err = wfs
+            .workflow_status_answer(json!({"project_id": "proj-1"}), "local:desktop")
+            .unwrap_err();
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some(STATUS_INCOMPLETE_CODE)
+        );
+        // The run it started is named, so the person can open it.
+        assert!(err
+            .data
+            .as_ref()
+            .and_then(|d| d["workflow_id"].as_str())
+            .is_some_and(|id| !id.is_empty()));
+    }
+
+    #[test]
+    fn the_overview_status_check_needs_a_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = Workflows::open(
+            WorkflowsConfig::new(
+                dir.path().to_path_buf(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
+            null_sink(),
+        )
+        .unwrap();
+        for raw in [
+            json!({}),
+            json!({"project_id": ""}),
+            json!({"project_id": "a\nb"}),
+        ] {
+            let err = wfs
+                .workflow_status_answer(raw.clone(), "local:desktop")
+                .unwrap_err();
+            assert!(err.message.contains("project_id"), "{raw}: {}", err.message);
+        }
     }
 
     #[test]
