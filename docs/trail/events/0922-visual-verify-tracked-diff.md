@@ -75,7 +75,7 @@ the committed checkout with the working copy without risking a fetch, so the che
 always count as different: dial 100 asks before running the preview, and the approval
 starts with "This checkout is a partial clone, so Tamma cannot safely compare the committed
 checkout with your working copy and asks before running it." A safe partial-clone path is
-tracked in its own issue.
+tracked in #938.
 
 ## What we learned
 - Two parts of baf3abb72 had no effect on main, and mutation testing showed it:
@@ -132,9 +132,9 @@ tracked in its own issue.
   `filter.<x>.clean` runs before the preview-command approval. The probe in #922 saw it run.
   Main's manifest scan (`git ls-files` in `RepoManifestCache`) also runs without
   `SAFE_OPTIONS`. Both need their own PR (#936, #937).
-- `VisualPreviewWorktree::create` runs `git worktree add` with plain git. In a partial clone
-  the checkout could fetch missing blobs through the repository's own transport settings.
-  It needs the same `for_checks` guard in its own PR.
+- `VisualPreviewWorktree::create` runs `git worktree add` with plain git, so a partial
+  clone could fetch through its own transport settings. The git-guard PR (#936, #937)
+  fixes it.
 - Fingerprint gaps that predate #922: a file over 4 MiB is hashed by its length only, and
   an unreadable file hashes the same on both sides. Both need their own PR.
 - `process_parsed_segment` still follows `.npmrc` references from nested PM config files
