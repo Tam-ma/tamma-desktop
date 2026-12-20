@@ -1,8 +1,7 @@
 //! Shared tool-allowlist enforcement across every driver.
 //!
 //! Each harness names its tools its own way (`Claude`, `Codex`, `OpenCode`, `Pi`, `Acp`).
-//! [`classify_by_tool`] maps any [`ApprovalRequest`] into a normalized [`ToolCategory`], and [`decide`]
-//! checks it against the turn's [`TurnRequest::allowed_tools`](crate::driver::TurnRequest::allowed_tools)
+//! [`decide`] maps any [`ApprovalRequest`] into a normalized [`ToolCategory`] and checks it against the turn's [`TurnRequest::allowed_tools`](crate::driver::TurnRequest::allowed_tools)
 //! **before execution** through the harness's own approval/permission channel:
 //!
 //! - Allowed calls proceed to `exec.decide(req)` as usual.

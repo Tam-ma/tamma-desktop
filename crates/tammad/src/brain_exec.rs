@@ -737,7 +737,8 @@ Return a JSON object with:
         // tammad's own environment (no `inherited_env`), on purpose: a check runs from an
         // emptied environment that gets only some of tammad's variables back (`PATH`, `HOME`, the
         // temp and toolchain folders), so what tammad has is everything the check could inherit.
-        // A variable tammad has and the check lacks can only make Tamma more cautious.
+        // A variable tammad has and the check lacks can only make Tamma more cautious about which
+        // names are present; on the confined path a value the check sees may differ from tammad's.
         let check_policy = tamma_providers::approvals::ReadPolicy {
             commands: confirmed.clone(),
             project_checks: self.check_pin(),

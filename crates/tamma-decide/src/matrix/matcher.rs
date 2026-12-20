@@ -4008,16 +4008,11 @@ fn names_surely_unset_before(parts: &[(String, SegmentSep)]) -> Vec<Vec<String>>
 }
 
 /// For each part of a flattened line, the variables an earlier `unset` surely removed before it
-/// runs: [`names_surely_unset_before`] on the parts, under the conditions the whole-command pass
-/// reads the joined line with (one shell, the simple subset, nothing in the background, no
-/// function definitions). Otherwise none.
+/// runs: [`names_surely_unset_before`] on the parts when the line runs in one shell
+/// (`line_runs_in_one_shell`), otherwise none. A separator the rule does not name is read as a
+/// pipe, which removes nothing.
 fn part_unsets(f: &super::normalize::Flat, one_shell: bool) -> Vec<Vec<String>> {
-    let joined = f.joined();
-    if !one_shell
-        || !is_in_simple_subset(&joined)
-        || split_shell_segments(&joined).1
-        || !extract_and_strip_function_defs(&joined).1.is_empty()
-    {
+    if !one_shell {
         return vec![Vec::new(); f.parts.len()];
     }
     let parts: Vec<(String, SegmentSep)> = f
@@ -4027,10 +4022,10 @@ fn part_unsets(f: &super::normalize::Flat, one_shell: bool) -> Vec<Vec<String>> 
         .map(|(i, p)| {
             let sep = match p.sep {
                 _ if i == 0 => SegmentSep::Start,
+                ";" => SegmentSep::Semi,
                 "&&" => SegmentSep::And,
                 "||" => SegmentSep::Or,
-                "|" | "|&" => SegmentSep::Pipe,
-                _ => SegmentSep::Semi,
+                _ => SegmentSep::Pipe,
             };
             (p.text.clone(), sep)
         })
@@ -4906,7 +4901,7 @@ fn is_lone_background_amp(bytes: &[u8], i: usize) -> bool {
 /// allowlisted redirection forms (`>`, `>>`, `<`, `2>&1`, `>&2`, `1>&2`, `>/dev/null`,
 /// `2>/dev/null`, `&>/dev/null`, `>/dev/stdout`, `>/dev/stderr`). Anything outside this subset
 /// floors at `shell.run` (85) while deeper analysis still runs to catch 90/95/101 escalations.
-fn is_in_simple_subset(command: &str) -> bool {
+pub(super) fn is_in_simple_subset(command: &str) -> bool {
     let bytes = command.as_bytes();
     // H3: Any control byte other than `\t` and `\n` (`\r`, `\f`, `\v`, NUL, ESC, DEL, etc.)
     // puts the command outside the simple subset -> floor 85.

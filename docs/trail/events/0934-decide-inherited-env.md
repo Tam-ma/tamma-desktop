@@ -107,7 +107,8 @@ Shepherd rulings on the re-review at `e1b77291a`:
     cache key. Today it changes no level there: a global config that fails closed only lowers
     a remote to inside or local, never raises it to outside. TAM-133's fix adds it. The
     part-by-part pass reads each part without what an earlier `unset` surely removed, by the
-    whole-command pass's rule; its repeat cache keys on that too. A held call whose decision could
+    whole-command pass's rule; its repeat cache keys on that too. An `eval` of more than plain
+    commands (`eval '(unset X)'`) counts as a shell of its own for `unset`. A held call whose decision could
     not be read or saved is denied with its denial written; when the store refuses that write
     too, the WARN says so (before, it was denied with no row and no log). `tool_allowlist::classify`
     and `is_pure_read_codex_shell` had no caller and are gone.
@@ -175,6 +176,10 @@ Shepherd rulings on the re-review at `e1b77291a`:
   whole-command pass and raised to 101 by its fetch part (`fs.write.outside`, matched by
   fallback). The old one-slot cache hid it by reusing the rules read without the variable. A
   per-command input must reach every pass that reads the command, not only the first.
+- Flattening drops structure: `eval '(unset X)'; git fetch gl` flattened to `unset X ; git fetch
+  gl`, and both passes took the `unset` as one that surely ran (85, an under-ask). Found while
+  asking whether a guard on the joined text could ever fire. A rule that reads flattened parts
+  must know what the flattening threw away.
 - A held `git commit` is refused by the rules (101) before the commit guard is asked, so a test
   that only sends one passes with the guard broken. `held_inherited_env` starts past the rules
   (an answer worked out beforehand, a recorded allow) and keeps a control that is allowed.

@@ -110,7 +110,10 @@ pub(crate) struct Flat {
     /// later part then runs there or where a later `cd` takes it, never where the line started.
     pub sure_cd: Option<String>,
     /// Some parts came from a shell of their own (`bash -c '…'`, flattened in place): what
-    /// they do to their shell's variables (`unset`, `export`) never reaches the line's.
+    /// they do to their shell's variables (`unset`, `export`) never reaches the line's. Also set
+    /// for an `eval` whose words are more than plain commands (a subshell, group, condition,
+    /// loop, function or `&`): flattened, its brackets and keywords are gone, and an `unset`
+    /// inside would read as one that surely ran.
     pub nested_shell: bool,
 }
 
@@ -5283,7 +5286,11 @@ impl State {
                 .collect::<Option<Vec<_>>>()
             {
                 if !args.is_empty() {
-                    return self.inner(&args.join(" "), depth, parts);
+                    let script = args.join(" ");
+                    if !super::matcher::is_in_simple_subset(&script) {
+                        self.nested_shell = true;
+                    }
+                    return self.inner(&script, depth, parts);
                 }
             }
         }

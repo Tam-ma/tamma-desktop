@@ -1233,4 +1233,34 @@ async fn a_held_call_whose_decision_cannot_be_saved_is_denied_and_says_its_denia
     );
     run.w.wf.fail_held_decision_commits_for_tests(false);
     run.w.wf.pause_held_records_for_tests(false);
+
+    // Only the rules' own commit fails: the denial is written, with what the agent was told.
+    run.w.wf.fail_held_rules_commits_for_tests(true);
+    let saved = ApprovalRequest {
+        request_id: "r-saved".into(),
+        ..request
+    };
+    let gate = ApprovalGate::new();
+    let ((decision, _), logs) =
+        warn_logs(|| handler.decide_outside_allowlist(&saved, &violation, &gate));
+    run.w.wf.fail_held_rules_commits_for_tests(false);
+    assert!(!decision.is_allow(), "{decision:?}");
+    assert!(
+        logs.contains("its decision could not be read or saved")
+            && logs.contains(gate.decision_key()),
+        "{logs}"
+    );
+    assert!(
+        !logs.contains("a held tool-call denial could not be saved"),
+        "the denial was saved: {logs}"
+    );
+    match run.w.wf.lookup_held_tool_decision(gate.decision_key()) {
+        Ok(Some(tamma_workflows::engine::HeldToolDecision::Deny {
+            decider, reason, ..
+        })) => {
+            assert_eq!(decider, "rules");
+            assert_eq!(reason, super::super::HELD_DECISION_FAILED);
+        }
+        other => panic!("no refusal row for {}: {other:?}", gate.decision_key()),
+    }
 }
