@@ -1,22 +1,21 @@
 {
-  "id": "project.repos.discover",
+  "id": "sample.repos.scan",
   "version": "1.0.0",
   "requires": {
     "engine": ">=1"
   },
-  "title": "Find the project's repositories",
-  "description": "Look for Git repositories in the project folder and its subfolders, record them as the project's repositories, and report what changed. Names, default branch and remote only; no file is opened.",
+  "title": "Sample: scan for repositories",
+  "description": "A made-up flow for tests: look for repositories, record them, report what changed.",
   "triggers": {
     "project-added": {},
     "project-opened": {
-      "skip_if_completed_within_secs": 600,
+      "skip_if_completed_within_secs": 300,
       "outcomes": [
         "changed",
         "unchanged"
       ]
     },
-    "person-request": {},
-    "chat-request": {}
+    "person-request": {}
   },
   "stages": [
     {
@@ -27,25 +26,15 @@
         "roots": [
           "."
         ],
-        "max_depth": 3,
+        "max_depth": 2,
         "skip": [
           ".*",
-          "node_modules",
-          "target",
-          "vendor",
-          "dist",
-          "build",
-          "out",
-          "venv",
-          "__pycache__",
-          "Pods",
-          "DerivedData",
-          "bower_components"
+          "node_modules"
         ],
         "skip_case": "platform",
         "descend_into_repos": false,
-        "max_entries": 20000,
-        "deadline_ms": 2000
+        "max_entries": 5000,
+        "deadline_ms": 5000
       }
     },
     {

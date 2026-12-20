@@ -797,8 +797,12 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     common::git(&root.join("web"), &["init", "-q", "-b", "main"]);
     wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
     wf.set_repo_registry(Arc::new(KeepsAll));
+    // A made-up flow, provided by the test (the app ships no definition).
+    wf.set_shared_flows(tamma_workflows::shared_flows::load_dir(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample-flows"),
+    ));
     wf.shared_flow_run(
-        json!({"flow_id": tamma_workflows::shared_flows::REPOS_DISCOVER, "project_id": "proj", "trigger": "project-added", "wait": true}),
+        json!({"flow_id": "sample.repos.scan", "project_id": "proj", "trigger": "project-added", "wait": true}),
         "local:test",
     )
     .unwrap();

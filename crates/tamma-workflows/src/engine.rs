@@ -722,9 +722,6 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
         crate::git_commit_push::definition(),
         crate::status_answer::definition(),
     ]
-    .into_iter()
-    .chain(crate::shared_flows::definitions())
-    .collect()
 }
 
 pub fn definition(id: &str) -> Option<WorkflowDefinition> {
@@ -2466,16 +2463,22 @@ impl Workflows {
 
     /// `workflow.start`.
     pub fn workflow_start(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, false, None, false)
+        self.start_workflow(raw, principal, false, None, None)
     }
 
     pub(crate) fn start_with_approved_lint(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, true, None, false)
+        self.start_workflow(raw, principal, true, None, None)
     }
 
-    /// Starts a shared flow; [`crate::Workflows::shared_flow_run`] is its only caller.
-    pub(crate) fn start_shared_flow(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, false, None, true)
+    /// Starts the shared flow `flow`, from the definitions the caller provided;
+    /// [`crate::Workflows::shared_flow_run`] is its only caller.
+    pub(crate) fn start_shared_flow(
+        &self,
+        raw: Value,
+        principal: &str,
+        flow: WorkflowDefinition,
+    ) -> Result<Value> {
+        self.start_workflow(raw, principal, false, None, Some(flow))
     }
 
     /// A start a Tamma turn makes on its own (#529): refused, in the start's own transaction,
@@ -2487,7 +2490,7 @@ impl Workflows {
         principal: &str,
         thread: &str,
     ) -> Result<Value> {
-        self.start_workflow(raw, principal, true, Some(thread), false)
+        self.start_workflow(raw, principal, true, Some(thread), None)
     }
 
     /// [`Self::workflow_start`] refused the same way while `thread` has an open requirements
@@ -2498,7 +2501,7 @@ impl Workflows {
         principal: &str,
         thread: &str,
     ) -> Result<Value> {
-        self.start_workflow(raw, principal, false, Some(thread), false)
+        self.start_workflow(raw, principal, false, Some(thread), None)
     }
 
     fn start_workflow(
@@ -2507,12 +2510,12 @@ impl Workflows {
         principal: &str,
         approved_proposal: bool,
         unless_open_on: Option<&str>,
-        shared_flow: bool,
+        shared_flow: Option<WorkflowDefinition>,
     ) -> Result<Value> {
         let mut p: StartParams = parse(raw)?;
         // A shared flow starts only through `workflow.shared.run`, which checks its trigger and
         // its rule; no other start (a person's, a turn's, a schedule's) can run one.
-        if crate::shared_flows::is_shared_flow(&p.definition_id) != shared_flow {
+        if shared_flow.is_none() && self.shared_flows().knows(&p.definition_id) {
             return Err(WorkflowError::coded(
                 tamma_core::ErrorCode::InvalidParams,
                 "WORKFLOW.SHARED_FLOW.START",
@@ -2529,7 +2532,11 @@ impl Workflows {
             }
         }
         let normalized = serde_json::to_value(&p)?;
-        let def = definition(&p.definition_id).ok_or_else(|| {
+        let def = match shared_flow {
+            Some(flow) => Some(flow),
+            None => definition(&p.definition_id),
+        };
+        let def = def.ok_or_else(|| {
             WorkflowError::coded(
                 tamma_core::ErrorCode::InvalidParams,
                 "WORKFLOW.DEFINITION.UNKNOWN",
@@ -2715,6 +2722,10 @@ impl Workflows {
             if p.visual_verify.is_none() && !config["visual_verify"].is_null() {
                 p.visual_verify = Some(config["visual_verify"].clone());
             }
+        }
+        if let Some(visual_verify) = &p.visual_verify {
+            crate::visual_verify::preview_start_budget(visual_verify)
+                .map_err(WorkflowError::invalid)?;
         }
         if let Some(url) = &p.preview_url {
             if url.len() > 2048
@@ -3221,8 +3232,11 @@ impl Workflows {
                     "waiting_on": waiting_on(w, tasks, coding.as_ref()), "coding": coding,
                 }));
             }
+            // The shared flows the caller provided are listed too; a plain start refuses them.
+            let shared = self.shared_flows();
             let definitions: Vec<Value> = catalog()
                 .into_iter()
+                .chain(shared.flows.iter().map(crate::shared_flows::SharedFlow::definition))
                 .map(|d| json!({"id": d.id, "version": d.version, "title": d.title, "description": d.description, "stages": d.stages.iter().map(StageDef::id).collect::<Vec<_>>()}))
                 .collect();
             Ok(json!({"workflows": rows, "definitions": definitions}))
