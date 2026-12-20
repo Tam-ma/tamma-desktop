@@ -1,24 +1,41 @@
 #!/usr/bin/env python3
 """Choose which workspace crates a pull request's Rust tests run for.
 
-    python3 -I scripts/ci/select-crates.py --event pull_request --base <sha> --head <sha>
+    python3 -I scripts/ci/select-crates.py --event pull_request --merge-commit HEAD \
+        --units target/cargo-units.json
 
-Prints the choice and why, writes `scope` (all | some | none) and `packages` (space separated)
-to $GITHUB_OUTPUT and a table to $GITHUB_STEP_SUMMARY. The rules:
+Runs in each Rust test job after the job's own `cargo clippy`/`cargo check --all-targets`
+(run with `--message-format=json-render-diagnostics`, its stdout saved to the --units file), so
+it reads that OS's dep-info at no extra build cost. Prints the choice and why, writes `scope`
+(all | some | none) and `packages` (space separated) to $GITHUB_OUTPUT and a table to
+$GITHUB_STEP_SUMMARY. The rules:
 
 * Anything but a pull request (a push to main, a manual run) tests the whole workspace.
 * A change to a shared Rust input (any Cargo.toml or Cargo.lock, .cargo/, rust-toolchain*,
-  .config/nextest.toml, the CI workflow, docs/spec/, build-support/, .gitattributes, this
-  script) tests the whole workspace.
-* A file inside a workspace crate selects that crate.
-* A file a crate's source names by path (`include_str!("../../packages/...")`,
-  `join("../tamma-decide/tests/fixtures")`, `repo_root.join("apps/desktop/...")`) selects that
-  crate, wherever the file is: tests read fixtures in other crates, packages/, docs/ and apps/.
-* Every workspace crate that depends on a selected crate, directly or not, in any dependency
-  kind (dev-dependencies too: tests use them), is selected as well.
+  .config/nextest.toml, the CI workflow, build-support/, .gitattributes, this script) tests the
+  whole workspace.
+* What a crate compiles in comes from Cargo's dep-info: the `.d` file rustc writes beside each
+  build unit lists every file the unit read (its modules, `#[path]` files, `include_str!`,
+  `include_bytes!` and `include!` targets). A changed file that a crate's lib, bins or build
+  script compiles in changes that crate's code: it selects the crate and every crate that
+  depends on it. A file that only the crate's test targets compile in (a `tests/` helper pulled
+  in with `#[path]`, a fixture in a `#[cfg(test)]` module) selects that crate alone.
+* A file inside a workspace crate selects that crate and its dependents, except a file under its
+  tests/, benches/ or examples/ folder, which selects the crate alone (dep-info adds any other
+  crate that compiles it in).
+* A file a crate's Rust source names by path is read when that crate's tests run (a fixture in
+  another crate, packages/, apps/, docs/): it selects that crate alone. This text scan stays only
+  for these runtime reads, which dep-info can't see; compile-time inputs come from dep-info. The
+  one exception is a path named in build.rs, which the build script reads while the crate
+  compiles. Production code doesn't read the repository at run time (it ships without it).
+* A change under docs/spec/ selects the crates whose tests read it (DOCS_SPEC_READERS; a guard
+  test keeps the list complete).
+* Every workspace crate that depends on a crate whose code changed, directly or not, in any
+  dependency kind (dev-dependencies too: tests use them), is selected as well.
 * A file in an area with no Rust tests (apps/, packages/, docs/, other workflows and scripts, the
-  JavaScript workspace files, Markdown) that no crate names selects nothing.
-* Anything else, and any error, tests the whole workspace: unknown means all.
+  JavaScript workspace files, Markdown) that no crate compiles in or names selects nothing.
+* Anything else, and any error, tests the whole workspace: unknown means all. That includes
+  dep-info that is missing, unreadable, or silent about a workspace crate.
 """
 
 from __future__ import annotations
@@ -41,8 +58,22 @@ FULL_FILES = {
     "rustfmt.toml",
     "scripts/ci/select-crates.py",
 }
-FULL_DIRS = (".cargo/", "docs/spec/", "build-support/")
+FULL_DIRS = (".cargo/", "build-support/")
 FULL_BASENAMES = {"Cargo.toml", "Cargo.lock"}
+
+# The crates whose tests read docs/spec/. A change there selects them alone (with, as for any
+# file, a crate whose dep-info lists it). test-select-crates.py's guard fails when a crate's
+# source names docs/spec and isn't listed here.
+DOCS_SPEC = "docs/spec"
+DOCS_SPEC_READERS = {
+    "tamma-sensitive-paths": "tests/paths.rs: secret-paths.v1.json matches the shared table",
+    "tamma-store": "tests/act_sites.rs: act-sites.v1.json and ACT-EVENTS-COVERAGE.md",
+}
+# A string literal naming docs/spec (or joining "docs" then "spec"), outside a comment.
+DOCS_SPEC_NAMED = re.compile(
+    r'^(?!\s*//).*(?:"[^"\n]*docs[/\\]+spec|"docs"\s*\)\s*\.join\(\s*"spec"|"docs"\s*,\s*"spec")',
+    re.MULTILINE,
+)
 
 # Areas without workspace Rust tests. A file here selects nothing unless a crate names it.
 # apps/desktop/src-tauri is its own Cargo project, tested by the Desktop Host jobs.
@@ -93,13 +124,17 @@ PATH_TAIL = r"""[^"'\s(){}\[\],;`<>|*?]*"""
 UP_PATH = re.compile(r"(?:\.\./)+" + PATH_TAIL)
 # `.join("..")` calls and the `.join("name")` calls after them.
 JOIN_UP = re.compile(r'((?:\.join\(\s*"\.\."\s*\)\s*)+)((?:\.join\(\s*"[^"]*"\s*\)\s*)*)')
-# Signs that a file can reach the repository root (besides a `../` walk out of its crate).
-REACHES_ROOT = re.compile(
-    r'\.join\(\s*"\.\."\s*\)|\brepo_root\s*\(|CARGO_MANIFEST_DIR[\s\S]*\b(?:parent|ancestors)\b'
-    r'|\b(?:parent|ancestors)\b[\s\S]*CARGO_MANIFEST_DIR'
-)
+# A walk up (`.join("..")`, `.parent()`, `Path::parent`, `.ancestors()`, a `../` string) reaches
+# the repository root only when it starts from the crate's folder: within WALK_LINES lines after
+# `CARGO_MANIFEST_DIR`. A `repo_root()` call reaches it anywhere.
+MANIFEST_DIR = re.compile(r"CARGO_MANIFEST_DIR")
+WALKS_UP = re.compile(r'\.join\(\s*"\.\."\s*\)|\.parent\(\s*\)|\bPath::parent\b|\.ancestors\(\s*\)')
+WALK_LINES = 6
+REPO_ROOT_CALL = re.compile(r'\brepo_root\s*\(')
 # A crate's folders that only its tests build.
 TEST_ONLY_DIRS = {"tests", "benches", "examples"}
+# Cargo target kinds that only tests build (a lib or bin built with the test profile is one too).
+TEST_KINDS = {"test", "bench", "example"}
 
 
 @dataclass
@@ -168,13 +203,17 @@ def literal_paths(text: str, file_dir: str, crate_dir: str, tops: set[str]) -> s
       `join("package.json")`. A bare folder name (a whole-tree scan like
       `ROOTS = ["crates", ...]`) is kept: it names everything under it.
 
-    Top-level names count only in a file that can reach the repository root: one with a `../`
-    walk out of its crate, a `.join("..")` chain, `CARGO_MANIFEST_DIR` with `parent` or
-    `ancestors`, or a `repo_root()` call. Elsewhere they name a test's temporary project.
+    Top-level names count only in a file that reaches the repository root: a `repo_root()`
+    call, or a file that names `CARGO_MANIFEST_DIR` and walks up from it (a `../` walk from the
+    crate's folder to exactly the root, a `.join("..")` chain, `.parent()`, `Path::parent`,
+    `.ancestors()`). Elsewhere they name a test's temporary project: `"../.."` and `"../"`
+    alone are also a test's path-escape cases (tamma-workflows' completion.rs, tamma-providers'
+    env_access.rs), which prove nothing about the root.
 
-    Not seen: paths built from `parent()` calls or from names held in variables, and a
-    top-level name in a file that gets the repository root from another file's helper by
-    any name but `repo_root`.
+    Not seen: paths built from `parent()` calls or from names held in variables, a top-level
+    name in a file that gets the repository root from another file's helper by any name but
+    `repo_root`, and one whose walk up starts more than WALK_LINES lines after
+    `CARGO_MANIFEST_DIR`.
     """
     text = text.replace("\\\\", "/").replace("\\", "/")
     relative = [m.group(0) for m in UP_PATH.finditer(text)]
@@ -184,14 +223,25 @@ def literal_paths(text: str, file_dir: str, crate_dir: str, tops: set[str]) -> s
         if names:
             relative.append("/".join([".."] * ups + names))
     found = set()
-    reaches_root = bool(REACHES_ROOT.search(text))
+    starts = [text.count("\n", 0, m.start()) for m in MANIFEST_DIR.finditer(text)]
+
+    def from_the_crate(pos: int) -> bool:
+        line = text.count("\n", 0, pos)
+        return any(0 <= line - s <= WALK_LINES for s in starts)
+
+    reaches_root = bool(REPO_ROOT_CALL.search(text)) or any(
+        from_the_crate(m.start()) for m in WALKS_UP.finditer(text)
+    )
+    reaches_root = reaches_root or any(
+        os.path.normpath(os.path.join(crate_dir, m.group(0))) == "."
+        for m in UP_PATH.finditer(text)
+        if from_the_crate(m.start())
+    )
     for rel in relative:
         for base in (file_dir, crate_dir):
             p = os.path.normpath(os.path.join(base, rel)).replace(os.sep, "/")
-            if p == "." or p.startswith("../") or covers(p, crate_dir):
-                reaches_root = reaches_root or not p.startswith("../")
-                continue
-            found.add(p)
+            if not (p == "." or p.startswith("../") or covers(p, crate_dir)):
+                found.add(p)
     # A top-level name with no walk to the repository root in its file is a path in a test's
     # own temporary project ("package.json", "docs/epics", "apps/web"), not this repository.
     if tops and reaches_root:
@@ -201,18 +251,16 @@ def literal_paths(text: str, file_dir: str, crate_dir: str, tops: set[str]) -> s
     return found
 
 
-def compiled_in(rel_file: str, crate_dir: str) -> bool:
-    """Whether a path named in this file can be part of the crate's own code: anything but
-    its tests/, benches/ and examples/ (src/ and build.rs, whatever the macro or attribute:
-    include_str!, a fixture macro, #[path]). A path named in tests/ only reaches the crate's
-    test binaries, so the crates that depend on it are unchanged."""
-    inside = rel_file[len(crate_dir) + 1 :]
-    return inside.split("/", 1)[0] not in TEST_ONLY_DIRS
+def build_script(rel_file: str, crate_dir: str) -> bool:
+    """Whether a path named in this file is read while the crate compiles: only build.rs, which
+    runs then. A path named anywhere else in the crate is read when its tests run."""
+    return rel_file == f"{crate_dir}/build.rs"
 
 
 def references(root: str, members: dict[str, str]) -> dict[str, dict[str, bool]]:
-    """member -> paths outside its own folder that its Rust source names, each mapped to
-    whether it may be compiled into the crate (see compiled_in)."""
+    """member -> paths outside its own folder that its Rust source names (read at run time,
+    when the crate's tests run), each mapped to whether its build script names it (see
+    build_script)."""
     tops = set(os.listdir(root)) - {".git", "target"}
     refs: dict[str, dict[str, bool]] = {}
     for name, crate_dir in members.items():
@@ -226,7 +274,7 @@ def references(root: str, members: dict[str, str]) -> dict[str, dict[str, bool]]
                 rel_file = f"{rel_dir}/{f}"
                 with open(os.path.join(dirpath, f), encoding="utf-8", errors="replace") as fh:
                     found = literal_paths(fh.read(), rel_dir, crate_dir, tops)
-                compiled = compiled_in(rel_file, crate_dir)
+                compiled = build_script(rel_file, crate_dir)
                 for p in found - NOT_REPO_READS.get(rel_file, set()):
                     if not covers(crate_dir, p):
                         names[p] = names.get(p, False) or compiled
@@ -234,47 +282,162 @@ def references(root: str, members: dict[str, str]) -> dict[str, dict[str, bool]]
     return refs
 
 
+def docs_spec_readers(root: str, members: dict[str, str]) -> dict[str, list[str]]:
+    """member -> its Rust files with a string literal that names docs/spec: the crates
+    DOCS_SPEC_READERS must list (test-select-crates.py's guard compares the two)."""
+    found: dict[str, list[str]] = {}
+    for name, crate_dir in members.items():
+        for dirpath, dirnames, filenames in os.walk(os.path.join(root, crate_dir)):
+            dirnames[:] = [d for d in dirnames if d != "target"]
+            for f in filenames:
+                if not f.endswith(".rs"):
+                    continue
+                with open(os.path.join(dirpath, f), encoding="utf-8", errors="replace") as fh:
+                    if DOCS_SPEC_NAMED.search(fh.read()):
+                        rel = os.path.relpath(os.path.join(dirpath, f), root)
+                        found.setdefault(name, []).append(rel.replace(os.sep, "/"))
+    return found
+
+
+def dep_info_paths(dep_file: str, root: str) -> set[str]:
+    """Repo-relative files a rustc dep-info (.d) file lists. rustc writes every input as its own
+    empty rule (`path:`), relative to the workspace root or absolute, with spaces escaped.
+    Files outside the repository (the registry, the toolchain) and generated files under
+    target/ are dropped."""
+    found = set()
+    with open(dep_file, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.rstrip("\r\n")
+            if line.startswith("#") or not line.endswith(":"):
+                continue
+            path = line[:-1].replace("\\ ", " ").replace("\\", "/")
+            try:
+                rel = os.path.relpath(os.path.normpath(os.path.join(root, path)), root)
+            except ValueError:  # another drive (Windows)
+                continue
+            rel = rel.replace(os.sep, "/")
+            if rel == ".." or rel.startswith("../") or covers("target", rel):
+                continue
+            found.add(rel)
+    return found
+
+
+def dep_info_file(filenames: list[str]) -> str:
+    """The .d file rustc wrote beside a unit's outputs: `deps/libx-HASH.rmeta` has
+    `deps/x-HASH.d` and `deps/x-HASH.exe` has `deps/x-HASH.d`; a build script, named
+    `build/p-HASH/build-script-build` in the message, has `build_script_build-HASH.d` in
+    that folder, its own."""
+    for out in filenames:
+        folder, base = os.path.split(out)
+        stem, ext = os.path.splitext(base)
+        if ext not in {".rmeta", ".exe", ""}:  # a check build's outputs (and a .pdb beside an .exe)
+            continue
+        if stem == "build-script-build":
+            found = [f for f in os.listdir(folder) if re.fullmatch(r"build_script_build-\w+\.d", f)]
+            if len(found) == 1:
+                return os.path.join(folder, found[0])
+            continue
+        candidates = [stem, stem[3:]] if stem.startswith("lib") else [stem]
+        for c in candidates:
+            if os.path.isfile(d := os.path.join(folder, c + ".d")):
+                return d
+    raise ValueError(f"no dep-info beside {filenames}")
+
+
+def dep_info(units: str, root: str, members: dict[str, str]) -> dict[str, dict[str, bool]]:
+    """member -> repo-relative files its build units compile in, each mapped to whether a unit
+    that isn't test-only compiles it (the lib, a bin, the build script): those change the crate's
+    code, and so its dependents. `units` holds cargo's JSON messages from a build of every
+    target (`cargo check --workspace --all-targets --message-format=json-render-diagnostics`):
+    each compiler-artifact message names a unit's package, kinds, profile and outputs, and the
+    dep-info file beside the outputs lists what it compiled. A workspace crate with no unit in
+    the messages is an error: the build didn't cover it."""
+    root = os.path.realpath(root)
+    by_dir = {
+        os.path.normcase(os.path.realpath(os.path.join(root, d))): m for m, d in members.items()
+    }
+    inputs: dict[str, dict[str, bool]] = {m: {} for m in members}
+    seen: set[str] = set()
+    with open(units, encoding="utf-8") as fh:
+        for line in fh:
+            if not line.startswith("{"):
+                continue
+            msg = json.loads(line)
+            if msg.get("reason") != "compiler-artifact":
+                continue
+            folder = os.path.dirname(os.path.realpath(msg["manifest_path"]))
+            member = by_dir.get(os.path.normcase(folder))
+            if member is None:
+                continue
+            code = not msg["profile"]["test"] and not TEST_KINDS & set(msg["target"]["kind"])
+            files = inputs[member]
+            for p in dep_info_paths(dep_info_file(msg["filenames"]), root):
+                files[p] = files.get(p, False) or code
+            seen.add(member)
+    if missing := sorted(set(members) - seen):
+        raise ValueError("no dep-info for " + ", ".join(missing))
+    return inputs
+
+
 def select(
     changed: list[str],
     members: dict[str, str],
     dependents: dict[str, set[str]],
     refs: dict[str, dict[str, bool]],
+    inputs: dict[str, dict[str, bool]],
 ) -> Selection:
-    """A crate whose code changed (a file in it, or a file it compiles in) selects itself and
-    every crate that depends on it. A crate that only reads a changed file when its tests run
-    selects itself: its code, and so its dependents, did not change."""
+    """A crate whose code changed (a file of its lib, bins or build script, or a file one of
+    those compiles in, per dep-info) selects itself and every crate that depends on it. A crate
+    whose test code alone changed (its tests/ folder, a file only its test targets compile in)
+    or that reads a changed file when its tests run selects itself: its code, and so its
+    dependents, did not change."""
     if not changed:
         return Selection("all", reasons=["no changed files listed, whole workspace"])
     changed_code: set[str] = set()
-    readers_only: set[str] = set()
+    tests_only: set[str] = set()
     reasons: list[str] = []
     for path in changed:
         if full_trigger(path):
             return Selection("all", reasons=[f"{path}: shared Rust input, whole workspace"])
         owner = [m for m, d in members.items() if covers(d, path)]
+        owner_tests = [m for m in owner if test_only_path(path, members[m])]
         compiled = sorted(
-            m for m, names in refs.items() if any(c and covers(n, path) for n, c in names.items())
+            {m for m, files in inputs.items() if files.get(path)}
+            | {m for m, names in refs.items() if any(c and covers(n, path) for n, c in names.items())}
+        )
+        test_code = sorted(
+            m for m, files in inputs.items() if path in files and m not in compiled
         )
         readers = sorted(
             m
             for m, names in refs.items()
             if m not in compiled and any(covers(n, path) for n in names)
         )
-        if owner or compiled or readers:
-            changed_code.update(owner, compiled)
-            readers_only.update(readers)
-            parts = [f"in {owner[0]}"] if owner else []
+        spec = sorted(DOCS_SPEC_READERS) if covers(DOCS_SPEC, path) else []
+        if owner or compiled or test_code or readers or spec:
+            changed_code.update(set(owner) - set(owner_tests), compiled)
+            tests_only.update(owner_tests, test_code, readers, spec)
+            parts = []
+            if owner:
+                parts.append(f"in the tests of {owner[0]}" if owner_tests else f"in {owner[0]}")
             if compiled:
                 parts.append("compiled into " + ", ".join(compiled))
+            if test_code:
+                parts.append("compiled into the tests of " + ", ".join(test_code))
             if readers:
                 parts.append("read by the tests of " + ", ".join(readers))
+            if spec:
+                parts.append("docs/spec, read by the tests of " + ", ".join(spec))
             reasons.append(f"{path}: " + "; ".join(parts))
         elif no_rust_area(path):
             reasons.append(f"{path}: no crate reads it")
         else:
             return Selection("all", reasons=[f"{path}: not attributed to a crate, whole workspace"])
+    unknown = sorted((tests_only | changed_code) - set(members))
+    if unknown:
+        raise ValueError("not workspace crates: " + ", ".join(unknown))
     closure = reverse_closure(changed_code, dependents)
-    chosen = closure | readers_only
+    chosen = closure | tests_only
     if not chosen:
         return Selection("none", reasons=reasons)
     if chosen >= set(members):
@@ -285,20 +448,39 @@ def select(
     return Selection("some", sorted(chosen), reasons)
 
 
+def test_only_path(path: str, crate_dir: str) -> bool:
+    """A file under the crate's tests/, benches/ or examples/ folder: only its test targets
+    build from there (dep-info finds any other unit that compiles such a file in)."""
+    return path[len(crate_dir) + 1 :].split("/", 1)[0] in TEST_ONLY_DIRS
+
+
 def run(cmd: list[str], root: str) -> str:
     return subprocess.run(cmd, cwd=root, check=True, capture_output=True, text=True).stdout
+
+
+def changed_files(args: argparse.Namespace) -> list[str]:
+    if args.changed_files:
+        with open(args.changed_files, encoding="utf-8") as fh:
+            return [line.strip() for line in fh if line.strip()]
+    if args.merge_commit:
+        # The commit a PR's jobs check out merges the PR into its base: its first parent is the
+        # base, so the diff from there is the PR's change to the tree under test. A commit
+        # without a second parent isn't that merge.
+        run(["git", "rev-parse", "--verify", "--quiet", f"{args.merge_commit}^2"], args.root)
+        base, head = f"{args.merge_commit}^1", args.merge_commit
+    else:
+        base, head = args.base, args.head
+    return run(
+        ["git", "diff", "--name-only", "--no-renames", f"{base}...{head}"], args.root
+    ).splitlines()
 
 
 def decide(args: argparse.Namespace) -> Selection:
     if args.event != "pull_request":
         return Selection("all", reasons=[f"{args.event}: whole workspace"])
-    if args.changed_files:
-        with open(args.changed_files, encoding="utf-8") as fh:
-            changed = [line.strip() for line in fh if line.strip()]
-    else:
-        changed = run(
-            ["git", "diff", "--name-only", "--no-renames", f"{args.base}...{args.head}"], args.root
-        ).splitlines()
+    if not args.units:
+        return Selection("all", reasons=["no dep-info (--units) from the build, whole workspace"])
+    changed = changed_files(args)
     if args.metadata:
         with open(args.metadata, encoding="utf-8") as fh:
             metadata = json.load(fh)
@@ -309,7 +491,8 @@ def decide(args: argparse.Namespace) -> Selection:
     members, dependents = workspace(metadata, args.root)
     if not members:
         raise ValueError("cargo metadata listed no workspace members")
-    return select(changed, members, dependents, references(args.root, members))
+    inputs = dep_info(args.units, args.root, members)
+    return select(changed, members, dependents, references(args.root, members), inputs)
 
 
 def report(sel: Selection) -> None:
@@ -337,7 +520,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--head")
     parser.add_argument("--root", default=".")
     parser.add_argument("--changed-files", help="file with one changed path per line")
+    parser.add_argument("--merge-commit", help="a PR's merge commit: diff it from its first parent")
     parser.add_argument("--metadata", help="cargo metadata JSON file")
+    parser.add_argument(
+        "--units", help="cargo's JSON messages from a build of every target (for dep-info)"
+    )
     args = parser.parse_args(argv)
     try:
         sel = decide(args)
