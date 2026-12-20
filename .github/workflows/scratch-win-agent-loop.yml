@@ -1,0 +1,61 @@
+# SCRATCH (#971), never merged: loops one Windows test to find which fail-closed branch of
+# the agent check refuses the person's own connection. Closed and deleted after.
+name: scratch win agent-check loop
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/scratch-win-agent-loop.yml', 'crates/tammad/src/ipc/governance.rs']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  loop:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Build frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @tamma/desktop build
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            apps/desktop/src-tauri
+            . -> target
+      - name: Run node and python from per-user folders
+        shell: pwsh
+        run: |
+          foreach ($tool in 'node', 'python') {
+            $from = Split-Path (Get-Command $tool).Source
+            if ($from -like "$env:USERPROFILE*") { continue }
+            $to = Join-Path $env:LOCALAPPDATA "Tamma CI\$tool"
+            Copy-Item $from $to -Recurse
+            $to >> $env:GITHUB_PATH
+          }
+      - name: Build the test once
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --locked --test golden_path --no-run
+      - name: Loop the whole golden_path file 30 times (its tests run in parallel, as in CI)
+        working-directory: apps/desktop/src-tauri
+        run: |
+          fails=0
+          for i in $(seq 1 30); do
+            if cargo test --locked --test golden_path -- --nocapture > run-$i.log 2>&1; then
+              echo "run $i: ok"
+            else
+              fails=$((fails+1)); echo "run $i: FAILED"
+            fi
+            grep -h "AGENTCHECK\|panicked\|test result" run-$i.log | sed "s/^/[$i] /" || true
+          done
+          echo "failed runs: $fails of 30"
+          echo "branches seen:"; grep -ho "AGENTCHECK [a-z-]*" run-*.log | sort | uniq -c || true

@@ -112,6 +112,7 @@ impl UserSessionSecret {
 /// process cannot be identified counts as an agent.
 pub(crate) async fn peer_is_agent(state: &ServerState, peer: &Peer) -> bool {
     let Some(pid) = peer.pid else {
+        eprintln!("AGENTCHECK no-pid");
         return true;
     };
     let agent_pids = state.agent_pids.clone();
@@ -767,6 +768,7 @@ fn walk_parents_intersects(
     if !parents.contains_key(&pid) {
         // Fail closed if the peer itself is missing from the snapshot (truncated snapshot or
         // peer exited mid-check while an agent process is active).
+        eprintln!("AGENTCHECK peer-missing pid={pid} snapshot={}", parents.len());
         return true;
     }
     let mut cur = pid;
@@ -787,6 +789,9 @@ fn walk_parents_intersects(
             }
         }
         if tracked.contains(&ppid) {
+            eprintln!(
+                "AGENTCHECK tracked-ancestor pid={pid} via={cur} ppid={ppid} child_ctime={cur_ctime:?} parent_ctime={ppid_ctime:?}"
+            );
             return true;
         }
         cur = ppid;
@@ -812,6 +817,7 @@ where
 {
     let Some(parents) = snapshot_parents_with_retry(max_attempts, retry_delay, fetch) else {
         // Fail closed when a provider process is active and the process table cannot be read.
+        eprintln!("AGENTCHECK snapshot-exhausted pid={pid}");
         return true;
     };
     walk_parents_intersects(pid, &parents, tracked, min_root_ppid, creation_time)
@@ -829,6 +835,7 @@ pub(crate) fn is_agent_descendant(
         return false;
     }
     if tracked.contains(&pid) {
+        eprintln!("AGENTCHECK pid-tracked pid={pid}");
         return true;
     }
     ancestry_intersects(pid, &tracked)
