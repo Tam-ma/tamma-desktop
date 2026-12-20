@@ -16,11 +16,12 @@ command is `npm.cmd run start` (cmd, then npm, then cmd, then `node approved.js`
 shard-5 load that chain took more than 15 s to reach the script, so the tree was stopped before
 node wrote the marker. The static page fallback then served, and the step still ended `Done`.
 The budget is now the flow's `visual_verify.preview_start_timeout_secs` (the workflow
-params already reach `run_visual_verify`). It is 15 s when unset and is clamped in code to
-between 1 s and a 10 min ceiling. The r6 test asks for the ceiling, so it waits for its script
-to exit. A value that is not a whole number of seconds is refused at workflow start (and by
-the step), naming the key and the value; only a missing key gets 15 s. A new 3 s test gives a 1 s budget to a script that writes its marker at 3 s. The old
-fixed 15 s would have let it run.
+params already reach `run_visual_verify`). It is 15 s when the key is missing and is clamped
+in code to between 1 s and a 10 min ceiling. A value that is not a whole number (integer) of
+seconds is refused at workflow start, and by the step, naming the key and the value. The r6
+test asks for 120 s, so it waits for its script to exit, and a hung chain still fails in
+minutes. A new test gives a 1 s budget to a script that writes its marker at 8 s. The old fixed
+15 s would have let it run; with the fix, the test ends once the script is stopped.
 
 ## What we learned
 - Load alone did not reproduce it. Alone, under `cargo test` or nextest, the chain reached the
@@ -40,7 +41,7 @@ fixed 15 s would have let it run.
   takes seconds. A subject that outlives the default takes as long as the default.
 
 ## Open
+#949: a timed-out auto-detected preview still falls back to the static page silently. Planned:
+a flow knob `on_preview_timeout` and a visible warning on the result.
 Project settings cannot set the budget yet: `project.visual_verify` takes only a mode.
-An approved auto-detected preview that neither serves nor exits within the budget falls back
-to the static page. Only a tracing warning records it, so the person is not told their dev
-server did not come up.
+

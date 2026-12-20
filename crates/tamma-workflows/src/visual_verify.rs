@@ -101,7 +101,7 @@ pub(crate) fn preview_start_budget(visual_verify: &Value) -> std::result::Result
         None => {
             let shown: String = value.to_string().chars().take(64).collect();
             Err(format!(
-                "`visual_verify.preview_start_timeout_secs` must be a whole number of seconds, not {shown}"
+                "`visual_verify.preview_start_timeout_secs` must be a whole number (integer) of seconds, not {shown}"
             ))
         }
     }
@@ -9742,7 +9742,8 @@ fn check_url_listener_ownership(
 }
 
 /// Starts `preview_command` in its own process group, registers its PID in `agent_pids`, and
-/// waits for its loopback URL to accept connections. The returned [`AppUnderTest`] terminates the
+/// waits for its loopback URL to accept connections, for the default budget
+/// ([`PREVIEW_START_TIMEOUT`], the same one [`preview_start_budget`] gives a flow that sets none). The returned [`AppUnderTest`] terminates the
 /// entire process group and unregisters the PID on drop.
 pub fn start_preview_command(
     cwd: &Path,
@@ -20237,12 +20238,15 @@ mod probes_r6 {
             "<html><body><button>Add</button></body></html>",
         )
         .unwrap();
-        // Writes its marker 3 s after it starts, then exits without serving: well inside the
-        // default budget, well past the flow's 1 s.
+        let started = tmp.path().join("late-script-started.txt");
+        // Notes that it is running at once, writes its marker 8 s later, then exits without
+        // serving: inside the default 15 s budget, far past the flow's 1 s.
         std::fs::write(
             repo.join("late.js"),
             format!(
-                "setTimeout(() => {{ require('fs').writeFileSync({:?}, 'ok'); process.exit(1); }}, 3000);",
+                "const fs = require('fs'); fs.writeFileSync({:?}, 'up'); \
+                 setTimeout(() => {{ fs.writeFileSync({:?}, 'ok'); process.exit(1); }}, 8000);",
+                started.to_string_lossy(),
                 marker.to_string_lossy()
             ),
         )
@@ -20273,14 +20277,20 @@ mod probes_r6 {
         let step = s
             .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
             .unwrap();
-        // The step ends on the built page once the preview command is stopped; the stop has
-        // reaped the command's process tree, so the marker can no longer appear.
+        // The step ends on the built page once the preview command is stopped. The default
+        // budget would have waited for the script to write its marker and exit. A loaded runner
+        // may not reach the script within 1 s; `started` says whether this run did.
         assert!(matches!(step, crate::engine::Step::Done { .. }));
         assert!(
             !marker.exists(),
-            "the preview command ran past the flow's 1 s start budget"
+            "the preview command ran past the flow's 1 s start budget (script started: {})",
+            started.exists()
         );
     }
+
+    /// The r6 approval test's preview budget: far past what a loaded runner needs to reach the
+    /// script (more than 15 s seen on Windows), short enough that a hung chain fails in minutes.
+    const R6_PREVIEW_BUDGET_SECS: u64 = 120;
 
     /// Approving the exact `preview_root` task lets the preview command gate pass; changing `head`
     /// to a commit with a different script body/fingerprint forces a fresh approval prompt.
@@ -20347,7 +20357,7 @@ mod probes_r6 {
             json!({
                 "brief": "Add a todo",
                 "repo_path": repo,
-                "visual_verify": {"preview_start_timeout_secs": PREVIEW_START_TIMEOUT_CEILING.as_secs()},
+                "visual_verify": {"preview_start_timeout_secs": R6_PREVIEW_BUDGET_SECS},
             }),
             json!({"implement": {"head": head1}}),
         );
