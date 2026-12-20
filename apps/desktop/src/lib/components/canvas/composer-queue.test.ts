@@ -208,6 +208,42 @@ it("an edit says what was on screen when its box opened, whatever arrives while 
   await waitFor(() => expect(sent).toEqual([{ op: "orc_queue_edit", project_id: "repo", queue_id: "q-2", text: "Looks good", seen: "before the question" }]));
 });
 
+it("an edit takes what was on screen from the queue the person was looking at, not from a read after the click", async () => {
+  let seen = "what the person saw";
+  const sent: DaemonOp[] = [];
+  vi.spyOn(daemon, "call").mockImplementation(async (op: DaemonOp) => {
+    if (op.op === "orc_queue_list") return { seen, items: [{ queue_id: "q-2", text: "hm", state: "waiting", attachments: [] }] };
+    sent.push(op);
+    return {};
+  });
+  render(Composer);
+  await screen.findByTestId("chat-queue-item");
+  // A question arrives between the last read and the click.
+  seen = "a question they never saw";
+  const item = await edit("Looks good");
+  await fireEvent.click(within(item).getByTestId("chat-queue-save"));
+  await waitFor(() => expect(sent).toEqual([{ op: "orc_queue_edit", project_id: "repo", queue_id: "q-2", text: "Looks good", seen: "what the person saw" }]));
+});
+
+it("the same words typed again after the draft was cleared are a new message, though the first send went unanswered", async () => {
+  const call = mockQueue({}, async () => {
+    throw new TransportError("DAEMON.TIMEOUT", "no answer");
+  });
+  render(Composer);
+  const box = screen.getByTestId("composer-input");
+  const send = screen.getByTestId("composer-send");
+  await fireEvent.input(box, { target: { value: "yes" } });
+  await fireEvent.click(send);
+  await screen.findByRole("alert");
+  await fireEvent.input(box, { target: { value: "" } });
+  await fireEvent.input(box, { target: { value: "yes" } });
+  await waitFor(() => expect(send).toBeEnabled());
+  await fireEvent.click(send);
+  await waitFor(() => expect(call.mock.calls.filter(([op]) => op.op === "orc_queue_enqueue")).toHaveLength(2));
+  const ids = call.mock.calls.flatMap(([op]) => (op.op === "orc_queue_enqueue" ? [op.command_id] : []));
+  expect(ids[1]).not.toBe(ids[0]);
+});
+
 it("a message whose stored copy was removed is sent again, not called sent", async () => {
   const stored = new Set<string>();
   let answers = false;

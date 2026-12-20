@@ -22,6 +22,25 @@ it("keeps an unacknowledged id across an app restart, and never the words", () =
   expect(new SendIds(localStorage).idFor("shop", "deploy to production")).not.toBe(id);
 });
 
+it("forgets an unanswered id when the draft is emptied: the same words later are a new message", () => {
+  localStorage.clear();
+  const ids = new SendIds(localStorage);
+  const id = ids.idFor("shop", "yes");
+  ids.forget("shop");
+  expect(new SendIds(localStorage).idFor("shop", "yes")).not.toBe(id);
+});
+
+it("keeps an unanswered id only for a while: an old \"yes\" never swallows a new one", () => {
+  localStorage.clear();
+  let now = 1_000_000;
+  const clock = () => now;
+  const id = new SendIds(localStorage, clock).idFor("shop", "yes");
+  now += 60_000;
+  expect(new SendIds(localStorage, clock).idFor("shop", "yes")).toBe(id);
+  now += 24 * 60 * 60_000;
+  expect(new SendIds(localStorage, clock).idFor("shop", "yes")).not.toBe(id);
+});
+
 it.each([
   ["nothing added", "Ship it", "Ship it", ""],
   ["typed on", "Ship it", "Ship it\nand tell the team", "and tell the team"],

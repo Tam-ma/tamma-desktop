@@ -1348,3 +1348,151 @@ impl ChatModel for StartsThenFails {
         })
     }
 }
+
+/// The app's copy of the queue changes with every `ORC.QUEUE.CHANGED`.
+fn resumed(h: &Harness) -> Vec<Value> {
+    h.events_of("ORC.QUEUE.CHANGED")
+        .into_iter()
+        .filter(|e| e["state"] == "resumed")
+        .collect()
+}
+
+/// #980 third review: a pause lifted without a word left the app's banner up until the next
+/// message was picked, and a press of Try now left no record.
+#[test]
+fn lifting_a_pause_tells_the_app_both_when_an_account_is_back_and_when_the_person_says_so() {
+    use tamma_workflows::ports::QUOTA_EXHAUSTED;
+    // An account is back, and the tick sees it.
+    let h = Harness::new();
+    let chat = Scripted::new(vec![fails(QUOTA_EXHAUSTED)]);
+    chat.out.store(true, Ordering::SeqCst);
+    let wf = open_with(&h, chat.clone());
+    enqueue(&wf, "one");
+    enqueue(&wf, "two");
+    assert_eq!(paused(&wf), (json!(QUOTA_EXHAUSTED), json!(true)));
+    wf.chat_queue_tick().unwrap();
+    assert!(resumed(&h).is_empty(), "no account yet");
+    chat.out.store(false, Ordering::SeqCst);
+    wf.chat_queue_tick().unwrap();
+    assert_eq!(paused(&wf).0, Value::Null);
+    assert_eq!(
+        resumed(&h),
+        [json!({"projectId": "proj", "state": "resumed"})]
+    );
+
+    // The person presses Try now.
+    let h = Harness::new();
+    let chat = Scripted::new(vec![fails("disk_full")]);
+    let wf = open_with(&h, chat.clone());
+    enqueue(&wf, "one");
+    enqueue(&wf, "two");
+    assert_eq!(paused(&wf), (json!("disk_full"), json!(false)));
+    assert!(resumed(&h).is_empty());
+    wf.orc_queue_resume(json!({"project_id": "proj"}), true)
+        .unwrap();
+    assert_eq!(chat.texts(), ["one", "two"]);
+    assert_eq!(
+        resumed(&h),
+        [json!({"projectId": "proj", "state": "resumed"})]
+    );
+    // Nothing to lift: nothing to say.
+    wf.orc_queue_resume(json!({"project_id": "proj"}), true)
+        .unwrap();
+    assert_eq!(resumed(&h).len(), 1);
+}
+
+/// Each turn proposes or starts a triage in its first reply; the reply after the tool results
+/// fails `fail_first` times, then answers.
+#[derive(Debug)]
+struct StartsEachTurn {
+    fail_first: AtomicUsize,
+}
+
+impl StartsEachTurn {
+    fn new(fail_first: usize) -> Arc<Self> {
+        Arc::new(Self {
+            fail_first: AtomicUsize::new(fail_first),
+        })
+    }
+}
+
+impl ChatModel for StartsEachTurn {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        if !req.prompt.contains("Tool request:") {
+            return Ok(ChatReply {
+                models: Default::default(),
+                text: String::new(),
+                tool_calls: vec![ToolCall {
+                    tool: "workflow.start".into(),
+                    args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-7"}),
+                }],
+                provider_instance_id: None,
+                output_tokens: 1,
+            });
+        }
+        let left = self.fail_first.load(Ordering::SeqCst);
+        if left > 0 {
+            self.fail_first.store(left - 1, Ordering::SeqCst);
+            return Err(PortError::retryable("No answer."));
+        }
+        Ok(ChatReply {
+            models: Default::default(),
+            text: "Done.".into(),
+            tool_calls: vec![],
+            provider_instance_id: None,
+            output_tokens: 1,
+        })
+    }
+}
+
+/// #980 third review: the run starts in one transaction and its record in the turn in a later
+/// one. A daemon that dies in between must not let Send again start the same work twice.
+#[test]
+fn a_run_started_just_before_the_daemon_died_still_counts_after_a_restart() {
+    let h = Harness::new();
+    let started = || h.events_of("WORKFLOW.RUN.STARTED").len();
+    let queued = {
+        let wf = open_with(&h, StartsEachTurn::new(0));
+        h.faults.arm("orc.tool.before_record", 1);
+        let queued = enqueue(&wf, TRIAGE);
+        assert_eq!(h.faults.remaining("orc.tool.before_record"), 0);
+        assert_eq!(started(), 1);
+        assert_eq!(states(&wf), [pair(TRIAGE, "failed")]);
+        queued
+    };
+    db(&h)
+        .execute("UPDATE workflows SET status = 'waiting'", [])
+        .unwrap();
+    let wf = open_with(&h, StartsEachTurn::new(0));
+    wf.recover().unwrap();
+    assert_eq!(items(&wf)[0]["started"], true, "{:?}", items(&wf));
+    wf.orc_queue_send_again(id_of(&queued), true).unwrap();
+    assert_eq!(started(), 1, "one run");
+    assert!(items(&wf).is_empty(), "{:?}", items(&wf));
+}
+
+/// #980 third review: a first reply that put the work on a card for the person started no run,
+/// yet the card is the same work: Send again must not propose it a second time.
+#[test]
+fn a_card_an_earlier_reply_proposed_counts_like_a_run_it_started() {
+    let h = Harness::new();
+    let wf = open_with(&h, StartsEachTurn::new(1));
+    // Every start waits for the person's approval.
+    wf.governance_dial_set(json!({"value": 0, "expected_generation": 0}), "local:test")
+        .unwrap();
+    let queued = enqueue(&wf, TRIAGE);
+    assert_eq!(states(&wf), [pair(TRIAGE, "failed")]);
+    let cards = h.events_of("ORC.TOOL.APPROVAL_REQUIRED");
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    let proposal = cards[0]["proposalId"].clone();
+    wf.orc_queue_send_again(id_of(&queued), true).unwrap();
+    assert!(items(&wf).is_empty(), "{:?}", items(&wf));
+    assert_eq!(h.events_of("ORC.TOOL.APPROVAL_REQUIRED").len(), 1);
+    // The first card still waits, and starts the work once.
+    wf.orc_approve_start(
+        json!({"project_id": "proj", "proposal_id": proposal}),
+        "local:test",
+    )
+    .unwrap();
+    assert_eq!(h.events_of("WORKFLOW.RUN.STARTED").len(), 1);
+}
