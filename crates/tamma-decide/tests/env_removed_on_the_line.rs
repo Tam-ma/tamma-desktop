@@ -53,6 +53,8 @@ struct Layout {
 }
 
 fn layout() -> Layout {
+    // Scratch diagnostics only.
+    std::env::set_var("TAMMA_DIAG_934", "1");
     let tmp = tempfile::tempdir().unwrap();
     let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let home = base.join("home");

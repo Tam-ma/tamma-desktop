@@ -18381,10 +18381,19 @@ fn load_global_git_url_rules(
                 &mut rules.push_instead_of,
                 walk_deadline,
             ) {
+                if super::host_disk::var_os("TAMMA_DIAG_934").is_some() {
+                    eprintln!(
+                        "DIAG934 config read failed closed: system_path={} deadline_passed={}",
+                        SYSTEM_GIT_CONFIG_PATHS.iter().any(|p| path == Path::new(p)),
+                        std::time::Instant::now() >= walk_deadline
+                    );
+                }
                 rules.failed_closed = true;
                 break;
             }
         }
+    } else if super::host_disk::var_os("TAMMA_DIAG_934").is_some() {
+        eprintln!("DIAG934 config files could not be placed");
     }
 
     // 3. L8: Honour `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` and
