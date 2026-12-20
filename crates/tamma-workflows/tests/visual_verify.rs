@@ -22,6 +22,9 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+// The nextest group check shared with tamma-computer-use's Chrome tests.
+#[path = "../../tamma-computer-use/tests/chrome_test_group/mod.rs"]
+mod chrome_test_group;
 mod common;
 
 use std::io::{Read, Write};
@@ -31,6 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use chrome_test_group::assert_in_chrome_test_group;
 use common::{git, pending_task, respond, status, Harness};
 use serde_json::json;
 use tamma_computer_use::browser::{
@@ -385,9 +389,11 @@ const MISSING_SCRIPT_HTML: &str = r##"<!doctype html>
 /// Serializes real headless Chrome integration tests so parallel test threads do not launch
 /// multiple Chromium browser process trees simultaneously against a loaded CI runner.
 ///
-/// Note: this `static Mutex` serializes tests within a single `cargo test` binary process.
-/// Process-per-test runners such as `cargo nextest` need a test-group / max-threads limit.
+/// The `static Mutex` serializes tests within one `cargo test` process. nextest runs each test
+/// in its own process; there the `headless-chrome` test group (.config/nextest.toml) runs them
+/// one at a time, and this fails a caller whose name the group's filter does not select.
 fn acquire_chrome_test_lock() -> Option<MutexGuard<'static, ()>> {
+    assert_in_chrome_test_group();
     if !require_or_skip_chromium() {
         return None;
     }
@@ -2044,7 +2050,7 @@ fn headless_overflow_ancestors_catch_offscreen_controls_without_focusing_them() 
 /// A field marked `hidden` that a `label { display: block }` rule still shows (Tabby: the
 /// exchange rate stayed visible for USD) is a layout problem; one that stays hidden is not.
 #[test]
-fn an_element_marked_hidden_that_css_still_shows_is_a_layout_problem() {
+fn headless_an_element_marked_hidden_that_css_still_shows_is_a_layout_problem() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
     };
@@ -2149,7 +2155,7 @@ fn headless_type_updates_react_controlled_input() {
 /// with a stand-in whose message reads like a missing Chrome. The screen check must still open
 /// its own browser there, not skip as if Chrome were missing.
 #[test]
-fn a_daemon_runtime_without_a_headless_backend_still_runs_chrome() {
+fn headless_a_daemon_runtime_without_a_headless_backend_still_runs_chrome() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
     };
@@ -2252,7 +2258,7 @@ fn headless_failed_initial_navigate_cleans_up_chrome_and_ephemeral_profile() {
 }
 
 #[test]
-fn broken_layout_detected_feeds_review_and_blocks_completion() {
+fn headless_broken_layout_detected_feeds_review_and_blocks_completion() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
     };
@@ -2359,7 +2365,7 @@ fn broken_layout_detected_feeds_review_and_blocks_completion() {
 }
 
 #[test]
-fn console_error_detected_and_blocks_completion() {
+fn headless_console_error_detected_and_blocks_completion() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
     };
@@ -4626,7 +4632,7 @@ fn headless_declared_icon_navigating_away_before_collection_blocks() {
 }
 
 #[test]
-fn auto_detects_ui_asks_at_default_dial_and_respects_disabled_config() {
+fn headless_auto_detects_ui_asks_at_default_dial_and_respects_disabled_config() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
     };
@@ -4856,7 +4862,7 @@ fn rev580r4_static_screen_check(index: &str) -> serde_json::Value {
 /// Review of #580 (round 4): the preview server's token is the secret that keeps a command out,
 /// and the result of the screen check is stored with the workflow's outputs.
 #[test]
-fn rev580r4_the_screen_checks_result_does_not_hold_the_preview_token() {
+fn headless_rev580r4_the_screen_checks_result_does_not_hold_the_preview_token() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
     };
@@ -4878,7 +4884,7 @@ fn rev580r4_the_screen_checks_result_does_not_hold_the_preview_token() {
 /// own URL (`location.search`), and the port cookie, which the browser sends to every port of the
 /// host. Either way a command ends up holding what keeps it out of the preview server.
 #[test]
-fn rev580r4_the_page_under_test_cannot_hand_the_preview_token_to_a_command() {
+fn headless_rev580r4_the_page_under_test_cannot_hand_the_preview_token_to_a_command() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
     };
@@ -4984,7 +4990,7 @@ fn rev580r5_static_screen_check(files: &[(&str, &str)]) -> serde_json::Value {
 /// dedicated worker, a frame of the preview origin, a beacon, a WebSocket, and a request to the
 /// listener that the listener answers by sending the browser back to the preview origin.
 #[test]
-fn rev580r5_probe_the_page_cannot_get_the_preview_header_to_a_command() {
+fn headless_rev580r5_probe_the_page_cannot_get_the_preview_header_to_a_command() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
     };
@@ -5112,7 +5118,7 @@ fn captured_logs() -> Arc<Mutex<Vec<u8>>> {
 /// while a page of its origin opens and loads more from it in real Chrome. The origin here is the
 /// test's own, so the test knows the secret and sees that the browser sent it.
 #[test]
-fn the_preview_secret_never_reaches_a_log_while_its_page_opens() {
+fn headless_the_preview_secret_never_reaches_a_log_while_its_page_opens() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
     };
