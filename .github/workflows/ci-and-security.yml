@@ -505,8 +505,7 @@ jobs:
   # The full workspace on Windows: one job builds every test into a nextest archive, the shard
   # jobs (their matrix sets how many) each run their share of the tests from it, one job runs
   # the doc tests beside them, and
-  # "Rust Tests (Windows, full workspace)" passes only when all of them did. The build job's id
-  # stays so the Rust cache key stays warm.
+  # "Rust Tests (Windows, full workspace)" passes only when all of them did.
   rust-workspace-windows:
     name: Rust Tests (Windows, build)
     needs: changes
@@ -524,7 +523,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       # One cache for this job and the doc tests (rust-workspace-windows-doc): a second
-      # multi-GB Windows cache would crowd the repository's 10 GB cache limit.
+      # Windows cache (about 410 MB) would add to a repository already over its 10 GB cache limit.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: rust-workspace-windows
