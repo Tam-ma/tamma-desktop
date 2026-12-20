@@ -839,6 +839,8 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
                 .map_err(|e| tamma_workflows::WorkflowError::invalid(e.to_string()))
         }));
         wf.set_repo_registry(threads.clone());
+        // A program a thread still shows (its preview) is the thread's while the thread goes on.
+        wf.set_thread_states(threads.clone());
         // The Orchestrator's gate before heavy steps, with machine.load.check's limits.
         if config.load_gate {
             wf.set_load_gate(

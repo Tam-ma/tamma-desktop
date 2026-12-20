@@ -48,7 +48,7 @@
       "stage_id": "leftovers",
       "action": "load.leftovers",
       "params": {
-        "stop_on": ["person-request"]
+        "stop_on": ["person-request", "heavy-hold"]
       }
     },
     {

@@ -732,14 +732,20 @@ Return a JSON object with:
         }
     }
 
-    /// Runs `f` with every long-lived program it starts recorded for this step's run, so a
-    /// check left running after the run ends is stopped with the rest (#958).
-    fn for_run<T>(&self, f: impl FnOnce() -> T) -> T {
+    /// Runs `f` as a heavy step of this step's run (#959): it waits in the machine-load line
+    /// as the flow says, and every long-lived program it starts is recorded for the run, so a
+    /// check left running after the run ends is stopped with the rest (#958). Without a run
+    /// there is nothing to wait for or record against.
+    fn for_run<T>(
+        &self,
+        kind: tamma_workflows::machine::HeavyKind,
+        f: impl FnOnce() -> T,
+    ) -> Result<T, tamma_workflows::WorkflowError> {
         match (self.workflows.upgrade(), &self.workflow) {
-            (Some(w), Some(wf)) => {
+            (Some(w), Some(wf)) => w.heavy_step(Some(&wf.workflow_id), kind, || {
                 tamma_core::long_lived::recording(w.run_recorder(&wf.workflow_id), f)
-            }
-            _ => f(),
+            }),
+            _ => Ok(f()),
         }
     }
 
@@ -884,6 +890,11 @@ Return a JSON object with:
                 (Some(_), None) => CheckConfinement::SandboxFailed,
                 (None, _) => CheckConfinement::Unsandboxed,
             };
+            // A build or a lint compiles the project; everything else runs its tests.
+            let kind = match family {
+                "build" | "lint" => tamma_workflows::machine::HeavyKind::Build,
+                _ => tamma_workflows::machine::HeavyKind::TestRun,
+            };
             let output = loop {
                 if !gate(confinement) {
                     return CallOutcome::blocked("governance.denied");
@@ -891,7 +902,7 @@ Return a JSON object with:
                 ran = true;
                 match (confinement, &sandbox, &scratch) {
                     (CheckConfinement::Sandboxed, Some(sandbox), Some(scratch)) => {
-                        match self.for_run(|| {
+                        let started = self.for_run(kind, || {
                             run_check_confined(
                                 sandbox,
                                 scratch,
@@ -901,7 +912,12 @@ Return a JSON object with:
                                 ctx,
                                 &self.agent_pids,
                             )
-                        }) {
+                        });
+                        let started = match started {
+                            Ok(started) => started,
+                            Err(e) => return held_out(&e),
+                        };
+                        match started {
                             Ok(output) => break output,
                             // It never started: asked again as the same command unconfirmed
                             // (`shell.run.local`), and run only if that is allowed. Never run
@@ -917,7 +933,13 @@ Return a JSON object with:
                     }
                     // No sandbox on this host (gated as above), or the sandbox failed and the
                     // check was allowed as an unconfirmed command.
-                    _ => break self.for_run(|| run_bounded(root, &argv, ctx, &self.agent_pids)),
+                    _ => {
+                        match self.for_run(kind, || run_bounded(root, &argv, ctx, &self.agent_pids))
+                        {
+                            Ok(output) => break output,
+                            Err(e) => return held_out(&e),
+                        }
+                    }
                 }
             };
             let passed = output.passed();
@@ -1758,6 +1780,17 @@ fn sanitize_id(s: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || "-_.:".contains(*c))
         .take(64)
         .collect()
+}
+
+/// A check the machine-load gate did not let run (#959): the step fails, and the log says
+/// why (the gate's own event already did).
+fn held_out(e: &tamma_workflows::WorkflowError) -> CallOutcome {
+    tracing::warn!(
+        code = e.stable_code(),
+        "a project check was not let run: {}",
+        e.message
+    );
+    CallOutcome::failed("verify_gate.load_gate")
 }
 
 /// Fixed check table. Returns the check family (`tests` | `lint`) and argv.

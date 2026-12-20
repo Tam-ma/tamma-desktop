@@ -2926,3 +2926,18 @@ pub(crate) fn thread_detail(c: &Connection, id: &str) -> Result<Value> {
         "cleanup": q("SELECT cancel_id, outcome, detail, created_at FROM cleanup_outcomes WHERE thread_id = ?1")?,
     }))
 }
+
+impl tamma_workflows::processes::ThreadStates for crate::Threads {
+    fn is_open(&self, thread_id: &str) -> std::result::Result<Option<bool>, String> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT work_state FROM threads WHERE thread_id = ?1",
+                [thread_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+        })
+        .map(|state| state.map(|s| !is_terminal(&s)))
+        .map_err(|e| e.message)
+    }
+}

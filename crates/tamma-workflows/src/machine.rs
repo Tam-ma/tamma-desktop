@@ -47,6 +47,9 @@ pub const CHECKED_EVENT: &str = "MACHINE.LOAD.CHECKED";
 pub const HELD_EVENT: &str = "MACHINE.LOAD.HELD";
 /// The trigger `load.leftovers` starts `project.processes.stop` with.
 pub const LEFTOVERS: &str = "load-leftovers";
+/// In `load.leftovers`'s `stop_on`: the gate, holding a heavy step, starts
+/// `project.processes.stop` for the asking project's leftovers (once per hold).
+pub const HEAVY_HOLD: &str = "heavy-hold";
 
 const MB: u64 = 1024 * 1024;
 
@@ -125,7 +128,14 @@ impl ReadParams {
     pub fn clamped(&self) -> Self {
         Self {
             top_processes: self.top_processes.min(CEILINGS.top_processes),
-            volumes: self.volumes.clone(),
+            // Tamma's own folder is always read: a flow cannot turn the disk check off.
+            volumes: {
+                let mut v = self.volumes.clone();
+                if !v.contains(&VolumeRole::TammaHome) {
+                    v.insert(0, VolumeRole::TammaHome);
+                }
+                v
+            },
             read_timeout_ms: self
                 .read_timeout_ms
                 .clamp(CEILINGS.min_read_timeout_ms, CEILINGS.read_timeout_ms),
@@ -340,7 +350,8 @@ impl JudgeParams {
 #[serde(deny_unknown_fields)]
 pub struct LeftoverParams {
     /// The triggers on which leftovers start `project.processes.stop`. On any other trigger
-    /// they are counted and reported, never stopped.
+    /// they are counted and reported, never stopped. [`HEAVY_HOLD`] lets the gate start it
+    /// when it holds a heavy step.
     pub stop_on: Vec<String>,
 }
 
@@ -442,17 +453,34 @@ pub trait LoadSource: Send + Sync + std::fmt::Debug {
 }
 
 /// The OS, through `sysinfo`. One per daemon ([`OsLoad::shared`]): a process's CPU share is
-/// measured between two reads of the same `System`.
-#[derive(Debug, Default)]
+/// measured between two reads of the same `System`, at least [`MIN_CPU_WINDOW_MS`] apart.
+#[derive(Debug)]
 pub struct OsLoad {
     sys: Mutex<OsState>,
+    /// Milliseconds on a clock that only goes forward.
+    now: fn() -> u64,
 }
+
+/// The shortest time between two process scans that gives a CPU share; a share over a shorter
+/// time is mostly noise, and is unknown.
+pub const MIN_CPU_WINDOW_MS: u64 = 200;
 
 #[derive(Debug, Default)]
 struct OsState {
     sys: sysinfo::System,
-    /// A process scan has run, so CPU shares mean something.
-    baseline: bool,
+    /// When the last process scan ran: the start of the next CPU share's window.
+    last_scan: Option<u64>,
+}
+
+impl Default for OsLoad {
+    fn default() -> Self {
+        fn monotonic_ms() -> u64 {
+            static START: OnceLock<std::time::Instant> = OnceLock::new();
+            let start = START.get_or_init(std::time::Instant::now);
+            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+        }
+        Self::with_clock(monotonic_ms)
+    }
 }
 
 impl OsLoad {
@@ -460,6 +488,13 @@ impl OsLoad {
     pub fn shared() -> Arc<dyn LoadSource> {
         static ONE: OnceLock<Arc<OsLoad>> = OnceLock::new();
         ONE.get_or_init(Arc::default).clone()
+    }
+
+    fn with_clock(now: fn() -> u64) -> Self {
+        Self {
+            sys: Mutex::default(),
+            now,
+        }
     }
 }
 
@@ -485,7 +520,11 @@ impl LoadSource for OsLoad {
                 true,
                 ProcessRefreshKind::nothing().with_memory().with_cpu(),
             );
-            let measured = std::mem::replace(&mut state.baseline, true);
+            let now = (self.now)();
+            let measured = state
+                .last_scan
+                .replace(now)
+                .is_some_and(|then| now.saturating_sub(then) >= MIN_CPU_WINDOW_MS);
             let all: Vec<BusyProcess> = state
                 .sys
                 .processes()
@@ -720,6 +759,8 @@ struct GateState {
 struct Policy {
     read: ReadParams,
     judge: JudgeParams,
+    /// Whether a hold starts the stop of the asking project's leftovers.
+    stop_on_hold: bool,
     /// The flow's version; `None` when the gate applies the ceilings.
     version: Option<String>,
     /// Why the flow's own limits are not used.
@@ -742,6 +783,8 @@ impl LoadGate {
         let ceilings = |off: String| Policy {
             read: ReadParams::ceilings(),
             judge: JudgeParams::ceilings(),
+            // With the flow off, the gate only waits: it stops nothing on its own.
+            stop_on_hold: false,
             version: None,
             off: Some(off),
         };
@@ -758,6 +801,8 @@ impl LoadGate {
             (Some(read), Some(judge)) => Policy {
                 read: read.clamped(),
                 judge: judge.clamped(),
+                stop_on_hold: stage_params::<LeftoverParams>(&flow.stages, "load.leftovers")
+                    .is_some_and(|l| l.stop_on.iter().any(|t| t == HEAVY_HOLD)),
                 version: Some(flow.version.to_string()),
                 off: None,
             },
@@ -840,7 +885,16 @@ impl Reader {
                         let spawned = std::thread::Builder::new()
                             .name("tamma-load-read".into())
                             .spawn(move || {
-                                let reading = source.read(&ask.0, ask.1);
+                                // A read that panics is a failed read: the next one still runs.
+                                let reading =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        source.read(&ask.0, ask.1)
+                                    }))
+                                    .unwrap_or_else(|_| {
+                                        let roles: Vec<VolumeRole> =
+                                            ask.0.iter().map(|(r, _)| *r).collect();
+                                        LoadReading::unreadable(Unreadable::Failed, &roles)
+                                    });
                                 let mut state = crate::service::lock(&inner.state);
                                 state.running = None;
                                 state.finished += 1;
@@ -869,6 +923,22 @@ impl Reader {
                 Err(poisoned) => poisoned.into_inner().0,
             };
         }
+    }
+}
+
+/// A heavy step's ticket in the gate's line: dropping it takes the ticket out and wakes the
+/// steps behind it (a step given its place is out already).
+struct InLine {
+    gate: Arc<LoadGate>,
+    ticket: u64,
+}
+
+impl Drop for InLine {
+    fn drop(&mut self) {
+        crate::service::lock(&self.gate.state)
+            .queue
+            .retain(|t| *t != self.ticket);
+        self.gate.changed.notify_all();
     }
 }
 
@@ -1058,8 +1128,19 @@ impl Workflows {
                 })?;
             }
         }
-        let project = match run {
-            Some(r) => self.owner_of_run(r)?.map(|(p, _)| p),
+        // A lookup that fails leaves the value it serves unknown (said, then judged by
+        // `on_unknown`): it never fails the step.
+        let mut lookup_failed = false;
+        let project = match run.map(|r| self.owner_of_run(r)) {
+            Some(Ok(owner)) => owner.map(|(p, _)| p),
+            Some(Err(e)) => {
+                tracing::warn!(
+                    code = e.stable_code().unwrap_or("internal"),
+                    "the heavy step's run was not read"
+                );
+                lookup_failed = true;
+                None
+            }
             None => None,
         };
         let asking = Asking {
@@ -1068,7 +1149,29 @@ impl Workflows {
             kind,
             version: policy.version.as_deref(),
         };
-        let paths = self.volume_paths(project.as_deref(), &policy.read.volumes)?;
+        let mut paths = Vec::new();
+        for role in &policy.read.volumes {
+            match (role, project.as_deref()) {
+                (VolumeRole::TammaHome, _) => paths.push((*role, Some(self.cfg.dir.clone()))),
+                (VolumeRole::Project, Some(p)) => match self.hygiene_folder(p) {
+                    Ok(folder) => paths.push((*role, folder)),
+                    Err(e) => {
+                        tracing::warn!(
+                            code = e.stable_code().unwrap_or("internal"),
+                            "the project's folder was not read"
+                        );
+                        lookup_failed = true;
+                        paths.push((*role, None));
+                    }
+                },
+                // The run's project is not known: its folder's disk is unknown, not skipped.
+                (VolumeRole::Project, None) if lookup_failed => paths.push((*role, None)),
+                (VolumeRole::Project, None) => {}
+            }
+        }
+        if lookup_failed {
+            self.gate_event(&asking, "lookup_failed", &Judged::default(), 0);
+        }
         let limits = policy.judge;
         let started = self.clock_ms();
         let full = started.saturating_add(ms(limits.queue_wait_ms));
@@ -1086,11 +1189,12 @@ impl Workflows {
             state.queue.push_back(ticket);
             ticket
         };
+        // However this ends (a place, a refusal, a panic), the ticket leaves the line.
+        let _in_line = InLine {
+            gate: gate.clone(),
+            ticket,
+        };
         let leave = |outcome: &str, judged: &Judged| -> Result<HeavyPermit> {
-            crate::service::lock(&gate.state)
-                .queue
-                .retain(|t| *t != ticket);
-            gate.changed.notify_all();
             self.leave_gate(&asking, outcome, judged, started)
         };
         let mut deadline: Option<i64> = None;
@@ -1208,6 +1312,11 @@ impl Workflows {
             if held.is_none() {
                 drop(state);
                 self.gate_event(&asking, "held", &judged, now - started);
+                if policy.stop_on_hold {
+                    if let Some(p) = asking.project {
+                        self.stop_leftovers_on_hold(&asking, p, &judged, now - started);
+                    }
+                }
                 held = Some(judged);
                 continue;
             }
@@ -1282,7 +1391,7 @@ impl Workflows {
     /// flow's limits are crossed, up to the flow's longest wait, then goes on or fails as the
     /// flow says. Each hold and each way out is an event. A step inside a heavy step of the
     /// same run on the same thread uses the outer step's place.
-    pub(crate) fn heavy_step<T>(
+    pub fn heavy_step<T>(
         &self,
         run: Option<&str>,
         kind: HeavyKind,
@@ -1292,15 +1401,40 @@ impl Workflows {
         Ok(step())
     }
 
-    /// Test harnesses only: runs `step` as a heavy step of `kind` for `run`.
-    #[cfg(feature = "test-fixtures")]
-    pub fn heavy_step_for_tests<T>(
+    /// A held step's project has leftovers: starts `project.processes.stop` for them, once per
+    /// hold, and says so. The stop runs on its own; the step keeps waiting.
+    fn stop_leftovers_on_hold(
         &self,
-        run: Option<&str>,
-        kind: HeavyKind,
-        step: impl FnOnce() -> T,
-    ) -> Result<T> {
-        self.heavy_step(run, kind, step)
+        asking: &Asking<'_>,
+        project: &str,
+        judged: &Judged,
+        waited_ms: i64,
+    ) {
+        match self.leftovers_of(project) {
+            Ok(0) => {}
+            Ok(_) => {
+                let started = self.shared_flow_run(
+                    json!({
+                        "flow_id": crate::processes::STOP_FLOW,
+                        "project_id": project,
+                        "trigger": LEFTOVERS,
+                        "wait": false,
+                    }),
+                    "tamma:machine-load",
+                );
+                match started {
+                    Ok(_) => self.gate_event(asking, "leftovers_stop_started", judged, waited_ms),
+                    Err(e) => tracing::warn!(
+                        code = e.stable_code().unwrap_or("internal"),
+                        "the stop of a held step's leftovers did not start"
+                    ),
+                }
+            }
+            Err(e) => tracing::warn!(
+                code = e.stable_code().unwrap_or("internal"),
+                "a held step's leftovers were not read"
+            ),
+        }
     }
 
     fn gate_event(&self, asking: &Asking<'_>, outcome: &str, judged: &Judged, waited_ms: i64) {
@@ -1381,12 +1515,13 @@ impl Workflows {
         })
     }
 
-    /// How many of `project_id`'s open records belong to runs that ended.
+    /// How many of `project_id`'s open records are left over: their run ended, and their
+    /// thread, when they have one, too.
     fn leftovers_of(&self, project_id: &str) -> Result<usize> {
         Ok(self
             .open_records(project_id)?
             .into_iter()
-            .filter(|(_, live)| !live)
+            .filter(|(row, live)| !self.still_owned(row, *live))
             .count())
     }
 
@@ -1806,10 +1941,16 @@ mod tests {
         assert_eq!(mount_for("E:\\x", &mounts[..2]), None);
     }
 
+    static CLOCK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
+
+    fn test_clock() -> u64 {
+        CLOCK_MS.load(Ordering::SeqCst)
+    }
+
     #[test]
-    fn the_os_gives_a_reading_and_no_cpu_share_on_the_first() {
+    fn the_os_gives_a_reading_and_a_cpu_share_only_over_a_long_enough_window() {
         let here = std::env::current_dir().unwrap();
-        let os = OsLoad::default();
+        let os = OsLoad::with_clock(test_clock);
         let first = os.read(&[(VolumeRole::Project, here.clone())], 3);
         assert!(first.cpus >= 1);
         assert!(first.memory.is_ok());
@@ -1817,7 +1958,14 @@ mod tests {
         let busy = first.busiest.unwrap();
         assert!(!busy.is_empty() && busy.len() <= 6);
         assert!(busy.iter().all(|p| p.cpu_percent.is_none()));
+        // Too soon after the last scan: the share is unknown, and the window starts again.
+        CLOCK_MS.fetch_add(MIN_CPU_WINDOW_MS - 1, Ordering::SeqCst);
+        let soon = os.read(&[], 3).busiest.unwrap();
+        assert!(!soon.is_empty());
+        assert!(soon.iter().all(|p| p.cpu_percent.is_none()));
+        CLOCK_MS.fetch_add(MIN_CPU_WINDOW_MS, Ordering::SeqCst);
         let second = os.read(&[], 3).busiest.unwrap();
+        assert!(!second.is_empty());
         assert!(second.iter().all(|p| p.cpu_percent.is_some()));
         // No process scan when none is asked for.
         assert_eq!(os.read(&[], 0).busiest, Ok(Vec::new()));

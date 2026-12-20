@@ -23,9 +23,9 @@ use tamma_workflows::machine::{
     CEILINGS, CHECKED_EVENT, CHECK_FLOW, HELD_EVENT,
 };
 use tamma_workflows::processes::{
-    ProcessControl, ProcessKind, ProcessOwner, Seen, Signal, Target, STOPPED_EVENT,
+    ProcessControl, ProcessKind, ProcessOwner, Seen, Signal, Target, ThreadStates, STOPPED_EVENT,
 };
-use tamma_workflows::shared_flows::{load, loaded, Loaded, DISABLED_EVENT};
+use tamma_workflows::shared_flows::{load, loaded, Loaded, DISABLED_EVENT, ENGINE_API_VERSION};
 use tamma_workflows::Workflows;
 
 const MB: u64 = 1024 * 1024;
@@ -45,6 +45,8 @@ struct Machine {
     count: Mutex<u32>,
     /// While set, a read waits here until the sender is dropped.
     hang: Mutex<Option<Arc<Mutex<Receiver<()>>>>>,
+    /// While set, a read panics.
+    panics: std::sync::atomic::AtomicBool,
 }
 
 impl Machine {
@@ -54,6 +56,7 @@ impl Machine {
             reads: Mutex::new(None),
             count: Mutex::new(0),
             hang: Mutex::new(None),
+            panics: std::sync::atomic::AtomicBool::new(false),
         })
     }
     fn on_read(&self) -> Receiver<Vec<VolumeRole>> {
@@ -78,6 +81,9 @@ impl Machine {
 impl LoadSource for Machine {
     fn read(&self, volumes: &[(VolumeRole, PathBuf)], top: usize) -> LoadReading {
         *self.count.lock().unwrap() += 1;
+        if self.panics.load(std::sync::atomic::Ordering::SeqCst) {
+            panic!("the machine could not be read");
+        }
         let mut r = self.now.lock().unwrap().clone();
         if let Ok(b) = r.busiest.as_mut() {
             b.truncate(top);
@@ -247,11 +253,16 @@ impl RecordSink for ForRun {
 
 /// Records `pid` as a preview of `run` of `project`, left open (as a crash leaves it).
 fn recorded(wf: &Workflows, project: &str, run: &str, pid: u32) {
+    recorded_for(wf, project, run, None, pid);
+}
+
+/// As [`recorded`], also owned by `thread`.
+fn recorded_for(wf: &Workflows, project: &str, run: &str, thread: Option<&str>, pid: u32) {
     let sink = Arc::new(ForRun {
         wf: wf.clone(),
         project: project.into(),
         run: run.into(),
-        thread: Some("thread-1".into()),
+        thread: thread.map(str::to_owned),
     });
     let held = recording(sink, || started(ProcessKind::Preview, pid, true));
     assert!(held.is_recorded());
@@ -409,13 +420,12 @@ fn a_person_request_stops_leftovers() {
 }
 
 #[test]
-fn a_status_or_chat_request_only_reports_leftovers_and_a_threads_preview_survives() {
+fn a_status_or_chat_request_only_reports_leftovers() {
     let h = Harness::new();
     let wf = open(&h);
     let os = Os::with(&[(RECORDED, 111)]);
     use_os(&wf, &os);
     wf.set_load_gate(Machine::new(calm()), loaded().clone());
-    // The thread's preview: its run ended, the thread goes on.
     recorded(&wf, "proj", "run-gone", RECORDED);
 
     for trigger in ["status-request", "chat-request"] {
@@ -428,10 +438,75 @@ fn a_status_or_chat_request_only_reports_leftovers_and_a_threads_preview_survive
     }
     assert!(h.events_of(STOPPED_EVENT).is_empty());
     assert_eq!(os.seen(RECORDED), Seen::Alive(111));
-    assert!(h
-        .events_of(CHECKED_EVENT)
-        .iter()
-        .all(|e| e["stop"] == "reported"));
+    let checked = h.events_of(CHECKED_EVENT);
+    assert!(!checked.is_empty());
+    assert!(checked.iter().all(|e| e["stop"] == "reported"));
+}
+
+/// Threads by id: open, closed, or (absent) none. One id's lookup can fail.
+#[derive(Debug, Default)]
+struct Threads {
+    open: Mutex<std::collections::HashMap<String, bool>>,
+    failing: Mutex<Option<String>>,
+}
+
+impl ThreadStates for Threads {
+    fn is_open(&self, thread_id: &str) -> Result<Option<bool>, String> {
+        if self.failing.lock().unwrap().as_deref() == Some(thread_id) {
+            return Err("the thread store is busy".into());
+        }
+        Ok(self.open.lock().unwrap().get(thread_id).copied())
+    }
+}
+
+/// A preview whose run ended belongs to its thread while the thread goes on: no trigger stops
+/// it, it is no leftover. Once the thread is closed it is a leftover like any other. A thread
+/// that cannot be looked up keeps its preview: nothing is stopped on a guess.
+#[test]
+fn a_threads_preview_is_a_leftover_only_once_its_thread_is_closed() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let os = Os::with(&[(RECORDED, 111), (AGENT, 222)]);
+    use_os(&wf, &os);
+    let threads = Arc::new(Threads::default());
+    threads.open.lock().unwrap().insert("thread-1".into(), true);
+    threads
+        .open
+        .lock()
+        .unwrap()
+        .insert("thread-2".into(), false);
+    *threads.failing.lock().unwrap() = Some("thread-2".into());
+    wf.set_thread_states(threads.clone());
+    wf.set_load_gate(Machine::new(calm()), loaded().clone());
+    recorded_for(&wf, "proj", "run-gone", Some("thread-1"), RECORDED);
+    recorded_for(&wf, "proj", "run-gone", Some("thread-2"), AGENT);
+
+    let run = check(&wf, "status-request");
+    assert_eq!(run["outputs"]["read"]["leftovers"], 0);
+    let run = check(&wf, "person-request");
+    assert_eq!(run["outputs"]["read"]["leftovers"], 0);
+    assert!(h.events_of(STOPPED_EVENT).is_empty());
+    assert_eq!(os.seen(RECORDED), Seen::Alive(111));
+
+    threads
+        .open
+        .lock()
+        .unwrap()
+        .insert("thread-1".into(), false);
+    let run = check(&wf, "status-request");
+    assert_eq!(run["outputs"]["read"]["leftovers"], 1);
+    assert_eq!(run["outputs"]["leftovers"]["outcome"], "reported");
+    let run = check(&wf, "person-request");
+    assert_eq!(run["outputs"]["leftovers"]["outcome"], "stop_started");
+    assert_eq!(os.seen(RECORDED), Seen::Gone);
+    // The thread whose state could not be read still has its preview.
+    assert_eq!(os.seen(AGENT), Seen::Alive(222));
+
+    // A thread that is gone owns nothing.
+    *threads.failing.lock().unwrap() = None;
+    threads.open.lock().unwrap().remove("thread-2");
+    let run = check(&wf, "status-request");
+    assert_eq!(run["outputs"]["read"]["leftovers"], 1);
 }
 
 /// The shipped check with the `read` and `judge` parameters changed.
@@ -494,7 +569,7 @@ fn hold_a_place(
     let (go, may_end) = channel::<()>();
     let wf = wf.clone();
     let t = std::thread::spawn(move || {
-        wf.heavy_step_for_tests(run.as_deref(), kind, || {
+        wf.heavy_step(run.as_deref(), kind, || {
             inside.send(()).unwrap();
             let _ = may_end.recv();
         })
@@ -517,7 +592,7 @@ fn steps_take_places_first_in_first_out_up_to_the_flows_count() {
     let spawn = |name: &'static str, kind| {
         let (wf, order) = (wf.clone(), order.clone());
         std::thread::spawn(move || {
-            wf.heavy_step_for_tests(None, kind, || order.lock().unwrap().push(name))
+            wf.heavy_step(None, kind, || order.lock().unwrap().push(name))
                 .unwrap();
         })
     };
@@ -552,7 +627,7 @@ fn each_kind_has_its_own_count() {
         inside.recv().unwrap();
         let second = {
             let wf = wf.clone();
-            std::thread::spawn(move || wf.heavy_step_for_tests(None, kind, || 2).unwrap())
+            std::thread::spawn(move || wf.heavy_step(None, kind, || 2).unwrap())
         };
         let held = wait_for(&h, "held");
         assert_eq!(held["over"], json!([format!("heavy_steps.{name}")]));
@@ -572,9 +647,8 @@ fn a_step_inside_a_heavy_step_of_the_same_run_uses_its_place() {
         judge_with(|p| p["max_heavy_steps"] = json!(1)),
     );
     let inner = wf
-        .heavy_step_for_tests(None, HeavyKind::Browser, || {
-            wf.heavy_step_for_tests(None, HeavyKind::TestRun, || 5)
-                .unwrap()
+        .heavy_step(None, HeavyKind::Browser, || {
+            wf.heavy_step(None, HeavyKind::TestRun, || 5).unwrap()
         })
         .unwrap();
     assert_eq!(inner, 5);
@@ -589,7 +663,7 @@ fn a_held_step_goes_on_once_the_machine_meets_the_flows_limits() {
     wf.set_load_gate(machine.clone(), loaded().clone());
     let step = {
         let wf = wf.clone();
-        std::thread::spawn(move || wf.heavy_step_for_tests(None, HeavyKind::TestRun, || 1))
+        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 1))
     };
     let held = wait_for(&h, "held");
     assert_eq!(held["over"], json!(["memory"]));
@@ -623,7 +697,7 @@ fn a_held_step_waits_out_the_flows_wait_and_names_every_crossed_limit() {
         let (go, may_end) = channel::<()>();
         let t = std::thread::spawn(move || {
             // Let in once memory is no limit: this one queues first.
-            wf2.heavy_step_for_tests(None, HeavyKind::TestRun, || {
+            wf2.heavy_step(None, HeavyKind::TestRun, || {
                 inside.send(()).unwrap();
                 let _ = may_end.recv();
             })
@@ -639,7 +713,7 @@ fn a_held_step_waits_out_the_flows_wait_and_names_every_crossed_limit() {
     // The second is over both the count and memory: it names both when it waits out.
     let second = {
         let wf = wf.clone();
-        std::thread::spawn(move || wf.heavy_step_for_tests(None, HeavyKind::Build, || 2))
+        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::Build, || 2))
     };
     let held = wait_for_nth(&h, "held", 2);
     assert_eq!(held["over"], json!(["heavy_steps", "memory"]));
@@ -665,7 +739,7 @@ fn after_one_step_waited_a_limit_out_the_next_waits_one_look() {
     );
     let first = {
         let wf = wf.clone();
-        std::thread::spawn(move || wf.heavy_step_for_tests(None, HeavyKind::TestRun, || 1))
+        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 1))
     };
     wait_for(&h, "held");
     later(&h, &wf, 120_000);
@@ -673,7 +747,7 @@ fn after_one_step_waited_a_limit_out_the_next_waits_one_look() {
     assert_eq!(wait_for(&h, "waited_out")["waitedMs"], 120_000);
     let second = {
         let wf = wf.clone();
-        std::thread::spawn(move || wf.heavy_step_for_tests(None, HeavyKind::TestRun, || 2))
+        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 2))
     };
     wait_for_nth(&h, "held", 2);
     later(&h, &wf, 1_000);
@@ -688,7 +762,7 @@ fn a_full_disk_the_flow_waited_out_fails_the_step() {
     wf.set_load_gate(Machine::new(full_disk()), loaded().clone());
     let step = {
         let wf = wf.clone();
-        std::thread::spawn(move || wf.heavy_step_for_tests(None, HeavyKind::Build, || 1))
+        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::Build, || 1))
     };
     wait_for(&h, "held");
     later(&h, &wf, 600_000);
@@ -707,8 +781,7 @@ fn an_unreadable_value_goes_on_with_an_event_or_holds_as_the_flow_says() {
     };
     let machine = Machine::new(no_load);
     wf.set_load_gate(machine.clone(), loaded().clone());
-    wf.heavy_step_for_tests(None, HeavyKind::TestRun, || ())
-        .unwrap();
+    wf.heavy_step(None, HeavyKind::TestRun, || ()).unwrap();
     let went = wait_for(&h, "proceeded_unknown");
     assert_eq!(went["unknown"], json!(["cpu"]));
     assert_eq!(went["unreadable"], json!(["load"]));
@@ -721,7 +794,7 @@ fn an_unreadable_value_goes_on_with_an_event_or_holds_as_the_flow_says() {
     );
     let step = {
         let wf = wf.clone();
-        std::thread::spawn(move || wf.heavy_step_for_tests(None, HeavyKind::TestRun, || 3))
+        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 3))
     };
     assert_eq!(wait_for(&h, "held")["over"], json!(["cpu"]));
     later(&h, &wf, 600_000);
@@ -739,7 +812,7 @@ fn a_read_that_hangs_times_out_unreadable_off_the_gates_lock_on_one_thread() {
     wf.set_load_gate(machine.clone(), loaded().clone());
     let step = {
         let wf = wf.clone();
-        std::thread::spawn(move || wf.heavy_step_for_tests(None, HeavyKind::TestRun, || 1))
+        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 1))
     };
     started.recv().unwrap();
     // The flow's read_timeout_ms passes with the read still hanging.
@@ -751,15 +824,22 @@ fn a_read_that_hangs_times_out_unreadable_off_the_gates_lock_on_one_thread() {
     // The next look (past the flow's recheck_ms) joins the read still in flight instead of
     // starting a second one; it times out on its own deadline.
     h.clock.advance(5_000);
+    let (done, through) = channel();
     let again = {
         let wf = wf.clone();
-        std::thread::spawn(move || wf.heavy_step_for_tests(None, HeavyKind::TestRun, || 2))
+        std::thread::spawn(move || {
+            let out = wf.heavy_step(None, HeavyKind::TestRun, || 2);
+            done.send(()).unwrap();
+            out
+        })
     };
     // The step takes its deadline when it reads, which this thread cannot see: move the clock
-    // past it until the step is through (each move wakes the gate; nothing sleeps).
-    while !again.is_finished() {
+    // past it until the step says it is through (each move wakes the gate).
+    loop {
         later(&h, &wf, 2_000);
-        std::thread::yield_now();
+        if through.recv_timeout(Duration::from_millis(20)).is_ok() {
+            break;
+        }
     }
     assert_eq!(again.join().unwrap().unwrap(), 2);
     assert_eq!(machine.reads(), 1);
@@ -776,7 +856,7 @@ fn the_queues_wait_holds_while_a_read_hangs() {
     wf.set_load_gate(machine, judge_with(|p| p["queue_wait_ms"] = json!(500)));
     let step = {
         let wf = wf.clone();
-        std::thread::spawn(move || wf.heavy_step_for_tests(None, HeavyKind::TestRun, || 1))
+        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 1))
     };
     started.recv().unwrap();
     // Not the read's 2 s: the step decides when the queue's 500 ms are up.
@@ -796,8 +876,7 @@ fn the_gate_reads_the_volumes_the_flow_names() {
         machine,
         flows_with(|s| s[0]["params"]["volumes"] = json!(["tamma_home"])),
     );
-    wf.heavy_step_for_tests(None, HeavyKind::TestRun, || ())
-        .unwrap();
+    wf.heavy_step(None, HeavyKind::TestRun, || ()).unwrap();
     assert_eq!(reads.recv().unwrap(), [VolumeRole::TammaHome]);
 }
 
@@ -809,7 +888,7 @@ fn a_cancelled_run_and_a_shutdown_leave_the_queue_at_once() {
     wf.set_load_gate(Machine::new(low_memory()), loaded().clone());
     let step = {
         let (wf, run) = (wf.clone(), run.clone());
-        std::thread::spawn(move || wf.heavy_step_for_tests(Some(&run), HeavyKind::Browser, || 1))
+        std::thread::spawn(move || wf.heavy_step(Some(&run), HeavyKind::Browser, || 1))
     };
     let held = wait_for(&h, "held");
     assert_eq!(held["workflowId"], run.as_str());
@@ -822,7 +901,7 @@ fn a_cancelled_run_and_a_shutdown_leave_the_queue_at_once() {
 
     let step = {
         let wf = wf.clone();
-        std::thread::spawn(move || wf.heavy_step_for_tests(None, HeavyKind::TestRun, || 1))
+        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 1))
     };
     wait_for_nth(&h, "held", 2);
     wf.close_load_gate();
@@ -830,9 +909,7 @@ fn a_cancelled_run_and_a_shutdown_leave_the_queue_at_once() {
     assert_eq!(err.stable_code(), Some("MACHINE.LOAD.CLOSED"));
     wait_for(&h, "closed");
     // Nothing more is let in.
-    let err = wf
-        .heavy_step_for_tests(None, HeavyKind::TestRun, || 1)
-        .unwrap_err();
+    let err = wf.heavy_step(None, HeavyKind::TestRun, || 1).unwrap_err();
     assert_eq!(err.stable_code(), Some("MACHINE.LOAD.CLOSED"));
 }
 
@@ -851,7 +928,7 @@ fn a_flow_asking_past_the_ceilings_gets_them_at_the_gate() {
     inside.recv().unwrap();
     let second = {
         let wf = wf.clone();
-        std::thread::spawn(move || wf.heavy_step_for_tests(None, HeavyKind::TestRun, || 2))
+        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 2))
     };
     assert_eq!(wait_for(&h, "held")["over"], json!(["heavy_steps"]));
     // A look every 1 ms would spin: the reading is reused for the floor's 250 ms.
@@ -873,16 +950,12 @@ fn a_broken_or_missing_flow_gates_with_the_codes_ceilings_and_says_so() {
     let h = Harness::new();
     let wf = open(&h);
     // Off the host's choice: no gate, nothing held.
-    assert_eq!(
-        wf.heavy_step_for_tests(None, HeavyKind::TestRun, || 1)
-            .unwrap(),
-        1
-    );
+    assert_eq!(wf.heavy_step(None, HeavyKind::TestRun, || 1).unwrap(), 1);
     let below_floor = Machine::new(low_memory());
     wf.set_load_gate(below_floor.clone(), load(&[(CHECK_FLOW, "{\"id\": ")]));
     let step = {
         let wf = wf.clone();
-        std::thread::spawn(move || wf.heavy_step_for_tests(None, HeavyKind::TestRun, || 2))
+        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 2))
     };
     // 100 MB free is under the code's own floor: held even with the flow off.
     let held = wait_for(&h, "held");
@@ -897,7 +970,223 @@ fn a_broken_or_missing_flow_gates_with_the_codes_ceilings_and_says_so() {
     // Said once per gate.
     below_floor.set(calm());
     h.clock.advance(i64::try_from(CEILINGS.recheck_ms).unwrap());
-    wf.heavy_step_for_tests(None, HeavyKind::Build, || ())
-        .unwrap();
+    wf.heavy_step(None, HeavyKind::Build, || ()).unwrap();
     assert_eq!(h.events_of(DISABLED_EVENT).len(), 1);
+}
+
+/// A step held while its project has leftovers starts `project.processes.stop` for them, once
+/// per hold, and says so; the step goes on waiting for the machine.
+#[test]
+fn a_held_step_whose_project_has_leftovers_starts_their_stop_once() {
+    let (h, _repo) = Harness::new().with_git();
+    let wf = open(&h);
+    let os = Os::with(&[(RECORDED, 111)]);
+    use_os(&wf, &os);
+    let mine = live_run(&wf, "proj");
+    recorded(&wf, "proj", "run-gone", RECORDED);
+    let machine = Machine::new(low_memory());
+    wf.set_load_gate(machine.clone(), loaded().clone());
+    let step = {
+        let wf = wf.clone();
+        std::thread::spawn(move || wf.heavy_step(Some(&mine), HeavyKind::TestRun, || 1))
+    };
+    let started = wait_for(&h, "leftovers_stop_started");
+    assert_eq!(started["projectId"], "proj");
+    let stopped = h.wait_for_events(|events| {
+        events
+            .iter()
+            .find(|e| e.event_type == STOPPED_EVENT)
+            .map(|e| e.payload.clone())
+    });
+    assert_eq!(stopped["trigger"], "load-leftovers");
+    assert_eq!(stopped["outcome"], "stopped");
+    assert_eq!(os.seen(RECORDED), Seen::Gone);
+    // Further looks of the same hold start nothing more.
+    later(&h, &wf, 5_000);
+    later(&h, &wf, 5_000);
+    machine.set(calm());
+    later(&h, &wf, 5_000);
+    assert_eq!(step.join().unwrap().unwrap(), 1);
+    wait_for(&h, "released");
+    let starts = h
+        .events_of(HELD_EVENT)
+        .into_iter()
+        .filter(|e| e["outcome"] == "leftovers_stop_started")
+        .count();
+    assert_eq!(starts, 1);
+}
+
+/// Without `heavy-hold` in the flow's `stop_on`, a hold starts no stop.
+#[test]
+fn a_hold_starts_no_stop_unless_the_flow_lists_it() {
+    let (h, _repo) = Harness::new().with_git();
+    let wf = open(&h);
+    let os = Os::with(&[(RECORDED, 111)]);
+    use_os(&wf, &os);
+    let mine = live_run(&wf, "proj");
+    recorded(&wf, "proj", "run-gone", RECORDED);
+    let machine = Machine::new(low_memory());
+    wf.set_load_gate(
+        machine.clone(),
+        flows_with(|s| s[2]["params"]["stop_on"] = json!(["person-request"])),
+    );
+    let step = {
+        let wf = wf.clone();
+        std::thread::spawn(move || wf.heavy_step(Some(&mine), HeavyKind::TestRun, || 1))
+    };
+    wait_for(&h, "held");
+    machine.set(calm());
+    later(&h, &wf, 5_000);
+    assert_eq!(step.join().unwrap().unwrap(), 1);
+    assert!(h
+        .events_of(HELD_EVENT)
+        .iter()
+        .all(|e| e["outcome"] != "leftovers_stop_started"));
+    assert_eq!(os.seen(RECORDED), Seen::Alive(111));
+}
+
+/// A flow naming no volume still has Tamma's own folder read: the disk floor stays on.
+#[test]
+fn a_flow_naming_no_volume_still_reads_tammas_own() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let machine = Machine::new(calm());
+    let reads = machine.on_read();
+    wf.set_load_gate(
+        machine,
+        flows_with(|s| s[0]["params"]["volumes"] = json!([])),
+    );
+    wf.heavy_step(None, HeavyKind::TestRun, || ()).unwrap();
+    assert_eq!(reads.recv().unwrap(), [VolumeRole::TammaHome]);
+}
+
+/// The project's folder cannot be looked up: its disk is unknown, said, and judged by the
+/// flow's `on_unknown.disk`. The lookup never fails the step itself.
+#[test]
+fn a_failed_lookup_leaves_the_value_unknown_and_never_fails_the_step() {
+    for (flows, held) in [
+        (loaded().clone(), false),
+        (
+            judge_with(|p| p["on_unknown"]["disk"] = json!("hold")),
+            true,
+        ),
+    ] {
+        let (h, _repo) = Harness::new().with_git();
+        let wf = open(&h);
+        let mine = live_run(&wf, "proj");
+        wf.set_registered_project_folder(Arc::new(|_| {
+            Err(tamma_workflows::WorkflowError::new(
+                tamma_core::ErrorCode::Internal,
+                "the project store is busy",
+            ))
+        }));
+        wf.set_load_gate(Machine::new(calm()), flows);
+        let step = {
+            let wf = wf.clone();
+            std::thread::spawn(move || wf.heavy_step(Some(&mine), HeavyKind::Build, || 7))
+        };
+        let failed = wait_for(&h, "lookup_failed");
+        assert_eq!(failed["projectId"], "proj");
+        if held {
+            assert_eq!(wait_for(&h, "held")["over"], json!(["disk"]));
+            // The shipped check fails a step whose disk it waited out.
+            later(&h, &wf, 600_000);
+            let err = step.join().unwrap().unwrap_err();
+            assert_eq!(err.stable_code(), Some("MACHINE.LOAD.BUSY"));
+        } else {
+            assert_eq!(step.join().unwrap().unwrap(), 7);
+            assert_eq!(
+                wait_for(&h, "proceeded_unknown")["unknown"],
+                json!(["disk"])
+            );
+        }
+    }
+}
+
+/// A read that panics is an unreadable reading, never a stuck or failed gate.
+#[test]
+fn a_read_that_panics_is_unreadable() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let machine = Machine::new(calm());
+    machine
+        .panics
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    wf.set_load_gate(machine.clone(), loaded().clone());
+    wf.heavy_step(None, HeavyKind::TestRun, || ()).unwrap();
+    let went = wait_for(&h, "proceeded_unknown");
+    assert_eq!(went["unknown"], json!(["cpu", "memory", "disk"]));
+    // The gate reads again on the next look.
+    machine
+        .panics
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    h.clock.advance(5_000);
+    wf.heavy_step(None, HeavyKind::TestRun, || ()).unwrap();
+    assert_eq!(machine.reads(), 2);
+}
+
+/// Each limit's `on_timeout` and `on_unknown` is the flow's: memory waited out can fail the
+/// step, and unknown memory or disk can hold it.
+#[test]
+fn memory_and_disk_follow_the_flows_timeout_and_unknown_rules() {
+    let h = Harness::new();
+    let wf = open(&h);
+    wf.set_load_gate(
+        Machine::new(low_memory()),
+        judge_with(|p| p["on_timeout"]["memory"] = json!("fail")),
+    );
+    let step = {
+        let wf = wf.clone();
+        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 1))
+    };
+    wait_for(&h, "held");
+    later(&h, &wf, 600_000);
+    let err = step.join().unwrap().unwrap_err();
+    assert_eq!(err.stable_code(), Some("MACHINE.LOAD.BUSY"));
+    assert_eq!(wait_for(&h, "failed")["over"], json!(["memory"]));
+
+    for (limit, reading) in [
+        (
+            "memory",
+            LoadReading {
+                memory: Err(Unreadable::Failed),
+                ..calm()
+            },
+        ),
+        (
+            "disk",
+            LoadReading {
+                volumes: vec![(VolumeRole::TammaHome, Err(Unreadable::Failed))],
+                ..calm()
+            },
+        ),
+    ] {
+        let h = Harness::new();
+        let wf = open(&h);
+        wf.set_load_gate(
+            Machine::new(reading),
+            judge_with(|p| p["on_unknown"][limit] = json!("hold")),
+        );
+        let step = {
+            let wf = wf.clone();
+            std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 2))
+        };
+        assert_eq!(wait_for(&h, "held")["over"], json!([limit]), "{limit}");
+        later(&h, &wf, 600_000);
+        // Waited out, as the shipped check says: memory goes on, disk fails.
+        let out = step.join().unwrap();
+        match limit {
+            "memory" => assert_eq!(out.unwrap(), 2),
+            _ => assert_eq!(out.unwrap_err().stable_code(), Some("MACHINE.LOAD.BUSY")),
+        }
+    }
+}
+
+/// The check is written for this engine: a definition needing a newer one is refused at
+/// load, and one needing an older one would not use what this engine gives it.
+#[test]
+fn the_check_requires_this_engine() {
+    let def: Value =
+        serde_json::from_str(include_str!("../flows/machine.load.check/1.0.0.json")).unwrap();
+    assert_eq!(def["requires"]["engine"], format!(">={ENGINE_API_VERSION}"));
 }

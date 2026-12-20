@@ -170,6 +170,14 @@ pub struct Target {
     pub group: bool,
 }
 
+/// The thread runtime's threads, as a recorded program's owner: a program whose run ended but
+/// whose thread goes on (a preview the thread still shows) is the thread's, not a leftover.
+pub trait ThreadStates: Send + Sync + std::fmt::Debug {
+    /// `Some(true)` while thread `thread_id` goes on, `Some(false)` once it is closed, `None`
+    /// when there is no such thread.
+    fn is_open(&self, thread_id: &str) -> std::result::Result<Option<bool>, String>;
+}
+
 /// The OS calls the primitives make. The floors are in the primitives, not here: this only
 /// reports and sends.
 pub trait ProcessControl: Send + Sync + std::fmt::Debug {
@@ -953,6 +961,34 @@ impl Workflows {
         })
     }
 
+    /// Installs the thread runtime's threads (see [`ThreadStates`]).
+    pub fn set_thread_states(&self, threads: Arc<dyn ThreadStates>) {
+        *crate::service::lock(&self.thread_states) = Some(threads);
+    }
+
+    /// Whether an open record still has an owner that goes on: its run is live, or its run
+    /// ended and its thread goes on. A thread that cannot be looked up (no thread runtime, or
+    /// an error) counts as going on: nothing is stopped on a guess.
+    pub(crate) fn still_owned(&self, row: &RecordedRow, run_live: bool) -> bool {
+        if run_live {
+            return true;
+        }
+        let Some(thread) = row.thread_id.as_deref() else {
+            return false;
+        };
+        let Some(threads) = crate::service::lock(&self.thread_states).clone() else {
+            return true;
+        };
+        match threads.is_open(thread) {
+            Ok(Some(open)) => open,
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!(error = %e, "whether a recorded program's thread goes on was not read");
+                true
+            }
+        }
+    }
+
     /// One open record of `project_id`, by its id.
     fn open_record(&self, project_id: &str, id: i64) -> Result<Option<RecordedRow>> {
         self.read(|c| {
@@ -969,8 +1005,8 @@ impl Workflows {
         })
     }
 
-    /// The open records of `project_id` the flow asks for, whose run has ended, leaving out
-    /// `skip`.
+    /// The open records of `project_id` the flow asks for whose owner has ended (the run, and
+    /// the thread when it has one), leaving out `skip`.
     fn pick(&self, project_id: &str, ask: &ListParams, skip: &BTreeSet<i64>) -> Result<Picked> {
         let ask = ask.clamped();
         let mut picked = Picked {
@@ -982,7 +1018,7 @@ impl Workflows {
             if !ask.kinds.contains(&row.kind) || skip.contains(&row.id) {
                 continue;
             }
-            if live {
+            if self.still_owned(&row, live) {
                 picked.kept_live += 1;
             } else if picked.ids.len() >= ask.max_processes as usize {
                 picked.limited = true;

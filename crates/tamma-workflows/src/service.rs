@@ -350,6 +350,8 @@ pub struct WorkflowState {
     pub(crate) project_repos: Mutex<Option<ProjectRepos>>,
     /// The project repository list the `repos.record` step writes to (installed by the host).
     pub(crate) repo_registry: Mutex<Option<Arc<dyn crate::shared_flows::RepoRegistry>>>,
+    /// Whether a thread goes on (the thread runtime's), for a recorded program whose run ended.
+    pub(crate) thread_states: Mutex<Option<Arc<dyn crate::processes::ThreadStates>>>,
     /// The OS calls the process stop primitives make (the OS itself unless a test sets one).
     pub(crate) process_control: Mutex<Option<Arc<dyn crate::processes::ProcessControl>>>,
     /// The gate before heavy steps; off until the host turns it on.
@@ -470,6 +472,7 @@ impl Workflows {
             registered_project: Mutex::new(None),
             project_repos: Mutex::new(None),
             repo_registry: Mutex::new(None),
+            thread_states: Mutex::new(None),
             process_control: Mutex::new(None),
             load_gate: Mutex::new(None),
             shared_flow_starts: Mutex::new(()),
