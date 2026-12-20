@@ -1401,7 +1401,7 @@ impl Workflows {
         let help_answered = self.recover_help_answers()?;
         let side_quests_interrupted = self.side_quest_recover()?;
         let wakes = self.watch_recover()?;
-        let chat_queues = self.chat_queue_recover()?;
+        let chat_queues = self.chat_queue_tick()?;
         let mut resumed = Vec::new();
         let requirements = if self.cfg.resume_on_recover {
             match self.requirements_resume(serde_json::json!({})) {

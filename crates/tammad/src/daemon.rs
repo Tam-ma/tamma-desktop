@@ -2011,9 +2011,11 @@ fn start_limits_background(
 ///
 /// Until the automation tutorial is finished, only plain account reads run (model lists and
 /// limit reads over HTTP, which show accounts and take no action): a re-check that starts the
-/// model is skipped, and waiting work is not resumed. Finishing the tutorial resumes it.
+/// model is skipped, and waiting work is not resumed. Finishing the tutorial resumes it. The
+/// person's own chat messages are no automation: a queue of them is looked at on every tick.
 pub(crate) fn limits_tick(state: &ServerState) -> LimitsTick {
     let Some(hub) = state.providers.clone() else {
+        crate::ipc::providers::read_chat_queues(state);
         return LimitsTick::NoAccounts;
     };
     let automation_on = state
@@ -2022,6 +2024,7 @@ pub(crate) fn limits_tick(state: &ServerState) -> LimitsTick {
         .is_some_and(|w| w.unprompted_work_allowed().unwrap_or(false));
     if !automation_on {
         hub.recheck_stale_without_model();
+        crate::ipc::providers::read_chat_queues(state);
         return LimitsTick::ReadsOnly;
     }
     hub.recheck_stale();

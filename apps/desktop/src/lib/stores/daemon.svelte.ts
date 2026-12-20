@@ -88,7 +88,16 @@ export interface QueuedMessage {
   text: string;
   attachments: string[];
   state: "waiting" | "picked" | "failed" | "interrupted";
-  reason: string | null;
+  /** Why it was not answered, as the daemon's code. */
+  failure: string | null;
+  /** The reply that did not finish started a run that is still open. */
+  started: boolean;
+}
+
+/** Why the waiting messages of a queue wait, and whether they go on without the person. */
+export interface QueuePause {
+  failure: string;
+  resumesItself: boolean;
 }
 
 const QUEUE_STATES: readonly QueuedMessage["state"][] = ["waiting", "picked", "failed", "interrupted"];
@@ -105,7 +114,8 @@ export function parseQueue(raw: Record<string, unknown>): QueuedMessage[] {
       text: s(item["text"]),
       attachments: arr(item["attachments"]).filter((n): n is string => typeof n === "string"),
       state,
-      reason: sOrNull(item["reason"]),
+      failure: sOrNull(item["failure"]),
+      started: item["started"] === true,
     }];
   });
 }
@@ -1153,10 +1163,20 @@ export class DaemonStore {
   /** Each project's chat queue as the daemon has it: waiting, being read, or not read. */
   chatQueues = $state<Record<string, QueuedMessage[]>>({});
 
-  /** Reads `projectId`'s queue again (after a send, or an `ORC.QUEUE.CHANGED` event). */
-  async loadQueue(projectId: string): Promise<void> {
+  /** Projects whose queue is paused. */
+  chatPauses = $state<Record<string, QueuePause>>({});
+
+  /**
+   * Reads `projectId`'s queue again (after a send, or an `ORC.QUEUE.CHANGED` event). Returns
+   * what the daemon says there is to see in the chat now, for an edit that begins.
+   */
+  async loadQueue(projectId: string): Promise<string | null> {
     const raw = obj(await this.call({ op: "orc_queue_list", project_id: projectId }));
     this.chatQueues[projectId] = parseQueue(raw);
+    const failure = sOrNull(raw["paused"]);
+    if (failure) this.chatPauses[projectId] = { failure, resumesItself: raw["resumes_itself"] === true };
+    else delete this.chatPauses[projectId];
+    return sOrNull(raw["seen"]);
   }
 
   /**
@@ -1191,9 +1211,12 @@ export class DaemonStore {
     await this.loadQueue(project_id).catch(() => {});
   }
 
-  /** Changes a message still waiting; refused once Tamma has picked it up. */
-  async editQueued(projectId: string, queueId: string, text: string): Promise<void> {
-    await this.call({ op: "orc_queue_edit", project_id: projectId, queue_id: queueId, text });
+  /**
+   * Changes a message still waiting; refused once Tamma has picked it up. `seen` is what
+   * {@link loadQueue} said when the person began to change it.
+   */
+  async editQueued(projectId: string, queueId: string, text: string, seen?: string): Promise<void> {
+    await this.call({ op: "orc_queue_edit", project_id: projectId, queue_id: queueId, text, ...(seen ? { seen } : {}) });
     await this.loadQueue(projectId).catch(() => {});
   }
 
@@ -1208,6 +1231,13 @@ export class DaemonStore {
   /** A message Tamma could not read waits again, as the person chose. */
   async sendQueuedAgain(projectId: string, queueId: string): Promise<void> {
     await this.call({ op: "orc_queue_send_again", project_id: projectId, queue_id: queueId });
+    this.wakeWatch?.();
+    await this.loadQueue(projectId).catch(() => {});
+  }
+
+  /** The person has a paused queue read on now. */
+  async resumeQueue(projectId: string): Promise<void> {
+    await this.call({ op: "orc_queue_resume", project_id: projectId });
     this.wakeWatch?.();
     await this.loadQueue(projectId).catch(() => {});
   }

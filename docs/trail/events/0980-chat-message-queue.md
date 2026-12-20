@@ -46,6 +46,20 @@ Nine of twelve UI and draft tests failed with main's `Composer.svelte` and `ui.s
   when they wrote it; an answer or approval counts only for that question.
 - `${V} args` in zsh does not split `$V`; a red-first run written that way ran nothing. Read the
   log of a run that was expected to fail before counting it.
+- An outage of the accounts fails every waiting message in turn unless the queue pauses. Resuming
+  on "can an account answer?" alone can still spend a message each minute when that answer is
+  wrong (a full disk, an account that looks ready). The pause resumes by itself only if no account
+  could answer when it began; otherwise the person says when.
+- Consent needs a code floor, not a prompt label. A queued "yes" read after the Orchestrator asked
+  about a run's wait could approve it with `workflow.answer`. Each message now stores which
+  questions were the person's when they wrote it, and an answer to any other is refused. Send
+  again keeps that record, and an edit takes it from when its box opened.
+- A replayed command id must not answer "stored" when the person removed that message since.
+  Otherwise Send clears the box and nothing is queued.
+- Store failure codes, not the daemon's English text: the Arabic window showed English, and a
+  stopped reply read as a provider failure.
+- A reply that started a run and then failed must not start the same work again on Send again. The
+  queue keeps the run it started and refuses a second start while that run is open.
 - The screenshots showed what tests did not: an English reason in the Arabic window, and a list of
   up to 50 messages with no height limit.
 - `chrome-headless-shell --screenshot --virtual-time-budget` can save a half-painted frame: no side

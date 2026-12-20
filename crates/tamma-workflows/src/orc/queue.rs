@@ -18,7 +18,11 @@
 //! daemon is stopping nothing more is picked up: what waits is read after the restart.
 //!
 //! A message answers only what was posted before it was written ([`Written`]), however long it
-//! waited.
+//! waited and however often it is sent again. An edit is written when its box opened.
+//!
+//! An outage of the accounts belongs to no message ([`outage`]): the one being read fails with
+//! it and the project's queue pauses, so the rest wait instead of failing one by one. It goes
+//! on when an account can answer again, or when the person says so.
 
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -26,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tamma_core::{ErrorCode, RequestDigest};
 
@@ -45,12 +49,22 @@ pub const SETTLE_TRIES: u32 = 4;
 /// The wait before the first retry of that write; each later one waits twice as long.
 const SETTLE_PAUSE: Duration = Duration::from_millis(50);
 
-/// Why an interrupted message was not read again.
-const INTERRUPTED: &str =
-    "Tamma stopped before it finished answering this message. Send it again to have it read.";
+/// The failure code of a message whose cause has none of its own.
+const OTHER: &str = "other";
 
-/// What the reasons of a failed message are cut to.
-const REASON_CHARS: usize = 300;
+/// Whether a turn that failed with `code` says nothing about its message: no account can
+/// answer, or the disk is full, and the next message would fail the same way.
+fn outage(code: &str) -> bool {
+    use crate::ports::{NO_ACCOUNT, PROVIDERS_UNAVAILABLE, QUOTA_EXHAUSTED, WAITING_FOR_LIMITS};
+    matches!(
+        code,
+        QUOTA_EXHAUSTED
+            | PROVIDERS_UNAVAILABLE
+            | NO_ACCOUNT
+            | WAITING_FOR_LIMITS
+            | crate::ports::DISK_FULL
+    )
+}
 
 /// Runs a project's queue off the request path (installed by the host). Without one, the
 /// queue is drained inside the call that filled it.
@@ -61,13 +75,13 @@ pub type ChatQueueStopping = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// What the person could have seen when they wrote a message: it answers, approves and confirms
 /// nothing posted later.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Written {
     /// The newest chat message then (`orc_messages.seq`).
+    #[serde(rename = "seq")]
     pub seen_seq: i64,
-    /// The requirements wait that was open to the person then
-    /// ([`crate::requirements::driver::open_wait`]).
-    pub wait: Option<String>,
+    /// The questions that were the person's to answer then ([`super::asks::with_person`]).
+    pub waits: Vec<String>,
 }
 
 impl Written {
@@ -78,8 +92,20 @@ impl Written {
                 [project],
                 |r| r.get(0),
             )?,
-            wait: crate::requirements::driver::open_wait(conn, project)?,
+            waits: super::asks::with_person(conn, project)?,
         })
+    }
+
+    /// What the caller says was on screen (`seen`, as [`Workflows::orc_queue_list`] gave it),
+    /// never more than there is now. `None` when it says nothing that can be read.
+    fn then(conn: &Connection, project: &str, seen: Option<&str>) -> Result<Option<Self>> {
+        let Some(then) = seen.and_then(|s| serde_json::from_str::<Self>(s).ok()) else {
+            return Ok(None);
+        };
+        let mut now = Self::now(conn, project)?;
+        now.seen_seq = now.seen_seq.min(then.seen_seq);
+        now.waits.retain(|w| then.waits.contains(w));
+        Ok(Some(now))
     }
 }
 
@@ -100,15 +126,21 @@ CREATE TABLE IF NOT EXISTS chat_queue (
     root_path TEXT,
     state TEXT NOT NULL,
     turn_id TEXT,
-    reason TEXT,
+    failure TEXT,
+    started_run TEXT,
     seen_seq INTEGER NOT NULL,
-    seen_wait TEXT,
+    seen_waits TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chat_queue_by_project ON chat_queue(project_id, state, seq);
 CREATE UNIQUE INDEX IF NOT EXISTS chat_queue_by_command
     ON chat_queue(project_id, command_id) WHERE command_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS chat_queue_paused (
+    project_id TEXT PRIMARY KEY,
+    failure TEXT NOT NULL,
+    resumes_itself INTEGER NOT NULL
+);
 ";
 
 #[derive(Debug, Deserialize)]
@@ -135,13 +167,14 @@ struct ItemParams {
     queue_id: String,
     #[serde(default)]
     text: Option<String>,
-    #[serde(default, rename = "seen")]
-    _seen: Option<String>,
+    /// What the person could see when they opened the message to change it.
+    #[serde(default)]
+    seen: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ListParams {
+struct ProjectParams {
     project_id: String,
 }
 
@@ -156,6 +189,22 @@ struct Picked {
     person: bool,
     root_path: Option<String>,
     written: Written,
+    /// The run an earlier reply to this message started, though it failed to finish.
+    started_run: Option<String>,
+}
+
+/// The run a reply to the message of this `chat_queue` row started, while it is not over.
+const OPEN_RUN: &str = "(SELECT w.workflow_id FROM workflows w
+    WHERE w.workflow_id = chat_queue.started_run
+      AND w.status IN ('running', 'waiting', 'escalated'))";
+
+/// What a turn knows about the queued message it reads.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Queued<'a> {
+    pub written: &'a Written,
+    /// The run an earlier reply to it started, while that run is not over: the same work never
+    /// starts beside it.
+    pub started_run: Option<&'a str>,
 }
 
 /// Projects whose queue is being read now → "more came meanwhile".
@@ -241,6 +290,35 @@ fn not_waiting(state: Option<String>) -> WorkflowError {
     )
 }
 
+/// The refusal for anyone `orc.chat` would not take as the person.
+fn person_only() -> WorkflowError {
+    WorkflowError::coded(
+        ErrorCode::InvalidRequest,
+        "CHAT.QUEUE.PERSON_ONLY",
+        "Only the person who wrote this message can change it, in Tamma Desktop.",
+    )
+}
+
+/// Takes the pause off `project`'s queue.
+fn unpause(tx: &Connection, project: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM chat_queue_paused WHERE project_id = ?1",
+        [project],
+    )?;
+    Ok(())
+}
+
+/// Why `project`'s queue is paused, and whether it goes on by itself once an account is back.
+fn pause(conn: &Connection, project: &str) -> Result<Option<(String, bool)>> {
+    Ok(conn
+        .query_row(
+            "SELECT failure, resumes_itself FROM chat_queue_paused WHERE project_id = ?1",
+            [project],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
 /// The person's own words are theirs to change, take back or have read again: refused for
 /// anyone `orc.chat` would not take as the person.
 fn own_words(tx: &Connection, p: &ItemParams, person_verified: bool) -> Result<()> {
@@ -251,11 +329,7 @@ fn own_words(tx: &Connection, p: &ItemParams, person_verified: bool) -> Result<(
         |r| r.get(0),
     )?;
     if theirs && !person_verified {
-        return Err(WorkflowError::coded(
-            ErrorCode::InvalidRequest,
-            "CHAT.QUEUE.PERSON_ONLY",
-            "Only the person who wrote this message can change it, in Tamma Desktop.",
-        ));
+        return Err(person_only());
     }
     Ok(())
 }
@@ -320,7 +394,9 @@ impl Workflows {
 
     /// `orc.queue.enqueue {project_id?, text, attachments?, command_id?, model?, options?}`:
     /// stores one chat message at once and returns its place in the queue. The same
-    /// `command_id` again returns the message already stored; with other words it is refused.
+    /// `command_id` again returns the message already stored; with other words, files, model or
+    /// options it is refused, and so is one whose message the person removed since: nothing is
+    /// stored then, and the caller must not take it as sent.
     /// `root` and `person_verified` are what `orc.chat` takes from the caller's session; the
     /// turn uses them as given here.
     pub fn orc_queue_enqueue(
@@ -355,7 +431,7 @@ impl Workflows {
         // What was sent, whatever the message is changed to while it waits.
         let digest = RequestDigest::compute(
             "orc.queue.enqueue",
-            &json!({"text": text, "attachments": attachments}),
+            &json!({"text": text, "attachments": attachments, "model": model, "options": options}),
         );
         let now = self.now();
         let out = self.tx(|tx| {
@@ -375,6 +451,9 @@ impl Workflows {
                             "This command_id already sent another message.",
                         ));
                     }
+                    if state == "removed" {
+                        return Err(not_waiting(Some(state)));
+                    }
                     return Ok(json!({"project_id": project, "queue_id": queue_id, "state": state, "replayed": true}));
                 }
             }
@@ -383,12 +462,13 @@ impl Workflows {
             let queue_id = new_id();
             tx.execute(
                 "INSERT INTO chat_queue (queue_id, project_id, command_id, digest, text, attachments,
-                    model, options, author, person, root_path, state, seen_seq, seen_wait,
+                    model, options, author, person, root_path, state, seen_seq, seen_waits,
                     created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'waiting', ?12, ?13, ?14, ?14)",
                 params![
                     queue_id, project, p.command_id, digest.as_str(), text, attachments, model,
-                    options, principal, person, root_path, written.seen_seq, written.wait, now
+                    options, principal, person, root_path, written.seen_seq,
+                    serde_json::to_string(&written.waits)?, now
                 ],
             )?;
             queue_changed(tx, &project, &queue_id, "waiting")?;
@@ -398,9 +478,10 @@ impl Workflows {
         Ok(out)
     }
 
-    /// `orc.queue.edit {project_id, queue_id, text}`: changes a message Tamma has not picked
-    /// up (or one it could not read). Refused once it is picked up. The new words are written
-    /// now, with everything posted so far in view.
+    /// `orc.queue.edit {project_id, queue_id, text, seen?}`: changes a message Tamma has not
+    /// picked up (or one it could not read). Refused once it is picked up. The new words were
+    /// written with `seen` in view: what `orc.queue.list` gave when the person opened the
+    /// message to change it. Without it they are as old as the message.
     pub fn orc_queue_edit(&self, raw: Value, person_verified: bool) -> Result<Value> {
         let p: ItemParams = crate::docs::parse(raw)?;
         stable_id("project_id", &p.project_id)?;
@@ -425,11 +506,13 @@ impl Workflows {
             } else {
                 bounded_chat_input(text, &[])?
             };
-            let written = Written::now(tx, &p.project_id)?;
+            let seen = Written::then(tx, &p.project_id, p.seen.as_deref())?;
+            let waits = seen.as_ref().map(|w| serde_json::to_string(&w.waits)).transpose()?;
             let n = tx.execute(
-                "UPDATE chat_queue SET text = ?3, seen_seq = ?4, seen_wait = ?5, updated_at = ?6
+                "UPDATE chat_queue SET text = ?3, seen_seq = COALESCE(?4, seen_seq),
+                    seen_waits = COALESCE(?5, seen_waits), updated_at = ?6
                  WHERE project_id = ?1 AND queue_id = ?2 AND state IN ('waiting', 'failed', 'interrupted')",
-                params![p.project_id, p.queue_id, text, written.seen_seq, written.wait, now],
+                params![p.project_id, p.queue_id, text, seen.map(|w| w.seen_seq), waits, now],
             )?;
             if n != 1 {
                 return Err(not_waiting(item_state(tx, &p.project_id, &p.queue_id)?));
@@ -462,8 +545,9 @@ impl Workflows {
     }
 
     /// `orc.queue.send_again {project_id, queue_id}`: a message Tamma could not read (it
-    /// failed, or its turn was cut off) waits again, as the person chose, written now. It keeps
-    /// its command id, so a late retry of the first send is still the same message.
+    /// failed, or its turn was cut off) waits again, as the person chose. These are the words
+    /// they wrote then: they answer nothing posted since. It keeps its command id, so a late
+    /// retry of the first send is still the same message. A paused queue goes on with it.
     pub fn orc_queue_send_again(&self, raw: Value, person_verified: bool) -> Result<Value> {
         let p: ItemParams = crate::docs::parse(raw)?;
         stable_id("project_id", &p.project_id)?;
@@ -471,19 +555,12 @@ impl Workflows {
         let out = self.tx(|tx| {
             own_words(tx, &p, person_verified)?;
             room(tx, &p.project_id)?;
-            let written = Written::now(tx, &p.project_id)?;
             // A new turn of its own: the old turn id belongs to the turn that was cut off.
             let n = tx.execute(
-                "UPDATE chat_queue SET state = 'waiting', turn_id = NULL, reason = NULL,
-                    seen_seq = ?3, seen_wait = ?4, updated_at = ?5
+                "UPDATE chat_queue SET state = 'waiting', turn_id = NULL, failure = NULL,
+                    updated_at = ?3
                  WHERE project_id = ?1 AND queue_id = ?2 AND state IN ('failed', 'interrupted')",
-                params![
-                    p.project_id,
-                    p.queue_id,
-                    written.seen_seq,
-                    written.wait,
-                    now
-                ],
+                params![p.project_id, p.queue_id, now],
             )?;
             if n != 1 {
                 return Err(match item_state(tx, &p.project_id, &p.queue_id)? {
@@ -495,6 +572,7 @@ impl Workflows {
                     ),
                 });
             }
+            unpause(tx, &p.project_id)?;
             queue_changed(tx, &p.project_id, &p.queue_id, "waiting")?;
             Ok(json!({"project_id": p.project_id, "queue_id": p.queue_id, "state": "waiting"}))
         })?;
@@ -503,58 +581,105 @@ impl Workflows {
     }
 
     /// `orc.queue.list {project_id}`: the messages the person still sees in the queue, oldest
-    /// first: waiting, being read, and those Tamma could not read (with why).
+    /// first: waiting, being read, and those Tamma could not read: the code of why
+    /// (`failure`), and whether the reply that failed started a run that is still open
+    /// (`started`). `paused` is why the waiting ones wait, if they do; `resumes_itself`,
+    /// whether they go on without the person. `seen` is what there is to see now, for
+    /// `orc.queue.edit`.
     pub fn orc_queue_list(&self, raw: Value) -> Result<Value> {
-        let p: ListParams = crate::docs::parse(raw)?;
+        let p: ProjectParams = crate::docs::parse(raw)?;
         stable_id("project_id", &p.project_id)?;
         self.read(|c| {
-            let mut stmt = c.prepare(
-                "SELECT queue_id, command_id, text, attachments, state, reason, created_at
+            let mut stmt = c.prepare(&format!(
+                "SELECT queue_id, command_id, text, attachments, state, failure, created_at,
+                    {OPEN_RUN} IS NOT NULL
                  FROM chat_queue
                  WHERE project_id = ?1 AND state IN ('waiting', 'picked', 'failed', 'interrupted')
-                 ORDER BY seq",
-            )?;
+                 ORDER BY seq"
+            ))?;
             let items = stmt
                 .query_map([&p.project_id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, Option<String>>(5)?,
-                        r.get::<_, String>(6)?,
-                    ))
+                    let names: Vec<Value> = opt_json(r.get(3)?)
+                        .and_then(|v| v.as_array().cloned())
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|a| a["name"].as_str().map(|n| json!(n)))
+                        .collect();
+                    Ok(json!({
+                        "queue_id": r.get::<_, String>(0)?,
+                        "command_id": r.get::<_, Option<String>>(1)?,
+                        "text": r.get::<_, String>(2)?,
+                        "attachments": names,
+                        "state": r.get::<_, String>(4)?,
+                        "failure": r.get::<_, Option<String>>(5)?,
+                        "created_at": r.get::<_, String>(6)?,
+                        "started": r.get::<_, bool>(7)?,
+                    }))
                 })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .map(
-                    |(queue_id, command_id, text, attachments, state, reason, created_at)| {
-                        let names: Vec<Value> = opt_json(attachments)
-                            .and_then(|v| v.as_array().cloned())
-                            .unwrap_or_default()
-                            .iter()
-                            .filter_map(|a| a["name"].as_str().map(|n| json!(n)))
-                            .collect();
-                        json!({
-                            "queue_id": queue_id, "command_id": command_id, "text": text,
-                            "attachments": names, "state": state, "reason": reason,
-                            "created_at": created_at,
-                        })
-                    },
-                )
-                .collect::<Vec<_>>();
-            Ok(json!({"project_id": p.project_id, "items": items}))
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let (paused, resumes_itself) = pause(c, &p.project_id)?.unzip();
+            let seen = serde_json::to_string(&Written::now(c, &p.project_id)?)?;
+            Ok(
+                json!({"project_id": p.project_id, "items": items, "paused": paused,
+                "resumes_itself": resumes_itself, "seen": seen}),
+            )
         })
     }
 
-    /// `orc.queue.resume {project_id}`.
-    pub fn orc_queue_resume(&self, _raw: Value, _person_verified: bool) -> Result<Value> {
-        Err(WorkflowError::internal("not built yet"))
+    /// `orc.queue.resume {project_id}`: the person has a paused queue read on now, whether or
+    /// not Tamma can tell that the cause is over.
+    pub fn orc_queue_resume(&self, raw: Value, person_verified: bool) -> Result<Value> {
+        let p: ProjectParams = crate::docs::parse(raw)?;
+        stable_id("project_id", &p.project_id)?;
+        if !person_verified {
+            return Err(person_only());
+        }
+        self.tx(|tx| unpause(tx, &p.project_id))?;
+        self.chat_queue_kick(&p.project_id);
+        Ok(json!({"project_id": p.project_id}))
     }
 
-    pub fn chat_queue_tick(&self) -> Result<usize> {
-        Ok(0)
+    /// Whether `project`'s queue stays paused; lifts the pause when an account can answer
+    /// again. Only a pause during which none could is lifted here: where Tamma cannot tell that
+    /// the cause is over, looking would cost one message each time.
+    fn chat_queue_stays_paused(&self, project: &str) -> Result<bool> {
+        match self.read(|c| pause(c, project))? {
+            None => return Ok(false),
+            Some((_, true)) if self.chat_can_answer(project) => {}
+            Some(_) => return Ok(true),
+        }
+        self.tx(|tx| unpause(tx, project))?;
+        Ok(false)
+    }
+
+    /// Whether an account can answer the next message of `project`'s queue now.
+    fn chat_can_answer(&self, project: &str) -> bool {
+        let pick: Option<String> = self
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT model FROM chat_queue WHERE project_id = ?1 AND state = 'waiting'
+                     ORDER BY seq LIMIT 1",
+                    [project],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten())
+            })
+            .unwrap_or_default();
+        self.cfg.ports.chat.can_answer(&crate::ports::ChatRequest {
+            approval_policy: Default::default(),
+            cwd: None,
+            message_id: String::new(),
+            project_id: project.to_owned(),
+            prompt: String::new(),
+            text: String::new(),
+            allowed_tools: None,
+            workflow_id: None,
+            run_id: None,
+            model: pick.and_then(|m| serde_json::from_str(&m).ok()),
+            options: None,
+            strict_pin: false,
+        })
     }
 
     /// Reads `project`'s queue until it is empty, one message and one turn at a time. A second
@@ -597,17 +722,21 @@ impl Workflows {
     }
 
     /// The next turn's message: one left picked (its turn ended before it settled), else the
-    /// oldest waiting one, claimed `waiting → picked` here.
+    /// oldest waiting one, claimed `waiting → picked` here unless the queue is paused.
     fn chat_queue_next(&self, project: &str) -> Result<Option<Picked>> {
+        let paused = self.chat_queue_stays_paused(project)?;
         let now = self.now();
         self.tx(|tx| {
             let next = tx
                 .query_row(
-                    "SELECT queue_id, turn_id, command_id, text, attachments, model, options,
-                        author, person, root_path, seen_seq, seen_wait
-                     FROM chat_queue WHERE project_id = ?1 AND state IN ('picked', 'waiting')
-                     ORDER BY state = 'waiting', seq LIMIT 1",
-                    [project],
+                    &format!(
+                        "SELECT queue_id, turn_id, command_id, text, attachments, model, options,
+                            author, person, root_path, seen_seq, seen_waits, {OPEN_RUN}
+                         FROM chat_queue WHERE project_id = ?1
+                           AND (state = 'picked' OR (state = 'waiting' AND NOT ?2))
+                         ORDER BY state = 'waiting', seq LIMIT 1"
+                    ),
+                    params![project, paused],
                     |r| {
                         Ok((
                             r.get::<_, Option<String>>(1)?,
@@ -628,8 +757,11 @@ impl Workflows {
                                 root_path: r.get(9)?,
                                 written: Written {
                                     seen_seq: r.get(10)?,
-                                    wait: r.get(11)?,
+                                    // Unreadable is nothing seen.
+                                    waits: serde_json::from_str(&r.get::<_, String>(11)?)
+                                        .unwrap_or_default(),
                                 },
+                                started_run: r.get(12)?,
                             },
                         ))
                     },
@@ -695,63 +827,94 @@ impl Workflows {
                     &m.author,
                     root,
                     m.person,
-                    Some(&m.written),
+                    Some(Queued {
+                        written: &m.written,
+                        started_run: m.started_run.as_deref(),
+                    }),
                 )
             }))
             .map_or(Ok(None), |turn| turn.map(Some))
         };
         let failure = match &turn {
-            Ok(Some(answer)) if answer["unavailable"] == true => Some((
-                answer["failure"].as_str(),
-                answer["reply"].as_str().unwrap_or_default(),
-            )),
+            Ok(Some(answer)) if answer["unavailable"] == true => {
+                Some(answer["failure"].as_str().unwrap_or(OTHER))
+            }
             Ok(_) => None,
-            Err(e) => Some((e.stable_code(), e.message.as_str())),
+            Err(e) => {
+                tracing::warn!(project = m.project, error = %e, "a queued message was not answered");
+                Some(e.stable_code().unwrap_or(OTHER))
+            }
         };
-        let refused =
-            failure.is_some_and(|(code, _)| code == Some(tamma_providers::turns::DAEMON_STOPPING));
-        let (state, reason) = match failure {
-            Some((_, why)) if !refused && !self.chat_queue_stopping() => (
-                "failed",
-                Some(tamma_core::redact::sanitize(why, REASON_CHARS)),
-            ),
+        let refused = failure == Some(tamma_providers::turns::DAEMON_STOPPING);
+        let (state, failure) = match failure {
+            Some(code) if !refused && !self.chat_queue_stopping() => ("failed", Some(code)),
             None if matches!(turn, Ok(Some(_))) => ("done", None),
-            _ => ("interrupted", Some(INTERRUPTED.to_owned())),
+            _ => ("interrupted", None),
         };
-        let mut pause = SETTLE_PAUSE;
+        // The outage ends by itself only if Tamma can see now that no account can answer, and so
+        // will see when one can.
+        let resumes_itself = failure
+            .filter(|code| outage(code))
+            .map(|_| !self.chat_can_answer(&m.project));
+        let settle = || self.chat_queue_settle(m, state, failure, resumes_itself);
+        let mut wait = SETTLE_PAUSE;
         for _ in 1..SETTLE_TRIES {
-            match self.chat_queue_settle(m, state, reason.as_deref()) {
+            match settle() {
                 Ok(()) => return Ok(!refused),
                 Err(e) => {
                     tracing::warn!(project = m.project, error = %e, "a read message was not settled; trying again")
                 }
             }
-            std::thread::sleep(pause);
-            pause *= 2;
+            std::thread::sleep(wait);
+            wait *= 2;
         }
-        self.chat_queue_settle(m, state, reason.as_deref())?;
+        settle()?;
         Ok(!refused)
     }
 
-    /// Records how a read message ended. Only an answered one gives up its text and files.
-    fn chat_queue_settle(&self, m: &Picked, state: &str, reason: Option<&str>) -> Result<()> {
+    /// Records how a read message ended. Only an answered one gives up its text and files; one
+    /// that is not answered keeps the run its reply started, if any. `resumes_itself` pauses
+    /// the rest of the queue for an outage.
+    fn chat_queue_settle(
+        &self,
+        m: &Picked,
+        state: &str,
+        failure: Option<&str>,
+        resumes_itself: Option<bool>,
+    ) -> Result<()> {
         self.cfg.faults.hit("orc.queue.settle")?;
         let now = self.now();
         self.tx(|tx| {
             tx.execute(
-                "UPDATE chat_queue SET state = ?2, reason = ?3, updated_at = ?4,
+                "UPDATE chat_queue SET state = ?2, failure = ?3, updated_at = ?4,
                     text = CASE ?2 WHEN 'done' THEN '' ELSE text END,
-                    attachments = CASE ?2 WHEN 'done' THEN NULL ELSE attachments END
+                    attachments = CASE ?2 WHEN 'done' THEN NULL ELSE attachments END,
+                    started_run = COALESCE((
+                        SELECT json_extract(body, '$.workflow_id') FROM orc_messages
+                        WHERE correlation_id = ?5 AND project_id = ?6 AND kind = 'tool.result'
+                          AND json_extract(body, '$.status') = 'completed'
+                          AND json_extract(body, '$.tool') IN ('workflow.start', 'issue.work')
+                          AND json_extract(body, '$.workflow_id') IS NOT NULL
+                        ORDER BY seq DESC LIMIT 1), started_run)
                  WHERE queue_id = ?1 AND state = 'picked'",
-                params![m.queue_id, state, reason, now],
+                params![m.queue_id, state, failure, now, m.turn_id, m.project],
             )?;
+            if let Some(resumes_itself) = resumes_itself {
+                tx.execute(
+                    "INSERT OR REPLACE INTO chat_queue_paused (project_id, failure, resumes_itself)
+                     VALUES (?1, ?2, ?3)",
+                    params![m.project, failure, resumes_itself],
+                )?;
+            }
             queue_changed(tx, &m.project, &m.queue_id, state)
         })
     }
 
-    /// Restart recovery: reads again every project with messages waiting or left picked.
-    /// Returns how many projects it started.
-    pub(crate) fn chat_queue_recover(&self) -> Result<usize> {
+    /// Reads again every project with messages waiting or left picked: after a restart, and
+    /// every minute, when a paused queue finds that an account is back and a message whose end
+    /// a database error kept from being written is settled. Returns how many projects it
+    /// started.
+    pub fn chat_queue_tick(&self) -> Result<usize> {
         let projects: Vec<String> = self.read(|c| {
             let mut stmt = c.prepare(
                 "SELECT DISTINCT project_id FROM chat_queue WHERE state IN ('waiting', 'picked')

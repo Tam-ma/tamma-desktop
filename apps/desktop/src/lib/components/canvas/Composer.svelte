@@ -194,10 +194,8 @@
       }
       consentFor = null;
       const sent = staged.map((a) => a.id);
-      const id = sendIds.idFor(pid, JSON.stringify([text, sent]));
-      await daemon.enqueueChat(text, id, pick, staged, pid);
+      await sendIds.send(pid, JSON.stringify([text, sent, pick]), (id) => daemon.enqueueChat(text, id, pick, staged, pid));
       // Stored: exactly what was sent leaves the box; what was added meanwhile stays.
-      sendIds.acknowledged(pid);
       ui.setDraft(pid, addedSince(typed, ui.draftFor(pid)));
       ui.setAttachments(pid, ui.attachmentsFor(pid).filter((a) => !sent.includes(a.id)));
       if (projectId === pid) previewAttachmentId = null;

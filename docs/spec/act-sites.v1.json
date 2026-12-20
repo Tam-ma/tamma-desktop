@@ -8633,7 +8633,7 @@
       "site": "tx.execute("
     },
     {
-      "count": 1,
+      "count": 2,
       "events": [
         "(event via helper)"
       ],
@@ -8681,6 +8681,14 @@
       "function": "orc_queue_send_again",
       "kind": "durable_state",
       "site": "let n = tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/orc/queue.rs",
+      "function": "unpause",
+      "kind": "durable_state",
+      "site": "tx.execute("
     },
     {
       "count": 1,

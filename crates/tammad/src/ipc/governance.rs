@@ -394,7 +394,9 @@ pub(crate) fn request_only_action(method: &str) -> Option<&'static str> {
         // the person or post into another project's chat.
         "orc.chat" => Some("send chat messages as the person"),
         // The person's own waiting messages: only they send, change or take one back.
-        "orc.queue.enqueue" | "orc.queue.send_again" => Some("send chat messages as the person"),
+        "orc.queue.enqueue" | "orc.queue.send_again" | "orc.queue.resume" => {
+            Some("send chat messages as the person")
+        }
         "orc.queue.edit" | "orc.queue.remove" => Some("change the person's waiting chat messages"),
         "orc.queue.list" => Some("read the person's waiting chat messages"),
         "workflow.start" => Some("start work directly"),

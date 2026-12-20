@@ -178,7 +178,7 @@ export class DemoTransport implements Transport {
             this.orcSend({ projectId: op.project_id, text: op.text, commandId: op.command_id });
             return { project_id: op.project_id, queue_id: this.id("queue"), state: "waiting" };
           }
-          if (op.op === "orc_queue_list") return { project_id: op.project_id, items: this.chatQueue };
+          if (op.op === "orc_queue_list") return { project_id: op.project_id, items: this.chatQueue, ...this.chatPause };
           if (op.op === "thread_send") return { message_id: this.id("msg"), outcome: "queued" };
           if (op.op === "orc_steer_mirror") return this.steer({ subThreadId: op.sub_thread_id, text: op.text });
           return this.ops.handle(op);
@@ -212,6 +212,8 @@ export class DemoTransport implements Transport {
 
   /** What `orc.queue.list` answers (the demo reads every message at once, so it is empty). */
   chatQueue: Record<string, unknown>[] = [];
+  /** Why the queue is paused (`paused`, `resumes_itself`), when it is. */
+  chatPause: Record<string, unknown> = {};
 
   /** Delivers one engine event as if tammad sent it (screenshot harness scenes). */
   inject(event: DaemonEvent): void {

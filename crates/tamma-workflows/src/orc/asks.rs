@@ -224,6 +224,98 @@ pub(crate) fn awaiting_person(
     })
 }
 
+/// One question of a run, as [`with_person`] names it.
+pub(crate) fn wait_key(kind: &str, id: &str, wait_id: &str) -> String {
+    format!("{kind}:{id}/{wait_id}")
+}
+
+/// Whether the wait `wait_id` of `(kind, id)` has been put to the person: on its card, or by
+/// the Orchestrator in chat (as soon as its question is there, before the turn that asked ends).
+fn put_to_person(conn: &Connection, kind: &str, id: &str, wait_id: &str) -> Result<bool> {
+    let held = crate::inputs::kept(conn, SCOPE, &key(kind, id))?
+        .filter(|e| e["wait_id"].as_str() == Some(wait_id));
+    let Some(held) = held else { return Ok(true) };
+    Ok(held["awaiting_chat"] == true
+        || conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orc_messages
+             WHERE causation_id = ?1 AND kind = 'orc' AND json_extract(body, '$.asks') = 1)",
+            [held["message_id"].as_str()],
+            |r| r.get(0),
+        )?)
+}
+
+/// Every question of `project`'s runs that is the person's to answer now, as [`wait_key`]s:
+/// what a message written now can answer, and one written before cannot.
+pub(crate) fn with_person(conn: &Connection, project: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT '{DEVRUN}', run_id, json_extract(wait, '$.wait_id') FROM dev_runs
+         WHERE project_id = ?1 AND status = 'active' AND phase = 'human' AND wait IS NOT NULL
+         UNION ALL
+         SELECT '{REQUIREMENTS}', run_id, json_extract(wait, '$.wait_id') FROM requirements_runs
+         WHERE project_id = ?1 AND status = 'active' AND phase = 'human' AND wait IS NOT NULL
+         UNION ALL
+         SELECT '{ESCALATION}', bookmark_id, bookmark_id FROM bookmarks
+         JOIN workflows USING (workflow_id)
+         WHERE workflows.project_id = ?1 AND closed_at IS NULL"
+    ))?;
+    let open = stmt
+        .query_map([project], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (kind, id, wait_id) in open {
+        if put_to_person(conn, &kind, &id, &wait_id)? {
+            out.push(wait_key(&kind, &id, &wait_id));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the question `wf` stopped with was the person's to answer when they wrote.
+pub(crate) fn saw_stop(written: &super::queue::Written, wf: &WorkflowRow) -> bool {
+    wf.escalation
+        .as_ref()
+        .and_then(|e| e["user_escalation_bookmark"].as_str())
+        .is_some_and(|b| written.waits.contains(&wait_key(ESCALATION, b, b)))
+}
+
+/// Refuses an answer given on a turn for a message the person wrote (`written`) before the
+/// question was put to them: those words do not answer it, and the question is theirs now. One
+/// nobody has put to them yet is the Orchestrator's to answer by itself, whatever message its
+/// turn reads.
+fn written_before(
+    conn: &Connection,
+    project: &str,
+    written: &super::queue::Written,
+    (kind, id, wait_id): (&str, &str, &str),
+) -> Result<()> {
+    if !put_to_person(conn, kind, id, wait_id)? {
+        return Ok(());
+    }
+    // One still held was asked in chat, maybe more than once: the last time counts.
+    let asked_again = || -> Result<bool> {
+        Ok(held(conn, kind, id, wait_id)?
+            && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orc_messages
+                 WHERE project_id = ?1 AND channel = 'chat' AND kind = 'orc' AND seq > ?2
+                   AND json_extract(body, '$.asks') = 1)",
+                params![project, written.seen_seq],
+                |r| r.get(0),
+            )?)
+    };
+    if written.waits.contains(&wait_key(kind, id, wait_id)) && !asked_again()? {
+        return Ok(());
+    }
+    Err(WorkflowError::invalid(
+        "The person wrote this message before that question was put to them, so it is no answer to it. The question stays theirs: say so, and leave it to them.",
+    ))
+}
+
 /// Drops the hold on `(kind, id)`: it was answered.
 pub(crate) fn settled(conn: &Connection, kind: &str, id: &str) -> Result<()> {
     crate::inputs::forget(conn, SCOPE, &key(kind, id))
@@ -255,6 +347,17 @@ enum Target {
     Devrun(String, String),
     Requirements(String, String),
     Escalation(String),
+}
+
+impl Target {
+    /// Its kind, id and wait, as [`held`] takes them.
+    fn wait(&self) -> (&str, &str, &str) {
+        match self {
+            Target::Devrun(id, wait) => (DEVRUN, id, wait),
+            Target::Requirements(id, wait) => (REQUIREMENTS, id, wait),
+            Target::Escalation(bookmark) => (ESCALATION, bookmark, bookmark),
+        }
+    }
 }
 
 /// The one ask of `workflow_id` the Orchestrator may answer (`run_id` picks among several):
@@ -450,7 +553,14 @@ impl Workflows {
     /// module notes), as the Orchestrator. Args: `workflow_id`; optional `run_id`; `choice`
     /// (one of the wait's choices; `request_revision` or `reject` for a stopped run's card);
     /// `answers` `[{question_id, answer}]`; `note` or `feedback` (guidance in its own words).
-    pub(crate) fn workflow_answer(&self, args: &Value, principal: &str) -> Result<Value> {
+    /// `written`: what the person could see when they wrote the queued message this turn reads;
+    /// it answers nothing put to them later ([`written_before`]).
+    pub(crate) fn workflow_answer(
+        &self,
+        args: &Value,
+        principal: &str,
+        written: Option<&super::queue::Written>,
+    ) -> Result<Value> {
         let workflow_id = args["workflow_id"]
             .as_str()
             .ok_or_else(|| WorkflowError::invalid("workflow_id is required"))?;
@@ -465,12 +575,16 @@ impl Workflows {
             .map(|c| c.trim().to_ascii_lowercase());
         let found = self.read(|c| {
             // Only the Orchestrator's own run, never a person's or a schedule's occurrence.
-            if mediating_run(c, true, Some(workflow_id))?.is_none() {
+            let Some(wf) = mediating_run(c, true, Some(workflow_id))? else {
                 return Err(WorkflowError::invalid(
                     "This run is not yours: its questions are the person's to answer.",
                 ));
+            };
+            let found = target(c, workflow_id, args["run_id"].as_str())?;
+            if let (Some(found), Some(written)) = (&found, written) {
+                written_before(c, &wf.project_id, written, found.wait())?;
             }
-            target(c, workflow_id, args["run_id"].as_str())
+            Ok(found)
         })?;
         let Some(found) = found else {
             return Err(WorkflowError::invalid(

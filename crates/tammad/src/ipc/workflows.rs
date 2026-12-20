@@ -786,6 +786,9 @@ pub(crate) async fn dispatch(
             "orc.queue.remove" => {
                 return wf.orc_queue_remove(raw, chat_person).map_err(rpc_error);
             }
+            "orc.queue.resume" => {
+                return wf.orc_queue_resume(raw, chat_person).map_err(rpc_error);
+            }
             "orc.queue.send_again" => {
                 return wf.orc_queue_send_again(raw, chat_person).map_err(rpc_error);
             }

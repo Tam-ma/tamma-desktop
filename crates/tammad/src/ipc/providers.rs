@@ -74,7 +74,9 @@ pub(crate) fn require_rankings(
     // Injected workflow ports (not the accounts) do this work.
     let only: Option<&[&str]> = match method {
         // A queued message is read by the same Chat: refused at Send, not later in the queue.
-        "orc.chat" | "orc.queue.enqueue" | "orc.queue.send_again" => Some(&["orchestrator"]),
+        "orc.chat" | "orc.queue.enqueue" | "orc.queue.send_again" | "orc.queue.resume" => {
+            Some(&["orchestrator"])
+        }
         _ => return Ok(()),
     };
     if !state.workflows_use_accounts {
@@ -649,8 +651,8 @@ fn resume_oldest_on(state: &ServerState, hub: &ProviderHub, account: &str) -> Op
     None
 }
 
-/// Resumes workflow runs and threads waiting on an account that can run again (the hub
-/// decides per account). Shared by Try again and the daemon's 60-second limits check.
+/// Resumes workflow runs, threads and chat queues waiting on an account that can run again (the
+/// hub decides per account). Shared by Try again and the daemon's 60-second limits check.
 pub(crate) fn resume_waiting_work(state: &ServerState, hub: &ProviderHub) {
     let ready = |accounts: &[String]| hub.ready_to_resume(accounts);
     if let Some(wf) = &state.workflows {
@@ -676,6 +678,15 @@ pub(crate) fn resume_waiting_work(state: &ServerState, hub: &ProviderHub) {
             Ok(_) => {}
             Err(e) => tracing::warn!(error = %e, "resuming waiting work failed"),
         }
+    }
+    read_chat_queues(state);
+}
+
+/// Reads on in every chat queue that holds the person's messages: one paused for an outage looks
+/// whether an account can answer now, and a message a database error left being read is settled.
+pub(crate) fn read_chat_queues(state: &ServerState) {
+    if let Some(Err(e)) = state.workflows.as_ref().map(|wf| wf.chat_queue_tick()) {
+        tracing::warn!(error = %e, "reading the chat queues failed");
     }
 }
 

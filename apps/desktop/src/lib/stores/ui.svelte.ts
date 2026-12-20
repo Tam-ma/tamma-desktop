@@ -122,11 +122,17 @@ function sanitize(raw: unknown): Persisted {
 /** How long the person pauses before their drafts are stored. */
 const DRAFT_PAUSE_MS = 500;
 
-/** A change being typed to a queued message: which one, its words before, and the new ones. */
+/**
+ * A change being typed to a queued message: which one, its words before and the new ones, the
+ * files it was sent with, and what there was to see when its box opened (the daemon's own
+ * words for it; absent until the daemon has said).
+ */
 export interface QueueEdit {
   queueId: string;
   original: string;
   text: string;
+  files: readonly string[];
+  seen?: string;
 }
 
 function safeStorage(): Storage | null {

@@ -8,6 +8,7 @@
 -->
 <script lang="ts">
   import { tick } from "svelte";
+  import { failureKey, STOPPED } from "../../chat/queue-failure";
   import { refusalText } from "../../chat/refusal";
   import { sendIds } from "../../chat/send-ids";
   import { plainText } from "../../text-entry";
@@ -27,6 +28,8 @@
 
   const items = $derived(daemon.chatQueues[projectId] ?? []);
   const edit = $derived(ui.queueEdits[projectId]);
+  // Only messages that wait are held up by a pause.
+  const pause = $derived(items.some((i) => i.state === "waiting") ? daemon.chatPauses[projectId] : undefined);
   // Tamma was quicker: the message being edited is picked up, or has left the queue already.
   const late = $derived.by(() => {
     if (!edit || !daemon.chatQueues[projectId]) return false;
@@ -44,6 +47,8 @@
     failed: "chat.queue.failed",
     interrupted: "chat.queue.interrupted",
   } as const;
+  const stateText = (item: QueuedMessage) =>
+    i18n.t(item.state === "failed" && item.failure === STOPPED ? "chat.queue.stopped" : STATE_KEY[item.state]);
 
   /** The message as a button or an announcement names it. */
   function nameOf(item: QueuedMessage): string {
@@ -60,7 +65,7 @@
     const before = known;
     known = new Map(items.map((i) => [i.queueId, i.state]));
     const changed = before ? items.filter((i) => before.get(i.queueId) !== i.state) : [];
-    if (changed.length) announcement = changed.map((i) => named(i18n.t(STATE_KEY[i.state]), i)).join(". ");
+    if (changed.length) announcement = changed.map((i) => named(stateText(i), i)).join(". ");
   });
 
   // An edit that changed nothing has nothing to lose.
@@ -109,8 +114,11 @@
   }
 
   function startEdit(item: QueuedMessage): void {
-    ui.queueEdits[projectId] = { queueId: item.queueId, original: item.text, text: item.text };
+    ui.queueEdits[projectId] = { queueId: item.queueId, original: item.text, text: item.text, files: item.attachments };
     error = null;
+    // What the person has seen as they begin: the change answers nothing that comes while they type.
+    const begun = ui.queueEdits[projectId];
+    daemon.loadQueue(projectId).then((seen) => { if (seen && begun) begun.seen = seen; }, () => {});
     void focusOn("[data-testid=chat-queue-edit-input]");
   }
 
@@ -120,9 +128,9 @@
   }
 
   async function save(item: QueuedMessage, index: number): Promise<void> {
-    const text = edit?.text;
-    if (text === undefined || busy) return;
-    if (!(await act(() => daemon.editQueued(projectId, item.queueId, text), i18n.t("chat.queue.changeFailed")))) return;
+    if (!edit || busy) return;
+    const { text, seen } = edit;
+    if (!(await act(() => daemon.editQueued(projectId, item.queueId, text, seen), i18n.t("chat.queue.changeFailed")))) return;
     delete ui.queueEdits[projectId];
     announcement = named(i18n.t("chat.queue.saved"), item);
     await focusNear(index);
@@ -141,14 +149,11 @@
   async function sendEdit(): Promise<void> {
     const text = edit?.text.trim();
     if (!text || busy) return;
-    const slot = `${projectId}:edit`;
     const sent = await act(
-      () => daemon.enqueueChat(text, sendIds.idFor(slot, text), pick, null, projectId),
+      () => sendIds.send(`${projectId}:edit`, JSON.stringify([text, pick]), (id) => daemon.enqueueChat(text, id, pick, null, projectId)),
       i18n.t("chat.uncertain"),
     );
-    if (!sent) return;
-    sendIds.acknowledged(slot);
-    discardEdit();
+    if (sent) discardEdit();
   }
 
   function discardEdit(): void {
@@ -199,7 +204,7 @@
             <span
               class="mt-0.5 shrink-0 rounded-full px-1.5 text-2xs {item.state === 'failed' || item.state === 'interrupted' ? 'bg-danger/10 text-danger' : 'bg-accent/10 text-accent'}"
               data-testid="chat-queue-state"
-            >{i18n.t(STATE_KEY[item.state])}</span>
+            >{stateText(item)}</span>
             {#if edit?.queueId === item.queueId && !late}
               {@render editor(() => void save(item, index), () => cancelEdit(index))}
             {:else}
@@ -215,8 +220,11 @@
           {/if}
           {#if item.state === "interrupted"}
             <p class="mt-1 text-2xs text-danger" data-testid="chat-queue-reason">{i18n.t("chat.queue.interruptedReason")}</p>
-          {:else if item.reason}
-            <p class="mt-1 text-2xs text-danger" data-testid="chat-queue-reason"><bdi>{item.reason}</bdi></p>
+          {:else if item.state === "failed"}
+            <p class="mt-1 text-2xs text-danger" data-testid="chat-queue-reason">{i18n.t(failureKey(item.failure))}</p>
+          {/if}
+          {#if item.started && item.state !== "picked"}
+            <p class="mt-1 text-2xs text-muted" data-testid="chat-queue-started">{i18n.t("chat.queue.started")}</p>
           {/if}
           {#if changeable(item)}
             <div class="mt-1 flex justify-end gap-1">
@@ -236,9 +244,20 @@
         </li>
       {/each}
     </ol>
+    {#if pause}
+      <div class="mt-1 flex items-center gap-2 rounded-control border border-warn/40 p-2" data-testid="chat-queue-paused">
+        <p class="min-w-0 flex-1 text-2xs text-warn" role="status">
+          {i18n.t("chat.queue.paused")} {i18n.t(failureKey(pause.failure))} {i18n.t(pause.resumesItself ? "chat.queue.pausedItself" : "chat.queue.pausedPerson")}
+        </p>
+        <button type="button" class="btn btn-sm shrink-0" disabled={busy} onclick={() => void act(() => daemon.resumeQueue(projectId), i18n.t("chat.queue.resumeFailed"))} data-testid="chat-queue-resume">{i18n.t("chat.queue.resume")}</button>
+      </div>
+    {/if}
     {#if late}
       <div class="mt-1 flex flex-col gap-1 rounded-control border border-warn/40 p-2" data-testid="chat-queue-late-edit">
         <p class="text-2xs text-warn" role="alert">{i18n.t("chat.queue.editLate")}</p>
+        {#if edit?.files.length}
+          <p class="text-2xs text-muted">{i18n.t("chat.queue.editFiles", { files: edit.files.join(", ") })}</p>
+        {/if}
         {@render editor(() => void sendEdit())}
         <div class="flex justify-end gap-1">
           <button type="button" class="btn btn-sm btn-ghost" disabled={busy} onclick={discardEdit} data-testid="chat-queue-discard-edit">{i18n.t("chat.queue.discardEdit")}</button>

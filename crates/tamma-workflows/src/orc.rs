@@ -2817,6 +2817,7 @@ impl Workflows {
             original_request,
             asked_from,
             new_request,
+            written,
         } = start;
         if call.tool == JEV_DECIDE {
             return self.orc_jev_decide(project, call, chat, root);
@@ -3147,7 +3148,7 @@ impl Workflows {
                 .and_then(|()| self.workflow_ask_person(&args)),
             "workflow.answer" => self
                 .own_row("workflows", "workflow_id", &args, project)
-                .and_then(|()| self.workflow_answer(&args, &principal)),
+                .and_then(|()| self.workflow_answer(&args, &principal, written)),
             "project_list" | "project_create" | "project_clone" | "thread_launch"
             | "thread_send" | "thread_read" | "thread_wait" => {
                 self.handoff_tool(project, name, args)
@@ -3591,6 +3592,7 @@ impl Workflows {
             },
             turn_key: None,
             suppress_unavailable_message: false,
+            queued: None,
         })?;
         self.requirements_drop_held(&row.run_id, &message_id, "new_request")?;
         Ok(json!({"route": "new_request", "run_id": row.run_id, "turn": turn}))
@@ -3617,8 +3619,8 @@ impl Workflows {
         self.orc_project_chat_written(raw, principal, root, person_verified, None)
     }
 
-    /// [`Self::orc_project_chat_from`] for a message that waited in the chat queue: `written`
-    /// is what its writer could have seen. It answers, approves and confirms nothing posted
+    /// [`Self::orc_project_chat_from`] for a message that waited in the chat queue: `queued`
+    /// says what its writer could have seen. It answers, approves and confirms nothing posted
     /// later. `None`: it was written now.
     pub(crate) fn orc_project_chat_written(
         &self,
@@ -3626,8 +3628,9 @@ impl Workflows {
         principal: &str,
         root: Option<(String, String)>,
         person_verified: bool,
-        written: Option<&queue::Written>,
+        queued: Option<queue::Queued<'_>>,
     ) -> Result<Value> {
+        let written = queued.map(|q| q.written);
         let normalized = raw.clone();
         let p: ChatParams = parse(raw)?;
         let text = bounded_chat_input(&p.text, &p.attachments)?;
@@ -3773,7 +3776,10 @@ impl Workflows {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 if let [workflow_id] = matches.as_slice() {
                     let wf = crate::engine::load_workflow(tx, workflow_id)?;
-                    if crate::done_gates::release(tx, &wf, principal, None, false, &now)? {
+                    // Words written before the run stopped are no answer to why it did.
+                    if written.is_none_or(|w| asks::saw_stop(w, &wf))
+                        && crate::done_gates::release(tx, &wf, principal, None, false, &now)?
+                    {
                         crate::intake::follow_resumed_run(tx, workflow_id, &now)?;
                         let resumed = crate::engine::load_workflow(tx, workflow_id)?;
                         crate::engine::emit_resumed_event(tx, &resumed, principal)?;
@@ -3881,6 +3887,7 @@ impl Workflows {
             wake: WakeRules::default(),
             turn_key: None,
             suppress_unavailable_message: false,
+            queued,
         });
         // A question held while Tamma asked the person in chat: this turn had their reply.
         let asked = out.as_ref().is_ok_and(asked_in_chat);
@@ -4323,6 +4330,11 @@ impl Workflows {
                     )
                 {
                     json!({"tool":call.tool,"status":"denied","reason":t_wake.must_ask_reason.as_deref().unwrap_or("Runs have stopped too many times in a row. Ask the person how to go on; they can start it again.")})
+                } else if let (true, Some(run)) = (
+                    starts_work(&call.tool),
+                    t.queued.and_then(|q| q.started_run),
+                ) {
+                    json!({"tool":call.tool,"status":"denied","reason":format!("An earlier reply to this message already started run {run}, and it is still open. Nothing new started. Read it with workflow.status and tell the person where it stands.")})
                 } else if starts_work(&call.tool) && tool_results.iter().any(started_or_proposed) {
                     json!({"tool":call.tool,"status":"denied","reason":"Work has already been started or proposed for this message."})
                 } else if call.tool == CHAT_ASK {
@@ -4356,6 +4368,7 @@ impl Workflows {
                             original_request: t_wake.original_request.as_deref(),
                             asked_from: t_wake.asked_from.as_deref(),
                             new_request: t_wake.new_request,
+                            written: t.queued.map(|q| q.written),
                         },
                         root.as_ref(),
                     )
@@ -4631,6 +4644,7 @@ impl Workflows {
                 // Only the initial attempt writes an `orc.unavailable` chat note; retries stay quiet
                 // while retrying and if exhausted.
                 suppress_unavailable_message: retry_count > 0,
+                queued: None,
             })
         })();
         // A wake-up whose turn could not reach a model backs off and retries up to
@@ -4726,6 +4740,8 @@ struct OrcTurn<'a> {
     /// Suppress appending another `orc.unavailable` chat note if the model cannot be reached
     /// (used on wake-up retries after the initial attempt already reported unavailability).
     suppress_unavailable_message: bool,
+    /// The chat queue's message this turn reads (chat only).
+    queued: Option<queue::Queued<'a>>,
 }
 
 /// Maximum failed attempts (initial attempt plus retries) before a wake-up stops retrying and
@@ -4774,6 +4790,8 @@ struct StartFrom<'a> {
     /// The person said this message is a new request: an open requirements run on the
     /// thread does not refuse the start (#529).
     new_request: bool,
+    /// What the person could see when they wrote the queued message this turn reads.
+    written: Option<&'a queue::Written>,
 }
 
 /// The tools a Tamma turn starts work with: a flow, or an issue it takes on.

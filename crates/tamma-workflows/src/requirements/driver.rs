@@ -450,19 +450,14 @@ fn held_wait(conn: &Connection, row: &RequirementsRunRow) -> Result<bool> {
     }
 }
 
-/// The requirements wait open to the person in `project`'s chat now, as one id; `None` when no
-/// run there waits on them.
-pub(crate) fn open_wait(conn: &Connection, project: &str) -> Result<Option<String>> {
-    match open_thread_run(conn, project, &project_thread(project))? {
-        Some(row) if !held_wait(conn, &row)? => Ok(person_wait(&row)),
-        _ => Ok(None),
-    }
-}
-
-/// The wait `row` is at, when it waits on a person. Wait ids repeat between runs.
-fn person_wait(row: &RequirementsRunRow) -> Option<String> {
-    let wait = row.wait.as_ref().filter(|_| row.phase == phase::HUMAN)?;
-    Some(format!("{}/{}", row.run_id, wait.wait_id))
+/// Whether the wait `row` is at was the person's to answer when they wrote (`written`).
+fn saw_wait(written: &Written, row: &RequirementsRunRow) -> bool {
+    use crate::orc::asks::{wait_key, REQUIREMENTS};
+    row.wait.as_ref().is_some_and(|w| {
+        written
+            .waits
+            .contains(&wait_key(REQUIREMENTS, &row.run_id, &w.wait_id))
+    })
 }
 
 /// The view of a run the Desktop list and thread show.
@@ -3025,8 +3020,7 @@ impl Workflows {
             if held_wait(tx, &row)? {
                 return Ok(None);
             }
-            let waiting = row.phase == phase::HUMAN
-                && written.is_none_or(|w| w.wait.is_some() && w.wait == person_wait(&row));
+            let waiting = row.phase == phase::HUMAN && written.is_none_or(|w| saw_wait(w, &row));
             // Only the person replies to Tamma's question: anyone else's message is routed as
             // if Tamma asked nothing, and so held and refused below.
             let asked = author.person && tamma_question_open(tx, project, message_id, written)?;

@@ -326,6 +326,9 @@ pub enum DaemonOp {
         queue_id: String,
         #[serde(default)]
         text: String,
+        /// What the queue's list said there was to see when the edit box opened.
+        #[serde(default)]
+        seen: Option<String>,
     },
     OrcQueueRemove {
         project_id: String,
@@ -334,6 +337,10 @@ pub enum DaemonOp {
     OrcQueueSendAgain {
         project_id: String,
         queue_id: String,
+    },
+    /// The person has a paused queue read on now.
+    OrcQueueResume {
+        project_id: String,
     },
     OrcQueueList {
         project_id: String,
@@ -2622,11 +2629,15 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             project_id,
             queue_id,
             text,
+            seen,
         } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             m.insert("queue_id".into(), json!(id("queue_id", queue_id)?));
             // A message with files may be left without text; the daemon checks which it is.
             m.insert("text".into(), json!(message_or_empty(text)?));
+            if let Some(seen) = seen {
+                m.insert("seen".into(), json!(seen));
+            }
             "orc.queue.edit"
         }
         DaemonOp::OrcQueueRemove {
@@ -2644,6 +2655,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             m.insert("queue_id".into(), json!(id("queue_id", queue_id)?));
             "orc.queue.send_again"
+        }
+        DaemonOp::OrcQueueResume { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "orc.queue.resume"
         }
         DaemonOp::OrcQueueList { project_id } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
