@@ -219,6 +219,7 @@ fn everyday_entries_round15_overraises_and_confirming_review_followups() {
         ("git config --local --no-includes -l", "git.read", 0),
         ("git config --get user.name", "git.read", 0),
         ("git fetch origin", "git.fetch", 3),
+        ("git fetch --prune --tags origin", "git.fetch", 3),
         ("git remote -v", "git.fetch", 3),
         ("git ls-remote origin", "git.fetch", 3),
         ("git switch -c feat-x", "git.branch.create", 20),

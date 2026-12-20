@@ -142,10 +142,11 @@ fn command_options_infer_review_visibility_and_environment_facts_unless_supplied
         let argv: Vec<_> = command.split_whitespace().map(str::to_owned).collect();
         let ctx = MatchContext::default();
         let mut inferred = FactSet::new();
-        infer_bash_facts(&argv[0], &argv, &ctx, &mut inferred);
+        let dirs = super::CommandGitDirs::default();
+        infer_bash_facts(&argv[0], &argv, &ctx, &dirs, &[], &mut inferred);
         assert_eq!(inferred.get(key), expected, "{command}");
         let mut supplied = FactSet::new().with(key, "caller");
-        infer_bash_facts(&argv[0], &argv, &ctx, &mut supplied);
+        infer_bash_facts(&argv[0], &argv, &ctx, &dirs, &[], &mut supplied);
         assert_eq!(supplied.get(key), Some("caller"), "{command}");
     }
 }
@@ -1623,4 +1624,97 @@ fn an_include_met_past_the_deadline_counts_as_writable() {
     assert!(!super::git_config_includes_writable(&inc, &ctx));
     inc.walk_deadline = std::time::Instant::now();
     assert!(super::git_config_includes_writable(&inc, &ctx));
+}
+
+/// A run repo with a network `origin`, and a nested repo whose `origin` is another network URL.
+fn run_and_nested_repo() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tamma_core::paths::canonicalize(tmp.path())
+        .unwrap()
+        .join("run");
+    let nested = run.join("vendor/lib");
+    for (dir, url) in [
+        (&run, "https://example.com/run.git"),
+        (&nested, "https://example.com/other.git"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", url][..]] {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap();
+            assert!(ok.success());
+        }
+    }
+    (tmp, run, nested)
+}
+
+/// S1's trailing `git push <remote> tamma/…` counts only for the run's own remote: a `GIT_DIR`
+/// naming another repo makes `origin` that repo's, whatever its URL.
+#[test]
+fn an_s1_push_to_another_repos_origin_is_not_the_runs() {
+    let (_tmp, run, nested) = run_and_nested_repo();
+    let matrix = crate::matrix::shipped_matrix();
+    let ctx = super::MatchContext::for_run(&run);
+    let n = nested.join(".git");
+    let n = n.display();
+    for (line, runs_own) in [
+        ("git push origin tamma/x".to_owned(), true),
+        ("GIT_DIR=.git git push origin tamma/x".to_owned(), true),
+        (format!("GIT_DIR='{n}' git push origin tamma/x"), false),
+        (
+            format!("GIT_COMMON_DIR='{n}' git push origin tamma/x"),
+            false,
+        ),
+    ] {
+        assert_eq!(
+            super::is_s1_commit_or_verified_push_segment(matrix, &line, &ctx, &[None]),
+            runs_own,
+            "{line}"
+        );
+    }
+}
+
+/// `branch.owned_by_run` is inferred only for a push to the run's own remote: `--git-dir` or
+/// `GIT_DIR` naming another repo makes `origin` that repo's, whatever its URL.
+#[test]
+fn a_push_to_another_repos_origin_is_not_owned_by_the_run() {
+    let (_tmp, run, nested) = run_and_nested_repo();
+    let ctx = super::MatchContext::for_run(&run);
+    let n = nested.join(".git").display().to_string();
+    let owned = |words: &[&str], env: &[(String, String)]| {
+        let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+        let peeled = super::peel_git_global_options(&words, &ctx);
+        let dirs = super::CommandGitDirs::of(Some(&peeled), env, &ctx);
+        let mut facts = crate::matrix::FactSet::new();
+        super::infer_bash_facts("git", &peeled.argv, &ctx, &dirs, env, &mut facts);
+        facts.get("branch.owned_by_run").map(str::to_owned)
+    };
+    let git_dir_env = vec![("GIT_DIR".to_owned(), n.clone())];
+    let git_dir_opt = format!("--git-dir={n}");
+    assert_eq!(
+        owned(&["git", "push", "origin", "tamma/x"], &[]).as_deref(),
+        Some("true"),
+        "control: the run's origin"
+    );
+    assert_eq!(
+        owned(&["git", "--git-dir=.git", "push", "origin", "tamma/x"], &[]).as_deref(),
+        Some("true"),
+        "control: the run's git dir named"
+    );
+    for (label, words, env) in [
+        (
+            "--git-dir",
+            vec!["git", git_dir_opt.as_str(), "push", "origin", "tamma/x"],
+            Vec::new(),
+        ),
+        (
+            "GIT_DIR",
+            vec!["git", "push", "origin", "tamma/x"],
+            git_dir_env.clone(),
+        ),
+    ] {
+        assert_eq!(owned(&words, &env), None, "{label}");
+    }
 }

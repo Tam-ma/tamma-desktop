@@ -134,6 +134,15 @@ still fails closed, and the hook check then keeps its old text test.
     share `is_verified_configured_git_remote_for`, reading from where git runs.
   - A floor that needs the disk must fail closed without it: no run folder now means the
     remotes are unknown, as offline does.
+- Round 10 lessons:
+  - When one helper replaces several copies, delete the old wrapper in the same change. Two
+    callers kept the run-repo-only wrapper, so `--git-dir=<other repo> push origin tamma/x`
+    still counted as the run's own branch.
+  - "Verified" and "the run's own" are different questions. A remote of another repo can be
+    a safe network URL and still not be the run's: an owned-branch push also needs the repo
+    git uses to be the run's.
+  - A missing run folder is "remotes unknown" for every network command, not only push. Tests
+    that used a synthetic run folder for a low `git fetch` were leaning on a fail-open path.
 - #946: `insteadOf` rewrites of literal URL operands; the outside floor for a repo config that
   failed closed; a strict `.git` file reader for the folder walk (git dies there, it doesn't
   climb); `.git` symlink folders; `is_git_directory` for a named gitfile's target.

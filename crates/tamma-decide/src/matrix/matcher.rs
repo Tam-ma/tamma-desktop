@@ -9859,7 +9859,8 @@ fn is_s1_commit_or_verified_push_segment(
             active_cwds.iter().all(|cand_cwd| {
                 let mut probe = current_ctx.clone();
                 probe.cwd = cand_cwd.clone();
-                is_verified_configured_git_remote(remote, &probe)
+                let dirs = CommandGitDirs::of(None, &stripped.env_assignments, &probe);
+                is_run_repo_push_remote(remote, &probe, &dirs, &stripped.env_assignments)
             })
         }
         _ => false,
@@ -15131,7 +15132,19 @@ fn classify_bash_segment_inner(
             }
         }
     }
-    infer_bash_facts(cmd0, argv, eff_ctx, &mut facts);
+    let fact_dirs = if cmd0 == "git" {
+        CommandGitDirs::of(peeled_git.as_ref(), &stripped.env_assignments, eff_ctx)
+    } else {
+        CommandGitDirs::default()
+    };
+    infer_bash_facts(
+        cmd0,
+        argv,
+        eff_ctx,
+        &fact_dirs,
+        &stripped.env_assignments,
+        &mut facts,
+    );
     // A signal sent inside a sandbox that confines signals reaches only this command's own
     // processes ([`signals_confined`]).
     if matches!(cmd0, "kill" | "pkill")
@@ -15623,28 +15636,22 @@ fn classify_bash_segment_inner(
         // leads outside the project, or whose remotes can't be known, stays a write outside
         // whatever the push is set to: an override loosens the push, never below
         // `fs.write.outside`'s own level.
-        // With no run folder on disk the remotes can't be read either. (A raw push is 101 as
-        // shipped, and a tie keeps `git.push.shell`.)
+        // (A raw push is 101 as shipped, and a tie keeps `git.push.shell`.)
         let dirs = CommandGitDirs::of(peeled_git.as_ref(), &stripped.env_assignments, eff_ctx);
         let outside = git_remotes_unknown(&dirs, eff_ctx)
-            || match eff_ctx
+            || eff_ctx
                 .run_root
                 .as_deref()
-                .filter(|r| super::host_disk::exists(r))
-            {
-                None => true,
-                Some(run_root) => {
-                    git_repo_for_remote_floor(eff_ctx, run_root, &dirs).is_some_and(|repo| {
-                        evaluate_configured_remote_url_risk(
-                            &repo,
-                            push.remote,
-                            true,
-                            &stripped.env_assignments,
-                            eff_ctx,
-                        ) == RemoteUrlRisk::OutsideProject
-                    })
-                }
-            };
+                .and_then(|run_root| git_repo_for_remote_floor(eff_ctx, run_root, &dirs))
+                .is_some_and(|repo| {
+                    evaluate_configured_remote_url_risk(
+                        &repo,
+                        push.remote,
+                        true,
+                        &stripped.env_assignments,
+                        eff_ctx,
+                    ) == RemoteUrlRisk::OutsideProject
+                });
         if outside {
             if let Some(act) = matrix.action_by_id("fs.write.outside") {
                 consider(build_classification(
@@ -17342,10 +17349,17 @@ fn git_repo_for_command(
 }
 
 /// Whether the remotes a git network command reads can't be known, so the remote check fails
-/// closed: offline (the run's configured remotes are not read), after an earlier part set
-/// `GIT_DIR` or `GIT_COMMON_DIR`, or when the git dir named is a gitfile git refuses.
+/// closed: offline, or with no run folder on disk (the run's configured remotes are not read),
+/// after an earlier part set `GIT_DIR` or `GIT_COMMON_DIR`, or when the git dir named is a
+/// gitfile git refuses.
 fn git_remotes_unknown(dirs: &CommandGitDirs, ctx: &MatchContext) -> bool {
-    super::host_disk::offline() || ctx.git_dirs_tainted || dirs.unusable
+    super::host_disk::offline()
+        || !ctx
+            .run_root
+            .as_deref()
+            .is_some_and(super::host_disk::exists)
+        || ctx.git_dirs_tainted
+        || dirs.unusable
 }
 
 /// `ctx` with its folder set to where git runs ([`CommandGitDirs::discovery_dir`]): a remote that
@@ -19012,17 +19026,39 @@ fn cwd_has_local_repo_path(cwd: &Path, name: &str, ctx: &MatchContext) -> bool {
         .any(|l| l == &norm_p1 || l == &norm_p2)
 }
 
-/// H11 + L1: Returns true iff `remote` is a plain remote name (`[A-Za-z0-9_-]+`) AND, whenever
-/// `ctx.run_root` exists on disk, `[remote "<remote>"]` is configured in the run repo's
-/// `.git/config`, has no local/file:///`ext::` effective URL, and no local `<remote>`,
-/// `<remote>.git`, or `<remote>/.git` exists from `cwd`.
-fn is_verified_configured_git_remote(remote: &str, ctx: &MatchContext) -> bool {
-    is_verified_configured_git_remote_for(remote, true, ctx, &CommandGitDirs::default(), &[])
+/// Whether a push to `remote` writes to the run's own remote, as a `tamma/…` push counted as
+/// the run's own branch needs: `remote` verified ([`is_verified_configured_git_remote_for`]) in
+/// the repo git uses, and, when the line names a git dir or common dir, that repo the run's.
+/// A remote of another repo vouches for nothing of the run's, whatever its URL.
+fn is_run_repo_push_remote(
+    remote: &str,
+    ctx: &MatchContext,
+    dirs: &CommandGitDirs,
+    cmd_env: &[(String, String)],
+) -> bool {
+    if dirs.git_dir.is_some() || dirs.common_dir.is_some() {
+        let Some(run_root) = ctx
+            .run_root
+            .as_deref()
+            .filter(|r| super::host_disk::exists(r))
+        else {
+            return false;
+        };
+        let key = |r: GitRepoInfo| (r.git_dir, r.common_dir);
+        let named = git_repo_for_command(ctx, run_root, dirs).map(key);
+        let run = resolve_git_repo_for_dir(run_root, ctx).map(key);
+        if named.is_none() || named != run {
+            return false;
+        }
+    }
+    is_verified_configured_git_remote_for(remote, true, ctx, dirs, cmd_env)
 }
 
-/// [`is_verified_configured_git_remote`] for a command whose line names its repo or folder
-/// (`dirs`): the name is looked for as a path from where git runs, and as a remote of the repo
-/// git uses.
+/// H11 + L1: Returns true iff `remote` is a plain remote name (`[A-Za-z0-9_-]+`) AND, whenever
+/// `ctx.run_root` exists on disk, `[remote "<remote>"]` is configured in the repo git uses
+/// (`dirs`: `--git-dir`/`GIT_DIR`, else the one around where git runs), has no
+/// local/file:///`ext::` effective URL, and no local `<remote>`, `<remote>.git`, or
+/// `<remote>/.git` exists from where git runs.
 fn is_verified_configured_git_remote_for(
     remote: &str,
     is_push: bool,
@@ -19873,7 +19909,16 @@ fn parse_git_push_args(argv: &[String]) -> ParsedGitPush<'_> {
 /// Infers deterministic syntactic facts from argv without spawning any external process
 /// (classification must never execute programs inside an agent-controlled repository) and
 /// without overriding caller-supplied facts.
-fn infer_bash_facts(cmd0: &str, argv: &[String], ctx: &MatchContext, facts: &mut FactSet) {
+/// `dirs` and `cmd_env` are the repo and environment the command's line gives git
+/// ([`CommandGitDirs::of`]), for the git facts; other commands pass the defaults.
+fn infer_bash_facts(
+    cmd0: &str,
+    argv: &[String],
+    ctx: &MatchContext,
+    dirs: &CommandGitDirs,
+    cmd_env: &[(String, String)],
+    facts: &mut FactSet,
+) {
     let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
 
     // 1. `rm` / `rmdir` / `unlink`: infer worst `path.scope`. Leave `path.tracked` unknown unless supplied
@@ -19932,9 +19977,9 @@ fn infer_bash_facts(cmd0: &str, argv: &[String], ctx: &MatchContext, facts: &mut
                     && !targets_default
                     && !push.has_disallowed_flag
                     && !facts.contains_key("branch.owned_by_run")
-                    && push
-                        .remote
-                        .is_some_and(|r| is_verified_configured_git_remote(r, ctx))
+                    && push.remote.is_some_and(|r| {
+                        is_run_repo_push_remote(r, &git_cwd_ctx(ctx, dirs), dirs, cmd_env)
+                    })
                     && !push.refspecs.is_empty()
                     && push
                         .refspecs
@@ -22928,14 +22973,17 @@ mod tests {
                 expect_elevated: false,
                 expect_fallback: false,
             },
+            // The run folder here isn't on disk, so its remotes can't be read: the fetch fails
+            // closed. In a real run with a network `origin` it is `git.fetch` (3):
+            // `command_map_entries.rs`.
             Case {
-                name: "git fetch origin",
+                name: "git fetch origin with no run folder on disk",
                 call: ToolCall::Bash {
                     command: "git fetch origin".into(),
                 },
                 ctx: test_ctx(),
-                expected_id: "git.fetch",
-                expected_level: 3,
+                expected_id: "fs.write.outside",
+                expected_level: 101,
                 expect_elevated: false,
                 expect_fallback: false,
             },

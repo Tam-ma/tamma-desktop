@@ -1251,3 +1251,26 @@ fn a_named_gitfile_git_refuses_fails_closed() {
         }
     }
 }
+
+/// With no run folder on disk (none named, or one that isn't there) the remotes a fetch reads
+/// can't be known, and a name may be a folder: the fetch fails closed, as offline.
+#[test]
+fn a_fetch_with_no_run_folder_fails_closed() {
+    for (label, c) in [
+        ("no run folder", MatchContext::default()),
+        (
+            "a missing run folder",
+            MatchContext::for_run("/tamma-test-missing/run"),
+        ),
+    ] {
+        for cmd in [
+            "git fetch somedir",
+            "git fetch origin",
+            "git pull origin main",
+            "git ls-remote origin",
+        ] {
+            let (id, lv) = level(&c, cmd);
+            assert!(lv >= 101, "{label}: `{cmd}`: got {id} ({lv})");
+        }
+    }
+}
