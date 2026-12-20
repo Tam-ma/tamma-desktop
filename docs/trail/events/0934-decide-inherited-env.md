@@ -156,6 +156,12 @@ Shepherd rulings on the re-review at `e1b77291a`:
   Codex read check for a turn with no policy of its own had the same gap. Both now read the
   launch's. After merging a change to a function's signature, also look for places that build
   the value with `..Default::default()`: the compiler can't name those.
+- git's url rules were cached once per classification, which was right while every command read
+  one process environment. With `unset` judged part by part, the first fetch of
+  `false && unset GIT_CONFIG_GLOBAL && git fetch gl; git fetch gl` filled the cache without the
+  variable and the second, which still inherits it, was scored on that. The cached rules are now
+  used only for the same environment and folder. When an input becomes per-command, look at every
+  cache that outlives one command.
 - A held `git commit` is refused by the rules (101) before the commit guard is asked, so a test
   that only sends one passes with the guard broken. `held_inherited_env` starts past the rules
   (an answer worked out beforehand, a recorded allow) and keeps a control that is allowed.

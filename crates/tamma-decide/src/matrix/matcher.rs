@@ -132,7 +132,9 @@ struct PathEvalState {
     glob_match_cache: HashMap<(PathBuf, String), Option<Arc<Vec<std::ffi::OsString>>>>,
     symlink_walk_cache: HashMap<PathBuf, SymlinkWalkOutcome>,
     git_remotes_cache: HashMap<PathBuf, GitConfigRemotes>,
-    git_global_url_rules_cache: Option<GitGlobalUrlRules>,
+    /// With the environment and folder the rules were read for: `env -i`, `unset` and `cd` change
+    /// them within one line, so a later command may read other files.
+    git_global_url_rules_cache: Option<(InheritedEnv, Option<PathBuf>, GitGlobalUrlRules)>,
     git_packed_refs_cache: HashMap<PathBuf, Option<Arc<HashSet<String>>>>,
     git_index_check_cache: HashMap<PathBuf, IndexCheckOutcome>,
     /// The rules each path matches ([`path_rules_matched`]).
@@ -18282,11 +18284,14 @@ fn load_global_git_url_rules(
     cmd_env: &[(String, String)],
     ctx: &MatchContext,
 ) -> GitGlobalUrlRules {
+    // Names compared as the platform does, like the values themselves ([`line_values`]).
     let has_cmd_override = cmd_env.iter().any(|(k, _)| {
+        let k = super::inherited_env::key(std::ffi::OsStr::new(k));
+        let k = k.to_string_lossy();
         k.starts_with("GIT_CONFIG_KEY_")
             || k.starts_with("GIT_CONFIG_VALUE_")
             || matches!(
-                k.as_str(),
+                &*k,
                 "GIT_CONFIG_NOSYSTEM"
                     | "GIT_CONFIG_SYSTEM"
                     | "GIT_CONFIG_GLOBAL"
@@ -18296,13 +18301,12 @@ fn load_global_git_url_rules(
                     | "HOME"
             )
     });
+    let base_dir = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
     if !has_cmd_override {
-        if let Some(hit) = ctx
-            .eval_state
-            .lock()
-            .ok()
-            .and_then(|s| s.git_global_url_rules_cache.clone())
-        {
+        if let Some(hit) = ctx.eval_state.lock().ok().and_then(|s| {
+            let (env, base, rules) = s.git_global_url_rules_cache.as_ref()?;
+            (*env == ctx.inherited_env && base.as_deref() == base_dir).then(|| rules.clone())
+        }) {
             return hit;
         }
     }
@@ -18320,7 +18324,6 @@ fn load_global_git_url_rules(
     let mut rules = GitGlobalUrlRules::default();
     let mut dummy_remotes = BTreeMap::new();
     let mut paths: Vec<(PathBuf, bool)> = Vec::new();
-    let base_dir = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
 
     // Each value the shell may see is weighed: the files of every one are read, and anything
     // that cannot be told (nothing known, a value that is not UTF-8) fails closed.
@@ -18355,7 +18358,11 @@ fn load_global_git_url_rules(
 
     if !has_cmd_override {
         if let Ok(mut s) = ctx.eval_state.lock() {
-            s.git_global_url_rules_cache = Some(rules.clone());
+            s.git_global_url_rules_cache = Some((
+                ctx.inherited_env.clone(),
+                base_dir.map(Path::to_path_buf),
+                rules.clone(),
+            ));
         }
     }
     rules

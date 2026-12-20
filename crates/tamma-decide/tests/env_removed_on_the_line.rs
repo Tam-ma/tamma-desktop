@@ -215,3 +215,42 @@ fn an_unset_that_may_not_reach_the_command_removes_nothing() {
         assert_eq!(level(&l, inherited(), command), 101, "{command}");
     }
 }
+
+/// Each command on a line reads git's config files for its own environment and folder: what an
+/// earlier command read is not used for one that inherits a variable the earlier one lacked, or
+/// that runs where a relative config path names another file.
+#[test]
+fn a_later_command_does_not_reuse_the_config_an_earlier_one_read() {
+    let l = layout();
+    let inherited = || InheritedEnv::from_vars([("GIT_CONFIG_GLOBAL", l.config.as_str())]);
+    // Control: both fetches are chained after the `unset`.
+    assert_eq!(
+        level(
+            &l,
+            inherited(),
+            "true && unset GIT_CONFIG_GLOBAL && git fetch gl && git fetch gl"
+        ),
+        85
+    );
+    // `false` skips the `unset` and the first fetch; the second still inherits the variable.
+    for command in [
+        "false && unset GIT_CONFIG_GLOBAL && git fetch gl; git fetch gl",
+        "true && unset GIT_CONFIG_GLOBAL && git fetch gl; git fetch gl",
+    ] {
+        assert_eq!(level(&l, inherited(), command), 101, "{command}");
+    }
+
+    // A relative path is read from the folder git runs in.
+    let sub = l.run.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::copy(&l.config, sub.join("rel.cfg")).unwrap();
+    let relative = || InheritedEnv::from_vars([("GIT_CONFIG_GLOBAL", "rel.cfg")]);
+    let at_root = level(&l, relative(), "git fetch gl");
+    assert!(at_root < 101, "no `rel.cfg` at the run root: {at_root}");
+    for command in [
+        "cd sub && git fetch gl",
+        "git fetch gl; cd sub && git fetch gl",
+    ] {
+        assert_eq!(level(&l, relative(), command), 101, "{command}");
+    }
+}
