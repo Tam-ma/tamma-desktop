@@ -98,3 +98,5 @@ by side, the CI bump check, range resolution and the older-app guard are #962.
 - Chat: the model cannot yet start the flow or list repos (`chat-request` is declared, not wired).
 - Worktree stage `run.worktrees.prepare` (next PR) and per-repo delivery (after it).
 - Copy mode for projects without Git is #942, not part of this stack.
+- #962 W0 TODO: the run row's integer `definition_version` holds only the flow's major; the
+  full `major.minor.patch` is pinned in the run's input. #962's version store replaces this.
