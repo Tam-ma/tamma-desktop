@@ -282,7 +282,8 @@ fn h11_h12_h14_h15_and_low_targeted_fixes() {
     let c = MatchContext::for_run(&run)
         .with_project_root(&run)
         .with_home_dir(&home)
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
 
     // H11: plain configured remote `origin` (in `.git/config`, no `./origin` path) -> 60.
     table_with(
@@ -468,7 +469,8 @@ fn h16_shared_secret_list_agrees_across_cat_and_grep_r() {
     let c = MatchContext::for_run(&run)
         .with_project_root(&run)
         .with_home_dir(tmp.p().join("home"))
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
 
     for (idx, (_, rel_path)) in entries.iter().enumerate() {
         let dir_name = format!("dir_{idx:02}");
@@ -520,7 +522,8 @@ fn m4_m5_m7_m8_medium_fixes() {
         .with_project_root(&project)
         .with_home_dir(&home)
         .with_test_commands(vec![vec!["cargo".into(), "test".into()]])
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
 
     // Round 15: pure `&&` chains into verified existing readable in-run dirs advance cleanly so
     // `cd crates && cargo test && cd .. && git status` stays <= 30 (while H18 `||`/`;`/10-cd

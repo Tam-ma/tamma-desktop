@@ -164,7 +164,8 @@ fn make_repo(tag: &str, with_env: bool) -> (Tmp, PathBuf, PathBuf, MatchContext)
         .with_project_root(&repo)
         .with_home_dir(&home)
         .with_test_commands(vec![vec!["cargo".into(), "test".into()]])
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
     (tmp, home, repo, ctx)
 }
 
@@ -241,11 +242,12 @@ fn l8_l9_l10_git_config_env_count_missing_global_and_abbreviations() {
         &[&cmd_l8_fetch, &cmd_l8_push],
     );
 
-    // L8: malformed `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS` fails closed (>= 85).
+    // L8: malformed `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS` fails closed (101, the
+    // matrix maximum, as round 14 requires for the other configs the scorer can't read).
     floor_with(
         &ctx,
-        "R15 L8 malformed GIT_CONFIG_COUNT / GIT_CONFIG_PARAMETERS -> >= 85",
-        85,
+        "R15 L8 malformed GIT_CONFIG_COUNT / GIT_CONFIG_PARAMETERS -> 101",
+        101,
         &[
             "GIT_CONFIG_COUNT=abc git fetch origin",
             "GIT_CONFIG_COUNT=1 git fetch origin",
@@ -340,7 +342,8 @@ fn round15_over_raises_reflog_no_includes_cd_and_rg_dotfiles() {
     let ctx_rgignore = MatchContext::for_run(&repo)
         .with_project_root(&repo)
         .with_home_dir(repo.parent().expect("parent").join("home"))
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
     floor_with(
         &ctx_rgignore,
         "R15 rg foo with .rgignore still >= 85",

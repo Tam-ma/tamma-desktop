@@ -9,9 +9,10 @@
 //!   `--`, disambiguate as a work-tree path only if it exists and is not 4-40 hex, HEAD-like,
 //!   or a loose/packed ref.
 //! - L3: Global `~/.gitconfig` and `~/.config/git/config` `insteadOf`/`pushInsteadOf` applied to
-//!   configured remotes; unreadable or `[include]` configs fail closed to 85.
+//!   configured remotes; unreadable or `[include]` configs fail closed to 101, as a remote
+//!   outside the project would.
 //! - L4: `.git/config` cached per classification and capped at 1 MiB / 10k entries -> fail closed
-//!   to 85 quickly.
+//!   to 101 quickly.
 //! - Over-raises: `git diff --stat origin/main...HEAD` and `git log --follow src/main.rs` -> 1.
 #![allow(clippy::disallowed_types)]
 
@@ -195,7 +196,8 @@ fn h22_h23_h24_h25_explicit_arity_check_and_double_dash_disambiguation() {
     let c = MatchContext::for_run(&run)
         .with_project_root(&run)
         .with_home_dir(&home)
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
 
     // H22: bare `--pretty` must NOT swallow `-p`/`-U3`/`--raw`; bare `--format` -> 85.
     floor_with(
@@ -364,7 +366,8 @@ fn l3_global_and_xdg_gitconfig_insteadof_and_fail_closed() {
     let c = MatchContext::for_run(&run)
         .with_project_root(&proj)
         .with_home_dir(&home)
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(600));
 
     // L3: `gl` rewrites to outside via `~/.gitconfig` -> 101 for fetch/pull/ls-remote/push!
     floor_with(
@@ -402,7 +405,8 @@ fn l3_global_and_xdg_gitconfig_insteadof_and_fail_closed() {
         ],
     );
 
-    // If `~/.gitconfig` uses `[include]` (cannot be verified without chasing includes) -> 85!
+    // If `~/.gitconfig` uses `[include]` (cannot be verified without chasing includes), any
+    // remote may be rewritten to a path outside the project -> 101.
     std::fs::write(
         home.join(".gitconfig"),
         "[include]\n\tpath = ~/.gitconfig.local\n",
@@ -410,8 +414,8 @@ fn l3_global_and_xdg_gitconfig_insteadof_and_fail_closed() {
     .unwrap();
     floor_with(
         &c,
-        "L3 [include] in ~/.gitconfig fails closed to 85",
-        85,
+        "L3 [include] in ~/.gitconfig fails closed to 101",
+        101,
         &[
             "git fetch origin",
             "git pull origin main",
@@ -444,7 +448,7 @@ fn l4_oversized_git_config_fails_closed_fast() {
     assert!(cfg.len() > 1024 * 1024);
     std::fs::write(&cfg_path, cfg).unwrap();
 
-    // The walks get all the time they want, so the 85 below comes from the size cap and never
+    // The walks get all the time they want, so the 101 below comes from the size cap and never
     // from a walk deadline passing on a slow runner.
     let c = MatchContext::for_run(&run)
         .with_project_root(&run)
@@ -455,8 +459,8 @@ fn l4_oversized_git_config_fails_closed_fast() {
     let ((), reads) = measure_reads(|| {
         floor_with(
             &c,
-            "L4 >1 MiB .git/config fails closed to 85",
-            85,
+            "L4 >1 MiB .git/config fails closed to 101",
+            101,
             &[
                 "git fetch --all",
                 "git fetch origin",
@@ -475,6 +479,135 @@ fn l4_oversized_git_config_fails_closed_fast() {
         oversized.is_empty(),
         "L4 read files over the 1 MiB git config cap: {oversized:?}"
     );
+}
+
+/// L4: every `url` and `pushurl` value counts toward `MAX_GIT_CONFIG_ENTRIES` (10k), not only
+/// remote names and `insteadOf` rules. Many URLs under one remote, all well under the 1 MiB
+/// size cap, must fail closed rather than be walked one by one. No timing involved: the walks
+/// get all the time they want.
+///
+/// The repo has no remote of its own, so the count is exact: one remote (`origin`) plus the
+/// URL lines. 10,000 entries is still under the cap and is walked; 10,001 fails closed, for
+/// `url` and for `pushurl`.
+#[test]
+fn l4_url_and_pushurl_values_count_toward_the_entry_cap() {
+    for (tag, key, lines, want_over_cap) in [
+        ("l4-url-at-cap", "url", 9_999usize, false),
+        ("l4-url-over", "url", 10_000, true),
+        ("l4-pushurl-at-cap", "pushurl", 9_999, false),
+        ("l4-pushurl-over", "pushurl", 10_000, true),
+    ] {
+        let tmp = Tmp::new(tag);
+        let home = tmp.p().join("home");
+        let run = tmp.p().join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        init_git_repo(&run, None);
+
+        let cfg_path = run.join(".git/config");
+        let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        cfg.push_str(&remote_with_urls(key, "m", lines));
+        assert!(
+            cfg.len() < 1024 * 1024,
+            "{tag}: must stay under the size cap"
+        );
+        std::fs::write(&cfg_path, cfg).unwrap();
+
+        let c = MatchContext::for_run(&run)
+            .with_project_root(&run)
+            .with_home_dir(&home)
+            .with_log_fallbacks(false)
+            .with_walk_budget(Duration::from_secs(600));
+        for cmd in [
+            "git fetch origin",
+            "git fetch --all",
+            "git ls-remote origin",
+        ] {
+            let (id, lv) = bash_with(&c, cmd);
+            if want_over_cap {
+                assert_eq!(
+                    lv, 101,
+                    "{tag}: `{cmd}` got {id} ({lv}), want 101 (over the cap)"
+                );
+            } else {
+                assert_eq!(
+                    lv, 3,
+                    "{tag}: `{cmd}` got {id} ({lv}), want 3 (under the cap)"
+                );
+            }
+        }
+    }
+}
+
+/// L4: a linked worktree reads `<common>/config` and then `<worktree git dir>/config.worktree`
+/// into the same tables, and the cap counts both files together. About 6k URLs in each is
+/// under the cap per file and over it in total, so it fails closed. The 4k + 4k control is
+/// walked, which shows the 101 comes from the count and not from the worktree layout.
+#[test]
+fn l4_entry_cap_counts_config_and_config_worktree_together() {
+    for (tag, per_file, want_over_cap) in [
+        ("l4-wt-over", 6_000usize, true),
+        ("l4-wt-under", 4_000, false),
+    ] {
+        let tmp = Tmp::new(tag);
+        let home = tmp.p().join("home");
+        let main = tmp.p().join("main");
+        let run = tmp.p().join("run");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::write(main.join("README.md"), "ok\n").unwrap();
+        init_git_repo(&main, None);
+        git_run(&main, &["add", "README.md"]);
+        git_run(&main, &["commit", "-q", "-m", "init"]);
+        git_run(
+            &main,
+            &["worktree", "add", "-q", "-b", "run", run.to_str().unwrap()],
+        );
+        let common = main.join(".git");
+        let wt_git_dir = PathBuf::from(git_stdout(&run, &["rev-parse", "--absolute-git-dir"]));
+        assert_ne!(
+            std::fs::canonicalize(&wt_git_dir).unwrap(),
+            std::fs::canonicalize(&common).unwrap(),
+            "{tag}: the run must be a linked worktree"
+        );
+
+        let cfg_path = common.join("config");
+        let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        cfg.push_str(&remote_with_urls("url", "a", per_file));
+        std::fs::write(&cfg_path, cfg).unwrap();
+        let wt_cfg = remote_with_urls("url", "b", per_file);
+        assert!(wt_cfg.len() < 1024 * 1024, "{tag}: under the size cap");
+        std::fs::write(wt_git_dir.join("config.worktree"), wt_cfg).unwrap();
+
+        let c = MatchContext::for_run(&run)
+            .with_project_root(&run)
+            .with_home_dir(&home)
+            .with_log_fallbacks(false)
+            .with_walk_budget(Duration::from_secs(600));
+        for cmd in ["git fetch origin", "git fetch --all"] {
+            let (id, lv) = bash_with(&c, cmd);
+            if want_over_cap {
+                assert_eq!(
+                    lv, 101,
+                    "{tag}: `{cmd}` got {id} ({lv}), want 101 (over the cap across both files)"
+                );
+            } else {
+                assert_eq!(
+                    lv, 3,
+                    "{tag}: `{cmd}` got {id} ({lv}), want 3 (walked, under the cap)"
+                );
+            }
+        }
+    }
+}
+
+/// `[remote "origin"]` with `lines` `key = https://example.com/<prefix><i>.git` entries.
+fn remote_with_urls(key: &str, prefix: &str, lines: usize) -> String {
+    let mut out = String::from("[remote \"origin\"]\n");
+    for i in 0..lines {
+        out.push_str(&format!("\t{key} = https://example.com/{prefix}{i}.git\n"));
+    }
+    out
 }
 
 /// A path as a gitconfig value or subsection may hold it: `\` starts an escape there, so a
