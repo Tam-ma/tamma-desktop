@@ -437,6 +437,29 @@ fn probe_r5_cancel_turn_mid_turn_reaches_driver() {
     );
 }
 
+/// #976 B: a message sent while another reply holds the project's chat key runs on a key of its
+/// own. A Stop that came before it registers there must still stop it: the retry on the second
+/// key asks the same question as the first try.
+#[test]
+fn a_stop_before_a_reply_moves_to_its_own_key_still_stops_it() {
+    let (factory, chat) = chat();
+    let c2 = chat.clone();
+    let (sent, received) = std::sync::mpsc::channel();
+    // While the first reply holds the chat key, a second message comes that is already stopped.
+    factory.account("first").during_next_turn(move || {
+        let mut req = request(None);
+        req.message_id = "m-2".into();
+        let stopped = std::sync::atomic::AtomicBool::new(true);
+        let _ = sent.send(c2.reply_cancellable(&req, &stopped));
+    });
+    chat.reply(&request(None)).unwrap();
+    let second = received.recv().unwrap();
+    assert!(second.is_err(), "a stopped reply answered: {second:?}");
+    let turns =
+        factory.account("first").counters().turns + factory.account("second").counters().turns;
+    assert_eq!(turns, 1, "the stopped reply reached a provider");
+}
+
 /// R5-3: live_turns entry is removed after the turn (RAII), even on error; a later cancel_turn
 /// is a no-op and the next turn on the same key runs.
 #[test]
