@@ -3041,6 +3041,7 @@ fn a_step_the_gate_turned_away_at_shutdown_runs_after_the_restart() {
 /// run after the one the gate closed on, and nothing measured for `stage`.
 fn left_for_the_restart(f: &Fx, wf: &Workflows, id: &str, machine: &ClosingMachine, ran: usize) {
     assert_eq!(wf.devrun_drive(id).unwrap(), "active");
+    machine.disarm();
     assert_eq!(machine.reads(), ran + 1, "the gate read for one more step");
     assert_eq!(
         f.runner.calls.lock().unwrap().len(),

@@ -847,6 +847,12 @@ impl ClosingMachine {
         machine
     }
 
+    /// Lets go of the workflows it would close (they hold it as their gate's source: kept,
+    /// the two would never be dropped, nor their database and folder).
+    pub fn disarm(&self) {
+        self.wf.lock().unwrap().take();
+    }
+
     /// How many heavy steps the gate read for.
     pub fn reads(&self) -> usize {
         self.reads.load(std::sync::atomic::Ordering::SeqCst)

@@ -2081,9 +2081,10 @@ fn a_sweep_the_gate_turned_away_at_shutdown_is_checked_after_the_restart() {
     assert_eq!(proofs[1]["verdict"], "proven", "{proofs}");
 }
 
-/// #966 review: whichever check's sweep the shutdown stops (the check before merge or the
-/// completion check after it), the check is not failed: the run is left running for the
-/// restart, and no step after the stopped sweep runs.
+/// #966 review: whichever check's sweep the shutdown stops, the check is not failed: the run
+/// is left running for the restart, and no sweep runs after the stopped one. The run is driven
+/// to its end: the check before merge holds it on the formula, the person accepts it, and the
+/// completion check on the landed commit makes its own sweep.
 #[test]
 fn every_sweep_the_gate_turns_away_at_shutdown_leaves_its_check_for_the_restart() {
     let mut stopped = 0;
@@ -2095,7 +2096,7 @@ fn every_sweep_the_gate_turns_away_at_shutdown_leaves_its_check_for_the_restart(
             &h,
             "# Requirements\n\n## Acceptance criteria\n\n- AC-1: Show exactly '=B4*C4' and '=B2*C2' after sorting.\n",
         );
-        let run = start(
+        let mut run = start(
             &h,
             &wf,
             &repo,
@@ -2104,8 +2105,14 @@ fn every_sweep_the_gate_turns_away_at_shutdown_leaves_its_check_for_the_restart(
                 ..Start::default()
             },
         );
+        if machine.reads() < at && run["status"] == "escalated" {
+            // Held on the formula by a sweep that ran: the person accepts it, and the run
+            // goes on to merge and check the landed commit.
+            run = answer(&wf, &id_of(&run), "accept", "Checked the formula.");
+        }
+        machine.disarm();
         if machine.reads() < at {
-            // The run made fewer sweeps than `at`: every one was stopped once.
+            // The run made fewer sweeps than `at`: each one was stopped once.
             break;
         }
         stopped += 1;
@@ -2113,7 +2120,7 @@ fn every_sweep_the_gate_turns_away_at_shutdown_leaves_its_check_for_the_restart(
         assert_eq!(run["status"], "running", "sweep {at}: {run}");
         assert!(failed(&run).is_empty(), "sweep {at}: {run}");
     }
-    // The check before merge and the completion check each made a sweep.
+    // The check before merge and the completion check on the landed commit.
     assert!(stopped >= 2, "only {stopped} sweep(s) were stopped");
 }
 

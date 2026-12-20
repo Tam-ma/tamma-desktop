@@ -2417,6 +2417,7 @@ fn left_for_the_restart(
     ran: usize,
 ) {
     assert_eq!(wf.devrun_drive(id).unwrap(), "active");
+    machine.disarm();
     assert_eq!(machine.reads(), ran + 1, "the gate read for one more step");
     assert_eq!(runner.runs().len(), ran, "a test run went on");
     let run = wf.devruns_get(json!({"run_id": id})).unwrap();
