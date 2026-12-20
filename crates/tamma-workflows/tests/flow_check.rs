@@ -1337,3 +1337,59 @@ fn every_catalog_action_has_inputs_and_the_level_the_action_matrix_gives() {
         assert!(a["inputs"].is_object(), "{}", p.id);
     }
 }
+
+#[test]
+fn a_range_met_only_by_a_published_version_is_met() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "sample.starter",
+        "1.0.0",
+        &starter(json!({"sample.one": "^1.2"})),
+    );
+    let before = tempfile::tempdir().unwrap();
+    write(
+        before.path(),
+        "sample.one",
+        "1.2.3",
+        &sample("sample.one", "1.2.3"),
+    );
+    assert!(codes(&run(&[dir.path()], &[])).contains(&"flow_range"));
+    let report = run(&[dir.path()], &[Against::Folder(before.path().to_owned())]);
+    // Dropping the published version is its own finding.
+    assert!(codes(&report).contains(&"removed"));
+    assert!(
+        !codes(&report).contains(&"flow_range"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn an_addition_under_a_patch_number_needs_a_minor_one() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    let mut next = sample("sample.one", "1.0.1");
+    next["triggers"]["project-added"] = json!({});
+    write(dir.path(), "sample.one", "1.0.1", &next);
+    let report = run(&[dir.path()], &[]);
+    let f = only(&report);
+    assert_eq!((f.code, f.needs.as_deref()), ("bump", Some("minor")));
+    for enough in ["1.1.0", "2.0.0"] {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "sample.one",
+            "1.0.0",
+            &sample("sample.one", "1.0.0"),
+        );
+        next["version"] = json!(enough);
+        write(dir.path(), "sample.one", enough, &next);
+        assert!(run(&[dir.path()], &[]).findings.is_empty(), "{enough}");
+    }
+}
