@@ -7,6 +7,7 @@
 //! * [`protocol`] — IPC protocol version and capability negotiation (fail-closed on major drift).
 //! * [`os_keychain`] — keeps test binaries out of the real OS keychain.
 //! * [`paths`] — canonical `TAMMA_HOME` state-root resolution.
+//! * [`roles`] — the 15 canonical roles, the Local / Lite / Full tiers and the older-name mapping.
 //! * [`redact`] — secret scrubbing and byte budgets applied before any diagnostic is serialized.
 //! * [`error`] — shared error type and stable JSON-RPC application error codes.
 //! * [`loopback_requests`] — request heads from a loopback listener anything may connect to.
@@ -33,6 +34,7 @@ pub mod private_dir;
 pub mod process;
 pub mod protocol;
 pub mod redact;
+pub mod roles;
 pub mod sandbox_write_roots;
 pub mod seq;
 pub mod spawn_retry;

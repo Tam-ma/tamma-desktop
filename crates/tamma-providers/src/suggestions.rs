@@ -11,8 +11,9 @@
 //!   candidate, and a provider with no signed-in account never appears (the caller passes the
 //!   signed-in accounts only).
 //! - The first family with a candidate wins. Among accounts offering it, the one carrying the
-//!   fewest roles so far goes first, so several accounts of one vendor share the work (Chat is
-//!   placed before Developer, so the two land on different accounts when they can).
+//!   fewest roles so far goes first, so several accounts of one vendor share the work (the
+//!   orchestrator is placed before the developer, so the two land on different accounts when
+//!   they can).
 //! - Fallbacks follow: the same model on the vendor's other accounts, then the other matching
 //!   families (best fit first), then every other listed model, cheapest first.
 //! - The reviewer is ordered by the review-identity rule ([`crate::roles`]) against the
@@ -35,21 +36,23 @@ use serde::{Deserialize, Serialize};
 use crate::error::HubError;
 use crate::pricing::{normalize_model, Pricing};
 use crate::registry::ProviderInstance;
-use crate::roles::{class_of, Author, WORK_ROLES};
+use crate::roles::{class_of, Author, CanonicalRole};
 
 /// The shipped rule table (`roles/suggestions.json`).
 pub const TABLE_JSON: &str = include_str!("../roles/suggestions.json");
 
-/// The order roles are suggested in: Chat before Developer (they go on different accounts),
-/// Developer before Reviewer (the reviewer is chosen against the developer).
+/// The order roles are suggested in: the orchestrator before the developer (they go on
+/// different accounts), the developer before the reviewer (the reviewer is chosen against the
+/// developer). Other roles follow in [`CanonicalRole::ALL`]'s order.
 const ROLE_ORDER: &[&str] = &[
-    "chat",
+    "orchestrator",
     "developer",
     "reviewer",
     "architect",
-    "lead",
+    "product_owner",
+    "researcher",
     "tester",
-    "writer",
+    "tech_writer",
     "ux_designer",
 ];
 
@@ -584,7 +587,7 @@ pub fn suggest(
     let roles = ROLE_ORDER
         .iter()
         .copied()
-        .chain(WORK_ROLES.iter().map(|w| w.id))
+        .chain(CanonicalRole::ALL.iter().map(|r| r.as_str()))
         .filter(|r| table.roles.contains_key(*r));
     let mut done: Vec<&str> = Vec::new();
     for role in roles {
@@ -769,16 +772,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shipped_table_parses_and_covers_every_work_role() {
+    fn shipped_table_parses_and_names_only_canonical_roles() {
         let table = SuggestionTable::parse(TABLE_JSON).unwrap();
-        for work in WORK_ROLES {
-            let rule = table.roles.get(work.id);
-            assert!(rule.is_some_and(|r| !r.picks.is_empty()), "{}", work.id);
+        // Every role the grouped Roles page covered keeps a suggestion of its own.
+        for role in [
+            "orchestrator",
+            "product_owner",
+            "researcher",
+            "architect",
+            "developer",
+            "devops",
+            "tester",
+            "reviewer",
+            "pentester",
+            "tech_writer",
+            "ux_designer",
+        ] {
+            let rule = table.roles.get(role);
+            assert!(rule.is_some_and(|r| !r.picks.is_empty()), "{role}");
         }
         for role in table.roles.keys() {
             assert!(
-                WORK_ROLES.iter().any(|w| w.id == role),
-                "`{role}` is not a work role"
+                CanonicalRole::parse(role).is_some(),
+                "`{role}` is not a canonical role"
             );
         }
         for f in &table.families {

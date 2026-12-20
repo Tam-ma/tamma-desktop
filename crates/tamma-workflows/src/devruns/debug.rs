@@ -50,6 +50,20 @@ pub const ROOT_CAUSE_REVIEW: &str = "root_cause_review";
 pub const FIX: &str = "fix";
 pub const VERIFY: &str = "verify";
 pub const REVIEW: &str = "review";
+/// Every stage of the flow, in order: each runs one AI turn ([`stage_prompt`]).
+pub const STAGE_IDS: [&str; 11] = [
+    INTAKE,
+    GATHER,
+    INSTRUMENT,
+    REPRODUCE,
+    HYPOTHESIZE,
+    EXPERIMENT,
+    ROOT_CAUSE,
+    ROOT_CAUSE_REVIEW,
+    FIX,
+    VERIFY,
+    REVIEW,
+];
 const COMPLETE: &str = "complete";
 const ESCALATE: &str = "escalate";
 const HALT: &str = "halt";

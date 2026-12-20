@@ -46,7 +46,7 @@ async fn an_account_retry_wakes_the_oldest_waiter_and_skips_other_accounts() {
     hub.register(serde_json::from_value(json!({"instance_id":account, "driver":"claude","account_home":"isolated","models":["opus"]})).unwrap()).unwrap();
     hub.set_roles(
         serde_json::from_value(
-            json!({"roles":[{"role":"chat","entries":[{"instance_id":account,"model":"opus"}]}]}),
+            json!({"roles":[{"role":"orchestrator","entries":[{"instance_id":account,"model":"opus"}]}]}),
         )
         .unwrap(),
     )

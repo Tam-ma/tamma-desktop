@@ -182,9 +182,9 @@ pub async fn rank_every_role(client: &mut Client, entries: &[(&str, &str)]) {
         .iter()
         .map(|(id, model)| json!({"instance_id": id, "model": model}))
         .collect();
-    let roles: Vec<Value> = tamma_providers::roles::WORK_ROLES
+    let roles: Vec<Value> = tamma_providers::roles::CanonicalRole::ALL
         .iter()
-        .map(|w| json!({"role": w.id, "entries": entries}))
+        .map(|r| json!({"role": r.as_str(), "entries": entries}))
         .collect();
     client
         .call("provider.roles.set", json!({"roles": roles}))

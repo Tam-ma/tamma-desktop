@@ -1405,7 +1405,7 @@ pub(crate) fn routing_role_of(resolved: &Resolved, role: &str) -> String {
         .unwrap_or_else(|| role.to_owned())
 }
 
-/// Resolves the canonical owner work role whose model list will run `role` under `resolved`.
+/// Resolves the canonical role whose model list will run `role` under `resolved`.
 pub(crate) fn effective_role_of(resolved: &Resolved, role: &str) -> String {
     tamma_providers::roles::recorded_role(Some(&routing_role_of(resolved, role)))
 }
@@ -1414,7 +1414,7 @@ pub(crate) fn effective_role_of(resolved: &Resolved, role: &str) -> String {
 fn needs_ranking(routing_role: &str, project_id: &str) -> ThreadsError {
     tamma_providers::roles::needs_ranking(
         Some(project_id),
-        &[tamma_providers::roles::work_role_id(Some(routing_role))],
+        &[&tamma_providers::roles::recorded_role(Some(routing_role))],
     )
     .into()
 }

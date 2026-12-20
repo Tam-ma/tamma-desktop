@@ -21,7 +21,7 @@ import type {
   TaskItem,
   WorkflowRunState,
 } from "../ipc/types";
-import { isWorkRole, roleNameKey } from "../settings/roles";
+import { canonicalRoleOf, roleNameKey, type RoleId } from "../settings/roles";
 import type { DaemonState } from "../stores/reducer";
 import type { PendingApproval } from "../usage/provider-setup";
 import type { ParsedLink } from "./status-answer";
@@ -507,9 +507,22 @@ function roleId(role: string): string {
   return role.trim().toLowerCase().replace(/[\s_-]+/g, "_");
 }
 
+/**
+ * Roles a team often gives a shared human account ("Support", "DevOps", "SRE", "DBA"). A tracker
+ * assignee by one of these names is a person, not Tamma's agent: putting a person's work under
+ * Tamma is the worse mistake.
+ */
+const TEAM_ALIAS_ROLES: ReadonlySet<RoleId> = new Set(["support", "devops", "sre", "dba"]);
+
+/** The canonical role a tracker assignee names when it is Tamma's agent; null for a person. */
+function agentRoleOf(assignee: string): RoleId | null {
+  const id = canonicalRoleOf(assignee);
+  return id && !TEAM_ALIAS_ROLES.has(id) ? id : null;
+}
+
 function roleLabel(role: string, t: OverviewTranslator): string {
-  const id = roleId(role);
-  if (isWorkRole(id)) return t(roleNameKey(id));
+  const id = canonicalRoleOf(role);
+  if (id) return t(roleNameKey(id));
   // An unknown role is shown as written the first time, with its first letter raised.
   const plain = role.trim().replace(/[_-]+/g, " ");
   return plain.charAt(0).toLocaleUpperCase() + plain.slice(1);
@@ -527,7 +540,7 @@ function collectAssignedTasks(args: {
   const you = { id: "person:you", label: t("overview.actor.you"), kind: "person" as const };
   const tamma = { id: "agent:tamma", label: t("overview.actor.tamma"), kind: "agent" as const };
   const approver = { id: "role:approver", label: t("overview.role.approver"), kind: "person" as const };
-  const role = (name: string) => ({ id: `role:${roleId(name)}`, label: roleLabel(name, t), kind: "agent" as const });
+  const role = (name: string) => ({ id: `role:${canonicalRoleOf(name) ?? roleId(name)}`, label: roleLabel(name, t), kind: "agent" as const });
   const out: AssignedTask[] = [];
 
   // The person's waiting items first.
@@ -591,7 +604,7 @@ function collectAssignedTasks(args: {
     out.push({
       source: "run",
       person: isPerson ? you : tamma,
-      role: isPerson ? approver : role("chat"),
+      role: isPerson ? approver : role("orchestrator"),
       task: {
         id: `u-run-${run.workflowId}`,
         title: stage ? `${run.issueId || t("overview.source.run")} · ${stage.title || stage.stageId}` : (run.issueId || t("overview.source.run")),
@@ -602,18 +615,19 @@ function collectAssignedTasks(args: {
     });
   }
 
-  // Active tracker tasks: a work-role assignee ("Developer") is Tamma's agent in that role;
-  // anyone else is a person on the team.
+  // Active tracker tasks: an assignee named for a role ("Developer", or a former name like
+  // "Writer") is Tamma's agent in that role, unless the role is a team's shared alias; anyone
+  // else is a person on the team.
   for (const task of args.tasks) {
     if (task.status === "done" || task.status === "todo" || task.status === "backlog") continue;
     const assignee = task.assignee?.trim() ?? "";
-    const assigneeRole = roleId(assignee);
+    const assigneeRole = agentRoleOf(assignee);
     let person: AssignedTask["person"];
     let taskRole: AssignedTask["role"];
     if (assignee.toLowerCase() === "you") {
       person = you;
       taskRole = { id: "role:assignee", label: t("overview.role.assignee"), kind: "person" };
-    } else if (isWorkRole(assigneeRole)) {
+    } else if (assigneeRole) {
       person = tamma;
       taskRole = role(assigneeRole);
     } else if (assignee) {

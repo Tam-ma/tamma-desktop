@@ -1,13 +1,16 @@
 //! Roles: the kinds of work Tamma routes, and the ordered account + model list behind each.
 //!
-//! Workflows, delegations and Tamma AI runs name a *role* (`implementer`, `reviewer`, …),
-//! never an account. Each role resolves through its saved ranking (a [`ProviderChain`] with
-//! id `desktop-<routing role>`): the first available entry runs the turn and the hub falls
-//! back down the list when one is out of quota, unavailable or failing.
+//! Every AI turn names one of the 15 canonical roles ([`CanonicalRole`]: `orchestrator`,
+//! `product_owner`, `developer`, ...), never an account. Each role resolves through its saved
+//! ranking (a [`ProviderChain`] with id `desktop-<role>`): the first available entry runs the
+//! turn and the hub falls back down the list when one is out of quota, unavailable or failing.
 //!
-//! The Roles settings page groups the routing roles into a short list of kinds of work
-//! ([`WORK_ROLES`]). Saving a work role writes the same ranking to each of its routing roles,
-//! keeping any switching policy and allow / deny rules already saved for them.
+//! Roles are not grouped: the Roles settings page lists each canonical role on its own, and
+//! only the roles the active tier's implemented flows run AI turns as (contract test CT-2,
+//! computed by the daemon's flow registry). Older names (`implementer`, `planner`, `lead`,
+//! `triager`, ...) still arrive from stored rankings, workflow stages and v1/v2 Tamma AI runs:
+//! [`canonical_role`] reads each as its canonical role, and [`migrate_legacy_roles`] rewrites
+//! stored rankings once so nothing saved under an older name is lost.
 //!
 //! Reviews add one rule ([`ReviewerIndependence`]): the reviewer is the first entry from a
 //! different provider than the author, else a different model from the same provider, else
@@ -18,8 +21,13 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::chains::{ChainConfig, ChainEntry, ProviderChain, RoutingRequest, SwitchPolicy};
+use crate::chains::{
+    ChainConfig, ChainEntry, ChainScope, MergedOrder, ProviderChain, RolesMerged, RoutingRequest,
+    SwitchPolicy,
+};
 use crate::registry::{ProviderInstance, Registry};
+
+pub use tamma_core::roles::{is_legacy, legacy_roles, routing_role, CanonicalRole, Tier};
 
 /// Stable code (in `data.code`) when work needs a role that has no saved ranking. Nothing is
 /// ever routed to an account the person did not put in order: the caller asks instead (the
@@ -30,7 +38,7 @@ pub const NEEDS_RANKING: &str = "ROLES.NEEDS_RANKING";
 pub const NEEDS_RANKING_MESSAGE: &str =
     "Choose which accounts do each kind of work first: in Tamma, open Settings → AI accounts → Roles.";
 
-/// The [`NEEDS_RANKING`] error for these work roles (ids from [`WORK_ROLES`]).
+/// The [`NEEDS_RANKING`] error for these roles (canonical role ids).
 pub fn needs_ranking(project_id: Option<&str>, roles: &[&str]) -> crate::HubError {
     crate::HubError::new(tamma_core::ErrorCode::Conflict, NEEDS_RANKING_MESSAGE).with_data(
         serde_json::json!({
@@ -42,126 +50,82 @@ pub fn needs_ranking(project_id: Option<&str>, roles: &[&str]) -> crate::HubErro
     )
 }
 
-/// The owner's role id whose model list routes `routing_role` (one of [`WORK_ROLES`]'s `id`s:
-/// `chat`, `developer`, `tester`, `architect`, `reviewer`, `writer`, `ux_designer`, `lead`).
-///
-/// Every role-bearing turn and step event records this value in `role` so all records of one
-/// turn agree on what actually happened. Empty / `None` routes as `chat` (the hub's default
-/// routing role); a role outside [`WORK_ROLES`] (such as `decisions`) keeps its trimmed
-/// lowercase name.
+/// The canonical role whose model list routes `routing_role`, as every role-bearing turn and
+/// step event records it, so all records of one turn agree on what actually happened. Empty /
+/// `None` routes as `orchestrator` (the hub's default); a name that is no role (such as
+/// `decisions`) keeps its trimmed lowercase name.
 pub fn recorded_role(routing_role: Option<&str>) -> String {
     match routing_role.map(str::trim).filter(|r| !r.is_empty()) {
-        None => "chat".into(),
-        Some(r) => work_role_of(r)
-            .map(|w| w.id.to_owned())
-            .unwrap_or_else(|| r.to_ascii_lowercase()),
+        None => CanonicalRole::Orchestrator.as_str().into(),
+        Some(r) => canonical_role(r),
     }
 }
 
-/// The work role id a routing role belongs to, or the routing role itself when unknown.
-pub fn work_role_id(routing_role: Option<&str>) -> &str {
-    match routing_role {
-        Some(r) => work_role_of(r).map_or(r, |w| w.id),
-        None => "chat",
-    }
-}
-
-/// One kind of work on the Roles page and the routing roles it covers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct WorkRole {
-    pub id: &'static str,
-    /// Routing roles (as workflows and agents name them). The first one is primary: its saved
-    /// ranking is what the page shows.
-    pub routing_roles: &'static [&'static str],
-}
-
-/// The kinds of work, Chat (the project's Tamma) first.
-pub const WORK_ROLES: &[WorkRole] = &[
-    WorkRole {
-        id: "chat",
-        routing_roles: &["orchestrator"],
-    },
-    WorkRole {
-        id: "developer",
-        routing_roles: &["implementer", "debugger", "repairer", "devops"],
-    },
-    WorkRole {
-        id: "tester",
-        routing_roles: &["tester"],
-    },
-    WorkRole {
-        id: "architect",
-        routing_roles: &["architect", "planner"],
-    },
-    WorkRole {
-        id: "reviewer",
-        routing_roles: &["reviewer", "security"],
-    },
-    WorkRole {
-        id: "writer",
-        routing_roles: &["tech-writer"],
-    },
-    WorkRole {
-        id: "ux_designer",
-        routing_roles: &["ux-designer"],
-    },
-    WorkRole {
-        id: "lead",
-        routing_roles: &["researcher", "analyst", "triager"],
-    },
-];
-
-/// The work role by its page id.
-pub fn work_role(id: &str) -> Option<&'static WorkRole> {
-    WORK_ROLES.iter().find(|r| r.id == id)
-}
-
-/// The work role a routing role belongs to (aliases such as `coder` or `orc` included).
-pub fn work_role_of(routing_role: &str) -> Option<&'static WorkRole> {
-    let role = canonical_role(routing_role);
-    WORK_ROLES
-        .iter()
-        .find(|w| w.id == role.as_str() || w.routing_roles.contains(&role.as_str()))
-}
-
-/// The routing role a role name stands for (`orc` is `orchestrator`, `coder` is
-/// `implementer`, ...): names of the same kind of work route, and count as ranked, alike.
+/// The canonical role name a role name routes as (`implementer` is `developer`, `lead` is
+/// `product_owner`, `orc` is `orchestrator`, ...): names of the same role route, and count as
+/// ranked, alike. A name that is no role keeps its trimmed lowercase name.
 pub fn canonical_role(role: &str) -> String {
-    let role = role.trim().to_ascii_lowercase();
-    match role.as_str() {
-        "orc" | "chat" => "orchestrator".into(),
-        "coder" | "developer" | "senior_developer" => "implementer".into(),
-        "writer" | "tech_writer" => "tech-writer".into(),
-        "ux_designer" => "ux-designer".into(),
-        "qa" | "qa-lead" => "tester".into(),
-        "lead" => "researcher".into(),
-        r if r.starts_with("reviewer-") => "reviewer".into(),
-        _ => role,
+    routing_role(role).map_or_else(
+        || role.trim().to_ascii_lowercase(),
+        |r| r.as_str().to_owned(),
+    )
+}
+
+/// The id of the saved ranking for one role (shared with the per-task settings).
+pub fn chain_id(role: &str) -> String {
+    format!("desktop-{role}")
+}
+
+/// The roles that shared one ranking with `role` on the grouped Roles page (before D15-1):
+/// the developer and DevOps, the reviewer and security (now `pentester`), research and
+/// product work (the former `lead`). Their rankings were the same list, so a role of a pair
+/// with none of its own takes the other's.
+fn former_siblings(role: CanonicalRole) -> &'static [CanonicalRole] {
+    use CanonicalRole as R;
+    match role {
+        R::Developer => &[R::Devops],
+        R::Devops => &[R::Developer],
+        R::Reviewer => &[R::Pentester],
+        R::Pentester => &[R::Reviewer],
+        R::ProductOwner => &[R::Researcher],
+        R::Researcher => &[R::ProductOwner],
+        _ => &[],
     }
 }
 
-/// The id of the saved ranking for one routing role (shared with the per-task settings).
-pub fn chain_id(routing_role: &str) -> String {
-    format!("desktop-{routing_role}")
-}
-
-/// The kind of work whose ranking a kind of work with none of its own starts from when roles
-/// are set up from someone's existing choices (UX design is closest to development).
-fn closest_work_role(id: &str) -> Option<&'static str> {
-    match id {
-        "ux_designer" => Some("developer"),
+/// The role whose ranking a role with none of its own starts from when roles are set up from
+/// someone's existing choices, after its former siblings and a chain without a role (UX
+/// design is closest to development).
+fn closest_role(role: CanonicalRole) -> Option<CanonicalRole> {
+    match role {
+        CanonicalRole::UxDesigner => Some(CanonicalRole::Developer),
         _ => None,
     }
 }
 
-/// The routing roles a Tamma AI run's steps run as on this computer (the Brain protocol's
-/// `Role`): a `tamma-ai.*` workflow and `brain.run.start` both need every one ranked before
-/// anything reaches Tamma AI.
+/// The canonical roles a former Roles-page id (`chat`, `developer`, `lead`, ...) covered, for
+/// the saved notices and offer records keyed by it.
+fn former_work_role(id: &str) -> Vec<CanonicalRole> {
+    let mut roles = legacy_roles(id).to_vec();
+    for role in roles.clone() {
+        for sibling in former_siblings(role) {
+            // `lead` already names both of its roles; `developer` and `reviewer` gain theirs.
+            if !roles.contains(sibling) {
+                roles.push(*sibling);
+            }
+        }
+    }
+    roles
+}
+
+/// The roles a Tamma AI run's steps are admitted as on this computer: the canonical roles of
+/// the v1/v2 wire roles (`planner`, `implementer`, `tester`, `repairer`, `reviewer`,
+/// `orchestrator`). A `tamma-ai.*` workflow and `brain.run.start` both need every one ranked
+/// before anything reaches Tamma AI.
 pub const TAMMA_AI_ROUTING_ROLES: &[&str] = &[
-    "planner",
-    "implementer",
+    "architect",
+    "developer",
     "tester",
-    "repairer",
     "reviewer",
     "orchestrator",
 ];
@@ -169,11 +133,38 @@ pub const TAMMA_AI_ROUTING_ROLES: &[&str] = &[
 /// What setting up roles from someone's existing choices does.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RolesSetup {
-    /// Rankings added for routing roles that had none.
+    /// Rankings added for roles that had none.
     pub added: Vec<ProviderChain>,
     /// Projects with their own order saved without a role. Those orders are not turned into
     /// rankings (the Roles page shows and edits only the global ones), and they route no work.
     pub unused_project_orders: Vec<String>,
+}
+
+/// An entry's allow / deny rules with every role name canonical (`lead` names both of its
+/// roles). A name that is no role stays as it is.
+fn canonical_rules(entry: &mut ChainEntry) -> bool {
+    let mut changed = false;
+    for list in [&mut entry.allow_roles, &mut entry.deny_roles] {
+        let mut out: Vec<String> = Vec::new();
+        for name in list.iter() {
+            let names: Vec<String> = if is_legacy(name) {
+                changed = true;
+                legacy_roles(name)
+                    .iter()
+                    .map(|r| r.as_str().to_owned())
+                    .collect()
+            } else {
+                vec![name.clone()]
+            };
+            for n in names {
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
+        *list = out;
+    }
+    changed
 }
 
 /// An entry copied from `from`'s ranking to `to`'s: rules that named the source role now name
@@ -197,14 +188,327 @@ fn entry_for(entry: &ChainEntry, from: Option<&str>, to: &str) -> ChainEntry {
     entry
 }
 
+/// The same scope with another role.
+fn scope_as(scope: &crate::chains::ChainScope, role: &str) -> crate::chains::ChainScope {
+    crate::chains::ChainScope {
+        role: Some(role.to_owned()),
+        ..scope.clone()
+    }
+}
+
+/// Whether rule `narrow` permits no more than rule `wide`: the same rule, or a model of the
+/// provider `wide` names (`anthropic/claude-opus-5-5` under `anthropic`).
+fn within(narrow: &str, wide: &str) -> bool {
+    narrow.eq_ignore_ascii_case(wide)
+        || narrow
+            .get(..wide.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(wide))
+            && narrow[wide.len()..].starts_with('/')
+}
+
+/// Joins two allow / deny rule pairs that both apply now, never loosening either: everything
+/// either denies stays denied, and when both name what they allow (an empty allow list allows
+/// everything) only what both allow stays allowed. Two allow lists with nothing in common
+/// allow nothing: each of `allow`'s rules is then denied too.
+fn tighten(
+    allow: &mut Vec<String>,
+    deny: &mut Vec<String>,
+    more_allow: &[String],
+    more_deny: &[String],
+) {
+    for d in more_deny {
+        if !deny.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+            deny.push(d.clone());
+        }
+    }
+    if more_allow.is_empty() {
+        return;
+    }
+    if allow.is_empty() {
+        allow.extend(more_allow.iter().cloned());
+        return;
+    }
+    let mut both: Vec<String> = Vec::new();
+    for (mine, theirs) in [(&allow[..], more_allow), (more_allow, &allow[..])] {
+        for rule in mine {
+            if theirs.iter().any(|w| within(rule, w))
+                && !both.iter().any(|x| x.eq_ignore_ascii_case(rule))
+            {
+                both.push(rule.clone());
+            }
+        }
+    }
+    // Keep only the narrowest: a provider rule both allow is dropped for its model rule.
+    let narrowest: Vec<String> = both
+        .iter()
+        .filter(|r| {
+            !both
+                .iter()
+                .any(|n| !n.eq_ignore_ascii_case(r) && within(n, r))
+        })
+        .cloned()
+        .collect();
+    if narrowest.is_empty() {
+        for rule in allow.clone() {
+            if !deny.iter().any(|x| x.eq_ignore_ascii_case(&rule)) {
+                deny.push(rule);
+            }
+        }
+    } else {
+        *allow = narrowest;
+    }
+}
+
+/// Merges a later older order into the ranking an earlier one (or a canonical one) became for
+/// the same scope. The ranking's order is kept and the later order's other entries follow;
+/// an entry both ranked and the ranking's model rules only ever tighten ([`tighten`]), so a
+/// restriction someone set on any older step still holds.
+fn merge_into(existing: &mut ProviderChain, entries: Vec<ChainEntry>, policy: &SwitchPolicy) {
+    for e in entries {
+        match existing
+            .entries
+            .iter_mut()
+            .find(|x| x.instance_id.eq_ignore_ascii_case(&e.instance_id) && x.model == e.model)
+        {
+            Some(x) => tighten(
+                &mut x.allow_roles,
+                &mut x.deny_roles,
+                &e.allow_roles,
+                &e.deny_roles,
+            ),
+            None => existing.entries.push(e),
+        }
+    }
+    if let Some(more) = &policy.role_models {
+        let models = existing
+            .policy
+            .role_models
+            .get_or_insert_with(Default::default);
+        tighten(&mut models.allow, &mut models.deny, &more.allow, &more.deny);
+    }
+}
+
+/// A chain id for a role's chain moved from `from` (an older role name) to `to`: the saved
+/// ranking `desktop-<from>[@project]` becomes `desktop-<to>[@project]`; any other id keeps its
+/// name, with the role appended when one older chain becomes several.
+fn moved_chain_id(id: &str, from: &str, to: &str, several: bool) -> String {
+    let old = chain_id(from);
+    match id.strip_prefix(&old) {
+        Some(rest) if rest.is_empty() || rest.starts_with('@') => format!("{}{rest}", chain_id(to)),
+        _ if several => format!("{id}-{to}"),
+        _ => id.to_owned(),
+    }
+}
+
+/// The order older chains are moved in: the step a grouped role showed first (its primary)
+/// before its other steps, so a merged ranking keeps the order the page showed.
+fn legacy_rank(name: &str) -> usize {
+    const ORDER: &[&str] = &[
+        "orc",
+        "chat",
+        "implementer",
+        "coder",
+        "senior_developer",
+        "debugger",
+        "repairer",
+        "planner",
+        "security",
+        "tech-writer",
+        "writer",
+        "ux-designer",
+        "analyst",
+        "triager",
+        "lead",
+        "qa",
+        "qa-lead",
+    ];
+    ORDER.iter().position(|n| *n == name).unwrap_or(ORDER.len())
+}
+
+/// Once, when a version with the 15 canonical roles first opens someone's rankings: every
+/// chain saved under an older role name (`implementer`, `planner`, `security`, `triager`,
+/// `analyst`, `lead`, ...) becomes its canonical role's chain, with zero data loss:
+/// * the first older chain of a canonical role (the step the grouped page showed) keeps its
+///   order; a later one for the same scope adds the entries it had that are not there yet;
+/// * a `lead` chain becomes both a `product_owner` and a `researcher` chain;
+/// * every entry's allow / deny rule naming an older role names its canonical role;
+/// * a role that shared its ranking with another on the grouped page (DevOps with the
+///   developer, `pentester` with the reviewer, `product_owner` with `researcher`) and has
+///   none of its own takes that ranking for the same scope;
+/// * offers, notices and appends recorded under the former page ids (`chat`, `writer`,
+///   `lead`, `developer`, `reviewer`) are recorded under each canonical role they covered.
+///
+/// Running it again changes nothing. Returns whether anything changed.
+pub fn migrate_legacy_roles(cfg: &mut ChainConfig) -> bool {
+    if cfg.roles_canonical {
+        return false;
+    }
+    cfg.roles_canonical = true;
+    let mut legacy: Vec<ProviderChain> = cfg
+        .chains
+        .values()
+        .filter(|c| c.scope.role.as_deref().is_some_and(is_legacy))
+        .cloned()
+        .collect();
+    legacy.sort_by(|a, b| {
+        let rank = |c: &ProviderChain| legacy_rank(c.scope.role.as_deref().unwrap_or_default());
+        rank(a).cmp(&rank(b)).then_with(|| a.id.cmp(&b.id))
+    });
+    let mut changed = !legacy.is_empty();
+    for old in &legacy {
+        cfg.chains.remove(&old.id);
+    }
+    // Each scope's older orders, in the order they were moved: a scope with more than one
+    // is reported to the person as merged.
+    let mut sources: Vec<(ChainScope, Vec<MergedOrder>)> = Vec::new();
+    for old in legacy {
+        let from = old.scope.role.clone().unwrap_or_default();
+        let targets = legacy_roles(&from);
+        for target in targets {
+            let scope = scope_as(&old.scope, target.as_str());
+            let mut entries = old.entries.clone();
+            for e in &mut entries {
+                canonical_rules(e);
+            }
+            let existing = cfg.chains.values_mut().find(|c| c.scope == scope);
+            let orders = match sources.iter_mut().find(|(s, _)| *s == scope) {
+                Some((_, orders)) => orders,
+                None => {
+                    // A ranking already saved under the canonical role is the first order.
+                    let first = existing.as_ref().map(|c| MergedOrder {
+                        from: target.as_str().to_owned(),
+                        entries: c.entries.clone(),
+                    });
+                    sources.push((scope.clone(), first.into_iter().collect()));
+                    &mut sources.last_mut().expect("just pushed").1
+                }
+            };
+            orders.push(MergedOrder {
+                from: from.clone(),
+                entries: entries.clone(),
+            });
+            match existing {
+                Some(existing) => merge_into(existing, entries, &old.policy),
+                None => {
+                    let mut id = moved_chain_id(&old.id, &from, target.as_str(), targets.len() > 1);
+                    while cfg.chains.contains_key(&id) {
+                        id.push_str("-moved");
+                    }
+                    cfg.chains.insert(
+                        id.clone(),
+                        ProviderChain {
+                            id,
+                            scope,
+                            entries,
+                            policy: old.policy.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    for chain in cfg.chains.values_mut() {
+        for e in &mut chain.entries {
+            changed |= canonical_rules(e);
+        }
+    }
+    // Pairs that shared one ranking on the grouped page, for every scope saved for one of them.
+    let scoped: Vec<ProviderChain> = cfg
+        .chains
+        .values()
+        .filter(|c| c.scope.role.is_some())
+        .cloned()
+        .collect();
+    for source in scoped {
+        let Some(role) = source.scope.role.as_deref().and_then(CanonicalRole::parse) else {
+            continue;
+        };
+        for sibling in former_siblings(role) {
+            let scope = scope_as(&source.scope, sibling.as_str());
+            if cfg.chains.values().any(|c| c.scope == scope) {
+                continue;
+            }
+            let mut id = moved_chain_id(&source.id, role.as_str(), sibling.as_str(), true);
+            while cfg.chains.contains_key(&id) {
+                id.push_str("-moved");
+            }
+            let entries = source
+                .entries
+                .iter()
+                .map(|e| entry_for(e, Some(role.as_str()), sibling.as_str()))
+                .collect();
+            cfg.chains.insert(
+                id.clone(),
+                ProviderChain {
+                    id,
+                    scope,
+                    entries,
+                    policy: source.policy.clone(),
+                },
+            );
+            changed = true;
+        }
+    }
+    for (scope, orders) in sources {
+        if orders.len() > 1 {
+            cfg.roles_merged.push(RolesMerged { scope, orders });
+        }
+    }
+    let ids = |list: &[String]| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for id in list {
+            let roles = former_work_role(id);
+            let names: Vec<String> = if roles.is_empty() {
+                vec![id.clone()]
+            } else {
+                roles.iter().map(|r| r.as_str().to_owned()).collect()
+            };
+            for n in names {
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
+        out
+    };
+    let notice = ids(&cfg.roles_setup_notice);
+    changed |= notice != cfg.roles_setup_notice;
+    cfg.roles_setup_notice = notice;
+    for appended in &mut cfg.roles_appended {
+        let roles = ids(&appended.work_roles);
+        changed |= roles != appended.work_roles;
+        appended.work_roles = roles;
+    }
+    let offers = std::mem::take(&mut cfg.role_offers);
+    for (key, accounts) in offers {
+        let roles = former_work_role(&key);
+        if roles.is_empty() {
+            cfg.role_offers.entry(key).or_default().extend(accounts);
+            continue;
+        }
+        if roles.len() > 1 || roles[0].as_str() != key {
+            changed = true;
+        }
+        for role in roles {
+            cfg.role_offers
+                .entry(role.as_str().to_owned())
+                .or_default()
+                .extend(accounts.iter().cloned());
+        }
+    }
+    if changed {
+        cfg.revision += 1;
+    }
+    changed
+}
+
 /// Rankings that setting up roles adds from the choices a person already saved (v0.1.12
-/// saved an order for 11 routing roles; `repairer`, `devops`, `security` and `ux-designer`
-/// came later). For each routing role with no ranking, globally and then per project, the
-/// source is, in order:
-/// 1. another routing role of the same kind of work saved for that scope (`security` takes
-///    `reviewer`'s, `repairer` takes `implementer`'s);
+/// saved an order for 11 routing roles; more came later). For each canonical role with no
+/// ranking, globally and then per project, the source is, in order:
+/// 1. a role that shared its ranking on the grouped page, saved for that scope
+///    ([`former_siblings`]: `pentester` takes the reviewer's, DevOps the developer's);
 /// 2. globally only, the chain without a role: before roles, it routed this kind of work;
-/// 3. the closest kind of work ([`closest_work_role`]).
+/// 3. the closest role ([`closest_role`]).
 ///
 /// A project's own order without a role is never expanded: it would add rankings the Roles
 /// page cannot show or remove, shadowing what the person later saves there. It is reported in
@@ -212,10 +516,11 @@ fn entry_for(entry: &ChainEntry, from: Option<&str>, to: &str) -> ChainEntry {
 ///
 /// Copied entries keep their rules, with the source role's name replaced by the new role's.
 /// Nothing is invented: a role with no source stays unranked and work that needs it asks.
-/// Running it again adds nothing, since every role it fills is then ranked.
+/// Running it again adds nothing, since every role it fills is then ranked. Run it after
+/// [`migrate_legacy_roles`]: it reads canonical role chains.
 pub fn inherited_rankings(saved: &ChainConfig) -> RolesSetup {
     // Sources and "already ranked" are read from what the person saved, never from the
-    // rankings this pass adds: a step set up a moment ago is not a sibling to copy from.
+    // rankings this pass adds: a role set up a moment ago is not a sibling to copy from.
     let cfg = saved;
     let mut taken: std::collections::BTreeSet<String> = cfg.chains.keys().cloned().collect();
     let mut projects: Vec<Option<String>> = vec![None];
@@ -235,8 +540,8 @@ pub fn inherited_rankings(saved: &ChainConfig) -> RolesSetup {
             ..RoutingRequest::default()
         };
         // A ranking saved for exactly this scope (a project's own, or the global one).
-        let saved_here = |cfg: &ChainConfig, role: &str| {
-            cfg.resolve_role_ranking(&request(role))
+        let saved_here = |role: CanonicalRole| {
+            cfg.resolve_role_ranking(&request(role.as_str()))
                 .filter(|c| c.scope.project == *project)
                 .cloned()
         };
@@ -260,105 +565,87 @@ pub fn inherited_rankings(saved: &ChainConfig) -> RolesSetup {
                 None
             }
         };
-        for work in WORK_ROLES {
-            for routing in work.routing_roles {
-                if cfg.is_ranked(&request(routing)) {
-                    continue;
-                }
-                let sibling = |cfg: &ChainConfig, w: &WorkRole| {
-                    w.routing_roles.iter().find_map(|r| saved_here(cfg, r))
-                };
-                let source = sibling(cfg, work).or_else(|| roleless.clone()).or_else(|| {
-                    closest_work_role(work.id)
-                        .and_then(work_role)
-                        .and_then(|w| sibling(cfg, w))
-                });
-                let Some(source) = source else {
-                    continue;
-                };
-                let base = chain_id(routing);
-                let mut id = match project {
-                    Some(p) => format!("{base}@{p}"),
-                    None => base,
-                };
-                while taken.contains(&id) {
-                    id.push_str("-set-up");
-                }
-                let from = source.scope.role.as_deref();
-                let chain = ProviderChain {
-                    id: id.clone(),
-                    scope: crate::chains::ChainScope {
-                        project: project.clone(),
-                        role: Some((*routing).to_owned()),
-                        ..Default::default()
-                    },
-                    entries: source
-                        .entries
-                        .iter()
-                        .map(|e| entry_for(e, from, routing))
-                        .collect(),
-                    policy: source.policy.clone(),
-                };
-                taken.insert(id);
-                setup.added.push(chain);
+        for role in CanonicalRole::ALL {
+            if cfg.is_ranked(&request(role.as_str())) {
+                continue;
             }
+            let source = former_siblings(role)
+                .iter()
+                .find_map(|r| saved_here(*r))
+                .or_else(|| roleless.clone())
+                .or_else(|| closest_role(role).and_then(saved_here));
+            let Some(source) = source else {
+                continue;
+            };
+            let base = chain_id(role.as_str());
+            let mut id = match project {
+                Some(p) => format!("{base}@{p}"),
+                None => base,
+            };
+            while taken.contains(&id) {
+                id.push_str("-set-up");
+            }
+            let from = source.scope.role.as_deref();
+            let chain = ProviderChain {
+                id: id.clone(),
+                scope: crate::chains::ChainScope {
+                    project: project.clone(),
+                    role: Some(role.as_str().to_owned()),
+                    ..Default::default()
+                },
+                entries: source
+                    .entries
+                    .iter()
+                    .map(|e| entry_for(e, from, role.as_str()))
+                    .collect(),
+                policy: source.policy.clone(),
+            };
+            taken.insert(id);
+            setup.added.push(chain);
         }
     }
     setup
 }
 
-/// One work role's ranking written to each of its routing roles. An existing chain keeps its
-/// switching policy and allow / deny rules; a new one gets the default policy.
-pub fn ranking_chains(
-    role: &WorkRole,
+/// One role's ranking as its saved chain. The role's global ranking already saved (under any
+/// of its names, such as a per-task order saved as `implementer`) is replaced in place and
+/// keeps its id, switching policy and allow / deny rules; a new one gets the default policy.
+pub fn ranking_chain(
+    chains: &ChainConfig,
+    role: CanonicalRole,
     entries: &[ChainEntry],
-    existing: impl Fn(&str) -> Option<SwitchPolicy>,
-) -> Vec<ProviderChain> {
-    role.routing_roles
-        .iter()
-        .map(|routing| {
-            let id = chain_id(routing);
-            ProviderChain {
-                policy: existing(&id).unwrap_or_default(),
-                id,
-                scope: crate::chains::ChainScope {
-                    role: Some((*routing).to_owned()),
-                    ..Default::default()
-                },
-                entries: entries.to_vec(),
-            }
-        })
-        .collect()
-}
-
-/// The global ranking chains of one kind of work (one per routing role that has one), primary
-/// step first. Empty when the kind of work has no saved ranking.
-fn role_chain_ids(chains: &ChainConfig, work: &WorkRole) -> Vec<String> {
-    let of = |routing: &str| {
-        chains
-            .chains
-            .values()
-            .filter(|c| {
-                c.scope.project.is_none()
-                    && c.scope.task_type.is_none()
-                    && c.scope.phase.is_none()
-                    && c.scope
-                        .role
-                        .as_deref()
-                        .is_some_and(|r| canonical_role(r) == routing)
-            })
-            .min_by(|a, b| a.id.cmp(&b.id))
-            .map(|c| c.id.clone())
-    };
-    match of(work.routing_roles[0]) {
-        None => Vec::new(),
-        Some(primary) => std::iter::once(primary)
-            .chain(work.routing_roles[1..].iter().filter_map(|r| of(r)))
-            .collect(),
+) -> ProviderChain {
+    let existing = role_chain_id(chains, role).and_then(|id| chains.chains.get(&id));
+    ProviderChain {
+        id: existing.map_or_else(|| chain_id(role.as_str()), |c| c.id.clone()),
+        policy: existing.map_or_else(|| chains.default_policy.clone(), |c| c.policy.clone()),
+        scope: crate::chains::ChainScope {
+            role: Some(role.as_str().to_owned()),
+            ..Default::default()
+        },
+        entries: entries.to_vec(),
     }
 }
 
-/// Once, when this version first opens someone's rankings: every saved kind of work counts as
+/// The global ranking chain of one role, if one is saved.
+fn role_chain_id(chains: &ChainConfig, role: CanonicalRole) -> Option<String> {
+    chains
+        .chains
+        .values()
+        .filter(|c| {
+            c.scope.project.is_none()
+                && c.scope.task_type.is_none()
+                && c.scope.phase.is_none()
+                && c.scope
+                    .role
+                    .as_deref()
+                    .is_some_and(|r| canonical_role(r) == role.as_str())
+        })
+        .min_by(|a, b| a.id.cmp(&b.id))
+        .map(|c| c.id.clone())
+}
+
+/// Once, when this version first opens someone's rankings: every saved role counts as
 /// already offered each account that appears in any of them. An account in no role yet (the
 /// one-time backfill) and any account added from now on are then appended by
 /// [`offer_accounts`]. Returns whether anything changed.
@@ -367,17 +654,17 @@ pub fn seed_role_offers(chains: &mut ChainConfig) -> bool {
         return false;
     }
     chains.role_offers_seeded = true;
-    let in_any: std::collections::BTreeSet<String> = WORK_ROLES
-        .iter()
-        .flat_map(|w| role_chain_ids(chains, w))
+    let in_any: std::collections::BTreeSet<String> = CanonicalRole::ALL
+        .into_iter()
+        .filter_map(|r| role_chain_id(chains, r))
         .filter_map(|id| chains.chains.get(&id))
         .flat_map(|c| c.entries.iter().map(|e| e.instance_id.to_ascii_lowercase()))
         .collect();
-    for work in WORK_ROLES {
-        if !role_chain_ids(chains, work).is_empty() {
+    for role in CanonicalRole::ALL {
+        if role_chain_id(chains, role).is_some() {
             chains
                 .role_offers
-                .entry(work.id.to_owned())
+                .entry(role.as_str().to_owned())
                 .or_default()
                 .extend(in_any.iter().cloned());
         }
@@ -430,7 +717,7 @@ fn is_developers_own(
         || class_of(inst, model, &author) == ReviewerIndependence::FreshSession
 }
 
-/// Appends each signed-in account to the END of every saved kind of work that was never
+/// Appends each signed-in account to the END of every saved role that was never
 /// offered it, on [`offered_model`]. A role whose allow / deny rules exclude it is skipped; the
 /// reviewer never gets the developer's first account and model. Either way the role now
 /// counts as offered the account, so one the person takes out is never added again.
@@ -449,14 +736,16 @@ pub fn offer_accounts(
     for inst in signed_in {
         let key = inst.instance_id.fold_key();
         let mut roles = Vec::new();
-        for work in WORK_ROLES {
-            let ids = role_chain_ids(chains, work);
-            let Some(primary) = ids.first().and_then(|id| chains.chains.get(id)).cloned() else {
+        for role in CanonicalRole::ALL {
+            let Some(id) = role_chain_id(chains, role) else {
+                continue;
+            };
+            let Some(primary) = chains.chains.get(&id).cloned() else {
                 continue;
             };
             let offered = chains
                 .role_offers
-                .entry(work.id.to_owned())
+                .entry(role.as_str().to_owned())
                 .or_insert_with(|| known.iter().map(|k| k.instance_id.fold_key()).collect());
             if !offered.insert(key.clone()) {
                 continue;
@@ -478,9 +767,8 @@ pub fn offer_accounts(
             {
                 continue;
             }
-            if work.id == "reviewer" {
-                let developer = work_role("developer")
-                    .and_then(|w| role_chain_ids(chains, w).into_iter().next())
+            if role == CanonicalRole::Reviewer {
+                let developer = role_chain_id(chains, CanonicalRole::Developer)
                     .and_then(|id| chains.chains.get(&id))
                     .and_then(|c| c.entries.first());
                 if developer.is_some_and(|d| {
@@ -491,18 +779,16 @@ pub fn offer_accounts(
                     continue;
                 }
             }
-            for id in &ids {
-                if let Some(chain) = chains.chains.get_mut(id) {
-                    chain.entries.push(ChainEntry {
-                        instance_id: inst.instance_id.to_string(),
-                        model: model.clone(),
-                        tier: None,
-                        allow_roles: Vec::new(),
-                        deny_roles: Vec::new(),
-                    });
-                }
+            if let Some(chain) = chains.chains.get_mut(&id) {
+                chain.entries.push(ChainEntry {
+                    instance_id: inst.instance_id.to_string(),
+                    model: model.clone(),
+                    tier: None,
+                    allow_roles: Vec::new(),
+                    deny_roles: Vec::new(),
+                });
             }
-            roles.push(work.id.to_owned());
+            roles.push(role.as_str().to_owned());
         }
         if !roles.is_empty() {
             appended.push(crate::chains::RolesAppended {
@@ -862,6 +1148,7 @@ pub fn reviewer_order(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chains::SwitchPolicy;
 
     fn saved(id: &str, project: Option<&str>, role: Option<&str>, account: &str) -> ProviderChain {
         ProviderChain {
@@ -897,8 +1184,274 @@ mod tests {
             .unwrap_or_else(|| panic!("{id} not set up: {added:?}"))
     }
 
-    /// v0.1.12 saved 11 steps: the four added later take their own kind of work's order
-    /// (UX design the developer's), and running it again adds nothing.
+    fn set_up(mut cfg: ChainConfig) -> (ChainConfig, Vec<ProviderChain>) {
+        migrate_legacy_roles(&mut cfg);
+        let added = inherited_rankings(&cfg).added;
+        (cfg, added)
+    }
+
+    fn entry(account: &str) -> ChainEntry {
+        ChainEntry {
+            instance_id: account.into(),
+            model: String::new(),
+            tier: None,
+            allow_roles: vec![],
+            deny_roles: vec![],
+        }
+    }
+
+    fn ranked(id: &str, project: Option<&str>, role: &str, accounts: &[&str]) -> ProviderChain {
+        let mut chain = saved(id, project, Some(role), accounts[0]);
+        chain.entries = accounts.iter().map(|a| entry(a)).collect();
+        chain
+    }
+
+    fn ranked_ids(cfg: &ChainConfig, id: &str) -> Vec<String> {
+        cfg.chains
+            .get(id)
+            .unwrap_or_else(|| panic!("{id} missing: {:?}", cfg.chains.keys()))
+            .entries
+            .iter()
+            .map(|e| e.instance_id.clone())
+            .collect()
+    }
+
+    /// D15-1 upgrade fixture: rankings saved under `triager`, `planner`, `security`,
+    /// `implementer` and `lead` (with the grouped page's other steps) become canonical
+    /// rankings with zero data loss, and `triager` is gone.
+    #[test]
+    fn legacy_rankings_move_to_canonical_roles_with_zero_data_loss() {
+        let mut implementer = ranked("desktop-implementer", None, "implementer", &["a", "b"]);
+        implementer.entries[0].deny_roles = vec!["implementer".into()];
+        implementer.entries[1].allow_roles = vec!["reviewer-security".into(), "lead".into()];
+        let chains = vec![
+            implementer,
+            ranked("desktop-debugger", None, "debugger", &["a", "b"]),
+            ranked("desktop-repairer", None, "repairer", &["a", "b", "c"]),
+            ranked("desktop-devops", None, "devops", &["a", "b"]),
+            ranked("desktop-architect", None, "architect", &["q"]),
+            ranked("desktop-planner", None, "planner", &["p", "q"]),
+            ranked("desktop-reviewer", None, "reviewer", &["r"]),
+            ranked("desktop-security", None, "security", &["s"]),
+            ranked("desktop-researcher", None, "researcher", &["t"]),
+            ranked("desktop-analyst", None, "analyst", &["t"]),
+            ranked("desktop-triager", None, "triager", &["t", "x"]),
+            ranked("desktop-lead@shop", Some("shop"), "lead", &["l"]),
+            ranked("desktop-orchestrator", None, "orchestrator", &["o"]),
+            ranked("desktop-tech-writer", None, "tech-writer", &["w"]),
+            ranked("desktop-ux-designer", None, "ux-designer", &["u"]),
+            ranked("desktop-tester", None, "tester", &["e"]),
+        ];
+        let before = config(chains.clone());
+        let mut cfg = before.clone();
+        let set = |keys: &[&str]| keys.iter().map(|k| (*k).to_owned()).collect();
+        cfg.role_offers = [
+            ("chat".to_owned(), set(&["o"])),
+            ("developer".to_owned(), set(&["a", "b"])),
+            ("lead".to_owned(), set(&["t"])),
+            ("writer".to_owned(), set(&["w"])),
+            ("reviewer".to_owned(), set(&["r"])),
+        ]
+        .into_iter()
+        .collect();
+        cfg.roles_setup_notice = vec!["lead".into(), "writer".into()];
+        cfg.roles_appended = vec![crate::chains::RolesAppended {
+            instance_id: "a".into(),
+            account: "A".into(),
+            work_roles: vec!["chat".into(), "developer".into()],
+            revision: 3,
+        }];
+        assert!(migrate_legacy_roles(&mut cfg));
+
+        // Every chain names a canonical role, under its canonical id.
+        for c in cfg.chains.values() {
+            let role = c.scope.role.as_deref().unwrap();
+            assert!(CanonicalRole::parse(role).is_some(), "{role} in {}", c.id);
+        }
+        assert_eq!(ranked_ids(&cfg, "desktop-developer"), ["a", "b", "c"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-devops"), ["a", "b"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-architect"), ["q", "p"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-pentester"), ["s"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-reviewer"), ["r"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-product_owner"), ["t", "x"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-researcher"), ["t"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-product_owner@shop"), ["l"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-researcher@shop"), ["l"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-tech_writer"), ["w"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-ux_designer"), ["u"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-orchestrator"), ["o"]);
+        // Entry rules name canonical roles (`lead` both of its roles).
+        let dev = &cfg.chains["desktop-developer"];
+        assert_eq!(dev.entries[0].deny_roles, ["developer"]);
+        assert_eq!(
+            dev.entries[1].allow_roles,
+            ["reviewer", "product_owner", "researcher"]
+        );
+
+        // Zero data loss: every account of every older ranking ranks its canonical role(s)
+        // for the same scope.
+        for old in &chains {
+            let role = old.scope.role.as_deref().unwrap();
+            for target in legacy_roles(role) {
+                let scope = scope_as(&old.scope, target.as_str());
+                let moved = cfg.chains.values().find(|c| c.scope == scope).unwrap();
+                for e in &old.entries {
+                    assert!(
+                        moved.entries.iter().any(|m| m.instance_id == e.instance_id),
+                        "{} lost an entry moving to {}",
+                        old.id,
+                        moved.id
+                    );
+                }
+            }
+        }
+
+        // Offers, notices and appends follow each former page id to its canonical roles.
+        let offered = |role: &str| cfg.role_offers.get(role).cloned().unwrap_or_default();
+        assert_eq!(offered("orchestrator"), set(&["o"]));
+        assert_eq!(offered("devops"), set(&["a", "b"]));
+        assert_eq!(offered("product_owner"), set(&["t"]));
+        assert_eq!(offered("researcher"), set(&["t"]));
+        assert_eq!(offered("tech_writer"), set(&["w"]));
+        assert_eq!(offered("pentester"), set(&["r"]));
+        assert!(!cfg.role_offers.contains_key("chat"));
+        assert_eq!(
+            cfg.roles_setup_notice,
+            ["product_owner", "researcher", "tech_writer"]
+        );
+        assert_eq!(
+            cfg.roles_appended[0].work_roles,
+            ["orchestrator", "developer", "devops"]
+        );
+
+        // `triager` is gone: no ranking, rule, offer or notice names it. Only the note of the
+        // older orders merged into the product owner's says where one came from.
+        let mut rest = cfg.clone();
+        let merged = std::mem::take(&mut rest.roles_merged);
+        let wire = serde_json::to_string(&rest).unwrap();
+        assert!(!wire.contains("triager"), "{wire}");
+        for m in &merged {
+            for order in &m.orders {
+                let mut order = order.clone();
+                order.from.clear();
+                assert!(!serde_json::to_string(&order).unwrap().contains("triager"));
+            }
+        }
+        assert!(merged
+            .iter()
+            .any(|m| m.scope.role.as_deref() == Some("product_owner")
+                && m.orders.iter().any(|o| o.from == "triager")));
+        let again = cfg.clone();
+        assert!(!migrate_legacy_roles(&mut cfg));
+        assert_eq!(cfg, again);
+    }
+
+    /// Older steps that become one canonical role merge without loosening anything: the
+    /// first step's order is kept, an entry both steps ranked keeps every role either denied
+    /// and only the roles both allowed, the ranking keeps every model either step denied and
+    /// only the models both allowed, and each older order is kept for the person to check.
+    #[test]
+    fn merged_older_orders_never_loosen_a_rule_and_are_kept_to_check() {
+        use crate::chains::{MergedOrder, RoleModels};
+        let mut implementer = ranked("desktop-implementer", None, "implementer", &["a", "b", "c"]);
+        implementer.entries[1].allow_roles = vec!["tester".into(), "reviewer".into()];
+        implementer.entries[2].allow_roles = vec!["tester".into()];
+        implementer.policy.role_models = Some(RoleModels {
+            allow: vec!["anthropic".into()],
+            deny: vec![],
+        });
+        let mut debugger = ranked("desktop-debugger", None, "debugger", &["b", "a"]);
+        debugger.entries[1].deny_roles = vec!["debugger".into()];
+        debugger.entries[0].allow_roles = vec!["tester".into()];
+        debugger.policy.role_models = Some(RoleModels {
+            allow: vec!["anthropic/claude-opus-5-5".into(), "openai".into()],
+            deny: vec!["anthropic/claude-haiku-5-5".into()],
+        });
+        let mut repairer = ranked("desktop-repairer", None, "repairer", &["c"]);
+        repairer.entries[0].allow_roles = vec!["reviewer".into()];
+        let saved = [implementer, debugger, repairer];
+        let mut cfg = config(saved.to_vec());
+        assert!(migrate_legacy_roles(&mut cfg));
+
+        // The order the grouped page showed first (the implementer's) is kept.
+        assert_eq!(ranked_ids(&cfg, "desktop-developer"), ["a", "b", "c"]);
+        let dev = &cfg.chains["desktop-developer"];
+        // `a`: the debugger's step denied it its own work, so the developer's is denied.
+        assert_eq!(dev.entries[0].deny_roles, ["developer"]);
+        assert!(dev.entries[0].allow_roles.is_empty());
+        // `b`: only the roles both steps allowed.
+        assert_eq!(dev.entries[1].allow_roles, ["tester"]);
+        // `c`: the two steps allowed no role in common, so it serves none.
+        let c = &dev.entries[2];
+        for role in ["tester", "reviewer", "developer"] {
+            let allowed = c.allow_roles.is_empty() || c.allow_roles.iter().any(|r| r == role);
+            let denied = c.deny_roles.iter().any(|r| r == role);
+            assert!(!allowed || denied, "c may serve {role}: {c:?}");
+        }
+        // Models: the narrower allow rule of each pair, and every denied model.
+        let models = dev.policy.role_models.clone().unwrap();
+        assert_eq!(models.allow, ["anthropic/claude-opus-5-5"]);
+        assert_eq!(models.deny, ["anthropic/claude-haiku-5-5"]);
+
+        // Every older order is kept, as saved, for the one ranking it became.
+        assert_eq!(cfg.roles_merged.len(), 1, "{:?}", cfg.roles_merged);
+        let merged = &cfg.roles_merged[0];
+        assert_eq!(merged.scope, scope_as(&saved[0].scope, "developer"));
+        let orders: Vec<(&str, Vec<&str>)> = merged
+            .orders
+            .iter()
+            .map(|MergedOrder { from, entries }| {
+                (
+                    from.as_str(),
+                    entries.iter().map(|e| e.instance_id.as_str()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            orders,
+            [
+                ("implementer", vec!["a", "b", "c"]),
+                ("debugger", vec!["b", "a"]),
+                ("repairer", vec!["c"]),
+            ]
+        );
+        assert_eq!(merged.orders[1].entries[1].deny_roles, ["developer"]);
+
+        // A role that only moved (one older order) is not reported as merged.
+        let mut single = config(vec![ranked("desktop-planner", None, "planner", &["p"])]);
+        migrate_legacy_roles(&mut single);
+        assert!(single.roles_merged.is_empty());
+        // Running it again changes nothing.
+        let again = cfg.clone();
+        assert!(!migrate_legacy_roles(&mut cfg));
+        assert_eq!(cfg, again);
+    }
+
+    /// Roles that shared one ranking on the grouped page take it when only one of them was
+    /// saved: DevOps the developer's, `pentester` the reviewer's, `product_owner` the
+    /// research one (the former `lead`).
+    #[test]
+    fn roles_that_shared_a_ranking_keep_sharing_it_after_the_move() {
+        let mut cfg = config(vec![
+            ranked("desktop-implementer", None, "implementer", &["dev"]),
+            ranked("desktop-reviewer", None, "reviewer", &["rev"]),
+            ranked(
+                "desktop-researcher@shop",
+                Some("shop"),
+                "researcher",
+                &["lead"],
+            ),
+        ]);
+        migrate_legacy_roles(&mut cfg);
+        assert_eq!(ranked_ids(&cfg, "desktop-devops"), ["dev"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-pentester"), ["rev"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-product_owner@shop"), ["lead"]);
+        assert!(!cfg.chains.contains_key("desktop-product_owner"));
+    }
+
+    /// v0.1.12 saved 11 steps: after the move, the one role it never covered that has a
+    /// closest role (UX design, the developer's) is set up once; roles nothing ranked stay
+    /// unranked.
     #[test]
     fn roles_added_since_v0_1_12_take_their_kind_of_works_order_once() {
         let v0_1_12 = [
@@ -923,21 +1476,18 @@ mod tests {
                 })
                 .collect(),
         );
-        let added = inherited_rankings(&cfg).added;
-        let mut ids: Vec<&str> = added.iter().map(|c| c.id.as_str()).collect();
-        ids.sort_unstable();
-        assert_eq!(
-            ids,
-            [
-                "desktop-devops",
-                "desktop-repairer",
-                "desktop-security",
-                "desktop-ux-designer"
-            ]
-        );
-        assert_eq!(account_for(&added, "desktop-security"), "spare");
-        assert_eq!(account_for(&added, "desktop-ux-designer"), "work");
-        let mut after = cfg.clone();
+        let (moved, added) = set_up(cfg);
+        let ids: Vec<&str> = added.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["desktop-ux_designer"]);
+        assert_eq!(account_for(&added, "desktop-ux_designer"), "work");
+        assert_eq!(ranked_ids(&moved, "desktop-pentester"), ["spare"]);
+        for unranked in ["sre", "dba", "scrum_master", "support"] {
+            assert!(
+                !moved.chains.contains_key(&chain_id(unranked)),
+                "{unranked}"
+            );
+        }
+        let mut after = moved.clone();
         for c in added {
             after.chains.insert(c.id.clone(), c);
         }
@@ -961,14 +1511,17 @@ mod tests {
         ]);
         let setup = inherited_rankings(&cfg);
         let added = &setup.added;
-        // Chat keeps its own ranking; every other step takes the global chain's account.
         assert!(added
             .iter()
             .all(|c| c.scope.role.as_deref() != Some("orchestrator")));
-        assert_eq!(account_for(added, "desktop-implementer"), "cli");
-        assert_eq!(account_for(added, "desktop-security"), "cli");
+        assert_eq!(account_for(added, "desktop-developer"), "cli");
+        assert_eq!(account_for(added, "desktop-pentester"), "cli");
         assert!(added.iter().all(|c| c.scope.project.is_none()), "{added:?}");
-        assert_eq!(added.len(), 14, "every step but Chat: {added:?}");
+        assert_eq!(
+            added.len(),
+            14,
+            "every role but the orchestrator: {added:?}"
+        );
         assert_eq!(setup.unused_project_orders, ["shop"]);
         // With nothing to inherit from, nothing is invented.
         assert_eq!(inherited_rankings(&config(vec![])), RolesSetup::default());
@@ -991,25 +1544,25 @@ mod tests {
         assert_eq!(setup.unused_project_orders, ["shop"]);
     }
 
-    /// A new step takes its own kind of work's order before a chain without a role: security
+    /// A role takes the ranking it used to share before a chain without a role: `pentester`
     /// takes the reviewer's, not the global default's.
     #[test]
-    fn a_new_step_takes_its_own_kinds_order_before_a_chain_without_a_role() {
+    fn a_new_role_takes_its_former_siblings_order_before_a_chain_without_a_role() {
         let cfg = config(vec![
             saved("default", None, None, "cli"),
             saved("desktop-reviewer", None, Some("reviewer"), "spare"),
         ]);
         let added = inherited_rankings(&cfg).added;
-        assert_eq!(account_for(&added, "desktop-security"), "spare");
-        // A kind of work with no saved step of its own still takes the chain without a role.
-        assert_eq!(account_for(&added, "desktop-implementer"), "cli");
-        assert_eq!(account_for(&added, "desktop-ux-designer"), "cli");
+        assert_eq!(account_for(&added, "desktop-pentester"), "spare");
+        // A role with no sibling saved still takes the chain without a role.
+        assert_eq!(account_for(&added, "desktop-developer"), "cli");
+        assert_eq!(account_for(&added, "desktop-ux_designer"), "cli");
     }
 
     /// Rules on a copied entry that named the source role name the new role, so the copy is
-    /// allowed (and refused) for the new step as it was for the old one; other rules stay.
+    /// allowed (and refused) for the new role as it was for the old one; other rules stay.
     #[test]
-    fn copied_entries_carry_their_rules_over_to_the_new_step() {
+    fn copied_entries_carry_their_rules_over_to_the_new_role() {
         let mut reviewer = saved("desktop-reviewer", None, Some("reviewer"), "spare");
         reviewer.entries[0].allow_roles = vec!["reviewer".into(), "reviewer-security".into()];
         reviewer.entries[0].deny_roles = vec!["coding".into()];
@@ -1020,103 +1573,100 @@ mod tests {
         reviewer.entries.push(barred);
         let mut cfg = config(vec![reviewer]);
         let added = inherited_rankings(&cfg).added;
-        let security = added.iter().find(|c| c.id == "desktop-security").unwrap();
-        assert_eq!(security.entries[0].allow_roles, ["security"]);
-        assert_eq!(security.entries[0].deny_roles, ["coding"]);
-        assert_eq!(security.entries[1].deny_roles, ["security"]);
-        // Entry rules compare the role name exactly (`chains::evaluate`), so these now apply
-        // to security, whose own ranking this is.
+        let pentester = added.iter().find(|c| c.id == "desktop-pentester").unwrap();
+        assert_eq!(pentester.entries[0].allow_roles, ["pentester"]);
+        assert_eq!(pentester.entries[0].deny_roles, ["coding"]);
+        assert_eq!(pentester.entries[1].deny_roles, ["pentester"]);
         for c in &added {
             cfg.chains.insert(c.id.clone(), c.clone());
         }
+        // `security` is an older name for `pentester`: it routes by the same ranking.
         let req = RoutingRequest {
             role: Some("security".into()),
             ..RoutingRequest::default()
         };
         assert_eq!(
             cfg.resolve_role_ranking(&req).map(|c| c.id.as_str()),
-            Some("desktop-security")
+            Some("desktop-pentester")
         );
-        // A chain without a role keeps its rules exactly: they applied to every step already.
+        // A chain without a role keeps its rules exactly: they applied to every role already.
         let mut roleless = saved("default", None, None, "cli");
-        roleless.entries[0].deny_roles = vec!["implementer".into()];
+        roleless.entries[0].deny_roles = vec!["developer".into()];
         let added = inherited_rankings(&config(vec![roleless])).added;
-        let developer = added
-            .iter()
-            .find(|c| c.id == "desktop-implementer")
-            .unwrap();
-        assert_eq!(developer.entries[0].deny_roles, ["implementer"]);
+        let developer = added.iter().find(|c| c.id == "desktop-developer").unwrap();
+        assert_eq!(developer.entries[0].deny_roles, ["developer"]);
     }
 
-    /// A step set up in this pass is never a source for its siblings. With only a chain
-    /// without a role, whose entries carry per-step rules (cheap never implements, strong only
-    /// implements), every developer step takes that chain's rules as they are: rewriting the
-    /// new implementer ranking's rules for debugger, repairer and devops would invert them.
+    /// A role set up in this pass is never a source for its siblings. With only a chain
+    /// without a role, whose entries carry per-role rules (cheap never develops, strong only
+    /// develops), DevOps takes that chain's rules as they are.
     #[test]
-    fn steps_set_up_in_one_pass_never_copy_each_other() {
+    fn roles_set_up_in_one_pass_never_copy_each_other() {
         let mut roleless = saved("default", None, None, "cheap");
-        roleless.entries[0].deny_roles = vec!["implementer".into()];
+        roleless.entries[0].deny_roles = vec!["developer".into()];
         let mut strong = roleless.entries[0].clone();
         strong.instance_id = "strong".into();
         strong.deny_roles = vec![];
-        strong.allow_roles = vec!["implementer".into()];
+        strong.allow_roles = vec!["developer".into()];
         roleless.entries.push(strong);
         let added = inherited_rankings(&config(vec![roleless])).added;
-        for step in ["implementer", "debugger", "repairer", "devops"] {
+        for role in ["developer", "devops"] {
             let chain = added
                 .iter()
-                .find(|c| c.id == chain_id(step))
-                .unwrap_or_else(|| panic!("{step} not set up: {added:?}"));
-            assert_eq!(chain.entries[0].deny_roles, ["implementer"], "{step}");
-            assert_eq!(chain.entries[1].allow_roles, ["implementer"], "{step}");
+                .find(|c| c.id == chain_id(role))
+                .unwrap_or_else(|| panic!("{role} not set up: {added:?}"));
+            assert_eq!(chain.entries[0].deny_roles, ["developer"], "{role}");
+            assert_eq!(chain.entries[1].allow_roles, ["developer"], "{role}");
         }
-        // A project's own developer order sets up its other developer steps for that project,
-        // even when the global pass just set those steps up from another source.
+        // A project's own developer order sets up its DevOps for that project, even when the
+        // global pass just set DevOps up from another source.
         let cfg = config(vec![
             saved("default", None, None, "cli"),
             saved(
-                "desktop-implementer@shop",
+                "desktop-developer@shop",
                 Some("shop"),
-                Some("implementer"),
+                Some("developer"),
                 "shop-acct",
             ),
         ]);
         let added = inherited_rankings(&cfg).added;
-        assert_eq!(account_for(&added, "desktop-repairer"), "cli");
-        assert_eq!(account_for(&added, "desktop-repairer@shop"), "shop-acct");
+        assert_eq!(account_for(&added, "desktop-devops"), "cli");
+        assert_eq!(account_for(&added, "desktop-devops@shop"), "shop-acct");
     }
 
-    /// A project's own steps are set up for that project from its own choices.
+    /// A project's own roles are set up for that project from its own choices.
     #[test]
-    fn a_projects_own_orders_set_up_its_new_steps() {
+    fn a_projects_own_orders_set_up_its_new_roles() {
         let cfg = config(vec![saved(
-            "desktop-implementer@shop",
+            "desktop-developer@shop",
             Some("shop"),
-            Some("implementer"),
+            Some("developer"),
             "shop-acct",
         )]);
         let added = inherited_rankings(&cfg).added;
-        assert_eq!(account_for(&added, "desktop-repairer@shop"), "shop-acct");
-        assert_eq!(account_for(&added, "desktop-ux-designer@shop"), "shop-acct");
+        assert_eq!(account_for(&added, "desktop-devops@shop"), "shop-acct");
+        assert_eq!(account_for(&added, "desktop-ux_designer@shop"), "shop-acct");
         assert!(added
             .iter()
             .all(|c| c.scope.project.as_deref() == Some("shop")));
     }
 
     #[test]
-    fn every_routing_role_belongs_to_exactly_one_work_role() {
-        let mut seen = std::collections::BTreeSet::new();
-        for role in WORK_ROLES {
-            for r in role.routing_roles {
-                assert!(seen.insert(*r), "{r} is listed twice");
-            }
+    fn every_role_name_routes_and_records_as_its_canonical_role() {
+        assert_eq!(canonical_role("reviewer-security"), "reviewer");
+        assert_eq!(canonical_role("coder"), "developer");
+        assert_eq!(canonical_role("Implementer"), "developer");
+        assert_eq!(canonical_role("orc"), "orchestrator");
+        assert_eq!(canonical_role("ux-designer"), "ux_designer");
+        assert_eq!(canonical_role("lead"), "product_owner");
+        assert_eq!(canonical_role("unknown"), "unknown");
+        assert_eq!(recorded_role(None), "orchestrator");
+        assert_eq!(recorded_role(Some(" ")), "orchestrator");
+        assert_eq!(recorded_role(Some("triager")), "product_owner");
+        assert_eq!(recorded_role(Some("decisions")), "decisions");
+        for role in TAMMA_AI_ROUTING_ROLES {
+            assert!(CanonicalRole::parse(role).is_some(), "{role}");
         }
-        assert_eq!(WORK_ROLES[0].id, "chat", "Chat is always first");
-        assert_eq!(work_role_of("reviewer-security").unwrap().id, "reviewer");
-        assert_eq!(work_role_of("coder").unwrap().id, "developer");
-        assert_eq!(work_role_of("orc").unwrap().id, "chat");
-        assert_eq!(work_role_of("ux_designer").unwrap().id, "ux_designer");
-        assert!(work_role_of("unknown").is_none());
     }
 
     #[test]

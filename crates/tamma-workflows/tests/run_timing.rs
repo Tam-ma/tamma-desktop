@@ -59,7 +59,7 @@ fn every_stage_starts_once_before_it_completes_and_a_repair_round_ends_with_its_
         .find(|s| s["stage_id"] == "research")
         .unwrap();
     assert_eq!(research["actor"], "agent");
-    assert_eq!(research["role"], "lead");
+    assert_eq!(research["role"], "researcher");
 
     // The repair round: requested, then ended by the turn it asked for.
     let requested = h.events_of("WORKFLOW.LIFECYCLE.REPAIR_REQUESTED");
