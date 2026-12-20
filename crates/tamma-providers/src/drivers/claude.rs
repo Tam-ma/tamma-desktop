@@ -1529,8 +1529,8 @@ fn drive_inner(
             interrupt_seq += 1;
             peer.send(&wire.interrupt_frame(interrupt_seq));
             interrupted = true;
-            // A cancel that comes after the result was read keeps this deadline: no second
-            // result is coming, so the peer has `cancel_grace` to close stdout.
+            // A cancel that comes after the result was read keeps this deadline: normally no
+            // further result is coming, so the peer has `cancel_grace` to close stdout.
             kill_at = Some(now + limits.cancel_grace);
         }
         if exec.working_time(now, started) >= limits.turn_timeout {

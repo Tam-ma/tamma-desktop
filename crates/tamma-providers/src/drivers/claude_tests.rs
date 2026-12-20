@@ -441,7 +441,59 @@ fn stream_json_cancel_kills_a_peer_that_answered_but_never_exits_after_exit_grac
         after_answer >= exit_grace,
         "killed {after_answer:?} after the answer"
     );
-    assert!(after_answer < WAIT, "by exit_grace, not the cancel grace");
+    // The cancel grace is `WAIT`: a kill it caused would come about `WAIT` after the answer.
+    assert!(
+        after_answer < WAIT / 2,
+        "killed by exit_grace, not by the cancel grace"
+    );
+}
+
+/// A cancel that arrives after the result was read (stdin already closed) keeps the
+/// `cancel_grace` deadline: a peer that then holds stdout open is killed by it.
+#[test]
+fn stream_json_cancel_after_the_result_kills_a_peer_that_holds_stdout_at_cancel_grace() {
+    let (peer, killed) = mock(|m| {
+        m.recv();
+        m.emit(ok_result("done"));
+        m.wait_eof();
+        // Never closes stdout while the driver waits.
+        std::thread::sleep(WAIT * 2);
+    });
+    let control = TurnControl::new();
+    let trigger = control.clone();
+    let cancelled_at = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let seen = cancelled_at.clone();
+    // The result's usage reaches the sink while the result is handled: the cancel comes after
+    // it was read, and the interrupt goes out with stdin already closed.
+    let exec = TurnExecutionContext::new(Arc::new(FnSink(move |e: TurnEvent| {
+        if matches!(e, TurnEvent::UsageUpdated(_)) {
+            *seen.lock().unwrap() = Some(Instant::now());
+            trigger.cancel();
+        }
+    })))
+    .with_control(control);
+    let limits = SessionLimits {
+        exit_grace: WAIT,
+        ..limits()
+    };
+    let wire = StreamJsonWire;
+    let e = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, limits).unwrap_err();
+    let returned = Instant::now();
+    assert_eq!(e.kind, ErrorKind::Cancelled);
+    assert!(
+        killed.load(Ordering::SeqCst),
+        "a peer that holds stdout is killed"
+    );
+    let cancelled = cancelled_at.lock().unwrap().expect("the result was read");
+    let after_cancel = returned - cancelled;
+    assert!(
+        after_cancel >= limits.cancel_grace,
+        "killed {after_cancel:?} after the cancel"
+    );
+    assert!(
+        after_cancel < WAIT / 2,
+        "killed by the cancel grace, not by exit_grace"
+    );
 }
 
 /// The real stdout reader stamps a line when it reads it, not when the driver takes it. The
