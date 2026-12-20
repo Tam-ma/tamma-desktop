@@ -42,7 +42,8 @@ pub const REPOS_EVENT: &str = "PROJECT.REPOS.DISCOVERED";
 /// Recorded by `repos.find`: counts and the bounds that applied.
 pub const FOUND_EVENT: &str = "PROJECT.REPOS.FOUND";
 /// Recorded when a start asks for a shipped flow whose definition did not load.
-pub const DISABLED_EVENT: &str = "WORKFLOW.SHARED_FLOW.DISABLED";
+/// About a definition, not a run or a project: a family the store keeps no read model of.
+pub const DISABLED_EVENT: &str = "SHARED_FLOW.DEFINITION.DISABLED";
 
 /// Where a run's input keeps the flow version it started with.
 pub const PINNED_VERSION: &str = "flow_version";
@@ -638,6 +639,8 @@ impl Workflows {
                 ])?;
             }
             let mut payload = facts.clone();
+            // `project_id` is the store's key for a PROJECT event.
+            payload["project_id"] = json!(wf.project_id);
             payload["projectId"] = json!(wf.project_id);
             payload["workflowId"] = json!(wf.workflow_id);
             payload["flowId"] = json!(s.flow_id);
@@ -718,6 +721,7 @@ impl Workflows {
             ev(
                 REPOS_EVENT,
                 json!({
+                    "project_id": wf.project_id,
                     "projectId": wf.project_id,
                     "workflowId": wf.workflow_id,
                     "stepId": stage_id,

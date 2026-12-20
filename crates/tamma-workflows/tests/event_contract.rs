@@ -763,7 +763,24 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
             [],
         )
         .unwrap();
-    h.open().recover().unwrap();
+    let wf = h.open();
+    wf.recover().unwrap();
+
+    // A shared local flow starts (WORKFLOW.SHARED_FLOW.START), and one whose definition did
+    // not load is off and says so once (SHARED_FLOW.DEFINITION.DISABLED).
+    let _ = wf.shared_flow_run(
+        json!({"flow_id": tamma_workflows::shared_flows::REPOS_DISCOVER, "project_id": "proj", "trigger": "project-added", "wait": true}),
+        "local:test",
+    );
+    let broken = tamma_workflows::shared_flows::load(&[("broken.flow", "{")]);
+    let off = wf
+        .shared_flow_run_in(
+            &broken,
+            json!({"flow_id": "broken.flow", "project_id": "proj", "trigger": "project-added"}),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(off.stable_code(), Some("WORKFLOW.SHARED_FLOW.DISABLED"));
 }
 
 #[test]
@@ -1125,6 +1142,11 @@ fn every_emitted_event_appends_to_a_real_store() {
                         // by the status_fix_stale unit tests
                         // (an_edit_under_the_dial_runs_at_once_without_asking).
                         "STATUS.STALE.UPDATED",
+                        // Closed codes of a refused shared-flow start (a start not made by
+                        // workflow.shared.run, and a flow that is off), carried in the error;
+                        // produced in exercise() and by tests/shared_flows.rs.
+                        "WORKFLOW.SHARED_FLOW.START",
+                        "WORKFLOW.SHARED_FLOW.DISABLED",
                     ]
                     .contains(&ty.as_str())
                 {
