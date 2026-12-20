@@ -1,0 +1,47 @@
+---
+schema: 1
+kind: pr
+pr: 920
+title: Decide passing red-test edits instead of debugging them; let a debug hand-off go back to coding
+date: 2026-12-20
+session: 46435465-70e8-4a73-9ed7-e5fa7b9b74d8
+agent: claude-code
+---
+
+## What happened
+In a v0.1.66 benchmark run, three green attempts each passed 32 of 32 tests and were refused as
+`red_tests_edited`, because each edited the frozen red tests without a reason. At the green
+budget the policy handed the work to debugging, which had no way back to coding, and the run
+lost 45 minutes. Now the last attempt decides. Passing tests with an unreasoned edit open a
+`red_tests_edited` decision: restore the tests and retry with a direction, approve the edit
+with its reason, or stop. The Orchestrator decides within its authority, following the
+`REVIEW_STUCK` pattern; otherwise the person does. A debug run started by a hand-off can send
+the work back to coding with a direction.
+
+The automated security review found that approval failed open: a run-wide "refused" flag went
+stale, and verify edits were never checked by the guard. Approval is now offered only for the
+exact hash the guard checked and passed, on every wait, so a verify edit may only be restored.
+
+## What we learned
+A policy budget shared by several kinds of failure must not send them all to the same next
+step: here passing tests reached the debug hand-off only because both kinds spent the green
+budget. Basing approval on an exact hash fails closed by construction. A stale value can only
+name a hash the guard really passed, so early-return paths needed no extra clearing (and any
+clearing code would have been untestable).
+
+A mutation script that adds up `test result:` lines overcounts: the fake test runner's output
+is printed inside assertion messages. Count only `test <name> ... FAILED` lines.
+
+## Keep doing
+Keep the shell contract test, which checks that every choice constant's value equals its name
+and appears in the shell's `DEVRUNS_CHOICES`; it caught the missing choices here. Run each
+mutation against the test that should catch it, and close every gap with a test (M17, M21
+here) rather than calling it out of scope.
+
+## Stop doing
+Using silent red-test edits in tests to reach a debug hand-off. That encoded the very
+behaviour this PR removes (roombook tests now use `edits_then_fails`).
+
+## Open
+The `src-tauri` `daemon_link` and `provider_probe` tests fail under machine load on main as
+well (7 and 9 failures per run at a load average of about 40). They need their own timing fix.
