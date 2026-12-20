@@ -60,6 +60,9 @@ pub const RESPOND_CHOICES: &[&str] = &[
     coding::CHOICE_KNOWN_ISSUE_FIX_NEXT,
     coding::CHOICE_TECH_DEBT,
     coding::CHOICE_TECH_DEBT_FIX_NEXT,
+    coding::CHOICE_RESTORE_RED_TESTS,
+    coding::CHOICE_APPROVE_RED_EDIT,
+    debug::CHOICE_BACK_TO_CODING,
     file_issue::CHOICE_APPROVE,
     file_issue::CHOICE_SKIP,
 ];
