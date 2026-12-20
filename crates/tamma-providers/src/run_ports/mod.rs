@@ -1095,6 +1095,16 @@ mod tests {
         let zombie = "4243 (Z (Z) Z) Z 1010 4243 1010 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 987655";
         assert_eq!(linux_procfs::parse_proc_stat_zombie(zombie), Some(true));
         assert_eq!(linux_procfs::parse_proc_stat_zombie("no paren"), None);
+        // The process group (field 5) and whether the process is a zombie.
+        assert_eq!(
+            linux_procfs::parse_proc_stat_group(stat),
+            Some((4242, false))
+        );
+        assert_eq!(
+            linux_procfs::parse_proc_stat_group(zombie),
+            Some((4243, true))
+        );
+        assert_eq!(linux_procfs::parse_proc_stat_group("no paren"), None);
 
         let status = "Name:\tnode\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n";
         assert_eq!(linux_procfs::parse_proc_status_uid(status), Some(1000));

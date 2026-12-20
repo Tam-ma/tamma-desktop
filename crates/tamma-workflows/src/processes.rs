@@ -1502,6 +1502,12 @@ mod tests {
         /// The process ends just before any signal reaches it: the signal fails with `ESRCH`.
         ends_before_signal: bool,
         boot: Option<String>,
+        /// Whether the process's group has a process that runs (`None`: the OS cannot say).
+        group_live: Mutex<Option<bool>>,
+        /// What the group is after a `TERM` to it (`None`: unchanged).
+        group_after_term: Option<Option<bool>>,
+        /// What the group is after a `KILL` to it (`None`: unchanged).
+        group_after_kill: Option<Option<bool>>,
         /// Every signal and wait, in the order they happened.
         log: Mutex<Vec<Op>>,
     }
@@ -1522,11 +1528,32 @@ mod tests {
                 refuse_signals: false,
                 ends_before_signal: false,
                 boot: Some("boot-1".into()),
+                group_live: Mutex::new(Some(false)),
+                group_after_term: None,
+                group_after_kill: Some(Some(false)),
                 log: Mutex::new(Vec::new()),
             }
         }
         fn log(&self) -> Vec<Op> {
             self.log.lock().unwrap().clone()
+        }
+        /// What a signal to the group does to it.
+        fn group_gets(&self, signal: Signal) {
+            let next = match signal {
+                Signal::Term => self.group_after_term,
+                Signal::Kill => self.group_after_kill,
+            };
+            if let Some(next) = next {
+                *self.group_live.lock().unwrap() = next;
+            }
+        }
+        /// A process leading a group Tamma made, with a member that goes on after a `TERM`.
+        fn leader_with_a_member_that_traps_term(start: u64) -> Self {
+            let mut os = Self::alive(start);
+            os.group = Some(4242);
+            os.after_term = Some(Seen::Gone);
+            *os.group_live.lock().unwrap() = Some(true);
+            os
         }
         fn sent(&self) -> Vec<(Target, Signal)> {
             self.log()
@@ -1576,11 +1603,32 @@ mod tests {
             if let Some(next) = next {
                 *self.now.lock().unwrap() = next;
             }
+            if target.group {
+                self.group_gets(signal);
+            }
             Ok(())
         }
         fn wait_gone(&self, pid: u32, start: u64, within: Duration) -> bool {
             self.log.lock().unwrap().push(Op::Waited(within));
             self.seen(pid).gone_for(start)
+        }
+        fn group_alive(&self, _group: u32) -> Option<bool> {
+            *self.group_live.lock().unwrap()
+        }
+        fn signal_group(&self, group: u32, signal: Signal) -> std::io::Result<()> {
+            if self.group_alive(group) != Some(true) {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            let target = Target {
+                pid: group,
+                group: true,
+            };
+            self.log.lock().unwrap().push(Op::Sent(target, signal));
+            self.group_gets(signal);
+            Ok(())
+        }
+        fn wait_group_gone(&self, group: u32, _within: Duration) -> bool {
+            self.group_alive(group) == Some(false)
         }
         fn boot_id(&self) -> Option<String> {
             self.boot.clone()
@@ -1619,6 +1667,7 @@ mod tests {
                 &[(row, target)],
                 ask,
                 &mut StopBudget::new(CEILINGS.total_stop_ms),
+                &|_| true,
                 &mut |_| true,
             )[0],
         }
@@ -1797,6 +1846,7 @@ mod tests {
                 ..ASK
             },
             &mut StopBudget::new(CEILINGS.total_stop_ms),
+            &|_| true,
             &mut |_| true,
         );
         assert_eq!(out, [Stopped::StillRunning, Stopped::StillRunning]);
@@ -1841,6 +1891,7 @@ mod tests {
                 ..ASK
             },
             &mut budget,
+            &|_| true,
             &mut |_| true,
         );
         assert_eq!(out, [Stopped::Killed]);
@@ -1874,6 +1925,7 @@ mod tests {
                 ..ASK
             },
             &mut StopBudget::new(1_000),
+            &|_| true,
             &mut |_| panic!("no kill is intended"),
         );
         assert_eq!(out, [Stopped::StillRunning]);
@@ -1890,6 +1942,7 @@ mod tests {
                 ..ASK
             },
             &mut budget,
+            &|_| true,
             &mut |_| panic!("no kill is intended"),
         );
         assert_eq!(out, [Stopped::StillRunning]);
@@ -1906,6 +1959,7 @@ mod tests {
             &[(&row(4242, 111, false), one(4242))],
             &ASK,
             &mut budget,
+            &|_| true,
             &mut |_| panic!("no kill is intended"),
         );
         assert_eq!(out, [Stopped::Stopped]);
@@ -1921,6 +1975,7 @@ mod tests {
             &[(&row(4242, 111, false), one(4242))],
             &ASK,
             &mut StopBudget::new(CEILINGS.total_stop_ms),
+            &|_| true,
             &mut |rows| {
                 intended.extend(rows.iter().map(|r| r.id));
                 false
@@ -1986,6 +2041,97 @@ mod tests {
         assert_eq!(list.max_processes, CEILINGS.max_processes);
     }
 
+    fn group(pid: u32) -> Target {
+        Target { pid, group: true }
+    }
+
+    /// #965 review: the leader ends on the `TERM`, a member traps it. The group is not stopped
+    /// while the member runs: it is killed through the group's id, and only then counted.
+    #[test]
+    fn a_group_whose_leader_ends_is_not_stopped_while_a_member_runs() {
+        let os = Fake::leader_with_a_member_that_traps_term(111);
+        assert_eq!(stop_one(&os, &row(4242, 111, true), &ASK), Stopped::Killed);
+        assert_eq!(
+            os.sent(),
+            [(group(4242), Signal::Term), (group(4242), Signal::Kill)]
+        );
+        assert_eq!(*os.group_live.lock().unwrap(), Some(false));
+    }
+
+    #[test]
+    fn without_kill_a_group_with_a_member_left_is_still_running_and_its_record_open() {
+        let os = Fake::leader_with_a_member_that_traps_term(111);
+        let ask = StopParams {
+            kill_after_grace: false,
+            ..ASK
+        };
+        let how = stop_one(&os, &row(4242, 111, true), &ask);
+        assert_eq!(how, Stopped::StillRunning);
+        assert_eq!(how.end(), None);
+        assert_eq!(os.sent(), [(group(4242), Signal::Term)]);
+    }
+
+    #[test]
+    fn a_group_the_os_cannot_list_is_never_counted_stopped() {
+        let mut os = Fake::leader_with_a_member_that_traps_term(111);
+        os.group_after_term = Some(None);
+        os.group_after_kill = Some(None);
+        assert_eq!(
+            stop_one(&os, &row(4242, 111, true), &ASK),
+            Stopped::StillRunning
+        );
+        // The leader ended before the flow came: the group cannot be listed, nothing is sent.
+        let os = Fake::leader_with_a_member_that_traps_term(111);
+        *os.now.lock().unwrap() = Seen::Gone;
+        *os.group_live.lock().unwrap() = None;
+        assert_eq!(
+            stop_one(&os, &row(4242, 111, true), &ASK),
+            Stopped::StillRunning
+        );
+        assert!(os.sent().is_empty());
+    }
+
+    /// The leader ended before the flow came, its group did not: stopped through the group's id.
+    /// A record that was not a group of Tamma's is gone with its process.
+    #[test]
+    fn a_group_that_outlived_its_leader_is_stopped_through_its_id() {
+        let mut os = Fake::leader_with_a_member_that_traps_term(111);
+        *os.now.lock().unwrap() = Seen::Gone;
+        os.group_after_term = Some(Some(false));
+        assert_eq!(stop_one(&os, &row(4242, 111, true), &ASK), Stopped::Stopped);
+        assert_eq!(os.sent(), [(group(4242), Signal::Term)]);
+        let os = Fake::leader_with_a_member_that_traps_term(111);
+        *os.now.lock().unwrap() = Seen::Gone;
+        assert_eq!(
+            stop_one(&os, &row(4242, 111, false), &ASK),
+            Stopped::AlreadyGone
+        );
+        assert!(os.sent().is_empty());
+    }
+
+    /// #965 review: a run that came back while the flow waited is not killed.
+    #[test]
+    fn a_target_whose_run_came_back_during_the_wait_is_not_killed() {
+        let os = Fake::alive(111);
+        let r = row(4242, 111, false);
+        let mut intents = 0;
+        let out = stop_batch(
+            &os,
+            &[(&r, one(4242))],
+            &ASK,
+            &mut StopBudget::new(CEILINGS.total_stop_ms),
+            &|_| false,
+            &mut |_| {
+                intents += 1;
+                true
+            },
+        );
+        assert_eq!(out, [Stopped::KeptLive]);
+        assert_eq!(os.sent(), [(one(4242), Signal::Term)]);
+        assert_eq!(intents, 0, "no kill intent either");
+        assert_eq!(Stopped::KeptLive.end(), None);
+    }
+
     #[test]
     fn unknown_is_never_gone() {
         assert!(Seen::Gone.gone_for(1));
@@ -2001,5 +2147,6 @@ mod tests {
         }
         let closing: Vec<_> = Stopped::ALL.into_iter().filter_map(Stopped::end).collect();
         assert_eq!(closing, ["stopped", "killed", "gone", "reused", "refused"]);
+        assert_eq!(Stopped::KeptLive.as_str(), "kept_live");
     }
 }

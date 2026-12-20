@@ -57,6 +57,27 @@ impl tamma_workflows::processes::ProcessControl for Processes {
     fn boot_id(&self) -> Option<String> {
         (!self.no_boot.load(std::sync::atomic::Ordering::SeqCst)).then(|| "boot-1".into())
     }
+    /// Every scripted process leads a group of its own, with no other member.
+    fn group_alive(&self, group: u32) -> Option<bool> {
+        Some(matches!(
+            self.seen(group),
+            tamma_workflows::processes::Seen::Alive(_)
+        ))
+    }
+    fn signal_group(
+        &self,
+        group: u32,
+        _signal: tamma_workflows::processes::Signal,
+    ) -> std::io::Result<()> {
+        self.seen
+            .lock()
+            .unwrap()
+            .insert(group, tamma_workflows::processes::Seen::Gone);
+        Ok(())
+    }
+    fn wait_group_gone(&self, group: u32, _within: std::time::Duration) -> bool {
+        self.group_alive(group) == Some(false)
+    }
 }
 
 /// Records what a run of project `proj` starts, as the engine's recorder does.
