@@ -106,8 +106,11 @@ count relaxed once stays open for every later step.
 
 FIFO across kinds is head-of-line blocking: order within a kind, let a kind with room pass.
 
-A source that closes the gate while it is read for the Nth heavy step tests each shutdown arm:
-the run is stopped inside the arm, with no hook in the code under test.
+A source that closes the gate while it is read for the Nth heavy step stops the run inside a
+shutdown arm, with no hook in the code under test. Counting stops proves nothing on its own: the
+gate counts every heavy step, so test runs alone can meet the count. Tell each stop by what it
+hit (the gate's `closed` event names the step) and by what the run had recorded by then, and
+check the run really reaches the arm: an accepted check skips its sweep.
 
 A check that the gate is closed must come after any wait as well as before it: a shutdown that
 lands during a slow read otherwise loses to the read's cut-short answer.
