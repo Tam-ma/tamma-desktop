@@ -134,6 +134,11 @@ impl CallOutcome {
 pub trait ExactCallExecutor: Send + Sync + 'static {
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome;
 
+    /// A whole step was refused as `unsupported` before any of its calls ran (it carries a
+    /// v3 limit or policy). The run ends here; an executor that holds an approval for the
+    /// change withdraws it, as it does for a call that does not succeed.
+    fn step_refused(&self) {}
+
     /// Whether this executor drives a whole child run of `workflow_id` itself
     /// (`desktop-coding` under an issue cycle: Desktop measures what the flow trusts).
     fn takes_child(&self, _workflow_id: &str) -> bool {
@@ -158,6 +163,18 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
             "child runs are driven here".into(),
         ))
     }
+}
+
+/// Why the run ends here once a step's receipt is sent (see `execute_step`).
+#[derive(Debug)]
+struct StepStops {
+    /// A turn's allowed tools or turn limit could not be enforced.
+    restrictions_unenforced: bool,
+    /// The step needs a project folder and has none.
+    no_workspace: bool,
+    /// The step was refused as `unsupported`: it carries a v3 step limit or policy (whatever
+    /// its calls), or it asks for a delivery action and was refused.
+    unsupported: bool,
 }
 
 /// How a child run an executor drove ended.
@@ -902,7 +919,7 @@ impl RemoteRunDriver {
                         },
                     )?;
                     // `directive` is moved in and dropped inside; only the receipt returns.
-                    let (receipt, unsupported, no_workspace, unsupported_delivery) = self
+                    let (receipt, stops) = self
                         .execute_step(run_id, depth, is_triage, directive)
                         .await?;
                     let resp = self
@@ -913,15 +930,16 @@ impl RemoteRunDriver {
                             receipt,
                         })
                         .await?;
-                    if unsupported {
+                    if stops.restrictions_unenforced {
                         return Err(BrainClientError::RestrictionsUnenforced);
                     }
-                    // Fail closed: whatever the Brain answers, no later step delivers a
-                    // change whose delivery this client refused.
-                    if unsupported_delivery {
+                    // Fail closed: whatever the Brain answers, the run does not go on past a
+                    // step this client refused as unsupported (the remote run is not
+                    // cancelled, as with `RestrictionsUnenforced`).
+                    if stops.unsupported {
                         return Err(BrainClientError::UnsupportedStep);
                     }
-                    if no_workspace {
+                    if stops.no_workspace {
                         return Err(BrainClientError::NoWorkspace);
                     }
                     run_token = resp.run_token;
@@ -1123,6 +1141,9 @@ impl RemoteRunDriver {
                     if code == BrainClientError::WaitExpired.stable_code() {
                         return Err(BrainClientError::WaitExpired);
                     }
+                    if code == BrainClientError::UnsupportedStep.stable_code() {
+                        return Err(BrainClientError::UnsupportedStep);
+                    }
                     return Err(BrainClientError::Protocol(format!(
                         "child run failed ({code})"
                     )));
@@ -1166,16 +1187,15 @@ impl RemoteRunDriver {
 
     /// Executes one directive's calls on a blocking thread. The directive is moved into that
     /// task and dropped there; the returned receipt carries digests only (and for
-    /// `desktop-triage`, only closed stage/label fields). Besides the receipt it says whether
-    /// a turn's restrictions could not be enforced, whether a project folder is missing, and
-    /// whether a step that asks for a delivery action was refused as `unsupported`.
+    /// `desktop-triage`, only closed stage/label fields), with the reasons, if any, the run
+    /// ends here once that receipt is sent.
     async fn execute_step(
         &self,
         run_id: &str,
         depth: u8,
         is_triage: bool,
         directive: StepDirective,
-    ) -> BrainResult<(StepReceipt, bool, bool, bool)> {
+    ) -> BrainResult<(StepReceipt, StepStops)> {
         let exec = self.exec.clone();
         let cancel = self.cancel.clone();
         let run_id = run_id.to_owned();
@@ -1207,6 +1227,7 @@ impl RemoteRunDriver {
             let mut outcomes = Vec::with_capacity(calls.len().max(1));
             if unhonoured_step {
                 // None of the step's calls run (see `step_has_unhonoured_v3_fields`).
+                exec.step_refused();
                 outcomes.push(CallOutcome::blocked("unsupported"));
             }
             let mut action: Option<(String, ActionOutcome)> = None;
@@ -1250,14 +1271,17 @@ impl RemoteRunDriver {
                     o.note.as_deref().and_then(crate::protocol::receipt_reason) == Some(code)
                 })
             };
-            let unsupported = has_outcome_note("provider_turn.restrictions_unenforced");
-            let no_workspace = has_outcome_note("provider_turn.no_workspace")
-                || has_outcome_note("verify_gate.no_workspace")
-                || has_outcome_note("git_action.no_workspace");
-            let unsupported_delivery = asks_delivery
-                && outcomes
-                    .iter()
-                    .any(|o| o.note.as_deref() == Some("unsupported"));
+            let stops = StepStops {
+                restrictions_unenforced: has_outcome_note("provider_turn.restrictions_unenforced"),
+                no_workspace: has_outcome_note("provider_turn.no_workspace")
+                    || has_outcome_note("verify_gate.no_workspace")
+                    || has_outcome_note("git_action.no_workspace"),
+                unsupported: unhonoured_step
+                    || (asks_delivery
+                        && outcomes
+                            .iter()
+                            .any(|o| o.note.as_deref() == Some("unsupported"))),
+            };
             let mut receipt = if is_triage || is_desktop_triage_stage(&stage_id) {
                 build_desktop_triage_receipt(&stage_id, outcomes)
             } else {
@@ -1271,21 +1295,15 @@ impl RemoteRunDriver {
             if is_sync && receipt.changed.is_none() {
                 receipt.changed = Some(false);
             }
-            (
-                receipt,
-                unsupported,
-                no_workspace,
-                unsupported_delivery,
-                cancel.is_cancelled(),
-            )
+            (receipt, stops, cancel.is_cancelled())
         });
-        let (receipt, unsupported, no_workspace, unsupported_delivery, cancelled) = task
+        let (receipt, stops, cancelled) = task
             .await
             .map_err(|_| BrainClientError::Local("step executor task failed".into()))?;
         if cancelled {
             return Err(BrainClientError::Cancelled);
         }
-        Ok((receipt, unsupported, no_workspace, unsupported_delivery))
+        Ok((receipt, stops))
     }
 
     async fn next(&self, req: NextStepRequest) -> BrainResult<NextStepResponse> {

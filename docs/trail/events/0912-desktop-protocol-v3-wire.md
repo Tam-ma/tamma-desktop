@@ -63,6 +63,15 @@ keeps both main's local-only `executed_role` and #912's flattened `v3` facts.
 - A test that never reaches the code it is named for proves nothing. The mock now sends a
   well-formed `decision` on a v2 start, so the tammad test actually reaches `check_v2_start`.
   The order "report the engine, then check the answer" also has its own test.
+- Find every path a step can take to run, not only the driver loop. Dev-run and coding-child
+  steps run in the devruns runtime, and it takes only the brief. So `brain_devruns::decision`
+  refuses v3 step fields and call fields on every step, and `run_coding_child` refuses the
+  child's first calls. A child's stop code must also survive `fan_out`'s re-map, or the parent
+  reports `BRAIN.PROTOCOL`.
+- When a refusal ends the run, the run ends on every step-level refusal, not only on delivery
+  stages. A stage named `push` with only a default turn showed why.
+- Clippy `err_expect`: write `.expect_err(..)`, never `.err().expect(..)`. CI caught it because
+  that round wasn't compiled locally.
 
 ## Keep doing
 Run coverage on the added lines and a mutation pass on the key behaviours before calling

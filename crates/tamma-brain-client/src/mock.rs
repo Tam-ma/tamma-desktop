@@ -173,7 +173,7 @@ struct State {
     /// Workflows configured to spawn a `desktop-coding` child after `plan` and run `review`
     /// (`Role::Reviewer`) after `fan-in`.
     coding_child_workflows: HashSet<String>,
-    /// A v3 step `timeout_ms` the issue cycle's `desktop-coding` child opens with (see
+    /// A v3 step `timeout_ms` every spawned child opens with (see
     /// [`MockBrain::set_child_step_timeout`]).
     child_step_timeout_ms: Option<u64>,
     /// v2 dev and requirements starts answer with a non-step `decision`, as a misbehaving
@@ -1722,25 +1722,27 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 } else {
                     "child-impl"
                 };
+                let mut child_directive = directive(
+                    &ctx.marker,
+                    1,
+                    child_stage,
+                    Role::Implementer,
+                    vec![ExactCall::ProviderTurn {
+                        role: Role::Implementer,
+                        tier: ModelTier::Fast,
+                        allowed_tools: vec![],
+                        max_turns: 2,
+                        timeout_ms: None,
+                    }],
+                );
+                child_directive.v3.timeout_ms = st.child_step_timeout_ms;
                 children.push(SubWorkflowSpawn {
                     child_run_id: child_id.clone(),
                     child_run_token: token,
                     workflow_id: "implement.child.v1".into(),
                     role: Role::Implementer,
                     depth: 1,
-                    directive: directive(
-                        &ctx.marker,
-                        1,
-                        child_stage,
-                        Role::Implementer,
-                        vec![ExactCall::ProviderTurn {
-                            role: Role::Implementer,
-                            tier: ModelTier::Fast,
-                            allowed_tools: vec![],
-                            max_turns: 2,
-                            timeout_ms: None,
-                        }],
-                    ),
+                    directive: child_directive,
                 });
                 if let Some(r) = st.runs.get_mut(&run_id) {
                     r.children.push(child_id);
@@ -2449,7 +2451,8 @@ impl MockBrain {
         }
     }
 
-    /// The issue cycle's `desktop-coding` child opens on a step with this v3 `timeout_ms`.
+    /// Every child a fan-out spawns (the issue cycle's `desktop-coding` child and the generic
+    /// `implement.child.v1` children) opens on a step with this v3 `timeout_ms`.
     pub fn set_child_step_timeout(&self, ms: u64) {
         if let Ok(mut st) = self.state.lock() {
             st.child_step_timeout_ms = Some(ms);
@@ -2538,6 +2541,8 @@ fn dev_wire(ctx: &Ctx, r: &mut DevRun, run_id: &str, d: Value) -> Value {
                 },
             };
             let mut dir = directive(&ctx.marker, seq, stage, role, vec![]);
+            // A policy may give a step a v3 step time limit.
+            dir.v3.timeout_ms = d["timeout_ms"].as_u64();
             dir.compiled_brief = format!(
                 "{}\n(brief {})",
                 d["brief"].as_str().unwrap_or_default(),

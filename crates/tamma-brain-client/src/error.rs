@@ -56,11 +56,11 @@ pub enum BrainClientError {
     RestrictionsUnenforced,
     #[error("Choose a project folder before running this Tamma AI step.")]
     NoWorkspace,
-    /// A step asked for something this client cannot honour yet, where carrying on without
-    /// it could change the outcome: a delivery step (push, pull request, merge) refused as
-    /// `unsupported`, or a coding child with v3 step limits. The run stops here, so no later
-    /// step delivers the change another way.
-    #[error("This Tamma AI run asked for a step this version of Tamma Desktop can't run yet, so it stopped there. Nothing was delivered.")]
+    /// A step asked for something this client cannot honour yet: a step with v3 limits or
+    /// policies (a child run's included), or a delivery step (push, pull request, merge)
+    /// refused as `unsupported`. The run stops here on this computer, so no later step runs
+    /// or delivers the change another way. The remote run is not cancelled.
+    #[error("This Tamma AI run asked for a step this version of Tamma Desktop can't run yet, so it stopped there.")]
     UnsupportedStep,
     /// A sub-workflow's question was not answered in time. The child has no final token to
     /// prove completion with, so it fails instead of reporting a halt.

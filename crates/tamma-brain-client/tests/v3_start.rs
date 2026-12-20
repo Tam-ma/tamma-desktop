@@ -429,7 +429,8 @@ async fn a_v3_start_never_goes_to_lite() {
 async fn a_step_with_a_v3_time_limit_is_refused_before_its_default_turn_runs() {
     let s = seat(true).await;
     let exec = Arc::new(Counting::default());
-    s.svc
+    let v = s
+        .svc
         .run_in_context(start(V3_STEP_LIMITS_WORKFLOW), context(), exec.clone())
         .await
         .unwrap();
@@ -452,6 +453,29 @@ async fn a_step_with_a_v3_time_limit_is_refused_before_its_default_turn_runs() {
     assert!(sent["receipt"]["notes"]
         .as_str()
         .is_some_and(|n| n.contains("unsupported")));
+    // A step refused whole ends the run here once its receipt is sent, whatever calls it has
+    // (here only a default turn), so nothing the Brain sends next runs.
+    let done = finished(&s.svc, v["run_id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(done["last_error_code"], "BRAIN.UNSUPPORTED_STEP", "{done}");
+    assert_eq!(s.mock.count("/v1/workflows/next-step"), 1);
+}
+
+/// A child the driver runs itself that stops as unsupported (its first step has a v3 time
+/// limit) fails its parent with the same code, not as a protocol error.
+#[tokio::test]
+async fn a_child_that_stops_as_unsupported_fails_its_parent_as_unsupported() {
+    let s = seat(false).await;
+    s.mock.set_child_step_timeout(60_000);
+    let exec = Arc::new(Counting::default());
+    let v = s
+        .svc
+        .run_in_context(start("feature.v1"), context(), exec.clone())
+        .await
+        .unwrap();
+    let done = finished(&s.svc, v["run_id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(done["last_error_code"], "BRAIN.UNSUPPORTED_STEP", "{done}");
 }
 
 /// Refuses a git action asked for a base ref as `unsupported` (as Desktop's executor does) and

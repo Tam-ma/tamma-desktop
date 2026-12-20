@@ -106,9 +106,26 @@ pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
 }
 
 /// The server's decision in the runtime's terms. A directive's brief goes to the runtime,
-/// which keeps it in memory only.
+/// which keeps it in memory only. A step this computer cannot run as asked halts the run
+/// here as `unsupported_step`, on every step of a debug or coding run (an issue cycle's
+/// coding child included): a step with a v3 limit or policy, or with an exact call that
+/// carries a v3 call field (see `brain_exec::carries_unhonoured_v3_fields`). The runtime only
+/// takes the brief, so the step would otherwise run without them.
 pub(crate) fn decision(d: Decision) -> DevDecision {
     match d {
+        Decision::Execute(step)
+            if tamma_brain_client::driver::step_has_unhonoured_v3_fields(&step.v3)
+                || step
+                    .exact_calls
+                    .iter()
+                    .any(crate::brain_exec::carries_unhonoured_v3_fields) =>
+        {
+            DevDecision::Halt {
+                code: "unsupported_step".into(),
+                message: "Tamma AI asked for a step this version of Tamma Desktop can't run yet."
+                    .into(),
+            }
+        }
         Decision::Execute(step) => DevDecision::Execute {
             stage_id: step.stage_id.clone(),
             step_seq: step.step_seq,
@@ -597,6 +614,51 @@ mod tests {
         assert_eq!(body["fix"]["byte_len"], 4);
     }
 
+    /// A step the runtime would run without a v3 limit, policy or call field halts as
+    /// `unsupported_step`: the runtime takes only the brief. A plain step still runs.
+    #[test]
+    fn a_step_with_v3_fields_the_runtime_would_drop_halts_as_unsupported() {
+        use tamma_brain_client::protocol::{ModelTier, Role, StepDirective};
+        let step = |calls: Vec<ExactCall>| StepDirective {
+            step_id: "implement-1".into(),
+            step_seq: 1,
+            stage_id: "implement".into(),
+            pack_version: "p@1".into(),
+            workflow_version: "1".into(),
+            role: Role::Implementer,
+            recommended_tier: ModelTier::Balanced,
+            compiled_brief: "Implement.".into(),
+            acceptance_checks: vec![],
+            exact_calls: calls,
+            max_retries: 0,
+            directive_hash: "0".repeat(64),
+            expires_at_ms: 0,
+            watermark_id: String::new(),
+            v3: Default::default(),
+        };
+        let push = |base_ref: Option<&str>| ExactCall::GitAction {
+            action_key: "push".into(),
+            allow_detached: None,
+            base_ref: base_ref.map(str::to_owned),
+        };
+        let mut limited = step(vec![]);
+        limited.v3.timeout_ms = Some(60_000);
+        assert_eq!(
+            named(&decision(Decision::Execute(limited))),
+            "halt:unsupported_step"
+        );
+        assert_eq!(
+            named(&decision(Decision::Execute(step(vec![push(Some(
+                "origin/release"
+            ))])))),
+            "halt:unsupported_step"
+        );
+        assert!(matches!(
+            decision(Decision::Execute(step(vec![push(None)]))),
+            DevDecision::Execute { .. }
+        ));
+    }
+
     #[test]
     fn a_cancel_of_a_finished_run_or_from_a_gateway_without_child_cancel_counts_as_done() {
         for code in [ErrorCode::InstanceFinished, ErrorCode::NotARoot] {
@@ -908,6 +970,87 @@ mod tests {
         }
     }
 
+    /// A coding cell whose second step carries a v3 step time limit.
+    #[derive(Debug)]
+    struct SecondStepLimited;
+
+    impl tamma_brain_client::mock::DevPolicy for SecondStepLimited {
+        fn start(&self, _: &str, _: &[String], _: u64) -> (String, serde_json::Value) {
+            (
+                "design".into(),
+                json!({"kind": "execute", "stage_id": "design", "step_seq": 1, "brief": "Design."}),
+            )
+        }
+        fn next_step(
+            &self,
+            _: &str,
+            _: &str,
+            _: u32,
+            _: &str,
+            _: &serde_json::Value,
+            _: u64,
+        ) -> Option<(String, serde_json::Value)> {
+            Some((
+                "implement".into(),
+                json!({"kind": "execute", "stage_id": "implement", "step_seq": 2,
+                       "brief": "Implement.", "timeout_ms": 60_000}),
+            ))
+        }
+        fn respond(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: u64,
+        ) -> (String, serde_json::Value) {
+            unreachable!("the cell asks no question")
+        }
+        fn active(&self, _: &str, state: &str) -> serde_json::Value {
+            json!({"stage_id": state, "round": 0})
+        }
+    }
+
+    /// Every step of a coding run (a coding child's included) is checked, not only the first:
+    /// a second step with a v3 time limit halts the run here as `unsupported_step` instead of
+    /// running without its limit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_coding_runs_second_step_with_a_v3_time_limit_halts_as_unsupported() {
+        let (_dir, exec, service) = connected(End::Cancel).await;
+        exec.mock.set_dev_policy(Arc::new(SecondStepLimited));
+        let backend = BrainDev {
+            kind: Kind::Coding,
+            service,
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let ctx = RunContext {
+            device_id: String::new(),
+            thread_id: "thread-limited".into(),
+            project_id: Some("billing".into()),
+            request_id: None,
+            origin: "chat".into(),
+        };
+        let run = backend
+            .start("run-limited", &ctx, &StartSpec::default(), 0)
+            .unwrap();
+        assert!(
+            matches!(run.decision, DevDecision::Execute { .. }),
+            "{:?}",
+            run.decision
+        );
+        let next = backend
+            .next_step(
+                &run.token,
+                1,
+                "design",
+                &StepReceipt::with_status(Status::Succeeded),
+                0,
+            )
+            .unwrap();
+        assert_eq!(named(&next.decision), "halt:unsupported_step");
+    }
+
     /// A coding cell whose start opens on a question instead of a step.
     #[derive(Debug)]
     struct AskFirst;
@@ -983,7 +1126,22 @@ mod tests {
             Some("TAMMA_AI.PROTOCOL"),
             "{refused}"
         );
-        assert!(exec.mock.count("/v1/workflows/start") >= 1);
+        // The person sees a general message; the refusal under it is `check_v2_start`'s.
+        let under = backend
+            .service
+            .devrun_start(
+                backend.workflow_id(),
+                backend.wire_context(&ctx).unwrap(),
+                &[],
+                "run-ask-again",
+            )
+            .await
+            .err();
+        assert!(
+            matches!(&under, Some(BrainClientError::Protocol(m)) if m.contains("must open on a step")),
+            "{under:?}"
+        );
+        assert!(exec.mock.count("/v1/workflows/start") >= 2);
         assert_eq!(exec.mock.count("/v1/workflows/next-step"), 0);
     }
 

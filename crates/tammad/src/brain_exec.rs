@@ -1308,6 +1308,17 @@ impl DaemonExecutor {
     ) -> tamma_brain_client::BrainResult<tamma_brain_client::ChildRun> {
         use tamma_brain_client::protocol::ChildOutcome;
         use tamma_brain_client::BrainClientError;
+        // The child runtime takes only the first step's brief, so a call field it would drop
+        // refuses the child before it starts (the driver's `fan_out` refuses the step-level
+        // fields; `brain_devruns::decision` refuses both on every later step).
+        if child
+            .directive
+            .exact_calls
+            .iter()
+            .any(carries_unhonoured_v3_fields)
+        {
+            return Err(BrainClientError::UnsupportedStep);
+        }
         let (Some(w), Some(work)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
             return Err(BrainClientError::NoWorkspace);
         };
@@ -1404,6 +1415,15 @@ impl ExactCallExecutor for DaemonExecutor {
         }
         let delivery = self.delivery.lock().ok()?;
         delivery.done_checks.as_ref().map(|n| n.to_string())
+    }
+
+    /// A step refused whole (v3 limits) withdraws the change's approval, as a call refused
+    /// as `unsupported` does.
+    fn step_refused(&self) {
+        self.delivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .approved = false;
     }
 
     fn takes_child(&self, workflow_id: &str) -> bool {
@@ -1974,7 +1994,7 @@ fn run_check_confined(
 /// `retry_policy`, `approval_policy`, `output_schema`) are refused one level up, by the driver,
 /// before any call runs (`tamma_brain_client::driver::step_has_unhonoured_v3_fields`). Only a
 /// v3 run sends these fields, and v3 stays behind the off-by-default rollout gate.
-fn carries_unhonoured_v3_fields(call: &ExactCall) -> bool {
+pub(crate) fn carries_unhonoured_v3_fields(call: &ExactCall) -> bool {
     match call {
         ExactCall::ProviderTurn { timeout_ms, .. } => timeout_ms.is_some(),
         ExactCall::GitAction {
@@ -2125,6 +2145,9 @@ fn workflow_error_code(code: &str) -> tamma_workflows::WorkflowError {
             tamma_brain_client::BrainClientError::RestrictionsUnenforced.to_string()
         }
         "BRAIN.NO_WORKSPACE" => tamma_brain_client::BrainClientError::NoWorkspace.to_string(),
+        "BRAIN.UNSUPPORTED_STEP" => {
+            tamma_brain_client::BrainClientError::UnsupportedStep.to_string()
+        }
         _ => "Tamma AI".to_owned(),
     };
     workflow_error_with_message(code, &message)
@@ -4279,6 +4302,10 @@ mod tests {
                 },
             );
             assert_eq!(refused.note.as_deref(), Some("unsupported"), "{key}");
+            assert!(!exec.delivery.lock().unwrap().approved, "{key}");
+            // A whole step refused for its v3 limits withdraws the approval the same way.
+            exec.delivery.lock().unwrap().approved = true;
+            exec.step_refused();
             assert!(!exec.delivery.lock().unwrap().approved, "{key}");
             for follow_up in ["push", "open_pull_request", "merge"] {
                 let out = exec.execute(&ctx, &call(follow_up));
