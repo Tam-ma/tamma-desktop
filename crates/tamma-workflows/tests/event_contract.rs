@@ -59,6 +59,24 @@ impl tamma_workflows::processes::ProcessControl for Processes {
     }
 }
 
+/// A machine whose load cannot be read: a heavy step goes on, and says the value was unknown.
+#[derive(Debug)]
+struct NoLoad;
+
+impl tamma_workflows::machine::LoadSource for NoLoad {
+    fn read(
+        &self,
+        volumes: &[(tamma_workflows::machine::VolumeRole, std::path::PathBuf)],
+        _top: usize,
+    ) -> tamma_workflows::machine::LoadReading {
+        let roles: Vec<_> = volumes.iter().map(|(role, _)| *role).collect();
+        tamma_workflows::machine::LoadReading::unreadable(
+            tamma_workflows::machine::Unreadable::Failed,
+            &roles,
+        )
+    }
+}
+
 /// Records what a run of project `proj` starts, as the engine's recorder does.
 struct ForRun(tamma_workflows::Workflows);
 
@@ -903,6 +921,20 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     stop();
     h.clock.advance(86_400_000);
     stop();
+
+    // The machine's load (#959): a heavy step at the gate (MACHINE.LOAD.HELD, here going on
+    // with an unknown reading) and a check run (MACHINE.LOAD.CHECKED).
+    wf.set_load_gate(
+        Arc::new(NoLoad),
+        tamma_workflows::shared_flows::loaded().clone(),
+    );
+    wf.heavy_step(None, tamma_workflows::machine::HeavyKind::TestRun, || ())
+        .unwrap();
+    wf.shared_flow_run(
+        json!({"flow_id": tamma_workflows::machine::CHECK_FLOW, "project_id": "proj", "trigger": "status-request", "wait": true}),
+        "local:test",
+    )
+    .unwrap();
 }
 
 #[test]
@@ -1206,6 +1238,8 @@ fn every_emitted_event_appends_to_a_real_store() {
         assert_eq!(p["project_id"], "proj", "{ty}: {p}");
     }
     assert_eq!(first("PROJECT.REPOS.DISCOVERED")["outcome"], "changed");
+    assert_eq!(first("MACHINE.LOAD.HELD")["outcome"], "proceeded_unknown");
+    assert_eq!(first("MACHINE.LOAD.CHECKED")["trigger"], "status-request");
     for ty in [
         "PROJECT.PROCESS.RECORDED",
         "PROJECT.PROCESS.CLOSED",
@@ -1246,6 +1280,7 @@ fn every_emitted_event_appends_to_a_real_store() {
                     "STATUS.",
                     "PROJECT.",
                     "SHARED_FLOW.",
+                    "MACHINE.",
                 ]
                 .iter()
                 .any(|p| ty.starts_with(p))
@@ -1292,6 +1327,11 @@ fn every_emitted_event_appends_to_a_real_store() {
                         // produced in exercise() and by tests/shared_flows.rs.
                         "WORKFLOW.SHARED_FLOW.START",
                         "WORKFLOW.SHARED_FLOW.DISABLED",
+                        // Closed codes of a heavy step the load gate did not let run, carried
+                        // in the error; produced by tests/machine_load.rs.
+                        "MACHINE.LOAD.BUSY",
+                        "MACHINE.LOAD.CLOSED",
+                        "MACHINE.LOAD.CANCELLED",
                     ]
                     .contains(&ty.as_str())
                 {
