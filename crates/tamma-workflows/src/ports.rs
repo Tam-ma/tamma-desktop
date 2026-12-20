@@ -946,7 +946,7 @@ fn run_provider_turn(
         }
     };
     let v = turns
-        .run_owned_unless(hub, spec, sub_thread_id, None, cancelled)
+        .run_owned_unless(hub, spec, sub_thread_id, None, &|_| cancelled())
         .map_err(|e| PortError {
             reason: e
                 .data
@@ -1019,7 +1019,7 @@ impl Agent for HubAgent {
         };
         let v = self
             .turns
-            .run_owned_unless(&self.hub, spec, Some(&req.sub_thread_id), None, &|| false)
+            .run_owned_unless(&self.hub, spec, Some(&req.sub_thread_id), None, &|_| false)
             .map_err(|e| PortError {
                 reason: e
                     .data
@@ -3143,6 +3143,39 @@ pub struct ChatReply {
 }
 
 /// The orchestrator's model.
+/// One reply's Stop (#976 B): whether it was stopped, and the provider turn it runs now, so a
+/// Stop ends exactly that turn and no other on the same key.
+#[derive(Debug, Default)]
+pub struct ReplyStop {
+    stopped: std::sync::atomic::AtomicBool,
+    turn: std::sync::Mutex<Option<tamma_providers::driver::TurnControl>>,
+}
+
+impl ReplyStop {
+    /// Stops the reply. `true` for the call that did it, `false` when it was stopped already.
+    pub fn stop(&self) -> bool {
+        let first = !self
+            .stopped
+            .swap(true, std::sync::atomic::Ordering::SeqCst);
+        let turn = self.turn.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(turn) = turn.as_ref() {
+            turn.cancel();
+        }
+        first
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The reply runs `turn` now. `true` when it was stopped before: kept first and asked
+    /// after, so a Stop meanwhile either finds the turn or is seen here.
+    fn runs(&self, turn: &tamma_providers::driver::TurnControl) -> bool {
+        *self.turn.lock().unwrap_or_else(|p| p.into_inner()) = Some(turn.clone());
+        self.is_stopped()
+    }
+}
+
 pub trait ChatModel: Send + Sync + Debug {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError>;
 
@@ -3159,6 +3192,12 @@ pub trait ChatModel: Send + Sync + Debug {
         req: &ChatRequest,
         _cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<ChatReply, PortError> {
+        self.reply(req)
+    }
+
+    /// Runs a reply turn the person can stop. A model that cannot be interrupted still answers;
+    /// the caller asks `stop` again before it uses the answer.
+    fn reply_stoppable(&self, req: &ChatRequest, _stop: &ReplyStop) -> Result<ChatReply, PortError> {
         self.reply(req)
     }
 
@@ -3252,7 +3291,11 @@ impl ChatModel for HubChat {
     }
 
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
-        self.reply_with_cancel(req, None)
+        self.reply_unless(req, &|_| false)
+    }
+
+    fn reply_stoppable(&self, req: &ChatRequest, stop: &ReplyStop) -> Result<ChatReply, PortError> {
+        self.reply_unless(req, &|turn| stop.runs(turn))
     }
 
     fn reply_cancellable(
@@ -3260,7 +3303,7 @@ impl ChatModel for HubChat {
         req: &ChatRequest,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<ChatReply, PortError> {
-        self.reply_with_cancel(req, Some(cancel))
+        self.reply_unless(req, &|_| cancel.load(std::sync::atomic::Ordering::SeqCst))
     }
 }
 
@@ -3287,10 +3330,12 @@ impl Drop for LiveTurnGuard {
 }
 
 impl HubChat {
-    fn reply_with_cancel(
+    /// One reply turn, unless `cancelled` says so once it is registered
+    /// ([`tamma_providers::turns::ActiveTurnRegistry::run_owned_unless`]).
+    fn reply_unless(
         &self,
         req: &ChatRequest,
-        external_cancel: Option<&std::sync::atomic::AtomicBool>,
+        cancelled: &dyn Fn(&tamma_providers::driver::TurnControl) -> bool,
     ) -> Result<ChatReply, PortError> {
         let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
             "workflow_id": req.workflow_id.clone().unwrap_or_else(|| chat_route(&req.project_id)),
@@ -3340,9 +3385,10 @@ impl HubChat {
                     flag: Arc::clone(&live_flag),
                 }
             });
-        let is_cancelled = || {
-            live_flag.load(std::sync::atomic::Ordering::SeqCst)
-                || external_cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+        let is_cancelled = |turn: &tamma_providers::driver::TurnControl| {
+            // Always asked: it also learns which turn runs.
+            let cancelled = cancelled(turn);
+            cancelled || live_flag.load(std::sync::atomic::Ordering::SeqCst)
         };
         // A person's message never waits for, or is refused by, a turn already live on the
         // project's chat key (an earlier reply, a wake-up): it runs at once on a key of its own,
@@ -3359,7 +3405,8 @@ impl HubChat {
                 {
                     spec.workflow_id = busy_message_key(req);
                     spec.model = self.pin_for(req, &spec.workflow_id);
-                    self.turns.run_owned(&self.hub, spec, None, None)
+                    self.turns
+                        .run_owned_unless(&self.hub, spec, None, None, &is_cancelled)
                 }
                 other => other,
             }

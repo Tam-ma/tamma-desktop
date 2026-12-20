@@ -126,7 +126,7 @@ fn a_turn_whose_caller_was_cancelled_as_it_registered_stops_before_it_starts() {
     let registered = std::sync::atomic::AtomicBool::new(false);
     let started = std::time::Instant::now();
     let v = turns
-        .run_owned_unless(&hub, turn(), Some("wf-1:coding"), None, &|| {
+        .run_owned_unless(&hub, turn(), Some("wf-1:coding"), None, &|_| {
             let live = turns.list()["turns"]
                 .as_array()
                 .unwrap()

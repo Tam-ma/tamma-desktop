@@ -3100,7 +3100,7 @@ impl ActiveTurnRegistry {
         sub_thread_id: Option<&str>,
         thread_execution: Option<Arc<TurnExecutionContext>>,
     ) -> Result<Value, HubError> {
-        self.run_owned_unless(hub, spec, sub_thread_id, thread_execution, &|| false)
+        self.run_owned_unless(hub, spec, sub_thread_id, thread_execution, &|_| false)
     }
 
     /// [`Self::run_owned`], asking `cancelled` once the turn is registered: when it says the
@@ -3110,14 +3110,15 @@ impl ActiveTurnRegistry {
     /// A cancel that looked for the turn before it was registered found nothing to stop. Asking
     /// after registering closes that gap: the cancel either finds the registered turn, or it
     /// was recorded before this question and `cancelled` sees it. `cancelled` runs with no lock
-    /// of this registry held.
+    /// of this registry held. It is given the turn's own control, so a caller that keeps it can
+    /// stop exactly this turn later, and no other on the same key.
     pub fn run_owned_unless(
         &self,
         hub: &ProviderHub,
         spec: TurnSpec,
         sub_thread_id: Option<&str>,
         thread_execution: Option<Arc<TurnExecutionContext>>,
-        cancelled: &dyn Fn() -> bool,
+        cancelled: &dyn Fn(&TurnControl) -> bool,
     ) -> Result<Value, HubError> {
         let mut spec = with_spend_state(hub, spec);
         let ask_eligible = (sub_thread_id.is_some() || spec.stage_id.is_some())
@@ -3133,7 +3134,7 @@ impl ActiveTurnRegistry {
             None,
             ask_eligible,
         )?;
-        if cancelled() {
+        if cancelled(&turn.control) {
             turn.control.cancel();
         }
         // Stopped before it started (by `cancelled`, or a cancel that found it registered):
