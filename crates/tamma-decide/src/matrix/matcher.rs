@@ -18090,6 +18090,14 @@ fn evaluate_configured_remote_url_risk(
         .and_then(|s| s.walk_deadline)
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
+    if cfg.failed_closed || global_rules.failed_closed {
+        eprintln!(
+            "SCRATCH-R12 config read failed closed: remote = {remote_opt:?}, cfg = {}, global = {}, remotes = {:?}",
+            cfg.failed_closed,
+            global_rules.failed_closed,
+            cfg.remotes.keys().collect::<Vec<_>>()
+        );
+    }
     let mut worst = if cfg.failed_closed || global_rules.failed_closed {
         RemoteUrlRisk::InsideProjectOrLocal
     } else {
@@ -18135,6 +18143,13 @@ fn evaluate_configured_remote_url_risk(
     } else {
         for (idx, (urls, pushurls)) in cfg.remotes.values().enumerate() {
             if (idx & 255) == 0 && std::time::Instant::now() >= walk_deadline {
+                eprintln!(
+                    "SCRATCH-R12 remote walk deadline hit at idx {idx}: now - deadline = {:?}, remotes = {}, cfg.failed_closed = {}, global.failed_closed = {}",
+                    std::time::Instant::now().saturating_duration_since(walk_deadline),
+                    cfg.remotes.len(),
+                    cfg.failed_closed,
+                    global_rules.failed_closed
+                );
                 return worse_remote_url_risk(worst, RemoteUrlRisk::InsideProjectOrLocal);
             }
             for u in urls {

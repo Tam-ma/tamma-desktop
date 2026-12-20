@@ -1,0 +1,88 @@
+# Temporary: loops review_pr155_round12::l1_configured_remote_urls_and_l2_recurse_submodules
+# to find why `git fetch --all` sometimes scores 85 on Windows. Do not merge.
+name: scratch r12 l1 loop
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  loop:
+    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'scratch/r12-l1-loop'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      T: l1_configured_remote_urls_and_l2_recurse_submodules
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Environment
+        run: |
+          git --version
+          echo "--- global"; git config --global --show-origin --list || true
+          echo "--- system"; git config --system --show-origin --list || true
+          echo "HOME=$HOME"; echo "USERPROFILE=${USERPROFILE:-}"; echo "TEMP=${TEMP:-}"; echo "TMP=${TMP:-}"; echo "TMPDIR=${TMPDIR:-}"
+          nproc 2>/dev/null || echo "NUMBER_OF_PROCESSORS=${NUMBER_OF_PROCESSORS:-}"
+      - name: Build tamma-decide tests
+        run: |
+          cargo test --locked -p tamma-decide --no-run 2>&1 | tail -5
+          cargo nextest list --locked -p tamma-decide >/dev/null
+      - name: Exact test alone, 200 processes
+        if: success() || failure()
+        run: |
+          bin=$(cargo test --locked -p tamma-decide --test review_pr155_round12 --no-run --message-format=json 2>/dev/null \
+            | jq -r 'select(.reason=="compiler-artifact" and .target.name=="review_pr155_round12" and .executable!=null) | .executable')
+          echo "bin=$bin"
+          fail=0
+          for i in $(seq 1 200); do
+            if ! out=$("$bin" --exact "$T" --nocapture 2>&1); then
+              fail=$((fail+1)); echo "=== FAIL run $i"; echo "$out" | tail -40
+            elif echo "$out" | grep -q SCRATCH-R12; then
+              echo "=== run $i passed but hit:"; echo "$out" | grep SCRATCH-R12
+            fi
+          done
+          echo "ALONE: $fail/200 failed"
+          test $fail -eq 0
+      - name: Full tamma-decide binary under cargo test, 20 runs
+        if: success() || failure()
+        run: |
+          fail=0
+          for i in $(seq 1 20); do
+            if ! cargo test --locked -p tamma-decide --test review_pr155_round12 > out.txt 2>&1; then
+              fail=$((fail+1)); echo "=== FAIL run $i"; grep -B2 -A30 "SCRATCH-R12\|panicked\|failures:" out.txt | head -120
+            fi
+          done
+          echo "CARGO-TEST BINARY: $fail/20 failed"
+          test $fail -eq 0
+      - name: Whole tamma-decide package under nextest, 20 runs
+        if: success() || failure()
+        run: |
+          fail=0
+          for i in $(seq 1 20); do
+            if ! cargo nextest run --locked -p tamma-decide --no-fail-fast --failure-output final > out.txt 2>&1; then
+              fail=$((fail+1)); echo "=== FAIL run $i"; grep -A40 "SCRATCH-R12\|FAIL \[" out.txt | head -160
+            fi
+          done
+          echo "NEXTEST PACKAGE: $fail/20 failed"
+          test $fail -eq 0
+      - name: Whole tamma-decide package under cargo test, 20 runs
+        if: success() || failure()
+        run: |
+          fail=0
+          for i in $(seq 1 20); do
+            if ! cargo test --locked -p tamma-decide --no-fail-fast > out.txt 2>&1; then
+              fail=$((fail+1)); echo "=== FAIL run $i"; grep -B2 -A30 "SCRATCH-R12\|panicked" out.txt | head -160
+            fi
+          done
+          echo "CARGO-TEST PACKAGE: $fail/20 failed"
+          test $fail -eq 0
