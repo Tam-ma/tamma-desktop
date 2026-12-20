@@ -43,10 +43,20 @@ Review round 2 (a Sonnet review, no blockers) changed it:
 Round 3 fixed a Windows-only bug. In run 50589051771, Windows CI asked for approval at dial
 100 when nothing had changed. With `core.autocrlf=true` (the runners' default), the `head`
 worktree gets CRLF `bun.lock` / `yarn.lock`, while the working copy keeps the LF bytes the
-test wrote. The comparison fingerprint hashed raw bytes, so the two sides differed. It now
-hashes each regular file with `git hash-object --stdin-paths`, which applies the path's
-eol/clean filters, so it compares what git would store. The approval fingerprint is
-unchanged. Setting `core.autocrlf=true` in a test repo reproduces the bug on every OS.
+test wrote, and the comparison hashed raw bytes. The first fix hashed files with
+`git hash-object --stdin-paths`. A security review of that commit (89fd84fce, never merged)
+found three problems:
+- It ran the checkout's own filter drivers (`filter.<x>.clean` from `.git/config`) before
+  any approval.
+- It let `.gitattributes` decide whether two files compare equal.
+- It mis-paired `"`-prefixed paths, which `--stdin-paths` C-unquotes.
+
+Round 4 replaced it. The comparison fingerprint reads CRLF as LF in Rust (`crlf_to_lf`) and
+runs no git for hashing. The trade-off: a change of line endings alone no longer makes dial
+100 ask. The approval fingerprint still binds the exact bytes that run. The comparison's two
+remaining git calls (the unignored-file listing and the head `package.json` check) go
+through `repo_guard::for_checks`: `SAFE_OPTIONS` (no replace objects, no fsmonitor), filter
+drivers off, grafts refused.
 
 ## What we learned
 - Two parts of baf3abb72 had no effect on main, and mutation testing showed it:
@@ -79,8 +89,11 @@ unchanged. Setting `core.autocrlf=true` in a test repo reproduces the bug on eve
 - `git worktree add` shares the repository's config, so `core.autocrlf` set in a test repo
   applies to the preview worktree on macOS and Linux too. That makes it a cheap way to
   reproduce Windows checkout behaviour locally.
-- Comparing checkouts means comparing what git would store, never raw bytes. Line-ending
-  and clean filters make identical commits differ on disk.
+- Comparing checkouts by raw bytes breaks on line-ending conversion. Asking git to normalize
+  is worse: git's filters and attributes are settings the checkout controls, so they can
+  start programs and decide the result. Normalize CRLF in Rust instead.
+- `git status` (unlike `ls-files`) runs clean filters. Every git command run on an agent's
+  checkout before approval needs `repo_guard::for_checks`.
 
 ## Keep doing
 - Mutate each part of a carried-over change after merging it with main: code that main made
@@ -90,6 +103,11 @@ unchanged. Setting `core.autocrlf=true` in a test repo reproduces the bug on eve
   in the test repo) before changing code.
 
 ## Open
+- Main's preview worktree setup runs `git status` without `repo_guard`
+  (`tamma_git::deps::worktree_has_manifest_or_lockfile_diff`), so a checkout's own
+  `filter.<x>.clean` runs before the preview-command approval. The probe in #922 saw it run.
+  Main's manifest scan (`git ls-files` in `RepoManifestCache`) also runs without
+  `SAFE_OPTIONS`. Both need their own PR.
 - Fingerprint gaps that predate #922: a file over 4 MiB is hashed by its length only, and
   an unreadable file hashes the same on both sides. Both need their own PR.
 - `process_parsed_segment` still follows `.npmrc` references from nested PM config files
