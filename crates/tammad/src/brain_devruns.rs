@@ -977,8 +977,7 @@ mod tests {
         };
         let refused = backend
             .start("run-ask", &ctx, &StartSpec::default(), 0)
-            .err()
-            .expect("a v2 start must open on a step");
+            .expect_err("a v2 start must open on a step");
         assert_eq!(
             refused.stable_code(),
             Some("TAMMA_AI.PROTOCOL"),
