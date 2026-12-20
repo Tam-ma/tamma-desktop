@@ -243,6 +243,32 @@ fn each_question_is_its_own_run_and_gives_back_its_own_answer() {
     }
 }
 
+/// A question asked while another one's run is going never gets that run's answer, also when
+/// the flow was taken away meanwhile.
+#[test]
+fn a_question_is_never_answered_with_another_questions_run() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.set_shared_flows(sample());
+    let start = || {
+        wf.shared_flow_run(
+            json!({"flow_id": SAMPLE_ID, "project_id": "p", "trigger": "person-request",
+                   "input": {"question": "Is the login fix done?", "own_run": false},
+                   "wait": false}),
+            "local:test",
+        )
+        .unwrap()
+    };
+    let first = start();
+    assert_eq!(first["status"], "running", "{first}");
+    let second = start();
+    assert_ne!(second["workflow_id"], first["workflow_id"]);
+    wf.set_shared_flows(load(&[]));
+    let gone = start();
+    assert_eq!(gone["skipped"], true, "{gone}");
+    assert_eq!(gone["reason"], "flow_unavailable", "{gone}");
+}
+
 #[test]
 fn a_flow_that_reads_the_projects_folder_still_needs_one() {
     let h = Harness::new();

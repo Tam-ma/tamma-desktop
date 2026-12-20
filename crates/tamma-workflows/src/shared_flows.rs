@@ -16,9 +16,10 @@
 //! The first shared flow is `project.repos.discover`: find the project's repositories
 //! (`repos.find`), record them (`repos.record`), and report what changed (`repos.report`).
 //!
-//! Loading: each definition is checked when it loads (its id, a version of 1 or more, at
-//! least one trigger, known primitives, and parameters each primitive takes). One that fails
-//! is off by itself, with its reason; the other flows still run. The definition format is
+//! Loading: each definition is checked when it loads (its id, which is never a built-in
+//! workflow's, a strict `major.minor.patch` version, an engine this one meets, at least one
+//! trigger, known primitives, and parameters each primitive takes). One that fails is off by
+//! itself, with its reason; the other flows still run. The definition format is
 //! `flows/shared-flow.schema.json`.
 //!
 //! Privacy: repository paths, remote addresses and names (which come from folder names) stay
@@ -50,6 +51,10 @@ pub const DISABLED_EVENT: &str = "SHARED_FLOW.DEFINITION.DISABLED";
 
 /// Where a run's input keeps the flow version it started with.
 pub const PINNED_VERSION: &str = "flow_version";
+
+/// The input field that marks a run answering only its own start (`each_start_runs`): no other
+/// start joins it, also when its flow is off by then. `shared_flow_run_in` reads it in SQL.
+pub const OWN_RUN: &str = "own_run";
 
 /// The engine API version: it rises whenever the engine adds or changes an action, a node
 /// kind, an event shape or the definition schema. A definition names the lowest it needs
@@ -179,7 +184,7 @@ where
     T::deserialize(d).map(Some)
 }
 
-/// One shipped shared flow.
+/// One shared flow's definition (one version), as the host provides it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedFlow {
@@ -337,10 +342,33 @@ impl Loaded {
         self.broken.iter().find(|b| b.id == id)
     }
 
-    /// Whether `id` names a flow here, loaded or not: only `workflow.shared.run` starts one.
-    pub fn knows(&self, id: &str) -> bool {
-        self.flow(id).is_some() || self.broken(id).is_some()
+    /// The flow a start of `id` runs: none when a version of it did not load (the flow is off).
+    pub fn startable(&self, id: &str) -> Option<&SharedFlow> {
+        if self.broken(id).is_some() {
+            return None;
+        }
+        self.flow(id)
     }
+
+    /// Every flow that can start, once per id, at the version a start runs.
+    pub fn all_startable(&self) -> Vec<&SharedFlow> {
+        let ids: std::collections::BTreeSet<&str> =
+            self.flows.iter().map(|f| f.id.as_str()).collect();
+        ids.into_iter()
+            .filter_map(|id| self.startable(id))
+            .collect()
+    }
+
+    /// Whether `id` names a flow here, loaded or not: only `workflow.shared.run` starts one.
+    /// Never a built-in workflow's id, whatever a definition calls itself.
+    pub fn knows(&self, id: &str) -> bool {
+        !built_in(id) && (self.flow(id).is_some() || self.broken(id).is_some())
+    }
+}
+
+/// Whether the engine itself defines `id`: no provided definition can take it.
+fn built_in(id: &str) -> bool {
+    crate::engine::definition(id).is_some()
 }
 
 /// Loads the definitions in `dir`, one file per version: `<dir>/<id>/<major.minor.patch>.json`.
@@ -423,6 +451,9 @@ pub fn load_for_engine(files: &[(&str, &str)], engine: u32) -> Loaded {
 }
 
 fn check(id: &str, text: &str, this_engine: u32) -> std::result::Result<SharedFlow, String> {
+    if built_in(id) {
+        return Err(format!("{id} is the id of a workflow built into Tamma"));
+    }
     let raw: Value =
         serde_json::from_str(text).map_err(|e| format!("the definition does not parse: {e}"))?;
     // The version and the engine it needs come first: a definition for a newer engine may use
@@ -914,9 +945,9 @@ impl Workflows {
 
     /// `workflow.shared.run {flow_id, project_id, trigger, wait?}`: starts a shared flow for a
     /// project when the flow declares the trigger and its rule allows it. Never silent: a run
-    /// already going (it may wait on the person) is answered with its status, and a skipped
-    /// start says why. Two triggers at once start one run. An unknown or removed project
-    /// starts nothing.
+    /// already going (it may wait on the person) is answered with its status, also when its
+    /// flow is off or no longer provided, and a skipped start says why. Two triggers at once
+    /// start one run. An unknown or removed project starts nothing.
     pub fn shared_flow_run(&self, raw: Value, principal: &str) -> Result<Value> {
         let flows = self.shared_flows();
         self.shared_flow_run_in(&flows, raw, principal)
@@ -935,51 +966,30 @@ impl Workflows {
 
     /// [`Self::shared_flow_run`] over the definitions in `flows`.
     pub fn shared_flow_run_in(&self, flows: &Loaded, raw: Value, principal: &str) -> Result<Value> {
-        let flow_id = raw["flow_id"].as_str().unwrap_or_default();
-        if let Some(off) = flows.broken(flow_id) {
-            // Said once per flow and version while this process runs; every start is refused.
-            let first = crate::service::lock(&self.shared_flows_reported_off)
-                .insert((off.id.clone(), off.version.clone()));
-            if first {
-                self.tx(|tx| {
-                    ev(
-                        DISABLED_EVENT,
-                        json!({"flowId": off.id, "flowVersion": off.version, "reason": off.reason}),
-                    )
-                    .emit(tx)
-                })?;
-            }
-            return Err(WorkflowError::coded(
-                tamma_core::ErrorCode::InvalidParams,
-                "WORKFLOW.SHARED_FLOW.DISABLED",
-                format!("The shared flow {} is off: {}", off.id, off.reason),
-            ));
-        }
-        // No definition provided: nothing runs, and the answer says so (never an error, so a
-        // project opening or a person's "Scan again" shows it as a plain line).
-        let Some(flow) = flows.flow(flow_id) else {
-            return Ok(json!({
-                "flow_id": flow_id,
-                "skipped": true,
-                "reason": "flow_unavailable",
-                "workflow_id": null,
-            }));
+        let word = |field: &str| {
+            raw[field]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+                .ok_or_else(|| WorkflowError::invalid(format!("{field} is required")))
         };
-        let project_id = raw["project_id"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
-            .ok_or_else(|| WorkflowError::invalid("project_id is required"))?;
-        let trigger = raw["trigger"].as_str().unwrap_or_default();
-        let rule = flow
-            .triggers
-            .get(trigger)
-            .ok_or_else(|| WorkflowError::invalid("this flow does not start on that trigger"))?;
+        let (flow_id, project_id, trigger) =
+            (word("flow_id")?, word("project_id")?, word("trigger")?);
+        let startable = match flows.startable(flow_id) {
+            Some(flow) => {
+                let rule = flow.triggers.get(trigger).ok_or_else(|| {
+                    WorkflowError::invalid("this flow does not start on that trigger")
+                })?;
+                Some((flow, rule))
+            }
+            None => None,
+        };
         let latest = |active: bool| {
             self.read(|c| {
                 Ok(c.query_row(
                     &format!(
                         "SELECT workflow_id, status, updated_at, outputs FROM workflows
-                         WHERE definition_id = ?1 AND project_id = ?2 AND dry_run = 0 {}
+                         WHERE definition_id = ?1 AND project_id = ?2 AND dry_run = 0
+                           AND COALESCE(json_extract(params, '$.input.own_run'), 0) = 0 {}
                          ORDER BY created_at DESC, rowid DESC LIMIT 1",
                         if active {
                             "AND status IN ('running', 'waiting', 'escalated')"
@@ -987,7 +997,7 @@ impl Workflows {
                             ""
                         }
                     ),
-                    params![flow.id, project_id],
+                    params![flow_id, project_id],
                     |r| {
                         Ok((
                             r.get::<_, String>(0)?,
@@ -1003,27 +1013,25 @@ impl Workflows {
         let reply = |workflow_id: &str, skipped: Option<&str>| -> Result<Value> {
             let run = self.workflow_status(json!({"workflow_id": workflow_id}))?;
             Ok(json!({
-                "flow_id": flow.id,
+                "flow_id": flow_id,
                 "skipped": skipped.is_some(),
                 "reason": skipped,
                 "workflow_id": workflow_id,
                 "status": run["status"],
                 // The run's facts (counts and the bounds that applied; never a path).
                 "outputs": run["outputs"],
-                "deliverable": flow.deliverable.as_ref().map(|step| &run["outputs"][step]),
+                "deliverable": startable
+                    .and_then(|(flow, _)| flow.deliverable.as_ref())
+                    .map(|step| &run["outputs"][step]),
             }))
         };
-        // What the caller asks the flow (a question), only where each start is its own run. The
-        // trigger and the version are always the ones checked above.
-        let mut input = match &raw["input"] {
-            Value::Object(fields) if rule.each_start_runs => fields.clone(),
-            _ => serde_json::Map::new(),
-        };
-        input.insert("trigger".into(), json!(trigger));
-        input.insert(PINNED_VERSION.into(), json!(flow.version.to_string()));
         let workflow_id = {
             let _one_start = crate::service::lock(&self.shared_flow_starts);
-            let going = if rule.each_start_runs {
+            // A run already going comes first: it finishes on the version it started with, also
+            // when its flow is off now. A built-in workflow's runs are not this call's to show,
+            // nor is a run that answers its own start only (`latest` passes those over).
+            let each_start_runs = startable.is_some_and(|(_, rule)| rule.each_start_runs);
+            let going = if each_start_runs || built_in(flow_id) {
                 None
             } else {
                 latest(true)?
@@ -1031,6 +1039,9 @@ impl Workflows {
             if let Some((id, ..)) = going {
                 id
             } else {
+                let Some((flow, rule)) = startable else {
+                    return self.shared_flow_not_startable(flows, flow_id);
+                };
                 if let (Some(within), Some((id, status, at, outputs))) =
                     (rule.skip_if_completed_within_secs, latest(false)?)
                 {
@@ -1041,6 +1052,15 @@ impl Workflows {
                         return reply(&id, Some("recent"));
                     }
                 }
+                // What the caller asks the flow (a question), only where each start is its own
+                // run. The trigger and the version are always the ones checked above.
+                let mut input = match &raw["input"] {
+                    Value::Object(fields) if rule.each_start_runs => fields.clone(),
+                    _ => serde_json::Map::new(),
+                };
+                input.insert("trigger".into(), json!(trigger));
+                input.insert(PINNED_VERSION.into(), json!(flow.version.to_string()));
+                input.insert(OWN_RUN.into(), json!(rule.each_start_runs));
                 let folder = self.hygiene_folder(project_id)?;
                 if folder.is_none() && flow.needs_project_folder {
                     return Ok(json!({
@@ -1075,6 +1095,38 @@ impl Workflows {
             self.drive(&workflow_id)?;
         }
         reply(&workflow_id, None)
+    }
+
+    /// The answer to a start of a flow that cannot start: off, with its reason, or not
+    /// provided.
+    fn shared_flow_not_startable(&self, flows: &Loaded, flow_id: &str) -> Result<Value> {
+        let Some(off) = flows.broken(flow_id) else {
+            // No definition provided: nothing runs, and the answer says so (never an error, so
+            // a project opening or a person's "Scan again" shows it as a plain line).
+            return Ok(json!({
+                "flow_id": flow_id,
+                "skipped": true,
+                "reason": "flow_unavailable",
+                "workflow_id": null,
+            }));
+        };
+        // Said once per flow and version while this process runs; every start is refused.
+        let first = crate::service::lock(&self.shared_flows_reported_off)
+            .insert((off.id.clone(), off.version.clone()));
+        if first {
+            self.tx(|tx| {
+                ev(
+                    DISABLED_EVENT,
+                    json!({"flowId": off.id, "flowVersion": off.version, "reason": off.reason}),
+                )
+                .emit(tx)
+            })?;
+        }
+        Err(WorkflowError::coded(
+            tamma_core::ErrorCode::InvalidParams,
+            "WORKFLOW.SHARED_FLOW.DISABLED",
+            format!("The shared flow {} is off: {}", off.id, off.reason),
+        ))
     }
 }
 
@@ -1336,7 +1388,7 @@ mod tests {
                 "title": "Sample",
                 "description": "A sample flow for a test.",
                 "triggers": {"person-request": {}, "project-opened": rule},
-                "stages": [{"kind": "action", "stage_id": "report", "action": "repos.report"}],
+                "stages": [{"kind": "action", "stage_id": "report", "action": "repos.report", "params": {}}],
             })
             .to_string()
         };
