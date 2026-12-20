@@ -214,6 +214,11 @@ struct Picked {
 /// Found by its partial index: the `IS NOT NULL` term lets SQLite use it, and the unary `+`
 /// keeps the column's TEXT affinity off the comparison, without which SQLite reads the whole
 /// index instead of seeking into it.
+///
+/// `INDEXED BY` (here and in [`OPEN_CARD`]) is a pin, not what makes SQLite seek: with the `+`,
+/// it picks the index by itself. If a later SQLite or schema change stops it from using the
+/// index, the query fails instead of quietly reading every row. The plan test
+/// (`the_work_an_earlier_reply_made_is_found_by_index`) checks the seek itself.
 const OPEN_RUN: &str = "(SELECT w.workflow_id FROM workflows w
     INDEXED BY workflows_by_queued_message
     WHERE json_extract(w.params, '$.input.queued_message') = +chat_queue.queue_id
