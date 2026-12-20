@@ -27,6 +27,9 @@ After a failed check it tries again in a minute, then in twice the time, up to a
 versions new runs need are fetched right after the index, not when a run first needs one. These
 times count only while the computer is awake: after a sleep the rest of the wait still runs.
 
+At shutdown the checks stop, and a write that is running is waited for like the rest of the
+daemon's work, before another daemon may use the folder.
+
 One request takes 30 seconds at most, its body included. A failed check is logged with its kind
 (not found by DNS, refused, no TLS, timed out, or the HTTP status), never with an address.
 
@@ -88,6 +91,6 @@ finds a flow that can run; after that it is said again when it is true again:
 | Message | When |
 |---|---|
 | `flows.missing` | There is no index, or a flow is still to be downloaded |
-| `flows.unusable` | The flows are here and this version of Tamma can run none: it asks for an update |
+| `flows.unusable` | The flows are here and this version of Tamma can run none, because it is too old or their entries in the index are not usable |
 
 A store that lists no flows is neither.

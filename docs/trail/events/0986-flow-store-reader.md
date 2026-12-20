@@ -42,6 +42,9 @@ Deleting the line that starts the checks, or swapping two start-up steps, passed
 part was tested alone. The order is now in one function that a test runs with one blocking thread
 and a clock that notes what is set when the recovery reads the time.
 
+Dropping a task does not stop the blocking work it started. The checks' writes are tracked, and the
+drain waits for them before the state folder is released.
+
 ## Open
 - The privacy text and at least one published flow must be live before the first release with this.
 - Choosing and pinning a `requires.flows` range when a run starts: with the first action that takes

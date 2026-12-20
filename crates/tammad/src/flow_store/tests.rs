@@ -398,42 +398,30 @@ async fn a_network_failure_is_named_without_its_address() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_flow_that_is_off_is_logged_once() {
-    #[derive(Clone, Default)]
-    struct Buf(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Buf {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            lock(&self.0).extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     let dir = tempfile::tempdir().unwrap();
     let (server, p) = (Server::start(), Publisher::new());
-    let wf = workflows(dir.path());
-    let config = p.config(&server.address);
-    let flows = Flows::open(&config, dir.path().join("flows"), wf);
-    let flows = flows.await.unwrap();
-    let buf = Buf::default();
-    let writer = buf.clone();
-    let log = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _log = tracing::subscriber::set_default(log);
     let (index, _) = p.publish_for(1, &["1.0.0"], ">=2");
     server.put("index.json", 200, None, &index);
+    let wf = workflows(dir.path());
+    let config = p.config(&server.address);
+    let open = || Flows::open(&config, dir.path().join("flows"), wf.clone());
+    let flows = open().await.unwrap();
+    flows.check_index().await.unwrap();
+    let chosen = flows.with_store(|s| s.choose()).await;
+    // What is logged is what this gives; the log itself is not read, as tests in other threads
+    // can switch a log line off.
+    let count = |flows: &Flows| {
+        let (skipped, off) = flows.not_logged(&chosen);
+        (skipped.len(), off.len())
+    };
+    assert_eq!(count(&flows), (1, 1));
+    assert_eq!(count(&flows), (0, 0));
+    // A check logs them: after it there is nothing left to log.
+    let flows = open().await.unwrap();
     assert!(flows.check().await);
-    assert!(flows.check().await);
-    let log = String::from_utf8(lock(&buf.0).clone()).unwrap();
-    for line in ["a flow version was passed over", "a flow is off"] {
-        assert_eq!(log.matches(line).count(), 1, "{log}");
-    }
-    assert!(log.contains("this app can run none of its published versions"));
-    assert!(!log.contains("127.0.0.1"), "{log}");
+    assert_eq!(count(&flows), (0, 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -861,4 +849,44 @@ fn the_saved_flows_are_set_before_the_workflows_recover() {
     let counts = lock(&clock.counts).clone();
     assert!(!counts.is_empty(), "recovery reads the time");
     assert!(counts.iter().all(|n| *n == 1), "{counts:?}");
+}
+
+/// A check in the middle of its work on the saved files: the ETag file is a pipe, so reading it
+/// goes on until the test closes its end.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_stops_the_checks_and_waits_for_the_work_that_is_running() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (server, p) = (Server::start(), Publisher::new());
+    let config = p.config(&server.address);
+    let saved = dir.path().join("flows");
+    save(&saved, &p, &config);
+    let of_address = std::fs::read_dir(&saved).unwrap().next();
+    let pipe = of_address.unwrap().unwrap().path().join("index.etag.json");
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let shutdown = CancellationToken::new();
+    let hour = Some(Duration::from_secs(3600));
+    let store = Some((&config, saved));
+    let wf = workflows(dir.path());
+    let background = crate::daemon::start_workflow_background(wf, store, hour, shutdown.clone());
+    let mut background = background.await;
+    // The other end opens only once the check reads.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).custom_flags(libc::O_NONBLOCK);
+    let started = std::time::Instant::now();
+    let other_end = loop {
+        if let Ok(file) = options.open(&pipe) {
+            break file;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "no check ran");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    shutdown.cancel();
+    let early = tokio::time::timeout(Duration::from_secs(1), &mut background).await;
+    assert!(early.is_err(), "it did not wait for the work");
+    drop(other_end);
+    let ended = tokio::time::timeout(Duration::from_secs(60), background).await;
+    ended.unwrap().unwrap();
+    assert!(server.asked().is_empty(), "the check went on");
 }

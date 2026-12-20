@@ -6,7 +6,7 @@
 //! start and a run use what is saved. The index is asked for at start and then hourly, with its
 //! ETag; the versions it needs are fetched right after it. A failed check is one log line. With
 //! no flow to run at all, the Orchestrator says once whether they are still to be downloaded or
-//! Tamma needs an update.
+//! this version of Tamma cannot use them.
 //!
 //! The request says nothing about the person or the computer: no account, no identifier, and a
 //! `User-Agent` of the app's name and version only.
@@ -18,11 +18,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tamma_workflows::flow_store::{
-    built_in_keys, Chosen, FlowStore, Refused, TrustedKey, CHANNELS,
+    built_in_keys, Chosen, FlowStore, Refused, Skipped, TrustedKey, CHANNELS,
 };
 use tamma_workflows::flow_tooling::{MAX_INDEX_BYTES, MAX_VERSION_BYTES};
+use tamma_workflows::shared_flows::Broken;
 use tamma_workflows::Workflows;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 /// Where the store is, unless [`ADDRESS_ENV`] names another: an https address or a folder.
 pub const DEFAULT_ADDRESS: &str = "https://flows.tamma.dev/production/";
@@ -234,6 +237,8 @@ pub struct Flows {
     /// off. Once each per daemon.
     logged: Mutex<BTreeSet<(String, String)>>,
     workflows: Arc<Workflows>,
+    /// Everything here that may write: it goes on when the check that started it is dropped.
+    work: TaskTracker,
 }
 
 impl std::fmt::Debug for Flows {
@@ -276,29 +281,33 @@ impl Flows {
             store: Arc::new(Mutex::new(store)),
             logged: Mutex::default(),
             workflows,
+            work: TaskTracker::new(),
         });
         flows.publish().await;
         Some(flows)
     }
 
-    /// Checks now, then about every hour until `shutdown`; sooner after a failure.
-    pub fn start(self: Arc<Self>, shutdown: CancellationToken) {
+    /// Checks now, then about every hour until `shutdown`; sooner after a failure. The task
+    /// ends once nothing here writes any more.
+    pub fn start(self: Arc<Self>, shutdown: CancellationToken) -> JoinHandle<()> {
         tokio::spawn(async move {
             let mut failures = 0;
             loop {
                 let checked = tokio::select! {
                     biased;
-                    () = shutdown.cancelled() => return,
+                    () = shutdown.cancelled() => break,
                     checked = self.check() => checked,
                 };
                 failures = if checked { 0 } else { failures + 1 };
                 tokio::select! {
                     biased;
-                    () = shutdown.cancelled() => return,
+                    () = shutdown.cancelled() => break,
                     () = tokio::time::sleep(wait_after(failures, random())) => {}
                 }
             }
-        });
+            self.work.close();
+            self.work.wait().await;
+        })
     }
 
     /// One check: the index, then the versions it needs. Whether all of it went well.
@@ -368,28 +377,39 @@ impl Flows {
     /// Gives the workflows what the saved set holds now.
     async fn publish(&self) -> Chosen {
         let chosen = self.with_store(|s| s.choose()).await;
-        for s in &chosen.skipped {
-            let first = lock(&self.logged).insert((s.id.clone(), s.sha256.clone()));
-            if first {
-                tracing::info!(flow = %s.id, version = %s.version, sha256 = %s.sha256, reason = %s.reason, "a flow version was passed over");
-            }
-        }
-        for b in &chosen.loaded.broken {
-            if lock(&self.logged).insert((b.id.clone(), b.reason.clone())) {
-                tracing::warn!(flow = %b.id, reason = %b.reason, "a flow is off");
-            }
-        }
-        // No lock is held here, and it is off the async threads: setting the flows may take as
-        // long as whatever they let start.
+        self.log(&chosen);
+        // Setting the flows only swaps them today. With #965 it also starts the clean-up runs
+        // that waited for one, so no lock is held here and it is off the async threads.
         let (workflows, loaded) = (self.workflows.clone(), chosen.loaded.clone());
-        blocking(move || workflows.set_shared_flows(loaded)).await;
+        self.run(move || workflows.set_shared_flows(loaded)).await;
         chosen
+    }
+
+    fn log(&self, chosen: &Chosen) {
+        let (skipped, broken) = self.not_logged(chosen);
+        for s in skipped {
+            tracing::info!(flow = %s.id, version = %s.version, sha256 = %s.sha256, reason = %s.reason, "a flow version was passed over");
+        }
+        for b in broken {
+            tracing::warn!(flow = %b.id, reason = %b.reason, "a flow is off");
+        }
+    }
+
+    /// The versions passed over and the flows that are off that this has not returned before.
+    fn not_logged<'c>(&self, chosen: &'c Chosen) -> (Vec<&'c Skipped>, Vec<&'c Broken>) {
+        let mut logged = lock(&self.logged);
+        let mut first = |id: &str, what: &str| logged.insert((id.to_owned(), what.to_owned()));
+        let skipped = chosen.skipped.iter();
+        let skipped = skipped.filter(|s| first(&s.id, &s.sha256)).collect();
+        let broken = chosen.loaded.broken.iter();
+        let broken = broken.filter(|b| first(&b.id, &b.reason)).collect();
+        (skipped, broken)
     }
 
     /// Deletes the versions nothing uses any more. New runs already start on the chosen ones.
     async fn prune(&self, chosen: Chosen) {
         let workflows = self.workflows.clone();
-        match blocking(move || workflows.flow_versions_in_use()).await {
+        match self.run(move || workflows.flow_versions_in_use()).await {
             Ok(running) => self.with_store(move |s| s.prune(&chosen, &running)).await,
             Err(e) => tracing::warn!(error = %e, "unused flow versions were not deleted"),
         }
@@ -399,7 +419,7 @@ impl Flows {
     async fn tell(&self, chosen: &Chosen) {
         let (workflows, notice) = (self.workflows.clone(), chosen.notice());
         let usable = !chosen.loaded.flows.is_empty();
-        let told = blocking(move || match notice {
+        let told = self.run(move || match notice {
             Some(notice) => workflows.say_flows(notice).map(drop),
             None if usable => workflows.flows_usable(),
             None => Ok(()),
@@ -415,13 +435,23 @@ impl Flows {
         f: impl FnOnce(&mut FlowStore) -> T + Send + 'static,
     ) -> T {
         let store = self.store.clone();
-        blocking(move || f(&mut lock(&store))).await
+        self.run(move || f(&mut lock(&store))).await
+    }
+
+    /// Runs `f` off the async threads, as work a shutdown waits for.
+    async fn run<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> T {
+        joined(self.work.spawn_blocking(f)).await
     }
 }
 
-/// Runs `f` off the async threads; a panic in it goes on here.
+/// Runs `f` off the async threads.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    match tokio::task::spawn_blocking(f).await {
+    joined(tokio::task::spawn_blocking(f)).await
+}
+
+/// What `task` gave; a panic in it goes on here.
+async fn joined<T>(task: JoinHandle<T>) -> T {
+    match task.await {
         Ok(out) => out,
         Err(e) => std::panic::resume_unwind(e.into_panic()),
     }

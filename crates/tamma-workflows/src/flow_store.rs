@@ -451,7 +451,7 @@ impl FlowStore {
 pub enum Notice {
     /// None was downloaded yet.
     Missing,
-    /// They are here, and this app can run none of them.
+    /// They are here, and this app can run none of them: it is too old, or the index is at fault.
     Unusable,
 }
 
@@ -467,7 +467,7 @@ impl Notice {
     fn text(self) -> &'static str {
         match self {
             Notice::Missing => "I couldn't download Tamma's flows yet, so anything that needs one can't start. I'll keep trying. If this computer is offline, connect it to the internet once.",
-            Notice::Unusable => "I downloaded Tamma's flows, but this version of Tamma can't use them, so anything that needs one can't start. Please update Tamma.",
+            Notice::Unusable => "I downloaded Tamma's flows, but this version of Tamma can't use them, so anything that needs one can't start. I'll keep checking. If there's an update for Tamma, please install it.",
         }
     }
 }

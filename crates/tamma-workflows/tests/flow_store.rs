@@ -869,7 +869,7 @@ fn each_notice_is_said_once_until_a_flow_can_run_again() {
     let said = h.events_of("ORC.MESSAGE.APPENDED");
     for (kind, part) in [
         ("flows.missing", "I couldn't download"),
-        ("flows.unusable", "Please update Tamma."),
+        ("flows.unusable", "If there's an update for Tamma"),
     ] {
         let said: Vec<_> = said.iter().filter(|m| m["kind"] == kind).collect();
         assert_eq!(said.len(), 2, "{kind}");
