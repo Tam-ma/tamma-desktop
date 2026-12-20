@@ -3,6 +3,9 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/foreign_env.rs"]
+mod foreign_env;
+
 use std::path::{Path, PathBuf};
 
 use tamma_decide::matrix::git_write::{GitWriteKind, GIT_COMMIT_SHELL, GIT_PUSH_SHELL};
@@ -584,4 +587,11 @@ fn a_push_through_a_repo_that_cant_be_known_keeps_the_floor() {
             );
         }
     }
+}
+
+/// Every other test here reads the same with every single-letter name set in this process's
+/// environment, as a CI job's `env:` may set `T`.
+#[test]
+fn the_tests_read_the_same_with_short_names_set() {
+    foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");
 }
