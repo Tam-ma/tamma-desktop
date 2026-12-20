@@ -708,6 +708,8 @@ pub struct OsLoad {
     sys: Mutex<OsState>,
     /// Milliseconds on a clock that only goes forward.
     now: fn() -> u64,
+    /// Waits this many milliseconds on that clock.
+    pause: fn(u64),
 }
 
 /// The shortest time between two process scans that gives a CPU share; a share over a shorter
@@ -730,7 +732,9 @@ impl Default for OsLoad {
             let start = START.get_or_init(std::time::Instant::now);
             u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
         }
-        Self::with_clock(monotonic_ms)
+        Self::with_clock(monotonic_ms, |ms| {
+            std::thread::sleep(Duration::from_millis(ms))
+        })
     }
 }
 
@@ -741,10 +745,11 @@ impl OsLoad {
         ONE.get_or_init(Arc::default).clone()
     }
 
-    fn with_clock(now: fn() -> u64) -> Self {
+    fn with_clock(now: fn() -> u64, pause: fn(u64)) -> Self {
         Self {
             sys: Mutex::default(),
             now,
+            pause,
         }
     }
 }
@@ -2651,21 +2656,41 @@ mod tests {
         SHARE_CLOCK_MS.load(Ordering::SeqCst)
     }
 
-    /// #966 review, item 9: the OS gives how busy all CPUs were over a window of the flow's
-    /// length at most, as it does a process's share.
+    fn share_pause(ms: u64) {
+        SHARE_CLOCK_MS.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    /// #966 review, item 9 and its nit: the OS gives how busy all CPUs were over a window of
+    /// the flow's length at most. With no sample in that window (the first read, or one after
+    /// an idle gap), it takes a second sample the shortest window later, never unknown at the
+    /// start of a burst.
     #[test]
     fn the_os_gives_the_cpus_share_over_the_flows_window() {
-        let os = OsLoad::with_clock(share_clock);
+        let os = OsLoad::with_clock(share_clock, share_pause);
         let ask = ProcessAsk {
             top: 0,
             cpu_window_ms: 1_000,
         };
-        assert!(os.read(&[], ask).cpu_share.is_err(), "no window yet");
+        let share = |os: &OsLoad| os.read(&[], ask).cpu_share.unwrap();
+        let took = |os: &OsLoad| {
+            let before = share_clock();
+            let s = share(os);
+            assert!((0.0..=100.0).contains(&s), "{s}");
+            share_clock() - before
+        };
+        assert_eq!(
+            took(&os),
+            MIN_CPU_WINDOW_MS,
+            "no window yet: a second sample"
+        );
         SHARE_CLOCK_MS.fetch_add(500, Ordering::SeqCst);
-        let share = os.read(&[], ask).cpu_share.unwrap();
-        assert!((0.0..=100.0).contains(&share), "{share}");
+        assert_eq!(took(&os), 0, "within the window: no wait");
         SHARE_CLOCK_MS.fetch_add(3_600_000, Ordering::SeqCst);
-        assert!(os.read(&[], ask).cpu_share.is_err(), "a stale window");
+        assert_eq!(
+            took(&os),
+            MIN_CPU_WINDOW_MS,
+            "after an idle gap: a second sample"
+        );
     }
 
     /// #966 review, item 9: the OS reads the volume holding the folder itself, links resolved
@@ -2706,7 +2731,7 @@ mod tests {
     /// window is unknown, and the window starts again.
     #[test]
     fn a_cpu_share_over_a_window_older_than_the_flows_is_unknown() {
-        let os = OsLoad::with_clock(hour_clock);
+        let os = OsLoad::with_clock(hour_clock, |_| ());
         let ask = ProcessAsk {
             top: 3,
             cpu_window_ms: 1_000,
@@ -2740,7 +2765,7 @@ mod tests {
     #[test]
     fn the_os_gives_a_reading_and_a_cpu_share_only_over_a_long_enough_window() {
         let here = std::env::current_dir().unwrap();
-        let os = OsLoad::with_clock(test_clock);
+        let os = OsLoad::with_clock(test_clock, |_| ());
         let first = os.read(&[(VolumeRole::Project, here.clone())], up_to(3));
         assert!(first.cpus >= 1);
         assert!(first.memory.is_ok());
