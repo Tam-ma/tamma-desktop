@@ -2129,10 +2129,12 @@ fn every_sweep_the_gate_turns_away_at_shutdown_leaves_its_check_for_the_restart(
         if run["completion_check"]["checks"].is_array() {
             assert!(failed(&run).is_empty(), "step {at}: {run}");
         }
+        // The stop is the first closed event: the gate is closed for good after it.
         let swept = h
             .events_of(tamma_workflows::machine::HELD_EVENT)
             .iter()
-            .any(|e| e["outcome"] == "closed" && e["step"] == "mutation_run");
+            .find(|e| e["outcome"] == "closed")
+            .is_some_and(|e| e["step"] == "mutation_run");
         if swept {
             if h.events_of("WORKFLOW.EXACT_STRING.MUTATED").is_empty() {
                 before_merge += 1;

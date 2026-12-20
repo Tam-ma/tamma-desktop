@@ -81,8 +81,10 @@ after an idle gap) the OS takes a second sample 200 ms later instead of reportin
 the flow's `on_unknown.cpu` no longer applies to a first read. The disk floor asks for no CPU
 and never pauses, and a process scan is timed after that pause. A step Tamma stopping turned
 away leaves its brain run `interrupted`, as a hard stop does, never `cancelled` as a person's
-cancel reads. Each shutdown arm (re-run at baseline, base verification in coding and in a
-session, red's run on commit A, each completion sweep) has a test that stops a run inside it.
+cancel reads. The shutdown arms (re-run at baseline, base verification in coding and in a
+session, red's run on commit A) each have a test that stops a run inside them; both completion
+sweeps are tested by `verified_done::every_sweep_the_gate_turns_away_at_shutdown_leaves_its_check_for_the_restart`
+(proof pending the slot run).
 
 ## What we learned
 A cached reading needs its key: what was read belongs with when it was read.
