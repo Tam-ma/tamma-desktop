@@ -354,6 +354,7 @@ pub struct RecordedRow {
     pub id: i64,
     pub project_id: String,
     pub workflow_id: Option<String>,
+    pub thread_id: Option<String>,
     pub kind: ProcessKind,
     pub pid: u32,
     pub start_time: u64,
@@ -395,6 +396,11 @@ impl Drop for RecordedProcess {
     }
 }
 
+/// Whether a run with this status still runs (and keeps its processes).
+fn run_is_live(status: Option<&str>) -> bool {
+    status.is_some_and(|s| matches!(s, "running" | "waiting" | "escalated" | "pending"))
+}
+
 /// Whether a process id is one Tamma never records or signals.
 fn never_signalled(pid: u32) -> bool {
     pid <= 1 || pid == std::process::id()
@@ -410,7 +416,7 @@ impl Workflows {
         *crate::service::lock(&self.process_control) = Some(control);
     }
 
-    fn process_control(&self) -> std::sync::Arc<dyn ProcessControl> {
+    pub(crate) fn process_control(&self) -> std::sync::Arc<dyn ProcessControl> {
         crate::service::lock(&self.process_control)
             .clone()
             .unwrap_or_else(|| std::sync::Arc::new(OsProcesses))
@@ -459,38 +465,52 @@ impl Workflows {
         }))
     }
 
-    /// The open rows of `project_id`, oldest first.
-    fn open_processes(&self, project_id: &str) -> Result<Vec<(RecordedRow, Option<String>)>> {
+    /// The open rows of `project_id` (every project's with `None`), oldest first, each with
+    /// its run's status.
+    fn open_rows(&self, project_id: Option<&str>) -> Result<Vec<(RecordedRow, Option<String>)>> {
+        type Raw = (
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            i64,
+            i64,
+            bool,
+            Option<String>,
+        );
         self.read(|c| {
             let mut stmt = c.prepare(
-                "SELECT p.id, p.project_id, p.workflow_id, p.kind, p.pid, p.start_time,
-                        p.process_group, w.status
+                "SELECT p.id, p.project_id, p.workflow_id, p.thread_id, p.kind, p.pid,
+                        p.start_time, p.process_group, w.status
                  FROM recorded_processes p LEFT JOIN workflows w ON w.workflow_id = p.workflow_id
-                 WHERE p.project_id = ?1 AND p.ended_at IS NULL ORDER BY p.id",
+                 WHERE (?1 IS NULL OR p.project_id = ?1) AND p.ended_at IS NULL ORDER BY p.id",
             )?;
-            let rows = stmt
+            let rows: Vec<Raw> = stmt
                 .query_map([project_id], |r| {
                     Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, i64>(5)?,
-                        r.get::<_, bool>(6)?,
-                        r.get::<_, Option<String>>(7)?,
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
                     ))
                 })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+                .collect::<rusqlite::Result<_>>()?;
             Ok(rows
                 .into_iter()
                 .filter_map(
-                    |(id, project_id, workflow_id, kind, pid, start, group, status)| {
+                    |(id, project_id, workflow_id, thread_id, kind, pid, start, group, status)| {
                         Some((
                             RecordedRow {
                                 id,
                                 project_id,
                                 workflow_id,
+                                thread_id,
                                 kind: ProcessKind::parse(&kind)?,
                                 pid: u32::try_from(pid).ok()?,
                                 start_time: u64::try_from(start).ok()?,
@@ -502,6 +522,30 @@ impl Workflows {
                 )
                 .collect())
         })
+    }
+
+    /// The open rows of `project_id`, oldest first, each with its run's status.
+    fn open_processes(&self, project_id: &str) -> Result<Vec<(RecordedRow, Option<String>)>> {
+        self.open_rows(Some(project_id))
+    }
+
+    /// Every open row, of every project.
+    pub(crate) fn recorded_open(&self) -> Result<Vec<RecordedRow>> {
+        Ok(self
+            .open_rows(None)?
+            .into_iter()
+            .map(|(row, _)| row)
+            .collect())
+    }
+
+    /// How many of `project_id`'s open rows belong to a run that is no longer live (or to no
+    /// run): what `project.processes.stop` stops with `owners: ended`.
+    pub(crate) fn leftovers_of(&self, project_id: &str) -> Result<usize> {
+        Ok(self
+            .open_processes(project_id)?
+            .iter()
+            .filter(|(_, status)| !run_is_live(status.as_deref()))
+            .count())
     }
 
     /// One open row of `project_id` by its id.
@@ -516,11 +560,6 @@ impl Workflows {
     /// `processes.list`: the project's open rows the flow asks for. A read: nothing changes.
     pub(crate) fn processes_list(&self, wf: &WorkflowRow, ask: &ListParams) -> Result<Step> {
         let ask = ask.clamped();
-        let live = |status: &Option<String>| {
-            status
-                .as_deref()
-                .is_some_and(|s| matches!(s, "running" | "waiting" | "escalated" | "pending"))
-        };
         let mut picked: Vec<i64> = Vec::new();
         let mut kept_live = 0u32;
         let mut limited = false;
@@ -528,7 +567,7 @@ impl Workflows {
             if !ask.kinds.contains(&row.kind) {
                 continue;
             }
-            if ask.owners == Owners::Ended && live(&status) {
+            if ask.owners == Owners::Ended && run_is_live(status.as_deref()) {
                 kept_live += 1;
                 continue;
             }
@@ -837,6 +876,7 @@ mod tests {
             id: 1,
             project_id: "proj".into(),
             workflow_id: Some("wf".into()),
+            thread_id: None,
             kind: ProcessKind::Preview,
             pid,
             start_time: start,

@@ -6440,12 +6440,19 @@ impl Workflows {
         )?;
 
         // Start or locate the app under test in `preview_root` (the exact checkout governed above).
-        let (target_url, mut app_guard) = match resolve_app_under_test(
-            preview_url,
-            preview_commands,
-            preview_root,
-            static_dir,
-            &self.cfg.ports.agent_pids,
+        // Starting the app and the browser is heavy: the load gate may hold it first.
+        let (target_url, mut app_guard) = match self.heavy_step(
+            Some(wf),
+            crate::machine::HeavyKind::Browser,
+            || {
+                resolve_app_under_test(
+                    preview_url,
+                    preview_commands,
+                    preview_root,
+                    static_dir,
+                    &self.cfg.ports.agent_pids,
+                )
+            },
         ) {
             Ok(pair) => pair,
             Err(AppResolveError::NoApp(reason)) => {

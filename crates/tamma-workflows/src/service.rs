@@ -352,6 +352,8 @@ pub struct WorkflowState {
     pub(crate) repo_registry: Mutex<Option<Arc<dyn crate::shared_flows::RepoRegistry>>>,
     /// The OS calls the process stop primitives make (the OS itself unless a test sets one).
     pub(crate) process_control: Mutex<Option<Arc<dyn crate::processes::ProcessControl>>>,
+    /// The gate before heavy steps; off until the host turns it on.
+    pub(crate) load_gate: Mutex<Option<Arc<crate::machine::LoadGate>>>,
     /// Held while a shared flow's start checks for a run and starts one: two triggers at once
     /// start one run.
     pub(crate) shared_flow_starts: Mutex<()>,
@@ -468,6 +470,7 @@ impl Workflows {
             project_repos: Mutex::new(None),
             repo_registry: Mutex::new(None),
             process_control: Mutex::new(None),
+            load_gate: Mutex::new(None),
             shared_flow_starts: Mutex::new(()),
             shared_flows_reported_off: Mutex::default(),
             project_host: Mutex::new(None),

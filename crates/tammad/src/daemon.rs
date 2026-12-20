@@ -82,6 +82,10 @@ pub struct DaemonConfig {
     /// call is refused (`LAWH.SIGNED_OUT`). On by default; [`DaemonConfig::new`] turns it off in
     /// test binaries so suites that drive Lawh directly need no seat.
     pub lawh_sign_in_required: bool,
+    /// The Orchestrator's gate before heavy steps (`machine.load.check`'s limits). On by
+    /// default; [`DaemonConfig::new`] turns it off in test binaries, whose runners' load and
+    /// free disk are not the person's.
+    pub load_gate: bool,
     /// Hosted Lawh app origin (`TAMMA_LAWH_URL`, https; loopback http for tests). `None`: no
     /// hosted mirror, signed-in people use this computer's Lawh only.
     pub lawh_hosted_origin: Option<String>,
@@ -345,6 +349,7 @@ impl DaemonConfig {
                 lawh
             },
             lawh_sign_in_required: !test_harness,
+            load_gate: !test_harness,
             lawh_hosted_origin: crate::ipc::lawh_hosted::configured_origin(),
             saqr: tamma_saqr::SaqrConfig::new(state_root.path().join("saqr")),
             native: tamma_computer_use::RuntimeConfig::new(state_root.path().join("native")),
@@ -825,6 +830,13 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
                 .map_err(|e| tamma_workflows::WorkflowError::invalid(e.to_string()))
         }));
         wf.set_repo_registry(threads.clone());
+        // The Orchestrator's gate before heavy steps, with machine.load.check's limits.
+        if config.load_gate {
+            wf.set_load_gate(
+                Arc::new(tamma_workflows::machine::OsLoad::default()),
+                tamma_workflows::shared_flows::loaded().clone(),
+            );
+        }
         wf.set_thread_switch_source(threads.clone());
         wf.set_project_host(Arc::new(crate::handoff_host::ThreadsHost {
             threads: threads.clone(),

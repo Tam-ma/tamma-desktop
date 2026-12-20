@@ -1030,8 +1030,9 @@ mod tests {
         // (#200) + the added-MCP-server tools (`mcp.servers.read`, `mcp.servers.call`,
         // `mcp.server.start`) + `orc.resolve.ambiguity`; 347 with the repository discovery
         // primitives `project.repos.find` and `project.repos.record`; 349 with the process
-        // stop primitives `project.processes.list` and `process.stop.recorded`.
-        assert_eq!(m.actions.len(), 349);
+        // stop primitives `project.processes.list` and `process.stop.recorded`; 350 with
+        // `machine.load.read`.
+        assert_eq!(m.actions.len(), 350);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);
 

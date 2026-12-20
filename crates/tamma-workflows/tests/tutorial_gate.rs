@@ -89,6 +89,7 @@ fn nothing_runs_by_itself_until_the_tutorial_is_finished() {
         [
             "fs.read",
             "git.read",
+            "machine.load.read",
             "mcp.server.start",
             "mcp.servers.call",
             "mcp.servers.read",

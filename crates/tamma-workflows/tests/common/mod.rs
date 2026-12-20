@@ -160,6 +160,8 @@ pub struct Harness {
     pub clock: Arc<ManualClock>,
     pub faults: Arc<Faults>,
     pub events: Arc<Mutex<Vec<WorkflowEvent>>>,
+    /// Notified each time `events` gains one (see [`Harness::wait_for_events`]).
+    pub events_changed: Arc<std::sync::Condvar>,
     pub workspace: Option<Arc<tamma_git::Workspace>>,
     pub native: Option<Arc<tamma_computer_use::NativeRuntime>>,
     /// Debug and coding stage turns (`None`: implement stages keep their own loop).
@@ -183,6 +185,7 @@ impl Harness {
             clock: Arc::new(ManualClock::new(T0)),
             faults: Faults::new(),
             events: Arc::new(Mutex::new(Vec::new())),
+            events_changed: Arc::new(std::sync::Condvar::new()),
             workspace: None,
             native: None,
             dev_agent: None,
@@ -270,10 +273,12 @@ impl Harness {
     /// tutorial: a test command passed by the caller is never treated as confirmed.
     pub fn open_without_confirmed_test_commands(&self) -> Workflows {
         let events = self.events.clone();
+        let changed = self.events_changed.clone();
         let wf = Workflows::open(
             self.config(),
             Arc::new(move |e: &WorkflowEvent| {
                 events.lock().unwrap().push(e.clone());
+                changed.notify_all();
                 Ok(())
             }),
         )
@@ -288,6 +293,18 @@ impl Harness {
             .iter()
             .map(|e| e.event_type.clone())
             .collect()
+    }
+
+    /// Waits, without a timer, until the recorded events satisfy `done`; returns its value.
+    #[allow(dead_code)]
+    pub fn wait_for_events<T>(&self, done: impl Fn(&[WorkflowEvent]) -> Option<T>) -> T {
+        let mut events = self.events.lock().unwrap();
+        loop {
+            if let Some(found) = done(&events) {
+                return found;
+            }
+            events = self.events_changed.wait(events).unwrap();
+        }
     }
 
     pub fn events_of(&self, ty: &str) -> Vec<Value> {

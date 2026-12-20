@@ -53,6 +53,10 @@ const SHIPPED: &[(&str, &str)] = &[
         crate::processes::STOP_FLOW,
         include_str!("../flows/project.processes.stop.json"),
     ),
+    (
+        crate::machine::CHECK_FLOW,
+        include_str!("../flows/machine.load.check.json"),
+    ),
 ];
 
 /// What may start a shared flow, and the rule for each trigger.
@@ -143,6 +147,30 @@ pub const PRIMITIVES: &[Primitive] = &[
         action_key: "platform-task:project.processes.list",
         mutating: false,
         title: "Report the processes Tamma stopped",
+    },
+    Primitive {
+        id: "load.read",
+        action_key: "platform-task:machine.load.read",
+        mutating: false,
+        title: "Read how busy this computer is",
+    },
+    Primitive {
+        id: "load.judge",
+        action_key: "platform-task:machine.load.read",
+        mutating: false,
+        title: "Judge the reading against the flow's limits",
+    },
+    Primitive {
+        id: "load.leftovers",
+        action_key: "effect:process.stop.recorded",
+        mutating: true,
+        title: "Stop the processes Tamma's ended runs left behind?",
+    },
+    Primitive {
+        id: "load.report",
+        action_key: "platform-task:machine.load.read",
+        mutating: false,
+        title: "Report how busy this computer is",
     },
 ];
 
@@ -237,6 +265,10 @@ fn check_params(action: &str, params: &Value) -> Result<()> {
         "processes.list" => params_of::<crate::processes::ListParams>(action, params).map(drop),
         "processes.stop" => params_of::<crate::processes::StopParams>(action, params).map(drop),
         "processes.report" => params_of::<crate::processes::ReportParams>(action, params).map(drop),
+        "load.read" => params_of::<crate::machine::ReadParams>(action, params).map(drop),
+        "load.judge" => params_of::<crate::machine::JudgeParams>(action, params).map(drop),
+        "load.leftovers" => params_of::<crate::machine::LeftoverParams>(action, params).map(drop),
+        "load.report" => params_of::<crate::machine::ReportParams>(action, params).map(drop),
         other => Err(WorkflowError::invalid(format!(
             "no primitive action named {other}"
         ))),
@@ -436,6 +468,10 @@ impl Workflows {
             "processes.list" => self.processes_list(wf, &params_of(action, params)?),
             "processes.stop" => self.processes_stop(wf, stage_id, &params_of(action, params)?),
             "processes.report" => self.processes_report(wf, stage_id),
+            "load.read" => self.load_read(wf, &params_of(action, params)?),
+            "load.judge" => self.load_judge(wf, &params_of(action, params)?),
+            "load.leftovers" => self.load_leftovers(wf, &params_of(action, params)?),
+            "load.report" => self.load_report(wf, stage_id),
             // `check_params` above knows every primitive: what is left is `repos.report`.
             _ => self.repos_report(wf, stage_id),
         }

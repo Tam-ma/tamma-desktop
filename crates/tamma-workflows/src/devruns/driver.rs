@@ -2513,10 +2513,15 @@ impl Workflows {
             return Ok(None);
         };
         self.gate_devrun_deps(work, root)?;
-        Ok(Some(self.cfg.ports.runner.run(
-            root,
-            c,
-            self.cfg.limits.test_timeout,
+        Ok(Some(self.heavy_step(
+            work,
+            crate::machine::HeavyKind::TestRun,
+            || {
+                self.cfg
+                    .ports
+                    .runner
+                    .run(root, c, self.cfg.limits.test_timeout)
+            },
         )))
     }
 
@@ -2533,12 +2538,14 @@ impl Workflows {
             return Ok(None);
         };
         self.gate_devrun_deps(work, root)?;
-        let out = runner_report::run_with_report(
-            self.cfg.ports.runner.as_ref(),
-            root,
-            &c,
-            self.cfg.limits.test_timeout,
-        );
+        let out = self.heavy_step(work, crate::machine::HeavyKind::TestRun, || {
+            runner_report::run_with_report(
+                self.cfg.ports.runner.as_ref(),
+                root,
+                &c,
+                self.cfg.limits.test_timeout,
+            )
+        });
         facts.last_test_source = Some(match runner_report::source_of(&out) {
             (source, Some(runner)) => format!("{source}:{runner}"),
             (source, None) => source.to_owned(),
@@ -2647,13 +2654,15 @@ impl Workflows {
                 .map_err(|e| ("dependencies_not_linked", e))?;
             let inspected = inspect(scratch.path(), &overlaid);
             let cancel_flag = self.devrun_test_cancel_flag(run_id);
-            let out = runner_report::run_with_report_cancellable(
-                self.cfg.ports.runner.as_ref(),
-                scratch.path(),
-                cmd,
-                self.cfg.limits.test_timeout,
-                &move || cancel_flag.load(std::sync::atomic::Ordering::Acquire),
-            );
+            let out = self.heavy_step(None, crate::machine::HeavyKind::TestRun, || {
+                runner_report::run_with_report_cancellable(
+                    self.cfg.ports.runner.as_ref(),
+                    scratch.path(),
+                    cmd,
+                    self.cfg.limits.test_timeout,
+                    &move || cancel_flag.load(std::sync::atomic::Ordering::Acquire),
+                )
+            });
             if !ran(&out) {
                 return Err((
                     "did_not_start",
@@ -2897,13 +2906,15 @@ impl Workflows {
                     return Err("run cancelled".into());
                 }
                 let flag = cancel_flag.clone();
-                let out = runner_report::run_with_report_cancellable(
-                    self.cfg.ports.runner.as_ref(),
-                    work_path,
-                    cmd,
-                    self.cfg.limits.test_timeout,
-                    &move || flag.load(std::sync::atomic::Ordering::Acquire),
-                );
+                let out = self.heavy_step(None, crate::machine::HeavyKind::TestRun, || {
+                    runner_report::run_with_report_cancellable(
+                        self.cfg.ports.runner.as_ref(),
+                        work_path,
+                        cmd,
+                        self.cfg.limits.test_timeout,
+                        &move || flag.load(std::sync::atomic::Ordering::Acquire),
+                    )
+                });
                 if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
                     return Err("run cancelled".into());
                 }
