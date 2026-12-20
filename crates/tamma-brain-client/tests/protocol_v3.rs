@@ -16,7 +16,7 @@ use tamma_brain_client::client::{validate_receipt, validate_start};
 use tamma_brain_client::driver::{check_start_response, check_v2_start, negotiate_start};
 use tamma_brain_client::engine::Route;
 use tamma_brain_client::protocol::{
-    capabilities, check_autonomy_dial, receipt_reason, v3_limits, CancelRunRequest,
+    capabilities, check_autonomy_dial, receipt_reason, v3_limits, CancelRunRequest, CheckSpec,
     ClientStartFacts, Decision, ExactCall, FireTriggerRequest, HygieneCounts, HygieneReceipt,
     ImportanceLevel, InterveneRequest, InterveneResponse, NarrationCue, NextStepResponse,
     PendingTriggersRequest, PendingTriggersResponse, ReceiptStatus, StartRunRequest,
@@ -243,6 +243,20 @@ fn closed_fact_structs_refuse_unknown_fields() {
     let mut v = receipt;
     v["check_results"][0]["stderr"] = json!("x");
     assert!(serde_json::from_value::<StepReceipt>(v).is_err());
+    let mut v = load("step_receipt_v3_facts.json");
+    v["done_checks"][0]["output"] = json!("x");
+    assert!(serde_json::from_value::<StepReceipt>(v).is_err());
+    let mut v = load("fire_trigger_request_queued_work.json");
+    v["repo_path"] = json!("x");
+    assert!(serde_json::from_value::<FireTriggerRequest>(v).is_err());
+    let mut v = load("intervene_request.json");
+    v["file"] = json!("x");
+    assert!(serde_json::from_value::<InterveneRequest>(v).is_err());
+    let check = json!({"check_id": "tests", "source": "confirmed", "required": true});
+    serde_json::from_value::<CheckSpec>(check.clone()).unwrap();
+    let mut v = check;
+    v["command"] = json!("x");
+    assert!(serde_json::from_value::<CheckSpec>(v).is_err());
     let mut v = load("pending_triggers_request.json");
     v["paths"] = json!(["x"]);
     assert!(serde_json::from_value::<PendingTriggersRequest>(v).is_err());
@@ -706,6 +720,9 @@ fn client_start_facts_refuse_every_unbounded_list() {
     refused("open_interruptions", &|v| {
         v["open_interruptions"][0]["stage_id"] = json!("")
     });
+    refused("open_interruptions", &|v| {
+        v["open_interruptions"][0]["workflow_id"] = json!("")
+    });
     refused("instruction_kinds", &|v| {
         v["project_facts"]["instruction_kinds"] =
             json!(vec!["agents_md"; v3_limits::MAX_INSTRUCTION_KINDS + 1]);
@@ -769,7 +786,8 @@ fn a_fire_refuses_an_unbounded_context_or_id() {
     let mut no_device = fire.clone();
     no_device.run_context.device_id = String::new();
     assert_eq!(no_device.validate(), Err("invalid run_context"));
-    for bad in ["", " ", "tf\n9"] {
+    let long = "t".repeat(tamma_brain_client::protocol::limits::MAX_ID_CHARS + 1);
+    for bad in ["", " ", "tf\n9", long.as_str()] {
         let f = FireTriggerRequest {
             trigger_fire_id: Some(bad.into()),
             ..fire.clone()
@@ -936,6 +954,12 @@ fn a_v2_start_must_open_on_a_step() {
     assert_eq!(Some(&first), exec.directive.as_ref());
     // Opening on a question (or any decision but a step) is refused on v2...
     assert!(check_v2_start(&v2, &wait).is_err());
+    // ...even when a directive comes with it: the decision wins, and the step never runs.
+    let wait_with_directive = StartRunResponse {
+        directive: exec.directive.clone(),
+        ..wait.clone()
+    };
+    assert!(check_v2_start(&v2, &wait_with_directive).is_err());
     let halt = StartRunResponse {
         directive: None,
         decision: Some(
