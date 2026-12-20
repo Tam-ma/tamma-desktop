@@ -10,11 +10,27 @@
 
   let { projectId }: { projectId: string } = $props();
 
-  type Repo = { name: string; path: string; branch: string; remote: boolean; state: string };
+  /** What the daemon records for a repository (the table's CHECK list). */
+  type RepoState = "active" | "excluded" | "missing";
+  type Repo = { name: string; path: string; branch: string; remote: boolean; state: RepoState };
+
+  // Every state has its words: adding a state to the union fails the type check here.
+  const STATUS: Record<RepoState, "repos.present" | "repos.removed" | "repos.missing"> = {
+    active: "repos.present",
+    excluded: "repos.removed",
+    missing: "repos.missing",
+  };
+
+  /** A state this panel does not know is shown as missing: nothing is offered for it. */
+  function stateOf(raw: string): RepoState {
+    return raw === "active" || raw === "excluded" ? raw : "missing";
+  }
   let repos = $state<Repo[]>([]);
   let loaded = $state(false);
   let busy = $state(false);
   let limited = $state(false);
+  /** A search that is still going or waits on the person: never shown as nothing. */
+  let pending = $state<"" | "repos.waiting" | "repos.running">("");
   let error = $state("");
   let unavailable = $state(false);
   let adding = $state("");
@@ -41,7 +57,7 @@
         path: s(o["path"]),
         branch: s(o["default_branch"]),
         remote: s(o["remote_url"]) !== "",
-        state: s(o["state"]),
+        state: stateOf(s(o["state"])),
       };
     });
     loaded = true;
@@ -62,6 +78,7 @@
     repos = [];
     loaded = false;
     limited = false;
+    pending = "";
     unavailable = false;
     error = "";
     void load(id);
@@ -75,6 +92,8 @@
       const out = obj(await daemon.call({ op: "project_repos_discover", project_id: id, trigger: "person-request" }));
       const find = Object.values(obj(out["outputs"])).map(obj).find((o) => "limited" in o);
       limited = !!find && find["limited"] !== null && find["limited"] !== undefined;
+      const status = s(out["status"]);
+      pending = status === "waiting" ? "repos.waiting" : status === "running" || status === "escalated" ? "repos.running" : "";
       await load(id);
     } catch (e) {
       error = message(e);
@@ -103,11 +122,6 @@
       await load(id);
     } catch (e) { error = message(e); }
   }
-
-  const STATE: Record<string, "repos.missing" | "repos.removed"> = {
-    missing: "repos.missing",
-    excluded: "repos.removed",
-  };
 </script>
 
 <div class="mt-2 flex flex-col gap-2 rounded-lg border border-line bg-surface-2 px-3 py-2 text-xs" data-testid="project-repos-{projectId}">
@@ -118,6 +132,7 @@
   </div>
   {#if error}<p role="alert" class="text-danger">{error}</p>{/if}
   {#if limited}<p class="text-warn" data-testid="project-repos-limited">{i18n.t("repos.limited")}</p>{/if}
+  {#if pending}<p class="text-warn" role="status" data-testid="project-repos-pending">{i18n.t(pending)}</p>{/if}
   {#if unavailable}<p class="text-muted" data-testid="project-repos-unavailable">{i18n.t("repos.unavailable")}</p>
   {:else if !loaded}<p class="text-muted">{i18n.t("repos.loading")}</p>
   {:else if !repos.length}<p class="text-muted">{i18n.t("repos.none")}</p>
@@ -129,8 +144,8 @@
           <span class="min-w-0 flex-1 truncate text-muted" title={repo.path}>{repo.path}</span>
           {#if repo.branch}<span class="chip !h-5 text-2xs">{repo.branch}</span>{/if}
           <span class="text-faint">{i18n.t(repo.remote ? "repos.hasRemote" : "repos.localOnly")}</span>
-          {#if STATE[repo.state]}<span class="text-warn">{i18n.t(STATE[repo.state])}</span>
-          {:else}<button type="button" class="text-xs" disabled={!daemon.isLive} onclick={() => void remove(repo.name)} data-testid="project-repo-remove-{repo.name}">{i18n.t("repos.remove")}</button>{/if}
+          <span class={repo.state === "active" ? "text-faint" : "text-warn"} data-testid="project-repo-status">{i18n.t(STATUS[repo.state])}</span>
+          {#if repo.state === "active"}<button type="button" class="text-xs" disabled={!daemon.isLive} onclick={() => void remove(repo.name)} data-testid="project-repo-remove-{repo.name}">{i18n.t("repos.remove")}</button>{/if}
         </li>
       {/each}
     </ul>

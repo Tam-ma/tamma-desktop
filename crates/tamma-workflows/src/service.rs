@@ -348,6 +348,9 @@ pub struct WorkflowState {
     pub(crate) project_repos: Mutex<Option<ProjectRepos>>,
     /// The project repository list the `repos.record` step writes to (installed by the host).
     pub(crate) repo_registry: Mutex<Option<Arc<dyn crate::shared_flows::RepoRegistry>>>,
+    /// Held while a shared flow's start checks for a run and starts one: two triggers at once
+    /// start one run.
+    pub(crate) shared_flow_starts: Mutex<()>,
     /// Projects and threads for the hand-off tools (installed by the host).
     pub(crate) project_host: Mutex<Option<Arc<dyn crate::handoff::ProjectHost>>>,
     pub(crate) project_config: Mutex<Option<ProjectConfig>>,
@@ -457,6 +460,7 @@ impl Workflows {
             registered_project: Mutex::new(None),
             project_repos: Mutex::new(None),
             repo_registry: Mutex::new(None),
+            shared_flow_starts: Mutex::new(()),
             project_host: Mutex::new(None),
             kicker: Mutex::new(None),
             delayed_kicker: Mutex::new(None),

@@ -752,7 +752,15 @@ fn migrate_20(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
             default_branch TEXT,
             remote_url TEXT,
             PRIMARY KEY (workflow_id, rel)
-        );",
+        );
+        -- However a discovery run ends (finished, failed or cancelled), the folders it found
+        -- are not kept: the project's own list holds what was recorded.
+        CREATE TRIGGER IF NOT EXISTS repos_found_ended
+        AFTER UPDATE OF status ON workflows
+        WHEN NEW.status NOT IN ('running', 'waiting', 'escalated', 'pending')
+        BEGIN
+            DELETE FROM repos_found WHERE workflow_id = NEW.workflow_id;
+        END;",
     )?;
     Ok(())
 }

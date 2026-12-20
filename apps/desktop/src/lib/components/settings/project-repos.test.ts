@@ -40,6 +40,18 @@ it("lists each repository with its branch, remote and state, and offers Remove o
   expect(screen.queryByTestId("project-repo-remove-api")).toBeNull();
 });
 
+it.each([
+  ["active", en["repos.present"], true],
+  ["excluded", en["repos.removed"], false],
+  ["missing", en["repos.missing"], false],
+  ["something-new", en["repos.missing"], false],
+])("a repository in state %s shows its status, and Remove only when present", async (state, words, removable) => {
+  host({ project_repos_list: () => ({ repos: [{ ...WEB, state }] }) });
+  render(ProjectRepos, { projectId: "p" });
+  expect(await screen.findByTestId("project-repo-status")).toHaveTextContent(words);
+  expect(Boolean(screen.queryByTestId("project-repo-remove-web"))).toBe(removable);
+});
+
 it("says so when nothing was found", async () => {
   host({ project_repos_list: () => ({ repos: [] }) });
   render(ProjectRepos, { projectId: "p" });
@@ -69,6 +81,33 @@ it("Scan again runs the shared flow as a person request and reports a scan that 
   await waitFor(() => expect(screen.getAllByTestId("project-repo")).toHaveLength(2));
   expect(calls).toContainEqual({ op: "project_repos_discover", project_id: "p", trigger: "person-request" });
   expect(screen.getByTestId("project-repos-limited")).toHaveTextContent(en["repos.limited"]);
+});
+
+it.each([
+  ["waiting", en["repos.waiting"]],
+  ["running", en["repos.running"]],
+  ["escalated", en["repos.running"]],
+])("Scan again on a search that is %s says so instead of nothing", async (status, words) => {
+  host({
+    project_repos_list: () => ({ repos: [WEB] }),
+    project_repos_discover: () => ({ flow_id: "project.repos.discover", skipped: false, workflow_id: "wf", status, outputs: {} }),
+  });
+  render(ProjectRepos, { projectId: "p" });
+  await screen.findAllByTestId("project-repo");
+  await fireEvent.click(screen.getByTestId("project-repos-scan"));
+  expect(await screen.findByTestId("project-repos-pending")).toHaveTextContent(words);
+});
+
+it("a finished search shows no pending line", async () => {
+  host({
+    project_repos_list: () => ({ repos: [WEB] }),
+    project_repos_discover: () => ({ skipped: false, status: "completed", outputs: { find: { limited: null } } }),
+  });
+  render(ProjectRepos, { projectId: "p" });
+  await screen.findAllByTestId("project-repo");
+  await fireEvent.click(screen.getByTestId("project-repos-scan"));
+  await waitFor(() => expect(screen.getByTestId("project-repos-scan")).toHaveTextContent(en["repos.scan"]));
+  expect(screen.queryByTestId("project-repos-pending")).toBeNull();
 });
 
 it("a full scan shows no early-stop line", async () => {

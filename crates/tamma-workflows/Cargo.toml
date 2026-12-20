@@ -56,6 +56,8 @@ tamma-computer-use = { workspace = true, features = ["test-fixtures"] }
 tamma-decide = { workspace = true, features = ["test-fixtures"] }
 socket2.workspace = true
 tracing-subscriber.workspace = true
+# The shared-flow definition format (`flows/shared-flow.schema.json`).
+jsonschema = { version = "0.30", default-features = false }
 
 [lints]
 workspace = true

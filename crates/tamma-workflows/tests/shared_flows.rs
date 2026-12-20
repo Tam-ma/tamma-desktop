@@ -1,6 +1,6 @@
 //! Shared local flows: `project.repos.discover` runs from its shipped definition, its steps
-//! take the flow's parameters, and its events carry the flow id and version, counts and names
-//! only.
+//! take the flow's parameters, and its events carry the flow id and version, counts and
+//! repository identities only (never a folder or a name taken from one).
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -13,7 +13,8 @@ use common::{git, Harness};
 use serde_json::json;
 use tamma_git::repos::FoundRepo;
 use tamma_workflows::shared_flows::{
-    FlowStamp, OnGone, RecordSummary, RepoRegistry, REPOS_DISCOVER, REPOS_EVENT,
+    load, FlowStamp, OnGone, RecordSummary, RepoRegistry, DISABLED_EVENT, FOUND_EVENT,
+    REPOS_DISCOVER, REPOS_EVENT,
 };
 
 /// One `record_found` call: project, relative folders, gone rule, stamp.
@@ -22,6 +23,8 @@ type Call = (String, Vec<String>, OnGone, FlowStamp);
 #[derive(Debug, Default)]
 struct Recorded {
     calls: Mutex<Vec<Call>>,
+    /// Refuse every record (a broken host list).
+    refuse: bool,
 }
 
 impl RepoRegistry for Recorded {
@@ -32,6 +35,11 @@ impl RepoRegistry for Recorded {
         on_gone: OnGone,
         stamp: &FlowStamp,
     ) -> tamma_workflows::Result<RecordSummary> {
+        if self.refuse {
+            return Err(tamma_workflows::WorkflowError::invalid(
+                "the list is unavailable",
+            ));
+        }
         let rels: Vec<String> = found.iter().map(|f| f.rel.clone()).collect();
         self.calls.lock().unwrap().push((
             project_id.to_owned(),
@@ -42,7 +50,7 @@ impl RepoRegistry for Recorded {
         Ok(RecordSummary {
             active: u32::try_from(rels.len()).unwrap(),
             added: u32::try_from(rels.len()).unwrap(),
-            names: rels,
+            repo_ids: found.iter().map(|f| f.repo_id.clone()).collect(),
             ..RecordSummary::default()
         })
     }
@@ -81,9 +89,23 @@ fn open(
 }
 
 fn run(wf: &tamma_workflows::Workflows, trigger: &str) -> serde_json::Value {
+    start(wf, trigger, true)
+}
+
+fn start(wf: &tamma_workflows::Workflows, trigger: &str, wait: bool) -> serde_json::Value {
     wf.shared_flow_run(
-        json!({"flow_id": REPOS_DISCOVER, "project_id": "proj", "trigger": trigger, "wait": true}),
+        json!({"flow_id": REPOS_DISCOVER, "project_id": "proj", "trigger": trigger, "wait": wait}),
         "local:test",
+    )
+    .unwrap()
+}
+
+fn found_rows(h: &Harness, workflow_id: &str) -> i64 {
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.query_row(
+        "SELECT COUNT(*) FROM repos_found WHERE workflow_id = ?1",
+        [workflow_id],
+        |r| r.get(0),
     )
     .unwrap()
 }
@@ -107,7 +129,7 @@ fn discovery_finds_what_the_flow_asks_for_and_records_it() {
     assert_eq!(*on_gone, OnGone::MarkMissing);
     assert_eq!(stamp.flow, REPOS_DISCOVER);
     assert_eq!(stamp.flow_version, 1);
-    assert_eq!(stamp.trigger, "project-added");
+    assert_eq!(stamp.trigger.as_deref(), Some("project-added"));
 
     let reported = h.events_of(REPOS_EVENT);
     assert_eq!(reported.len(), 1);
@@ -116,7 +138,9 @@ fn discovery_finds_what_the_flow_asks_for_and_records_it() {
     assert_eq!(e["flowVersion"], 1);
     assert_eq!(e["outcome"], "changed");
     assert_eq!(e["found"], 2);
-    assert_eq!(e["names"], json!(["services/api", "web"]));
+    assert_eq!(e["repoIds"].as_array().unwrap().len(), 2);
+    // What was found is not kept once the run ends.
+    assert_eq!(found_rows(&h, id), 0);
 }
 
 #[test]
@@ -139,20 +163,171 @@ fn nothing_a_run_records_or_reports_holds_a_folder_path() {
     texts.push(common::status(&wf, &id).to_string());
     for text in texts {
         assert!(!text.contains(&base), "a path leaked: {text}");
+        // Names come from folders, so they stay local too.
+        assert!(!text.contains("services"), "a folder name leaked: {text}");
     }
 }
 
 #[test]
-fn before_the_tutorial_recording_asks_the_person_and_finding_does_not() {
+fn before_the_tutorial_a_first_project_is_recorded_without_a_question() {
     let h = Harness::new();
     let root = project(&h);
     let (wf, registry) = open(&h, &root, true);
     let out = run(&wf, "project-added");
-    let status = common::status(&wf, out["workflow_id"].as_str().unwrap());
-    assert_eq!(status["status"], "waiting", "{status}");
+    assert_eq!(out["status"], "completed", "{out}");
+    assert_eq!(out["outputs"]["find"]["found"], 2, "{out}");
+    assert_eq!(registry.calls.lock().unwrap().len(), 1);
+    assert!(
+        !h.event_types().iter().any(|t| t == "WORKFLOW.RUN.WAITING"),
+        "{:?}",
+        h.event_types()
+    );
+}
+
+#[test]
+fn a_run_already_going_is_answered_with_its_status_never_skipped_silently() {
+    let h = Harness::new();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    // No driver in this harness: the run stays `running`.
+    let first = start(&wf, "project-added", false);
+    assert_eq!(first["status"], "running", "{first}");
+    for trigger in ["person-request", "project-opened"] {
+        let again = start(&wf, trigger, false);
+        assert_eq!(again["skipped"], false, "{again}");
+        assert_eq!(again["workflow_id"], first["workflow_id"]);
+        assert_eq!(again["status"], "running");
+    }
+    // A caller that waits gets the run's end.
+    let done = run(&wf, "person-request");
+    assert_eq!(done["workflow_id"], first["workflow_id"]);
+    assert_eq!(done["status"], "completed", "{done}");
+}
+
+#[test]
+fn two_triggers_at_once_start_one_run() {
+    let h = Harness::new();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    let ids: Vec<serde_json::Value> = std::thread::scope(|s| {
+        let a = s.spawn(|| run(&wf, "project-opened")["workflow_id"].clone());
+        let b = s.spawn(|| run(&wf, "project-opened")["workflow_id"].clone());
+        vec![a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_eq!(ids[0], ids[1]);
+    assert_eq!(h.events_of(FOUND_EVENT).len(), 1);
+}
+
+#[test]
+fn a_failed_run_does_not_hold_back_the_next_open() {
+    let h = Harness::new();
+    let root = project(&h);
+    let wf = h.open();
+    wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
+    // No list to record into: the run completes with a failed report.
+    let first = run(&wf, "project-added");
+    assert_eq!(h.events_of(REPOS_EVENT)[0]["outcome"], "failed");
+    let again = run(&wf, "project-opened");
+    assert_eq!(again["skipped"], false, "{again}");
+    assert_ne!(again["workflow_id"], first["workflow_id"]);
+}
+
+#[test]
+fn a_run_that_fails_keeps_nothing_it_found() {
+    let h = Harness::new();
+    let root = project(&h);
+    let wf = h.open();
+    wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
+    wf.set_repo_registry(Arc::new(Recorded {
+        refuse: true,
+        ..Recorded::default()
+    }));
+    // The step's error ends the run (the reply may carry it).
+    let _ = wf.shared_flow_run(
+        json!({"flow_id": REPOS_DISCOVER, "project_id": "proj", "trigger": "project-added", "wait": true}),
+        "local:test",
+    );
+    let found = h.events_of(FOUND_EVENT);
+    let id = found[0]["workflowId"].as_str().unwrap();
+    assert_eq!(found[0]["found"], 2);
+    assert_eq!(common::status(&wf, id)["status"], "failed");
+    assert_eq!(found_rows(&h, id), 0);
+}
+
+#[test]
+fn a_shared_flow_never_starts_through_a_plain_workflow_start() {
+    let h = Harness::new();
+    let root = project(&h);
+    let (wf, registry) = open(&h, &root, false);
+    // Not even pointed at another folder: the step looks the project folder up by its id.
+    let elsewhere = h.base.join("elsewhere");
+    repo(&elsewhere.join("secret"));
+    let refused = wf
+        .workflow_start(
+            json!({
+                "definition_id": REPOS_DISCOVER,
+                "project_id": "proj",
+                "repo_path": elsewhere,
+                "input": {"trigger": "project-added"},
+            }),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(refused.stable_code(), Some("WORKFLOW.SHARED_FLOW.START"));
     assert!(registry.calls.lock().unwrap().is_empty());
-    let find = &status["outputs"]["find"];
-    assert_eq!(find["found"], 2, "{status}");
+}
+
+#[test]
+fn a_flow_whose_definition_did_not_load_is_off_and_says_why() {
+    let h = Harness::new();
+    let wf = h.open();
+    let flows = load(&[("broken.flow", "{\"id\": ")]);
+    let refused = wf
+        .shared_flow_run_in(
+            &flows,
+            json!({"flow_id": "broken.flow", "project_id": "proj", "trigger": "project-added"}),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(refused.stable_code(), Some("WORKFLOW.SHARED_FLOW.DISABLED"));
+    let off = h.events_of(DISABLED_EVENT);
+    assert_eq!(off.len(), 1);
+    assert_eq!(off[0]["flow"], "broken.flow");
+    assert!(off[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("does not parse"));
+}
+
+#[test]
+fn every_shipped_definition_matches_the_format_schema() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("flows");
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join(name)).unwrap()).unwrap()
+    };
+    let schema = read("shared-flow.schema.json");
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        if name.ends_with(".json") && name != "shared-flow.schema.json" {
+            let flow = read(&name);
+            let errors: Vec<String> = validator
+                .iter_errors(&flow)
+                .map(|e| e.to_string())
+                .collect();
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+            checked += 1;
+        }
+    }
+    assert!(checked >= 1);
+    // The schema refuses what the loader refuses.
+    let mut bad = read("project.repos.discover.json");
+    bad["version"] = json!(0);
+    assert!(!validator.is_valid(&bad));
+    bad["version"] = json!(1);
+    bad["stages"][0]["kind"] = json!("local");
+    assert!(!validator.is_valid(&bad));
 }
 
 #[test]
@@ -175,9 +350,12 @@ fn only_triggers_the_flow_declares_start_it_with_their_rules() {
         .is_err());
 
     let first = run(&wf, "project-added");
-    // `project-opened` skips a run that completed in the last 600 s (the flow's rule)...
+    // `project-opened` skips a run that completed in the last 600 s (the flow's rule), and
+    // says so with that run's status...
     let again = run(&wf, "project-opened");
     assert_eq!(again["skipped"], true);
+    assert_eq!(again["reason"], "recent");
+    assert_eq!(again["status"], "completed");
     assert_eq!(again["workflow_id"], first["workflow_id"]);
     // ...and a person's request has no such rule.
     assert_eq!(run(&wf, "person-request")["skipped"], false);
@@ -192,6 +370,7 @@ fn a_removed_project_starts_nothing() {
     wf.set_registered_project_folder(Arc::new(|_| Ok(None)));
     let out = run(&wf, "project-added");
     assert_eq!(out["skipped"], true);
+    assert_eq!(out["reason"], "no_project");
     assert!(out["workflow_id"].is_null());
 }
 

@@ -5,22 +5,26 @@
 //! Runs use the recorded list and never guess at run time.
 //!
 //! * A repository the person took out stays out (`excluded`) on later searches.
-//! * A recorded repository whose folder no longer holds `.git` is `missing` (or dropped, when
-//!   the flow says so). One a search did not reach (a limit, or a hand-added folder deeper
-//!   than the flow looks) is left as it is.
+//! * A recorded repository whose folder no longer holds `.git`, or now leads outside the
+//!   project folder, is `missing` (or dropped, when the flow says so). One a search did not
+//!   reach (a limit, or a hand-added folder deeper than the flow looks) is left as it is.
 //! * Every repository is inside the project folder: one outside it is refused.
-//! * Each repository has a name unique in its project, safe as a folder name: a multi-repo
-//!   run puts its checkout at `runs/<run>/<name>/`.
+//! * A repository is listed once (by its identity): its main checkout is preferred over a
+//!   linked worktree of it.
+//! * Each repository has a name unique in its project whatever the letter case, safe as a
+//!   folder name on every system: a multi-repo run puts its checkout at `runs/<run>/<name>/`.
 //!
-//! Paths and remote addresses stay in this table and in local replies. Events carry counts and
-//! names only, and the flow id and version that changed the list.
+//! Paths, remote addresses and names (which come from folder names) stay in this table and in
+//! local replies. Events carry counts and repository identities only, and the flow id and
+//! version that changed the list. A change that changes nothing records nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
-use tamma_git::repos::FoundRepo;
+use tamma_core::paths::canonicalize;
+use tamma_git::repos::{is_main_checkout, FoundRepo};
 use tamma_workflows::shared_flows::{FlowStamp, OnGone, RecordSummary, RepoRegistry};
 
 use crate::error::codes;
@@ -44,45 +48,65 @@ pub struct ProjectRepo {
     pub state: String,
 }
 
-/// A name for the repository at `rel` (relative to the project folder `root_name`), unique
-/// among `taken` and safe as one folder name.
-pub(crate) fn pick_name(rel: &str, root_name: &str, taken: &BTreeSet<String>) -> String {
-    let safe = |s: &str| {
-        let s: String = s
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        let s = s.trim_matches('.').to_owned();
-        if s.is_empty() {
-            "repo".to_owned()
-        } else {
-            s
-        }
-    };
-    let (base, long) = if rel == "." {
-        (safe(root_name), safe(root_name))
+/// A name Windows keeps for a device, with or without an extension (`con`, `nul.txt`, `com1`).
+fn reserved_on_windows(name: &str) -> bool {
+    let stem = name
+        .split_once('.')
+        .map_or(name, |(stem, _)| stem)
+        .to_ascii_lowercase();
+    matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        || (stem.len() == 4
+            && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
+/// One folder name made of letters, digits, `.`, `_` and `-`, never empty, never only dots,
+/// never a name Windows reserves.
+fn safe_name(s: &str) -> String {
+    let s: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let s = s.trim_matches('.');
+    if s.is_empty() {
+        "repo".to_owned()
+    } else if reserved_on_windows(s) {
+        format!("repo-{s}")
     } else {
-        (
-            safe(rel.rsplit('/').next().unwrap_or(rel)),
-            safe(&rel.replace('/', "-")),
-        )
+        s.to_owned()
+    }
+}
+
+/// A name for the repository at `rel` (relative to the project folder `root_name`), unique
+/// among `taken` whatever the letter case, and safe as one folder name.
+pub(crate) fn pick_name(rel: &str, root_name: &str, taken: &BTreeSet<String>) -> String {
+    let free = |n: &str| !taken.iter().any(|t| t.eq_ignore_ascii_case(n));
+    let (base, long) = if rel == "." {
+        (safe_name(root_name), safe_name(root_name))
+    } else {
+        let last = rel.rsplit_once('/').map_or(rel, |(_, last)| last);
+        (safe_name(last), safe_name(&rel.replace('/', "-")))
     };
-    if !taken.contains(&base) {
+    if free(&base) {
         return base;
     }
-    if !taken.contains(&long) {
+    if free(&long) {
         return long;
     }
-    (2..)
-        .map(|n| format!("{long}-{n}"))
-        .find(|n| !taken.contains(n))
-        .unwrap_or(long)
+    let mut n = 2u32;
+    loop {
+        let candidate = format!("{long}-{n}");
+        if free(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
 }
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectRepo> {
@@ -108,35 +132,60 @@ fn load(tx: &rusqlite::Connection, project_id: &str) -> rusqlite::Result<Vec<Pro
     Ok(rows)
 }
 
-/// Whether `path` still holds a Git checkout's `.git`.
-fn still_there(path: &str) -> bool {
-    Path::new(path).join(".git").symlink_metadata().is_ok()
+/// Whether `path` is still a Git checkout inside `root` (the canonical project folder). A
+/// folder swapped for a link that leads elsewhere is not.
+fn still_there(path: &str, root: &Path) -> bool {
+    canonicalize(path)
+        .is_ok_and(|real| real.starts_with(root) && real.join(".git").symlink_metadata().is_ok())
 }
 
-fn active_names(tx: &rusqlite::Connection, project_id: &str) -> rusqlite::Result<Vec<String>> {
-    Ok(load(tx, project_id)?
-        .into_iter()
-        .filter(|r| r.state == "active")
-        .map(|r| r.name)
-        .collect())
+/// The identities of the repositories in use, and how many there are.
+fn active_ids(tx: &rusqlite::Connection, project_id: &str) -> rusqlite::Result<(u32, Vec<String>)> {
+    let mut stmt = tx.prepare(
+        "SELECT repo_id FROM project_repos WHERE project_id = ?1 AND state = 'active'
+         ORDER BY repo_id",
+    )?;
+    let ids = stmt
+        .query_map([project_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let count: u32 = tx.query_row(
+        "SELECT COUNT(*) FROM project_repos WHERE project_id = ?1 AND state = 'active'",
+        [project_id],
+        |r| r.get(0),
+    )?;
+    Ok((count, ids))
 }
+
+/// The project folder, canonical, as every recorded path is.
+fn project_root(db: &rusqlite::Connection, project_id: &str) -> Result<PathBuf> {
+    let path: Option<String> = db
+        .query_row(
+            "SELECT path FROM projects WHERE id = ?1",
+            [project_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let path = path.ok_or_else(|| ThreadsError::not_found("project"))?;
+    canonicalize(&path).map_err(|_| ThreadsError::invalid("the project folder is not there"))
+}
+
+fn root_name(root: &Path) -> String {
+    root.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Moves a row (`?2`, its old folder) to the repository's main checkout, keeping its name.
+/// `?7` is the new source, or NULL to keep it.
+const MOVE_ROW: &str =
+    "UPDATE project_repos SET path = ?3, repo_id = ?4, default_branch = ?5, remote_url = ?6,
+       state = 'active', source = COALESCE(?7, source), updated_at = ?8
+     WHERE project_id = ?1 AND path = ?2";
 
 impl Threads {
     /// The project's recorded repositories (paths stay on this computer).
     pub fn project_repo_list(&self, project_id: &str) -> Result<Vec<ProjectRepo>> {
         self.read(|db| Ok(load(db, project_id)?))
-    }
-
-    fn project_root(db: &rusqlite::Connection, project_id: &str) -> Result<PathBuf> {
-        let path: Option<String> = db
-            .query_row(
-                "SELECT path FROM projects WHERE id = ?1",
-                [project_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        path.map(PathBuf::from)
-            .ok_or_else(|| ThreadsError::not_found("project"))
     }
 
     fn record_in(
@@ -147,11 +196,7 @@ impl Threads {
         stamp: &FlowStamp,
     ) -> Result<RecordSummary> {
         self.tx(|tx| {
-            let root = Self::project_root(tx, project_id)?;
-            let root_name = root
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let root = project_root(tx, project_id)?;
             let existing: BTreeMap<String, ProjectRepo> = load(tx, project_id)?
                 .into_iter()
                 .map(|r| (r.path.clone(), r))
@@ -166,12 +211,19 @@ impl Threads {
                 if !f.path.starts_with(&root) {
                     continue;
                 }
-                seen.insert(path.clone());
-                match existing.get(&path) {
-                    Some(r) if r.state == "excluded" => summary.excluded += 1,
-                    Some(r) => {
+                let same_repo = existing
+                    .values()
+                    .find(|r| r.path != path && r.repo_id == f.repo_id);
+                match (existing.get(&path), same_repo) {
+                    (Some(r), _) | (None, Some(r)) if r.state == "excluded" => {
+                        seen.insert(r.path.clone());
+                        summary.excluded += 1;
+                    }
+                    (Some(r), _) => {
+                        seen.insert(path.clone());
                         let moved = r.default_branch != f.default_branch
                             || r.remote_url != f.remote_url
+                            || r.repo_id != f.repo_id
                             || r.state != "active";
                         if moved {
                             summary.changed += 1;
@@ -190,8 +242,30 @@ impl Threads {
                             )?;
                         }
                     }
-                    None => {
-                        let name = pick_name(&f.rel, &root_name, &taken);
+                    // The same repository is listed at another folder: one entry, at its main
+                    // checkout when this is it.
+                    (None, Some(r)) => {
+                        seen.insert(r.path.clone());
+                        if is_main_checkout(&f.path) && !is_main_checkout(Path::new(&r.path)) {
+                            summary.changed += 1;
+                            tx.execute(
+                                MOVE_ROW,
+                                params![
+                                    project_id,
+                                    r.path,
+                                    f.path.to_string_lossy(),
+                                    f.repo_id,
+                                    f.default_branch,
+                                    f.remote_url,
+                                    None::<&str>,
+                                    at
+                                ],
+                            )?;
+                        }
+                    }
+                    (None, None) => {
+                        seen.insert(path.clone());
+                        let name = pick_name(&f.rel, &root_name(&root), &taken);
                         taken.insert(name.clone());
                         summary.added += 1;
                         tx.execute(
@@ -213,7 +287,7 @@ impl Threads {
                 }
             }
             for r in existing.values() {
-                if seen.contains(&r.path) || r.state != "active" || still_there(&r.path) {
+                if seen.contains(&r.path) || r.state != "active" || still_there(&r.path, &root) {
                     continue;
                 }
                 match on_gone {
@@ -234,29 +308,29 @@ impl Threads {
                     }
                 }
             }
-            summary.names = active_names(tx, project_id)?;
-            summary.active = u32::try_from(summary.names.len()).unwrap_or(u32::MAX);
-            ev(
-                EVENT,
-                json!({
-                    "project_id": project_id,
-                    "projectId": project_id,
-                    "by": "flow",
-                    "flow": stamp.flow,
-                    "flowVersion": stamp.flow_version,
-                    "workflowId": stamp.workflow_id,
-                    "trigger": stamp.trigger,
-                    "active": summary.active,
-                    "added": summary.added,
-                    "changed": summary.changed,
-                    "missing": summary.missing,
-                    "forgotten": summary.forgotten,
-                    "excluded": summary.excluded,
-                    "names": summary.names,
-                }),
-            )
-            .tag("projectId", project_id)
-            .emit(tx)?;
+            (summary.active, summary.repo_ids) = active_ids(tx, project_id)?;
+            if summary.added + summary.changed + summary.missing + summary.forgotten > 0 {
+                ev(
+                    EVENT,
+                    json!({
+                        "projectId": project_id,
+                        "by": "flow",
+                        "flow": stamp.flow,
+                        "flowVersion": stamp.flow_version,
+                        "workflowId": stamp.workflow_id,
+                        "trigger": stamp.trigger,
+                        "active": summary.active,
+                        "added": summary.added,
+                        "changed": summary.changed,
+                        "missing": summary.missing,
+                        "forgotten": summary.forgotten,
+                        "excluded": summary.excluded,
+                        "repoIds": summary.repo_ids,
+                    }),
+                )
+                .tag("projectId", project_id)
+                .emit(tx)?;
+            }
             Ok(summary)
         })
     }
@@ -279,7 +353,9 @@ impl Threads {
     }
 
     /// `project.repos.add {project_id, path}`: the person adds a repository. It must be a
-    /// repository's top folder inside the project folder.
+    /// repository's top folder inside the project folder. A linked worktree of a recorded
+    /// repository brings that entry back; the main checkout of one recorded by a linked
+    /// worktree takes its place.
     pub(crate) fn project_repos_add(&self, raw: Value) -> Result<Value> {
         let id = project_id(&raw)?.to_owned();
         let path = raw["path"]
@@ -287,8 +363,7 @@ impl Threads {
             .filter(|p| !p.trim().is_empty())
             .ok_or_else(|| ThreadsError::invalid("path is required"))?;
         let path = crate::service::canonical_dir(path, "path")?;
-        let root = self.read(|db| Self::project_root(db, &id))?;
-        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        let root = self.read(|db| project_root(db, &id))?;
         if !path.starts_with(&root) {
             return Err(ThreadsError::invalid_coded(
                 codes::REPO_OUTSIDE_PROJECT,
@@ -306,30 +381,63 @@ impl Threads {
         let name = self.tx(|tx| {
             let existing = load(tx, &id)?;
             let at = now();
-            let name = match existing.iter().find(|r| r.path == repo_path) {
-                Some(r) => {
-                    tx.execute(
-                        "UPDATE project_repos SET state = 'active', source = 'added',
-                           default_branch = ?3, remote_url = ?4, repo_id = ?5, updated_at = ?6
-                         WHERE project_id = ?1 AND path = ?2",
-                        params![
-                            id,
-                            repo_path,
-                            repo.default_branch,
-                            repo.remote_url,
-                            repo.repo_id,
-                            at
-                        ],
-                    )?;
-                    r.name.clone()
+            let here = existing.iter().find(|r| r.path == repo_path);
+            let same_repo = existing
+                .iter()
+                .find(|r| r.path != repo_path && r.repo_id == repo.repo_id);
+            let (name, changed) = match (here, same_repo) {
+                (Some(r), _) => {
+                    let changed = r.state != "active"
+                        || r.source != "added"
+                        || r.default_branch != repo.default_branch
+                        || r.remote_url != repo.remote_url
+                        || r.repo_id != repo.repo_id;
+                    if changed {
+                        tx.execute(
+                            MOVE_ROW,
+                            params![
+                                id,
+                                r.path,
+                                repo_path,
+                                repo.repo_id,
+                                repo.default_branch,
+                                repo.remote_url,
+                                "added",
+                                at
+                            ],
+                        )?;
+                    }
+                    (r.name.clone(), changed)
                 }
-                None => {
+                (None, Some(r)) => {
+                    let to_main =
+                        is_main_checkout(&repo.path) && !is_main_checkout(Path::new(&r.path));
+                    if to_main {
+                        tx.execute(
+                            MOVE_ROW,
+                            params![
+                                id,
+                                r.path,
+                                repo_path,
+                                repo.repo_id,
+                                repo.default_branch,
+                                repo.remote_url,
+                                "added",
+                                at
+                            ],
+                        )?;
+                    } else if r.state != "active" {
+                        tx.execute(
+                            "UPDATE project_repos SET state = 'active', source = 'added',
+                               updated_at = ?3 WHERE project_id = ?1 AND path = ?2",
+                            params![id, r.path, at],
+                        )?;
+                    }
+                    (r.name.clone(), to_main || r.state != "active")
+                }
+                (None, None) => {
                     let taken = existing.iter().map(|r| r.name.clone()).collect();
-                    let root_name = root
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let name = pick_name(&repo.rel, &root_name, &taken);
+                    let name = pick_name(&repo.rel, &root_name(&root), &taken);
                     tx.execute(
                         "INSERT INTO project_repos (project_id, name, path, repo_id,
                            default_branch, remote_url, source, state, found_at, updated_at)
@@ -344,10 +452,12 @@ impl Threads {
                             at
                         ],
                     )?;
-                    name
+                    (name, true)
                 }
             };
-            person_event(tx, &id, "added")?;
+            if changed {
+                person_event(tx, &id, "added")?;
+            }
             Ok(name)
         })?;
         Ok(json!({"project_id": id, "name": name}))
@@ -362,33 +472,37 @@ impl Threads {
             .filter(|n| !n.is_empty())
             .ok_or_else(|| ThreadsError::invalid("name is required"))?
             .to_owned();
-        self.tx(|tx| {
-            let changed = tx.execute(
-                "UPDATE project_repos SET state = 'excluded', updated_at = ?3
-                 WHERE project_id = ?1 AND name = ?2",
-                params![id, name, now()],
-            )?;
-            if changed == 0 {
+        let name = self.tx(|tx| {
+            let Some(row) = load(tx, &id)?
+                .into_iter()
+                .find(|r| r.name.eq_ignore_ascii_case(&name))
+            else {
                 return Err(ThreadsError::not_found("repository"));
+            };
+            if row.state != "excluded" {
+                tx.execute(
+                    "UPDATE project_repos SET state = 'excluded', updated_at = ?3
+                     WHERE project_id = ?1 AND path = ?2",
+                    params![id, row.path, now()],
+                )?;
+                person_event(tx, &id, "removed")?;
             }
-            person_event(tx, &id, "removed")?;
-            Ok(())
+            Ok(row.name)
         })?;
         Ok(json!({"project_id": id, "name": name, "state": "excluded"}))
     }
 }
 
 fn person_event(tx: &rusqlite::Transaction<'_>, project_id: &str, change: &str) -> Result<()> {
-    let names = active_names(tx, project_id)?;
+    let (active, ids) = active_ids(tx, project_id)?;
     ev(
         EVENT,
         json!({
-            "project_id": project_id,
             "projectId": project_id,
             "by": "person",
             "change": change,
-            "active": names.len(),
-            "names": names,
+            "active": active,
+            "repoIds": ids,
         }),
     )
     .tag("projectId", project_id)
@@ -443,6 +557,16 @@ mod tests {
     }
 
     #[test]
+    fn names_differing_only_in_case_are_the_same_name() {
+        assert_eq!(pick_name("Web", "p", &taken(&["web"])), "Web-2");
+        assert_eq!(pick_name("x/API", "p", &taken(&["api"])), "x-API");
+        assert_eq!(
+            pick_name("x/API", "p", &taken(&["api", "X-api"])),
+            "x-API-2"
+        );
+    }
+
+    #[test]
     fn a_name_is_always_one_safe_folder_name() {
         assert_eq!(pick_name("my app", "p", &taken(&[])), "my-app");
         assert_eq!(pick_name("..", "p", &taken(&[])), "repo");
@@ -452,5 +576,34 @@ mod tests {
             let n = pick_name(name, "p", &taken(&[]));
             assert!(!n.contains('/') && n != "." && n != "..", "{n}");
         }
+    }
+
+    #[test]
+    fn names_windows_keeps_for_devices_are_never_used() {
+        for reserved in [
+            "con", "CON", "nul", "aux", "prn", "com1", "LPT9", "nul.txt", "Con.d",
+        ] {
+            let n = pick_name(&format!("x/{reserved}"), "p", &taken(&[]));
+            assert!(!reserved_on_windows(&n), "{reserved} -> {n}");
+            assert!(n.starts_with("repo-"), "{reserved} -> {n}");
+        }
+        for fine in [
+            "com",
+            "com0",
+            "com10",
+            "console",
+            "lpt",
+            "nullable",
+            "auxiliary",
+        ] {
+            assert!(!reserved_on_windows(fine), "{fine}");
+            assert_eq!(pick_name(&format!("x/{fine}"), "p", &taken(&[])), fine);
+        }
+    }
+
+    #[test]
+    fn one_canonical_form_only() {
+        let banned = ["std::fs::", "canonicalize("].concat();
+        assert!(!include_str!("project_repos.rs").contains(&banned));
     }
 }

@@ -12,9 +12,14 @@
 //! The first shared flow is `project.repos.discover`: find the project's repositories
 //! (`repos.find`), record them (`repos.record`), and report what changed (`repos.report`).
 //!
-//! Privacy: repository paths and remote addresses stay in local tables (`repos_found` here,
-//! the project's repository list on the host). Run outputs and events carry counts, the
-//! bounds that applied and repository names only.
+//! Loading: each definition is checked when the app loads it (its id, a version of 1 or more,
+//! at least one trigger, known primitives, and parameters each primitive takes). One that
+//! fails is off by itself, with its reason; the other flows still run. The definition format
+//! is `flows/shared-flow.schema.json`.
+//!
+//! Privacy: repository paths, remote addresses and names (which come from folder names) stay
+//! in local tables (`repos_found` here, the project's repository list on the host). Run
+//! outputs and events carry counts, the bounds that applied and repository identities only.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -35,6 +40,8 @@ pub const REPOS_DISCOVER: &str = "project.repos.discover";
 pub const REPOS_EVENT: &str = "PROJECT.REPOS.DISCOVERED";
 /// Recorded by `repos.find`: counts and the bounds that applied.
 pub const FOUND_EVENT: &str = "PROJECT.REPOS.FOUND";
+/// Recorded when a start asks for a shipped flow whose definition did not load.
+pub const DISABLED_EVENT: &str = "WORKFLOW.SHARED_FLOW.DISABLED";
 
 /// Every shared flow the app ships, as `(id, definition)`.
 const SHIPPED: &[(&str, &str)] = &[(
@@ -114,25 +121,110 @@ pub fn primitive(id: &str) -> Option<&'static Primitive> {
     PRIMITIVES.iter().find(|p| p.id == id)
 }
 
-/// The shipped shared flows. A definition that does not parse is a build defect: the
-/// `every_shipped_flow_is_well_formed` test keeps it from shipping.
+/// A definition that did not load, and why. Only that flow is off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Broken {
+    pub id: String,
+    pub reason: String,
+}
+
+/// The definitions a load produced.
+#[derive(Debug, Clone, Default)]
+pub struct Loaded {
+    pub flows: Vec<SharedFlow>,
+    pub broken: Vec<Broken>,
+}
+
+impl Loaded {
+    pub fn flow(&self, id: &str) -> Option<&SharedFlow> {
+        self.flows.iter().find(|f| f.id == id)
+    }
+
+    pub fn broken(&self, id: &str) -> Option<&Broken> {
+        self.broken.iter().find(|b| b.id == id)
+    }
+}
+
+/// Loads `files` (`(id, definition)`), checking each one; a bad one is set aside with its
+/// reason and never stops the others.
+pub fn load(files: &[(&str, &str)]) -> Loaded {
+    let mut loaded = Loaded::default();
+    for (id, text) in files {
+        match check(id, text) {
+            Ok(flow) => loaded.flows.push(flow),
+            Err(reason) => loaded.broken.push(Broken {
+                id: (*id).to_owned(),
+                reason,
+            }),
+        }
+    }
+    loaded
+}
+
+fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
+    let flow: SharedFlow =
+        serde_json::from_str(text).map_err(|e| format!("the definition does not parse: {e}"))?;
+    if flow.id != id {
+        return Err(format!("the definition names another id, {}", flow.id));
+    }
+    if flow.version < 1 {
+        return Err("the version must be 1 or more".into());
+    }
+    if flow.triggers.is_empty() {
+        return Err("the flow has no trigger".into());
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for stage in &flow.stages {
+        let StageDef::Action {
+            stage_id,
+            action,
+            params,
+        } = stage
+        else {
+            return Err("a shared flow's steps are actions".into());
+        };
+        if !ids.insert(stage_id.as_str()) {
+            return Err(format!("step {stage_id} is named twice"));
+        }
+        check_params(action, params).map_err(|e| format!("step {stage_id}: {e}"))?;
+    }
+    if flow.stages.is_empty() {
+        return Err("the flow has no step".into());
+    }
+    Ok(flow)
+}
+
+/// Whether `params` are what the primitive `action` takes.
+fn check_params(action: &str, params: &Value) -> Result<()> {
+    match action {
+        "repos.find" => params_of::<tamma_git::repos::FindParams>(action, params).map(drop),
+        "repos.record" => params_of::<RecordParams>(action, params).map(drop),
+        "repos.report" => params_of::<ReportParams>(action, params).map(drop),
+        other => Err(WorkflowError::invalid(format!(
+            "no primitive action named {other}"
+        ))),
+    }
+}
+
+/// The shipped definitions, checked once.
+pub fn loaded() -> &'static Loaded {
+    static LOADED: OnceLock<Loaded> = OnceLock::new();
+    LOADED.get_or_init(|| load(SHIPPED))
+}
+
+/// The shipped flows that loaded.
 pub fn shipped() -> &'static [SharedFlow] {
-    static FLOWS: OnceLock<Vec<SharedFlow>> = OnceLock::new();
-    FLOWS.get_or_init(|| {
-        SHIPPED
-            .iter()
-            .map(|(id, text)| {
-                let flow: SharedFlow = serde_json::from_str(text)
-                    .unwrap_or_else(|e| panic!("shipped flow {id} does not parse: {e}"));
-                assert_eq!(flow.id, *id, "shipped flow file names another id");
-                flow
-            })
-            .collect()
-    })
+    &loaded().flows
 }
 
 pub fn shared_flow(id: &str) -> Option<&'static SharedFlow> {
-    shipped().iter().find(|f| f.id == id)
+    loaded().flow(id)
+}
+
+/// Whether `id` names a shipped shared flow, loaded or not: only `workflow.shared.run`
+/// starts one.
+pub fn is_shared_flow(id: &str) -> bool {
+    SHIPPED.iter().any(|(shipped, _)| *shipped == id)
 }
 
 /// The shared flows as workflow definitions, for the catalog.
@@ -168,7 +260,8 @@ pub struct FlowStamp {
     pub flow: String,
     pub flow_version: u32,
     pub workflow_id: String,
-    pub trigger: String,
+    /// The trigger `workflow.shared.run` checked against the flow's list.
+    pub trigger: Option<String>,
 }
 
 /// What `repos.record` changed in a project's repository list. Counts and names only.
@@ -185,8 +278,8 @@ pub struct RecordSummary {
     pub forgotten: u32,
     /// Found repositories the person took out of the list: they stay out.
     pub excluded: u32,
-    /// The names of the repositories in use.
-    pub names: Vec<String>,
+    /// The identities of the repositories in use (never a name: names come from folders).
+    pub repo_ids: Vec<String>,
 }
 
 /// The host's project repository list (the thread runtime keeps it).
@@ -218,13 +311,6 @@ fn done(output: Value) -> Step {
     }
 }
 
-fn trigger_of(wf: &WorkflowRow) -> String {
-    wf.params["input"]["trigger"]
-        .as_str()
-        .unwrap_or("person-request")
-        .to_owned()
-}
-
 /// The output of the step that ran `action` (a flow names its own steps).
 fn output_of(wf: &WorkflowRow, action: &str) -> Value {
     wf.graph
@@ -240,12 +326,30 @@ fn output_of(wf: &WorkflowRow, action: &str) -> Value {
         .unwrap_or_default()
 }
 
+/// Whether a finished run's outputs say a step failed (it does not count as a recent run).
+fn any_step_failed(outputs: &str) -> bool {
+    serde_json::from_str::<serde_json::Map<String, Value>>(outputs).is_ok_and(|steps| {
+        steps
+            .values()
+            .any(|o| o["outcome"] == "failed" || o["result"] == "failed")
+    })
+}
+
+/// The kind of a search error, without its text (which can name a folder).
+fn find_error(e: &tamma_git::GitError) -> &'static str {
+    match e {
+        tamma_git::GitError::UnsafePath(_) => "refused",
+        tamma_git::GitError::Io(_) => "io",
+        _ => "git",
+    }
+}
+
 fn stamp(wf: &WorkflowRow) -> FlowStamp {
     FlowStamp {
         flow: wf.definition_id.clone(),
         flow_version: wf.definition_version,
         workflow_id: wf.workflow_id.clone(),
-        trigger: trigger_of(wf),
+        trigger: wf.params["input"]["trigger"].as_str().map(str::to_owned),
     }
 }
 
@@ -277,34 +381,31 @@ impl Workflows {
         action: &str,
         params: &Value,
     ) -> Result<Step> {
+        check_params(action, params)?;
         match action {
             "repos.find" => self.repos_find(wf, params_of(action, params)?),
             "repos.record" => self.repos_record(wf, &params_of::<RecordParams>(action, params)?),
-            "repos.report" => {
-                params_of::<ReportParams>(action, params)?;
-                self.repos_report(wf, stage_id)
-            }
-            other => Err(WorkflowError::invalid(format!(
-                "no primitive action named {other}"
-            ))),
+            _ => self.repos_report(wf, stage_id),
         }
     }
 
     fn repos_find(&self, wf: &WorkflowRow, ask: tamma_git::repos::FindParams) -> Result<Step> {
-        let project = wf.params["repo_path"].as_str().map(PathBuf::from);
-        let git = match self.cfg.ports.workspace.as_ref() {
-            Some(ws) => Some(ws.git().clone()),
-            None => tamma_git::Git::system().ok(),
+        let failed = |reason: &str| Ok(done(json!({"outcome": "failed", "reason": reason})));
+        // The project's own folder, looked up by its id: never a folder a caller passed in.
+        let Some(project) = self.hygiene_folder(&wf.project_id)? else {
+            return failed("no_folder");
         };
-        let (Some(project), Some(git)) = (project, git) else {
-            return Ok(done(
-                json!({"outcome": "failed", "reason": "no_folder_or_git"}),
-            ));
+        let git = match self.cfg.ports.workspace.as_ref() {
+            Some(ws) => ws.git().clone(),
+            None => match tamma_git::Git::system() {
+                Ok(git) => git,
+                Err(_) => return failed("git_missing"),
+            },
         };
         let found = match tamma_git::repos::find(&git, &project, &ask) {
             Ok(found) => found,
-            // The error can name a folder: it is never logged or stored.
-            Err(_) => return Ok(done(json!({"outcome": "failed", "reason": "refused"}))),
+            // The error can name a folder: only its kind is kept.
+            Err(e) => return failed(find_error(&e)),
         };
         let facts = json!({
             "outcome": "found",
@@ -430,7 +531,7 @@ impl Workflows {
                     "missing": n(&record, "missing"),
                     "forgotten": n(&record, "forgotten"),
                     "excluded": n(&record, "excluded"),
-                    "names": record["names"],
+                    "repoIds": record["repo_ids"],
                 }),
             )
             .tag("projectId", &wf.project_id)
@@ -440,13 +541,35 @@ impl Workflows {
         Ok(done(json!({"outcome": "reported", "result": outcome})))
     }
 
-    /// `flow.shared.run {flow_id, project_id, trigger, wait?}`: starts a shared flow for a
-    /// project when the flow declares the trigger and its rule allows it. A run already going
-    /// is reused. An unknown or removed project starts nothing.
+    /// `workflow.shared.run {flow_id, project_id, trigger, wait?}`: starts a shared flow for a
+    /// project when the flow declares the trigger and its rule allows it. Never silent: a run
+    /// already going (it may wait on the person) is answered with its status, and a skipped
+    /// start says why. Two triggers at once start one run. An unknown or removed project
+    /// starts nothing.
     pub fn shared_flow_run(&self, raw: Value, principal: &str) -> Result<Value> {
+        self.shared_flow_run_in(loaded(), raw, principal)
+    }
+
+    /// [`Self::shared_flow_run`] over the definitions in `flows`.
+    pub fn shared_flow_run_in(&self, flows: &Loaded, raw: Value, principal: &str) -> Result<Value> {
         let flow_id = raw["flow_id"].as_str().unwrap_or_default();
-        let flow =
-            shared_flow(flow_id).ok_or_else(|| WorkflowError::invalid("unknown shared flow"))?;
+        if let Some(off) = flows.broken(flow_id) {
+            self.tx(|tx| {
+                ev(
+                    DISABLED_EVENT,
+                    json!({"flow": off.id, "reason": off.reason}),
+                )
+                .emit(tx)
+            })?;
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                "WORKFLOW.SHARED_FLOW.DISABLED",
+                format!("The shared flow {} is off: {}", off.id, off.reason),
+            ));
+        }
+        let flow = flows
+            .flow(flow_id)
+            .ok_or_else(|| WorkflowError::invalid("unknown shared flow"))?;
         let project_id = raw["project_id"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
@@ -456,12 +579,11 @@ impl Workflows {
             .triggers
             .get(trigger)
             .ok_or_else(|| WorkflowError::invalid("this flow does not start on that trigger"))?;
-        let skipped = |workflow_id: Option<String>| json!({"flow_id": flow.id, "skipped": true, "workflow_id": workflow_id});
         let latest = |active: bool| {
             self.read(|c| {
                 Ok(c.query_row(
                     &format!(
-                        "SELECT workflow_id, status, updated_at FROM workflows
+                        "SELECT workflow_id, status, updated_at, outputs FROM workflows
                          WHERE definition_id = ?1 AND project_id = ?2 AND dry_run = 0 {}
                          ORDER BY created_at DESC, rowid DESC LIMIT 1",
                         if active {
@@ -476,44 +598,67 @@ impl Workflows {
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
                             r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
                         ))
                     },
                 )
                 .optional()?)
             })
         };
-        if let Some((id, _, _)) = latest(true)? {
-            return Ok(skipped(Some(id)));
-        }
-        if let (Some(within), Some((id, status, at))) =
-            (rule.skip_if_completed_within_secs, latest(false)?)
-        {
-            if status == "completed" && self.secs_since(&at) < within {
-                return Ok(skipped(Some(id)));
-            }
-        }
-        let Some(folder) = self.hygiene_folder(project_id)? else {
-            return Ok(skipped(None));
+        let reply = |workflow_id: &str, skipped: Option<&str>| -> Result<Value> {
+            let run = self.workflow_status(json!({"workflow_id": workflow_id}))?;
+            Ok(json!({
+                "flow_id": flow.id,
+                "skipped": skipped.is_some(),
+                "reason": skipped,
+                "workflow_id": workflow_id,
+                "status": run["status"],
+                // The run's facts (counts and the bounds that applied; never a path).
+                "outputs": run["outputs"],
+            }))
         };
-        let started = self.workflow_start(
-            json!({
-                "definition_id": flow.id,
-                "project_id": project_id,
-                "repo_path": folder.to_string_lossy(),
-                "input": {"trigger": trigger},
-                "wait": raw["wait"].as_bool().unwrap_or(false),
-            }),
-            principal,
-        )?;
-        // The run's facts (counts and the bounds that applied; never a path).
-        let run = self.workflow_status(json!({"workflow_id": started["workflow_id"]}))?;
-        Ok(json!({
-            "flow_id": flow.id,
-            "skipped": false,
-            "workflow_id": started["workflow_id"],
-            "status": run["status"],
-            "outputs": run["outputs"],
-        }))
+        let workflow_id = {
+            let _one_start = crate::service::lock(&self.shared_flow_starts);
+            if let Some((id, ..)) = latest(true)? {
+                id
+            } else {
+                if let (Some(within), Some((id, status, at, outputs))) =
+                    (rule.skip_if_completed_within_secs, latest(false)?)
+                {
+                    if status == "completed"
+                        && !any_step_failed(&outputs)
+                        && self.secs_since(&at) < within
+                    {
+                        return reply(&id, Some("recent"));
+                    }
+                }
+                let Some(folder) = self.hygiene_folder(project_id)? else {
+                    return Ok(json!({
+                        "flow_id": flow.id,
+                        "skipped": true,
+                        "reason": "no_project",
+                        "workflow_id": null,
+                    }));
+                };
+                let started = self.start_shared_flow(
+                    json!({
+                        "definition_id": flow.id,
+                        "project_id": project_id,
+                        "repo_path": folder.to_string_lossy(),
+                        "input": {"trigger": trigger},
+                        // Driven below, outside the lock, so a trigger arriving meanwhile sees it.
+                        "wait": false,
+                    }),
+                    principal,
+                )?;
+                serde_json::from_value::<String>(started["workflow_id"].clone())?
+            }
+        };
+        // One driver per run: a caller that waits on a run already going waits for its driver.
+        if raw["wait"].as_bool().unwrap_or(false) {
+            self.drive(&workflow_id)?;
+        }
+        reply(&workflow_id, None)
     }
 }
 
@@ -522,30 +667,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_shipped_flow_is_well_formed() {
-        assert_eq!(shipped().len(), SHIPPED.len());
-        for flow in shipped() {
-            assert!(flow.version >= 1, "{}", flow.id);
-            assert!(!flow.triggers.is_empty(), "{}", flow.id);
-            for stage in &flow.stages {
-                let StageDef::Action { action, params, .. } = stage else {
-                    panic!("{}: a shared flow's steps are actions", flow.id);
-                };
-                assert!(primitive(action).is_some(), "{}: unknown {action}", flow.id);
-                // Each step's parameters are what its primitive takes.
-                match action.as_str() {
-                    "repos.find" => {
-                        params_of::<tamma_git::repos::FindParams>(action, params).unwrap();
-                    }
-                    "repos.record" => {
-                        params_of::<RecordParams>(action, params).unwrap();
-                    }
-                    "repos.report" => {
-                        params_of::<ReportParams>(action, params).unwrap();
-                    }
-                    other => panic!("no parameter check for {other}"),
-                }
-            }
+    fn every_shipped_flow_loads() {
+        let loaded = load(SHIPPED);
+        assert!(loaded.broken.is_empty(), "{:?}", loaded.broken);
+        assert_eq!(loaded.flows.len(), SHIPPED.len());
+        assert!(SHIPPED.iter().all(|(id, _)| is_shared_flow(id)));
+        assert!(!is_shared_flow("work"));
+    }
+
+    fn discover_with(edit: impl FnOnce(&mut Value)) -> String {
+        let mut flow: Value = serde_json::from_str(SHIPPED[0].1).unwrap();
+        edit(&mut flow);
+        flow.to_string()
+    }
+
+    #[test]
+    fn a_bad_definition_is_off_by_itself_and_says_why() {
+        let bad_version = discover_with(|f| f["version"] = json!(0));
+        let unknown_action = discover_with(|f| f["stages"][1]["action"] = json!("repos.erase"));
+        let bad_param = discover_with(|f| f["stages"][0]["params"]["max_depth"] = json!("deep"));
+        let extra_param = discover_with(|f| f["stages"][2]["params"]["loud"] = json!(true));
+        let no_trigger = discover_with(|f| f["triggers"] = json!({}));
+        let twice = discover_with(|f| f["stages"][1]["stage_id"] = json!("find"));
+        let other_id = discover_with(|f| f["id"] = json!("project.repos.other"));
+        let cases = [
+            ("bad-version", bad_version.as_str(), "version"),
+            ("unknown-action", unknown_action.as_str(), "repos.erase"),
+            ("bad-param", bad_param.as_str(), "repos.find"),
+            ("extra-param", extra_param.as_str(), "repos.report"),
+            ("no-trigger", no_trigger.as_str(), "trigger"),
+            ("twice", twice.as_str(), "twice"),
+            ("other-id", other_id.as_str(), "another id"),
+            ("bad-json", "{\"id\": ", "does not parse"),
+        ];
+        for (id, text, why) in cases {
+            // Each one under its own id, beside the good shipped flow.
+            let text = text.replace(REPOS_DISCOVER, id);
+            let loaded = load(&[(id, &text), SHIPPED[0]]);
+            assert!(loaded.flow(REPOS_DISCOVER).is_some(), "{id}");
+            assert!(loaded.flow(id).is_none(), "{id}");
+            let off = loaded.broken(id).unwrap();
+            assert!(off.reason.contains(why), "{id}: {}", off.reason);
         }
     }
 
@@ -560,8 +722,10 @@ mod tests {
         assert_eq!(find.max_depth, 3);
         assert_eq!(find.roots, ["."]);
         assert!(find.skip.iter().any(|s| s == "node_modules"));
+        assert!(!find.descend_into_repos);
+        assert_eq!(find.skip_case, tamma_git::repos::SkipCase::Platform);
         // The defaults sit under the code's floors, so they apply as written.
-        assert_eq!(find.clamped(), find);
+        assert_eq!(find.clamped_to(tamma_git::repos::FLOORS), find);
         assert_eq!(
             flow.triggers["project-opened"].skip_if_completed_within_secs,
             Some(600)

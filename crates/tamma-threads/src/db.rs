@@ -409,7 +409,8 @@ pub fn open(path: &Path) -> Result<Connection> {
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS project_repos (
                 project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-                name TEXT NOT NULL,
+                -- Unique without case: `Web` and `web` would be one folder on macOS and Windows.
+                name TEXT NOT NULL COLLATE NOCASE,
                 path TEXT NOT NULL,
                 repo_id TEXT NOT NULL,
                 default_branch TEXT,

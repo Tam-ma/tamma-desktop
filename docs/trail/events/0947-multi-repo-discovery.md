@@ -30,7 +30,26 @@ remote URL. Paths and remote URLs stay in local tables and local replies: events
 carry names and counts only. A person can add a repo by path (it must be inside the project
 folder; one outside is refused) or remove one (it stays out of later scans until added again).
 
+The review of #947 found two blockers. On Windows, the search compared folders in two
+canonical forms (`std::fs::canonicalize` gives `\\?\C:\...`; the repository identity uses
+`tamma_core::paths::canonicalize`), so it found nothing and every add was refused. And
+recording was a level-10 action: before the tutorial it parked a question, so a first-time
+person adding a single-repo project got a new approval card. CI's
+`the_kit_answers_real_approvals_but_never_desktop_cards` proved it (three approvals instead of
+two). Recording is now level 0, Tamma's own bookkeeping, and a run already going answers every
+trigger with its status. The other fixes made more of the search the flow's (whether to look
+inside a found repository, how skip patterns treat letter case), let a bad definition turn off
+only itself, start shared flows only through `workflow.shared.run`, clear the found folders when
+a run ends, list a repository once at its main checkout, keep names (which come from folder
+names) out of events, and start one run when two triggers come at once.
+
 ## What we learned
+Two canonical forms of one path never compare equal on Windows. A feature that compares paths
+uses one canonicalizer, and a test bans the other in its modules.
+
+A step a first-time person sees is a behaviour change, even when the step "only asks". Tamma's
+own bookkeeping belongs at level 0, like the repository check's own records.
+
 A flow definition that only names primitives keeps the policy portable: the SaaS can run the same
 file, and a test can read the defaults from the file instead of copying them.
 

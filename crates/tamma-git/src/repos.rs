@@ -1,35 +1,70 @@
 //! `repos.find`: the bounded search for the Git repositories under a project folder.
 //!
-//! The shared local flow `project.repos.discover` decides where to look, how deep and what to
-//! skip ([`FindParams`]); this primitive only enforces the floors a flow can never loosen:
+//! The shared local flow `project.repos.discover` decides where to look, how deep, what to
+//! skip and whether to look inside a found repository ([`FindParams`]); this primitive only
+//! enforces the floors a flow can never loosen ([`FLOORS`]):
 //!
-//! * every request is clamped to [`CAP_DEPTH`], [`CAP_ENTRIES`] and [`CAP_DEADLINE`], and the
-//!   result says which values applied and whether the search stopped at a limit;
+//! * every request is clamped to the floors' depth, entries and deadline, and the result says
+//!   which values applied and whether the search stopped at a limit;
 //! * symbolic links are never followed, and every searched folder stays inside the project
 //!   folder (a start folder that is absolute, climbs out with `..` or resolves outside is
 //!   refused);
-//! * a found repository is never searched inside: its submodules and nested repositories are
-//!   not separate project repositories unless the person adds them;
+//! * a `.git` folder is never searched;
 //! * Git runs only in a folder that holds `.git`, through the hardened runner, and only reads
 //!   (`rev-parse`, `symbolic-ref`, `remote`). A remote's address is kept without any user name
 //!   or password in it.
+//!
+//! Folders are compared in one canonical form, `tamma_core::paths::canonicalize` (on Windows
+//! without the `\\?\` prefix), the same form the repository identity and the project list use.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tamma_core::paths::canonicalize;
 
 use crate::error::{GitError, Result};
 use crate::repo_lock::RepoIdentity;
 use crate::runner::Git;
 
-/// The deepest a search may go below a start folder, whatever the flow asks.
-pub const CAP_DEPTH: u32 = 6;
-/// The most folder entries a search may read, whatever the flow asks.
-pub const CAP_ENTRIES: u32 = 50_000;
-/// The longest a search may run, whatever the flow asks.
-pub const CAP_DEADLINE: Duration = Duration::from_secs(10);
+/// The most a search may do, whatever a flow asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caps {
+    /// Folder levels below a start folder.
+    pub depth: u32,
+    /// Folder entries read.
+    pub entries: u32,
+    /// Milliseconds spent.
+    pub deadline_ms: u64,
+}
+
+/// The floors every search runs under.
+pub const FLOORS: Caps = Caps {
+    depth: 6,
+    entries: 50_000,
+    deadline_ms: 10_000,
+};
+
+/// How skip patterns compare with folder names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipCase {
+    /// As the computer's file system usually does: ignoring case on macOS and Windows.
+    Platform,
+    Sensitive,
+    Insensitive,
+}
+
+impl SkipCase {
+    fn ignores_case(self) -> bool {
+        match self {
+            SkipCase::Platform => cfg!(any(target_os = "macos", windows)),
+            SkipCase::Sensitive => false,
+            SkipCase::Insensitive => true,
+        }
+    }
+}
 
 /// What the flow asks for. Every field is the flow's: none has a default here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +77,11 @@ pub struct FindParams {
     /// Folder names never searched: exact names, or patterns where `*` matches any run of
     /// characters (`.*` skips hidden folders). A pattern never holds a path separator.
     pub skip: Vec<String>,
+    /// How `skip` compares with folder names.
+    pub skip_case: SkipCase,
+    /// Keep looking inside a found repository, for repositories it holds but does not track
+    /// (a meta-repository with ignored sub-clones). Its `.git` folder is never searched.
+    pub descend_into_repos: bool,
     /// The most folder entries to read before stopping.
     pub max_entries: u32,
     /// The longest to search before stopping, in milliseconds.
@@ -49,15 +89,13 @@ pub struct FindParams {
 }
 
 impl FindParams {
-    /// The request with every bound clamped to the floors.
-    pub fn clamped(&self) -> FindParams {
-        let deadline_cap = u64::try_from(CAP_DEADLINE.as_millis()).unwrap_or(u64::MAX);
+    /// The request with every bound clamped to `caps`.
+    pub fn clamped_to(&self, caps: Caps) -> FindParams {
         FindParams {
-            roots: self.roots.clone(),
-            max_depth: self.max_depth.min(CAP_DEPTH),
-            skip: self.skip.clone(),
-            max_entries: self.max_entries.min(CAP_ENTRIES),
-            deadline_ms: self.deadline_ms.min(deadline_cap),
+            max_depth: self.max_depth.min(caps.depth),
+            max_entries: self.max_entries.min(caps.entries),
+            deadline_ms: self.deadline_ms.min(caps.deadline_ms),
+            ..self.clone()
         }
     }
 }
@@ -95,24 +133,25 @@ pub struct Found {
     pub applied: FindParams,
 }
 
-/// Searches `project` (an absolute folder) with the flow's `params`, clamped to the floors.
+/// Searches `project` (an absolute folder) with the flow's `params`, under [`FLOORS`].
 pub fn find(git: &Git, project: &Path, params: &FindParams) -> Result<Found> {
-    find_with_clock(git, project, params, &Instant::now)
+    find_with(git, project, params, FLOORS, &Instant::now)
 }
 
-/// [`find`] with the clock passed in, so a test can reach the deadline.
-pub fn find_with_clock(
+/// [`find`] under `caps` with the clock passed in, so a test can reach each limit.
+pub fn find_with(
     git: &Git,
     project: &Path,
     params: &FindParams,
+    caps: Caps,
     clock: &dyn Fn() -> Instant,
 ) -> Result<Found> {
-    let applied = params.clamped();
+    let applied = params.clamped_to(caps);
     let unsafe_path = |why: &str| GitError::UnsafePath(why.to_owned());
     if !project.is_absolute() {
         return Err(unsafe_path("the project folder must be absolute"));
     }
-    let project = std::fs::canonicalize(project).map_err(|_| unsafe_path("project folder"))?;
+    let project = canonicalize(project)?;
     if !project.is_dir() {
         return Err(unsafe_path("the project folder is not a folder"));
     }
@@ -127,12 +166,12 @@ pub fn find_with_clock(
     for root in &applied.roots {
         starts.push(start_folder(&project, root)?);
     }
+    let ignore_case = applied.skip_case.ignores_case();
 
     let started = clock();
     let deadline = Duration::from_millis(applied.deadline_ms);
     let mut entries: u32 = 0;
     let mut limited = None;
-    let mut seen = BTreeSet::new();
     let mut repos = Vec::new();
     let mut queue: VecDeque<(PathBuf, u32)> = starts.into_iter().map(|s| (s, 0)).collect();
     'walk: while let Some((dir, depth)) = queue.pop_front() {
@@ -142,11 +181,10 @@ pub fn find_with_clock(
         }
         if dir.join(".git").symlink_metadata().is_ok() {
             if let Some(repo) = repository_at(git, &project, &dir) {
-                if seen.insert(repo.repo_id.clone()) {
-                    repos.push(repo);
+                keep(&mut repos, repo);
+                if !applied.descend_into_repos {
+                    continue;
                 }
-                // A repository is never searched inside.
-                continue;
             }
         }
         if depth >= applied.max_depth {
@@ -169,7 +207,12 @@ pub fn find_with_clock(
             }
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if applied.skip.iter().any(|p| name_matches(p, name)) {
+            if name.eq_ignore_ascii_case(".git")
+                || applied
+                    .skip
+                    .iter()
+                    .any(|p| name_matches(p, name, ignore_case))
+            {
                 continue;
             }
             children.push(entry.path());
@@ -184,6 +227,27 @@ pub fn find_with_clock(
         entries,
         applied,
     })
+}
+
+/// Whether `dir` is a repository's main checkout (its `.git` is a folder), not a linked
+/// worktree (whose `.git` is a file).
+pub fn is_main_checkout(dir: &Path) -> bool {
+    dir.join(".git")
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir())
+}
+
+/// Adds `repo` to `repos` once per repository: a main checkout replaces a linked worktree of
+/// the same repository found before it.
+fn keep(repos: &mut Vec<FoundRepo>, repo: FoundRepo) {
+    match repos.iter_mut().find(|r| r.repo_id == repo.repo_id) {
+        Some(kept) => {
+            if !is_main_checkout(&kept.path) && is_main_checkout(&repo.path) {
+                *kept = repo;
+            }
+        }
+        None => repos.push(repo),
+    }
 }
 
 /// The start folder `root` names inside `project`, refused when it could leave it.
@@ -204,7 +268,7 @@ fn start_folder(project: &Path, root: &str) -> Result<PathBuf> {
     {
         return Err(refuse());
     }
-    let real = std::fs::canonicalize(&joined).map_err(|_| refuse())?;
+    let real = canonicalize(&joined).map_err(|_| refuse())?;
     if !real.starts_with(project) || !real.is_dir() {
         return Err(refuse());
     }
@@ -214,14 +278,14 @@ fn start_folder(project: &Path, root: &str) -> Result<PathBuf> {
 /// The repository whose top folder is `dir` (inside `project`), or `None` when `dir` is not
 /// one. The same reads and credential cut as [`find`], for a folder the person names.
 pub fn describe(git: &Git, project: &Path, dir: &Path) -> Option<FoundRepo> {
-    let project = std::fs::canonicalize(project).ok()?;
+    let project = canonicalize(project).ok()?;
     repository_at(git, &project, dir)
 }
 
 /// The repository whose top folder is `dir`, or `None` when `dir` is not one.
 fn repository_at(git: &Git, project: &Path, dir: &Path) -> Option<FoundRepo> {
     let id = RepoIdentity::discover(git, dir).ok()?;
-    let dir = std::fs::canonicalize(dir).ok()?;
+    let dir = canonicalize(dir).ok()?;
     if id.toplevel != dir || !dir.starts_with(project) {
         return None;
     }
@@ -274,19 +338,24 @@ fn repository_at(git: &Git, project: &Path, dir: &Path) -> Option<FoundRepo> {
     })
 }
 
-/// `url` with any `user:password@` removed from a `scheme://` address.
+/// `url` with any `user:password@` removed from a `scheme://` address. Everything up to the
+/// last `@` goes, even across a `/` (a password may hold one): an `@` in the path cuts the
+/// address short, but a password is never kept.
 pub fn without_credentials(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_owned();
     };
-    let host_end = rest.find('/').unwrap_or(rest.len());
-    let (authority, path) = rest.split_at(host_end);
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    format!("{scheme}://{host}{path}")
+    match rest.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://{host}"),
+        None => url.to_owned(),
+    }
 }
 
 /// Whether `name` matches `pattern`, where `*` matches any run of characters.
-fn name_matches(pattern: &str, name: &str) -> bool {
+fn name_matches(pattern: &str, name: &str, ignore_case: bool) -> bool {
+    if ignore_case {
+        return name_matches(&pattern.to_lowercase(), &name.to_lowercase(), false);
+    }
     let parts: Vec<&str> = pattern.split('*').collect();
     if parts.len() == 1 {
         return pattern == name;
@@ -331,9 +400,29 @@ mod tests {
             roots: vec![".".into()],
             max_depth: depth,
             skip: vec![".*".into(), "node_modules".into(), "target".into()],
+            skip_case: SkipCase::Sensitive,
+            descend_into_repos: false,
             max_entries: 1000,
             deadline_ms: 60_000,
         }
+    }
+
+    fn commit(dir: &Path) {
+        let g = git();
+        std::fs::write(dir.join("f"), "x").unwrap();
+        g.cmd(dir).args(["add", "f"]).run().unwrap();
+        g.cmd(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-qm",
+                "x",
+            ])
+            .run()
+            .unwrap();
     }
 
     fn rels(found: &Found) -> Vec<&str> {
@@ -416,16 +505,15 @@ mod tests {
             roots: vec![".".into()],
             max_depth: u32::MAX,
             skip: Vec::new(),
+            skip_case: SkipCase::Platform,
+            descend_into_repos: true,
             max_entries: u32::MAX,
             deadline_ms: u64::MAX,
         };
         let found = find(&git(), &p, &greedy).unwrap();
-        assert_eq!(found.applied.max_depth, CAP_DEPTH);
-        assert_eq!(found.applied.max_entries, CAP_ENTRIES);
-        assert_eq!(
-            u128::from(found.applied.deadline_ms),
-            CAP_DEADLINE.as_millis()
-        );
+        assert_eq!(found.applied.max_depth, FLOORS.depth);
+        assert_eq!(found.applied.max_entries, FLOORS.entries);
+        assert_eq!(found.applied.deadline_ms, FLOORS.deadline_ms);
         // Asking for less keeps what was asked.
         let found = find(&git(), &p, &params(2)).unwrap();
         assert_eq!(found.applied, params(2));
@@ -434,7 +522,7 @@ mod tests {
     #[test]
     fn the_depth_cap_holds_against_a_deeper_request() {
         let (_tmp, p) = real_tmp();
-        let deep: PathBuf = (0..CAP_DEPTH).map(|i| format!("d{i}")).collect();
+        let deep: PathBuf = (0..FLOORS.depth).map(|i| format!("d{i}")).collect();
         repo(&p.join(&deep).join("too-deep"));
         repo(&p.join("d0/ok"));
         let found = find(&git(), &p, &params(u32::MAX)).unwrap();
@@ -471,7 +559,7 @@ mod tests {
         };
         let mut ask = params(3);
         ask.deadline_ms = 25;
-        let found = find_with_clock(&git(), &p, &ask, &clock).unwrap();
+        let found = find_with(&git(), &p, &ask, FLOORS, &clock).unwrap();
         assert_eq!(found.limited, Some(Limit::Deadline));
         assert_eq!(rels(&found), ["a"]);
     }
@@ -482,20 +570,7 @@ mod tests {
         repo(&p.join("app"));
         let g = git();
         let app = p.join("app");
-        std::fs::write(app.join("f"), "x").unwrap();
-        g.cmd(&app).args(["add", "f"]).run().unwrap();
-        g.cmd(&app)
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@example.invalid",
-                "commit",
-                "-qm",
-                "x",
-            ])
-            .run()
-            .unwrap();
+        commit(&app);
         g.cmd(&app)
             .args(["worktree", "add", "-q", "../app-copy"])
             .run()
@@ -542,19 +617,153 @@ mod tests {
             "https://h:8443/x"
         );
         assert_eq!(without_credentials("ssh://git@h/x"), "ssh://h/x");
-        assert_eq!(without_credentials("https://h/x@y"), "https://h/x@y");
         assert_eq!(without_credentials("git@h:org/x.git"), "git@h:org/x.git");
+        assert_eq!(without_credentials("https://h/x"), "https://h/x");
+    }
+
+    #[test]
+    fn a_password_holding_a_slash_or_an_at_sign_is_cut_whole() {
+        let pass = ["pa", "/ss"].concat();
+        let url = format!("https://user:{pass}@example.invalid/org/x.git");
+        assert_eq!(
+            without_credentials(&url),
+            "https://example.invalid/org/x.git"
+        );
+        let pass = ["p@", "ss/x"].concat();
+        let url = format!("https://user:{pass}@example.invalid/org/x.git");
+        assert_eq!(
+            without_credentials(&url),
+            "https://example.invalid/org/x.git"
+        );
+        // An `@` in a path shortens the address rather than risk keeping a password.
+        assert_eq!(without_credentials("https://h/x@y"), "https://y");
+    }
+
+    #[test]
+    fn a_meta_repository_is_searched_inside_only_when_the_flow_says_so() {
+        let (_tmp, p) = real_tmp();
+        repo(&p);
+        std::fs::write(p.join(".gitignore"), "clones/\n").unwrap();
+        repo(&p.join("clones/web"));
+        repo(&p.join("clones/api"));
+        let found = find(&git(), &p, &params(3)).unwrap();
+        assert_eq!(rels(&found), ["."]);
+        let mut ask = params(3);
+        ask.descend_into_repos = true;
+        let found = find(&git(), &p, &ask).unwrap();
+        assert_eq!(rels(&found), [".", "clones/api", "clones/web"]);
+    }
+
+    #[test]
+    fn a_git_folder_is_never_searched_whatever_the_flow_asks() {
+        let (_tmp, p) = real_tmp();
+        repo(&p);
+        repo(&p.join(".git/modules/inner"));
+        let mut ask = params(4);
+        ask.skip.clear();
+        ask.descend_into_repos = true;
+        let found = find(&git(), &p, &ask).unwrap();
+        assert_eq!(rels(&found), ["."]);
+    }
+
+    #[test]
+    fn skip_patterns_follow_the_flows_case_rule() {
+        let (_tmp, p) = real_tmp();
+        repo(&p.join("Node_Modules/pkg"));
+        repo(&p.join("app"));
+        let mut ask = params(3);
+        ask.skip_case = SkipCase::Insensitive;
+        assert_eq!(rels(&find(&git(), &p, &ask).unwrap()), ["app"]);
+        ask.skip_case = SkipCase::Sensitive;
+        assert_eq!(
+            rels(&find(&git(), &p, &ask).unwrap()),
+            ["Node_Modules/pkg", "app"]
+        );
+        assert_eq!(
+            SkipCase::Platform.ignores_case(),
+            cfg!(any(target_os = "macos", windows))
+        );
+    }
+
+    #[test]
+    fn the_main_checkout_wins_over_a_linked_worktree_found_first() {
+        let (_tmp, p) = real_tmp();
+        let main = p.join("z-main");
+        repo(&main);
+        commit(&main);
+        git()
+            .cmd(&main)
+            .args(["worktree", "add", "-q", "../a-copy"])
+            .run()
+            .unwrap();
+        let found = find(&git(), &p, &params(2)).unwrap();
+        assert_eq!(rels(&found), ["z-main"]);
+        assert!(is_main_checkout(&main));
+        assert!(!is_main_checkout(&p.join("a-copy")));
+    }
+
+    #[test]
+    fn a_real_search_stops_at_a_tiny_entry_cap_and_says_so() {
+        let (_tmp, p) = real_tmp();
+        for i in 0..10 {
+            repo(&p.join(format!("r{i}")));
+        }
+        let caps = Caps {
+            entries: 3,
+            ..FLOORS
+        };
+        let found = find_with(&git(), &p, &params(2), caps, &Instant::now).unwrap();
+        assert_eq!(found.applied.max_entries, 3);
+        assert_eq!(found.limited, Some(Limit::Entries));
+        assert_eq!(found.entries, 3);
+        assert!(found.repos.is_empty());
+    }
+
+    #[test]
+    fn a_real_search_stops_at_a_zero_deadline_cap_and_says_so() {
+        let (_tmp, p) = real_tmp();
+        repo(&p.join("a"));
+        let caps = Caps {
+            deadline_ms: 0,
+            ..FLOORS
+        };
+        let found = find_with(&git(), &p, &params(2), caps, &Instant::now).unwrap();
+        assert_eq!(found.applied.deadline_ms, 0);
+        assert_eq!(found.limited, Some(Limit::Deadline));
+        assert!(found.repos.is_empty());
+    }
+
+    #[test]
+    fn a_missing_project_folder_is_an_io_error_not_a_refusal() {
+        let (_tmp, p) = real_tmp();
+        let gone = p.join("gone");
+        assert!(matches!(
+            find(&git(), &gone, &params(2)),
+            Err(GitError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn one_canonical_form_only() {
+        // `std::fs::canonicalize` gives `\\?\C:\..` on Windows, which never equals the
+        // repository identity's form; this module uses `tamma_core::paths::canonicalize` only.
+        let banned = ["std::fs::", "canonicalize("].concat();
+        let source = include_str!("repos.rs");
+        assert!(!source.contains(&banned));
     }
 
     #[test]
     fn patterns_match_whole_names() {
-        assert!(name_matches(".*", ".git"));
-        assert!(!name_matches(".*", "web"));
-        assert!(name_matches("node_modules", "node_modules"));
-        assert!(!name_matches("node_modules", "node_modules2"));
-        assert!(name_matches("*.egg-info", "pkg.egg-info"));
-        assert!(name_matches("a*b*c", "axxbyyc"));
-        assert!(!name_matches("a*b*c", "axxbyy"));
-        assert!(!name_matches("ab*ba", "aba"));
+        let m = |p: &str, n: &str| name_matches(p, n, false);
+        assert!(m(".*", ".git"));
+        assert!(!m(".*", "web"));
+        assert!(m("node_modules", "node_modules"));
+        assert!(!m("node_modules", "node_modules2"));
+        assert!(!m("node_modules", "Node_Modules"));
+        assert!(name_matches("node_modules", "Node_Modules", true));
+        assert!(m("*.egg-info", "pkg.egg-info"));
+        assert!(m("a*b*c", "axxbyyc"));
+        assert!(!m("a*b*c", "axxbyy"));
+        assert!(!m("ab*ba", "aba"));
     }
 }

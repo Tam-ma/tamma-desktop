@@ -1385,8 +1385,8 @@ note     = "New. A read: level 0. The search keeps its own floors (depth, entry 
 
 [[action]]
 id       = "project.repos.record"
-level    = 10
-about    = "Record which Git repositories a project holds: the ones a search found, or ones the person adds or takes out."
+level    = 0
+about    = "Record in Tamma's own list which Git repositories a project holds, as the project.repos.discover flow found them. No file or repository changes."
 examples = ["the project.repos.discover flow records web and api as the project's repositories"]
 match    = []
 judged   = true                 # picked by the shared flow project.repos.discover
@@ -1395,7 +1395,7 @@ app      = "tamma"
 verb     = ["write"]
 where    = ["tamma"]
 aliases  = ["effect:project.repos.record"]
-note     = "New. Changes only Tamma's own list of the project's repositories, never a file. A repository the person took out stays out on later searches."
+note     = "New. Tamma's own bookkeeping, like the repository check's records: level 0, so it never asks, before the tutorial or after (owner ruling on #947). It changes only Tamma's list, never a file; a repository the person took out stays out. The person's own add and remove are person-only requests, not this action."
 
 [[action]]
 id       = "watch.cancel"

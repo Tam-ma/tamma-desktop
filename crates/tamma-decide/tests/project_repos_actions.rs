@@ -21,10 +21,11 @@ fn finding_repositories_is_a_read_at_level_0() {
 }
 
 #[test]
-fn recording_them_changes_only_tammas_list_at_level_10() {
+fn recording_them_is_tammas_own_bookkeeping_at_level_0() {
     let m = shipped_matrix();
     let action = m.action_by_id("project.repos.record").unwrap();
-    assert_eq!(action.level, 10);
+    // Level 0 never asks, even before the tutorial: a first project gets no extra question.
+    assert_eq!(action.level, 0);
     assert_eq!(action.traits.scope, ActionScope::Tamma);
     assert!(action.traits.flags.contains(&MatrixFlag::Mutating));
     assert_eq!(

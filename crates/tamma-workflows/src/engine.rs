@@ -2466,11 +2466,16 @@ impl Workflows {
 
     /// `workflow.start`.
     pub fn workflow_start(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, false, None)
+        self.start_workflow(raw, principal, false, None, false)
     }
 
     pub(crate) fn start_with_approved_lint(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, true, None)
+        self.start_workflow(raw, principal, true, None, false)
+    }
+
+    /// Starts a shared flow; [`crate::Workflows::shared_flow_run`] is its only caller.
+    pub(crate) fn start_shared_flow(&self, raw: Value, principal: &str) -> Result<Value> {
+        self.start_workflow(raw, principal, false, None, true)
     }
 
     /// A start a Tamma turn makes on its own (#529): refused, in the start's own transaction,
@@ -2482,7 +2487,7 @@ impl Workflows {
         principal: &str,
         thread: &str,
     ) -> Result<Value> {
-        self.start_workflow(raw, principal, true, Some(thread))
+        self.start_workflow(raw, principal, true, Some(thread), false)
     }
 
     /// [`Self::workflow_start`] refused the same way while `thread` has an open requirements
@@ -2493,7 +2498,7 @@ impl Workflows {
         principal: &str,
         thread: &str,
     ) -> Result<Value> {
-        self.start_workflow(raw, principal, false, Some(thread))
+        self.start_workflow(raw, principal, false, Some(thread), false)
     }
 
     fn start_workflow(
@@ -2502,8 +2507,18 @@ impl Workflows {
         principal: &str,
         approved_proposal: bool,
         unless_open_on: Option<&str>,
+        shared_flow: bool,
     ) -> Result<Value> {
         let mut p: StartParams = parse(raw)?;
+        // A shared flow starts only through `workflow.shared.run`, which checks its trigger and
+        // its rule; no other start (a person's, a turn's, a schedule's) can run one.
+        if crate::shared_flows::is_shared_flow(&p.definition_id) != shared_flow {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                "WORKFLOW.SHARED_FLOW.START",
+                "A shared flow starts only through workflow.shared.run.",
+            ));
+        }
         p.context = p.context.map(|context| context.sanitize_and_bound());
         // The chat's settled questions come only from the Orchestrator's own read of the
         // person's messages (an approved or automated start). A direct start's caller (a CLI,

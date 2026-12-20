@@ -5,7 +5,9 @@
   "description": "Look for Git repositories in the project folder and its subfolders, record them as the project's repositories, and report what changed. Names, default branch and remote only; no file is opened.",
   "triggers": {
     "project-added": {},
-    "project-opened": { "skip_if_completed_within_secs": 600 },
+    "project-opened": {
+      "skip_if_completed_within_secs": 600
+    },
     "person-request": {},
     "chat-request": {}
   },
@@ -15,9 +17,26 @@
       "stage_id": "find",
       "action": "repos.find",
       "params": {
-        "roots": ["."],
+        "roots": [
+          "."
+        ],
         "max_depth": 3,
-        "skip": [".*", "node_modules", "target", "vendor", "dist", "build", "out", "venv", "__pycache__", "Pods", "DerivedData", "bower_components"],
+        "skip": [
+          ".*",
+          "node_modules",
+          "target",
+          "vendor",
+          "dist",
+          "build",
+          "out",
+          "venv",
+          "__pycache__",
+          "Pods",
+          "DerivedData",
+          "bower_components"
+        ],
+        "skip_case": "platform",
+        "descend_into_repos": false,
         "max_entries": 20000,
         "deadline_ms": 2000
       }
@@ -26,7 +45,9 @@
       "kind": "action",
       "stage_id": "record",
       "action": "repos.record",
-      "params": { "on_gone": "mark_missing" }
+      "params": {
+        "on_gone": "mark_missing"
+      }
     },
     {
       "kind": "action",
