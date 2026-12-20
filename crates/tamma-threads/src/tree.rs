@@ -1899,11 +1899,20 @@ impl Threads {
                 settle_drained(tx, &mut row)?;
                 return Ok(None);
             };
-            // The lowest turn budget of every rule set that applies.
-            let max_turns = std::iter::once(&resolved)
-                .chain(&targets)
-                .map(|rules| rules.role(&row.role_id).and_then(|r| r["max_turns"].as_i64()).unwrap_or(80))
-                .min()
+            // A role a repository now defines differently from the project does not run.
+            if !crate::delegation::same_role_everywhere(&resolved, &targets, &row.role_id) {
+                fail(
+                    tx,
+                    &mut row,
+                    "the project and the repository it works in define its role differently",
+                    crate::failure::FailureCode::ResumeBlocked,
+                )?;
+                return Ok(None);
+            }
+            // Every rule set defines the role the same way (checked above), so one budget.
+            let max_turns = resolved
+                .role(&row.role_id)
+                .and_then(|r| r["max_turns"].as_i64())
                 .unwrap_or(80);
             if row.turns >= max_turns {
                 fail(
@@ -2039,7 +2048,7 @@ impl Threads {
             .tag("threadId", &row.thread_id)
             .tag("projectId", &row.project_id)
             .emit(tx)?;
-            let agent_token = if resolved.value["agents"]["messaging"]["enabled"] == true { Some(crate::messaging::AgentToken::mint(tx,&row,&attempt_id)?) } else { None };
+            let agent_token = if self.messaging_allows(tx, &row, "enabled")? { Some(crate::messaging::AgentToken::mint(tx,&row,&attempt_id)?) } else { None };
             let execution=self.steer_execution(&row.thread_id,&attempt_id);
             // Where this one turn starts in the role's ranking: a person's live switch (used
             // once, then cleared), or a review panel member's model family. Never a pin.

@@ -180,18 +180,35 @@ fn with_repo(mut ids: Vec<String>, id: Option<&str>) -> Vec<String> {
     ids
 }
 
-/// The stricter of two governance decisions: `denied` beats `human` beats `automated`.
-fn stricter<'a>(a: &'a str, b: &'a str) -> &'a str {
-    let rank = |x: &str| match x {
-        "denied" => 2,
+/// How strict a governance decision is: `automated` < `human` < `denied`. A decision nobody
+/// knows counts as `denied` (fail closed).
+fn rank(decision: &str) -> u8 {
+    match decision {
+        "automated" => 0,
         "human" => 1,
-        _ => 0,
-    };
-    if rank(b) > rank(a) {
-        b
-    } else {
-        a
+        _ => 2,
     }
+}
+
+/// The decision of that strictness: an unknown one reads as `denied`.
+fn by_rank(rank: u8) -> &'static str {
+    match rank {
+        0 => "automated",
+        1 => "human",
+        _ => "denied",
+    }
+}
+
+/// The stricter of two governance decisions: `denied` beats `human` beats `automated`, and
+/// one nobody knows is `denied`.
+fn stricter(a: &str, b: &str) -> &'static str {
+    by_rank(rank(a).max(rank(b)))
+}
+
+/// Whether `role` is defined the same way by the project's rules and every repository's.
+pub(crate) fn same_role_everywhere(resolved: &Resolved, targets: &[Resolved], role: &str) -> bool {
+    let definition = resolved.role(role);
+    targets.iter().all(|there| there.role(role) == definition)
 }
 
 fn options_of(spec: &ChildSpec) -> Value {
@@ -331,20 +348,14 @@ impl Threads {
     /// Live governance for `keys`: catalog floors combined with the D4 Action Catalog (effect
     /// keys only). Returns `(decision, escalated_keys)`.
     fn governance_for(&self, resolved: &Resolved, keys: &[String]) -> (&'static str, Vec<String>) {
-        let (mut decision, mut hits) = resolved.governance_decision(keys);
+        let (decision, mut hits) = resolved.governance_decision(keys);
+        let mut decision = by_rank(rank(decision));
         for k in keys.iter().filter(|k| k.starts_with("effect:")) {
             let d = self.cfg.governance.decide(k);
-            let rank = |x: &str| match x {
-                "denied" => 2,
-                "human" => 1,
-                _ => 0,
-            };
             if rank(d) > 0 && !hits.contains(k) {
                 hits.push(k.clone());
             }
-            if rank(d) > rank(decision) {
-                decision = d;
-            }
+            decision = stricter(decision, d);
         }
         (decision, hits)
     }
@@ -366,6 +377,11 @@ impl Threads {
                 "the repository it works in changed and needs a look first",
             ));
         };
+        if !same_role_everywhere(&resolved, &targets, &row.role_id) {
+            return Ok(Err(
+                "the project and the repository it works in define its role differently",
+            ));
+        }
         let mut keys = vec!["effect:model.turn.run".to_owned()];
         if row.parent_thread_id.is_some() {
             keys.push(format!("agent-action:delegate.{}", row.role_id));
@@ -387,24 +403,34 @@ impl Threads {
     }
 
     /// The configs of the repositories whose rules apply on top of the project's, read from
-    /// the project's list. A repository no longer in the list is refused (fail closed).
+    /// the project's list. A repository no longer in the list, or whose stored folder is no
+    /// longer a Git checkout inside the project folder (gone, or swapped for a link that leads
+    /// elsewhere), is refused: its rules are never replaced by the defaults.
     pub(crate) fn repo_rules(
         &self,
+        project_id: &str,
+        repo_ids: &[String],
+    ) -> Result<Vec<Resolved>> {
+        self.read(|c| self.repo_rules_conn(c, project_id, repo_ids))
+    }
+
+    /// [`Self::repo_rules`] on an open connection.
+    pub(crate) fn repo_rules_conn(
+        &self,
+        conn: &rusqlite::Connection,
         project_id: &str,
         repo_ids: &[String],
     ) -> Result<Vec<Resolved>> {
         repo_ids
             .iter()
             .map(|id| {
-                let (folder, _) = self
-                    .read(|c| crate::project_repos::recorded_repo(c, project_id, id))?
-                    .ok_or_else(|| {
-                        ThreadsError::conflict(
-                            codes::SCOPE,
-                            "the repository is no longer in the project's list",
-                        )
-                    })?;
-                self.resolve_for(Some(&folder))
+                let refuse = |why: &str| ThreadsError::conflict(codes::SCOPE, why.to_owned());
+                let (folder, root) = crate::project_repos::recorded_repo(conn, project_id, id)?
+                    .ok_or_else(|| refuse("the repository is no longer in the project's list"))?;
+                let live = crate::project_repos::live_path(&folder, &root).ok_or_else(|| {
+                    refuse("the repository's folder is no longer a checkout inside the project")
+                })?;
+                self.resolve_for_conn(conn, Some(&live.to_string_lossy()))
             })
             .collect()
     }
@@ -424,6 +450,11 @@ impl Threads {
         // A child asked for above a repository's maximum is refused; one that takes its
         // parent's level gets the lower of it and that maximum.
         let cap = targets.iter().map(Resolved::max_autonomy).min();
+        let floor = std::iter::once(resolved)
+            .chain(targets)
+            .map(Resolved::min_autonomy)
+            .max()
+            .unwrap_or(0);
         let autonomy = match (autonomy, cap) {
             (Some(asked), Some(cap)) if asked > cap => {
                 return Err(ThreadsError::invalid_coded(
@@ -432,13 +463,23 @@ impl Threads {
                 ));
             }
             (Some(asked), _) => asked,
+            // The repository's maximum is what holds the child below the floor: say so.
+            (None, Some(cap)) if cap < parent.autonomy_level && cap < floor => {
+                return Err(ThreadsError::invalid_coded(
+                    codes::AUTONOMY_FLOOR,
+                    format!(
+                        "the repository it works in allows autonomy at most {cap}, below the floor of {floor}"
+                    ),
+                ));
+            }
             (None, cap) => cap.map_or(parent.autonomy_level, |cap| parent.autonomy_level.min(cap)),
         };
         let (role, autonomy) = self.admit_child(resolved, parent, role_raw, Some(autonomy))?;
-        let definition = resolved.role(&role);
         for there in targets {
             let (role_there, _) = self.admit_child(there, parent, role_raw, Some(autonomy))?;
-            if role_there != role || there.role(&role_there) != definition {
+            if role_there != role
+                || !same_role_everywhere(resolved, std::slice::from_ref(there), &role)
+            {
                 return Err(ThreadsError::conflict(
                     codes::SCOPE,
                     format!(
@@ -467,7 +508,7 @@ impl Threads {
                 kept["decision"].as_str().unwrap_or("denied"),
                 there["decision"].as_str().unwrap_or("denied"),
             );
-            if stricter(a, b) != a {
+            if rank(b) > rank(a) {
                 kept = there;
             }
         }

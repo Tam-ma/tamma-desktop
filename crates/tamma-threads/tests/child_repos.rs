@@ -639,28 +639,6 @@ fn a_role_the_repository_defines_differently_under_the_same_name_is_refused() {
 }
 
 #[test]
-fn work_in_a_repository_stops_at_its_lower_turn_budget() {
-    let fx = Fx::new();
-    let t = fx.threads();
-    let (_, parent, api) = project_with_api(&fx, &t);
-    let child = child_in_api(&t, &parent, &api, false);
-    ok(&t, "thread.drive", json!({"thread_id": child}));
-    ok(
-        &t,
-        "config.set_local",
-        json!({"repo_path": api, "path": "roles.implementer.max_turns", "value": 1}),
-    );
-    ok(
-        &t,
-        "thread.queue",
-        json!({"thread_id": child, "text": "One more"}),
-    );
-    ok(&t, "thread.drive", json!({"thread_id": child}));
-    let row = thread(&t, &child)["thread"].clone();
-    assert_eq!(row["work_state"], "failed", "{row}");
-}
-
-#[test]
 fn work_in_a_repository_whose_folder_is_gone_does_not_resume() {
     let fx = Fx::new();
     let t = fx.threads();

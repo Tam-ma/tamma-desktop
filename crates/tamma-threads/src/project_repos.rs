@@ -139,7 +139,7 @@ fn still_there(path: &str, root: &Path) -> bool {
 }
 
 /// `path` canonicalized again, while it is still a Git checkout inside `root`.
-fn live_path(path: &str, root: &Path) -> Option<PathBuf> {
+pub(crate) fn live_path(path: &str, root: &Path) -> Option<PathBuf> {
     canonicalize(path)
         .ok()
         .filter(|real| real.starts_with(root) && real.join(".git").symlink_metadata().is_ok())

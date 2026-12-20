@@ -402,6 +402,25 @@ impl Threads {
         std::sync::Arc::new(exec)
     }
 
+    /// Whether `agents.messaging.<key>` is on for `row`'s work: under its own config and the
+    /// rules of every repository it works under (all must say yes). A repository whose rules
+    /// cannot be read says no; its own config's error is returned, as before.
+    pub(crate) fn messaging_allows(
+        &self,
+        conn: &Connection,
+        row: &ThreadRow,
+        key: &str,
+    ) -> Result<bool> {
+        let on = |rules: &crate::config::Resolved| rules.value["agents"]["messaging"][key] == true;
+        if !on(&self.resolve_for_conn(conn, row.repo_path.as_deref())?) {
+            return Ok(false);
+        }
+        let ids = crate::delegation::rules_repos_of(row);
+        Ok(self
+            .repo_rules_conn(conn, &row.project_id, &ids)
+            .is_ok_and(|repos| repos.iter().all(on)))
+    }
+
     pub(crate) fn message_sender(
         &self,
         tx: &Transaction<'_>,
@@ -413,9 +432,7 @@ impl Threads {
         };
         let mut sender = token.resolve(tx)?;
         let from = load_thread(tx, sender.thread_id.as_deref().unwrap_or_default())?;
-        let cfg = self.resolve_for_conn(tx, from.repo_path.as_deref())?;
-        let settings = &cfg.value["agents"]["messaging"];
-        if settings["enabled"] != true {
+        if !self.messaging_allows(tx, &from, "enabled")? {
             return Err(ThreadsError::conflict(
                 codes::AGENT_MESSAGING_DISABLED,
                 "agent messaging is disabled",
@@ -428,7 +445,7 @@ impl Threads {
             ));
         }
         if sender.project.as_deref() != Some(&target.project_id) {
-            if settings["cross_project"] != true {
+            if !self.messaging_allows(tx, &from, "cross_project")? {
                 return Err(ThreadsError::conflict(
                     codes::AGENT_MESSAGING_DISABLED,
                     "cross-project messaging is disabled",
@@ -510,11 +527,7 @@ impl Threads {
                         "cannot wait on own thread",
                     ));
                 }
-                if self
-                    .resolve_for_conn(tx, load_thread(tx, &from)?.repo_path.as_deref())?
-                    .value["agents"]["messaging"]["enabled"]
-                    != true
-                {
+                if !self.messaging_allows(tx, &load_thread(tx, &from)?, "enabled")? {
                     return Err(ThreadsError::conflict(
                         codes::AGENT_MESSAGING_DISABLED,
                         "agent messaging is disabled",
