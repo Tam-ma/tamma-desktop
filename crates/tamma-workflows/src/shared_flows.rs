@@ -157,10 +157,10 @@ pub struct TriggerRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_if_completed_within_secs: Option<i64>,
     /// The outcomes of a completed run's last step that make it count for
-    /// `skip_if_completed_within_secs`. Without the list, a completed run counts when no step
-    /// failed or was limited.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outcomes: Option<Vec<String>>,
+    /// `skip_if_completed_within_secs`. A rule that skips must list them: a definition with
+    /// the skip and no list is refused when it loads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outcomes: Vec<String>,
 }
 
 /// One shipped shared flow.
@@ -338,6 +338,13 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
     if flow.triggers.is_empty() {
         return Err("the flow has no trigger".into());
     }
+    for (trigger, rule) in &flow.triggers {
+        if rule.skip_if_completed_within_secs.is_some() && rule.outcomes.is_empty() {
+            return Err(format!(
+                "trigger {trigger} skips after a recent run but lists no outcomes that count"
+            ));
+        }
+    }
     let mut ids = std::collections::BTreeSet::new();
     for stage in &flow.stages {
         let StageDef::Action {
@@ -498,23 +505,15 @@ fn output_of(wf: &WorkflowRow, action: &str) -> Value {
 }
 
 /// Whether a completed run of `flow`, with these step outputs, counts as a recent run under
-/// `rule`: its last step's outcome is one the rule lists or, without a list, no step failed or
-/// was limited. Outputs that do not read as steps count only without a list.
+/// `rule`: its last step's outcome is one the rule lists. Outputs that do not read as steps
+/// never count, so the flow runs again.
 fn counts_as_recent(flow: &SharedFlow, rule: &TriggerRule, outputs: &str) -> bool {
     let steps: serde_json::Map<String, Value> = serde_json::from_str(outputs).unwrap_or_default();
-    let outcome = |step: &Value| step["outcome"].as_str().map(str::to_owned);
-    match &rule.outcomes {
-        Some(listed) => flow
-            .stages
-            .last()
-            .and_then(|last| steps.get(last.id()))
-            .and_then(outcome)
-            .is_some_and(|o| listed.contains(&o)),
-        None => !steps
-            .values()
-            .filter_map(outcome)
-            .any(|o| o == "failed" || o == "limited"),
-    }
+    flow.stages
+        .last()
+        .and_then(|last| steps.get(last.id()))
+        .and_then(|step| step["outcome"].as_str())
+        .is_some_and(|o| rule.outcomes.iter().any(|listed| listed == o))
 }
 
 /// The kind of a search error, without its text (which can name a folder).
@@ -1069,12 +1068,7 @@ mod tests {
     fn a_run_counts_as_recent_by_the_outcomes_its_trigger_lists() {
         let flow = shared_flow(REPOS_DISCOVER).unwrap();
         let opened = &flow.triggers["project-opened"];
-        let listed: Vec<&str> = opened
-            .outcomes
-            .iter()
-            .flatten()
-            .map(String::as_str)
-            .collect();
+        let listed: Vec<&str> = opened.outcomes.iter().map(String::as_str).collect();
         assert_eq!(listed, ["changed", "unchanged"]);
         let run = |report: &str| {
             json!({
@@ -1092,20 +1086,10 @@ mod tests {
         assert!(!counts_as_recent(flow, opened, "not steps"));
         // A flow may count a limited search as done.
         let lenient = TriggerRule {
-            outcomes: Some(vec!["limited".into()]),
+            outcomes: vec!["limited".into()],
             ..opened.clone()
         };
         assert!(counts_as_recent(flow, &lenient, &run("limited")));
-        // Without a list: any failed or limited step holds it back.
-        let plain = TriggerRule {
-            outcomes: None,
-            ..opened.clone()
-        };
-        assert!(counts_as_recent(flow, &plain, &run("unchanged")));
-        assert!(!counts_as_recent(flow, &plain, &run("limited")));
-        let find_failed = json!({"find": {"outcome": "failed"}, "report": {"outcome": "x"}});
-        assert!(!counts_as_recent(flow, &plain, &find_failed.to_string()));
-        assert!(counts_as_recent(flow, &plain, "not steps"));
     }
 
     #[test]
@@ -1122,6 +1106,37 @@ mod tests {
             .descriptors
             .iter()
             .all(|d| d.key != step.action_key()));
+    }
+
+    #[test]
+    fn a_trigger_that_skips_after_a_recent_run_must_list_the_outcomes_that_count() {
+        // A small sample flow, written for this test.
+        let sample = |rule: Value| {
+            json!({
+                "id": "sample.throttle",
+                "version": "1.0.0",
+                "requires": {"engine": ">=1"},
+                "title": "Sample",
+                "description": "A sample flow for a test.",
+                "triggers": {"person-request": {}, "project-opened": rule},
+                "stages": [{"kind": "action", "stage_id": "report", "action": "repos.report"}],
+            })
+            .to_string()
+        };
+        let unlisted = load(&[(
+            "sample.throttle",
+            &sample(json!({"skip_if_completed_within_secs": 600})),
+        )]);
+        assert!(unlisted.flow("sample.throttle").is_none());
+        assert_eq!(
+            unlisted.broken("sample.throttle").unwrap().reason,
+            "trigger project-opened skips after a recent run but lists no outcomes that count"
+        );
+        let listed = load(&[(
+            "sample.throttle",
+            &sample(json!({"skip_if_completed_within_secs": 600, "outcomes": ["unchanged"]})),
+        )]);
+        assert!(listed.flow("sample.throttle").is_some());
     }
 
     #[test]

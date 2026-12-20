@@ -342,7 +342,9 @@ pub struct WorkflowState {
     /// the shipped levels never take. Not in a shipped build.
     #[cfg(feature = "test-fixtures")]
     blocked_actions_for_tests: Mutex<std::collections::HashSet<String>>,
-    /// Test harnesses only: actions whose gate asks the person whatever the policy says.
+    /// Test harnesses only: actions whose gate asks the person whatever the policy says. Not
+    /// in a shipped build.
+    #[cfg(feature = "test-fixtures")]
     asked_actions_for_tests: Mutex<std::collections::HashSet<String>>,
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
     /// The folder of a project that is still registered (no fallback to past runs).
@@ -460,6 +462,7 @@ impl Workflows {
             caller_test_command_confirmed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-fixtures")]
             blocked_actions_for_tests: Mutex::new(std::collections::HashSet::new()),
+            #[cfg(feature = "test-fixtures")]
             asked_actions_for_tests: Mutex::default(),
             project_config: Mutex::new(None),
             test_command_store: Mutex::new(None),
@@ -719,6 +722,7 @@ impl Workflows {
     }
 
     /// Whether a test harness made the gate for `action_key` ask the person.
+    #[cfg(feature = "test-fixtures")]
     pub(crate) fn asked_for_tests(&self, action_key: &str) -> bool {
         lock(&self.asked_actions_for_tests).contains(action_key)
     }
