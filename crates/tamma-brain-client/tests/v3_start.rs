@@ -1,7 +1,8 @@
 //! Protocol v3 starts against the loopback Brain (D14-1): with the rollout gate on, a
 //! full-Brain start asks for v3 with `full_v3`, the run is recorded under the workflow Brain
 //! resolved (never `auto`), and a preflight `await_human` pauses the run at once, with no step
-//! run before the answer. With the gate off the start stays on v2.
+//! run before the answer. With the gate off the start stays on v2. A hygiene count over the
+//! bound leaves this computer as a plain `failed`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};
@@ -9,11 +10,14 @@ use std::time::Duration;
 
 use serde_json::json;
 use tamma_brain_client::mock::{MockBrain, V3_AUTO_RESOLVED};
-use tamma_brain_client::protocol::{ExactCall, RunContext, RunOrigin};
+use tamma_brain_client::protocol::{
+    ExactCall, NextStepRequest, ReceiptStatus, RunContext, RunOrigin, StepReceipt,
+    MAX_HYGIENE_COUNT,
+};
 use tamma_brain_client::{
-    BrainConfig, BrainService, CallOutcome, ConfigureParams, Engine, ExactCallExecutor,
-    RegisterParams, RetryPolicy, RunIdParams, RunPendingParams, RunRespondParams, RunStartParams,
-    SetSessionParams, StepContext,
+    BrainConfig, BrainService, BrainStore, CallOutcome, ConfigureParams, DeviceIdentity, Engine,
+    ExactCallExecutor, RegisterParams, RemoteWorkflowBrain, RetryPolicy, RunIdParams,
+    RunPendingParams, RunRespondParams, RunStartParams, SetSessionParams, StepContext,
 };
 
 const MARKER: &str = "SENTINEL-V3-START";
@@ -238,4 +242,91 @@ async fn free_text_on_a_wait_that_keeps_answers_local_never_reaches_brain() {
             .any(|b| b.to_string().contains(TYPED)),
         "the typed note reached Brain"
     );
+}
+
+#[tokio::test]
+async fn a_named_workflow_v3_start_runs_its_first_directive_under_that_workflow() {
+    let s = seat(true).await;
+    let exec = Arc::new(Counting::default());
+    let v = s
+        .svc
+        .run_in_context(start("feature.v1"), context(), exec.clone())
+        .await
+        .unwrap();
+    let run_id = v["run_id"].as_str().unwrap().to_owned();
+    let body = start_body(&s.mock);
+    assert_eq!(body["protocol_version"], "v3", "{body}");
+    let record = s.svc.store().run(&run_id).unwrap().expect("a run row");
+    assert_eq!(record.workflow_id, "feature.v1");
+    let done = finished(&s.svc, &run_id).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert!(!exec.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_hygiene_count_over_the_bound_reaches_brain_as_a_plain_failure() {
+    let fixture = bearer();
+    let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    let store = Arc::new(BrainStore::open_in_memory().unwrap());
+    store.accept_workflow_consent().unwrap();
+    let client = RemoteWorkflowBrain::new(
+        reqwest::Client::new(),
+        mock.url(),
+        Arc::new(DeviceIdentity::ephemeral().unwrap()),
+        Some(zeroize::Zeroizing::new(fixture)),
+        store,
+    );
+    client.register_device(None, None).await.unwrap();
+    let mut receipt = StepReceipt::status_only(ReceiptStatus::Succeeded);
+    receipt.notes = Some("clean".into());
+    receipt.v3.outcome = Some("clean".into());
+    receipt.v3.rules_added = Some(MAX_HYGIENE_COUNT + 1);
+    let req = NextStepRequest {
+        run_token: "rt-unknown".into(),
+        step_seq: 2,
+        stage_id: "apply".into(),
+        receipt,
+    };
+    // The mock refuses the unknown token; what matters is the body that left.
+    let _ = client.next_step(&req).await;
+    let sent = mock
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|(p, _)| p == "/v1/workflows/next-step")
+        .expect("a next-step")
+        .1;
+    assert_eq!(sent["receipt"], json!({"status": "failed"}), "{sent}");
+    assert_eq!(sent["stage_id"], "apply");
+    assert_eq!(sent["step_seq"], 2);
+}
+
+#[tokio::test]
+async fn a_receipt_dial_over_100_is_refused_before_it_leaves() {
+    let fixture = bearer();
+    let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    let store = Arc::new(BrainStore::open_in_memory().unwrap());
+    store.accept_workflow_consent().unwrap();
+    let client = RemoteWorkflowBrain::new(
+        reqwest::Client::new(),
+        mock.url(),
+        Arc::new(DeviceIdentity::ephemeral().unwrap()),
+        Some(zeroize::Zeroizing::new(fixture)),
+        store,
+    );
+    client.register_device(None, None).await.unwrap();
+    let mut receipt = StepReceipt::status_only(ReceiptStatus::Succeeded);
+    receipt.v3.autonomy_dial = Some(101);
+    let req = NextStepRequest {
+        run_token: "rt-unknown".into(),
+        step_seq: 2,
+        stage_id: "apply".into(),
+        receipt,
+    };
+    let err = client.next_step(&req).await.unwrap_err();
+    assert!(
+        matches!(err, tamma_brain_client::BrainClientError::Invalid(_)),
+        "{err:?}"
+    );
+    assert_eq!(mock.count("/v1/workflows/next-step"), 0);
 }

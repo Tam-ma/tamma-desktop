@@ -1538,11 +1538,12 @@ impl BrainService {
             .with_human_waits(self.waits.clone())
             .with_event_poll(self.cfg.event_poll)
             .with_full_v3(self.cfg.full_v3);
-        let (started, inserted, route) = match pinned {
+        // v1/v2: the first directive; v3: the first decision (a preflight wait included).
+        let (started, first, inserted, route) = match pinned {
             Some(route) => driver
                 .start_on(route, &req)
                 .await
-                .map(|(s, i)| (s, i, route))?,
+                .map(|(s, f, i)| (s, f, i, route))?,
             None => driver.start_routed(&req).await?,
         };
         // Also on a replay: the event is recorded once per run (a crash between the start and
@@ -1555,11 +1556,6 @@ impl BrainService {
                 run_id: started.run_id,
             });
         }
-        // v1/v2: the first directive; v3: the first decision (a preflight wait included).
-        // `start_on` already refused a start with neither.
-        let first = started.first_decision().ok_or_else(|| {
-            BrainClientError::Protocol("start response carries no directive or decision".into())
-        })?;
         let run_id = started.run_id.clone();
         let (pack_version, workflow_version) = (
             started.pack_version.clone(),

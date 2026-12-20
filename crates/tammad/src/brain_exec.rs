@@ -3732,6 +3732,58 @@ mod tests {
         }
     }
 
+    /// The v3 typed calls (D14-6) are refused as `unsupported` before anything runs, even in
+    /// a workspace: they only arrive on a v3 run, which the off-by-default gate keeps away.
+    #[test]
+    fn v3_typed_calls_are_blocked_as_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let wf = Arc::new(
+            tamma_workflows::Workflows::open(
+                tamma_workflows::WorkflowsConfig::new(
+                    dir.path().into(),
+                    tamma_core::agent_pids::AgentPidRegistry::new(),
+                ),
+                Arc::new(|_| Ok(())),
+            )
+            .unwrap(),
+        );
+        let repo = tempfile::tempdir().unwrap();
+        let exec = DaemonExecutor::new(
+            None,
+            Some(repo.path().into()),
+            Arc::downgrade(&wf),
+            None,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let directive = lone_step("preflight");
+        let ctx = StepContext {
+            run_id: "run-1",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        let calls: Vec<ExactCall> = serde_json::from_value(serde_json::json!([
+            {"type": "project_probe", "probes": ["git_status"]},
+            {"type": "hygiene_action", "action": "propose"},
+            {"type": "done_facts", "checks": ["tests"]},
+            {"type": "tracker_action", "action": "close_issue"},
+        ]))
+        .unwrap();
+        assert_eq!(calls.len(), 4);
+        for call in &calls {
+            let outcome = exec.execute(&ctx, call);
+            assert_eq!(outcome.status, CallStatus::Blocked, "{}", call.kind());
+            assert_eq!(
+                outcome.note.as_deref(),
+                Some("unsupported"),
+                "{}",
+                call.kind()
+            );
+            assert_eq!(outcome.changed, None, "{}", call.kind());
+        }
+    }
+
     fn lone_step(stage: &str) -> tamma_brain_client::protocol::StepDirective {
         tamma_brain_client::protocol::StepDirective {
             step_id: format!("{stage}-1"),

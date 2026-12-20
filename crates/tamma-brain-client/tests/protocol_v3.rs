@@ -430,6 +430,16 @@ fn a_start_response_needs_a_decision_and_a_resolved_workflow() {
     assert_eq!(wait.first_position(), ("preflight", 0));
     let exec: StartRunResponse =
         serde_json::from_value(load("start_run_response_v3_execute.json")).unwrap();
+    // A v3 start that also carries a directive (for older readers) opens on its decision.
+    let both = StartRunResponse {
+        directive: exec.directive.clone(),
+        ..wait.clone()
+    };
+    assert!(matches!(
+        both.first_decision(),
+        Some(Decision::AwaitHuman(_))
+    ));
+    assert_eq!(both.first_position(), ("preflight", 0));
     assert!(matches!(exec.first_decision(), Some(Decision::Execute(_))));
     assert_eq!(exec.first_position(), ("verify", 1));
     // A v2 start: the directive, and the requested workflow.
@@ -586,4 +596,185 @@ fn a_hygiene_count_too_large_for_u32_takes_the_out_of_range_path() {
             );
         }
     }
+}
+
+#[test]
+fn client_start_facts_refuse_every_unbounded_list() {
+    let facts: ClientStartFacts = serde_json::from_value(load("client_start_facts.json")).unwrap();
+    facts.validate().unwrap();
+    let long = "x".repeat(tamma_brain_client::protocol::limits::MAX_ID_CHARS + 1);
+    let refused = |name: &str, f: &dyn Fn(&mut Value)| {
+        let mut v = load("client_start_facts.json");
+        f(&mut v);
+        let facts: ClientStartFacts = serde_json::from_value(v).unwrap();
+        let err = facts.validate().unwrap_err();
+        assert!(err.contains(name), "{name}: {err}");
+        // `validate_start` runs the same check before a start is sent.
+        let mut start: StartRunRequest =
+            serde_json::from_value(load("start_run_request_v3.json")).unwrap();
+        start.client_facts = Some(facts);
+        assert!(validate_start(&start).is_err(), "{name}");
+    };
+    let offer = || load("client_start_facts.json")["provider_offers"][0].clone();
+    let model = || offer()["models"][0].clone();
+    refused("provider_offers", &|v| {
+        v["provider_offers"] = json!(vec![offer(); v3_limits::MAX_PROVIDERS + 1]);
+    });
+    refused("provider_offers", &|v| {
+        v["provider_offers"][0]["provider"] = json!("")
+    });
+    refused("provider_offers", &|v| {
+        v["provider_offers"][0]["models"] =
+            json!(vec![model(); v3_limits::MAX_MODELS_PER_PROVIDER + 1]);
+    });
+    refused("provider_offers", &|v| {
+        v["provider_offers"][0]["models"][0]["model_id"] = json!(long)
+    });
+    refused("provider_offers", &|v| {
+        v["provider_offers"][0]["models"][0]["cost_weight"] = json!(-0.5)
+    });
+    refused("supported_tools", &|v| {
+        v["supported_tools"] = json!(vec!["read"; v3_limits::MAX_SUPPORTED_TOOLS + 1]);
+    });
+    refused("supported_tools", &|v| v["supported_tools"][0] = json!(""));
+    let interruption = load("client_start_facts.json")["open_interruptions"][0].clone();
+    refused("open_interruptions", &|v| {
+        v["open_interruptions"] = json!(vec![
+            interruption.clone();
+            v3_limits::MAX_OPEN_INTERRUPTIONS + 1
+        ]);
+    });
+    refused("open_interruptions", &|v| {
+        v["open_interruptions"][0]["action"] = json!("paused")
+    });
+    refused("open_interruptions", &|v| {
+        v["open_interruptions"][0]["stage_id"] = json!("")
+    });
+    refused("instruction_kinds", &|v| {
+        v["project_facts"]["instruction_kinds"] =
+            json!(vec!["agents_md"; v3_limits::MAX_INSTRUCTION_KINDS + 1]);
+    });
+    refused("instruction_kinds", &|v| {
+        v["project_facts"]["instruction_kinds"][0] = json!(long)
+    });
+    refused("languages", &|v| {
+        v["project_facts"]["languages"] = json!(vec!["rust"; v3_limits::MAX_LANGUAGES + 1]);
+    });
+    refused("languages", &|v| {
+        v["project_facts"]["languages"][0] = json!("")
+    });
+    // The NaN cost cannot come from JSON; it is refused all the same.
+    let mut nan = facts.clone();
+    nan.provider_offers[0].models[0].cost_weight = Some(f32::NAN);
+    assert_eq!(nan.validate(), Err("invalid provider_offers"));
+}
+
+#[test]
+fn a_provider_offer_is_healthy_unless_it_says_otherwise() {
+    let mut v = load("client_start_facts.json");
+    v["provider_offers"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("healthy");
+    let facts: ClientStartFacts = serde_json::from_value(v.clone()).unwrap();
+    assert!(facts.provider_offers[0].healthy);
+    v["provider_offers"][0]["healthy"] = json!(false);
+    let facts: ClientStartFacts = serde_json::from_value(v).unwrap();
+    assert!(!facts.provider_offers[0].healthy);
+}
+
+#[test]
+fn capabilities_are_bounded_on_a_start_and_on_a_fire() {
+    let too_many = vec!["full_v3".to_owned(); v3_limits::MAX_CAPABILITIES + 1];
+    let too_long = vec!["c".repeat(v3_limits::MAX_CAPABILITY_CHARS + 1)];
+    let at_bound = vec!["c".repeat(v3_limits::MAX_CAPABILITY_CHARS); v3_limits::MAX_CAPABILITIES];
+    let start: StartRunRequest = serde_json::from_value(load("start_run_request_v3.json")).unwrap();
+    let fire: FireTriggerRequest =
+        serde_json::from_value(load("fire_trigger_request_queued_work.json")).unwrap();
+    for (caps, ok) in [(at_bound, true), (too_many, false), (too_long, false)] {
+        let s = StartRunRequest {
+            capabilities: Some(caps.clone()),
+            ..start.clone()
+        };
+        assert_eq!(validate_start(&s).is_ok(), ok, "start {caps:?}");
+        let f = FireTriggerRequest {
+            capabilities: Some(caps.clone()),
+            ..fire.clone()
+        };
+        assert_eq!(f.validate().is_ok(), ok, "fire {caps:?}");
+    }
+}
+
+#[test]
+fn a_fire_refuses_an_unbounded_context_or_id() {
+    let fire: FireTriggerRequest =
+        serde_json::from_value(load("fire_trigger_request_queued_work.json")).unwrap();
+    fire.validate().unwrap();
+    let mut no_device = fire.clone();
+    no_device.run_context.device_id = String::new();
+    assert_eq!(no_device.validate(), Err("invalid run_context"));
+    for bad in ["", " ", "tf\n9"] {
+        let f = FireTriggerRequest {
+            trigger_fire_id: Some(bad.into()),
+            ..fire.clone()
+        };
+        assert_eq!(f.validate(), Err("invalid trigger_fire_id"), "{bad:?}");
+        let f = FireTriggerRequest {
+            queue_id: Some(bad.into()),
+            ..fire.clone()
+        };
+        assert_eq!(f.validate(), Err("invalid queue_id"), "{bad:?}");
+    }
+    let mut dial = fire.clone();
+    let mut facts: ClientStartFacts =
+        serde_json::from_value(load("client_start_facts.json")).unwrap();
+    facts.supported_tools = vec![String::new()];
+    dial.client_facts = Some(facts);
+    assert_eq!(dial.validate(), Err("invalid supported_tools"));
+}
+
+#[test]
+fn v3_calls_have_stable_kind_names() {
+    let calls: Vec<ExactCall> = serde_json::from_value(load("exact_calls_v3.json")).unwrap();
+    let kinds: Vec<&str> = calls.iter().map(ExactCall::kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            "provider_turn",
+            "git_action",
+            "project_probe",
+            "hygiene_action",
+            "done_facts",
+            "tracker_action",
+        ]
+    );
+}
+
+#[test]
+fn a_start_that_opens_on_a_spawn_or_an_end_records_its_position() {
+    let exec: StartRunResponse =
+        serde_json::from_value(load("start_run_response_v3_execute.json")).unwrap();
+    let spawn: Decision = serde_json::from_value(json!({
+        "kind": "spawn_sub_workflows",
+        "body": {"step_seq": 4, "stage_id": "fan_out", "await_all": true, "children": []},
+    }))
+    .unwrap();
+    let r = StartRunResponse {
+        directive: None,
+        decision: Some(spawn.clone()),
+        ..exec.clone()
+    };
+    assert_eq!(r.first_position(), ("fan_out", 4));
+    assert_eq!(check_start_response(&r).unwrap(), spawn);
+    let halt: Decision = serde_json::from_value(
+        json!({"kind": "halt", "body": {"code": "cancelled", "message": "x"}}),
+    )
+    .unwrap();
+    let r = StartRunResponse {
+        directive: None,
+        decision: Some(halt.clone()),
+        ..exec
+    };
+    assert_eq!(r.first_position(), ("", 0));
+    assert_eq!(check_start_response(&r).unwrap(), halt);
 }

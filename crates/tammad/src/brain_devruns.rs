@@ -246,12 +246,10 @@ impl DevBackend for BrainDev {
                     .devrun_start(self.workflow_id(), ctx, &spec.labels, run_id),
             )
             .map_err(remote_error)?;
-        // v1/v2 starts carry the first directive; a v3 start may open on any decision.
-        let first = started.first_decision().ok_or_else(|| {
-            remote_error(BrainClientError::Protocol(
-                "start without a decision".into(),
-            ))
-        })?;
+        // v1/v2 starts carry the first directive; a v3 start may open on any decision. The
+        // driver's check also refuses a blank or `auto` resolved workflow.
+        let first =
+            tamma_brain_client::driver::check_start_response(&started).map_err(remote_error)?;
         Ok(DevAdvance {
             token: started.run_token,
             decision: decision(first),

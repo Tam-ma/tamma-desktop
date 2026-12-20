@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use tamma_brain_client::mock::MockBrain;
-use tamma_brain_client::protocol::{DocumentKind, ErrorCode, ExactCall};
+use tamma_brain_client::protocol::{Decision, DocumentKind, ErrorCode, ExactCall};
 use tamma_brain_client::{
     Artifact, BrainClientError, BrainConfig, BrainService, CallOutcome, CallStatus,
     ConfigureParams, ExactCallExecutor, RegisterParams, RetryPolicy, RevokeParams, RunEventsParams,
@@ -2145,7 +2145,8 @@ async fn direct_driver_start_persists_the_directive_cursor_and_device_identity()
     let request =
         serde_json::from_value(json!({"workflow_id":"feature.v1","issue":{"title":"fixture"}}))
             .unwrap();
-    let (started, inserted) = driver.start(&request).await.unwrap();
+    let (started, first, inserted) = driver.start(&request).await.unwrap();
+    assert!(matches!(first, Decision::Execute(ref d) if Some(d) == started.directive.as_ref()));
     assert!(inserted);
     let row = store.run(&started.run_id).unwrap().unwrap();
     assert_eq!(row.run_token.as_deref(), Some(started.run_token.as_str()));

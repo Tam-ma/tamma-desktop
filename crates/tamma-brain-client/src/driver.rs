@@ -168,13 +168,14 @@ pub struct ChildRun {
 }
 
 /// A start response the driver can run: a first decision, and on v3 a resolved workflow id
-/// (never `auto`, never blank). The server's text is never echoed into the error.
-pub fn check_start_response(resp: &StartRunResponse) -> BrainResult<()> {
-    if resp.first_decision().is_none() {
+/// (never `auto`, never blank). Returns that first decision (v1/v2: the directive; v3: any
+/// decision, a preflight wait included). The server's text is never echoed into the error.
+pub fn check_start_response(resp: &StartRunResponse) -> BrainResult<Decision> {
+    let Some(first) = resp.first_decision() else {
         return Err(BrainClientError::Protocol(
             "start response carries no directive or decision".into(),
         ));
-    }
+    };
     if let Some(id) = resp.workflow_id.as_deref() {
         let ok = !id.is_empty()
             && id != "auto"
@@ -186,7 +187,7 @@ pub fn check_start_response(resp: &StartRunResponse) -> BrainResult<()> {
             ));
         }
     }
-    Ok(())
+    Ok(first)
 }
 
 /// The call executed when a directive carries no `exact_calls`: one role turn.
@@ -729,12 +730,15 @@ impl RemoteRunDriver {
         self
     }
 
-    /// `POST /v1/workflows/start` and the root metadata row. The returned directive is the
-    /// caller's to hand straight to [`RemoteRunDriver::drive`].
-    pub async fn start(&self, req: &StartRunRequest) -> BrainResult<(StartRunResponse, bool)> {
+    /// `POST /v1/workflows/start` and the root metadata row. The returned first decision is
+    /// the caller's to hand straight to [`RemoteRunDriver::drive_from`].
+    pub async fn start(
+        &self,
+        req: &StartRunRequest,
+    ) -> BrainResult<(StartRunResponse, Decision, bool)> {
         self.start_routed(req)
             .await
-            .map(|(resp, inserted, _)| (resp, inserted))
+            .map(|(resp, first, inserted, _)| (resp, first, inserted))
     }
 
     /// [`Self::start`], also naming the route the start took (decided once, so every retry
@@ -742,11 +746,11 @@ impl RemoteRunDriver {
     pub async fn start_routed(
         &self,
         req: &StartRunRequest,
-    ) -> BrainResult<(StartRunResponse, bool, crate::engine::Route)> {
+    ) -> BrainResult<(StartRunResponse, Decision, bool, crate::engine::Route)> {
         let route = self.brain.route().await?;
         self.start_on(route, req)
             .await
-            .map(|(resp, inserted)| (resp, inserted, route))
+            .map(|(resp, first, inserted)| (resp, first, inserted, route))
     }
 
     /// [`Self::start`] on `route` whatever the seat's choice (a hand-off from a full-Brain
@@ -755,12 +759,12 @@ impl RemoteRunDriver {
         &self,
         route: crate::engine::Route,
         req: &StartRunRequest,
-    ) -> BrainResult<(StartRunResponse, bool)> {
+    ) -> BrainResult<(StartRunResponse, Decision, bool)> {
         let req = negotiate_start(route, self.full_v3, req);
         let resp = self
             .with_retries(|| self.brain.start_run_on(route, &req))
             .await?;
-        check_start_response(&resp)?;
+        let first = check_start_response(&resp)?;
         let (stage_id, step_seq) = resp.first_position();
         let inserted = self.store.insert_run(&NewRun {
             run_id: &resp.run_id,
@@ -774,7 +778,7 @@ impl RemoteRunDriver {
             step_seq,
             run_token: &resp.run_token,
         })?;
-        Ok((resp, inserted))
+        Ok((resp, first, inserted))
     }
 
     /// Drives a run (root or child) to a terminal outcome and records it.

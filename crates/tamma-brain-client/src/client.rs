@@ -895,6 +895,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_start_asks_for_v3_in_the_header_only_when_its_body_does() {
+        let body = |v: serde_json::Value| serde_json::to_vec(&v).unwrap();
+        assert_eq!(
+            start_header_version(&body(serde_json::json!({"protocol_version": "v3"}))),
+            crate::protocol::PROTOCOL_VERSION_V3
+        );
+        for other in [
+            serde_json::json!({"protocol_version": "v2"}),
+            serde_json::json!({"protocol_version": null}),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(start_header_version(&body(other)), PROTOCOL_VERSION_V2);
+        }
+        assert_eq!(start_header_version(b"not json"), PROTOCOL_VERSION_V2);
+    }
+
+    #[test]
     fn every_signed_proof_is_a_valid_sensitive_header() {
         let dir = tempfile::tempdir().unwrap();
         let id = DeviceIdentity::load_or_create(

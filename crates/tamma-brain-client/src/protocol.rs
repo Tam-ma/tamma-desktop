@@ -560,19 +560,6 @@ pub enum ExactCall {
     TrackerAction { action: String },
 }
 
-impl ExactCall {
-    /// Whether this call exists only in protocol v3 (a v1/v2 run never receives it).
-    pub const fn is_v3_only(&self) -> bool {
-        matches!(
-            self,
-            ExactCall::ProjectProbe { .. }
-                | ExactCall::HygieneAction { .. }
-                | ExactCall::DoneFacts { .. }
-                | ExactCall::TrackerAction { .. }
-        )
-    }
-}
-
 /// The `file_issue` exact call. Every text in it is untrusted: the body is posted as given,
 /// with nothing added.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
