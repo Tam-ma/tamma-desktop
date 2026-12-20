@@ -565,6 +565,42 @@ fn a_drive_that_fails_still_stops_what_its_ended_run_left() {
     assert_eq!(os.sent()[0].1, Signal::Term);
 }
 
+/// A debug or coding run driven in the call that kicked it is followed by the stop like any
+/// other drive, whatever its id looks like.
+#[test]
+fn a_kicked_debug_run_that_ended_has_its_leftovers_stopped() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let os = Os::with(&[(4242, Seen::Alive(111))]);
+    wf.set_process_control(os.clone());
+    db(&h)
+        .execute(
+            "INSERT INTO dev_runs(run_id,kind,workflow_id,engine,work_workflow_id,project_id,thread_id,
+                wire_thread_id,origin,status,phase,stage,waiting_for,started_at_ms,updated_at_ms)
+             VALUES ('ended-debug','debug','adl.debug','local','work','proj','t','wire',
+                'chat','cancelled','step','intake','none',0,0)",
+            [],
+        )
+        .unwrap();
+    db(&h)
+        .execute(
+            "INSERT INTO dev_run_data(run_id,request) VALUES ('ended-debug','Totals are off')",
+            [],
+        )
+        .unwrap();
+    std::mem::forget(record(
+        &wf,
+        "proj",
+        "ended-debug",
+        ProcessKind::Preview,
+        4242,
+    ));
+    let id = last_record_id(&h);
+    wf.devrun_kick("ended-debug");
+    assert_eq!(row_end(&h, id).as_deref(), Some("stopped"));
+    assert_eq!(h.events_of(REPORT_EVENT).len(), 1);
+}
+
 /// A restart loses the follow-ups that waited, and no later run may end in the project: the
 /// next start stops what ended runs left, once per project. A live run's process stays.
 #[test]
