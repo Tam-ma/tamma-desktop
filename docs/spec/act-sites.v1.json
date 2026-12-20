@@ -6452,6 +6452,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/db.rs",
+      "function": "migrate_21",
+      "kind": "durable_state",
+      "site": "tx.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
       "function": "migrate_3",
       "kind": "durable_state",
       "site": "tx.execute_batch("
@@ -8607,6 +8615,22 @@
       "function": "implement",
       "kind": "fs_write",
       "site": "std::fs::write(&path, contents).map_err(|e| PortError::fatal(e.to_string()))?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/processes.rs",
+      "function": "drop",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/processes.rs",
+      "function": "record_process",
+      "kind": "durable_state",
+      "site": "tx.execute("
     },
     {
       "count": 1,
