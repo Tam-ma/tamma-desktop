@@ -766,11 +766,16 @@ impl LoadSource for OsLoad {
             (MIN_CPU_WINDOW_MS..=processes.cpu_window_ms).contains(&now.saturating_sub(then))
         };
         state.sys.refresh_cpu_usage();
-        let cpu_share = if state.last_cpu.replace(now).is_some_and(in_window) {
-            Ok(f64::from(state.sys.global_cpu_usage()))
-        } else {
-            Err(Unreadable::Failed)
-        };
+        // With no sample in the window (the first read, or one after an idle gap), a second
+        // sample the shortest window later: a burst's first step is not judged on unknown.
+        let mut sampled = now;
+        if !state.last_cpu.is_some_and(in_window) {
+            (self.pause)(MIN_CPU_WINDOW_MS);
+            state.sys.refresh_cpu_usage();
+            sampled = (self.now)();
+        }
+        state.last_cpu = Some(sampled);
+        let cpu_share = Ok(f64::from(state.sys.global_cpu_usage()));
         state.sys.refresh_memory();
         let total = state.sys.total_memory();
         let memory = if total > 0 {
