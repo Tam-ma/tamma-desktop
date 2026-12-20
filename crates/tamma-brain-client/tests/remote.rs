@@ -248,8 +248,9 @@ impl ExactCallExecutor for Stopping {
     }
 }
 
-/// #966 review, item 5: a check that did not run because Tamma is stopping is no failed step:
-/// no receipt reaches the Brain, and the run stops as at any shutdown.
+/// #966 review, item 5, and the STOPPING ruling: a check that did not run because Tamma is
+/// stopping is no failed step and no person's cancel: no receipt reaches the Brain, and the
+/// run is left `interrupted`, as a hard stop leaves it.
 #[tokio::test]
 async fn a_call_that_did_not_run_because_tamma_is_stopping_sends_no_receipt() {
     let fixture = "h.e30.s";
@@ -260,7 +261,11 @@ async fn a_call_that_did_not_run_because_tamma_is_stopping_sends_no_receipt() {
     let _ = svc.run_start(start_params("feature.v1", true)).await;
     assert!(mock.receipts().is_empty(), "{:?}", mock.receipts());
     let listed = svc.run_list(RunListParams::default()).unwrap();
-    assert_eq!(listed["runs"][0]["status"], "cancelled", "{listed}");
+    assert_eq!(listed["runs"][0]["status"], "interrupted", "{listed}");
+    assert_eq!(
+        listed["runs"][0]["last_error_code"], "BRAIN.STOPPING",
+        "{listed}"
+    );
     svc.shutdown(Duration::from_secs(1)).await;
 }
 
