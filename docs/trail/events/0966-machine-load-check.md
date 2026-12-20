@@ -41,6 +41,15 @@ the code's own ceilings. The queue is first in, first out, per-kind limits are f
 While reworking, `shared_flow_run_in` turned out to start a run with the shipped steps rather
 than the definition it checked, so no test's edited params ever reached a run (fixed in #965).
 
+The second review found a preview a live thread still shows counted as a leftover once its run
+ended, so a row with a thread is now a leftover only when the thread runtime says the thread is
+gone or closed. A held step whose project has leftovers starts `project.processes.stop` once per
+hold when the flow lists `heavy-hold`. A failed lookup of the run's project or folder, and a
+read that panics, leave values unknown instead of failing the step. Tamma's own folder is always
+read, tickets leave the line through a guard, a CPU share needs a 200 ms window, recorded rows
+are read newest first and capped per project, and the brain's project checks are heavy steps
+too. The engine API stays at 2: #965, #966 and #967 ship in the same release.
+
 ## What we learned
 A gate that reads the real machine must not reach the test suites by default. Make it the
 host's choice, and give the tests a scripted source.
