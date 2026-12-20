@@ -46,6 +46,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
+use super::inherited_env::InheritedEnv;
+
 /// Most words a loop may expand to before the pass gives up.
 const MAX_LOOP_WORDS: usize = 64;
 /// Most bytes of flattened output.
@@ -148,9 +150,15 @@ pub(crate) enum Split {
     Parts(Flat),
 }
 
-/// Lexes `command` once: refuses a list with a missing command, then flattens it.
-pub(crate) fn split(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -> Split {
-    split_from(command, scratch, cwd, None)
+/// Lexes `command` once: refuses a list with a missing command, then flattens it. `env` is the
+/// environment the agent's shell inherits ([`InheritedEnv`]).
+pub(crate) fn split(
+    command: &str,
+    scratch: Option<&Path>,
+    cwd: Option<&Path>,
+    env: &InheritedEnv,
+) -> Split {
+    split_from(command, scratch, cwd, None, env)
 }
 
 /// [`split`], with the shell session's known `$OLDPWD` when the caller knows it
@@ -161,6 +169,7 @@ pub(crate) fn split_from(
     scratch: Option<&Path>,
     cwd: Option<&Path>,
     oldpwd: Option<&Path>,
+    env: &InheritedEnv,
 ) -> Split {
     let command = join_continuations(command);
     if nesting_depth(&command) > MAX_NESTING {
@@ -176,7 +185,7 @@ pub(crate) fn split_from(
     if let Err(why) = well_formed_checked(&toks) {
         return Split::Unread(why);
     }
-    match flatten_checked(&toks, scratch, cwd, oldpwd) {
+    match flatten_checked(&toks, scratch, cwd, oldpwd, env) {
         Ok(f) => Split::Parts(f),
         Err(why) => Split::Unread(why),
     }
@@ -219,8 +228,13 @@ fn loop_has_brace_body(toks: &[Tok]) -> bool {
 
 /// Flattens `command`, or returns `None` when the script is outside what the pass knows.
 /// `scratch` is the run's scratch folder (`TMPDIR`); `cwd` is where the command starts.
-pub(crate) fn flatten(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -> Option<Flat> {
-    match split(command, scratch, cwd) {
+pub(crate) fn flatten(
+    command: &str,
+    scratch: Option<&Path>,
+    cwd: Option<&Path>,
+    env: &InheritedEnv,
+) -> Option<Flat> {
+    match split(command, scratch, cwd, env) {
         Split::Parts(f) => Some(f),
         Split::Unread(_) => None,
     }
@@ -232,8 +246,9 @@ pub(crate) fn flatten_from(
     scratch: Option<&Path>,
     cwd: Option<&Path>,
     oldpwd: Option<&Path>,
+    env: &InheritedEnv,
 ) -> Option<Flat> {
-    match split_from(command, scratch, cwd, oldpwd) {
+    match split_from(command, scratch, cwd, oldpwd, env) {
         Split::Parts(f) => Some(f),
         Split::Unread(_) => None,
     }
@@ -300,11 +315,14 @@ const FOLDER_OPAQUE: &[&str] = &[
 /// - anything else (a `cd` that may not run or may fail, a second one, `pushd`, `popd`, a
 ///   folder change in a function, `eval`, `source`, any other way of setting `OLDPWD`, `PWD` or
 ///   `CDPATH`, a line the reader cannot read) leaves both unknown.
+///
+/// `env` is the environment the agent's shell inherits ([`InheritedEnv`]).
 pub fn session_folders_after(
     command: &str,
     pwd: Option<&Path>,
     scratch: Option<&Path>,
     oldpwd: Option<&Path>,
+    env: &InheritedEnv,
 ) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
     const UNKNOWN: (Option<std::path::PathBuf>, Option<std::path::PathBuf>) = (None, None);
     let Some(pwd) = pwd.filter(|p| p.is_absolute()) else {
@@ -320,7 +338,7 @@ pub fn session_folders_after(
     if operated {
         return UNKNOWN;
     }
-    let Some(flat) = flatten_from(command, scratch, Some(pwd), oldpwd) else {
+    let Some(flat) = flatten_from(command, scratch, Some(pwd), oldpwd, env) else {
         return UNKNOWN;
     };
     // `PWD`, `OLDPWD` and `CDPATH` may only be read, as `$PWD` or `$OLDPWD` the reader resolved
@@ -434,9 +452,14 @@ fn sensitive_name(name: &str) -> bool {
 /// - absolute paths are the rules' own to class, as they did.
 ///
 /// `echo`, `printf`, `true`, `false` and `:` only print their words. Anything the reader cannot
-/// read is refused.
-pub fn unknown_folder_words_ok(command: &str, start: &Path, scratch: Option<&Path>) -> bool {
-    let Some(flat) = flatten_from(command, scratch, Some(start), None) else {
+/// read is refused. `env` is the environment the agent's shell inherits ([`InheritedEnv`]).
+pub fn unknown_folder_words_ok(
+    command: &str,
+    start: &Path,
+    scratch: Option<&Path>,
+    env: &InheritedEnv,
+) -> bool {
+    let Some(flat) = flatten_from(command, scratch, Some(start), None, env) else {
         return false;
     };
     let relative_ok = |w: &str| {
@@ -531,8 +554,13 @@ fn shell_spelling(p: &Path) -> String {
     }
 }
 
-fn flatten_toks(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> Option<Flat> {
-    flatten_checked(toks, scratch, cwd, None).ok()
+fn flatten_toks(
+    toks: &[Tok],
+    scratch: Option<&Path>,
+    cwd: Option<&Path>,
+    env: &InheritedEnv,
+) -> Option<Flat> {
+    flatten_checked(toks, scratch, cwd, None, env).ok()
 }
 
 fn flatten_checked(
@@ -540,13 +568,14 @@ fn flatten_checked(
     scratch: Option<&Path>,
     cwd: Option<&Path>,
     oldpwd: Option<&Path>,
+    env: &InheritedEnv,
 ) -> Result<Flat, Why> {
     // A listing (`$(ls …)`, `$(git ls-files …)`) is known only when no part of the script
     // may change what it lists, before it or beside it (a pipeline, a background job): a part
     // read after it that may is found only then, and the script is read again without
     // listings.
-    match flatten_pass(toks, scratch, cwd, oldpwd, false) {
-        (_, true) => flatten_pass(toks, scratch, cwd, oldpwd, true).0,
+    match flatten_pass(toks, scratch, cwd, oldpwd, env, false) {
+        (_, true) => flatten_pass(toks, scratch, cwd, oldpwd, env, true).0,
         (first, false) => first,
     }
 }
@@ -558,17 +587,24 @@ fn flatten_pass(
     scratch: Option<&Path>,
     cwd: Option<&Path>,
     oldpwd: Option<&Path>,
+    env: &InheritedEnv,
     listings_off: bool,
 ) -> (Result<Flat, Why>, bool) {
-    let mut st = new_state(scratch, cwd, listings_off);
+    let mut st = new_state(scratch, cwd, env, listings_off);
     // The session's `$OLDPWD`, when the caller knows it: an absolute folder only.
     st.oldpwd = oldpwd.filter(|p| p.is_absolute()).map(shell_spelling);
     let r = st.read_all(toks);
     (r, st.listing_invalidated)
 }
 
-fn new_state(scratch: Option<&Path>, cwd: Option<&Path>, listings_off: bool) -> State {
+fn new_state(
+    scratch: Option<&Path>,
+    cwd: Option<&Path>,
+    env: &InheritedEnv,
+    listings_off: bool,
+) -> State {
     State {
+        env: env.clone(),
         vars: BTreeMap::new(),
         tmp_overridden: false,
         ifs_changed: false,
@@ -577,7 +613,7 @@ fn new_state(scratch: Option<&Path>, cwd: Option<&Path>, listings_off: bool) -> 
         cwd: cwd.map(shell_spelling),
         oldpwd: None,
         first_sure_cd: None,
-        cdpath: super::host_disk::var_os("CDPATH").is_some(),
+        cdpath: env.is_set("CDPATH"),
         temp_seq: 0,
         out_len: 0,
         cond: 0,
@@ -592,7 +628,7 @@ fn new_state(scratch: Option<&Path>, cwd: Option<&Path>, listings_off: bool) -> 
         line_breaks: false,
         split_words: false,
         git_changed: false,
-        programs_changed: inherited_programs_changed(),
+        programs_changed: inherited_programs_changed(env),
         fs_changed: false,
         listings_off,
         listing_used: false,
@@ -646,8 +682,8 @@ impl State {
 /// later `$NAME` words. Only a script's own kind of name qualifies (an allowlist: lowercase, or
 /// uppercase of at most four characters), and never a POSIX/bash/zsh special or tied parameter or
 /// environment variable (checked case-insensitively for exact names and loader/shell prefixes),
-/// nor one already set in this process's environment (it may be exported to the agent's shell).
-pub fn assignment_is_local(name: &str) -> bool {
+/// nor one the agent's shell inherits (`env`: a program the script runs may read it).
+pub fn assignment_is_local(name: &str, env: &InheritedEnv) -> bool {
     // Allowlist first: a script's own names are lowercase (`f`, `out_dir`) or short uppercase
     // (`B`, `OUT`, `PORT`). Longer uppercase names are left to the environment.
     let lower = name
@@ -665,7 +701,7 @@ pub fn assignment_is_local(name: &str) -> bool {
     if !(lower || short_upper) {
         return false;
     }
-    !names_a_setting(name) && super::host_disk::var_os(name).is_none()
+    !names_a_setting(name) && !env.is_set(name)
 }
 
 /// Whether `name` is a variable a shell, the loader, a runtime, a package manager or a common
@@ -2676,11 +2712,11 @@ fn may_change_fs(text: &str) -> bool {
     }
 }
 
-/// Whether the environment this process passes on (which the agent's shell inherits) may
-/// make a program name find something else: a function bash imports (`BASH_FUNC_NAME%%`) or
-/// a file it runs first (`BASH_ENV`, `ENV`).
-fn inherited_programs_changed() -> bool {
-    super::host_disk::vars_os().into_iter().any(|(k, _)| {
+/// Whether the environment the agent's shell inherits may make a program name find something
+/// else: a function bash imports (`BASH_FUNC_NAME%%`) or a file it runs first (`BASH_ENV`,
+/// `ENV`).
+fn inherited_programs_changed(env: &InheritedEnv) -> bool {
+    env.names().any(|k| {
         k.to_str()
             .is_none_or(|k| k.starts_with("BASH_FUNC_") || matches!(k, "BASH_ENV" | "ENV"))
     })
@@ -2720,10 +2756,14 @@ fn may_change_git(text: &str) -> bool {
 /// change git's state,
 /// change files or redefine a program; no part before the last listing changes folder (`cd`,
 /// `pushd`, `popd`: `cd /other/repo && cat $(git ls-files)` lists another checkout); and the
-/// inherited environment does not redefine programs either. `false` for a line this pass cannot
-/// read or with no listing.
-pub(crate) fn listing_unchanged_before(command: &str, cwd: Option<&Path>) -> bool {
-    let Some(flat) = flatten(command, None, cwd) else {
+/// inherited environment (`env`) does not redefine programs either. `false` for a line this pass
+/// cannot read or with no listing.
+pub(crate) fn listing_unchanged_before(
+    command: &str,
+    cwd: Option<&Path>,
+    env: &InheritedEnv,
+) -> bool {
+    let Some(flat) = flatten(command, None, cwd, env) else {
         return false;
     };
     let Some(last) = flat.parts.iter().rposition(|p| p.text == "git ls-files") else {
@@ -2755,7 +2795,7 @@ pub(crate) fn listing_unchanged_before(command: &str, cwd: Option<&Path>) -> boo
             && !may_change_fs(text)
             && !may_redefine_programs(text)
     };
-    !inherited_programs_changed()
+    !inherited_programs_changed(env)
         && !flat.parts[..last].iter().any(|p| moves(&p.text))
         && flat.parts[..last].iter().all(|p| unchanged(&p.text))
         && (!side_by_side || flat.parts[last..].iter().all(|p| unchanged_after(&p.text)))
@@ -3466,6 +3506,8 @@ enum Value {
 
 #[derive(Clone)]
 struct State {
+    /// The environment the agent's shell inherits.
+    env: InheritedEnv,
     vars: BTreeMap<String, Value>,
     /// Set once the script assigns, exports or unsets `TMPDIR`, `TMP` or `TEMP`: from then on
     /// they no longer mean the run's scratch folder.
@@ -3723,7 +3765,7 @@ impl State {
         numeric_shell_var(name)
             || (pipe_status(name)
                 && !self.status_assigned
-                && (name.starts_with('P') || super::host_disk::var_os("pipestatus").is_none()))
+                && (name.starts_with('P') || !self.env.is_set("pipestatus")))
     }
 
     /// Reads a loop's condition and body (`toks`) once, keeping no part, before its real
@@ -3945,7 +3987,7 @@ impl State {
             _ => return None,
         }
         let cwd = Path::new(self.cwd.as_deref()?);
-        let names = super::tracked::tracked_files(cwd)?;
+        let names = super::tracked::tracked_files(cwd, &self.env)?;
         Some(names.join(" "))
     }
 
@@ -4498,7 +4540,7 @@ impl State {
             return self.syntax("a loop with no `do`");
         }
         let body = &toks[j + 1..body_end];
-        let local = assignment_is_local(&name);
+        let local = assignment_is_local(&name, &self.env);
         let mut values = Vec::new();
         if let Some(words) = &words {
             for w in words {
@@ -5040,7 +5082,7 @@ impl State {
                     }
                     let name = name.trim_end_matches('+');
                     self.vars.remove(name);
-                    if !assignment_is_local(name) {
+                    if !assignment_is_local(name, &self.env) {
                         self.overrides(name);
                         kept.push(format!("{name}={UNREAD_VALUE}"));
                     }
@@ -5049,7 +5091,7 @@ impl State {
                 // `NAME+=value` on a scalar appends: the result is known when both halves are.
                 if let Some(base) = name.strip_suffix('+') {
                     let old = self.vars.remove(base);
-                    if assignment_is_local(base) {
+                    if assignment_is_local(base, &self.env) {
                         if let (Some(Value::Literal(o)), Some(l), 0) = (old, literal(&v), self.cond)
                         {
                             self.vars.insert(base.to_owned(), Value::Literal(o + &l));
@@ -5060,7 +5102,7 @@ impl State {
                     }
                     continue;
                 }
-                if assignment_is_local(name) {
+                if assignment_is_local(name, &self.env) {
                     let holds_number = matches!(
                         self.vars.get(name.as_str()),
                         Some(Value::Literal(o)) if !o.is_empty() && plain_integer(o)
@@ -6328,11 +6370,17 @@ fn bare_shell_c_script(toks: &[Tok]) -> Option<(Vec<&str>, String, Vec<&str>)> {
 /// well: unwrapped when no code heredocs or trailing positional operands remain, or re-wrapped
 /// with the original shell prefix and positional operands when a non-data heredoc (such as
 /// `python3 - <<'PY'`) or positional operands (`sh -c "…" name arg`) remain.
-pub(crate) fn without_data_heredocs(command: &str) -> Option<DataHeredocs> {
-    without_data_heredocs_depth(command, 0).map(|(data, _)| data)
+///
+/// `env` is the environment the agent's shell inherits ([`InheritedEnv`]): the command must read.
+pub(crate) fn without_data_heredocs(command: &str, env: &InheritedEnv) -> Option<DataHeredocs> {
+    without_data_heredocs_depth(command, 0, env).map(|(data, _)| data)
 }
 
-fn without_data_heredocs_depth(command: &str, depth: usize) -> Option<(DataHeredocs, bool)> {
+fn without_data_heredocs_depth(
+    command: &str,
+    depth: usize,
+    env: &InheritedEnv,
+) -> Option<(DataHeredocs, bool)> {
     if depth > MAX_DEPTH {
         return None;
     }
@@ -6340,10 +6388,10 @@ fn without_data_heredocs_depth(command: &str, depth: usize) -> Option<(DataHered
     let toks = lex_checked(command).ok()?;
     well_formed(&toks)?;
     if depth == 0 {
-        flatten_toks(&toks, None, None)?;
+        flatten_toks(&toks, None, None, env)?;
     }
     if let Some((prefix, script, suffix)) = bare_shell_c_script(&toks) {
-        let (inner, has_remaining_heredoc) = without_data_heredocs_depth(&script, depth + 1)?;
+        let (inner, has_remaining_heredoc) = without_data_heredocs_depth(&script, depth + 1, env)?;
         if inner.bodies.is_empty() {
             return Some((
                 DataHeredocs {
@@ -6637,53 +6685,57 @@ mod tests {
         }
     }
 
-    /// [`super::split`] in the test's own environment: none of this process's variables, which
-    /// the reader takes for the agent shell's (a set `t` would make `for t in …` not local).
+    /// [`super::split`] for a shell that inherits no variable.
     fn split(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -> Split {
-        let _env = crate::matrix::host_disk::hermetic_env(&[]);
-        super::split(command, scratch, cwd)
+        super::split(command, scratch, cwd, &InheritedEnv::default())
     }
 
-    /// [`super::flatten`] in the test's own environment, as [`split`].
+    /// [`super::flatten`] for a shell that inherits no variable.
     fn flatten(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -> Option<Flat> {
-        f_flat(&[], command, scratch, cwd)
+        super::flatten(command, scratch, cwd, &InheritedEnv::default())
     }
 
-    /// [`super::flatten`] with `env` as the environment the agent's shell inherits.
-    fn f_flat(
-        env: &[(&str, &str)],
-        command: &str,
-        scratch: Option<&Path>,
-        cwd: Option<&Path>,
-    ) -> Option<Flat> {
-        let _env = crate::matrix::host_disk::hermetic_env(env);
-        super::flatten(command, scratch, cwd)
+    /// [`super::without_data_heredocs`] for a shell that inherits no variable.
+    fn without_data_heredocs(command: &str) -> Option<DataHeredocs> {
+        super::without_data_heredocs(command, &InheritedEnv::default())
     }
 
-    /// [`f`] with `env` as the environment the agent's shell inherits.
+    /// [`super::listing_unchanged_before`] for a shell that inherits no variable.
+    fn listing_unchanged_before(command: &str, cwd: Option<&Path>) -> bool {
+        super::listing_unchanged_before(command, cwd, &InheritedEnv::default())
+    }
+
+    /// [`f`] for a shell that inherits `env`.
     fn f_in(env: &[(&str, &str)], s: &str) -> Option<String> {
-        f_flat(env, s, Some(Path::new("/run/tmp")), Some(Path::new("/run/wt"))).map(|f| f.joined())
+        let env = InheritedEnv::from_vars(env.iter().copied());
+        let (scratch, wt) = (Path::new("/run/tmp"), Path::new("/run/wt"));
+        super::flatten(s, Some(scratch), Some(wt), &env).map(|f| f.joined())
     }
 
     fn f(s: &str) -> Option<String> {
         f_in(&[], s)
     }
 
-    /// The suite's own commands read the same with a script's kind of short names set in this
+    /// The suite's own commands read the same with every single-letter name set in this
     /// process's environment, as a CI job's `env:` set `T`, `t` and `D` (on Windows `T` and `t`
-    /// name one variable): every other test here runs again in a child with them set.
+    /// name one variable): every other test here runs again in a child with them set. The reader
+    /// reads only the environment its caller gives.
     #[test]
     #[allow(clippy::disallowed_types)]
     fn the_tests_read_the_same_with_short_names_set() {
         const NAME: &str = "matrix::normalize::tests::the_tests_read_the_same_with_short_names_set";
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["matrix::normalize::tests::", "--skip", NAME])
-            .envs([("T", "/tmp/T"), ("t", "/tmp/t"), ("D", "/tmp/D")])
+            .envs(
+                ('a'..='z')
+                    .chain('A'..='Z')
+                    .map(|c| (c.to_string(), format!("/tmp/{c}"))),
+            )
             .output()
             .unwrap();
         assert!(
             out.status.success(),
-            "the tests failed with T, t and D set in the environment:\n{}\n{}",
+            "the tests failed with single-letter names set in the environment:\n{}\n{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
@@ -6693,19 +6745,19 @@ mod tests {
     /// script runs may read it, so the reader fails closed and keeps the `$NAME` word.
     #[test]
     fn a_short_name_the_shell_inherits_is_not_local() {
-        {
-            let _env = crate::matrix::host_disk::hermetic_env(&[]);
-            assert!(assignment_is_local("T"));
-            assert!(assignment_is_local("t"));
-        }
-        let inherited = crate::matrix::host_disk::hermetic_env(&[("T", "/tmp/T")]);
-        assert!(!assignment_is_local("T"));
+        let none = InheritedEnv::default();
+        assert!(assignment_is_local("T", &none));
+        assert!(assignment_is_local("t", &none));
+        let inherited = InheritedEnv::from_vars([("T", "/tmp/T")]);
+        assert!(!assignment_is_local("T", &inherited));
         // Windows names one variable in any case.
-        assert_eq!(assignment_is_local("t"), !cfg!(windows));
-        assert!(assignment_is_local("D"));
-        drop(inherited);
+        assert_eq!(assignment_is_local("t", &inherited), !cfg!(windows));
+        assert!(assignment_is_local("D", &inherited));
         assert_eq!(f("D=1; ls $D").as_deref(), Some("ls 1"));
-        assert_ne!(f_in(&[("D", "/tmp/D")], "D=1; ls $D").as_deref(), Some("ls 1"));
+        assert_ne!(
+            f_in(&[("D", "/tmp/D")], "D=1; ls $D").as_deref(),
+            Some("ls 1")
+        );
     }
 
     /// The joined parts, and whether any part is marked for line breaks.

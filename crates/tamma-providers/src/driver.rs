@@ -20,6 +20,7 @@ use crate::handoff::ContextHandoff;
 use crate::launch_env::LaunchEnv;
 use crate::registry::ProviderInstance;
 use crate::usage::{UsageSnapshot, WindowKind};
+use tamma_decide::matrix::InheritedEnv;
 
 /// Normalized error taxonomy. Error *text* never drives routing; this kind does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1851,9 +1852,16 @@ pub struct TurnExecutionContext {
     /// checks inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`).
     xdg_config_home: Arc<Mutex<Option<PathBuf>>>,
     claude_config_dir: Arc<Mutex<Option<PathBuf>>>,
+    /// The environment the agent's shell inherits: its `LaunchEnv` together with this process's
+    /// own ([`Self::record_inherited_env`]), for the approval checks' classifier.
+    inherited_env: InheritedEnvSlot,
     /// The provider CLI this dispatch runs, for the turn's `ACT.SESSION.STARTED`.
     cli: CliSlot,
 }
+
+/// The environment the agent's shell inherits, once the turn's launch recorded it
+/// ([`TurnExecutionContext::record_inherited_env`]); shared with the turn's approval policy.
+pub type InheritedEnvSlot = Arc<Mutex<Option<InheritedEnv>>>;
 
 /// Where the hub leaves the CLI a turn's dispatch runs, shared with the turn's act recorder.
 pub type CliSlot = Arc<Mutex<Option<crate::detect::TurnCli>>>;
@@ -2115,6 +2123,7 @@ impl TurnExecutionContext {
             agent_anchor: crate::run_ports::TurnAnchorSlot::new(),
             xdg_config_home: Arc::default(),
             claude_config_dir: Arc::default(),
+            inherited_env: Arc::default(),
             cli: Arc::default(),
         }
     }
@@ -2139,6 +2148,24 @@ impl TurnExecutionContext {
         if let Ok(mut guard) = self.xdg_config_home.lock() {
             *guard = value.filter(|v| !v.is_empty()).map(PathBuf::from);
         }
+    }
+
+    pub fn with_inherited_env_slot(mut self, slot: InheritedEnvSlot) -> Self {
+        self.inherited_env = slot;
+        self
+    }
+
+    /// Records the environment the agent's shell inherits before running a turn: every variable
+    /// of `launch` (the child's `LaunchEnv`) and every one of this process's own. A name either
+    /// holds counts as inherited: the shell's profile may export what the launch allowlist
+    /// dropped, so the classifier is never weaker than when it read this process alone. Where
+    /// both hold a name, the launch value is the one the shell starts with.
+    pub fn record_inherited_env<'a>(&self, launch: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        let env = InheritedEnv::of_this_process().with(&InheritedEnv::from_vars(launch));
+        *self
+            .inherited_env
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(env);
     }
 
     pub fn with_claude_config_dir_slot(mut self, slot: Arc<Mutex<Option<PathBuf>>>) -> Self {
@@ -2804,5 +2831,63 @@ mod streaming_tests {
         assert_eq!(v, serde_json::json!({"type": "text_delta", "text": "hi"}));
         let d = serde_json::to_value(ApprovalDecision::deny("no")).unwrap();
         assert_eq!(d, serde_json::json!({"decision": "deny", "reason": "no"}));
+    }
+}
+
+#[cfg(test)]
+mod inherited_env_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    /// The agent's shell starts with its `LaunchEnv`, an allowlist, but its profile may export
+    /// what the allowlist dropped: a variable the desktop has still reads as inherited, and a
+    /// name both hold takes the launch value, the one the shell starts with. Runs in a child that
+    /// has `T` set, so no other test sees it.
+    #[test]
+    #[allow(clippy::disallowed_types)]
+    fn a_variable_the_launch_drops_but_the_desktop_has_is_inherited() {
+        const NAME: &str = "driver::inherited_env_tests::a_variable_the_launch_drops_but_the_desktop_has_is_inherited";
+        const CHILD: &str = "TAMMA_TEST_INHERITED_ENV_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let exec = TurnExecutionContext::default();
+            exec.record_inherited_env([("TAMMA_TEST_SHARED", "launch")]);
+            let env = exec
+                .inherited_env
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("recorded");
+            assert!(env.is_set("T"));
+            assert!(!tamma_decide::matrix::is_safe_local_var_name("T", &env));
+            assert_eq!(env.var_os("TAMMA_TEST_SHARED"), Some(OsStr::new("launch")));
+            // The turn's policy reads it as recorded.
+            let policy = crate::approvals::ReadPolicy {
+                inherited_env: Some(env.clone()),
+                ..Default::default()
+            };
+            assert_eq!(policy.shell_env(), env);
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env(CHILD, "1")
+            .env("T", "/etc")
+            .env("TAMMA_TEST_SHARED", "desktop")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && log.contains("1 passed"), "{log}");
+    }
+
+    /// A policy no launch recorded an environment for reads this process's, as the classifier
+    /// read it before it took one.
+    #[test]
+    fn a_policy_without_a_recorded_env_reads_this_process() {
+        let policy = crate::approvals::ReadPolicy::default();
+        assert_eq!(
+            policy.shell_env(),
+            tamma_decide::matrix::InheritedEnv::of_this_process()
+        );
+        assert!(policy.shell_env().is_set("PATH"));
     }
 }

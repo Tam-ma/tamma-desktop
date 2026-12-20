@@ -353,7 +353,12 @@ fn p4_facts(
         suggestions: None,
         tool_set: None,
     };
-    let (baseline, kind, operation) = approvals::p4_facts(&request, baseline);
+    // A recorded case, read for no shell: no variable is inherited.
+    let (baseline, kind, operation) = approvals::p4_facts(
+        &request,
+        baseline,
+        &tamma_decide::matrix::InheritedEnv::default(),
+    );
     let baseline = match baseline {
         Disposition::Run => PolicyDisposition::Run,
         Disposition::Ask => PolicyDisposition::Ask,

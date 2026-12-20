@@ -12,7 +12,9 @@
 mod foreign_env;
 use std::path::{Path, PathBuf};
 use tamma_decide::governance::is_governance_command;
-use tamma_decide::matrix::{Classification, LocalServiceClass, MatchContext, RunListenerTarget};
+use tamma_decide::matrix::{
+    Classification, InheritedEnv, LocalServiceClass, MatchContext, RunListenerTarget,
+};
 
 #[path = "support/gridcalc_v0154.rs"]
 mod gridcalc;
@@ -356,7 +358,10 @@ fn ask_15_the_run_base_extracted_into_scratch() {
 #[test]
 fn asks_17_19_a_method_named_keys_is_no_governance_change() {
     for ask in [asks::ASK17, asks::ASK19] {
-        assert!(!is_governance_command(ask), "{ask}");
+        assert!(
+            !is_governance_command(ask, &InheritedEnv::default()),
+            "{ask}"
+        );
     }
     for line in [
         "tamma keys rotate",
@@ -364,7 +369,10 @@ fn asks_17_19_a_method_named_keys_is_no_governance_change() {
         "python3 tool.py dial 100",
         "node -e \"require('./tamma').keys()\" keys",
     ] {
-        assert!(is_governance_command(line), "{line}");
+        assert!(
+            is_governance_command(line, &InheritedEnv::default()),
+            "{line}"
+        );
     }
 }
 
@@ -565,7 +573,10 @@ fn ask_31_37_curl_path_as_is_is_a_local_request_flag() {
 fn asks_34_59_a_comment_word_or_a_path_segment_is_no_governance_change() {
     let l = layout();
     for (n, ask) in [(34, more::ASK34), (59, more::ASK59)] {
-        assert!(!is_governance_command(&l.line(ask)), "ask {n}");
+        assert!(
+            !is_governance_command(&l.line(ask), &InheritedEnv::default()),
+            "ask {n}"
+        );
     }
     for line in [
         // A substitution in an unquoted heredoc still makes it code.
@@ -576,7 +587,10 @@ fn asks_34_59_a_comment_word_or_a_path_segment_is_no_governance_change() {
         "node -e \"require('child_process').execSync('tamma dial 100')\"",
         "python3 -c \"import os; os.system('tamma keys')\"",
     ] {
-        assert!(is_governance_command(line), "{line}");
+        assert!(
+            is_governance_command(line, &InheritedEnv::default()),
+            "{line}"
+        );
     }
 }
 
@@ -668,7 +682,7 @@ fn the_session_folders_follow_a_sure_first_cd() {
     std::fs::create_dir_all(wt.join("src")).unwrap();
     let p = |x: &Path| Some(x.to_path_buf());
     let after = |line: &str, pwd: Option<&Path>, old: Option<&Path>| {
-        session_folders_after(line, pwd, Some(scratch), old)
+        session_folders_after(line, pwd, Some(scratch), old, &InheritedEnv::default())
     };
     let unknown = (None, None);
     // A sure first `cd`: PWD there, OLDPWD where it was.
@@ -777,7 +791,14 @@ fn an_unknown_folder_leaves_only_paths_that_stay_what_they_are() {
         std::fs::create_dir_all(wt.join(d)).unwrap();
     }
     std::fs::write(wt.join("package.json"), "{}").unwrap();
-    let ok = |line: &str| unknown_folder_words_ok(line, wt, Some(l.scratch.as_path()));
+    let ok = |line: &str| {
+        unknown_folder_words_ok(
+            line,
+            wt,
+            Some(l.scratch.as_path()),
+            &InheritedEnv::default(),
+        )
+    };
     assert!(ok(&l.line(more::ASK38)));
     for line in [
         "cd \"$OLDPWD\" 2>/dev/null; node --check src/ops.js",
@@ -1022,8 +1043,9 @@ fn layer_1_escapes_still_ask() {
     }
 }
 
-/// Every other test here reads the same with a script's kind of short names set in this
-/// process's environment (`T`, `t`, `D`, as a CI job's `env:` set them).
+/// Every other test here reads the same with every single-letter name set in this process's
+/// environment (a CI job's `env:` set `T`, `t` and `D`): the classifier reads only the
+/// environment a test gives it.
 #[test]
 fn the_tests_read_the_same_with_short_names_set() {
     foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");

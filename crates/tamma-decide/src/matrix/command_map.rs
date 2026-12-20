@@ -1014,7 +1014,10 @@ impl FormValidationHost for LexicalHost {
             ArgKind::InlineData => !value.starts_with('@'),
             ArgKind::CurlWriteOut => super::local_hosts::curl_write_out_is_safe(value),
             ArgKind::CurlUrlencodeData => super::local_hosts::curl_urlencode_data_is_safe(value),
-            ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
+            // The map's own examples, read for no shell: no variable is inherited.
+            ArgKind::LocalVarName => {
+                super::normalize::assignment_is_local(value, &super::InheritedEnv::default())
+            }
             ArgKind::InertEnvAssignment => inert_env_assignment(value),
             ArgKind::TestOperand => !value.starts_with('-'),
             ArgKind::RunCommit => {
@@ -2989,5 +2992,41 @@ mod inert_env_tests {
             assert!(!env_name_is_inert(name), "{name}");
             assert!(!inert_env_assignment(&format!("{name}=x")), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod example_env_tests {
+    use super::CommandMap;
+
+    /// The map's own examples are read for no shell: a name set in this process's environment
+    /// does not make `read -r line` stop matching its form. Before, the `read.line` form's
+    /// `match` example failed its check with `line` set, and the built-in map dropped the form.
+    /// Runs in a child with the names set, so no other test sees them.
+    #[test]
+    #[allow(clippy::disallowed_types)]
+    fn the_builtin_map_loads_with_its_example_names_set_in_the_environment() {
+        const NAME: &str = "matrix::command_map::example_env_tests::the_builtin_map_loads_with_its_example_names_set_in_the_environment";
+        const CHILD: &str = "TAMMA_TEST_MAP_EXAMPLE_ENV_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(std::env::var_os("line").is_some());
+            let map = CommandMap::builtin(crate::matrix::shipped_matrix())
+                .expect("the built-in map loads with `line` and `T` set");
+            assert!(
+                map.dropped_forms().is_empty(),
+                "forms dropped with `line` and `T` set: {:?}",
+                map.dropped_forms()
+            );
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env(CHILD, "1")
+            .env("line", "/etc/passwd")
+            .env("T", "/etc")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && log.contains("1 passed"), "{log}");
     }
 }

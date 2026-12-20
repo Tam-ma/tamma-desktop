@@ -1013,11 +1013,13 @@ fn project_tools_find_the_same_home_configuration_when_only_userprofile_is_set()
     const CASE: &str = "TAMMA_TEST_MATCHER_HOME_CONFIG";
     if let Some(root) = std::env::var_os(CASE) {
         let home = PathBuf::from(root);
-        let curl = curlrc_paths(Some(&home), None);
+        // The child's environment is the one its shell would inherit.
+        let inherited = super::InheritedEnv::of_this_process();
+        let curl = curlrc_paths(Some(&home), None, &inherited);
         assert_eq!(curl.first(), Some(&home.join("curl/.curlrc")));
-        let wget = wgetrc_paths(Some(&home), None, &[]);
+        let wget = wgetrc_paths(Some(&home), None, &[], &inherited);
         assert_eq!(wget.last(), Some(&home.join("wget/options")));
-        let ctx = super::MatchContext::default();
+        let ctx = super::MatchContext::default().with_inherited_env(inherited);
         let env = [("GIT_CONFIG_NOSYSTEM".to_owned(), "true".to_owned())];
         let rules = super::load_global_git_url_rules(&env, &ctx);
         assert!(!rules.failed_closed);
@@ -1200,7 +1202,7 @@ fn separate_and_attached_split_string_options_keep_the_same_display_arguments() 
         assert!(stripped.argv.is_empty());
         let nested = stripped.nested_scripts.first().unwrap();
         assert_eq!(
-            super::shell_part_argvs(nested).unwrap(),
+            super::shell_part_argvs(nested, &super::InheritedEnv::default()).unwrap(),
             std::slice::from_ref(&original)
         );
     }
@@ -1235,7 +1237,8 @@ fn the_repository_home_setting_is_consulted_for_a_project_without_local_hooks() 
         let home = PathBuf::from(home);
         let project = home.join("project");
         std::fs::create_dir_all(project.join(".git")).unwrap();
-        let mut ctx = super::MatchContext::for_run(project);
+        let mut ctx = super::MatchContext::for_run(project)
+            .with_inherited_env(super::InheritedEnv::of_this_process());
         ctx.home_dir = None;
         assert!(!super::git_hooks_present(&ctx));
         std::fs::write(

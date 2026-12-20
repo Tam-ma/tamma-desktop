@@ -378,12 +378,17 @@ pub struct RcPaths {
 }
 
 impl RcPaths {
-    /// Checks the same startup config locations as the destination classifier.
-    pub fn for_home(home: Option<&Path>, xdg_config_home: Option<&Path>) -> Self {
+    /// Checks the same startup config locations as the destination classifier. `env` is the
+    /// environment the agent's shell inherits (`CURL_HOME`, `WGETRC`).
+    pub fn for_home(
+        home: Option<&Path>,
+        xdg_config_home: Option<&Path>,
+        env: &crate::matrix::InheritedEnv,
+    ) -> Self {
         use crate::matrix::local_hosts::{curlrc_paths, wgetrc_paths, SYSTEM_WGETRC_PATHS};
         Self {
-            curlrc: curlrc_paths(home, xdg_config_home),
-            wgetrc: wgetrc_paths(home, xdg_config_home, SYSTEM_WGETRC_PATHS),
+            curlrc: curlrc_paths(home, xdg_config_home, env),
+            wgetrc: wgetrc_paths(home, xdg_config_home, SYSTEM_WGETRC_PATHS, env),
             netrc: home
                 .map(|home| vec![home.join(".netrc"), home.join("_netrc")])
                 .unwrap_or_default(),

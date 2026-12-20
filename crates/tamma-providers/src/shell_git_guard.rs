@@ -98,7 +98,9 @@ pub fn commits_or_pushes(req: &ApprovalRequest) -> bool {
     let Some(command) = crate::env_access::shell_command_text(req) else {
         return false;
     };
-    match shell_git_writes(&command, Path::new("/")) {
+    // No turn here: the environment this process passes on, as the classifier read it before.
+    let env = tamma_decide::matrix::InheritedEnv::of_this_process();
+    match shell_git_writes(&command, Path::new("/"), &env) {
         Some(writes) => !writes.is_empty(),
         None => names_git(&command),
     }
@@ -133,9 +135,11 @@ fn inside(root: &Path, arg: &str) -> Option<PathBuf> {
 /// Whether the shell `command`, started in `cwd`, may run. `None` for `cwd`: Tamma doesn't know
 /// where it runs, so any commit or push in it fails closed.
 pub fn check(command: &str, cwd: Option<&Path>) -> Result<(), Blocked> {
+    // No turn here: the environment this process passes on, as the classifier read it before.
+    let env = tamma_decide::matrix::InheritedEnv::of_this_process();
     let writes = match cwd {
-        Some(cwd) => shell_git_writes(command, cwd),
-        None => shell_git_writes(command, Path::new("/")).map(|ws| {
+        Some(cwd) => shell_git_writes(command, cwd, &env),
+        None => shell_git_writes(command, Path::new("/"), &env).map(|ws| {
             ws.into_iter()
                 .map(|w| ShellGitWrite { dir: None, ..w })
                 .collect()

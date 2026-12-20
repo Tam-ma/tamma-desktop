@@ -72,7 +72,10 @@ impl ReaderPolicy {
         match tool {
             "Bash" => {
                 let command = text("command");
-                let mut cls = if tamma_decide::governance::is_governance_command(&command) {
+                let mut cls = if tamma_decide::governance::is_governance_command(
+                    &command,
+                    &ctx.inherited_env,
+                ) {
                     by_id("governance.change")
                 } else {
                     classify_call_with_map(
@@ -125,6 +128,13 @@ impl ReaderPolicy {
 impl AskPolicy for ReaderPolicy {
     fn worktree_edits(&self) -> bool {
         true
+    }
+
+    /// The reader classifies a call for another computer: it knows nothing of the environment
+    /// that computer's shell inherits, so it gives none, as [`Self::context`] does (the reader
+    /// read none before either: it runs offline, `host_disk::go_offline`).
+    fn inherited_env(&self) -> tamma_decide::matrix::InheritedEnv {
+        self.context().inherited_env
     }
 
     fn spend_over_limit(&self) -> bool {

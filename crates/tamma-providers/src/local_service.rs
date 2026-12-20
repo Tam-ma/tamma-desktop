@@ -506,7 +506,11 @@ fn inspect_shell_command_depth(
     depth: u8,
 ) -> Option<LocalServiceInspection> {
     const MAX_NESTED_DEPTH: u8 = 4;
-    let parts = shell_part_argvs(command)?;
+    // No turn here: the environment this process passes on, as the classifier read it before.
+    let parts = shell_part_argvs(
+        command,
+        &tamma_decide::matrix::InheritedEnv::of_this_process(),
+    )?;
     let mut combined: Option<LocalServiceInspection> = None;
 
     for argv in parts {

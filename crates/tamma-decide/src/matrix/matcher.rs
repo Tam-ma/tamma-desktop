@@ -16,6 +16,7 @@ use super::command_map::{
     MapRejectionReason, SegmentMapOutcome,
 };
 use super::git_write::{GitWriteKind, ShellGitWrite};
+use super::inherited_env::InheritedEnv;
 use super::plat_path;
 use super::{
     is_r3_fallback_action, log_fallback_hit, ActionAffects, ActionCost, ActionMatrix, ActionScope,
@@ -219,6 +220,9 @@ pub struct MatchContext {
     pub oldpwd: Option<PathBuf>,
     pub home_dir: Option<PathBuf>,
     pub xdg_config_home: Option<PathBuf>,
+    /// The environment the agent's shell inherits ([`InheritedEnv`]); empty unless the caller
+    /// gives it ([`Self::with_inherited_env`]). The classifier reads no other.
+    pub inherited_env: InheritedEnv,
     pub test_commands: Vec<Vec<String>>,
     pub preview_commands: Vec<Vec<String>>,
     /// Exact loopback `(address / family, port)` targets verified as exclusively owned by this
@@ -312,6 +316,7 @@ impl Default for MatchContext {
             oldpwd: None,
             home_dir: default_home_dir().map(canonicalize_if_exists),
             xdg_config_home: default_xdg_config_home().map(canonicalize_if_exists),
+            inherited_env: InheritedEnv::default(),
             test_commands: Vec::new(),
             preview_commands: Vec::new(),
             run_listeners: Vec::new(),
@@ -386,6 +391,12 @@ impl MatchContext {
 
     pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.cwd = Some(canonicalize_if_exists(cwd.into()));
+        self
+    }
+
+    /// The environment the agent's shell inherits ([`Self::inherited_env`]).
+    pub fn with_inherited_env(mut self, env: InheritedEnv) -> Self {
+        self.inherited_env = env;
         self
     }
 
@@ -6249,6 +6260,7 @@ fn classify_bash(
         ctx.scratch_root.as_deref(),
         start_cwd,
         ctx.oldpwd.as_deref(),
+        &ctx.inherited_env,
     ) {
         super::normalize::Split::Unread(super::normalize::Why::Syntax(error)) => {
             return unreadable(
@@ -6533,12 +6545,12 @@ fn classify_bash(
 
 /// The words of each command a shell request runs, as the part-by-part pass reads them
 /// (wrappers like `bash -c '…'` and `( … )` opened, redirects left out). `None` when the text
-/// cannot be split into parts.
-pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
+/// cannot be split into parts. `env` is the environment the agent's shell inherits.
+pub fn shell_part_argvs(command: &str, env: &InheritedEnv) -> Option<Vec<Vec<String>>> {
     if command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
     }
-    let flat = super::normalize::flatten(command, None, None)?;
+    let flat = super::normalize::flatten(command, None, None, env)?;
     Some(
         flat.parts
             .iter()
@@ -6561,12 +6573,13 @@ pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
 /// `/dev/null`: it is no file (the commands inside are parts of their own), and its `/dev/fd`
 /// spelling would read as a path through `/proc` on Linux, where `/dev/fd` is a link to
 /// `/proc/self/fd`. A line that spells the pipe's name itself keeps it, as it keeps
-/// `/dev/fd/63` or `/proc/self/fd/63` written out.
-pub fn shell_flat_text(command: &str) -> Option<String> {
+/// `/dev/fd/63` or `/proc/self/fd/63` written out. `env` is the environment the agent's shell
+/// inherits.
+pub fn shell_flat_text(command: &str, env: &InheritedEnv) -> Option<String> {
     if command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
     }
-    let joined = super::normalize::flatten(command, None, None)?.joined();
+    let joined = super::normalize::flatten(command, None, None, env)?.joined();
     Some(if super::normalize::spells_process_pipe(command) {
         joined
     } else {
@@ -6616,12 +6629,16 @@ pub fn shell_net_parts(command: &str, ctx: &MatchContext) -> Vec<crate::netscan:
         ctx.scratch_root.as_deref(),
         start,
         ctx.oldpwd.as_deref(),
+        &ctx.inherited_env,
     ) else {
         return Vec::new();
     };
     let matrix = super::shipped_matrix();
-    let rc =
-        crate::netscan::RcPaths::for_home(ctx.home_dir.as_deref(), ctx.xdg_config_home.as_deref());
+    let rc = crate::netscan::RcPaths::for_home(
+        ctx.home_dir.as_deref(),
+        ctx.xdg_config_home.as_deref(),
+        &ctx.inherited_env,
+    );
     flat.parts
         .iter()
         .filter_map(|p| {
@@ -6650,6 +6667,7 @@ pub fn shell_net_effects(command: &str, ctx: &MatchContext) -> Option<NetEffects
         ctx.scratch_root.as_deref(),
         start,
         ctx.oldpwd.as_deref(),
+        &ctx.inherited_env,
     )?;
     let matrix = super::shipped_matrix();
     let mut effects = NetEffects::default();
@@ -6911,12 +6929,17 @@ pub struct ShellPart {
 /// The commands a shell script runs, flattened as the matcher reads them before classifying
 /// (wrappers like `bash -c '…'` opened, loops and branches unrolled, heredoc bodies dropped).
 /// `cwd` is where the script starts. `None` when the text cannot be read part by part (it is
-/// then `unknown` to the matcher too).
-pub fn shell_parts(command: &str, cwd: Option<&Path>) -> Option<Vec<ShellPart>> {
+/// then `unknown` to the matcher too). `env` is the environment the agent's shell inherits.
+pub fn shell_parts(
+    command: &str,
+    cwd: Option<&Path>,
+    env: &InheritedEnv,
+) -> Option<Vec<ShellPart>> {
     if command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
     }
-    let super::normalize::Split::Parts(flat) = super::normalize::split(command, None, cwd) else {
+    let super::normalize::Split::Parts(flat) = super::normalize::split(command, None, cwd, env)
+    else {
         return None;
     };
     Some(
@@ -6956,12 +6979,16 @@ pub fn join_shell_parts<'a>(parts: impl IntoIterator<Item = (&'static str, &'a s
 /// #315's backslash check): the command with each heredoc that is only data taken out, so a
 /// body written to a file is never read as commands. A heredoc a program reads (`python3 -`,
 /// `bash`, `cat <<EOF | sh`) stays. `None` when the part-by-part pass does not read the
-/// command: the caller reads it as written, failing closed.
-pub fn shell_without_data_heredocs(command: &str) -> Option<super::DataHeredocs> {
+/// command: the caller reads it as written, failing closed. `env` is the environment the agent's
+/// shell inherits.
+pub fn shell_without_data_heredocs(
+    command: &str,
+    env: &InheritedEnv,
+) -> Option<super::DataHeredocs> {
     if command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
     }
-    super::normalize::without_data_heredocs(command)
+    super::normalize::without_data_heredocs(command, env)
 }
 
 /// The command as a plain list of simple commands (`;`, `&&`, `||`, `|`), as the part-by-part
@@ -6976,14 +7003,20 @@ pub fn shell_plain_list(command: &str) -> Option<Vec<super::PlainStage>> {
 /// Every commit or push a shell command makes, and the folder each runs in (`cd`, `git -C` and
 /// `env -C` followed from `cwd`), for the check that runs before a shell commit or push a
 /// person allowed. Wrappers (`bash -c '…'`, `eval`, `xargs`, `env -S`) are opened. `None` when
-/// the command can't be split into parts: the caller fails closed.
-pub fn shell_git_writes(command: &str, cwd: &Path) -> Option<Vec<ShellGitWrite>> {
+/// the command can't be split into parts: the caller fails closed. `env` is the environment the
+/// agent's shell inherits.
+pub fn shell_git_writes(
+    command: &str,
+    cwd: &Path,
+    env: &InheritedEnv,
+) -> Option<Vec<ShellGitWrite>> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut out = Vec::new();
         let mut other_work = false;
         collect_shell_git_writes(
             command,
             Some(cwd.to_path_buf()),
+            env,
             0,
             &mut other_work,
             &mut out,
@@ -6997,6 +7030,7 @@ pub fn shell_git_writes(command: &str, cwd: &Path) -> Option<Vec<ShellGitWrite>>
 fn collect_shell_git_writes(
     command: &str,
     cwd: Option<PathBuf>,
+    env: &InheritedEnv,
     depth: usize,
     other_work: &mut bool,
     out: &mut Vec<ShellGitWrite>,
@@ -7009,7 +7043,7 @@ fn collect_shell_git_writes(
         return None;
     }
     let matrix = super::shipped_matrix();
-    let flat = super::normalize::flatten(command, None, cwd.as_deref())?;
+    let flat = super::normalize::flatten(command, None, cwd.as_deref(), env)?;
     // A flattened cd can come from a conditional, subshell or nested shell. Only the same
     // literal cd in a simple, top-level list can set the directory for later commands.
     let literal_cds = flat
@@ -7109,7 +7143,7 @@ fn collect_shell_git_writes(
             .iter()
             .chain(stripped.extra_scripts.iter())
         {
-            collect_shell_git_writes(inner, dir.clone(), depth + 1, other_work, out)?;
+            collect_shell_git_writes(inner, dir.clone(), env, depth + 1, other_work, out)?;
         }
         let Some(git_words) = git_argv(&stripped.argv) else {
             if (is_shell_binary(wrapper) || matches!(wrapper, "xargs" | "eval"))
@@ -7259,12 +7293,13 @@ fn git_hooks_present(ctx: &MatchContext) -> bool {
     }
     if ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]
         .iter()
-        .any(|k| super::host_disk::var_os(k).is_some())
+        .any(|k| ctx.inherited_env.is_set(k))
     {
         return true;
     }
     let env_path = |k: &str| {
-        super::host_disk::var_os(k)
+        ctx.inherited_env
+            .var_os(k)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     };
@@ -7287,7 +7322,7 @@ fn git_hooks_present(ctx: &MatchContext) -> bool {
             }
         }
     }
-    if super::host_disk::var_os("GIT_CONFIG_NOSYSTEM").is_none() {
+    if !ctx.inherited_env.is_set("GIT_CONFIG_NOSYSTEM") {
         match env_path("GIT_CONFIG_SYSTEM") {
             Some(s) => files.push(s),
             None => files.extend(
@@ -12964,7 +12999,10 @@ fn walk_recursive_search_targets(
     let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
     let home_norm = ctx.home_dir.as_deref().map(normalize_path);
     let rg_inspects_hidden = cmd0 != "rg"
-        || super::host_disk::var_os("RIPGREP_CONFIG_PATH").is_some_and(|v| !v.is_empty())
+        || ctx
+            .inherited_env
+            .var_os("RIPGREP_CONFIG_PATH")
+            .is_some_and(|v| !v.is_empty())
         || argv
             .iter()
             .skip(1)
@@ -14479,7 +14517,9 @@ impl FormValidationHost for MatcherFormHost<'_> {
             ArgKind::InlineData => !value.starts_with('@'),
             ArgKind::CurlWriteOut => super::local_hosts::curl_write_out_is_safe(value),
             ArgKind::CurlUrlencodeData => super::local_hosts::curl_urlencode_data_is_safe(value),
-            ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
+            ArgKind::LocalVarName => {
+                super::normalize::assignment_is_local(value, &self.eff_ctx.inherited_env)
+            }
             ArgKind::InertEnvAssignment => super::command_map::inert_env_assignment(value),
             ArgKind::TestOperand => !value.starts_with('-'),
         }
@@ -14560,7 +14600,10 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     .cmd_env
                     .iter()
                     .any(|(k, v)| k == "RIPGREP_CONFIG_PATH" && !v.is_empty())
-                    || super::host_disk::var_os("RIPGREP_CONFIG_PATH")
+                    || self
+                        .eff_ctx
+                        .inherited_env
+                        .var_os("RIPGREP_CONFIG_PATH")
                         .is_some_and(|v| !v.is_empty())
                 {
                     return false;
@@ -14925,6 +14968,7 @@ fn classify_bash_segment_inner(
             && super::local_hosts::curlrc_has_dangerous_directives(
                 eff_ctx.home_dir.as_deref(),
                 eff_ctx.xdg_config_home.as_deref(),
+                &eff_ctx.inherited_env,
             )
         {
             ha.unclassifiable = true;
@@ -14934,6 +14978,7 @@ fn classify_bash_segment_inner(
             && super::local_hosts::wgetrc_has_dangerous_directives(
                 eff_ctx.home_dir.as_deref(),
                 eff_ctx.xdg_config_home.as_deref(),
+                &eff_ctx.inherited_env,
             )
         {
             ha.unclassifiable = true;
@@ -15247,6 +15292,7 @@ fn classify_bash_segment_inner(
             let rc = crate::netscan::RcPaths::for_home(
                 eff_ctx.home_dir.as_deref(),
                 eff_ctx.xdg_config_home.as_deref(),
+                &eff_ctx.inherited_env,
             );
             crate::netscan::scan(argv, &eff_ctx.net, &rc)
         })
@@ -17766,11 +17812,16 @@ const SYSTEM_GIT_CONFIG_PATHS: &[&str] = &[
     "/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig",
 ];
 
-fn env_override_value(cmd_env: &[(String, String)], key: &str) -> Option<String> {
+/// `key` as the command's own prefix sets it, or else as the agent's shell inherits it (`env`).
+fn env_override_value(
+    cmd_env: &[(String, String)],
+    key: &str,
+    env: &InheritedEnv,
+) -> Option<String> {
     if let Some((_, v)) = cmd_env.iter().rev().find(|(k, _)| k == key) {
         return Some(v.clone());
     }
-    super::host_disk::var(key).ok()
+    env.var_os(key).and_then(|v| v.to_str()).map(str::to_owned)
 }
 
 fn git_env_bool_is_true(val: &str) -> bool {
@@ -17790,8 +17841,8 @@ fn git_env_bool_is_true(val: &str) -> bool {
 
 /// L3 + L4 + L5 + L6: Loads system gitconfigs, global `~/.gitconfig`, and XDG `git/config` for
 /// `insteadOf`/`pushInsteadOf` rules, honouring `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_SYSTEM`, and
-/// `GIT_CONFIG_GLOBAL` (from command env prefix or process env). Cached once per classification
-/// when no command-local git config env override is present.
+/// `GIT_CONFIG_GLOBAL` (from command env prefix or the inherited env). Cached once per
+/// classification when no command-local git config env override is present.
 fn load_global_git_url_rules(
     cmd_env: &[(String, String)],
     ctx: &MatchContext,
@@ -17837,7 +17888,7 @@ fn load_global_git_url_rules(
     let base_dir = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
 
     // 1. System gitconfig(s): `GIT_CONFIG_SYSTEM` overrides `GIT_CONFIG_NOSYSTEM` and default paths.
-    if let Some(sys_val) = env_override_value(cmd_env, "GIT_CONFIG_SYSTEM") {
+    if let Some(sys_val) = env_override_value(cmd_env, "GIT_CONFIG_SYSTEM", &ctx.inherited_env) {
         if !sys_val.is_empty() {
             let rp = resolve_logical_path_for_ctx(&sys_val, base_dir, ctx);
             if rp.unplaceable {
@@ -17847,7 +17898,7 @@ fn load_global_git_url_rules(
             }
         }
     } else {
-        let no_system = env_override_value(cmd_env, "GIT_CONFIG_NOSYSTEM")
+        let no_system = env_override_value(cmd_env, "GIT_CONFIG_NOSYSTEM", &ctx.inherited_env)
             .is_some_and(|v| git_env_bool_is_true(&v));
         if !no_system {
             for p in SYSTEM_GIT_CONFIG_PATHS {
@@ -17859,7 +17910,7 @@ fn load_global_git_url_rules(
     // 2. Global gitconfig(s): `GIT_CONFIG_GLOBAL` overrides `~/.gitconfig` + XDG `git/config`.
     // L9: A missing (`NotFound`) `GIT_CONFIG_GLOBAL` file counts as empty (matches real git),
     // while non-`NotFound` I/O errors, directories, > 1 MiB, `[include]`, or bad syntax fail closed.
-    if let Some(glob_val) = env_override_value(cmd_env, "GIT_CONFIG_GLOBAL") {
+    if let Some(glob_val) = env_override_value(cmd_env, "GIT_CONFIG_GLOBAL", &ctx.inherited_env) {
         if !glob_val.is_empty() {
             let rp = resolve_logical_path_for_ctx(&glob_val, base_dir, ctx);
             if rp.unplaceable {
@@ -17870,7 +17921,7 @@ fn load_global_git_url_rules(
         }
     } else if let Some(ref home) = ctx.home_dir {
         paths.push((home.join(".gitconfig"), false));
-        // Respect `$XDG_CONFIG_HOME` only when `ctx.home_dir` is the process's real home (or when
+        // Respect `$XDG_CONFIG_HOME` only when `ctx.home_dir` is the agent shell's home (or when
         // explicitly set in `cmd_env`), so tests with an isolated fake `home_dir` read
         // `<fake_home>/.config/git/config` instead of the developer's ambient XDG config.
         let cmd_xdg = cmd_env
@@ -17879,8 +17930,11 @@ fn load_global_git_url_rules(
             .find(|(k, _)| k == "XDG_CONFIG_HOME")
             .map(|(_, v)| v.clone())
             .filter(|v| !v.is_empty());
-        let using_real_home = default_home_dir()
-            .map(canonicalize_if_exists)
+        let using_real_home = ctx
+            .inherited_env
+            .var_os("HOME")
+            .or_else(|| ctx.inherited_env.var_os("USERPROFILE"))
+            .map(|h| canonicalize_if_exists(PathBuf::from(h)))
             .is_some_and(|dh| &dh == home);
         let xdg_path = if let Some(xdg) = cmd_xdg {
             let rp = resolve_logical_path_for_ctx(&xdg, base_dir, ctx);
@@ -17891,7 +17945,8 @@ fn load_global_git_url_rules(
                 rp.path.join("git/config")
             }
         } else if using_real_home {
-            super::host_disk::var_os("XDG_CONFIG_HOME")
+            ctx.inherited_env
+                .var_os("XDG_CONFIG_HOME")
                 .filter(|v| !v.is_empty())
                 .map(|v| PathBuf::from(v).join("git/config"))
                 .unwrap_or_else(|| home.join(".config/git/config"))
@@ -17919,15 +17974,16 @@ fn load_global_git_url_rules(
     }
 
     // 3. L8: Honour `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` and
-    //    `GIT_CONFIG_PARAMETERS` (from command env prefix or process env).
+    //    `GIT_CONFIG_PARAMETERS` (from command env prefix or the inherited env).
     if !rules.failed_closed
-        && env_override_value(cmd_env, "GIT_CONFIG_PARAMETERS")
+        && env_override_value(cmd_env, "GIT_CONFIG_PARAMETERS", &ctx.inherited_env)
             .is_some_and(|v| !v.trim().is_empty())
     {
         rules.failed_closed = true;
     }
     if !rules.failed_closed {
-        if let Some(count_raw) = env_override_value(cmd_env, "GIT_CONFIG_COUNT") {
+        if let Some(count_raw) = env_override_value(cmd_env, "GIT_CONFIG_COUNT", &ctx.inherited_env)
+        {
             let trimmed = count_raw.trim();
             if !trimmed.is_empty() {
                 match trimmed.parse::<usize>() {
@@ -17936,8 +17992,8 @@ fn load_global_git_url_rules(
                             let k_name = format!("GIT_CONFIG_KEY_{idx}");
                             let v_name = format!("GIT_CONFIG_VALUE_{idx}");
                             let (Some(key), Some(val)) = (
-                                env_override_value(cmd_env, &k_name),
-                                env_override_value(cmd_env, &v_name),
+                                env_override_value(cmd_env, &k_name, &ctx.inherited_env),
+                                env_override_value(cmd_env, &v_name, &ctx.inherited_env),
                             ) else {
                                 rules.failed_closed = true;
                                 break;
@@ -21483,14 +21539,15 @@ mod tests {
     /// A process substitution's pipe is no path in the flat text; one the line spells is kept.
     #[test]
     fn shell_flat_text_writes_a_process_pipe_as_no_file() {
-        let flat = super::shell_flat_text("diff <(cat a) <(cat b)").unwrap();
+        let flat =
+            super::shell_flat_text("diff <(cat a) <(cat b)", &InheritedEnv::default()).unwrap();
         assert!(!flat.contains("/dev/fd"), "{flat}");
         assert!(flat.contains("cat a") && flat.contains("cat b"), "{flat}");
         for line in [
             "diff <(cat a) /dev/fd/tamma-process-pipe",
             "cat /dev/fd/63; diff <(cat a) <(cat b)",
         ] {
-            let flat = super::shell_flat_text(line).unwrap();
+            let flat = super::shell_flat_text(line, &InheritedEnv::default()).unwrap();
             assert!(flat.contains("/dev/fd/"), "{line}: {flat}");
         }
     }
@@ -21502,10 +21559,10 @@ mod tests {
         let script = |body: usize| format!("cat <<'EOF'\n{}\nEOF\n(ls)", "a".repeat(body));
         let small = script(16);
         assert!(small.len() <= super::MAX_BASH_SCRIPT_BYTES);
-        assert!(super::shell_flat_text(&small).is_some());
+        assert!(super::shell_flat_text(&small, &InheritedEnv::default()).is_some());
         let big = script(super::MAX_BASH_SCRIPT_BYTES);
         assert!(big.len() > super::MAX_BASH_SCRIPT_BYTES);
-        assert_eq!(super::shell_flat_text(&big), None);
+        assert_eq!(super::shell_flat_text(&big, &InheritedEnv::default()), None);
     }
 
     /// The approval matcher's folder rules are the shared list's: each `SECRET_DIR_FILES` entry,

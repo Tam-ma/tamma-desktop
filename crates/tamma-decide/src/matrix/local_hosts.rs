@@ -7,6 +7,8 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
+use super::InheritedEnv;
+
 /// Closed classification of a target URL's host (`url.host` matrix fact).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UrlHostClass {
@@ -1088,9 +1090,10 @@ pub(crate) fn rc_paths_have_dangerous_directives(
 pub fn curlrc_has_dangerous_directives(
     home_dir: Option<&Path>,
     xdg_config_home: Option<&Path>,
+    env: &InheritedEnv,
 ) -> bool {
     rc_paths_have_dangerous_directives(
-        &curlrc_paths(home_dir, xdg_config_home),
+        &curlrc_paths(home_dir, xdg_config_home, env),
         curlrc_text_is_dangerous,
     )
 }
@@ -1098,9 +1101,10 @@ pub fn curlrc_has_dangerous_directives(
 pub(crate) fn curlrc_paths(
     home_dir: Option<&Path>,
     xdg_config_home: Option<&Path>,
+    env: &InheritedEnv,
 ) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(curl_home) = rc_env_path(home_dir, "CURL_HOME") {
+    if let Some(curl_home) = rc_env_path(home_dir, "CURL_HOME", env) {
         paths.push(curl_home.join(".curlrc"));
     }
     if let Some(xdg) = xdg_config_home {
@@ -1117,17 +1121,17 @@ pub(crate) fn curlrc_paths(
     paths
 }
 
-fn rc_env_path(home_dir: Option<&Path>, name: &str) -> Option<PathBuf> {
+/// The file `name` (`CURL_HOME`, `WGETRC`) points the program at, from `env`, the environment the
+/// agent's shell inherits; only when `home_dir` is that shell's own home.
+fn rc_env_path(home_dir: Option<&Path>, name: &str, env: &InheritedEnv) -> Option<PathBuf> {
     let home_dir = home_dir?;
-    let process_home = PathBuf::from(
-        super::host_disk::var_os("HOME").or_else(|| super::host_disk::var_os("USERPROFILE"))?,
-    );
+    let shell_home = PathBuf::from(env.var_os("HOME").or_else(|| env.var_os("USERPROFILE"))?);
     let canonical =
         |p: &Path| super::host_disk::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    if canonical(home_dir) != canonical(&process_home) {
+    if canonical(home_dir) != canonical(&shell_home) {
         return None;
     }
-    super::host_disk::var_os(name)
+    env.var_os(name)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }
@@ -1156,6 +1160,7 @@ pub(crate) fn wgetrc_paths(
     home_dir: Option<&Path>,
     xdg_config_home: Option<&Path>,
     system_paths: &[&str],
+    env: &InheritedEnv,
 ) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = system_paths.iter().map(PathBuf::from).collect();
     if let Some(xdg) = xdg_config_home {
@@ -1163,7 +1168,7 @@ pub(crate) fn wgetrc_paths(
     }
     if let Some(home) = home_dir {
         paths.push(home.join(".config/wgetrc"));
-        paths.push(rc_env_path(home_dir, "WGETRC").unwrap_or_else(|| home.join(".wgetrc")));
+        paths.push(rc_env_path(home_dir, "WGETRC", env).unwrap_or_else(|| home.join(".wgetrc")));
     }
     paths
 }
@@ -1172,9 +1177,10 @@ pub(crate) fn wgetrc_paths(
 pub fn wgetrc_has_dangerous_directives(
     home_dir: Option<&Path>,
     xdg_config_home: Option<&Path>,
+    env: &InheritedEnv,
 ) -> bool {
     rc_paths_have_dangerous_directives(
-        &wgetrc_paths(home_dir, xdg_config_home, SYSTEM_WGETRC_PATHS),
+        &wgetrc_paths(home_dir, xdg_config_home, SYSTEM_WGETRC_PATHS, env),
         wgetrc_text_is_dangerous,
     )
 }
@@ -2079,13 +2085,25 @@ mod tests {
         std::fs::create_dir_all(&xdg).unwrap();
         std::fs::create_dir_all(&sys_etc).unwrap();
 
-        assert!(!curlrc_has_dangerous_directives(Some(&home), Some(&xdg)));
+        assert!(!curlrc_has_dangerous_directives(
+            Some(&home),
+            Some(&xdg),
+            &InheritedEnv::default()
+        ));
 
         // `$XDG_CONFIG_HOME/curlrc` (without leading dot) must fail closed on any active line.
         std::fs::write(xdg.join("curlrc"), "# comment only\n\n").unwrap();
-        assert!(!curlrc_has_dangerous_directives(Some(&home), Some(&xdg)));
+        assert!(!curlrc_has_dangerous_directives(
+            Some(&home),
+            Some(&xdg),
+            &InheritedEnv::default()
+        ));
         std::fs::write(xdg.join("curlrc"), "location\n").unwrap();
-        assert!(curlrc_has_dangerous_directives(Some(&home), Some(&xdg)));
+        assert!(curlrc_has_dangerous_directives(
+            Some(&home),
+            Some(&xdg),
+            &InheritedEnv::default()
+        ));
         std::fs::remove_file(xdg.join("curlrc")).unwrap();
 
         // `$HOME/.config/curlrc` (without leading dot) must also fail closed.
@@ -2094,23 +2112,68 @@ mod tests {
             "proxy = http://127.0.0.1:8080\n",
         )
         .unwrap();
-        assert!(curlrc_has_dangerous_directives(Some(&home), None));
+        assert!(curlrc_has_dangerous_directives(
+            Some(&home),
+            None,
+            &InheritedEnv::default()
+        ));
         std::fs::remove_file(home.join(".config").join("curlrc")).unwrap();
-        assert!(!curlrc_has_dangerous_directives(Some(&home), None));
+        assert!(!curlrc_has_dangerous_directives(
+            Some(&home),
+            None,
+            &InheritedEnv::default()
+        ));
 
         // System-wide `wgetrc` paths (e.g. `/etc/wgetrc`) fail closed on any active directive.
         let sys_wgetrc = sys_etc.join("wgetrc");
         std::fs::write(&sys_wgetrc, "# default system wgetrc comments\n\n").unwrap();
         assert!(!rc_paths_have_dangerous_directives(
-            &wgetrc_paths(Some(&home), Some(&xdg), &[sys_wgetrc.to_str().unwrap()]),
+            &wgetrc_paths(
+                Some(&home),
+                Some(&xdg),
+                &[sys_wgetrc.to_str().unwrap()],
+                &InheritedEnv::default()
+            ),
             wgetrc_text_is_dangerous,
         ));
         std::fs::write(&sys_wgetrc, "http_proxy = http://127.0.0.1:8080/\n").unwrap();
         assert!(rc_paths_have_dangerous_directives(
-            &wgetrc_paths(Some(&home), Some(&xdg), &[sys_wgetrc.to_str().unwrap()]),
+            &wgetrc_paths(
+                Some(&home),
+                Some(&xdg),
+                &[sys_wgetrc.to_str().unwrap()],
+                &InheritedEnv::default()
+            ),
             wgetrc_text_is_dangerous,
         ));
         #[cfg(unix)]
         assert!(SYSTEM_WGETRC_PATHS.contains(&"/etc/wgetrc"));
+    }
+
+    /// `CURL_HOME` and `WGETRC` point the programs at another file only in the agent's shell,
+    /// and only when the home the rules read is that shell's own: a test's or another home's
+    /// settings are never taken from it.
+    #[test]
+    fn rc_file_variables_come_from_the_inherited_env_of_the_same_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        let env = InheritedEnv::from_vars([
+            ("HOME", home.as_os_str()),
+            ("CURL_HOME", home.join("curl").as_os_str()),
+            ("WGETRC", home.join("wget/options").as_os_str()),
+        ]);
+        let curl = curlrc_paths(Some(&home), None, &env);
+        assert_eq!(curl.first(), Some(&home.join("curl/.curlrc")));
+        let wget = wgetrc_paths(Some(&home), None, &[], &env);
+        assert_eq!(wget.last(), Some(&home.join("wget/options")));
+        let other = home.join("other");
+        assert_eq!(
+            curlrc_paths(Some(&other), None, &env).first(),
+            Some(&other.join(".config/curlrc"))
+        );
+        assert_eq!(
+            curlrc_paths(Some(&home), None, &InheritedEnv::default()).first(),
+            Some(&home.join(".config/curlrc"))
+        );
     }
 }

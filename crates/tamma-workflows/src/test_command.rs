@@ -216,8 +216,10 @@ pub(crate) fn safe_to_confirm_in_chat(repo: &Path, argv: &[String]) -> bool {
     let Some(command) = shlex::try_join(words).ok() else {
         return false;
     };
+    // No turn here: the environment this process passes on, as the classifier read it before.
     let ctx = MatchContext::for_run(&folder)
         .with_cwd(&folder)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::of_this_process())
         .with_sandbox_verified(false);
     let cls = classify_call_with_map(
         shipped_matrix(),
@@ -390,8 +392,10 @@ fn local_run(folder: &Path, command: &str, body: bool) -> bool {
     {
         return false;
     }
+    // No turn here: the environment this process passes on, as the classifier read it before.
     let ctx = MatchContext::for_run(folder)
         .with_cwd(folder)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::of_this_process())
         .with_sandbox_verified(false);
     let cls = classify_call_with_map(
         shipped_matrix(),

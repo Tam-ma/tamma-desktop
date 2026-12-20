@@ -9,6 +9,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use super::InheritedEnv;
+
 /// The largest index file read (a bigger one is not read at all).
 const MAX_INDEX_BYTES: u64 = 32 << 20;
 /// The largest config file read.
@@ -42,9 +44,10 @@ const GIT_ENV_HARMLESS: &[&str] = &[
     "GIT_OPTIONAL_LOCKS",
 ];
 
-/// Whether a `GIT_…` variable not in [`GIT_ENV_HARMLESS`] is set in this process.
-fn git_env_set() -> bool {
-    super::host_disk::vars_os().into_iter().any(|(k, _)| {
+/// Whether a `GIT_…` variable not in [`GIT_ENV_HARMLESS`] is set in `env`, the environment the
+/// agent's shell inherits.
+fn git_env_set(env: &InheritedEnv) -> bool {
+    env.names().any(|k| {
         let k = k.to_string_lossy();
         k.starts_with("GIT_") && !GIT_ENV_HARMLESS.contains(&k.as_ref())
     })
@@ -55,9 +58,10 @@ const MODE_FILE: u32 = 0o100_644;
 const MODE_EXEC: u32 = 0o100_755;
 
 /// The names `git ls-files` prints when run in `cwd`, in its order, when each is a plain,
-/// tracked regular file under `cwd` that exists as one now.
-pub(crate) fn tracked_files(cwd: &Path) -> Option<Vec<String>> {
-    if git_env_set() {
+/// tracked regular file under `cwd` that exists as one now. `env` is the environment the
+/// agent's shell inherits: a `GIT_…` variable in it may change what git lists.
+pub(crate) fn tracked_files(cwd: &Path, env: &InheritedEnv) -> Option<Vec<String>> {
+    if git_env_set(env) {
         return None;
     }
     // A folder spelled with `.` or `..` (`cd lnk/..`) is where the shell is, which a link on
@@ -428,9 +432,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_index_the_work_tree_and_the_worktree_config_each_must_agree() {
-        if git_env_set() {
-            return;
-        }
         let tmp = tempfile::tempdir().unwrap();
         let top = std::fs::canonicalize(tmp.path()).unwrap();
         let outside = top.join("outside");
@@ -448,56 +449,80 @@ mod tests {
         };
         write_index(MODE_FILE);
         assert_eq!(
-            tracked_files(&repo),
+            tracked_files(&repo, &InheritedEnv::default()),
             Some(vec!["a.js".to_owned(), "src/b.js".to_owned()])
         );
+        // A `GIT_…` variable the agent's shell inherits may change what git lists; one of the
+        // harmless ones does not.
+        let inherited = |name: &str| InheritedEnv::from_vars([(name, "0")]);
+        assert_eq!(tracked_files(&repo, &inherited("GIT_DIR")), None);
+        assert!(tracked_files(&repo, &inherited("GIT_OPTIONAL_LOCKS")).is_some());
         // The index says link or submodule though the work tree holds a regular file.
         for mode in [0o120_000, 0o160_000] {
             write_index(mode);
-            assert_eq!(tracked_files(&repo), None, "{mode:o}");
+            assert_eq!(
+                tracked_files(&repo, &InheritedEnv::default()),
+                None,
+                "{mode:o}"
+            );
         }
         write_index(MODE_FILE);
         // A worktree config that moves the work tree.
         let wt_config = repo.join(".git/config.worktree");
         std::fs::write(&wt_config, "[core]\n\tworktree = /\n").unwrap();
-        assert_eq!(tracked_files(&repo), None);
+        assert_eq!(tracked_files(&repo, &InheritedEnv::default()), None);
         std::fs::write(&wt_config, "[core]\n\tsparseCheckout = false\n").unwrap();
-        assert!(tracked_files(&repo).is_some());
+        assert!(tracked_files(&repo, &InheritedEnv::default()).is_some());
         std::fs::remove_file(&wt_config).unwrap();
         // The index says regular file, the work tree now holds a link to a file outside.
         std::fs::remove_file(repo.join("a.js")).unwrap();
         std::os::unix::fs::symlink(outside.join("b.js"), repo.join("a.js")).unwrap();
-        assert_eq!(tracked_files(&repo), None);
+        assert_eq!(tracked_files(&repo, &InheritedEnv::default()), None);
         std::fs::remove_file(repo.join("a.js")).unwrap();
         std::fs::write(repo.join("a.js"), "a\n").unwrap();
-        assert!(tracked_files(&repo).is_some());
+        assert!(tracked_files(&repo, &InheritedEnv::default()).is_some());
         // A `commondir` this reading can't follow (a link, or too long) is not passed over.
         let commondir = repo.join(".git/commondir");
         std::os::unix::fs::symlink(outside.join("b.js"), &commondir).unwrap();
-        assert_eq!(tracked_files(&repo), None);
+        assert_eq!(tracked_files(&repo, &InheritedEnv::default()), None);
         std::fs::remove_file(&commondir).unwrap();
         std::fs::write(&commondir, ".".repeat(5000)).unwrap();
-        assert_eq!(tracked_files(&repo), None);
+        assert_eq!(tracked_files(&repo, &InheritedEnv::default()), None);
         std::fs::remove_file(&commondir).unwrap();
-        assert!(tracked_files(&repo).is_some());
+        assert!(tracked_files(&repo, &InheritedEnv::default()).is_some());
         // A folder on the way to the command's folder, below the top, is a link.
         std::os::unix::fs::symlink(repo.join("src"), repo.join("src-link")).unwrap();
-        assert_eq!(tracked_files(&repo.join("src-link")), None);
+        assert_eq!(
+            tracked_files(&repo.join("src-link"), &InheritedEnv::default()),
+            None
+        );
         // A folder spelled with `..` (`cd lnk/..`): the shell's folder is where the link's
         // parent is, not where the spelling points.
-        assert_eq!(tracked_files(&repo.join("src").join("..")), None);
-        assert_eq!(tracked_files(&repo.join("src/../src")), None);
+        assert_eq!(
+            tracked_files(&repo.join("src").join(".."), &InheritedEnv::default()),
+            None
+        );
+        assert_eq!(
+            tracked_files(&repo.join("src/../src"), &InheritedEnv::default()),
+            None
+        );
         // The top itself reached through a link.
         std::os::unix::fs::symlink(&repo, top.join("repo-link")).unwrap();
-        assert_eq!(tracked_files(&top.join("repo-link")), None);
-        assert!(tracked_files(&repo.join("src")).is_some());
+        assert_eq!(
+            tracked_files(&top.join("repo-link"), &InheritedEnv::default()),
+            None
+        );
+        assert!(tracked_files(&repo.join("src"), &InheritedEnv::default()).is_some());
         // A folder on the way is now a link to a folder outside.
         std::fs::remove_dir_all(repo.join("src")).unwrap();
         std::os::unix::fs::symlink(&outside, repo.join("src")).unwrap();
-        assert_eq!(tracked_files(&repo), None);
+        assert_eq!(tracked_files(&repo, &InheritedEnv::default()), None);
         // The command's own folder is that link (`cd src`): git lists `b.js` there, which the
         // link leads outside to.
-        assert_eq!(tracked_files(&repo.join("src")), None);
+        assert_eq!(
+            tracked_files(&repo.join("src"), &InheritedEnv::default()),
+            None
+        );
     }
 
     #[test]

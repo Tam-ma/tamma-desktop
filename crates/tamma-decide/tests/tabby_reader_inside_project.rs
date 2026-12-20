@@ -19,12 +19,13 @@ use std::path::Path;
 use std::process::Command;
 
 use tamma_decide::matrix::{
-    classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+    classify_call_with_map, shipped_matrix, CommandMap, InheritedEnv, MatchContext, ShippedLevels,
+    ToolCall,
 };
 
 fn git(dir: &Path, args: &[&str]) {
     let mut cmd = Command::new("git");
-    // A child of `an_inherited_git_variable_has_no_listing` runs with a variable git reads.
+    // The repository is built the same whatever `GIT_…` or `BASH_…` variable the run inherits.
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("GIT_") || k.to_string_lossy().starts_with("BASH_") {
             cmd.env_remove(k);
@@ -332,29 +333,10 @@ fn a_config_that_may_move_the_work_tree_has_no_listing() {
 
 /// A `GIT_…` variable in the environment the agent's shell inherits may point git at another
 /// repository or config, and a function bash imports from the environment may stand for any
-/// program: no listing. A variable git only uses to ask, sign or edit keeps it. Each runs in a
-/// child process so the variable reaches no other test.
+/// program: no listing. A variable git only uses to ask, sign or edit keeps it.
 #[test]
 fn an_inherited_git_variable_has_no_listing() {
-    const NAME: &str = "an_inherited_git_variable_has_no_listing";
-    const CHILD: &str = "TAMMA_TABBY_CHILD_EXPECTS";
     let (_tmp, ctx) = tabby_repo();
-    match std::env::var("TAMMA_TABBY_CHILD_EXPECTS").ok().as_deref() {
-        Some("outside") => {
-            assert_not_inside(&ctx, "wc -l $(git ls-files)");
-            assert_not_inside(&ctx, "cat $(ls package.json)");
-            return;
-        }
-        Some("git-outside") => {
-            assert_not_inside(&ctx, "wc -l $(git ls-files)");
-            return;
-        }
-        Some(_) => {
-            assert_inside(&ctx, "wc -l $(git ls-files)");
-            return;
-        }
-        None => {}
-    }
     assert_inside(&ctx, "wc -l $(git ls-files)");
     for (var, value, expects) in [
         ("GIT_WORK_TREE", "/", "git-outside"),
@@ -367,16 +349,17 @@ fn an_inherited_git_variable_has_no_listing() {
         ("GIT_EDITOR", "vi", "inside"),
         ("GIT_TERMINAL_PROMPT", "0", "inside"),
     ] {
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", NAME, "--nocapture"])
-            .env(var, value)
-            .env(CHILD, expects)
-            .status()
-            .unwrap();
-        assert!(
-            status.success(),
-            "the child with {var} set failed: {status:?}"
-        );
+        let ctx = ctx
+            .clone()
+            .with_inherited_env(InheritedEnv::from_vars([(var, value)]));
+        match expects {
+            "outside" => {
+                assert_not_inside(&ctx, "wc -l $(git ls-files)");
+                assert_not_inside(&ctx, "cat $(ls package.json)");
+            }
+            "git-outside" => assert_not_inside(&ctx, "wc -l $(git ls-files)"),
+            _ => assert_inside(&ctx, "wc -l $(git ls-files)"),
+        }
     }
 }
 

@@ -1350,6 +1350,8 @@ struct Walk<'a> {
     lost: bool,
     /// `CDPATH` is set: a `cd` to a bare name may go anywhere.
     cdpath: bool,
+    /// The environment the agent's shell inherits.
+    env: &'a tamma_decide::matrix::InheritedEnv,
     vars: HashMap<String, Vec<String>>,
     /// The folders before the last `cd` (`cd -` goes back there), or `None` when unknown.
     prev: Option<Vec<PathBuf>>,
@@ -2076,7 +2078,7 @@ impl Walk<'_> {
             if expanded.len() != 1 || unliteral(&expanded[0]) != plain {
                 return self.unfollowed(args);
             }
-            if !tamma_decide::matrix::is_safe_local_var_name(&plain) {
+            if !tamma_decide::matrix::is_safe_local_var_name(&plain, self.env) {
                 return self.unfollowed(args);
             }
             vars.push(plain.to_ascii_lowercase());
@@ -2419,8 +2421,9 @@ pub(crate) fn reach_for(
     windows: bool,
     bash: bool,
     sandbox_verified: bool,
+    env: &tamma_decide::matrix::InheritedEnv,
 ) -> Reach {
-    reach_with_hit(command, cwd, fence, windows, bash, sandbox_verified).0
+    reach_with_hit(command, cwd, fence, windows, bash, sandbox_verified, env).0
 }
 
 /// [`reach_for`], with the first path a POSIX reading refused (for the decision record).
@@ -2431,6 +2434,7 @@ pub(crate) fn reach_with_hit(
     windows: bool,
     bash: bool,
     sandbox_verified: bool,
+    env: &tamma_decide::matrix::InheritedEnv,
 ) -> (Reach, Option<PathBuf>) {
     let hit = std::cell::RefCell::new(None);
     let read_text = |text: &str, escapes: bool| {
@@ -2440,7 +2444,8 @@ pub(crate) fn reach_with_hit(
             escapes,
             cwds: cwd.map(Path::to_path_buf).into_iter().collect(),
             lost: false,
-            cdpath: std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty()),
+            cdpath: env.var_os("CDPATH").is_some_and(|v| !v.is_empty()),
+            env,
             vars: HashMap::new(),
             prev: None,
             stack: Vec::new(),
@@ -2485,7 +2490,15 @@ pub(crate) fn reach(
     windows: bool,
     bash: bool,
 ) -> Reach {
-    reach_for(command, cwd, fence, windows, bash, false)
+    reach_for(
+        command,
+        cwd,
+        fence,
+        windows,
+        bash,
+        false,
+        &tamma_decide::matrix::InheritedEnv::default(),
+    )
 }
 
 #[cfg(test)]
@@ -3070,6 +3083,7 @@ mod tests {
             cwds: vec![PathBuf::from(cwd)],
             lost: false,
             cdpath: true,
+            env: &tamma_decide::matrix::InheritedEnv::default(),
             vars: HashMap::new(),
             prev: None,
             stack: Vec::new(),
@@ -3462,7 +3476,15 @@ mod tests {
             tmp: Some(&tmp),
         };
         let eval = |cmd: &str, cwd: &str, verified: bool| {
-            reach_for(cmd, Some(Path::new(cwd)), &fence, false, false, verified)
+            reach_for(
+                cmd,
+                Some(Path::new(cwd)),
+                &fence,
+                false,
+                false,
+                verified,
+                &tamma_decide::matrix::InheritedEnv::default(),
+            )
         };
 
         // Opaque inline code, heredocs, opaque awk, dynamic loops: Ask when unsandboxed, Clear when
@@ -3564,7 +3586,15 @@ mod tests {
         ] {
             for verified in [false, true] {
                 assert_eq!(
-                    reach_for(cmd, Some(win_wt), &win_fence, true, true, verified),
+                    reach_for(
+                        cmd,
+                        Some(win_wt),
+                        &win_fence,
+                        true,
+                        true,
+                        verified,
+                        &tamma_decide::matrix::InheritedEnv::default(),
+                    ),
                     Reach::Ask,
                     "windows verified={verified}: {cmd}"
                 );

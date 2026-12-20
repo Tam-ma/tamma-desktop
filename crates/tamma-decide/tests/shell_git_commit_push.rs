@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use tamma_decide::matrix::git_write::{GitWriteKind, GIT_COMMIT_SHELL, GIT_PUSH_SHELL};
 use tamma_decide::matrix::{
     classify_call_with_map, shell_git_writes, shipped_matrix, ActionMatrix, Classification,
-    CommandMap, LevelResolver, LevelSource, MatchContext, ShippedLevels, ToolCall,
+    CommandMap, InheritedEnv, LevelResolver, LevelSource, MatchContext, ShippedLevels, ToolCall,
 };
 
 struct Run {
@@ -229,7 +229,7 @@ fn other_git_work_is_unchanged() {
 }
 
 fn writes(cwd: &Path, cmd: &str) -> Vec<(GitWriteKind, Option<PathBuf>, bool)> {
-    shell_git_writes(cmd, cwd)
+    shell_git_writes(cmd, cwd, &InheritedEnv::default())
         .unwrap()
         .into_iter()
         .map(|w| (w.kind, w.dir, w.after_other_work))
