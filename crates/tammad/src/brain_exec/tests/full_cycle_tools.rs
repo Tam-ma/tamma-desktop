@@ -637,11 +637,27 @@ async fn held_edit_preserves_matrix_action_and_strictest_level_across_targets() 
     let _ = handler
         .policy
         .classify("", "", handler.scope.as_deref(), &src_req);
+    // An allow is answered first and its record written after; a refusal is written before it
+    // is answered. The writer is held, as on a slow runner, so the allow's record is still
+    // queued here; the test waits for it before the next call, so the audits below read back
+    // in call order.
+    w.wf.pause_held_records_for_tests(true);
     let (dec_src, _) = handler.decide_outside_allowlist(&src_req, &violation, &ApprovalGate::new());
     assert!(
         dec_src.is_allow(),
         "src edit at 25 <= dial 50 should allow on writing step: {dec_src:?}"
     );
+    assert!(
+        held_audit_payloads(&w).is_empty(),
+        "the allow's record waits for the writer"
+    );
+    w.wf.pause_held_records_for_tests(false);
+    // Each read drains the writer for up to 2 s first.
+    let mut reads = 1;
+    while held_audit_payloads(&w).is_empty() {
+        reads += 1;
+        assert!(reads <= 30, "the allow's record was never written");
+    }
 
     // 2) CI workflow edit -> `fs.write.ci` (70 > dial 50) -> NOT allowed at 25!
     let ci_req = tamma_providers::driver::ApprovalRequest {
