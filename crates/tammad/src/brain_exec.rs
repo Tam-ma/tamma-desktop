@@ -1750,15 +1750,20 @@ fn sanitize_id(s: &str) -> String {
         .collect()
 }
 
-/// A check the machine-load gate did not let run (#959): the step fails, and the log says
-/// why (the gate's own event already did).
+/// A check the machine-load gate did not let run (#959). It did not run, so it did not fail:
+/// the step is blocked (no turn to fix tests that never ran), and the log says why (the gate's
+/// own event already did). Turned away because Tamma is stopping, it says so, and the driver
+/// sends no receipt: the step runs again after the restart.
 fn held_out(e: &tamma_workflows::WorkflowError) -> CallOutcome {
     tracing::warn!(
         code = e.stable_code(),
         "a project check was not let run: {}",
         e.message
     );
-    CallOutcome::failed("verify_gate.load_gate")
+    if e.stable_code() == Some(tamma_workflows::ports::DAEMON_STOPPING) {
+        return CallOutcome::failed(tamma_brain_client::STOPPING);
+    }
+    CallOutcome::blocked("verify_gate.load_gate")
 }
 
 /// Fixed check table. Returns the check family (`tests` | `lint`) and argv.

@@ -1100,6 +1100,8 @@ impl RemoteRunDriver {
                 })
             };
             let unsupported = has_outcome_note("provider_turn.restrictions_unenforced");
+            // A call that did not run because Tamma is stopping: no receipt, as at a cancel.
+            let stopping = outcomes.iter().any(|o| o.note.as_deref() == Some(STOPPING));
             let no_workspace = has_outcome_note("provider_turn.no_workspace")
                 || has_outcome_note("verify_gate.no_workspace")
                 || has_outcome_note("git_action.no_workspace");
@@ -1116,7 +1118,12 @@ impl RemoteRunDriver {
             if is_sync && receipt.changed.is_none() {
                 receipt.changed = Some(false);
             }
-            (receipt, unsupported, no_workspace, cancel.is_cancelled())
+            (
+                receipt,
+                unsupported,
+                no_workspace,
+                cancel.is_cancelled() || stopping,
+            )
         });
         let (receipt, unsupported, no_workspace, cancelled) = task
             .await
