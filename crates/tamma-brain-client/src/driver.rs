@@ -83,6 +83,10 @@ impl std::fmt::Debug for Artifact {
     }
 }
 
+/// The note of a call that did not run because Tamma is stopping: the step runs again after
+/// the restart, so the driver sends no receipt for it and the run stops as at any shutdown.
+pub const STOPPING: &str = "daemon.stopping";
+
 /// What one executed call reports back.
 #[derive(Debug, Default)]
 pub struct CallOutcome {

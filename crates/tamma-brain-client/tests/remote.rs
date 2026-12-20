@@ -236,6 +236,34 @@ async fn paid_mode_runs_exact_calls_and_recursive_sub_workflows() {
     assert_eq!(kids["count"], 2);
 }
 
+/// Runs each call; a verify gate says Tamma is stopping (the machine-load gate closed, #966).
+struct Stopping;
+
+impl ExactCallExecutor for Stopping {
+    fn execute(&self, _ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
+        match call {
+            ExactCall::VerifyGate { .. } => CallOutcome::failed(tamma_brain_client::STOPPING),
+            _ => CallOutcome::default(),
+        }
+    }
+}
+
+/// #966 review, item 5: a check that did not run because Tamma is stopping is no failed step:
+/// no receipt reaches the Brain, and the run stops as at any shutdown.
+#[tokio::test]
+async fn a_call_that_did_not_run_because_tamma_is_stopping_sends_no_receipt() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    svc.set_executor(Arc::new(Stopping));
+    let _ = svc.run_start(start_params("feature.v1", true)).await;
+    assert!(mock.receipts().is_empty(), "{:?}", mock.receipts());
+    let listed = svc.run_list(RunListParams::default()).unwrap();
+    assert_eq!(listed["runs"][0]["status"], "cancelled", "{listed}");
+    svc.shutdown(Duration::from_secs(1)).await;
+}
+
 /// Disk forensics: the compiled brief (and everything else from the directive) never lands in
 /// `TAMMA_HOME/brain`, raw bytes included (DB, WAL, SHM, device and session files).
 #[tokio::test]

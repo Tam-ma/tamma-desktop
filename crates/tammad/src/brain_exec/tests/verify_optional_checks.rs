@@ -264,7 +264,8 @@ async fn a_project_check_waits_for_the_load_gate_like_any_heavy_step() {
         verify_in(node_checks(&touch), &["test", "lint"], gated(10)).await;
     assert_eq!(
         (outcome.status, outcome.note.as_deref()),
-        (CallStatus::Failed, Some("verify_gate.load_gate")),
+        // The check did not run: no failed tests, so no turn to fix them (#966 review, item 5).
+        (CallStatus::Blocked, Some("verify_gate.load_gate")),
         "{report}"
     );
     assert!(!verified);
@@ -281,4 +282,24 @@ async fn a_project_check_waits_for_the_load_gate_like_any_heavy_step() {
         wt.path().join("check-ran").exists(),
         "a calm machine runs the check"
     );
+}
+
+/// #966 review, item 5: a check the gate turned away because Tamma is stopping did not run and
+/// did not fail: the step says Tamma is stopping, so the driver sends no receipt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_check_the_closing_gate_turned_away_says_tamma_is_stopping() {
+    let touch = ["touch", "check-ran"];
+    let ((outcome, verified, report), wt) =
+        verify_in(node_checks(&touch), &["test", "lint"], |wf| {
+            gated(8_192)(wf);
+            wf.close_load_gate();
+        })
+        .await;
+    assert_eq!(
+        (outcome.status, outcome.note.as_deref()),
+        (CallStatus::Failed, Some(tamma_brain_client::STOPPING)),
+        "{report}"
+    );
+    assert!(!verified);
+    assert!(!wt.path().join("check-ran").exists());
 }
