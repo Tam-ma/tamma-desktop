@@ -197,18 +197,20 @@ impl ScriptedDevAgent {
 
     /// Blocks until `until` holds, looking again each time the agent's state changes (a turn
     /// starts holding, a turn is cancelled, [`ScriptedDevAgent::poke`]) and not on a clock.
-    /// `backstop` only bounds a test whose change never comes: `false` when it passed.
+    /// `backstop` only bounds a test whose change never comes: `false` when it passed, even
+    /// if `until` holds by then. Every change wakes this wait, so one that did not is a fault
+    /// and fails the test instead of only slowing it.
     pub fn wait_until(&self, backstop: std::time::Duration, until: impl Fn(&Self) -> bool) -> bool {
         let deadline = std::time::Instant::now() + backstop;
         loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
             // The count is read before the check, so a change between the two is not missed.
             let seen = *lock(&self.activity);
             if until(self) {
                 return true;
-            }
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                return false;
             }
             let guard = lock(&self.activity);
             if *guard == seen {
@@ -1603,6 +1605,69 @@ fn set_check_status(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    const WAIT_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(60);
+
+    fn held_turn(stage: &str) -> DevTurn {
+        DevTurn {
+            op_id: "op".into(),
+            workflow_id: "work".into(),
+            work_stage: None,
+            project_id: "p".into(),
+            cwd: None,
+            kind: Kind::Coding,
+            stage: stage.into(),
+            role: String::new(),
+            action: String::new(),
+            routing_role: String::new(),
+            brain_role: None,
+            live_turn_id: None,
+            prompt: String::new(),
+            approval_policy: Default::default(),
+        }
+    }
+
+    /// A change that never woke the wait is not counted at the backstop, so a test whose
+    /// agent forgot to wake it fails instead of passing late.
+    #[test]
+    fn a_wait_never_woken_fails_at_the_backstop_though_its_change_came() {
+        let agent = ScriptedDevAgent::new();
+        let came = std::sync::atomic::AtomicBool::new(false);
+        let waited = agent.wait_until(std::time::Duration::from_millis(50), |_| {
+            // The change comes silently on the first look, after the condition was read.
+            came.swap(true, std::sync::atomic::Ordering::SeqCst)
+        });
+        assert!(!waited);
+    }
+
+    /// Cancelling a turn, holding a turn and `poke` each wake a waiting `wait_until`.
+    #[test]
+    fn the_agents_changes_wake_wait_until() {
+        let agent = ScriptedDevAgent::new();
+        let poked = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| agent.wait_until(WAIT_BACKSTOP, |a| !a.cancelled().is_empty()));
+            agent.cancel_turns("work", Kind::Coding);
+            assert!(waiter.join().unwrap(), "cancel_turns did not wake the wait");
+
+            let waiter = s.spawn(|| {
+                agent.wait_until(WAIT_BACKSTOP, |_| {
+                    poked.load(std::sync::atomic::Ordering::SeqCst)
+                })
+            });
+            poked.store(true, std::sync::atomic::Ordering::SeqCst);
+            agent.poke();
+            assert!(waiter.join().unwrap(), "poke did not wake the wait");
+
+            agent.on(Kind::Coding, coding::DESIGN, json!({}));
+            agent.hold(coding::DESIGN);
+            let turn = s.spawn(|| agent.turn(&held_turn(coding::DESIGN)));
+            let held = agent.wait_until(WAIT_BACKSTOP, ScriptedDevAgent::holding);
+            agent.release();
+            turn.join().unwrap().unwrap();
+            assert!(held, "a held turn did not wake the wait");
+        });
+    }
 
     /// A stage's fence keeps its text's line breaks; a line that reads as the retry-feedback
     /// heading is marked as input (#726), and other lines are kept as written.
