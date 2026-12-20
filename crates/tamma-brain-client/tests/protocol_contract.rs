@@ -101,9 +101,60 @@ fn requirements_starts_preserve_origin_ids_and_retry_key_on_the_wire() {
         assert_eq!(
             body,
             json!({"workflow_id":"desktop-requirements","protocol_version":"v2",
+            "capabilities":["optional_max_turns"],
             "client_request_id":"retry","run_context":context,"issue":{"title":"Desktop request","summary":"","labels":[]}})
         );
     }
+}
+
+#[test]
+fn mixed_version_provider_turn_decodes_both_old_and_new_gateways() {
+    use tamma_brain_client::protocol::{
+        capabilities_for, ExactCall, ModelTier, Role, CAPABILITY_OPTIONAL_MAX_TURNS,
+    };
+
+    // New Desktop advertises `optional_max_turns` on v2 starts so new gateways omit `max_turns`.
+    let caps = capabilities_for(Some("v2")).expect("v2 capabilities");
+    assert!(caps.iter().any(|c| c == CAPABILITY_OPTIONAL_MAX_TURNS));
+
+    // New Desktop × Old Gateway (always sends `max_turns` integer): decodes cleanly.
+    let from_old_gateway: ExactCall = serde_json::from_value(json!({
+        "type": "provider_turn",
+        "role": "planner",
+        "tier": "frontier",
+        "allowed_tools": ["read", "grep", "glob"],
+        "max_turns": 24,
+    }))
+    .unwrap();
+    assert_eq!(
+        from_old_gateway,
+        ExactCall::ProviderTurn {
+            role: Role::Planner,
+            tier: ModelTier::Frontier,
+            allowed_tools: vec!["read".into(), "grep".into(), "glob".into()],
+            max_turns: Some(24),
+            timeout_ms: None,
+        }
+    );
+
+    // New Desktop × New Gateway (omits `max_turns`): decodes cleanly as `None`.
+    let from_new_gateway: ExactCall = serde_json::from_value(json!({
+        "type": "provider_turn",
+        "role": "planner",
+        "tier": "frontier",
+        "allowed_tools": ["read", "grep", "glob"],
+    }))
+    .unwrap();
+    assert_eq!(
+        from_new_gateway,
+        ExactCall::ProviderTurn {
+            role: Role::Planner,
+            tier: ModelTier::Frontier,
+            allowed_tools: vec!["read".into(), "grep".into(), "glob".into()],
+            max_turns: None,
+            timeout_ms: None,
+        }
+    );
 }
 
 #[test]

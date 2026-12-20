@@ -811,6 +811,75 @@ async fn approving_requirements_hands_the_same_document_to_the_next_workflow() {
 }
 
 #[tokio::test]
+async fn plain_full_and_lite_starts_including_chat_advertise_optional_max_turns_on_wire() {
+    use tamma_brain_client::protocol::{
+        CAPABILITY_OPTIONAL_MAX_TURNS, CLIENT_CAPABILITIES_HEADER, PROTOCOL_VERSION_HEADER,
+        PROTOCOL_VERSION_V2,
+    };
+
+    let cases = [
+        (Engine::Full, "/v1/workflows/start"),
+        (Engine::Lite, "/v1/lite/workflows/start"),
+    ];
+    for (engine_choice, start_path) in cases {
+        let s = seat("pro", engine_choice).await;
+        s.svc
+            .register_device(RegisterParams::default())
+            .await
+            .unwrap();
+
+        // 1) Plain `run_start` without handoff context:
+        let r1 = s.svc.run_start(start("feature.v1")).await.unwrap();
+        assert_eq!(r1["status"], "completed", "{r1}");
+
+        // 2) Plain `run_from_chat` without handoff context:
+        let r2 = s
+            .svc
+            .run_from_chat(start("feature.v1"), Arc::new(Ok))
+            .await
+            .unwrap();
+        assert_eq!(r2["status"], "completed", "{r2}");
+
+        let start_requests: Vec<_> = s
+            .mock
+            .requests()
+            .into_iter()
+            .filter(|(path, _)| path == start_path)
+            .collect();
+        let start_headers: Vec<_> = s
+            .mock
+            .request_headers()
+            .into_iter()
+            .filter(|(path, _)| path == start_path)
+            .collect();
+        assert_eq!(
+            start_requests.len(),
+            2,
+            "expected run_start + run_from_chat on {start_path}"
+        );
+        assert_eq!(start_headers.len(), 2);
+        for (idx, ((_, body), (_, headers))) in
+            start_requests.iter().zip(start_headers.iter()).enumerate()
+        {
+            assert!(
+                body.get("protocol_version").is_none() && body.get("capabilities").is_none(),
+                "plain start #{idx} on {start_path} keeps v1-compatible start body: {body}"
+            );
+            assert_eq!(
+                headers.get(PROTOCOL_VERSION_HEADER).map(String::as_str),
+                Some(PROTOCOL_VERSION_V2),
+                "plain start #{idx} on {start_path} negotiates v2 via header"
+            );
+            assert_eq!(
+                headers.get(CLIENT_CAPABILITIES_HEADER).map(String::as_str),
+                Some(CAPABILITY_OPTIONAL_MAX_TURNS),
+                "plain start #{idx} on {start_path} must advertise optional_max_turns on wire"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn mock_brain_records_user_skipped_only_when_user_chooses_proceed() {
     use tamma_brain_client::protocol::{AnsweredBy, Decision, NextStepRequest};
     let s = seat("pro", Engine::Full).await;

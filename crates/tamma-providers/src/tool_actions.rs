@@ -163,7 +163,7 @@ const OPENCODE_TAMMA_SERVER: &str = "tamma-mcp-";
 /// One of Tamma's own tools as OpenCode names an MCP tool, `<server>_<tool>`, on Tamma's
 /// per-thread server `tamma-mcp-<thread>`. The thread part is the driver's slug (letters,
 /// digits, `-` and `_`, at most 40). No other server's tool is one of Tamma's.
-fn opencode_tamma_tool(name: &str) -> Option<&'static str> {
+pub(crate) fn opencode_tamma_tool(name: &str) -> Option<&'static str> {
     let rest = name.strip_prefix(OPENCODE_TAMMA_SERVER)?;
     TAMMA_MCP_TOOLS.iter().copied().find(|tool| {
         rest.strip_suffix(tool)
@@ -179,7 +179,7 @@ fn opencode_tamma_tool(name: &str) -> Option<&'static str> {
 }
 
 /// A Codex MCP tool call (`mcp:<server>/<tool>`), as Codex's tool items name it.
-fn codex_mcp_call(name: &str) -> Option<(&str, &str)> {
+pub(crate) fn codex_mcp_call(name: &str) -> Option<(&str, &str)> {
     name.strip_prefix("mcp:")?.split_once('/')
 }
 

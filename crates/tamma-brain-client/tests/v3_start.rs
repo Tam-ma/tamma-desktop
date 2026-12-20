@@ -160,6 +160,25 @@ async fn a_v3_preflight_wait_pauses_at_once_and_keeps_the_resolved_workflow() {
         .unwrap()
         .iter()
         .any(|c| c == "full_v3"));
+    // v3 does not imply an optional `max_turns`: the gateway reads it from the declared
+    // capabilities, so a v3 start sends it in the body and, like every start, in the header.
+    assert!(body["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c == "optional_max_turns"));
+    let (_, headers) = s
+        .mock
+        .request_headers()
+        .into_iter()
+        .find(|(p, _)| p == "/v1/workflows/start")
+        .expect("a start");
+    let header = |name: &str| headers.get(name).map(String::as_str);
+    assert_eq!(header("x-tamma-protocol-version"), Some("v3"));
+    assert_eq!(
+        header("x-tamma-client-capabilities"),
+        Some("optional_max_turns")
+    );
 
     // Paused on the preflight question with no step run and no dummy next-step.
     let pending = first_wait(&s.svc, &run_id).await;

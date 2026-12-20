@@ -82,6 +82,14 @@ keeps both main's local-only `executed_role` and #912's flattened `v3` facts.
 - A code that crosses crates belongs in one place. `unsupported_step` and
   `DEVRUN.CHILD.UNSUPPORTED_STEP` now live in `tamma_core::error`, so the writer and the
   reader can't drift apart.
+- #860 made `max_turns` optional while this PR was open. Protocol v3 takes both sides: a v3
+  provider turn may omit `max_turns`, and a v3 start still declares `optional_max_turns` in its
+  body and header. v3 does not imply it: the gateway (its v3 branch too) reads only the declared
+  capabilities, and gives any other run a legacy integer.
+- git merged five new `ProviderTurn` literals from #860 without a conflict, all missing this
+  PR's `timeout_ms`. After such a merge, check every literal of each changed type.
+- The first mutation run found that no brain-client test refused a v2 start carrying both a
+  question and a directive.
 
 ## Keep doing
 Run coverage on the added lines and a mutation pass on the key behaviours before calling

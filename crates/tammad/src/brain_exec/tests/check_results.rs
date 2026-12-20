@@ -35,7 +35,7 @@ fn rejected_calls_leave_no_approval_for_the_delivery_step() {
         directive: &directive,
         cancel: &cancel,
     };
-    let turn = |tools: Vec<String>, max_turns| ExactCall::ProviderTurn {
+    let turn = |tools: Vec<String>, max_turns: Option<u16>| ExactCall::ProviderTurn {
         role: Role::Reviewer,
         tier: ModelTier::Balanced,
         allowed_tools: tools,
@@ -48,9 +48,9 @@ fn rejected_calls_leave_no_approval_for_the_delivery_step() {
         args_schema_ref: "fixture".into(),
     };
     for (call, note) in [
-        (turn(vec![], 0), "provider_turn.invalid_turn_budget"),
+        (turn(vec![], Some(0)), "provider_turn.invalid_turn_budget"),
         (
-            turn(vec![String::new()], 1),
+            turn(vec![String::new()], Some(1)),
             "provider_turn.invalid_tool_allowlist",
         ),
         (

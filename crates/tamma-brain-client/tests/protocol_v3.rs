@@ -418,6 +418,39 @@ fn v3_is_negotiated_only_on_the_full_brain_behind_the_gate() {
     assert_eq!(*negotiate_start(Route::Full, true, &v1), v1);
 }
 
+/// On v3 a provider turn may omit `max_turns` (no turn limit), as on v1 and v2. The v3
+/// `timeout_ms` is separate: neither field stands in for the other.
+#[test]
+fn a_v3_provider_turn_may_omit_max_turns_and_keeps_its_timeout() {
+    let wire = load("exact_calls_v3.json")[0].clone();
+    let with: ExactCall = serde_json::from_value(wire.clone()).unwrap();
+    assert!(matches!(
+        with,
+        ExactCall::ProviderTurn {
+            max_turns: Some(8),
+            timeout_ms: Some(1_200_000),
+            ..
+        }
+    ));
+    let mut omitted = wire.clone();
+    omitted.as_object_mut().unwrap().remove("max_turns");
+    let mut null = wire;
+    null["max_turns"] = Value::Null;
+    for v in [omitted.clone(), null] {
+        let call: ExactCall = serde_json::from_value(v).unwrap();
+        assert!(matches!(
+            call,
+            ExactCall::ProviderTurn {
+                max_turns: None,
+                timeout_ms: Some(1_200_000),
+                ..
+            }
+        ));
+        // Sent back (and hashed) without the field, never as a made-up number.
+        assert_eq!(serde_json::to_value(&call).unwrap(), omitted);
+    }
+}
+
 #[test]
 fn run_context_is_accepted_on_v2_and_v3_only() {
     let mut req: StartRunRequest =

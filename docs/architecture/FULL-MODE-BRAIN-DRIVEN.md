@@ -475,7 +475,10 @@ pub enum ExactCall {
         role: Role,
         tier: ModelTier,
         allowed_tools: Vec<String>,
-        max_turns: u16,
+        /// Omitted = no turn limit, for a client that declares `optional_max_turns` (v3 does
+        /// not imply it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_turns: Option<u16>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
     },

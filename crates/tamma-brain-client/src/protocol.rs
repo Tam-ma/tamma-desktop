@@ -24,6 +24,11 @@ pub const PROTOCOL_VERSION: &str = "v1";
 pub const PROTOCOL_VERSION_V2: &str = "v2";
 /// Request header negotiating the protocol version on `POST /v1/workflows/start`.
 pub const PROTOCOL_VERSION_HEADER: &str = "x-tamma-protocol-version";
+/// Request header advertising comma-separated client capabilities (such as `optional_max_turns`)
+/// on every `POST /v1/workflows/start` and `POST /v1/lite/workflows/start`. Carried as a header
+/// (like [`PROTOCOL_VERSION_HEADER`]) so plain v1 start bodies stay compatible with strict v1-only
+/// servers that reject unknown body fields.
+pub const CLIENT_CAPABILITIES_HEADER: &str = "x-tamma-client-capabilities";
 
 /// Header carrying the device-bound DPoP proof.
 pub const DPOP_HEADER: &str = "x-tamma-dpop";
@@ -364,18 +369,28 @@ pub struct StartRunRequest {
 /// The client runs the `file_issue` step: it files (or reuses, by exact title) a tracker issue
 /// for review findings deferred as a known issue or tech debt (Tamma #745).
 pub const CAPABILITY_FILE_ISSUE: &str = "file_issue";
+/// The client accepts `ExactCall::ProviderTurn` when `max_turns` is omitted or `null` (meaning no
+/// turn limit). Older clients that do not declare this capability keep receiving a legacy integer
+/// `max_turns` from the gateway so strict older decoders do not break.
+pub const CAPABILITY_OPTIONAL_MAX_TURNS: &str = "optional_max_turns";
 
-/// The capabilities a start declares: `file_issue` on v2 and v3 runs (a v1 run never gets it),
-/// and on v3 also `full_v3`, the master activation flag v3 is only negotiated with.
+/// The capabilities a start body declares: `file_issue` and `optional_max_turns` on v2 and v3
+/// runs, and on v3 also `full_v3`, the master activation flag v3 is only negotiated with. v3
+/// does not imply `optional_max_turns`: the gateway reads it from the declared capabilities
+/// only, and gives a run that did not declare it a legacy integer `max_turns`. A v1 start body
+/// never sends the `capabilities` field, so strict v1-only servers still accept it; every start
+/// also advertises `optional_max_turns` via [`CLIENT_CAPABILITIES_HEADER`].
 pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
+    let mut caps = vec![
+        CAPABILITY_FILE_ISSUE.to_owned(),
+        CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
+    ];
     match protocol_version {
-        Some(PROTOCOL_VERSION_V2) => Some(vec![CAPABILITY_FILE_ISSUE.to_owned()]),
-        Some(PROTOCOL_VERSION_V3) => Some(vec![
-            CAPABILITY_FILE_ISSUE.to_owned(),
-            capabilities::FULL_V3.to_owned(),
-        ]),
-        _ => None,
+        Some(PROTOCOL_VERSION_V2) => {}
+        Some(PROTOCOL_VERSION_V3) => caps.push(capabilities::FULL_V3.to_owned()),
+        _ => return None,
     }
+    Some(caps)
 }
 
 /// Whether `version` is v2 or later (`run_context`, waits, delivery stages).
@@ -524,7 +539,9 @@ pub enum ExactCall {
         role: Role,
         tier: ModelTier,
         allowed_tools: Vec<String>,
-        max_turns: u16,
+        /// Optional native turn budget (`None` = no limit). Omitted on the wire when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_turns: Option<u16>,
         /// v3: wall-clock budget of the turn.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
@@ -2169,7 +2186,19 @@ mod tests {
     fn a_v2_start_declares_file_issue_and_a_v1_start_does_not() {
         assert_eq!(
             capabilities_for(Some(PROTOCOL_VERSION_V2)),
-            Some(vec!["file_issue".to_owned()])
+            Some(vec![
+                "file_issue".to_owned(),
+                CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
+            ])
+        );
+        // v3 does not imply `optional_max_turns`: it is declared beside `full_v3`.
+        assert_eq!(
+            capabilities_for(Some(PROTOCOL_VERSION_V3)),
+            Some(vec![
+                "file_issue".to_owned(),
+                "optional_max_turns".to_owned(),
+                "full_v3".to_owned(),
+            ])
         );
         assert_eq!(capabilities_for(Some("v1")), None);
         assert_eq!(capabilities_for(None), None);
@@ -2186,7 +2215,10 @@ mod tests {
             "r1",
         );
         let v = serde_json::to_value(&req).unwrap();
-        assert_eq!(v["capabilities"], json!(["file_issue"]));
+        assert_eq!(
+            v["capabilities"],
+            json!(["file_issue", "optional_max_turns"])
+        );
         assert!(v.get("follow_up_of").is_none());
     }
 
@@ -2284,5 +2316,57 @@ mod tests {
         crate::client::validate_start(&req).unwrap();
         req.client_request_id = Some("run-123.follow-up.9".into());
         assert!(crate::client::validate_start(&req).is_err());
+    }
+
+    #[test]
+    fn provider_turn_max_turns_is_optional_on_the_wire() {
+        // Missing `max_turns` deserializes as `None` (no limit) and stays omitted on serialize.
+        let without: ExactCall = serde_json::from_value(json!({
+            "type": "provider_turn",
+            "role": "planner",
+            "tier": "frontier",
+            "allowed_tools": ["read", "grep", "glob"],
+        }))
+        .unwrap();
+        assert_eq!(
+            without,
+            ExactCall::ProviderTurn {
+                role: Role::Planner,
+                tier: ModelTier::Frontier,
+                allowed_tools: vec!["read".into(), "grep".into(), "glob".into()],
+                max_turns: None,
+                timeout_ms: None,
+            }
+        );
+        let wire = serde_json::to_value(&without).unwrap();
+        assert!(wire.get("max_turns").is_none(), "{wire}");
+
+        // Explicit `max_turns` from an old gateway round-trips intact on a new client.
+        let with: ExactCall = serde_json::from_value(json!({
+            "type": "provider_turn",
+            "role": "planner",
+            "tier": "frontier",
+            "allowed_tools": ["read"],
+            "max_turns": 12,
+        }))
+        .unwrap();
+        assert_eq!(serde_json::to_value(&with).unwrap()["max_turns"], 12);
+
+        // Explicit `null` from a mixed-version gateway also decodes as `None`.
+        let with_null: ExactCall = serde_json::from_value(json!({
+            "type": "provider_turn",
+            "role": "planner",
+            "tier": "frontier",
+            "allowed_tools": ["read"],
+            "max_turns": null,
+        }))
+        .unwrap();
+        assert!(matches!(
+            with_null,
+            ExactCall::ProviderTurn {
+                max_turns: None,
+                ..
+            }
+        ));
     }
 }
