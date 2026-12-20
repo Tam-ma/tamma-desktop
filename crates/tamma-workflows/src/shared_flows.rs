@@ -201,8 +201,9 @@ pub struct SharedFlow {
         skip_serializing_if = "Option::is_none"
     )]
     pub deliverable: Option<String>,
-    /// The flow reads the project's folder: without one registered, a start is skipped
-    /// (`no_project`). A flow that reads only Tamma's own records says `false`.
+    /// The flow reads the project's folder, and its run is given it. A flow that reads only
+    /// Tamma's own records says `false`, and its run is not. Either way a start for a project
+    /// the person does not have (unknown or removed) is skipped (`no_project`).
     #[serde(default = "yes", skip_serializing_if = "Clone::clone")]
     pub needs_project_folder: bool,
     pub triggers: BTreeMap<String, TriggerRule>,
@@ -1080,15 +1081,16 @@ impl Workflows {
                 input.insert("trigger".into(), json!(trigger));
                 input.insert(PINNED_VERSION.into(), json!(flow.version.to_string()));
                 input.insert(OWN_RUN.into(), json!(rule.each_start_runs));
-                let folder = self.hygiene_folder(project_id)?;
-                if folder.is_none() && flow.needs_project_folder {
+                // Every flow runs only for a project the person has; the registry answers
+                // `None` for one that is unknown or removed.
+                let Some(folder) = self.hygiene_folder(project_id)? else {
                     return Ok(json!({
                         "flow_id": flow.id,
                         "skipped": true,
                         "reason": "no_project",
                         "workflow_id": null,
                     }));
-                }
+                };
                 let mut start = json!({
                     "definition_id": flow.id,
                     "title": flow.title,
@@ -1098,7 +1100,8 @@ impl Workflows {
                     // Driven below, outside the lock, so a trigger arriving meanwhile sees it.
                     "wait": false,
                 });
-                if let Some(folder) = folder {
+                // The folder goes to the run only when the flow reads it.
+                if flow.needs_project_folder {
                     start["repo_path"] = json!(folder.to_string_lossy());
                 }
                 // A start that is its own run may name its issue (a chat message's).
