@@ -723,18 +723,21 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
     ]
 }
 
-/// Every id the engine defines, with its definition: the catalog, the status answer's other
-/// name and the cloud playbooks. [`definition`] and [`definition_ids`] both read this, so an
-/// id is listed exactly when it can be looked up.
-fn definitions() -> impl Iterator<Item = (String, WorkflowDefinition)> {
-    let alias = (
-        crate::status_answer::DEFINITION_ALIAS.to_owned(),
-        crate::status_answer::definition(),
-    );
-    let cloud = ["issue-to-pr", "bugfix-fast", "parallel-feature"].map(|playbook| {
-        let id = format!("tamma-ai.{playbook}");
-        let definition = WorkflowDefinition {
-            id: id.clone(),
+/// The playbooks a `tamma-ai.<playbook>` workflow runs in the cloud.
+const CLOUD_PLAYBOOKS: [&str; 3] = ["issue-to-pr", "bugfix-fast", "parallel-feature"];
+const CLOUD_PREFIX: &str = "tamma-ai.";
+
+/// A workflow the engine defines: the catalog's, the status answer's other name, or a cloud
+/// playbook. [`definition_ids`] lists from the same three, so an id is listed exactly when it
+/// can be looked up.
+pub fn definition(id: &str) -> Option<WorkflowDefinition> {
+    if id == crate::status_answer::DEFINITION_ALIAS {
+        return Some(crate::status_answer::definition());
+    }
+    let cloud = id.strip_prefix(CLOUD_PREFIX);
+    if let Some(playbook) = cloud.and_then(|p| CLOUD_PLAYBOOKS.into_iter().find(|c| *c == p)) {
+        return Some(WorkflowDefinition {
+            id: id.into(),
             version: 1,
             title: playbook.into(),
             description: String::new(),
@@ -742,23 +745,20 @@ fn definitions() -> impl Iterator<Item = (String, WorkflowDefinition)> {
                 playbook: playbook.into(),
             }],
             deliverable_stage: None,
-        };
-        (id, definition)
-    });
-    catalog()
-        .into_iter()
-        .map(|d| (d.id.clone(), d))
-        .chain([alias])
-        .chain(cloud)
-}
-
-pub fn definition(id: &str) -> Option<WorkflowDefinition> {
-    definitions().find_map(|(known, d)| (known == id).then_some(d))
+        });
+    }
+    catalog().into_iter().find(|d| d.id == id)
 }
 
 /// The ids [`definition`] knows, sorted.
 pub fn definition_ids() -> std::collections::BTreeSet<String> {
-    definitions().map(|(id, _)| id).collect()
+    let cloud = CLOUD_PLAYBOOKS.map(|playbook| format!("{CLOUD_PREFIX}{playbook}"));
+    catalog()
+        .into_iter()
+        .map(|d| d.id)
+        .chain([crate::status_answer::DEFINITION_ALIAS.to_owned()])
+        .chain(cloud)
+        .collect()
 }
 
 /// A persisted workflow instance.

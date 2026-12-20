@@ -1573,6 +1573,8 @@ fn the_catalog_lists_every_matrix_action_once() {
 }
 
 #[test]
+/// What this pins: the entries are exactly 0, the suggested level, 100 and 101, each with a
+/// title and a description; the ranges then cover every level once by construction.
 fn every_action_has_one_explanation_of_its_level() {
     let catalog = flow_tooling::catalog();
     let levels = catalog["levels"].as_array().unwrap();
@@ -1617,7 +1619,11 @@ fn an_action_no_step_does_is_refused_by_the_check_and_the_loader() {
         );
         refused += 1;
     }
-    assert!(refused > 300, "{refused}");
+    // Every entry but the steps.
+    assert_eq!(
+        refused,
+        actions.len() - tamma_workflows::shared_flows::PRIMITIVES.len()
+    );
     let dir = tempfile::tempdir().unwrap();
     let mut doc = sample("sample.one", "1.0.0");
     doc["stages"][0]["action"] = json!("git.push");

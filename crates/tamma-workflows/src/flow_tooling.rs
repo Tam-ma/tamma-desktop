@@ -201,10 +201,14 @@ const LEVELS: &[(u8, &str, &str)] = &[
     ),
 ];
 
-/// The matrix action whose level a step runs at.
-fn matrix_action(p: &Primitive) -> Option<&'static MatrixAction> {
+/// The matrix action whose level a step runs at. Every primitive has one: a step without it
+/// could not be governed, so the catalog is never built without it (see the tests).
+fn matrix_action(p: &Primitive) -> &'static MatrixAction {
     let matrix = tamma_decide::matrix::shipped_matrix();
-    matrix.action_by_id(matrix.canonical_action_id(p.action_key)?)
+    matrix
+        .canonical_action_id(p.action_key)
+        .and_then(|id| matrix.action_by_id(id))
+        .unwrap_or_else(|| panic!("the step {} has no action in the shipped matrix", p.id))
 }
 
 fn group(action: &MatrixAction) -> Value {
@@ -221,9 +225,9 @@ fn step_entry(p: &Primitive) -> Value {
         // A gate asks the title as a question; here it names the step.
         "title": p.title.trim_end_matches('?'),
         "description": p.description,
-        "group": action.map(group),
-        "matrix_action": action.map(|a| &a.id),
-        "level": action.map(|a| a.level),
+        "group": group(action),
+        "matrix_action": action.id,
+        "level": action.level,
         "mutating": p.mutating,
         "inputs": inputs_validator(p.id).map(|(schema, _)| schema),
         // Primitives run under the engine, not an AI role.
@@ -256,7 +260,7 @@ pub fn catalog() -> Value {
     let matrix = tamma_decide::matrix::shipped_matrix();
     let steps: BTreeSet<&str> = PRIMITIVES
         .iter()
-        .filter_map(matrix_action)
+        .map(matrix_action)
         .map(|a| a.id.as_str())
         .collect();
     let others = matrix
@@ -1098,4 +1102,22 @@ fn across(files: &[File], published: &BTreeMap<(String, FlowVersion), String>) -
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "the step sample.step has no action in the shipped matrix")]
+    fn a_step_with_no_matrix_action_is_never_in_the_catalog() {
+        matrix_action(&Primitive {
+            id: "sample.step",
+            action_key: "platform-task:no.such.action",
+            mutating: false,
+            title: "Sample",
+            description: "A made-up step.",
+            outcomes: &[],
+        });
+    }
 }
