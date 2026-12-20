@@ -35,7 +35,6 @@ still fails closed, and the hook check then keeps its old text test.
 - `gitdir:` uses git's wildmatch with `WM_PATHNAME`, where `*` stops at `/`. The existing
   `glob_match` lets `*` cross `/`, so a new matcher was needed. It refuses `[:class:]` rather
   than guess.
-
 - A security review found that following includes trusted files the agent can write in the
   same command (`echo … > shared.gitconfig && git fetch`), and branch state the command can
   change (`git checkout -b x && …` before an `onbranch:` include). Following a config is only
@@ -44,11 +43,23 @@ still fails closed, and the hook check then keeps its old text test.
 - Where a path resolves is not where it can be changed from. A path through a link in the run
   resolves outside, yet the link is in the run and the command can replace it. The writable
   check judges the path as written too, not only `infer_path_scope`'s resolved answer.
-- `canonicalize` is not git's realpath. On a case-insensitive disk it also takes each name's
-  case from the disk, which made a case-sensitive `gitdir:` pattern match the wrong case.
-  Resolving links only, keeping names as written, matches git.
+- Read git's source, not a description of it. Following "git matches before and after links"
+  led to resolving links in the `gitdir:` pattern too, which git never does: `include_by_gitdir`
+  resolves the git dir, then retries it as given. `config.c` also showed that a missing
+  include is skipped at any depth (the depth check runs only after `access_or_die` finds the
+  file), that `./` patterns compare the including folder literally, and that `gitdir/i:` folds
+  ASCII only.
+- A writable-include check has to compare locations, not spellings. A link in the home that
+  points into the run, `lnk/..` (the kernel resolves `..` after the link), and a case swap on a
+  case-insensitive disk all reach the run under a spelling that doesn't start with it.
+- The config git reads depends on the repo the command runs in, not the run's: `cd vendor/lib
+  && git fetch` and linked worktrees that share one `config` need their own answers, so the
+  caches are keyed by git dir.
 
 ## Open
+- #933: the hook check says "no hook" when the command's folder is unknown or has no repo.
+- #935: `HOME=` on a git command moves its global config, but the checks read the real home
+  (`XDG_CONFIG_HOME=` and `GIT_CONFIG_GLOBAL=` are covered here).
 - Includes set through `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS` still fail closed.
 - `hasconfig:remote.*.url:` fails closed; following it needs every config's remotes first.
 - #923 merges this in and raises the fail-closed score to 101.

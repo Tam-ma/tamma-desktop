@@ -277,7 +277,7 @@ fn git_config_sources_contribute_fetch_and_push_aliases_in_order() {
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v.to_owned()))
     .collect();
-    let rules = load_global_git_url_rules(&vars, &ctx);
+    let rules = load_global_git_url_rules(&vars, &test_repo(), &ctx);
     assert!(!rules.failed_closed);
     let pairs = |entries: Vec<(String, String)>| {
         entries
@@ -300,7 +300,7 @@ fn git_config_sources_contribute_fetch_and_push_aliases_in_order() {
         ]
     );
     vars.push(("GIT_CONFIG_COUNT".into(), "invalid".into()));
-    assert!(load_global_git_url_rules(&vars, &ctx).failed_closed);
+    assert!(load_global_git_url_rules(&vars, &test_repo(), &ctx).failed_closed);
 }
 
 #[test]
@@ -629,7 +629,7 @@ fn interrupted_git_metadata_cache_still_reads_refs_remotes_and_the_index() {
             dir.path().join("xdg").to_string_lossy().into_owned(),
         ),
     ];
-    let rules = super::load_global_git_url_rules(&env, &ctx);
+    let rules = super::load_global_git_url_rules(&env, &test_repo(), &ctx);
     assert!(!rules.failed_closed);
     assert_eq!(
         rules.instead_of,
@@ -1024,7 +1024,7 @@ fn project_tools_find_the_same_home_configuration_when_only_userprofile_is_set()
         assert_eq!(wget.last(), Some(&home.join("wget/options")));
         let ctx = super::MatchContext::default();
         let env = [("GIT_CONFIG_NOSYSTEM".to_owned(), "true".to_owned())];
-        let rules = super::load_global_git_url_rules(&env, &ctx);
+        let rules = super::load_global_git_url_rules(&env, &test_repo(), &ctx);
         assert!(!rules.failed_closed);
         assert_eq!(
             rules.instead_of,
@@ -1359,6 +1359,12 @@ fn git_wildmatch_follows_gits_pathname_rules() {
         "more than 32 runs of `*`"
     );
     assert_eq!(wm(&"*a".repeat(32), &"a".repeat(32), false), Some(true));
+    // A `[` set that ends in a lone `\\` can't be read: refused.
+    assert_eq!(wm("/x/[a\\", "/x/a", false), None);
+    assert_eq!(wm("/x/[a-\\", "/x/a", false), None);
+    // `gitdir/i:` folds ASCII letters only, as git's `WM_CASEFOLD` does.
+    assert_eq!(wm("/x/A", "/x/a", true), Some(true));
+    assert_eq!(wm("/x/\u{c9}", "/x/\u{e9}", true), Some(false));
     // A `*` past the walk deadline stops matching and fails closed.
     assert_eq!(
         super::git_wildmatch("/home/*/x", "/home/me/x", false, Instant::now()),
@@ -1366,41 +1372,193 @@ fn git_wildmatch_follows_gits_pathname_rules() {
     );
 }
 
-/// `gitdir:` resolves its pattern's prefix as git does: through links, keeping each other name
-/// as written, so the match stays case-sensitive on a case-insensitive disk.
+/// What `[includeIf]` conditions and include paths Tamma can't place fail closed (`None`), as
+/// do a header past the walk deadline and a git dir that isn't Unicode; the rest follow git.
+#[test]
+fn git_include_conditions_follow_git_or_fail_closed() {
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+    let later = Instant::now() + Duration::from_secs(60);
+    let home = PathBuf::from("/h");
+    let git_dir = PathBuf::from("/h/work/repo/.git");
+    let inc = super::GitConfigIncludes::new(vec![git_dir.clone()], Some(home.as_path()), later);
+    let cfg = Path::new("/h/.gitconfig");
+    let cond = |c: &str| super::git_config_include_condition(c, cfg, &inc);
+    assert_eq!(cond("hasconfig:remote.*.url:https://x/**"), None);
+    assert_eq!(cond("gitdir:~someone/work/"), None, "~user can't be placed");
+    assert_eq!(cond("gitdir:~/work/"), Some(true));
+    assert_eq!(cond("gitdir:~/other/"), Some(false));
+    assert_eq!(
+        cond("gitdir:work/repo/.git"),
+        Some(true),
+        "**/ before a relative pattern"
+    );
+    assert_eq!(cond("onbranch:release/"), Some(true));
+    assert_eq!(cond("unknownkind:x"), Some(false));
+    assert_eq!(cond("gitdir/i:~/WORK/"), Some(true));
+    assert_eq!(cond("gitdir:~/WORK/"), Some(false));
+
+    let no_home = super::GitConfigIncludes::new(vec![git_dir.clone()], None, later);
+    assert_eq!(
+        super::git_config_include_condition("gitdir:~/work/", cfg, &no_home),
+        None,
+        "~/ with no home"
+    );
+    // Each header is charged to the deadline, even one with no wildcard to match.
+    let late = super::GitConfigIncludes::new(vec![git_dir], Some(home.as_path()), Instant::now());
+    assert_eq!(
+        super::git_config_include_condition("gitdir:/h/work/repo/.git", cfg, &late),
+        None
+    );
+}
+
 #[cfg(unix)]
 #[test]
-fn git_real_path_resolves_links_and_keeps_case() {
+fn a_git_dir_that_is_not_unicode_fails_closed() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+    let dir = PathBuf::from(std::ffi::OsStr::from_bytes(b"/h/w\xff/.git"));
+    assert_eq!(super::git_config_slashed(&dir), None);
+    let inc =
+        super::GitConfigIncludes::new(vec![dir], None, Instant::now() + Duration::from_secs(60));
+    assert_eq!(
+        super::git_config_include_condition("gitdir:/h/**", Path::new("/h/.gitconfig"), &inc),
+        None
+    );
+}
+
+#[test]
+fn git_config_slashed_writes_paths_as_gitdir_sees_them() {
+    use std::path::Path;
+    let s = |p: &str| super::git_config_slashed(Path::new(p));
+    assert_eq!(
+        s(r"\\?\UNC\srv\share\r\.git").as_deref(),
+        Some("//srv/share/r/.git")
+    );
+    assert_eq!(s(r"\\?\C:\r\.git").as_deref(), Some("C:/r/.git"));
+    assert_eq!(s(r"C:\r\.git").as_deref(), Some("C:/r/.git"));
+    assert_eq!(s("/r/.git").as_deref(), Some("/r/.git"));
+}
+
+/// `gitdir:./` is relative to the including file's folder, resolved through links, and that
+/// folder is matched literally, as git's `include_by_gitdir` does.
+#[test]
+fn gitdir_dot_slash_is_relative_to_the_including_file() {
+    use std::time::{Duration, Instant};
+    let later = Instant::now() + Duration::from_secs(60);
     let root = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(root.path()).unwrap();
-    std::fs::create_dir_all(base.join("work/repo")).unwrap();
-    std::os::unix::fs::symlink(base.join("work"), base.join("link")).unwrap();
-    std::os::unix::fs::symlink("work", base.join("rel")).unwrap();
+    for dir in [
+        "cfg/repo/.git",
+        "c[ab]g",
+        "cag/repo/.git",
+        "cfg/a/b/c/d/e/f",
+    ] {
+        std::fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    for file in [
+        "cfg/x.gitconfig",
+        "c[ab]g/x.gitconfig",
+        "cfg/a/b/c/d/e/f/x.gitconfig",
+    ] {
+        std::fs::write(base.join(file), "").unwrap();
+    }
+    let at = |git_dir: &str, cfg: &str, cond: &str| {
+        let inc = super::GitConfigIncludes::new(vec![base.join(git_dir)], None, later);
+        super::git_config_include_condition(cond, &base.join(cfg), &inc)
+    };
+    assert_eq!(
+        at("cfg/repo/.git", "cfg/x.gitconfig", "gitdir:./repo/"),
+        Some(true)
+    );
+    assert_eq!(
+        at("cfg/repo/.git", "cfg/x.gitconfig", "gitdir:./other/"),
+        Some(false)
+    );
+    // `[ab]` in the including folder's name is literal, not a set matching `cag`.
+    assert_eq!(
+        at("cag/repo/.git", "c[ab]g/x.gitconfig", "gitdir:./repo/"),
+        Some(false)
+    );
+    // A git dir shorter than the including folder can't match it.
+    assert_eq!(
+        at(
+            "cfg/repo/.git",
+            "cfg/a/b/c/d/e/f/x.gitconfig",
+            "gitdir:./**"
+        ),
+        Some(false)
+    );
+    // An including file that can't be resolved fails closed.
+    assert_eq!(
+        at("cfg/repo/.git", "missing/x.gitconfig", "gitdir:./repo/"),
+        None
+    );
+}
 
+#[test]
+fn git_config_include_paths_git_cannot_place_fail_closed() {
+    use std::path::{Path, PathBuf};
+    let inc = Path::new("/h/.gitconfig");
+    let home = Path::new("/h");
+    let p = |v: &str, h: Option<&Path>| super::git_config_include_path(v, inc, h);
     assert_eq!(
-        super::git_real_path(&base.join("link/repo")),
-        Some(base.join("work/repo"))
+        p("~/x.inc", Some(home)),
+        Some(PathBuf::from("/h").join("x.inc"))
+    );
+    assert_eq!(p("~/x.inc", None), None, "~/ with no home");
+    assert_eq!(p("~someone/x.inc", Some(home)), None);
+    assert_eq!(p("%(prefix)/etc/x.inc", Some(home)), None);
+    assert_eq!(
+        p("x.inc", Some(home)),
+        Some(PathBuf::from("/h").join("x.inc"))
     );
     assert_eq!(
-        super::git_real_path(&base.join("rel/repo")),
-        Some(base.join("work/repo"))
-    );
-    assert_eq!(
-        super::git_real_path(&base.join("work/./x/../repo")),
+        super::git_config_include_path("x.inc", Path::new("/"), None),
         None,
-        "a missing folder on the way gives None"
+        "no folder to resolve from"
     );
+}
+
+/// Where an include is on disk: `..` after a link resolves from the link's target, as the
+/// kernel does. A path with nothing that resolves gives `None`, and counts as writable.
+#[test]
+fn git_config_resolved_location_follows_the_kernel() {
+    use std::path::PathBuf;
+    let root = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(root.path()).unwrap();
+    std::fs::create_dir_all(base.join("real/sub")).unwrap();
     assert_eq!(
-        super::git_real_path(&base.join("work/repo/..")),
-        Some(base.join("work"))
+        super::git_config_resolved_location(&base.join("real/sub/missing/x.inc")),
+        Some(base.join("real/sub/missing/x.inc"))
     );
-    // A case-insensitive disk finds `WORK`, but the name stays as written.
-    if std::fs::metadata(base.join("WORK")).is_ok() {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(base.join("real/sub"), base.join("lnk")).unwrap();
         assert_eq!(
-            super::git_real_path(&base.join("WORK")),
-            Some(base.join("WORK"))
+            super::git_config_resolved_location(&base.join("lnk/../x.inc")),
+            Some(base.join("real/x.inc"))
         );
     }
-    std::os::unix::fs::symlink("loop", base.join("loop")).unwrap();
-    assert_eq!(super::git_real_path(&base.join("loop")), None, "link loop");
+    let relative = PathBuf::from("no-such-folder-tamma-test/x.inc");
+    assert_eq!(super::git_config_resolved_location(&relative), None);
+
+    let ctx = super::MatchContext::for_run(base.join("real"));
+    let mut inc = super::GitConfigIncludes::new(
+        Vec::new(),
+        None,
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+    );
+    inc.targets.push(relative);
+    assert!(super::git_config_includes_writable(&inc, &ctx));
+}
+
+/// A repo for loaders whose tests don't use `includeIf "gitdir:"`.
+fn test_repo() -> super::GitRepoInfo {
+    let git_dir = std::path::PathBuf::from("/tamma-test-no-repo/.git");
+    super::GitRepoInfo {
+        common_dir: git_dir.clone(),
+        git_dir,
+    }
 }

@@ -349,7 +349,9 @@ fn include_paths_count_toward_the_entry_cap() {
 
 #[test]
 fn includes_nested_deeper_than_git_allows_fail_closed() {
-    // git follows 10 levels of includes and refuses an 11th.
+    // git reads ten levels of includes below the top file and stops at an eleventh that exists
+    // (config.c `handle_path_include`: `if (++inc->depth > MAX_INCLUDE_DEPTH) die(...)`, with
+    // `MAX_INCLUDE_DEPTH` 10, after `access_or_die` found the file).
     let chain = |f: &Fixture, levels: usize| {
         f.write(".gitconfig", "[include]\n\tpath = inc1\n");
         for i in 1..levels {
@@ -370,6 +372,16 @@ fn includes_nested_deeper_than_git_allows_fail_closed() {
     // The 11th level would rewrite to a network host: only failing closed keeps it from 3.
     g.write("inc11", TO_NETWORK);
     assert_fails_closed(&g, "11 levels");
+
+    // git checks the depth only for a file that is there: a missing 11th level is skipped.
+    let h = Fixture::new("depth-11-missing");
+    chain(&h, 10);
+    h.write("inc10", &format!("{TO_NETWORK}[include]\n\tpath = inc11\n"));
+    assert_eq!(
+        h.fetch_level(),
+        ("git.fetch".to_owned(), 3),
+        "a missing 11th level is skipped"
+    );
 }
 
 #[test]
@@ -472,8 +484,10 @@ fn an_include_through_a_link_in_the_run_fails_closed() {
 #[cfg(unix)]
 #[test]
 fn include_if_gitdir_matches_through_links_as_git_does() {
-    // git tries the git dir before and after links are resolved.
-    // 1. The pattern names the repo through a link: `~/link` -> `~/work`.
+    // git (`include_by_gitdir`) matches the git dir resolved through links, then as the command
+    // reaches it; it never resolves links in the pattern.
+    // 1. The pattern names the repo through a link (`~/link` -> `~/work`) and the run is reached
+    //    without it: git doesn't apply the include.
     let f = Fixture::new("gitdir-link-pattern");
     std::os::unix::fs::symlink(f.home.join("work"), f.home.join("link")).unwrap();
     f.write("outside.inc", &f.to_outside());
@@ -481,8 +495,11 @@ fn include_if_gitdir_matches_through_links_as_git_does() {
         ".gitconfig",
         "[includeIf \"gitdir:~/link/\"]\n\tpath = outside.inc\n",
     );
-    let (id, lv) = f.fetch_level();
-    assert_eq!(lv, 101, "pattern through a link: got {id} ({lv})");
+    assert_eq!(
+        f.fetch_level(),
+        ("git.fetch".to_owned(), 3),
+        "git doesn't resolve links in the pattern"
+    );
 
     // 2. The run is given through a link, and the pattern names that path.
     let g = Fixture::new("gitdir-link-run");
@@ -500,4 +517,183 @@ fn include_if_gitdir_matches_through_links_as_git_does() {
         .with_walk_budget(Duration::from_secs(600));
     let (id, lv) = level(&c, "git fetch origin");
     assert_eq!(lv, 101, "run through a link: got {id} ({lv})");
+}
+
+/// An include file is judged by where it is, not how it is spelled: a link outside the run that
+/// points into it, a `..` after such a link (the kernel resolves it from the link's target), and
+/// on a case-insensitive disk a spelling that differs only in case all reach a file the command
+/// can write first.
+#[test]
+fn an_include_that_reaches_into_the_run_another_way_fails_closed() {
+    type MakeInclude = Box<dyn Fn(&Fixture) -> String>;
+    let mut cases: Vec<(&str, MakeInclude)> = Vec::new();
+    #[cfg(unix)]
+    {
+        cases.push((
+            "home-link-into-run",
+            Box::new(|f: &Fixture| {
+                std::fs::create_dir_all(f.repo.join("sub")).unwrap();
+                std::fs::write(f.repo.join("sub/x.inc"), "[user]\n\tname = Someone\n").unwrap();
+                std::os::unix::fs::symlink(f.repo.join("sub"), f.home.join("lnk")).unwrap();
+                "~/lnk/x.inc".to_owned()
+            }),
+        ));
+        cases.push((
+            "home-link-dotdot",
+            Box::new(|f: &Fixture| {
+                std::fs::create_dir_all(f.repo.join("sub")).unwrap();
+                std::fs::write(f.repo.join("x.inc"), "[user]\n\tname = Someone\n").unwrap();
+                std::os::unix::fs::symlink(f.repo.join("sub"), f.home.join("lnk")).unwrap();
+                "~/lnk/../x.inc".to_owned()
+            }),
+        ));
+    }
+    cases.push((
+        "case-swap",
+        Box::new(|f: &Fixture| {
+            std::fs::write(f.repo.join("x.inc"), "[user]\n\tname = Someone\n").unwrap();
+            slashed(&f.home.join("WORK/repo/x.inc"))
+        }),
+    ));
+    for (tag, make) in cases {
+        let f = Fixture::new(tag);
+        let include = make(&f);
+        if tag == "case-swap" && std::fs::metadata(f.home.join("WORK")).is_err() {
+            // A case-sensitive disk: `WORK` is another folder, not the run.
+            continue;
+        }
+        f.write(".gitconfig", &format!("[include]\n\tpath = {include}\n"));
+        assert_fails_closed(&f, tag);
+        let (id, lv) = level(&f.ctx(), "git checkout -b feature");
+        assert!(lv >= 85, "{tag}: a possible hook, got {id} ({lv})");
+    }
+}
+
+/// The project and scratch folders are as writable as the run: an include there fails closed
+/// even when the run is elsewhere.
+#[test]
+fn an_include_in_the_project_or_scratch_folder_fails_closed() {
+    for tag in ["in-project", "in-scratch"] {
+        let f = Fixture::new(tag);
+        let proj = f.outside.join("project");
+        let scratch = f.outside.join("scratch");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        let dir = if tag == "in-project" { &proj } else { &scratch };
+        std::fs::write(dir.join("x.inc"), "[user]\n\tname = Someone\n").unwrap();
+        f.write(
+            ".gitconfig",
+            &format!("[include]\n\tpath = {}\n", slashed(&dir.join("x.inc"))),
+        );
+        let c = MatchContext::for_run(&f.repo)
+            .with_project_root(&proj)
+            .with_scratch_root(&scratch)
+            .with_home_dir(&f.home)
+            .with_log_fallbacks(false)
+            .with_walk_budget(Duration::from_secs(600));
+        let (id, lv) = level(&c, "git fetch origin");
+        assert!(lv >= 85, "{tag}: got {id} ({lv}), want it to fail closed");
+    }
+}
+
+/// `includeIf "gitdir:"` in the global config is judged against the repo the command runs in,
+/// not the run's: a nested repo it matches gets the include, in the same line as a fetch in the
+/// run (whose rules are cached per git dir, not reused).
+#[test]
+fn include_if_gitdir_is_judged_against_the_repo_the_command_runs_in() {
+    let f = Fixture::new("nested-repo");
+    let nested = f.repo.join("vendor/lib");
+    std::fs::create_dir_all(&nested).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["remote", "add", "origin", "https://example.com/repo.git"][..],
+    ] {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(&nested)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?}");
+    }
+    f.write("outside.inc", &f.to_outside());
+    f.write(
+        ".gitconfig",
+        "[includeIf \"gitdir:**/vendor/**\"]\n\tpath = outside.inc\n",
+    );
+    assert_eq!(
+        f.fetch_level(),
+        ("git.fetch".to_owned(), 3),
+        "the run's repo doesn't match"
+    );
+    for cmd in [
+        "cd vendor/lib && git fetch origin",
+        "git -C vendor/lib fetch origin",
+        "git fetch origin && cd vendor/lib && git fetch origin",
+    ] {
+        let (id, lv) = level(&f.ctx(), cmd);
+        assert_eq!(lv, 101, "`{cmd}`: got {id} ({lv})");
+    }
+}
+
+/// Linked worktrees share one `config` but not their git dir, so `includeIf "gitdir:"` in it can
+/// apply in one and not the other. A line that fetches in the main checkout and then in the
+/// worktree reads the config again for the worktree rather than reusing the first answer.
+#[test]
+fn the_repo_config_is_judged_per_worktree() {
+    let f = Fixture::new("per-worktree");
+    let git = |dir: &Path, args: &[&str]| {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?}");
+    };
+    git(&f.repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    git(
+        &f.repo,
+        &["worktree", "add", "-q", "-b", "wt", "wt-feature"],
+    );
+    f.write("outside.inc", &f.to_outside());
+    let cfg = f.repo.join(".git/config");
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str(&format!(
+        "[includeIf \"gitdir:**/worktrees/wt-feature\"]\n\tpath = {}\n",
+        slashed(&f.home.join("outside.inc"))
+    ));
+    std::fs::write(&cfg, text).unwrap();
+    assert_eq!(
+        f.fetch_level(),
+        ("git.fetch".to_owned(), 3),
+        "the main checkout doesn't match"
+    );
+    let (id, lv) = level(
+        &f.ctx(),
+        "git fetch origin && cd wt-feature && git fetch origin",
+    );
+    assert_eq!(lv, 101, "the worktree matches: got {id} ({lv})");
+}
+
+/// `XDG_CONFIG_HOME` or `GIT_CONFIG_GLOBAL` set on the command moves git's global config to a
+/// file the command chose. Pointed at a config in the run that rewrites `origin` to a folder
+/// outside the project, the fetch must not score as a plain network fetch. (`HOME=` is #935: it
+/// gets only the generic 85, because the loader reads the real home.)
+#[test]
+fn a_global_config_moved_by_the_command_is_not_trusted() {
+    let f = Fixture::new("home-override");
+    std::fs::create_dir_all(f.repo.join("git")).unwrap();
+    std::fs::write(f.repo.join(".gitconfig"), f.to_outside()).unwrap();
+    std::fs::write(f.repo.join("git/config"), f.to_outside()).unwrap();
+    let run = slashed(&f.repo);
+    for cmd in [
+        format!("XDG_CONFIG_HOME={run} git fetch origin"),
+        format!("GIT_CONFIG_GLOBAL={run}/.gitconfig git fetch origin"),
+    ] {
+        let (id, lv) = level(&f.ctx(), &cmd);
+        assert_eq!(lv, 101, "`{cmd}`: got {id} ({lv})");
+    }
 }
