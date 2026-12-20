@@ -71,7 +71,9 @@ Nine of twelve UI and draft tests failed with main's `Composer.svelte` and `ui.s
   keeps every id for good: a test pins it.
 - Every path that takes the person's open question as answered needs the same consent floor:
   the requirements run, `workflow.answer`, the "Address …" shortcut, and `workflow.resume`, which
-  releases a not-done card. The fourth was found in review, not by a test.
+  releases a not-done card. The fourth was found in review, not by a test. A floor checked in a
+  read before the transaction that acts is no floor: the run can stop with a new card between the
+  two. Check it inside that transaction, against the card it would consume.
 - A per-row correlated lookup by a JSON field reads every run for each queued message. Give it an
   expression index (partial, with the same `IS NOT NULL` or `kind` term in the query, so SQLite
   can use it), and pin it with `EXPLAIN QUERY PLAN`.

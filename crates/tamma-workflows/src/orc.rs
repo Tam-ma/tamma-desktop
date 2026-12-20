@@ -3148,11 +3148,7 @@ impl Workflows {
             },
             "workflow.resume" => self
                 .own_row("workflows", "workflow_id", &args, project)
-                .and_then(|()| {
-                    let id = args["workflow_id"].as_str().unwrap_or_default();
-                    self.read(|c| asks::resume_after_stop(c, id, written))
-                })
-                .and_then(|()| self.workflow_resume(args, &principal)),
+                .and_then(|()| self.workflow_resume_written(args, &principal, written)),
             "workflow.cancel" => self
                 .own_row("workflows", "workflow_id", &args, project)
                 .and_then(|()| self.workflow_cancel(args, &principal)),
