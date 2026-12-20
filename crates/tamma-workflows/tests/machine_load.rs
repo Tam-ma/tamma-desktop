@@ -351,7 +351,7 @@ fn each_busy_process_is_tied_to_what_started_it_as_this_project_may_see_it() {
         }),
         flows(),
     );
-    recorded(&wf, "proj", &mine, RECORDED);
+    recorded_for(&wf, "proj", &mine, Some("thread-1"), RECORDED);
     recorded(&wf, "other", &theirs, OTHERS);
     let agents = &wf.config().ports.agent_pids;
     let _agent = {
