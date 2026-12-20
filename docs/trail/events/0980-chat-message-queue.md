@@ -76,7 +76,9 @@ Nine of twelve UI and draft tests failed with main's `Composer.svelte` and `ui.s
   two. Check it inside that transaction, against the card it would consume.
 - A per-row correlated lookup by a JSON field reads every run for each queued message. Give it an
   expression index (partial, with the same `IS NOT NULL` or `kind` term in the query, so SQLite
-  can use it), and pin it with `EXPLAIN QUERY PLAN`.
+  can use it), and pin it with `EXPLAIN QUERY PLAN`. Compared with a TEXT column of the outer
+  query, the expression gets that column's affinity and SQLite scans the whole index; a unary `+`
+  on the column keeps it a seek. Assert `SEARCH … (<expr>=?)`, not just the index name.
 - A limit that appears in UI text belongs to the daemon: send it with the refusal, so the two
   never disagree.
 - A stamp of what the person saw must come from the screen they acted on. Reading it after the

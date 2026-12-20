@@ -210,8 +210,13 @@ struct Picked {
 /// The run a reply to the message of this `chat_queue` row started, while it is not over. The
 /// run itself carries the message's id (`input.queued_message`, written with the run), so a
 /// daemon that died between the start and the turn's record of it still finds it.
+///
+/// Found by its partial index: the `IS NOT NULL` term lets SQLite use it, and the unary `+`
+/// keeps the column's TEXT affinity off the comparison, without which SQLite reads the whole
+/// index instead of seeking into it.
 const OPEN_RUN: &str = "(SELECT w.workflow_id FROM workflows w
-    WHERE json_extract(w.params, '$.input.queued_message') = chat_queue.queue_id
+    INDEXED BY workflows_by_queued_message
+    WHERE json_extract(w.params, '$.input.queued_message') = +chat_queue.queue_id
       AND json_extract(w.params, '$.input.queued_message') IS NOT NULL
       AND w.status IN ('running', 'waiting', 'escalated')
     ORDER BY w.created_at DESC LIMIT 1)";
@@ -219,9 +224,10 @@ const OPEN_RUN: &str = "(SELECT w.workflow_id FROM workflows w
 /// Whether a reply to the message of this `chat_queue` row proposed work on a start card that
 /// still waits for the person (or is being approved): the card carries the message's id too.
 const OPEN_CARD: &str = "EXISTS(SELECT 1 FROM orc_messages m
+    INDEXED BY start_proposals_by_queued_message
     WHERE m.project_id = chat_queue.project_id AND m.kind = 'start.proposal'
       AND m.state IN ('recorded', 'approving')
-      AND json_extract(m.body, '$.input.queued_message') = chat_queue.queue_id)";
+      AND json_extract(m.body, '$.input.queued_message') = +chat_queue.queue_id)";
 
 /// The messages the person sees in a project's queue (`?1`). Only one Tamma did not finish
 /// reading can have started work: the others are never looked up.
@@ -1001,12 +1007,18 @@ mod tests {
             plan(&list_sql(), &[&"proj"]),
             plan(&next_sql(), &[&"proj", &false]),
         ] {
-            assert!(plan.contains("workflows_by_queued_message"), "{plan}");
+            assert!(
+                plan.contains("SEARCH w USING INDEX workflows_by_queued_message (<expr>=?)"),
+                "{plan}"
+            );
             assert!(!plan.contains("SCAN w"), "{plan}");
             assert!(!plan.contains("SCAN m"), "{plan}");
         }
         let next = plan(&next_sql(), &[&"proj", &false]);
-        assert!(next.contains("start_proposals_by_queued_message"), "{next}");
+        assert!(
+            next.contains("SEARCH m USING INDEX start_proposals_by_queued_message (<expr>=?)"),
+            "{next}"
+        );
     }
 
     #[test]
