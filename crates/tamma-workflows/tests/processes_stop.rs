@@ -14,8 +14,8 @@ use common::Harness;
 use serde_json::{json, Value};
 use tamma_core::long_lived::{recording, started, RecordSink, Recorded, Spawned};
 use tamma_workflows::processes::{
-    ProcessControl, ProcessKind, ProcessOwner, Seen, Signal, Target, CLOSED_EVENT, RECORDED_EVENT,
-    REPORT_EVENT, STOPPED_EVENT, STOPPING_EVENT, STOP_FLOW,
+    ProcessControl, ProcessKind, ProcessOwner, Seen, Signal, Target, CLOSED_EVENT,
+    NOT_RECORDED_EVENT, RECORDED_EVENT, REPORT_EVENT, STOPPED_EVENT, STOPPING_EVENT, STOP_FLOW,
 };
 use tamma_workflows::shared_flows::load;
 use tamma_workflows::Workflows;
@@ -30,6 +30,8 @@ struct Os {
     sent: Mutex<Vec<(Target, Signal)>>,
     /// Runs when a `TERM` is sent, with the process id.
     on_term: Mutex<Option<Hook>>,
+    /// The OS gives no boot id.
+    no_boot: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Os {
@@ -79,7 +81,7 @@ impl ProcessControl for Os {
         self.seen(pid).gone_for(start)
     }
     fn boot_id(&self) -> Option<String> {
-        Some("boot-1".into())
+        (!self.no_boot.load(std::sync::atomic::Ordering::SeqCst)).then(|| "boot-1".into())
     }
 }
 
@@ -249,7 +251,6 @@ fn a_record_and_its_close_are_events() {
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0]["kind"], "browser");
     assert_eq!(recorded[0]["workflowId"], "run-1");
-    assert_eq!(recorded[0]["bootKnown"], true);
     let id = last_record_id(&h);
     assert!(h.events_of(CLOSED_EVENT).is_empty());
     // The guard ended the program and dropped its record.
@@ -316,6 +317,23 @@ fn nothing_is_recorded_without_a_start_time_or_a_run_or_for_the_daemon() {
     });
     assert!(!unknown.is_recorded());
     assert!(h.events_of(RECORDED_EVENT).is_empty());
+}
+
+#[test]
+fn without_a_boot_id_nothing_is_recorded_and_that_is_said() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let os = Os::with(&[(4242, Seen::Alive(111))]);
+    os.no_boot.store(true, std::sync::atomic::Ordering::SeqCst);
+    wf.set_process_control(os);
+    assert!(!record(&wf, "proj", "run-1", ProcessKind::Preview, 4242).is_recorded());
+    assert!(h.events_of(RECORDED_EVENT).is_empty());
+    let skipped = h.events_of(NOT_RECORDED_EVENT);
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["reason"], "boot_unknown");
+    assert_eq!(skipped[0]["workflowId"], "run-1");
+    assert_eq!(skipped[0]["kind"], "preview");
+    assert!(!skipped[0].to_string().contains("4242"), "{}", skipped[0]);
 }
 
 #[test]
@@ -461,6 +479,22 @@ fn a_run_that_ends_while_the_flow_stops_is_picked_up_by_the_same_run() {
     let report = &h.events_of(REPORT_EVENT)[0];
     assert_eq!(report["passes"], 2, "{report}");
     assert_eq!(report["counts"]["stopped"], 2, "{report}");
+}
+
+#[test]
+fn a_drive_that_fails_still_stops_what_its_ended_run_left() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let os = Os::with(&[(4242, Seen::Alive(111))]);
+    wf.set_process_control(os.clone());
+    let id = left_behind(&h, &wf, "proj", 4242);
+    // `run-gone` has no run row: the drive fails reading it.
+    assert!(wf.drive("run-gone").is_err());
+    let stopped = h.events_of(STOPPED_EVENT);
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert_eq!(stopped[0]["trigger"], "run-ended");
+    assert_eq!(row_end(&h, id).as_deref(), Some("stopped"));
+    assert_eq!(os.sent()[0].1, Signal::Term);
 }
 
 #[test]

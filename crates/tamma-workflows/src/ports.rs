@@ -2592,6 +2592,10 @@ impl ProcessRunner {
             }
         }
         cmd.env(tamma_core::AGENT_SESSION_ENV, "1");
+        // In a process group of its own, as a confined check is: a stop of the run's leftovers
+        // ends the test runner with everything it started.
+        #[cfg(unix)]
+        cmd.process_group(0);
         // Recorded for the run right after it starts; the record closes once it is collected.
         let (mut child, _recorded) =
             match cmd.spawn_retrying_long_lived(tamma_core::long_lived::LongLived::TestRunner) {

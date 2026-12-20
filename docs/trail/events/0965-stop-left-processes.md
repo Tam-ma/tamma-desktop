@@ -37,6 +37,17 @@ The issue named the action `process.stop.own`. That id already exists at level 2
 harness's KillShell. Re-levelling it would have made the agent's own stop tool never ask too, so
 the flow uses a new `process.stop.recorded`.
 
+Second review: a process is killed only when at least the grace floor is left of the step's
+waits to see the kill land, and the kill's wait is charged only when a kill was sent. A kill
+writes its own intent event first, as the first ask does. A signal that finds the process
+already ended (`ESRCH`) reports it gone. A process with no readable boot id is not recorded,
+and `PROJECT.PROCESS.NOT_RECORDED` says so. A drive that fails still stops what its ended run
+left. The cloud brain's checks are recorded for their run, and a run's own test runner leads
+its own process group. On Linux a group is signalled only while its leader's pidfd shows it
+has not ended. The spawn ratchet checks each spawn on its own, ignores comments and now scans
+the daemon. The engine API stays at 2: this PR and #967 both raise it, and they ship in the
+same release.
+
 ## What we learned
 Look for the name in the matrix before adding an action an issue names. One id can already mean
 a different actor, and changing its level changes that actor's behaviour as well.

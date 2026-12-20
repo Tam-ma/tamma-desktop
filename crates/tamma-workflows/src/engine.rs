@@ -3637,18 +3637,14 @@ impl Workflows {
     /// Every long-lived program the run starts meanwhile is recorded for it
     /// ([`tamma_core::long_lived`]).
     pub fn drive(&self, workflow_id: &str) -> Result<String> {
-        let status = tamma_core::long_lived::recording(self.run_recorder(workflow_id), || {
+        // Looked at however the drive ends, an error included.
+        let _left_processes = AfterDrive {
+            wf: self,
+            workflow_id,
+        };
+        tamma_core::long_lived::recording(self.run_recorder(workflow_id), || {
             self.drive_until_settled(workflow_id)
-        })?;
-        match self.run_is_live(workflow_id) {
-            Ok(true) => {}
-            Ok(false) => self.stop_left_processes(workflow_id),
-            Err(e) => tracing::warn!(
-                code = e.stable_code().unwrap_or("internal"),
-                "whether the run ended was not read"
-            ),
-        }
-        Ok(status)
+        })
     }
 
     fn drive_until_settled(&self, workflow_id: &str) -> Result<String> {
@@ -11017,6 +11013,30 @@ impl Workflows {
             wf_event(tx, "WORKFLOW.EFFECT.COMPLETED", wf, "running", json!({"stage_id": stage_id, "action_key": action_key, "effect_key": effect_key, "reconciled": row.is_some(), "local_merge_base": if result["mode"] == "local" && result["merged"] == true {result["base"].as_str()} else {None}, "root_fast_forward": result.get("root_fast_forward")}))
         })?;
         self.finish_effect(&wf.workflow_id, result)
+    }
+}
+
+/// When a drive ends, by any path: a run that ended leaving processes it recorded open starts
+/// `project.processes.stop`.
+struct AfterDrive<'a> {
+    wf: &'a Workflows,
+    workflow_id: &'a str,
+}
+
+impl Drop for AfterDrive<'_> {
+    fn drop(&mut self) {
+        // A drive unwinding from a panic is left to the panic: a second one here would abort.
+        if std::thread::panicking() {
+            return;
+        }
+        match self.wf.run_is_live(self.workflow_id) {
+            Ok(true) => {}
+            Ok(false) => self.wf.stop_left_processes(self.workflow_id),
+            Err(e) => tracing::warn!(
+                code = e.stable_code().unwrap_or("internal"),
+                "whether the run ended was not read"
+            ),
+        }
     }
 }
 
