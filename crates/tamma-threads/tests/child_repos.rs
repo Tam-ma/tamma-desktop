@@ -269,7 +269,7 @@ fn a_child_in_another_repository_is_governed_by_that_repository() {
     ok(
         &t,
         "config.set_local",
-        json!({"repo_path": api, "path": "governance.denied_actions", "value": ["agent-action:delegate.developer"]}),
+        json!({"repo_path": api, "path": "governance.denied_actions", "value": ["agent-action:delegate.implementer"]}),
     );
     assert_eq!(
         err_code(&t, "thread.delegate", delegate(&parent, &api)),
@@ -277,6 +277,25 @@ fn a_child_in_another_repository_is_governed_by_that_repository() {
     );
     // The project folder's own rules are unchanged.
     ok(&t, "thread.delegate", delegate(&parent, &fx.repo));
+}
+
+#[test]
+fn another_repository_cannot_loosen_the_projects_rules() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    // The project's runtime rules deny the child; `api` says nothing.
+    ok(
+        &t,
+        "config.set_local",
+        json!({"scope": "runtime", "repo_path": fx.repo, "path": "governance.denied_actions", "value": ["agent-action:delegate.implementer"]}),
+    );
+    for repo in [&fx.repo, &api] {
+        assert_eq!(
+            err_code(&t, "thread.delegate", delegate(&parent, repo)),
+            "GOVERNANCE.DENIED"
+        );
+    }
 }
 
 #[test]

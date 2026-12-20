@@ -154,9 +154,6 @@ struct ChildSpec {
     /// Another repository of the project this child works in (its `repo_id`), when the
     /// worktree flow allowed it; `None` is its parent's.
     checkout_repo_id: Option<String>,
-    /// That repository's folder: the child's own repository (its config, setup and
-    /// governance resolve from it). `None` is its parent's.
-    repo_path: Option<String>,
     brief: String,
 }
 
@@ -206,10 +203,10 @@ fn insert_child(
             options_of(spec).to_string(),
             spec.workspace_mode,
             ws_state,
-            // The child's repository: config, setup and governance resolve from it. It is its
-            // parent's, or another repository of the project the worktree flow let it work
-            // in; a `shared` child works in its parent's own checkout.
-            spec.repo_path.as_ref().or(parent.repo_path.as_ref()),
+            // The project folder stays the child's repository (config and governance resolve
+            // from it, so a repository inside the project can only tighten them, at
+            // admission); a `shared` child works in its parent's own checkout.
+            parent.repo_path,
             spec.base_ref,
             i64::from(spec.autonomy),
             i64::from(parent.depth + 1),
@@ -464,9 +461,21 @@ impl Threads {
         let other_folder = other_repo
             .as_ref()
             .map(|(_, f)| f.to_string_lossy().into_owned());
-        // Config and governance come from the repository the child works in.
-        let resolved = self.resolve_for(other_folder.as_deref().or(parent.repo_path.as_deref()))?;
+        let resolved = self.resolve_for(parent.repo_path.as_deref())?;
         let (role, autonomy) = self.admit_child(&resolved, &parent, &p.role, p.autonomy)?;
+        // A child in another repository must also be admitted by that repository's own rules:
+        // they can only tighten the project's (the lower autonomy, the stricter decision).
+        let target = match &other_folder {
+            Some(folder) => Some(self.resolve_for(Some(folder))?),
+            None => None,
+        };
+        let autonomy = match &target {
+            Some(there) => self
+                .admit_child(there, &parent, &p.role, Some(autonomy))?
+                .1
+                .min(autonomy),
+            None => autonomy,
+        };
         parent_checkout_ready(&parent)?;
         // Thread turns carry no tool restriction, so a role marked read-only can still write:
         // with no explicit choice every child gets its own checkout (only `scratch`, no folder
@@ -525,6 +534,12 @@ impl Threads {
         }
         let mut admission =
             self.admit_governance(&resolved, &keys, p.confirmed.unwrap_or(false))?;
+        if let Some(there) = &target {
+            let stricter = self.admit_governance(there, &keys, p.confirmed.unwrap_or(false))?;
+            if stricter["decision"] == "human" {
+                admission = stricter;
+            }
+        }
         // A child whose kind of work nobody ranked never starts: the caller hears it now, after
         // governance has had its say.
         let routing_role = routing_role_of(&resolved, &role);
@@ -570,7 +585,6 @@ impl Threads {
                 None => self.flow_base_ref(isolation == "worktree")?,
             },
             checkout_repo_id: other_repo.map(|(id, _)| id),
-            repo_path: other_folder,
             brief: crate::tree::with_supplied_context(task, p.context),
         };
         let child = self.tx(|tx| {
@@ -793,9 +807,12 @@ impl Threads {
             (Err(e), _) => Err(tamma_git::GitError::Conflict(e.to_string())),
             (_, Err(e)) => Err(e),
             (Ok(plan), Ok((source, recorded_under))) => {
-                // The setup command comes from the child's own repository's config, whatever
-                // the base checkout.
-                let setup_root = row.repo_path.clone().unwrap_or_else(|| source.clone());
+                // The setup command comes from the repository checked out: another repository
+                // of the project, or the project folder's config whatever the base checkout.
+                let setup_root = match recorded_under {
+                    Some(_) => source.clone(),
+                    None => row.repo_path.clone().unwrap_or_else(|| source.clone()),
+                };
                 let checkout = tamma_workflows::worktree_flow::Checkout {
                     trigger: tamma_workflows::worktree_flow::THREAD_CHECKOUT,
                     owner: &row.thread_id,
@@ -1075,7 +1092,6 @@ impl Threads {
                     fork_point: None,
                     base_ref: base_ref.clone(),
                     checkout_repo_id: None,
-                    repo_path: None,
                     brief: brief.clone(),
                 };
                 let child = insert_child(tx, &mut parent, &spec, &admission)?;
