@@ -145,7 +145,7 @@ Every configuration surface from Tamma (`Tam-ma/tamma`) is preserved and unified
 3. **Repository / Project Config (`<repo>/.tamma/`)** — Checked-in team/project overrides: repo conventions, custom workflows, project-specific prompt templates, project agent specializations, project autonomy dial defaults, and Linear/GitHub/Jira project bindings.
 4. **Local Uncommitted Project Overrides (`<repo>/.tamma/local.toml`) & Per-Thread Runtime Overrides** — Machine-local overrides (gitignored), e.g., local provider account binding or temporary Autonomy Dial adjustment (`70–100`).
 
-**Exception: `agents.messaging`.** The switches in Settings → Agents apply to every project on the computer and outrank layers 1–4, but a `false` in any of the project's repositories (`.tamma/local.toml`, the project folder's included) wins over them, and what the person set for one project (a runtime override for its folder) wins over both. See [Which setting wins](../guides/AGENT-THREAD-MESSAGING.md#which-setting-wins).
+**Exception: `agents.messaging`.** The switches in Settings → Agents apply to every project on the computer and outrank layers 1–4, but a `false` in any of the project's repositories (`.tamma/local.toml`, the project folder's included) wins over them, and what the person set for one project (a runtime override for its folder) wins over both. A `true` in `.tamma/local.toml` does not count as the person's choice, because an agent can write that file. A `.tamma/local.toml` that can't be read counts as `false`, and the refusal names the file. See [Which setting wins](../guides/AGENT-THREAD-MESSAGING.md#which-setting-wins).
 
 ### 3.2 Unified Local Config Directory Layout (`~/.tamma/` and `<repo>/.tamma/`)
 

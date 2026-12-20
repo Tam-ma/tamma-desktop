@@ -309,9 +309,9 @@ Cross-project delivery needs both the cross-project setting and the governance d
 For these two settings, the first of these that applies decides:
 
 1. **What you chose for this one project on this computer.** It is a deliberate choice about that project, so it wins even when a repository or the switch in Settings says otherwise. Set it with `config.set_local`, giving the project's folder as `repo_path` and `"scope": "runtime"`. Tamma keeps it outside the repository. Settings has no control for it.
-2. **A `false` in any of the project's repositories,** the project folder included. It is read from that repository's `.tamma/local.toml`. It counts even when the agent works in another repository of the project. A repository that says nothing doesn't block. A `.tamma/local.toml` that can't be read, or a repository the agent works in that is gone, counts as `false`.
+2. **A `false` in any of the project's repositories,** the project folder included. It is read from that repository's `.tamma/local.toml`. It counts even when the agent works in another repository of the project. A repository that says nothing doesn't block. A `.tamma/local.toml` that can't be read counts as `false` too, because it may hold one; the refusal names the file so you can fix it. So does a repository the agent works in that is gone.
 3. **The switch in Settings → Agents,** which applies to every project on this computer.
-4. **The project folder's `true`,** then the default.
+4. **The project folder's `true`,** then the default. A `true` in `.tamma/local.toml` is never your choice in the sense of step 1: an agent can write that file.
 
 Step 2 is an exception to the usual [settings order](../architecture/ORCHESTRATOR-THREADS-AND-CONFIG-SYSTEM.md#31-four-layer-configuration-precedence-lowest--highest). A blocked send or wait says what blocked it, such as `cross-project messaging is disabled: the repository services/api turns it off`.
 
