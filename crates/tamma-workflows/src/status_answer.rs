@@ -78,15 +78,22 @@ pub const DEFINITION_ALIAS: &str = "adl.status-answer";
 /// questions still run [`definition`]; the host provides this one's definition.
 pub const SHARED_FLOW_ID: &str = "status.report";
 
-/// Every id a status question runs under, as an SQL list (`'status-answer', …`): the gather
-/// leaves out the status runs of each of them. The ids are constants
-/// without quotes, so they are safe as literals.
-fn own_ids_sql() -> String {
-    OWN_IDS
+/// Whether a row of `workflows` (as `table`) is a status run, as SQL: one of the ids a status
+/// question runs under, or a run whose graph has a status step (a `status.*` action, or a
+/// status step of the built-in definition), whatever its flow is called. The gather leaves
+/// status runs out: their own rows and events would answer the question with itself. The ids
+/// are constants without quotes, so they are safe as literals.
+fn status_run_sql(table: &str) -> String {
+    let ids = OWN_IDS
         .iter()
         .map(|id| format!("'{id}'"))
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(", ");
+    format!(
+        "({table}.definition_id IN ({ids}) OR EXISTS (SELECT 1 FROM json_each({table}.graph) s
+           WHERE json_extract(s.value, '$.action') LIKE 'status.%'
+              OR json_extract(s.value, '$.op') LIKE 'status!_%' ESCAPE '!'))"
+    )
 }
 const OWN_IDS: [&str; 3] = [DEFINITION_ID, DEFINITION_ALIAS, SHARED_FLOW_ID];
 pub const STALE_FLAGGED_EVENT: &str = "STATUS.STALE.FLAGGED";
@@ -2062,10 +2069,10 @@ fn replaced_runs(
     const MAX_NOTES: usize = 5;
     let mut stmt = c.prepare(&format!(
         "SELECT workflow_id, definition_id, issue_id, status FROM workflows
-         WHERE project_id = ?1 AND workflow_id != ?2 AND definition_id NOT IN ({})
+         WHERE project_id = ?1 AND workflow_id != ?2 AND NOT {}
            AND issue_id != ''
          ORDER BY updated_at DESC, workflow_id DESC",
-        own_ids_sql()
+        status_run_sql("workflows")
     ))?;
     let rows = stmt
         .query_map(params![ctx.project_id, ctx.run_id], |r| {
@@ -2112,7 +2119,7 @@ fn replaced_runs(
 }
 
 /// Workflow runs: the newest run per issue and flow only (a retried issue's old failed run is
-/// history, and said so in a note), never a status-answer run.
+/// history, and said so in a note), never a status run.
 fn gather_runs(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRead> {
     let pending_cards: BTreeSet<String> = {
         let mut q = c.prepare(
@@ -2126,9 +2133,9 @@ fn gather_runs(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRe
     let mut stmt = c.prepare(&format!(
         "SELECT workflow_id, definition_id, issue_id, status, stage_index, escalation, updated_at
          FROM workflows WHERE project_id = ?1 AND workflow_id != ?2
-           AND definition_id NOT IN ({})
+           AND NOT {}
          ORDER BY updated_at DESC, workflow_id DESC LIMIT ?3",
-        own_ids_sql()
+        status_run_sql("workflows")
     ))?;
     let rows = stmt
         .query_map(
@@ -2209,7 +2216,7 @@ fn gather_runs(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRe
     })
 }
 
-/// The event store: this project's events, minus chat traffic and status-answer runs (their
+/// The event store: this project's events, minus chat traffic and status runs (their
 /// own events would otherwise fill the window). A run's events share its `run:` key, so the run
 /// row and its newest event reconcile into one claim.
 fn gather_events(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRead> {
@@ -2221,10 +2228,9 @@ fn gather_events(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<Source
            AND o.event_type NOT LIKE 'STATUS.%'
            AND COALESCE(json_extract(o.payload, '$.workflowId'),
                         json_extract(o.payload, '$.workflow_id'), '') NOT IN
-               (SELECT workflow_id FROM workflows WHERE project_id = ?1
-                 AND definition_id IN ({}))
+               (SELECT workflow_id FROM workflows WHERE project_id = ?1 AND {})
          ORDER BY o.id DESC LIMIT ?2",
-        own_ids_sql()
+        status_run_sql("workflows")
     ))?;
     let rows = stmt
         .query_map(params![ctx.project_id, ctx.rows.event_rows as i64], |r| {
