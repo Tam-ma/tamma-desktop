@@ -1685,7 +1685,9 @@ impl Workflows {
                         continue;
                     }
                     state = crate::service::lock(&gate.state);
-                    state.last = Some((key.clone(), self.clock_ms(), r.clone()));
+                    // A reading is as old as when it was taken: stamped after the read, a clock
+                    // move during it would keep it fresh, and the next look would never come.
+                    state.last = Some((key.clone(), now, r.clone()));
                     r
                 }
             };
