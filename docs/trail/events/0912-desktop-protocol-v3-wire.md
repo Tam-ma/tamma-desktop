@@ -1,0 +1,44 @@
+---
+schema: 1
+kind: pr
+pr: 912
+title: Protocol v3 wire types, strict facts and v3 starts in the brain client (D14-1)
+date: 2026-12-20
+session: ad56e7ed-3fab-40ca-b95e-6e20087421d1
+agent: claude-code
+---
+
+## What happened
+The Desktop side of D14-1. `tamma-brain-client` gained the protocol v3 DTOs
+(`protocol_v3.rs`), strict validation that refuses out-of-range values instead of clamping
+them (`autonomy_dial` 0..=100, bounded lists, closed fact structs), and a v3 start behind
+the off-by-default `full_v3` rollout gate (full Brain only; Lite stays on v2). The driver
+records the workflow Brain resolved and starts from any first decision, so a preflight
+`await_human` pauses the run at once. `tammad` blocks the v3 typed calls (`project_probe`,
+`hygiene_action`, `done_facts`, `tracker_action`) as `unsupported` until D14-6. 31 shared
+fixtures (19 valid, 12 invalid) are copied byte-for-byte into Elsa.
+
+The PR was adopted after its first session stopped and main moved on (#914 canonical roles,
+#909, #910, #911). The merge conflicts were only in `StepReceipt` literals. Every literal
+keeps both main's local-only `executed_role` and #912's flattened `v3` facts.
+
+## What we learned
+- Coverage plus mutation found three gaps that the first round of tests missed: the v3 start
+  header, `decision` taking precedence over a `directive` sent with it, and receipt
+  validation in `next_step`. Every one of these mutants survived until a test named it.
+- A mutation run whose test filter matches no test reports SURVIVED with zero failures.
+  Check the filter against the real test name before believing a survivor.
+- `first_decision().ok_or_else(..)` after `check_start_response` was an error branch no
+  input could reach. Returning the `Decision` from the check removes the `Option`; the tammad
+  devrun and requirements starts now use the same check, so they also refuse `auto`.
+- `bound_hygiene` builds a status-only receipt, so it drops the local `executed_role`. That
+  is harmless, because the bounded copy is only serialized and `executed_role` is never
+  serialized.
+
+## Keep doing
+Run coverage on the added lines and a mutation pass on the key behaviours before calling
+an adopted PR done.
+
+## Open
+TammaBrain still has no copy of the shared fixtures and no parity test. The v3 typed calls
+run in D14-6.
