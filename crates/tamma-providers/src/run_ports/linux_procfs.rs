@@ -125,37 +125,56 @@ pub(super) fn is_zombie(pid: u32) -> Option<bool> {
     parse_proc_stat_zombie(&text)
 }
 
-/// The process group (field 5) of a `/proc/<pid>/stat` line, and whether the process is a
-/// zombie. `None` when the line does not parse.
-pub fn parse_proc_stat_group(text: &str) -> Option<(u32, bool)> {
+/// The process id (field 1), process group (field 5) and whether the process is a zombie, from
+/// a `/proc/<pid>/stat` line. `None` when the line does not parse.
+pub fn parse_proc_stat_member(text: &str) -> Option<(u32, u32, bool)> {
+    let pid = text.split_whitespace().next()?.parse::<u32>().ok()?;
     let rparen = text.rfind(')')?;
     let mut fields = text.get(rparen + 1..)?.split_whitespace();
     let state = fields.next()?;
     let group = fields.nth(1)?.parse::<u32>().ok()?;
-    Some((group, state == "Z"))
+    Some((pid, group, state == "Z"))
 }
 
-/// Whether process group `group` has a member that is not a zombie, from every
-/// `/proc/<pid>/stat`. A process that ends while the list is read is not counted. `None` when
-/// `/proc` cannot be listed.
-#[cfg(target_os = "linux")]
-pub(super) fn group_has_live_member(group: u32) -> Option<bool> {
-    for entry in std::fs::read_dir("/proc").ok().flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name
-            .to_str()
-            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
-        else {
-            continue;
+/// The processes of group `group` that are not zombies (a zombie runs no code), from the
+/// `/proc/<pid>/stat` text of every process. `None` when the listing or a read failed, or a
+/// line does not parse: the OS did not say. A process that ended before its line was read
+/// (`NotFound`) is not a member. The listing is not one snapshot: a process can start or end
+/// while it is read.
+pub fn live_group_members<I>(stats: I, group: u32) -> Option<Vec<u32>>
+where
+    I: IntoIterator<Item = std::io::Result<String>>,
+{
+    let mut members = Vec::new();
+    for stat in stats {
+        let text = match stat {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
         };
-        let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        if parse_proc_stat_group(&text) == Some((group, false)) {
-            return Some(true);
+        let (pid, in_group, zombie) = parse_proc_stat_member(&text)?;
+        if in_group == group && !zombie {
+            members.push(pid);
         }
     }
-    Some(false)
+    Some(members)
+}
+
+/// [`live_group_members`] over `/proc`.
+#[cfg(target_os = "linux")]
+pub(super) fn group_members(group: u32) -> Option<Vec<u32>> {
+    let dir = std::fs::read_dir("/proc").ok()?;
+    let stats = dir.filter_map(|entry| match entry {
+        Err(e) => Some(Err(e)),
+        Ok(entry) => {
+            let name = entry.file_name();
+            let pid = name.to_str()?;
+            pid.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| std::fs::read_to_string(format!("/proc/{pid}/stat")))
+        }
+    });
+    live_group_members(stats, group)
 }
 
 /// This boot's id (`/proc/sys/kernel/random/boot_id`); `None` when it cannot be read.

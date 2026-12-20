@@ -78,6 +78,9 @@ impl tamma_workflows::processes::ProcessControl for Processes {
     fn wait_group_gone(&self, group: u32, _within: std::time::Duration) -> bool {
         self.group_alive(group) == Some(false)
     }
+    fn group_started_since(&self, _group: u32, _start: u64) -> Option<bool> {
+        Some(true)
+    }
 }
 
 /// A machine whose load cannot be read: a heavy step goes on, and says the value was unknown.

@@ -265,6 +265,9 @@ pub trait ProcessControl: Send + Sync + std::fmt::Debug {
     fn signal_group(&self, group: u32, signal: Signal) -> std::io::Result<()>;
     /// Waits up to `within` until process group `group` has no process that runs; whether so.
     fn wait_group_gone(&self, group: u32, within: Duration) -> bool;
+    /// Whether every process of group `group` that runs started at or after `start` (the
+    /// probe's own units); `None` when the OS cannot say for one of them.
+    fn group_started_since(&self, group: u32, start: u64) -> Option<bool>;
 }
 
 /// The OS's own processes.
@@ -355,7 +358,26 @@ impl ProcessControl for OsProcesses {
     }
 
     fn group_alive(&self, group: u32) -> Option<bool> {
-        tamma_providers::run_ports::process_group_has_live_member(group)
+        let mut unknown = false;
+        for pid in tamma_providers::run_ports::process_group_members(group)? {
+            match self.seen(pid) {
+                Seen::Alive(_) => return Some(true),
+                Seen::Unknown => unknown = true,
+                Seen::Gone => {}
+            }
+        }
+        (!unknown).then_some(false)
+    }
+
+    fn group_started_since(&self, group: u32, start: u64) -> Option<bool> {
+        for pid in tamma_providers::run_ports::process_group_members(group)? {
+            match self.seen(pid) {
+                Seen::Alive(began) if began < start => return Some(false),
+                Seen::Alive(_) | Seen::Gone => {}
+                Seen::Unknown => return None,
+            }
+        }
+        Some(true)
     }
 
     fn signal_group(&self, group: u32, signal: Signal) -> std::io::Result<()> {
@@ -714,7 +736,8 @@ fn row_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<RecordedRow>> {
 /// What `processes.list` picked.
 struct Picked {
     ids: Vec<i64>,
-    kept_live: u32,
+    /// The records left alone because their run holds them.
+    kept: BTreeSet<i64>,
     limited: bool,
 }
 
@@ -748,10 +771,13 @@ fn check(control: &dyn ProcessControl, row: &RecordedRow, boot: Option<&str>) ->
         // no other group while it has a member, so the group is stopped by its id.
         Seen::Gone if row.group => match control.group_alive(row.pid) {
             Some(false) => Check::Done(Stopped::AlreadyGone),
-            Some(true) => Check::Signal(Target {
-                pid: row.pid,
-                group: true,
-            }),
+            Some(true) => match group_by_id(control, row) {
+                Ok(()) => Check::Signal(Target {
+                    pid: row.pid,
+                    group: true,
+                }),
+                Err(how) => Check::Done(how),
+            },
             None => Check::Done(Stopped::StillRunning),
         },
         Seen::Gone => Check::Done(Stopped::AlreadyGone),
@@ -807,19 +833,98 @@ fn exited_meanwhile(
     }
 }
 
-/// Sends `signal` to a cleared target. A group whose leader has ended (gone, or a zombie) is
-/// signalled by its id while it has a process that runs; anything else through
-/// [`ProcessControl::signal`], which checks the leader's start time first.
+/// The floor on the group-by-id path, taken once a group's leader has ended: never the daemon's
+/// own group or process, and only a group whose every running process started at or after the
+/// record's leader (no process of a later group with that id did). Otherwise nothing is sent:
+/// `refused` for the daemon's, `unverifiable` for a process older than the leader or one whose
+/// start cannot be read.
+fn group_by_id(
+    control: &dyn ProcessControl,
+    row: &RecordedRow,
+) -> std::result::Result<(), Stopped> {
+    if never_signalled(row.pid) || own_group() == Some(row.pid) {
+        return Err(Stopped::Refused);
+    }
+    match control.group_started_since(row.pid, row.start_time) {
+        Some(true) => Ok(()),
+        Some(false) | None => Err(Stopped::Unverifiable),
+    }
+}
+
+/// The daemon's own process group.
+fn own_group() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        u32::try_from(nix::unistd::getpgrp().as_raw()).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// How a signal reaches a cleared target now, looked at right before it is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// The recorded process, still the same one ([`ProcessControl::signal`]).
+    Leader,
+    /// Its group by id: the leader has ended, a process of the group runs, and the group passed
+    /// [`group_by_id`].
+    GroupById,
+    /// Nothing is sent.
+    Done(Stopped),
+}
+
+/// Where a signal to `row` goes now. `ended` is what a target found gone is called.
+fn route(control: &dyn ProcessControl, row: &RecordedRow, target: Target, ended: Stopped) -> Route {
+    match control.seen(row.pid) {
+        Seen::Alive(start) if start == row.start_time => Route::Leader,
+        Seen::Gone if target.group => match control.group_alive(row.pid) {
+            Some(true) => match group_by_id(control, row) {
+                Ok(()) => Route::GroupById,
+                Err(how) => Route::Done(how),
+            },
+            Some(false) => Route::Done(ended),
+            None => Route::Done(Stopped::StillRunning),
+        },
+        Seen::Unknown => Route::Done(Stopped::Unverifiable),
+        // Gone, or its id now names another process: a group that had a member would have
+        // kept the id, so nothing of it runs.
+        Seen::Alive(_) | Seen::Gone => Route::Done(ended),
+    }
+}
+
+/// Sends `signal` the way `route` says.
 fn send(
     control: &dyn ProcessControl,
     row: &RecordedRow,
     target: Target,
+    route: Route,
     signal: Signal,
-) -> std::io::Result<()> {
-    if target.group && control.seen(row.pid) == Seen::Gone {
-        return control.signal_group(row.pid, signal);
+) -> Option<std::io::Result<()>> {
+    match route {
+        Route::Leader => Some(control.signal(target, row.start_time, signal)),
+        Route::GroupById => Some(control.signal_group(row.pid, signal)),
+        Route::Done(_) => None,
     }
-    control.signal(target, row.start_time, signal)
+}
+
+/// What a signal that failed means. `ended` is what a target found gone is called.
+fn after_failed_signal(
+    control: &dyn ProcessControl,
+    row: &RecordedRow,
+    target: Target,
+    e: &std::io::Error,
+    ended: Stopped,
+) -> Stopped {
+    match exited_meanwhile(control, row, e) {
+        Some(Seen::Unknown) => Stopped::Unverifiable,
+        Some(_) if target.group && control.group_alive(row.pid) != Some(false) => {
+            Stopped::StillRunning
+        }
+        Some(_) => ended,
+        None => Stopped::SignalFailed,
+    }
 }
 
 /// Whether a target is known to be gone within `within`: the process, and for a group every
@@ -838,9 +943,10 @@ fn gone_within(
 
 /// Stops a batch of processes [`check`] cleared: asks each one (`TERM`), waits once for all of
 /// them, then ends those still running (`KILL`) when the flow says so and enough of `budget`
-/// is left to see the kill land, each verified again right before and only once
-/// `intend_kill` wrote the intent. A target whose run is live again (`run_ended` says no)
-/// is not killed. A group counts as stopped only once no process of it runs. The waits come
+/// is left to see the kill land. Right before each signal the target is looked at again
+/// ([`route`]) and its run asked again (`run_ended`: a run that came back keeps its process,
+/// `kept_live`). A kill is sent only once `intend_kill` wrote the intent for every target that
+/// would get one. A group counts as stopped only once no process of it runs. The waits come
 /// out of `budget`.
 pub fn stop_batch(
     control: &dyn ProcessControl,
@@ -848,21 +954,30 @@ pub fn stop_batch(
     ask: &StopParams,
     budget: &mut StopBudget,
     run_ended: &dyn Fn(&RecordedRow) -> bool,
-    intend_kill: &mut dyn FnMut(&[&RecordedRow]) -> bool,
+    intend_kill: &mut dyn FnMut(&[(&RecordedRow, Target)]) -> bool,
 ) -> Vec<Stopped> {
     let ask = ask.clamped();
     let mut out: Vec<Option<Stopped>> = vec![None; batch.len()];
     for (i, (row, target)) in batch.iter().enumerate() {
-        if let Err(e) = send(control, row, *target, Signal::Term) {
-            out[i] = Some(match exited_meanwhile(control, row, &e) {
-                Some(Seen::Unknown) => Stopped::Unverifiable,
-                Some(_) if target.group && control.group_alive(row.pid) != Some(false) => {
-                    Stopped::StillRunning
-                }
-                Some(_) => Stopped::AlreadyGone,
-                None => Stopped::SignalFailed,
-            });
+        if !run_ended(row) {
+            out[i] = Some(Stopped::KeptLive);
+            continue;
         }
+        let way = route(control, row, *target, Stopped::AlreadyGone);
+        out[i] = match send(control, row, *target, way, Signal::Term) {
+            None => Some(match way {
+                Route::Done(how) => how,
+                Route::Leader | Route::GroupById => Stopped::StillRunning,
+            }),
+            Some(Ok(())) => None,
+            Some(Err(e)) => Some(after_failed_signal(
+                control,
+                row,
+                *target,
+                &e,
+                Stopped::AlreadyGone,
+            )),
+        };
     }
     let deadline = Instant::now() + budget.take(ask.grace_ms);
     for (i, (row, target)) in batch.iter().enumerate() {
@@ -873,71 +988,69 @@ pub fn stop_batch(
             }
         }
     }
-    // Its run came back while the flow waited: nothing more is sent to it.
-    for (i, (row, _)) in batch.iter().enumerate() {
-        if out[i].is_none() && !run_ended(row) {
-            out[i] = Some(Stopped::KeptLive);
-        }
-    }
-    let mut killed = vec![false; batch.len()];
     // A kill is confirmed within what is left of the step's waits: with less than the grace
     // floor left, nothing is killed and the process is said to be still running.
-    let mut may_kill = ask.kill_after_grace && budget.left_ms >= MIN_GRACE_MS;
-    if may_kill {
-        // The intent first: a kill whose intent cannot be written is not sent.
-        let to_kill: Vec<&RecordedRow> = batch
-            .iter()
-            .zip(&out)
-            .filter(|(_, o)| o.is_none())
-            .map(|((row, _), _)| *row)
-            .collect();
-        may_kill = to_kill.is_empty() || intend_kill(&to_kill);
-    }
+    let may_kill = ask.kill_after_grace && budget.left_ms >= MIN_GRACE_MS;
+    let mut planned = vec![false; batch.len()];
     for (i, (row, target)) in batch.iter().enumerate() {
         if out[i].is_some() {
             continue;
         }
-        if !may_kill {
+        if !run_ended(row) {
+            out[i] = Some(Stopped::KeptLive);
+        } else if !may_kill {
             out[i] = Some(Stopped::StillRunning);
+        } else {
+            match route(control, row, *target, Stopped::Stopped) {
+                Route::Done(how) => out[i] = Some(how),
+                Route::Leader | Route::GroupById => planned[i] = true,
+            }
+        }
+    }
+    // The intent first, for every target a kill would reach: one whose intent cannot be
+    // written is not sent.
+    let to_kill: Vec<(&RecordedRow, Target)> = batch
+        .iter()
+        .zip(&planned)
+        .filter(|(_, p)| **p)
+        .map(|((row, target), _)| (*row, *target))
+        .collect();
+    if !to_kill.is_empty() && !intend_kill(&to_kill) {
+        for (i, p) in planned.iter_mut().enumerate() {
+            if *p {
+                *p = false;
+                out[i] = Some(Stopped::StillRunning);
+            }
+        }
+    }
+    let mut killed = vec![false; batch.len()];
+    for (i, (row, target)) in batch.iter().enumerate() {
+        if !planned[i] {
             continue;
         }
-        // Checked again right before the kill: it may have ended, or its id been reused.
-        let sent = match control.seen(row.pid) {
-            Seen::Alive(start) if start == row.start_time => {
-                Some(control.signal(*target, row.start_time, Signal::Kill))
-            }
-            // The leader ended; a process of its group still runs.
-            Seen::Gone if target.group => match control.group_alive(row.pid) {
-                Some(true) => Some(control.signal_group(row.pid, Signal::Kill)),
-                Some(false) => None,
-                None => {
-                    out[i] = Some(Stopped::StillRunning);
-                    continue;
-                }
-            },
-            Seen::Unknown => {
-                out[i] = Some(Stopped::Unverifiable);
-                continue;
-            }
-            // Gone, or its id now names another process: a group that had a member would have
-            // kept the id, so nothing of it runs.
-            Seen::Alive(_) | Seen::Gone => None,
-        };
-        out[i] = match sent {
-            None => Some(Stopped::Stopped),
+        // Looked at again right before the kill: its run, its id and its group.
+        if !run_ended(row) {
+            out[i] = Some(Stopped::KeptLive);
+            continue;
+        }
+        let way = route(control, row, *target, Stopped::Stopped);
+        out[i] = match send(control, row, *target, way, Signal::Kill) {
+            None => Some(match way {
+                Route::Done(how) => how,
+                Route::Leader | Route::GroupById => Stopped::StillRunning,
+            }),
             Some(Ok(())) => {
                 killed[i] = true;
                 None
             }
             // It ended on its own after the wait, before the kill reached it.
-            Some(Err(e)) => Some(match exited_meanwhile(control, row, &e) {
-                Some(Seen::Unknown) => Stopped::Unverifiable,
-                Some(_) if target.group && control.group_alive(row.pid) != Some(false) => {
-                    Stopped::StillRunning
-                }
-                Some(_) => Stopped::Stopped,
-                None => Stopped::SignalFailed,
-            }),
+            Some(Err(e)) => Some(after_failed_signal(
+                control,
+                row,
+                *target,
+                &e,
+                Stopped::Stopped,
+            )),
         };
     }
     if !killed.contains(&true) {
@@ -1273,7 +1386,7 @@ impl Workflows {
         let ask = ask.clamped();
         let mut picked = Picked {
             ids: Vec::new(),
-            kept_live: 0,
+            kept: BTreeSet::new(),
             limited: false,
         };
         for (row, live) in self.open_records(project_id, sweep)? {
@@ -1281,7 +1394,7 @@ impl Workflows {
                 continue;
             }
             if self.still_owned(&row, live, &ask) {
-                picked.kept_live += 1;
+                picked.kept.insert(row.id);
             } else if picked.ids.len() >= ask.max_processes as usize {
                 picked.limited = true;
             } else {
@@ -1315,7 +1428,9 @@ impl Workflows {
             "outcome": outcome::LISTED,
             "picked": picked.ids,
             "count": picked.ids.len(),
-            "kept_live": picked.kept_live,
+            "kept_live": picked.kept.len(),
+            // Which records were kept, so a later pass counts each once.
+            "kept": picked.kept,
             "limited": picked.limited,
             // What `processes.stop` lists again with.
             "applied": ask,
@@ -1347,6 +1462,12 @@ impl Workflows {
         let mut tried = BTreeSet::new();
         let mut counts = serde_json::Map::new();
         let mut passes = 0;
+        // Records a run held when listed, and any a later pass finds held: each counted once.
+        let listed_kept: BTreeSet<i64> = listed["kept"]
+            .as_array()
+            .map(|ids| ids.iter().filter_map(Value::as_i64).collect())
+            .unwrap_or_default();
+        let mut kept = listed_kept.clone();
         loop {
             passes += 1;
             tried.extend(ids.iter().copied());
@@ -1367,9 +1488,9 @@ impl Workflows {
                 break;
             }
             // A run that ended meanwhile joined this run of the flow: its records are new.
-            ids = self
-                .pick(&wf.project_id, &list, &tried, self.is_start_sweep(wf))?
-                .ids;
+            let again = self.pick(&wf.project_id, &list, &tried, self.is_start_sweep(wf))?;
+            kept.extend(again.kept);
+            ids = again.ids;
             if ids.is_empty() {
                 break;
             }
@@ -1378,6 +1499,8 @@ impl Workflows {
             "outcome": outcome::DONE,
             "counts": counts,
             "passes": passes,
+            // Held by their run when a later pass listed them, not when the list did.
+            "kept_live_later": kept.difference(&listed_kept).count(),
             "applied": {
                 "grace_ms": ask.grace_ms,
                 "kill_after_grace": ask.kill_after_grace,
@@ -1458,10 +1581,11 @@ impl Workflows {
                 Check::Done(_) => None,
             })
             .collect();
-        let mut intend_kill = |to_kill: &[&RecordedRow]| {
+        let mut intend_kill = |to_kill: &[(&RecordedRow, Target)]| {
             let written = self.tx(|tx| {
-                for row in to_kill {
+                for (row, target) in to_kill {
                     let mut p = payload(row);
+                    p["group"] = json!(target.group);
                     p["signal"] = json!("kill");
                     ev(STOPPING_EVENT, p)
                         .tag("projectId", &wf.project_id)
@@ -1475,7 +1599,8 @@ impl Workflows {
             }
             written.is_ok()
         };
-        // Looked at again right before any kill; a read that fails counts as live.
+        // Asked again right before each signal; a read that fails counts as live, and so does
+        // a thread that keeps the record.
         let run_ended = |row: &RecordedRow| {
             matches!(self.record_held(row.id, sweep), Ok(false))
                 && !self.still_owned(row, false, list)
@@ -1581,7 +1706,9 @@ impl Workflows {
                     "trigger": stamp.trigger,
                     "outcome": outcome,
                     "listed": listed["count"],
-                    "keptLive": listed["kept_live"].as_u64().unwrap_or(0) + n(Stopped::KeptLive),
+                    "keptLive": listed["kept_live"].as_u64().unwrap_or(0)
+                        + stopped["kept_live_later"].as_u64().unwrap_or(0)
+                        + n(Stopped::KeptLive),
                     "limited": listed["limited"],
                     "passes": stopped["passes"],
                     "counts": counts,
@@ -1732,8 +1859,18 @@ impl Workflows {
         }
     }
 
-    /// Drives stop run `id` on a thread of its own.
+    /// Drives stop run `id` on a thread of its own. When no thread can start, the run is failed:
+    /// a later trigger must not join a run nobody drives.
     fn drive_stop_elsewhere(&self, id: &str) -> Result<()> {
+        let started = self.spawn_stop_driver(id);
+        if let Err(e) = &started {
+            let run = self.read(|c| crate::engine::load_workflow(c, id))?;
+            self.fail_workflow(&run, e)?;
+        }
+        started
+    }
+
+    fn spawn_stop_driver(&self, id: &str) -> Result<()> {
         let (wf, id) = (self.clone(), id.to_owned());
         std::thread::Builder::new()
             .name("tamma-process-stop".into())
@@ -1836,6 +1973,8 @@ mod tests {
         group_after_term: Option<Option<bool>>,
         /// What the group is after a `KILL` to it (`None`: unchanged).
         group_after_kill: Option<Option<bool>>,
+        /// Whether every running process of the group started at or after its leader.
+        members_since: Option<bool>,
         /// Every signal and wait, in the order they happened.
         log: Mutex<Vec<Op>>,
     }
@@ -1859,6 +1998,7 @@ mod tests {
                 group_live: Mutex::new(Some(false)),
                 group_after_term: None,
                 group_after_kill: Some(Some(false)),
+                members_since: Some(true),
                 log: Mutex::new(Vec::new()),
             }
         }
@@ -1957,6 +2097,9 @@ mod tests {
         }
         fn wait_group_gone(&self, group: u32, _within: Duration) -> bool {
             self.group_alive(group) == Some(false)
+        }
+        fn group_started_since(&self, _group: u32, _start: u64) -> Option<bool> {
+            self.members_since
         }
         fn boot_id(&self) -> Option<String> {
             self.boot.clone()
@@ -2305,7 +2448,7 @@ mod tests {
             &mut StopBudget::new(CEILINGS.total_stop_ms),
             &|_| true,
             &mut |rows| {
-                intended.extend(rows.iter().map(|r| r.id));
+                intended.extend(rows.iter().map(|(r, _)| r.id));
                 false
             },
         );
@@ -2444,12 +2587,17 @@ mod tests {
         let os = Fake::alive(111);
         let r = row(4242, 111, false);
         let mut intents = 0;
+        // Ended when the `TERM` is sent; live again after the wait.
+        let asked = std::cell::Cell::new(0);
         let out = stop_batch(
             &os,
             &[(&r, one(4242))],
             &ASK,
             &mut StopBudget::new(CEILINGS.total_stop_ms),
-            &|_| false,
+            &|_| {
+                asked.set(asked.get() + 1);
+                asked.get() == 1
+            },
             &mut |_| {
                 intents += 1;
                 true
@@ -2459,6 +2607,95 @@ mod tests {
         assert_eq!(os.sent(), [(one(4242), Signal::Term)]);
         assert_eq!(intents, 0, "no kill intent either");
         assert_eq!(Stopped::KeptLive.end(), None);
+    }
+
+    /// #965 review 2: a run that came back after the list but before the `TERM` is not asked.
+    #[test]
+    fn a_target_whose_run_is_live_at_the_term_gets_nothing() {
+        let os = Fake::alive(111);
+        let r = row(4242, 111, false);
+        let out = stop_batch(
+            &os,
+            &[(&r, one(4242))],
+            &ASK,
+            &mut StopBudget::new(CEILINGS.total_stop_ms),
+            &|_| false,
+            &mut |_| true,
+        );
+        assert_eq!(out, [Stopped::KeptLive]);
+        assert!(os.sent().is_empty());
+    }
+
+    /// #965 review 2: the group-by-id path never reaches the daemon's own group.
+    #[cfg(unix)]
+    #[test]
+    fn the_daemons_own_group_is_never_signalled_by_its_id() {
+        let own = own_group().unwrap();
+        let mut os = Fake::leader_with_a_member_that_traps_term(111);
+        *os.now.lock().unwrap() = Seen::Gone;
+        os.group = Some(own);
+        assert_eq!(stop_one(&os, &row(own, 111, true), &ASK), Stopped::Refused);
+        assert!(os.sent().is_empty());
+    }
+
+    /// #965 review 2: a group with a process older than its recorded leader is not Tamma's
+    /// group (its id was taken again): nothing is sent, at the `TERM` or at the kill.
+    #[test]
+    fn a_group_with_a_process_older_than_its_leader_is_never_signalled_by_its_id() {
+        for since in [Some(false), None] {
+            let mut os = Fake::leader_with_a_member_that_traps_term(111);
+            *os.now.lock().unwrap() = Seen::Gone;
+            os.members_since = since;
+            assert_eq!(
+                stop_one(&os, &row(4242, 111, true), &ASK),
+                Stopped::Unverifiable,
+                "{since:?}"
+            );
+            assert!(os.sent().is_empty());
+        }
+        // The leader ends on the `TERM`; by the kill its group's id names an older process.
+        let mut os = Fake::leader_with_a_member_that_traps_term(111);
+        os.members_since = Some(false);
+        assert_eq!(
+            stop_one(&os, &row(4242, 111, true), &ASK),
+            Stopped::Unverifiable
+        );
+        assert_eq!(os.sent(), [(group(4242), Signal::Term)]);
+    }
+
+    /// #965 review 2: no kill intent for a target no kill would reach, and the intent says
+    /// whether it goes to the group.
+    #[test]
+    fn a_kill_intent_names_only_targets_a_kill_reaches_and_says_the_group() {
+        let mut os = Fake::leader_with_a_member_that_traps_term(111);
+        os.group_after_term = Some(None);
+        let mut intended = Vec::new();
+        let out = stop_batch(
+            &os,
+            &[(&row(4242, 111, true), group(4242))],
+            &ASK,
+            &mut StopBudget::new(CEILINGS.total_stop_ms),
+            &|_| true,
+            &mut |rows| {
+                intended.extend(rows.iter().map(|(r, t)| (r.id, t.group)));
+                true
+            },
+        );
+        assert_eq!(out, [Stopped::StillRunning]);
+        assert!(intended.is_empty(), "{intended:?}");
+        let os = Fake::leader_with_a_member_that_traps_term(111);
+        stop_batch(
+            &os,
+            &[(&row(4242, 111, true), group(4242))],
+            &ASK,
+            &mut StopBudget::new(CEILINGS.total_stop_ms),
+            &|_| true,
+            &mut |rows| {
+                intended.extend(rows.iter().map(|(r, t)| (r.id, t.group)));
+                true
+            },
+        );
+        assert_eq!(intended, [(1, true)]);
     }
 
     #[test]

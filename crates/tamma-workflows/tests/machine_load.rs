@@ -223,6 +223,9 @@ impl ProcessControl for Os {
     fn wait_group_gone(&self, group: u32, _within: Duration) -> bool {
         self.group_alive(group) == Some(false)
     }
+    fn group_started_since(&self, _group: u32, _start: u64) -> Option<bool> {
+        Some(true)
+    }
 }
 
 /// Installs `os` as the OS and as how agent registrations read start times.

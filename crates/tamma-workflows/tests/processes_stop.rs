@@ -124,6 +124,9 @@ impl ProcessControl for Os {
     fn wait_group_gone(&self, group: u32, _within: Duration) -> bool {
         self.group_alive(group) == Some(false)
     }
+    fn group_started_since(&self, _group: u32, _start: u64) -> Option<bool> {
+        Some(true)
+    }
 }
 
 fn open(h: &Harness) -> Workflows {
@@ -192,17 +195,26 @@ fn stop(wf: &Workflows, trigger: &str) -> Value {
 }
 
 /// Waits for every stop run to settle: a stop that a run's end or a start began runs on a
-/// thread of its own, and a drive of a run another thread drives waits for that one.
+/// thread of its own, and a drive of a run another thread drives waits for that one. Looks
+/// again until no stop run is going (a run's end may start another).
 fn settle_stops(h: &Harness, wf: &Workflows) {
-    let ids: Vec<String> = db(h)
-        .prepare("SELECT workflow_id FROM workflows WHERE definition_id = ?1")
-        .unwrap()
-        .query_map([STOP_FLOW], |r| r.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    for id in ids {
-        wf.drive(&id).unwrap();
+    loop {
+        let going: Vec<String> = db(h)
+            .prepare(
+                "SELECT workflow_id FROM workflows
+                 WHERE definition_id = ?1 AND status IN ('running', 'pending')",
+            )
+            .unwrap()
+            .query_map([STOP_FLOW], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        if going.is_empty() {
+            return;
+        }
+        for id in going {
+            wf.drive(&id).unwrap();
+        }
     }
 }
 
@@ -586,6 +598,66 @@ fn a_run_that_comes_back_during_the_wait_is_not_killed() {
     assert_eq!(row_end(&h, id), None);
     assert_eq!(h.events_of(STOPPED_EVENT)[0]["outcome"], "kept_live");
     assert_eq!(h.events_of(STOPPING_EVENT).len(), 1, "no kill intent");
+}
+
+/// #965 review 2: a read of whether the run holds its record that fails counts as held: no
+/// kill, and no kill intent.
+#[test]
+fn a_failed_read_of_the_run_counts_as_live_and_nothing_is_killed() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let os = Os::with(&[(4242, Seen::Alive(111))]);
+    os.ignores_term
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    wf.set_process_control(os.clone());
+    let id = left_behind(&h, &wf, "proj", 4242);
+    let path = h.config().dir.join("workflows.sqlite");
+    *os.on_term.lock().unwrap() = Some(Box::new(move |_| {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE dev_runs;")
+            .unwrap();
+    }));
+    let mut once = sample();
+    once["stages"][1]["params"]["max_passes"] = json!(1);
+
+    run_with(&wf, &once);
+    assert_eq!(os.sent().len(), 1, "{:?}", os.sent());
+    assert_eq!(h.events_of(STOPPED_EVENT)[0]["outcome"], "kept_live");
+    assert_eq!(h.events_of(STOPPING_EVENT).len(), 1, "no kill intent");
+    assert_eq!(row_end(&h, id), None);
+}
+
+/// #965 review 2: a record a later pass finds held by its run counts once, beside the ones
+/// the list found held.
+#[test]
+fn kept_records_of_every_pass_count_once() {
+    let (h, _repo) = Harness::new().with_git();
+    let wf = open(&h);
+    let os = Os::with(&[
+        (4242, Seen::Alive(111)),
+        (5353, Seen::Alive(222)),
+        (6464, Seen::Alive(333)),
+    ]);
+    wf.set_process_control(os.clone());
+    let live = live_run(&wf);
+    std::mem::forget(recording(wf.run_recorder(&live), || {
+        started(ProcessKind::Preview, 5353, true)
+    }));
+    left_behind(&h, &wf, "proj", 4242);
+    // While the left process is asked to stop, the live run starts another one.
+    let (during, run) = (wf.clone(), live.clone());
+    *os.on_term.lock().unwrap() = Some(Box::new(move |pid| {
+        if pid == 4242 {
+            std::mem::forget(recording(during.run_recorder(&run), || {
+                started(ProcessKind::Preview, 6464, true)
+            }));
+        }
+    }));
+
+    stop(&wf, "person-request");
+    let report = &h.events_of(REPORT_EVENT)[0];
+    assert_eq!(report["keptLive"], 2, "{report}");
 }
 
 /// #965 review: with no host driver, the stop a run's end starts runs on a thread of its own.
@@ -1060,6 +1132,9 @@ mod os {
         fn wait_group_gone(&self, group: u32, within: Duration) -> bool {
             OsProcesses.wait_group_gone(group, within)
         }
+        fn group_started_since(&self, group: u32, start: u64) -> Option<bool> {
+            OsProcesses.group_started_since(group, start)
+        }
     }
 
     #[test]
@@ -1181,6 +1256,69 @@ mod os {
         let mut rest = Vec::new();
         member_pipe.read_to_end(&mut rest).unwrap();
         leader.wait().unwrap();
+    }
+
+    /// The OS, but the process `gone` is seen as ended.
+    #[derive(Debug)]
+    struct LeaderGone {
+        gone: u32,
+    }
+
+    impl ProcessControl for LeaderGone {
+        fn seen(&self, pid: u32) -> Seen {
+            if pid == self.gone {
+                Seen::Gone
+            } else {
+                OsProcesses.seen(pid)
+            }
+        }
+        fn group_of(&self, pid: u32) -> Option<u32> {
+            OsProcesses.group_of(pid)
+        }
+        fn signal(&self, target: Target, start: u64, signal: Signal) -> std::io::Result<()> {
+            OsProcesses.signal(target, start, signal)
+        }
+        fn wait_gone(&self, pid: u32, start: u64, within: Duration) -> bool {
+            OsProcesses.wait_gone(pid, start, within)
+        }
+        fn boot_id(&self) -> Option<String> {
+            OsProcesses.boot_id()
+        }
+        fn group_alive(&self, group: u32) -> Option<bool> {
+            OsProcesses.group_alive(group)
+        }
+        fn signal_group(&self, group: u32, signal: Signal) -> std::io::Result<()> {
+            OsProcesses.signal_group(group, signal)
+        }
+        fn wait_group_gone(&self, group: u32, within: Duration) -> bool {
+            OsProcesses.wait_group_gone(group, within)
+        }
+        fn group_started_since(&self, group: u32, start: u64) -> Option<bool> {
+            OsProcesses.group_started_since(group, start)
+        }
+    }
+
+    /// #965 review 2: a record that names this process's own group, its leader seen as ended,
+    /// is refused: the group-by-id path never reaches the daemon's group.
+    #[test]
+    fn a_record_naming_the_daemons_own_group_is_refused_on_this_computer() {
+        let h = Harness::new();
+        let wf = open(&h);
+        let own = u32::try_from(nix::unistd::getpgrp().as_raw()).unwrap();
+        wf.set_process_control(Arc::new(LeaderGone { gone: own }));
+        db(&h)
+            .execute(
+                "INSERT INTO recorded_processes
+                   (project_id, workflow_id, kind, pid, start_time, boot_id, process_group,
+                    recorded_at)
+                 VALUES ('proj', 'run-gone', 'preview', ?1, 1, ?2, 1, 'now')",
+                rusqlite::params![own, OsProcesses.boot_id().unwrap()],
+            )
+            .unwrap();
+
+        stop(&wf, "person-request");
+        assert_eq!(h.events_of(STOPPED_EVENT)[0]["outcome"], "refused");
+        assert!(h.events_of(STOPPING_EVENT).is_empty());
     }
 
     #[cfg(target_os = "linux")]

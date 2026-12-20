@@ -167,11 +167,41 @@ pub(super) fn is_zombie(pid: u32) -> Option<bool> {
 /// `PROC_PGRP_ONLY` in `<libproc.h>`: `proc_listpids` lists the members of one process group.
 const PROC_PGRP_ONLY: u32 = 2;
 
-/// Whether process group `group` has a member that is not a zombie. The listing counts bytes,
-/// and a read that fills the buffer is read again with one twice as big. A member that ends
-/// before it is looked at counts as running, so the answer never says gone too early. `None`
-/// when the OS does not answer.
-pub(super) fn group_has_live_member(group: u32) -> Option<bool> {
+/// What one `proc_listpids(PROC_PGRP_ONLY)` read gives: `ret` bytes of `pids`. A read of
+/// nothing is an empty group only when there is no such group (`no_such_group`: `killpg` with
+/// no signal says `ESRCH`); otherwise the OS did not answer. `None` for an error too.
+fn group_listing(
+    ret: c_int,
+    pids: &[i32],
+    no_such_group: impl FnOnce() -> bool,
+) -> Option<Vec<u32>> {
+    let n = usize::try_from(ret).ok()? / size_of::<i32>();
+    if n == 0 {
+        return no_such_group().then(Vec::new);
+    }
+    Some(
+        pids.get(..n)?
+            .iter()
+            .filter_map(|p| u32::try_from(*p).ok().filter(|p| *p > 0))
+            .collect(),
+    )
+}
+
+/// Whether there is no process group `group` (`killpg` with no signal says `ESRCH`).
+fn no_such_group(group: u32) -> bool {
+    let Ok(group) = i32::try_from(group) else {
+        return false;
+    };
+    // SAFETY: signal 0 sends nothing; it only checks that the group exists.
+    let ret = unsafe { libc::killpg(group, 0) };
+    ret == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// The processes of group `group` that are not zombies. The listing counts bytes, and a read
+/// that fills the buffer is read again with one twice as big. A member whose state cannot be
+/// read is kept: whoever reads the list looks at each one again. `None` when the OS does not
+/// answer.
+pub(super) fn group_members(group: u32) -> Option<Vec<u32>> {
     let mut capacity = 64usize;
     for _ in 0..LIST_ATTEMPTS {
         let mut pids = vec![0i32; capacity];
@@ -184,16 +214,17 @@ pub(super) fn group_has_live_member(group: u32) -> Option<bool> {
                 byte_len(&pids),
             )
         };
-        let n = usize::try_from(ret).ok()? / size_of::<i32>();
-        if n < capacity {
-            return Some(
-                pids[..n]
-                    .iter()
-                    .filter_map(|p| u32::try_from(*p).ok().filter(|p| *p > 0))
-                    .any(|p| is_zombie(p) != Some(true)),
-            );
+        if usize::try_from(ret).is_ok_and(|n| n / size_of::<i32>() >= capacity) {
+            capacity *= 2;
+            continue;
         }
-        capacity *= 2;
+        let members = group_listing(ret, &pids, || no_such_group(group))?;
+        return Some(
+            members
+                .into_iter()
+                .filter(|p| is_zombie(*p) != Some(true))
+                .collect(),
+        );
     }
     None
 }
@@ -478,6 +509,17 @@ pub(super) fn snapshot(deadline: Instant) -> ProbeSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #965 review: a read of nothing is an empty group only when the group is not there.
+    #[test]
+    fn an_empty_group_listing_is_gone_only_when_no_such_group_exists() {
+        assert_eq!(group_listing(0, &[0; 4], || true), Some(Vec::new()));
+        assert_eq!(group_listing(0, &[0; 4], || false), None);
+        assert_eq!(group_listing(-1, &[0; 4], || true), None);
+        assert_eq!(group_listing(8, &[5, 6, 0, 0], || false), Some(vec![5, 6]));
+        // A byte count past the buffer is not read past it.
+        assert_eq!(group_listing(64, &[5, 6], || false), None);
+    }
 
     #[test]
     fn a_child_that_ended_is_a_zombie_until_it_is_collected() {
