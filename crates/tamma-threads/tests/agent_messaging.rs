@@ -483,11 +483,21 @@ fn a_turn_started_by_an_agent_waits_until_the_tutorial_is_finished() {
         let target = target.clone();
         std::thread::spawn(move || t.drive(&target).unwrap())
     };
-    // The person's message, and the agent's one queued before it, each take a turn.
+    // The person's message, and the agent's one queued before it, each take a turn. Every turn
+    // started is finished until the driver is done: no quiet gap is read as "no more turns",
+    // since a slow runner can take longer than any gap between one turn and the next. A turn
+    // waits for its finish, so once the driver is done every started turn was received here.
     let mut turns = Vec::new();
-    while let Ok(req) = started.recv_timeout(Duration::from_secs(2)) {
-        turns.push(req);
-        finish.send("completed").unwrap();
+    let bound = std::time::Instant::now() + Duration::from_secs(60);
+    while !driver.is_finished() {
+        assert!(
+            std::time::Instant::now() < bound,
+            "the driver did not finish in 60 s"
+        );
+        if let Ok(req) = started.recv_timeout(Duration::from_millis(50)) {
+            turns.push(req);
+            finish.send("completed").unwrap();
+        }
     }
     driver.join().unwrap();
     assert!(!turns.is_empty(), "the person's message ran the thread");
