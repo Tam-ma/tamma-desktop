@@ -773,10 +773,9 @@ fn stopped_because(got: &Value, why: &str) {
     let row = &got["thread"];
     assert_eq!(row["work_state"], "failed", "{got}");
     assert_eq!(row["last_error_code"], "THREAD.RESUME_BLOCKED", "{got}");
-    let error = row["last_error"].as_str().unwrap_or_default();
-    assert!(
-        error.contains("the repository it works in changed and needs a look first")
-            && error.contains(why),
+    assert_eq!(
+        row["last_error"],
+        format!("the repository it works in changed and needs a look first: {why}"),
         "{got}"
     );
     let messages = got["messages"].as_array().unwrap();
@@ -816,7 +815,7 @@ fn work_in_a_repository_taken_off_the_list_stops_at_its_next_message() {
         );
         *waiting.borrow_mut() = Some(agent_message_waiting(fx, child));
     });
-    stopped_because(&got, "no longer in the project's list");
+    stopped_because(&got, "the repository is no longer in the project's list");
     // What an agent left for its next turn stays waiting: a person who runs it again has it.
     let waiting = waiting.into_inner().unwrap();
     let left = got["messages"]
@@ -838,18 +837,34 @@ fn work_whose_project_folder_is_gone_stops_at_its_next_message() {
 
 #[test]
 fn work_whose_project_is_gone_stops_at_its_next_message() {
-    let got = next_message_after(|fx, _, project, _, _| {
-        let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
-        db.execute("DELETE FROM projects WHERE id = ?1", [project])
-            .unwrap();
+    let got = next_message_after(|_, t, project, _, _| {
+        ok(t, "project.remove", json!({"project_id": project}));
     });
-    stopped_because(&got, "project");
+    stopped_because(&got, "the project is no longer there");
+}
+
+#[test]
+fn work_under_no_other_repository_stops_when_the_project_folder_is_gone() {
+    let fx = Fx::new();
+    let t = threads(&fx);
+    let (_, parent, _) = project_with_api(&fx, &t);
+    std::fs::rename(&fx.repo, fx.base.join("moved-away")).unwrap();
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": parent, "text": "Ship it"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": parent}));
+    stopped_because(&thread(&t, &parent), "the project folder is not there");
 }
 
 #[test]
 fn work_in_a_repository_whose_folder_is_gone_stops_at_its_next_message() {
     let got = next_message_after(|_, _, _, api, _| std::fs::remove_dir_all(api).unwrap());
-    stopped_because(&got, "no longer a checkout inside the project");
+    stopped_because(
+        &got,
+        "the repository's folder is no longer a checkout inside the project",
+    );
 }
 
 #[cfg(unix)]
@@ -861,7 +876,10 @@ fn work_in_a_repository_swapped_for_a_link_stops_at_its_next_message() {
         std::fs::remove_dir_all(api).unwrap();
         std::os::unix::fs::symlink(&outside, api).unwrap();
     });
-    stopped_because(&got, "no longer a checkout inside the project");
+    stopped_because(
+        &got,
+        "the repository's folder is no longer a checkout inside the project",
+    );
 }
 
 #[test]

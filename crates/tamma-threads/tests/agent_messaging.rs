@@ -1043,6 +1043,28 @@ fn changed() -> (String, String) {
 }
 
 #[test]
+fn a_project_folder_that_is_gone_refuses_a_message_when_the_project_lists_repositories() {
+    let h = Harness::with(Arc::new(AllowAll));
+    let (child, _) = child_in_api(&h);
+    let target = h.root("another-project");
+    set_cross_project(&h, None, true);
+    let (join, req) = h.start(&child);
+    let token = req.agent_token.unwrap().expose().to_owned();
+    let moved = h.fx.base.join("moved-away");
+    std::fs::rename(&h.fx.repo, &moved).unwrap();
+    assert_eq!(
+        refusal(&h, &target, &token),
+        (
+            "PROJECT.GONE".to_owned(),
+            "the project folder is not there".to_owned()
+        )
+    );
+    std::fs::rename(&moved, &h.fx.repo).unwrap();
+    ok(&h.t, "thread.send", message(&target, &token));
+    h.end(join);
+}
+
+#[test]
 fn a_messaging_setting_changed_while_a_message_is_checked_refuses_it() {
     let h = Harness::with(Arc::new(AllowAll));
     let (child, api) = child_in_api(&h);
@@ -1109,6 +1131,9 @@ fn a_wait_whose_messaging_settings_changed_while_it_was_checked_is_refused() {
     let target = h.root("p");
     let (join, req) = h.start(&child);
     let token = req.agent_token.unwrap().expose().to_owned();
+    let wait = json!({"thread_id": target, "agent_token": token, "timeout_ms": 1000});
+    // Nothing changes: the wait goes.
+    ok(&h.t, "thread.wait", wait.clone());
     once_after_read(&h, |t| {
         ok(
             t,
@@ -1117,12 +1142,8 @@ fn a_wait_whose_messaging_settings_changed_while_it_was_checked_is_refused() {
         );
     });
     let e =
-        h.t.call(
-            "thread.wait",
-            "test",
-            json!({"thread_id": target, "agent_token": token, "timeout_ms": 1000}),
-        )
-        .expect_err("the wait is refused");
+        h.t.call("thread.wait", "test", wait)
+            .expect_err("the wait is refused");
     assert_eq!(
         (
             e.stable_code().unwrap_or_default().to_owned(),

@@ -593,6 +593,29 @@ impl RepoRegistry for Threads {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_project_or_project_folder_that_is_gone_is_refused_with_its_own_code() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT NOT NULL)")
+            .unwrap();
+        let gone = tempfile::tempdir().unwrap().path().join("moved-away");
+        db.execute(
+            "INSERT INTO projects (id, path) VALUES ('p1', ?1)",
+            [gone.to_string_lossy()],
+        )
+        .unwrap();
+        for (id, message) in [
+            ("p1", "the project folder is not there"),
+            ("p2", "the project is no longer there"),
+        ] {
+            let e = project_root(&db, id).unwrap_err();
+            assert_eq!(
+                (e.stable_code(), e.message.as_str()),
+                (Some("PROJECT.GONE"), message)
+            );
+        }
+    }
+
     fn taken(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|s| (*s).to_owned()).collect()
     }
