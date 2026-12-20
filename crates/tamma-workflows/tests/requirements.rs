@@ -2213,7 +2213,7 @@ fn a_waiting_yes_never_approves_through_the_orchestrator_what_it_was_asked_later
             assert_eq!(r["stage"], "approve", "{r}");
             assert_eq!(r["waiting_for_you"], true, "the card is the person's: {r}");
         } else {
-            assert_eq!(r["status"], "completed", "{r}");
+            assert_eq!(r["status"], "completed", "{r}\n{prompts:#?}");
         }
     }
 }
@@ -2240,7 +2240,8 @@ fn the_orchestrator_still_answers_by_itself_on_a_turn_for_an_older_message() {
     tamma_says(&h, "It goes on.", vec![]);
     wf.orc_queue_drain("proj").unwrap();
     let r = get(&wf, &run);
-    assert_eq!(r["status"], "completed", "{r}");
+    let prompts: Vec<String> = h.chat.calls().into_iter().map(|c| c.prompt).collect();
+    assert_eq!(r["status"], "completed", "{r}\n{prompts:#?}");
 }
 
 /// The same for the run's questions: only a message written while they were open answers them.
