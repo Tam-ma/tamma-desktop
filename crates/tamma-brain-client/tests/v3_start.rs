@@ -453,3 +453,86 @@ async fn a_step_with_a_v3_time_limit_is_refused_before_its_default_turn_runs() {
         .as_str()
         .is_some_and(|n| n.contains("unsupported")));
 }
+
+/// Refuses a git action asked for a base ref as `unsupported` (as Desktop's executor does) and
+/// records every call it is handed.
+#[derive(Default)]
+struct RefusesBaseRefs {
+    calls: Mutex<Vec<ExactCall>>,
+}
+
+impl ExactCallExecutor for RefusesBaseRefs {
+    fn execute(&self, _ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
+        self.calls.lock().unwrap().push(call.clone());
+        if matches!(
+            call,
+            ExactCall::GitAction {
+                base_ref: Some(_),
+                ..
+            }
+        ) {
+            CallOutcome::blocked("unsupported")
+        } else {
+            CallOutcome::default()
+        }
+    }
+}
+
+/// A push refused as `unsupported` fails closed on both sides: the run fails here once the
+/// receipt is sent (`BRAIN.UNSUPPORTED_STEP`), and the Brain escalates that blocked delivery
+/// instead of moving on, so neither the pull request nor the local merge delivers it.
+#[tokio::test]
+async fn an_unsupported_push_is_not_delivered_by_any_later_step_and_the_run_ends() {
+    use tamma_brain_client::protocol::Role;
+    let s = seat(false).await;
+    let git = |key: &str, base_ref: Option<&str>| {
+        vec![ExactCall::GitAction {
+            action_key: key.into(),
+            allow_detached: None,
+            base_ref: base_ref.map(str::to_owned),
+        }]
+    };
+    s.mock.set_playbook(
+        "deliver-unsupported.v1",
+        vec![
+            (
+                "push",
+                Role::Orchestrator,
+                git("push", Some("origin/release")),
+            ),
+            (
+                "open_pr",
+                Role::Orchestrator,
+                git("open_pull_request", None),
+            ),
+            ("merge_local", Role::Orchestrator, git("merge", None)),
+        ],
+        MARKER,
+    );
+    let exec = Arc::new(RefusesBaseRefs::default());
+    let v = s
+        .svc
+        .run_in_context(start("deliver-unsupported.v1"), context(), exec.clone())
+        .await
+        .unwrap();
+    let run_id = v["run_id"].as_str().unwrap().to_owned();
+    let done = finished(&s.svc, &run_id).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(done["last_error_code"], "BRAIN.UNSUPPORTED_STEP", "{done}");
+    // Only the push was handed to the executor; it reported no outcome.
+    assert_eq!(exec.calls.lock().unwrap().len(), 1);
+    let receipts = s.mock.receipts();
+    assert_eq!(receipts.len(), 1, "{receipts:?}");
+    assert_eq!(receipts[0]["status"], "blocked", "{receipts:?}");
+    assert!(receipts[0]["notes"]
+        .as_str()
+        .is_some_and(|n| n.contains("unsupported")));
+    assert!(receipts[0].get("action_outcome").is_none(), "{receipts:?}");
+    // The Brain escalated the blocked push to the person rather than taking a fallback.
+    let escalated = s
+        .mock
+        .events(&run_id)
+        .into_iter()
+        .any(|e| e["kind"] == "run.awaiting_human" && e["stage_id"] == "push");
+    assert!(escalated, "{:?}", s.mock.events(&run_id));
+}

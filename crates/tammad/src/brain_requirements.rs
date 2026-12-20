@@ -353,11 +353,7 @@ impl RequirementsBackend for BrainRequirements {
             .map_err(remote_error)?;
         Ok(Advance {
             token: started.run_token,
-            decision: ReqDecision::Execute {
-                stage_id: first.stage_id.clone(),
-                step_seq: first.step_seq,
-                brain_role: Some(first.role.as_str().to_owned()),
-            },
+            decision: decision(Decision::Execute(first)),
             remote_run_id: Some(started.run_id),
         })
     }

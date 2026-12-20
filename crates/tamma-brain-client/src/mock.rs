@@ -173,6 +173,12 @@ struct State {
     /// Workflows configured to spawn a `desktop-coding` child after `plan` and run `review`
     /// (`Role::Reviewer`) after `fan-in`.
     coding_child_workflows: HashSet<String>,
+    /// A v3 step `timeout_ms` the issue cycle's `desktop-coding` child opens with (see
+    /// [`MockBrain::set_child_step_timeout`]).
+    child_step_timeout_ms: Option<u64>,
+    /// v2 dev and requirements starts answer with a non-step `decision`, as a misbehaving
+    /// server would (see [`MockBrain::send_v2_start_decisions`]).
+    v2_start_decisions: bool,
 }
 
 /// How the cell's compiled workflow leaves the playbook's straight path, as far as the mock
@@ -1314,8 +1320,12 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         // to the local merge; a denied merge ends the run not delivered).
         // A failed delivery step escalates to the person, as the cell does once the stage's
         // retries are spent (`on_exhausted`).
+        // A blocked delivery that reports no outcome (refused as `unsupported`, say) takes no
+        // fallback either: it escalates as a failure does, so no later stage delivers it.
         if r.protocol_v2 && matches!(req.stage_id.as_str(), "push" | "open_pr" | "merge_local") {
-            let mut failed = req.receipt.status == ReceiptStatus::Failed;
+            let mut failed = req.receipt.status == ReceiptStatus::Failed
+                || (req.receipt.status == ReceiptStatus::Blocked
+                    && req.receipt.action_outcome.is_none());
             // A change that failed its done checks goes back to where its verify stage sends a
             // failure, then on through verify to delivery again, while the run's loops are
             // under `max_loops`; after that it asks the person (`done_checks_failed`). With no
@@ -1648,10 +1658,11 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         };
         let wire = dev_wire(ctx, c, &child_id, decision);
         let child_token = dev_mint(c, &child_id);
-        let Ok(child_directive) = serde_json::from_value::<StepDirective>(wire["body"].clone())
+        let Ok(mut child_directive) = serde_json::from_value::<StepDirective>(wire["body"].clone())
         else {
             return err(500, ErrorCode::Internal, "child directive");
         };
+        child_directive.v3.timeout_ms = st.child_step_timeout_ms;
         if let Some(r) = st.runs.get_mut(&run_id) {
             r.children.push(child_id.clone());
             r.phase = 1;
@@ -2097,6 +2108,14 @@ fn requirements_start(ctx: &Ctx, st: &mut State, body: &Value, v2: bool) -> (u16
     let token = req_mint(&mut r, &run_id);
     st.req_runs.insert(run_id.clone(), r);
     let d = directive(&ctx.marker, 1, "assess", Role::Planner, vec![]);
+    if st.v2_start_decisions {
+        return (
+            200,
+            json!({"protocol_version": PROTOCOL_VERSION_V2, "run_id": run_id, "pack_version": d.pack_version,
+                   "workflow_version": d.workflow_version, "run_token": token,
+                   "decision": {"kind": "halt", "body": {"code": "cancelled", "message": "stopped"}}}),
+        );
+    }
     (
         200,
         json!({"protocol_version": PROTOCOL_VERSION_V2, "run_id": run_id, "pack_version": d.pack_version,
@@ -2430,6 +2449,23 @@ impl MockBrain {
         }
     }
 
+    /// The issue cycle's `desktop-coding` child opens on a step with this v3 `timeout_ms`.
+    pub fn set_child_step_timeout(&self, ms: u64) {
+        if let Ok(mut st) = self.state.lock() {
+            st.child_step_timeout_ms = Some(ms);
+        }
+    }
+
+    /// From now on a v2 start answers with a well-formed `decision` that is not a step (and
+    /// no `directive`), which a v2 client must refuse: a dev start whose policy opens on a
+    /// question (or any other non-step) sends that decision, and a requirements start sends
+    /// a `halt` once its run exists.
+    pub fn send_v2_start_decisions(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.v2_start_decisions = true;
+        }
+    }
+
     /// The current token of an issue-cycle run (a test cancels it as Desktop would).
     pub fn cycle_token(&self, run_id: &str) -> Option<String> {
         let st = self.state.lock().ok()?;
@@ -2617,6 +2653,13 @@ fn dev_start(ctx: &Ctx, st: &mut State, body: &Value, workflow: &str, v2: bool) 
     };
     let wire = dev_wire(ctx, r, &run_id, decision);
     let token = dev_mint(r, &run_id);
+    if st.v2_start_decisions && wire["kind"] != "execute" {
+        return (
+            200,
+            json!({"protocol_version": PROTOCOL_VERSION_V2, "run_id": run_id, "pack_version": "core@2026.11",
+                   "workflow_version": "1", "run_token": token, "decision": wire}),
+        );
+    }
     (
         200,
         json!({"protocol_version": PROTOCOL_VERSION_V2, "run_id": run_id, "pack_version": "core@2026.11",

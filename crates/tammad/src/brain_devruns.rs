@@ -955,10 +955,14 @@ mod tests {
 
     /// A dev-run start is v2 (it does not negotiate v3 yet), so it must open on a step: one that
     /// opens on a question is refused, and nothing is run or sent after it.
+    /// A dev-run start stays v2 (it does not negotiate v3 yet), so the service's
+    /// `check_v2_start` refuses a start answered with a well-formed question `decision`
+    /// instead of a step: nothing runs and no step is reported.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_v2_start_that_opens_on_a_question_is_refused() {
+    async fn check_v2_start_refuses_a_dev_start_answered_with_a_question() {
         let (_dir, exec, service) = connected(End::Cancel).await;
         exec.mock.set_dev_policy(Arc::new(AskFirst));
+        exec.mock.send_v2_start_decisions();
         let backend = BrainDev {
             kind: Kind::Coding,
             service,
@@ -971,9 +975,15 @@ mod tests {
             request_id: None,
             origin: "chat".into(),
         };
-        assert!(backend
+        let refused = backend
             .start("run-ask", &ctx, &StartSpec::default(), 0)
-            .is_err());
+            .err()
+            .expect("a v2 start must open on a step");
+        assert_eq!(
+            refused.stable_code(),
+            Some("TAMMA_AI.PROTOCOL"),
+            "{refused}"
+        );
         assert!(exec.mock.count("/v1/workflows/start") >= 1);
         assert_eq!(exec.mock.count("/v1/workflows/next-step"), 0);
     }

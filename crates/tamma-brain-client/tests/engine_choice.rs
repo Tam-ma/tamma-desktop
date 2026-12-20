@@ -179,6 +179,32 @@ async fn a_paid_seat_on_the_full_brain_uses_the_ordinary_paths() {
     }
 }
 
+/// The run exists on the Brain once a requirements start is answered, so its engine is
+/// reported before the answer is checked: a start refused for opening on a `halt` instead of
+/// a step is still reported, once.
+#[tokio::test]
+async fn a_requirements_start_refused_after_the_answer_still_reports_its_engine() {
+    let s = seat("pro", Engine::Full).await;
+    s.svc
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    s.mock.send_v2_start_decisions();
+    let refused = s.svc.requirements_start(context(), "req-1").await.err();
+    assert!(
+        matches!(
+            refused,
+            Some(tamma_brain_client::BrainClientError::Protocol(_))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(s.mock.count("/v1/workflows/start"), 1);
+    let used = s.used.lock().unwrap().clone();
+    assert_eq!(used.len(), 1);
+    assert_eq!(used[0].workflow_id, "desktop-requirements");
+    assert_eq!(used[0].engine, Engine::Full);
+}
+
 #[tokio::test]
 async fn a_paid_seat_that_chose_lite_registers_and_starts_on_the_lite_paths() {
     let s = seat("pro", Engine::Lite).await;

@@ -52,6 +52,17 @@ keeps both main's local-only `executed_role` and #912's flattened `v3` facts.
   `base_ref` would have been delivered another way.
 - That round had no local build slot (at most 2 agents build at once), so CI was the first
   compile.
+- Reporting no outcome was not enough to fail closed: the run's fate was left to the server,
+  and a server that moves past a blocked step reaches the next delivery stage. Fail closed
+  means every layer refuses on its own. The executor withdraws the approval, the driver ends
+  the run once it has sent the receipt (`BRAIN.UNSUPPORTED_STEP`), and the mock escalates a
+  blocked delivery.
+- A check that lives in one loop doesn't cover a path that skips that loop. Coding children
+  that the executor runs itself never reach `execute_step`, so `fan_out` checks their first
+  step before handing them over.
+- A test that never reaches the code it is named for proves nothing. The mock now sends a
+  well-formed `decision` on a v2 start, so the tammad test actually reaches `check_v2_start`.
+  The order "report the engine, then check the answer" also has its own test.
 
 ## Keep doing
 Run coverage on the added lines and a mutation pass on the key behaviours before calling

@@ -221,7 +221,9 @@ pub fn check_v2_start(
 /// (D14-6): a step `timeout_ms`, a `poll_interval_ms`, a `retry_policy`, an `approval_policy`
 /// or an `output_schema`. Such a step is not run, not even its default turn: it reports
 /// `blocked` with the note `unsupported` rather than run without its limit or policy.
-/// `step_kind` and `narration` only describe the step, so they never refuse it.
+/// `step_kind` and `narration` only describe the step, so they never refuse it. A child run
+/// the executor takes itself is checked in `fan_out` instead: with such a first step it is
+/// never handed over, and the parent fails with `BRAIN.UNSUPPORTED_STEP`.
 pub fn step_has_unhonoured_v3_fields(v3: &crate::protocol::DirectiveV3) -> bool {
     v3.timeout_ms.is_some()
         || v3.poll_interval_ms.is_some()
@@ -900,7 +902,7 @@ impl RemoteRunDriver {
                         },
                     )?;
                     // `directive` is moved in and dropped inside; only the receipt returns.
-                    let (receipt, unsupported, no_workspace) = self
+                    let (receipt, unsupported, no_workspace, unsupported_delivery) = self
                         .execute_step(run_id, depth, is_triage, directive)
                         .await?;
                     let resp = self
@@ -913,6 +915,11 @@ impl RemoteRunDriver {
                         .await?;
                     if unsupported {
                         return Err(BrainClientError::RestrictionsUnenforced);
+                    }
+                    // Fail closed: whatever the Brain answers, no later step delivers a
+                    // change whose delivery this client refused.
+                    if unsupported_delivery {
+                        return Err(BrainClientError::UnsupportedStep);
                     }
                     if no_workspace {
                         return Err(BrainClientError::NoWorkspace);
@@ -1035,6 +1042,13 @@ impl RemoteRunDriver {
                 limits::MAX_CHILD_SUMMARIES
             )));
         }
+        // A child the executor runs itself never passes through `execute_step`, so its first
+        // step's v3 limits are refused here, before any child starts.
+        if spawn.children.iter().any(|c| {
+            self.exec.takes_child(&c.workflow_id) && step_has_unhonoured_v3_fields(&c.directive.v3)
+        }) {
+            return Err(BrainClientError::UnsupportedStep);
+        }
         let mut summaries = Vec::with_capacity(spawn.children.len());
         for child in spawn.children {
             if child.depth > limits::MAX_WORKFLOW_DEPTH || child.depth != depth.saturating_add(1) {
@@ -1152,14 +1166,16 @@ impl RemoteRunDriver {
 
     /// Executes one directive's calls on a blocking thread. The directive is moved into that
     /// task and dropped there; the returned receipt carries digests only (and for
-    /// `desktop-triage`, only closed stage/label fields).
+    /// `desktop-triage`, only closed stage/label fields). Besides the receipt it says whether
+    /// a turn's restrictions could not be enforced, whether a project folder is missing, and
+    /// whether a step that asks for a delivery action was refused as `unsupported`.
     async fn execute_step(
         &self,
         run_id: &str,
         depth: u8,
         is_triage: bool,
         directive: StepDirective,
-    ) -> BrainResult<(StepReceipt, bool, bool)> {
+    ) -> BrainResult<(StepReceipt, bool, bool, bool)> {
         let exec = self.exec.clone();
         let cancel = self.cancel.clone();
         let run_id = run_id.to_owned();
@@ -1167,6 +1183,9 @@ impl RemoteRunDriver {
             let directive = directive;
             let stage_id = directive.stage_id.clone();
             let unhonoured_step = step_has_unhonoured_v3_fields(&directive.v3);
+            let asks_delivery = directive.exact_calls.iter().any(|c| {
+                matches!(c, ExactCall::GitAction { action_key, .. } if is_delivery_action(action_key))
+            });
             let calls: Vec<ExactCall> = if unhonoured_step {
                 Vec::new()
             } else if directive.exact_calls.is_empty() {
@@ -1235,6 +1254,10 @@ impl RemoteRunDriver {
             let no_workspace = has_outcome_note("provider_turn.no_workspace")
                 || has_outcome_note("verify_gate.no_workspace")
                 || has_outcome_note("git_action.no_workspace");
+            let unsupported_delivery = asks_delivery
+                && outcomes
+                    .iter()
+                    .any(|o| o.note.as_deref() == Some("unsupported"));
             let mut receipt = if is_triage || is_desktop_triage_stage(&stage_id) {
                 build_desktop_triage_receipt(&stage_id, outcomes)
             } else {
@@ -1248,15 +1271,21 @@ impl RemoteRunDriver {
             if is_sync && receipt.changed.is_none() {
                 receipt.changed = Some(false);
             }
-            (receipt, unsupported, no_workspace, cancel.is_cancelled())
+            (
+                receipt,
+                unsupported,
+                no_workspace,
+                unsupported_delivery,
+                cancel.is_cancelled(),
+            )
         });
-        let (receipt, unsupported, no_workspace, cancelled) = task
+        let (receipt, unsupported, no_workspace, unsupported_delivery, cancelled) = task
             .await
             .map_err(|_| BrainClientError::Local("step executor task failed".into()))?;
         if cancelled {
             return Err(BrainClientError::Cancelled);
         }
-        Ok((receipt, unsupported, no_workspace))
+        Ok((receipt, unsupported, no_workspace, unsupported_delivery))
     }
 
     async fn next(&self, req: NextStepRequest) -> BrainResult<NextStepResponse> {

@@ -404,6 +404,40 @@ async fn an_issue_cycles_coding_child_is_driven_by_the_executor() {
     assert!(mock.fan_in_verified());
 }
 
+/// A `desktop-coding` child the executor would run itself never passes through the driver's
+/// step check, so its first step's v3 limits are refused before it is handed over: the child
+/// never starts and the issue cycle fails as unsupported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_coding_child_with_v3_step_limits_is_refused_before_the_executor_takes_it() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    mock.set_dev_policy(Arc::new(Policy));
+    mock.set_child_step_timeout(60_000);
+    let dir = tempfile::tempdir().unwrap();
+    let exec = Arc::new(Exec::default());
+    let svc = paid(dir.path(), &mock, exec.clone()).await;
+    let params: RunStartParams = serde_json::from_value(json!({
+        "workflow_id": "coding-child.v1",
+        "issue": {"title": "Greet the admin", "labels": ["tamma:revision"]},
+        "wait": true,
+    }))
+    .unwrap();
+    let v = svc.run_start(params).await.unwrap();
+    let saved = svc
+        .run_status(tamma_brain_client::RunIdParams {
+            run_id: v["run_id"].as_str().unwrap().to_owned(),
+        })
+        .unwrap();
+    assert_eq!(saved["status"], "failed", "{saved}");
+    assert_eq!(
+        saved["last_error_code"], "BRAIN.UNSUPPORTED_STEP",
+        "{saved}"
+    );
+    assert!(exec.children.lock().unwrap().is_empty());
+    let runs = mock.dev_runs();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].3, None, "{runs:?}");
+}
+
 /// How a [`CancelExec`] ends the `desktop-coding` child it is handed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndChild {

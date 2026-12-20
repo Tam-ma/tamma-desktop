@@ -1426,10 +1426,13 @@ impl ExactCallExecutor for DaemonExecutor {
         if ctx.cancel.is_cancelled() {
             return CallOutcome::failed("cancelled");
         }
+        let mut delivery = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
         if carries_unhonoured_v3_fields(call) {
+            // Fail closed, as any call that does not succeed: the approval is withdrawn, so
+            // no later delivery in this run ships the change this call could not deliver.
+            delivery.approved = false;
             return CallOutcome::blocked("unsupported");
         }
-        let mut delivery = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
         let outcome = match call {
             _ if tamma_brain_client::is_desktop_triage_stage(&ctx.directive.stage_id) => {
                 self.triage_call(ctx, call, &mut delivery)
@@ -1963,9 +1966,11 @@ fn run_check_confined(
 
 /// Whether `call` carries a v3 call field this executor does not honour yet (D14-6): a
 /// provider turn's `timeout_ms`, a git action's `base_ref` or `allow_detached`, a verify gate's
-/// `checks`. Such a call is refused as `unsupported`, never run without its limit or source,
-/// and an `unsupported` delivery action reports no outcome (never `denied`), so the run takes
-/// no fallback delivery. The step-level v3 fields (`timeout_ms`, `poll_interval_ms`,
+/// `checks`. Such a call is refused as `unsupported`, never run without its limit or source.
+/// It fails closed: it withdraws the change's approval (no later delivery in this executor
+/// ships it), an `unsupported` delivery action reports no outcome (never `denied`, so no
+/// fallback delivery), and the driver ends the run once it has sent that receipt
+/// (`BRAIN.UNSUPPORTED_STEP`). The step-level v3 fields (`timeout_ms`, `poll_interval_ms`,
 /// `retry_policy`, `approval_policy`, `output_schema`) are refused one level up, by the driver,
 /// before any call runs (`tamma_brain_client::driver::step_has_unhonoured_v3_fields`). Only a
 /// v3 run sends these fields, and v3 stays behind the off-by-default rollout gate.
@@ -4254,6 +4259,37 @@ mod tests {
         assert_eq!(out.status, CallStatus::Blocked);
         assert_eq!(out.note.as_deref(), Some("git_action.no_remote"));
         assert_eq!(out.action_outcome, Some(ActionOutcome::Denied));
+
+        // A delivery refused as `unsupported` (a base this client cannot honour) withdraws a
+        // verified, approved change's approval: in the same executor, no later push, pull
+        // request or merge delivers it.
+        for key in ["push", "open_pull_request", "merge"] {
+            let exec = exec_for(repo_json(with_remote.path()));
+            {
+                let mut d = exec.delivery.lock().unwrap();
+                d.verified = true;
+                d.approved = true;
+            }
+            let refused = exec.execute(
+                &ctx,
+                &ExactCall::GitAction {
+                    action_key: key.into(),
+                    allow_detached: None,
+                    base_ref: Some("origin/release".into()),
+                },
+            );
+            assert_eq!(refused.note.as_deref(), Some("unsupported"), "{key}");
+            assert!(!exec.delivery.lock().unwrap().approved, "{key}");
+            for follow_up in ["push", "open_pull_request", "merge"] {
+                let out = exec.execute(&ctx, &call(follow_up));
+                assert_eq!(out.status, CallStatus::Blocked, "{key} then {follow_up}");
+                assert_eq!(
+                    out.note.as_deref(),
+                    Some("git_action.requires_approval"),
+                    "{key} then {follow_up}"
+                );
+            }
+        }
     }
 
     #[test]
