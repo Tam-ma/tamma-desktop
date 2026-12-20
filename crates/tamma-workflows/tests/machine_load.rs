@@ -1429,6 +1429,42 @@ fn without_a_check_flow_an_unreadable_disk_lets_the_step_go_and_is_said_once() {
     assert_eq!(h.events_of(DISK_UNKNOWN_EVENT).len(), 2);
 }
 
+/// A calm machine that keeps what each read asked for.
+#[derive(Debug, Default)]
+struct Asked(Mutex<Vec<ProcessAsk>>);
+
+impl LoadSource for Asked {
+    fn read(&self, volumes: &[(VolumeRole, PathBuf)], processes: ProcessAsk) -> LoadReading {
+        self.0.lock().unwrap().push(processes);
+        let mut r = calm();
+        r.volumes = volumes
+            .iter()
+            .map(|(role, _)| (*role, Ok(roomy())))
+            .collect();
+        r
+    }
+}
+
+/// #966 re-review: without a check, the gate reads only the disk: it asks for no CPU share, so
+/// the OS takes no CPU sample and no pause.
+#[test]
+fn without_a_check_flow_the_gate_asks_for_no_cpu() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let asked = Arc::new(Asked::default());
+    wf.set_load_gate(asked.clone());
+    wf.set_shared_flows(load(&[]));
+    wf.heavy_step(None, HeavyKind::TestRun, || ()).unwrap();
+    let asks = asked.0.lock().unwrap().clone();
+    assert_eq!(
+        asks,
+        [ProcessAsk {
+            top: 0,
+            cpu_window_ms: tamma_workflows::machine::NO_CPU
+        }]
+    );
+}
+
 /// A shutdown or a cancel that comes while the gate reads the machine wins over the reading:
 /// the step is left for the restart (or ends with its run), and a volume the cut-short read
 /// could not give is not said unreadable.

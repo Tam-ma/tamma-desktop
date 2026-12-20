@@ -609,6 +609,8 @@ pub enum Unreadable {
     TimedOut,
     /// No folder to read it for (a project with none registered).
     NoFolder,
+    /// The read was not asked for it (the disk floor asks for no CPU share).
+    NotAsked,
 }
 
 /// A value of a reading, or why it is missing.
@@ -698,8 +700,12 @@ pub trait LoadSource: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessAsk {
     pub top: usize,
+    /// The longest window a CPU share may be measured over; [`NO_CPU`] asks for none.
     pub cpu_window_ms: u64,
 }
+
+/// A `cpu_window_ms` that asks for no CPU share: the read takes no CPU sample and no pause.
+pub const NO_CPU: u64 = 0;
 
 /// The OS, through `sysinfo`. One per daemon ([`OsLoad::shared`]): a process's CPU share is
 /// measured between two reads of the same `System`, at least [`MIN_CPU_WINDOW_MS`] apart.
@@ -2659,6 +2665,78 @@ mod tests {
 
     fn share_clock() -> u64 {
         SHARE_CLOCK_MS.load(Ordering::SeqCst)
+    }
+
+    static NO_CPU_CLOCK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
+
+    fn no_cpu_clock() -> u64 {
+        NO_CPU_CLOCK_MS.load(Ordering::SeqCst)
+    }
+
+    fn no_cpu_pause(ms: u64) {
+        NO_CPU_CLOCK_MS.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    /// #966 re-review: a read that asks for no CPU share (the disk floor's) takes no sample and
+    /// no pause.
+    #[test]
+    fn a_read_asking_no_cpu_takes_no_pause() {
+        let os = OsLoad::with_clock(no_cpu_clock, no_cpu_pause);
+        let ask = ProcessAsk {
+            top: 0,
+            cpu_window_ms: NO_CPU,
+        };
+        for _ in 0..2 {
+            let before = no_cpu_clock();
+            let reading = os.read(&[], ask);
+            assert_eq!(no_cpu_clock(), before, "it paused");
+            assert_eq!(reading.cpu_share, Err(Unreadable::NotAsked));
+        }
+    }
+
+    static SCAN_CLOCK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
+
+    fn scan_clock() -> u64 {
+        SCAN_CLOCK_MS.load(Ordering::SeqCst)
+    }
+
+    fn scan_pause(ms: u64) {
+        SCAN_CLOCK_MS.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    /// #966 re-review: a process scan is timed when it runs, after any pause for the CPU
+    /// sample, so its window is the time between two scans.
+    #[test]
+    fn a_process_scan_is_timed_after_the_cpu_samples_pause() {
+        let os = OsLoad::with_clock(scan_clock, scan_pause);
+        let ask = ProcessAsk {
+            top: 3,
+            cpu_window_ms: 1_000,
+        };
+        let shares = |os: &OsLoad| -> Vec<Option<f32>> {
+            os.read(&[], ask)
+                .busiest
+                .unwrap()
+                .iter()
+                .map(|p| p.cpu_percent)
+                .collect()
+        };
+        // The first scan (after the pause) starts the window.
+        assert!(shares(&os).iter().all(Option::is_none));
+        // 100 ms on, the CPU sample pauses again; the scan comes 300 ms after the last one.
+        SCAN_CLOCK_MS.fetch_add(100, Ordering::SeqCst);
+        let measured = shares(&os);
+        assert!(!measured.is_empty());
+        assert!(measured.iter().all(Option::is_some), "{measured:?}");
+    }
+
+    /// #966 re-review: the CPU sample's pause is the shortest time `sysinfo` measures over.
+    #[test]
+    fn the_cpu_samples_pause_is_what_sysinfo_needs() {
+        assert_eq!(
+            u128::from(MIN_CPU_WINDOW_MS),
+            sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.as_millis()
+        );
     }
 
     fn share_pause(ms: u64) {
