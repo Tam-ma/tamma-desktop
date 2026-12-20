@@ -71,6 +71,12 @@ in the middle of being described, and the test, never run locally without a buil
 only on CI. Deadline tests now hold the clock still for a counted number of looks and then jump,
 and assert the look count, so a new look shows up as a test failure that names it.
 
+A project without Git may not sit in a hidden folder, and tempfile names its folders
+`.tmp…`: every fixture path is hidden. The repository-list tests added a plain folder there, and
+were refused on their first CI run; the existing tests only ever added Git repositories, which
+skip that check. A test that adds a plain folder makes it in a visible temporary folder, as
+`git_init.rs` already did.
+
 A rule that decides whether a run "counts" (the throttle) is policy, so it is a flow parameter
 (`outcomes` on the trigger), not a hard-coded "no step failed".
 

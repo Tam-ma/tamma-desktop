@@ -42,14 +42,27 @@ fn search(root: &Path) -> Vec<tamma_git::repos::FoundRepo> {
         .repos
 }
 
-/// A plain project folder holding `web` and `services/api`, added as a project.
-fn shop(fx: &Fx) -> (tamma_threads::Threads, String, PathBuf) {
-    let root = fx.base.join("shop");
+/// A plain project folder holding `web` and `services/api`, added as a project. It sits in a
+/// visible temporary folder (kept alive by the returned guard): tempfile's default `.tmp…`
+/// name is a hidden folder, which a project without Git may not be in.
+fn shop(fx: &Fx) -> (tamma_threads::Threads, String, PathBuf, tempfile::TempDir) {
+    let visible = tempfile::Builder::new()
+        .prefix("tamma-test")
+        .tempdir()
+        .unwrap();
+    let root = tamma_core::paths::canonicalize(visible.path())
+        .unwrap()
+        .join("shop");
     repo(&root.join("web"));
     repo(&root.join("services/api"));
     let t = fx.threads();
     let added = ok(&t, "project.add", json!({"path": root}));
-    (t, added["project_id"].as_str().unwrap().to_owned(), root)
+    (
+        t,
+        added["project_id"].as_str().unwrap().to_owned(),
+        root,
+        visible,
+    )
 }
 
 fn names(t: &tamma_threads::Threads, id: &str) -> Vec<(String, String)> {
@@ -73,7 +86,7 @@ fn pair(name: &str, state: &str) -> (String, String) {
 #[test]
 fn found_repositories_are_recorded_once_with_names_and_facts() {
     let fx = Fx::new();
-    let (t, id, root) = shop(&fx);
+    let (t, id, root, _visible) = shop(&fx);
     let summary = t
         .record_found(&id, &search(&root), OnGone::MarkMissing, &stamp())
         .unwrap();
@@ -104,9 +117,11 @@ fn found_repositories_are_recorded_once_with_names_and_facts() {
     assert_eq!(e["projectId"], id.as_str());
     assert!(e.get("project_id").is_none(), "{e}");
     assert_eq!(e["repoIds"], json!(summary.repo_ids));
-    let base = fx.base.to_string_lossy().into_owned();
     let text = e.to_string();
-    assert!(!text.contains(&base), "a path leaked: {e}");
+    for path in [&fx.base, &root] {
+        let path = path.to_string_lossy().into_owned();
+        assert!(!text.contains(&path), "a path leaked: {e}");
+    }
     // Names come from folder names: they stay local too.
     assert!(e.get("names").is_none() && !text.contains("\"web\""), "{e}");
 }
@@ -114,7 +129,7 @@ fn found_repositories_are_recorded_once_with_names_and_facts() {
 #[test]
 fn a_repository_the_person_took_out_stays_out() {
     let fx = Fx::new();
-    let (t, id, root) = shop(&fx);
+    let (t, id, root, _visible) = shop(&fx);
     t.record_found(&id, &search(&root), OnGone::MarkMissing, &stamp())
         .unwrap();
     ok(
@@ -153,7 +168,7 @@ fn a_repository_the_person_took_out_stays_out() {
 #[test]
 fn a_repository_gone_from_disk_is_marked_missing_or_dropped_as_the_flow_says() {
     let fx = Fx::new();
-    let (t, id, root) = shop(&fx);
+    let (t, id, root, _visible) = shop(&fx);
     t.record_found(&id, &search(&root), OnGone::MarkMissing, &stamp())
         .unwrap();
     std::fs::remove_dir_all(root.join("web/.git")).unwrap();
@@ -182,7 +197,7 @@ fn a_repository_gone_from_disk_is_marked_missing_or_dropped_as_the_flow_says() {
 #[test]
 fn a_repository_the_search_did_not_reach_is_kept() {
     let fx = Fx::new();
-    let (t, id, root) = shop(&fx);
+    let (t, id, root, _visible) = shop(&fx);
     let deep = root.join("a/b/c/d/deep");
     repo(&deep);
     ok(
@@ -207,7 +222,7 @@ fn a_repository_the_search_did_not_reach_is_kept() {
 #[test]
 fn only_repository_top_folders_inside_the_project_can_be_added() {
     let fx = Fx::new();
-    let (t, id, root) = shop(&fx);
+    let (t, id, root, _visible) = shop(&fx);
     let outside = fx.base.join("elsewhere");
     repo(&outside);
     assert_eq!(
@@ -250,7 +265,7 @@ fn only_repository_top_folders_inside_the_project_can_be_added() {
 #[test]
 fn removing_the_project_removes_its_repositories() {
     let fx = Fx::new();
-    let (t, id, root) = shop(&fx);
+    let (t, id, root, _visible) = shop(&fx);
     t.record_found(&id, &search(&root), OnGone::MarkMissing, &stamp())
         .unwrap();
     ok(&t, "project.remove", json!({"project_id": id}));
@@ -260,7 +275,7 @@ fn removing_the_project_removes_its_repositories() {
 #[test]
 fn removing_and_adding_again_record_only_real_changes() {
     let fx = Fx::new();
-    let (t, id, root) = shop(&fx);
+    let (t, id, root, _visible) = shop(&fx);
     t.record_found(&id, &search(&root), OnGone::MarkMissing, &stamp())
         .unwrap();
     let before = fx.events_of(EVENT).len();
@@ -321,7 +336,7 @@ fn main_and_linked(main: &Path, linked: &Path) {
 #[test]
 fn one_repository_is_listed_once_at_its_main_checkout_when_recorded() {
     let fx = Fx::new();
-    let (t, id, root) = shop(&fx);
+    let (t, id, root, _visible) = shop(&fx);
     let main = root.join("tools");
     let linked = root.join("a-tools-copy");
     main_and_linked(&main, &linked);
@@ -358,7 +373,7 @@ fn one_repository_is_listed_once_at_its_main_checkout_when_recorded() {
 #[test]
 fn adding_a_linked_worktree_of_a_listed_repository_adds_nothing_new() {
     let fx = Fx::new();
-    let (t, id, root) = shop(&fx);
+    let (t, id, root, _visible) = shop(&fx);
     let main = root.join("tools");
     let linked = root.join("tools-copy");
     main_and_linked(&main, &linked);
@@ -381,7 +396,7 @@ fn adding_a_linked_worktree_of_a_listed_repository_adds_nothing_new() {
 #[test]
 fn adding_the_main_checkout_replaces_a_listed_linked_worktree() {
     let fx = Fx::new();
-    let (t, id, root) = shop(&fx);
+    let (t, id, root, _visible) = shop(&fx);
     let main = root.join("tools");
     let linked = root.join("tools-copy");
     main_and_linked(&main, &linked);
@@ -429,7 +444,7 @@ fn drop_worktree(main: &Path, linked: &Path) {
 #[test]
 fn a_listed_checkout_that_is_gone_moves_to_a_live_linked_worktree_when_recorded() {
     let fx = Fx::new();
-    let (t, id, root) = shop(&fx);
+    let (t, id, root, _visible) = shop(&fx);
     let (main, a, _) = two_linked_copies(&fx, &root);
     // The search lists the repository once, at one of its copies; record it at `copy-a`.
     let only_a: Vec<_> = search(&root)
@@ -466,7 +481,7 @@ fn a_listed_checkout_that_is_gone_moves_to_a_live_linked_worktree_when_recorded(
 #[test]
 fn adding_a_live_linked_worktree_moves_a_listed_checkout_that_is_gone() {
     let fx = Fx::new();
-    let (t, id, root) = shop(&fx);
+    let (t, id, root, _visible) = shop(&fx);
     let (main, a, b) = two_linked_copies(&fx, &root);
     let first = ok(
         &t,
@@ -490,7 +505,7 @@ fn adding_a_live_linked_worktree_moves_a_listed_checkout_that_is_gone() {
 #[test]
 fn a_link_to_a_folder_outside_cannot_be_added() {
     let fx = Fx::new();
-    let (t, id, root) = shop(&fx);
+    let (t, id, root, _visible) = shop(&fx);
     let outside = fx.base.join("outside-repo");
     repo(&outside);
     std::os::unix::fs::symlink(&outside, root.join("inside-link")).unwrap();
@@ -508,7 +523,7 @@ fn a_link_to_a_folder_outside_cannot_be_added() {
 #[test]
 fn a_repository_swapped_for_a_link_to_outside_is_missing() {
     let fx = Fx::new();
-    let (t, id, root) = shop(&fx);
+    let (t, id, root, _visible) = shop(&fx);
     t.record_found(&id, &search(&root), OnGone::MarkMissing, &stamp())
         .unwrap();
     let outside = fx.base.join("outside-web");
@@ -530,7 +545,7 @@ fn a_database_from_before_schema_7_opens_with_the_new_table_and_keeps_its_rows()
     let fx = Fx::new();
     let id;
     {
-        let (t, project, _) = shop(&fx);
+        let (t, project, _, _visible) = shop(&fx);
         id = project;
         drop(t);
     }
