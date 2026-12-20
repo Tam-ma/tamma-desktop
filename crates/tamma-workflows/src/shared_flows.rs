@@ -219,6 +219,18 @@ impl SharedFlow {
     }
 }
 
+/// The triggers a shared flow may start on, each with the engine version that first fires it.
+/// Every call site uses these.
+pub mod trigger {
+    /// A status question in the Orchestrator chat. The switch to `status.report` (#967b) fires
+    /// it: listed before that because the definition is published first (engine 2).
+    pub const CHAT_REQUEST: &str = "chat-request";
+    /// Desktop's Overview asks for the project's status. #967b fires it (engine 2).
+    pub const OVERVIEW_REQUEST: &str = "overview-request";
+    /// A person starts `status.report` by id. #967b fires it (engine 2).
+    pub const PERSON_REQUEST: &str = "person-request";
+}
+
 /// Every `outcome` a primitive's step gives. The steps emit these, and [`Primitive::outcomes`]
 /// lists them, so a trigger's `outcomes` are checked against what the steps really say.
 pub mod outcome {
