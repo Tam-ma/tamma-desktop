@@ -763,7 +763,7 @@ pub fn sample_check() -> Value {
         "stages": [
             {"kind": "action", "stage_id": "read", "action": "load.read",
              "params": {"top_processes": 6, "volumes": ["tamma_home", "project"],
-                        "read_timeout_ms": 1_500}},
+                        "read_timeout_ms": 1_500, "cpu_window_ms": 60_000}},
             {"kind": "action", "stage_id": "judge", "action": "load.judge",
              "params": {
                 "max_load_per_cpu": 2.5, "min_free_memory_mb": 700, "min_free_disk_mb": 1_500,
@@ -791,7 +791,7 @@ impl tamma_workflows::machine::LoadSource for CalmMachine {
     fn read(
         &self,
         volumes: &[(tamma_workflows::machine::VolumeRole, PathBuf)],
-        _top: usize,
+        _processes: tamma_workflows::machine::ProcessAsk,
     ) -> tamma_workflows::machine::LoadReading {
         const MB: u64 = 1024 * 1024;
         tamma_workflows::machine::LoadReading {

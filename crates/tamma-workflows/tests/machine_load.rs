@@ -19,8 +19,8 @@ use common::Harness;
 use serde_json::{json, Value};
 use tamma_core::long_lived::{recording, started, RecordSink, Spawned};
 use tamma_workflows::machine::{
-    BusyProcess, HeavyKind, HeavyStep, LoadReading, LoadSource, Memory, Unreadable, VolumeFree,
-    VolumeRole, CEILINGS, CHECKED_EVENT, CHECK_FLOW, DISK_UNKNOWN_EVENT, HELD_EVENT,
+    BusyProcess, HeavyKind, HeavyStep, LoadReading, LoadSource, Memory, ProcessAsk, Unreadable,
+    VolumeFree, VolumeRole, CEILINGS, CHECKED_EVENT, CHECK_FLOW, DISK_UNKNOWN_EVENT, HELD_EVENT,
 };
 use tamma_workflows::processes::{
     ProcessControl, ProcessKind, ProcessOwner, Seen, Signal, Target, ThreadStates, STOPPED_EVENT,
@@ -86,14 +86,14 @@ impl Machine {
 }
 
 impl LoadSource for Machine {
-    fn read(&self, volumes: &[(VolumeRole, PathBuf)], top: usize) -> LoadReading {
+    fn read(&self, volumes: &[(VolumeRole, PathBuf)], processes: ProcessAsk) -> LoadReading {
         *self.count.lock().unwrap() += 1;
         if self.panics.load(std::sync::atomic::Ordering::SeqCst) {
             panic!("the machine could not be read");
         }
         let mut r = self.now.lock().unwrap().clone();
         if let Ok(b) = r.busiest.as_mut() {
-            b.truncate(top);
+            b.truncate(processes.top);
         }
         r.volumes = volumes
             .iter()

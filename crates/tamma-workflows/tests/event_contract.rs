@@ -91,7 +91,7 @@ impl tamma_workflows::machine::LoadSource for NoLoad {
     fn read(
         &self,
         volumes: &[(tamma_workflows::machine::VolumeRole, std::path::PathBuf)],
-        _top: usize,
+        _processes: tamma_workflows::machine::ProcessAsk,
     ) -> tamma_workflows::machine::LoadReading {
         let roles: Vec<_> = volumes.iter().map(|(role, _)| *role).collect();
         tamma_workflows::machine::LoadReading::unreadable(

@@ -192,7 +192,7 @@ impl tamma_workflows::machine::LoadSource for Memory {
     fn read(
         &self,
         volumes: &[(tamma_workflows::machine::VolumeRole, std::path::PathBuf)],
-        _top: usize,
+        _processes: tamma_workflows::machine::ProcessAsk,
     ) -> tamma_workflows::machine::LoadReading {
         const MB: u64 = 1024 * 1024;
         tamma_workflows::machine::LoadReading {
@@ -228,7 +228,8 @@ const SAMPLE_CHECK: &str = r#"{
   "triggers": {"person-request": {}},
   "stages": [
     {"kind": "action", "stage_id": "read", "action": "load.read",
-     "params": {"top_processes": 1, "volumes": ["tamma_home"], "read_timeout_ms": 1000}},
+     "params": {"top_processes": 1, "volumes": ["tamma_home"], "read_timeout_ms": 1000,
+                "cpu_window_ms": 60000}},
     {"kind": "action", "stage_id": "judge", "action": "load.judge",
      "params": {"max_load_per_cpu": 4, "min_free_memory_mb": 1024, "min_free_disk_mb": 1,
                 "max_heavy_steps": 4,

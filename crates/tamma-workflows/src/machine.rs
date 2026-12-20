@@ -146,6 +146,9 @@ pub struct Ceilings {
     pub min_recheck_ms: u64,
     /// The most open records one read ties busy processes to.
     pub recorded_open: usize,
+    /// The oldest window a CPU share may be measured over: a share since a scan longer ago
+    /// than the flow's `cpu_window_ms` is unknown (it would say little about now).
+    pub cpu_window_ms: u64,
 }
 
 pub const CEILINGS: Ceilings = Ceilings {
@@ -163,6 +166,7 @@ pub const CEILINGS: Ceilings = Ceilings {
     recheck_ms: 60_000,
     min_recheck_ms: 250,
     recorded_open: 1_000,
+    cpu_window_ms: 600_000,
 };
 
 /// Which volume a free-space reading is for (never its path).
@@ -192,6 +196,9 @@ pub struct ReadParams {
     pub volumes: Vec<VolumeRole>,
     /// How long one read may take before it counts as unreadable.
     pub read_timeout_ms: u64,
+    /// The oldest window a busy process's CPU share is measured over; a share over an older
+    /// one is unknown.
+    pub cpu_window_ms: u64,
 }
 
 impl ReadParams {
@@ -209,6 +216,9 @@ impl ReadParams {
             read_timeout_ms: self
                 .read_timeout_ms
                 .clamp(CEILINGS.min_read_timeout_ms, CEILINGS.read_timeout_ms),
+            cpu_window_ms: self
+                .cpu_window_ms
+                .clamp(MIN_CPU_WINDOW_MS, CEILINGS.cpu_window_ms),
         }
     }
 }
@@ -655,8 +665,16 @@ fn cpus() -> u32 {
 
 /// Where readings come from (the OS, or a test's script).
 pub trait LoadSource: Send + Sync + std::fmt::Debug {
-    /// Reads the machine; `top == 0` reads no processes.
-    fn read(&self, volumes: &[(VolumeRole, PathBuf)], top: usize) -> LoadReading;
+    /// Reads the machine; `processes.top == 0` reads no processes.
+    fn read(&self, volumes: &[(VolumeRole, PathBuf)], processes: ProcessAsk) -> LoadReading;
+}
+
+/// The busy processes a read lists: the `top` busiest, each with its CPU share when it was
+/// measured over a window of [`MIN_CPU_WINDOW_MS`] to `cpu_window_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessAsk {
+    pub top: usize,
+    pub cpu_window_ms: u64,
 }
 
 /// The OS, through `sysinfo`. One per daemon ([`OsLoad::shared`]): a process's CPU share is
@@ -706,8 +724,9 @@ impl OsLoad {
 }
 
 impl LoadSource for OsLoad {
-    fn read(&self, volumes: &[(VolumeRole, PathBuf)], top: usize) -> LoadReading {
+    fn read(&self, volumes: &[(VolumeRole, PathBuf)], processes: ProcessAsk) -> LoadReading {
         use sysinfo::{Disks, ProcessRefreshKind, ProcessesToUpdate};
+        let top = processes.top;
         let mut state = crate::service::lock(&self.sys);
         state.sys.refresh_memory();
         let total = state.sys.total_memory();
@@ -988,10 +1007,13 @@ impl GateState {
 }
 
 /// The volumes (with none for a folder not known) and the process count a gate reading is of.
-type GateKey = (Vec<(VolumeRole, Option<PathBuf>)>, usize);
+type GateKey = (Vec<(VolumeRole, Option<PathBuf>)>, ProcessAsk);
 
 /// The processes a gate reading lists: it judges none.
-const GATE_TOP: usize = 0;
+const GATE_TOP: ProcessAsk = ProcessAsk {
+    top: 0,
+    cpu_window_ms: MIN_CPU_WINDOW_MS,
+};
 
 /// What the gate applies now: the check's limits, or, without a check, only the code's disk
 /// floor.
@@ -1120,7 +1142,7 @@ struct ReaderInner {
 }
 
 /// The volumes and the process count a read asks for.
-type ReadKey = (Vec<(VolumeRole, PathBuf)>, usize);
+type ReadKey = (Vec<(VolumeRole, PathBuf)>, ProcessAsk);
 
 #[derive(Debug, Default)]
 struct ReaderState {
@@ -1378,7 +1400,7 @@ impl Workflows {
         reader: &Reader,
         source: &Arc<dyn LoadSource>,
         paths: &[(VolumeRole, Option<PathBuf>)],
-        top: usize,
+        top: ProcessAsk,
         deadline: i64,
         give_up: &dyn Fn() -> bool,
     ) -> LoadReading {
@@ -1996,7 +2018,11 @@ impl Workflows {
             None => (Reader::standalone(), OsLoad::shared()),
         };
         let until = self.clock_ms().saturating_add(ms(ask.read_timeout_ms));
-        let reading = self.read_load(reader, &source, &paths, ask.top_processes, until, &|| false);
+        let processes = ProcessAsk {
+            top: ask.top_processes,
+            cpu_window_ms: ask.cpu_window_ms,
+        };
+        let reading = self.read_load(reader, &source, &paths, processes, until, &|| false);
         let (recorded, recorded_limited) = self.recorded_open(CEILINGS.recorded_open)?;
         let mut busiest = Vec::new();
         let mut owners = serde_json::Map::new();
@@ -2393,10 +2419,20 @@ mod tests {
             top_processes: 1_000,
             volumes: vec![],
             read_timeout_ms: 1,
+            cpu_window_ms: u64::MAX,
         }
         .clamped();
         assert_eq!(read.top_processes, CEILINGS.top_processes);
         assert_eq!(read.read_timeout_ms, CEILINGS.min_read_timeout_ms);
+        assert_eq!(read.cpu_window_ms, CEILINGS.cpu_window_ms);
+        let read = ReadParams {
+            top_processes: 1,
+            volumes: vec![],
+            read_timeout_ms: 1,
+            cpu_window_ms: 0,
+        }
+        .clamped();
+        assert_eq!(read.cpu_window_ms, MIN_CPU_WINDOW_MS);
     }
 
     /// A disk that stayed full fails the step whatever the flow asks, and no flow can skip the
@@ -2496,11 +2532,59 @@ mod tests {
         CLOCK_MS.load(Ordering::SeqCst)
     }
 
+    fn up_to(top: usize) -> ProcessAsk {
+        ProcessAsk {
+            top,
+            cpu_window_ms: CEILINGS.cpu_window_ms,
+        }
+    }
+
+    static HOUR_CLOCK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
+
+    fn hour_clock() -> u64 {
+        HOUR_CLOCK_MS.load(Ordering::SeqCst)
+    }
+
+    /// #966 review, item 8: a CPU share measured since a scan longer ago than the flow's
+    /// window is unknown, and the window starts again.
+    #[test]
+    fn a_cpu_share_over_a_window_older_than_the_flows_is_unknown() {
+        let os = OsLoad::with_clock(hour_clock);
+        let ask = ProcessAsk {
+            top: 3,
+            cpu_window_ms: 1_000,
+        };
+        assert!(os
+            .read(&[], ask)
+            .busiest
+            .unwrap()
+            .iter()
+            .all(|p| p.cpu_percent.is_none()));
+        HOUR_CLOCK_MS.fetch_add(500, Ordering::SeqCst);
+        assert!(os
+            .read(&[], ask)
+            .busiest
+            .unwrap()
+            .iter()
+            .all(|p| p.cpu_percent.is_some()));
+        HOUR_CLOCK_MS.fetch_add(3_600_000, Ordering::SeqCst);
+        let stale = os.read(&[], ask).busiest.unwrap();
+        assert!(!stale.is_empty());
+        assert!(stale.iter().all(|p| p.cpu_percent.is_none()));
+        HOUR_CLOCK_MS.fetch_add(1_000, Ordering::SeqCst);
+        assert!(os
+            .read(&[], ask)
+            .busiest
+            .unwrap()
+            .iter()
+            .all(|p| p.cpu_percent.is_some()));
+    }
+
     #[test]
     fn the_os_gives_a_reading_and_a_cpu_share_only_over_a_long_enough_window() {
         let here = std::env::current_dir().unwrap();
         let os = OsLoad::with_clock(test_clock);
-        let first = os.read(&[(VolumeRole::Project, here.clone())], 3);
+        let first = os.read(&[(VolumeRole::Project, here.clone())], up_to(3));
         assert!(first.cpus >= 1);
         assert!(first.memory.is_ok());
         assert!(first.volumes[0].1.is_ok());
@@ -2509,15 +2593,15 @@ mod tests {
         assert!(busy.iter().all(|p| p.cpu_percent.is_none()));
         // Too soon after the last scan: the share is unknown, and the window starts again.
         CLOCK_MS.fetch_add(MIN_CPU_WINDOW_MS - 1, Ordering::SeqCst);
-        let soon = os.read(&[], 3).busiest.unwrap();
+        let soon = os.read(&[], up_to(3)).busiest.unwrap();
         assert!(!soon.is_empty());
         assert!(soon.iter().all(|p| p.cpu_percent.is_none()));
         CLOCK_MS.fetch_add(MIN_CPU_WINDOW_MS, Ordering::SeqCst);
-        let second = os.read(&[], 3).busiest.unwrap();
+        let second = os.read(&[], up_to(3)).busiest.unwrap();
         assert!(!second.is_empty());
         assert!(second.iter().all(|p| p.cpu_percent.is_some()));
         // No process scan when none is asked for.
-        assert_eq!(os.read(&[], 0).busiest, Ok(Vec::new()));
+        assert_eq!(os.read(&[], up_to(0)).busiest, Ok(Vec::new()));
     }
 
     #[test]
