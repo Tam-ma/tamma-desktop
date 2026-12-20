@@ -1049,10 +1049,21 @@ fn a_start_stops_what_ended_runs_left_before_it_once_per_project() {
         assert_eq!(row_end(&h, id).as_deref(), Some("stopped"));
     }
     assert_eq!(row_end(&h, kept).as_deref(), Some("stopped"));
-    let runs: Vec<(Value, Value)> = h
+    // Each project's stop runs on its own, so their reports come in any order: once each.
+    let mut runs: Vec<(String, String)> = h
         .events_of(REPORT_EVENT)
         .iter()
-        .map(|e| (e["projectId"].clone(), e["trigger"].clone()))
+        .map(|e| {
+            (
+                e["projectId"].as_str().unwrap_or_default().to_owned(),
+                e["trigger"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    runs.sort();
+    let runs: Vec<(Value, Value)> = runs
+        .into_iter()
+        .map(|(p, t)| (json!(p), json!(t)))
         .collect();
     assert_eq!(
         runs,
