@@ -851,15 +851,16 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   }
 
   const activeRun = waitingRun ?? runningRun;
-  if (activeRun?.currentStageId) {
+  if (activeRun?.status === "running" && activeRun.waitingForMachine) {
+    // Held at the load gate: said whether or not the run has named its step yet.
+    proj.currentTask = machineWaitText(activeRun.waitingForMachine);
+  } else if (activeRun?.currentStageId) {
     const stageTitle = workflowStageMeta(activeRun.currentStageId).title;
     proj.currentTask = activeRun.status === "escalated"
       ? `Needs you · ${stageTitle}`
       : activeRun.status === "waiting" && activeRun.waitingForLimits
         ? limitsWaitText(activeRun.waitingForLimits)
-        : activeRun.status === "running" && activeRun.waitingForMachine
-          ? machineWaitText(activeRun.waitingForMachine)
-          : stageTitle;
+        : stageTitle;
   } else if (!activeRun && runs.length > 0 && activeSubs.length === 0) {
     proj.currentTask = "";
   }
@@ -2597,7 +2598,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         const over = Array.isArray(p["over"]) ? p["over"].filter((l): l is string => typeof l === "string") : [];
         run.waitingForMachine = { limits: over };
       } else if (outcome && MACHINE_GATE_ENDS.has(outcome)) {
+        const was = run.waitingForMachine;
         delete run.waitingForMachine;
+        // The project's line said the hold: it goes with it (a run with a step gets its step back).
+        const proj = state.projects.find((x) => x.id === run.projectId);
+        if (was && proj?.currentTask === machineWaitText(was)) proj.currentTask = "";
       } else {
         return;
       }
