@@ -479,6 +479,17 @@ pub(super) fn snapshot(deadline: Instant) -> ProbeSnapshot {
 mod tests {
     use super::*;
 
+    /// #965 review: a read of nothing is an empty group only when the group is not there.
+    #[test]
+    fn an_empty_group_listing_is_gone_only_when_no_such_group_exists() {
+        assert_eq!(group_listing(0, &[0; 4], || true), Some(Vec::new()));
+        assert_eq!(group_listing(0, &[0; 4], || false), None);
+        assert_eq!(group_listing(-1, &[0; 4], || true), None);
+        assert_eq!(group_listing(8, &[5, 6, 0, 0], || false), Some(vec![5, 6]));
+        // A byte count past the buffer is not read past it.
+        assert_eq!(group_listing(64, &[5, 6], || false), None);
+    }
+
     #[test]
     fn a_child_that_ended_is_a_zombie_until_it_is_collected() {
         let mut child = tamma_core::process::Cmd::new("/bin/sleep")

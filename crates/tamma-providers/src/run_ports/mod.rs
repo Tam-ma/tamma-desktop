@@ -1114,16 +1114,16 @@ mod tests {
         let zombie = "4243 (Z (Z) Z) Z 1010 4243 1010 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 987655";
         assert_eq!(linux_procfs::parse_proc_stat_zombie(zombie), Some(true));
         assert_eq!(linux_procfs::parse_proc_stat_zombie("no paren"), None);
-        // The process group (field 5) and whether the process is a zombie.
+        // The process id, its group (field 5) and whether it is a zombie.
         assert_eq!(
-            linux_procfs::parse_proc_stat_group(stat),
-            Some((4242, false))
+            linux_procfs::parse_proc_stat_member(stat),
+            Some((4242, 4242, false))
         );
         assert_eq!(
-            linux_procfs::parse_proc_stat_group(zombie),
-            Some((4243, true))
+            linux_procfs::parse_proc_stat_member(zombie),
+            Some((4243, 4243, true))
         );
-        assert_eq!(linux_procfs::parse_proc_stat_group("no paren"), None);
+        assert_eq!(linux_procfs::parse_proc_stat_member("no paren"), None);
 
         let status = "Name:\tnode\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n";
         assert_eq!(linux_procfs::parse_proc_status_uid(status), Some(1000));
@@ -1342,5 +1342,48 @@ n*:4001
             "curl --unix-socket /var/run/docker.sock http://x"
         ));
         assert!(!mentions_loopback("curl https://example.com"));
+    }
+
+    /// #965 review: the group listing over `/proc` texts, on every platform.
+    #[test]
+    fn a_group_listing_says_its_running_members_and_never_guesses() {
+        use std::io::{Error, ErrorKind};
+        let line = |pid: u32, state: &str, group: u32| {
+            format!("{pid} (my (tricky) srv) {state} 1 {group} {group} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 987654")
+        };
+        let ok = |t: String| -> std::io::Result<String> { Ok(t) };
+        // A running member.
+        assert_eq!(
+            linux_procfs::live_group_members([ok(line(10, "S", 7)), ok(line(11, "S", 8))], 7),
+            Some(vec![10])
+        );
+        // Only a zombie left: no running member.
+        assert_eq!(
+            linux_procfs::live_group_members([ok(line(10, "Z", 7))], 7),
+            Some(Vec::new())
+        );
+        // A process that ended before its line was read is not a member.
+        assert_eq!(
+            linux_procfs::live_group_members(
+                [Err(Error::from(ErrorKind::NotFound)), ok(line(12, "R", 7))],
+                7
+            ),
+            Some(vec![12])
+        );
+        // A listing or read error, or a line that does not parse: the OS did not say.
+        assert_eq!(
+            linux_procfs::live_group_members(
+                [
+                    ok(line(10, "S", 7)),
+                    Err(Error::from(ErrorKind::PermissionDenied))
+                ],
+                7
+            ),
+            None
+        );
+        assert_eq!(
+            linux_procfs::live_group_members([ok("garbage".to_owned())], 7),
+            None
+        );
     }
 }

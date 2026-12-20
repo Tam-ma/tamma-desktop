@@ -1733,6 +1733,8 @@ mod tests {
         group_after_term: Option<Option<bool>>,
         /// What the group is after a `KILL` to it (`None`: unchanged).
         group_after_kill: Option<Option<bool>>,
+        /// Whether every running process of the group started at or after its leader.
+        members_since: Option<bool>,
         /// Every signal and wait, in the order they happened.
         log: Mutex<Vec<Op>>,
     }
@@ -1756,6 +1758,7 @@ mod tests {
                 group_live: Mutex::new(Some(false)),
                 group_after_term: None,
                 group_after_kill: Some(Some(false)),
+                members_since: Some(true),
                 log: Mutex::new(Vec::new()),
             }
         }
@@ -1854,6 +1857,9 @@ mod tests {
         }
         fn wait_group_gone(&self, group: u32, _within: Duration) -> bool {
             self.group_alive(group) == Some(false)
+        }
+        fn group_started_since(&self, _group: u32, _start: u64) -> Option<bool> {
+            self.members_since
         }
         fn boot_id(&self) -> Option<String> {
             self.boot.clone()
@@ -2202,7 +2208,7 @@ mod tests {
             &mut StopBudget::new(CEILINGS.total_stop_ms),
             &|_| true,
             &mut |rows| {
-                intended.extend(rows.iter().map(|r| r.id));
+                intended.extend(rows.iter().map(|(r, _)| r.id));
                 false
             },
         );
@@ -2340,12 +2346,17 @@ mod tests {
         let os = Fake::alive(111);
         let r = row(4242, 111, false);
         let mut intents = 0;
+        // Ended when the `TERM` is sent; live again after the wait.
+        let asked = std::cell::Cell::new(0);
         let out = stop_batch(
             &os,
             &[(&r, one(4242))],
             &ASK,
             &mut StopBudget::new(CEILINGS.total_stop_ms),
-            &|_| false,
+            &|_| {
+                asked.set(asked.get() + 1);
+                asked.get() == 1
+            },
             &mut |_| {
                 intents += 1;
                 true
@@ -2355,6 +2366,95 @@ mod tests {
         assert_eq!(os.sent(), [(one(4242), Signal::Term)]);
         assert_eq!(intents, 0, "no kill intent either");
         assert_eq!(Stopped::KeptLive.end(), None);
+    }
+
+    /// #965 review 2: a run that came back after the list but before the `TERM` is not asked.
+    #[test]
+    fn a_target_whose_run_is_live_at_the_term_gets_nothing() {
+        let os = Fake::alive(111);
+        let r = row(4242, 111, false);
+        let out = stop_batch(
+            &os,
+            &[(&r, one(4242))],
+            &ASK,
+            &mut StopBudget::new(CEILINGS.total_stop_ms),
+            &|_| false,
+            &mut |_| true,
+        );
+        assert_eq!(out, [Stopped::KeptLive]);
+        assert!(os.sent().is_empty());
+    }
+
+    /// #965 review 2: the group-by-id path never reaches the daemon's own group.
+    #[cfg(unix)]
+    #[test]
+    fn the_daemons_own_group_is_never_signalled_by_its_id() {
+        let own = own_group().unwrap();
+        let mut os = Fake::leader_with_a_member_that_traps_term(111);
+        *os.now.lock().unwrap() = Seen::Gone;
+        os.group = Some(own);
+        assert_eq!(stop_one(&os, &row(own, 111, true), &ASK), Stopped::Refused);
+        assert!(os.sent().is_empty());
+    }
+
+    /// #965 review 2: a group with a process older than its recorded leader is not Tamma's
+    /// group (its id was taken again): nothing is sent, at the `TERM` or at the kill.
+    #[test]
+    fn a_group_with_a_process_older_than_its_leader_is_never_signalled_by_its_id() {
+        for since in [Some(false), None] {
+            let mut os = Fake::leader_with_a_member_that_traps_term(111);
+            *os.now.lock().unwrap() = Seen::Gone;
+            os.members_since = since;
+            assert_eq!(
+                stop_one(&os, &row(4242, 111, true), &ASK),
+                Stopped::Unverifiable,
+                "{since:?}"
+            );
+            assert!(os.sent().is_empty());
+        }
+        // The leader ends on the `TERM`; by the kill its group's id names an older process.
+        let mut os = Fake::leader_with_a_member_that_traps_term(111);
+        os.members_since = Some(false);
+        assert_eq!(
+            stop_one(&os, &row(4242, 111, true), &ASK),
+            Stopped::Unverifiable
+        );
+        assert_eq!(os.sent(), [(group(4242), Signal::Term)]);
+    }
+
+    /// #965 review 2: no kill intent for a target no kill would reach, and the intent says
+    /// whether it goes to the group.
+    #[test]
+    fn a_kill_intent_names_only_targets_a_kill_reaches_and_says_the_group() {
+        let mut os = Fake::leader_with_a_member_that_traps_term(111);
+        os.group_after_term = Some(None);
+        let mut intended = Vec::new();
+        let out = stop_batch(
+            &os,
+            &[(&row(4242, 111, true), group(4242))],
+            &ASK,
+            &mut StopBudget::new(CEILINGS.total_stop_ms),
+            &|_| true,
+            &mut |rows| {
+                intended.extend(rows.iter().map(|(r, t)| (r.id, t.group)));
+                true
+            },
+        );
+        assert_eq!(out, [Stopped::StillRunning]);
+        assert!(intended.is_empty(), "{intended:?}");
+        let os = Fake::leader_with_a_member_that_traps_term(111);
+        stop_batch(
+            &os,
+            &[(&row(4242, 111, true), group(4242))],
+            &ASK,
+            &mut StopBudget::new(CEILINGS.total_stop_ms),
+            &|_| true,
+            &mut |rows| {
+                intended.extend(rows.iter().map(|(r, t)| (r.id, t.group)));
+                true
+            },
+        );
+        assert_eq!(intended, [(1, true)]);
     }
 
     #[test]
