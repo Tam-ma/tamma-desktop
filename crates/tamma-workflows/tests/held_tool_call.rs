@@ -61,6 +61,7 @@ fn held_tool_call_allows_within_dial_and_records_audit_event() {
         started_at: None,
         deadline: None,
         decision_key: None,
+        out_of_time: None,
     };
     let decision = wf
         .authorize_held_tool_call(Some(&row), &call, || false)
@@ -112,6 +113,7 @@ fn held_tool_call_denies_hard_refusal_and_disabled_policy_immediately() {
         started_at: None,
         deadline: None,
         decision_key: None,
+        out_of_time: None,
     };
     let res = wf
         .authorize_held_tool_call(Some(&row), &secret_call, || false)
@@ -142,6 +144,7 @@ fn held_tool_call_denies_hard_refusal_and_disabled_policy_immediately() {
         started_at: None,
         deadline: None,
         decision_key: None,
+        out_of_time: None,
     };
     let res = wf
         .authorize_held_tool_call(Some(&row), &role_call, || false)
@@ -194,6 +197,7 @@ fn held_tool_call_escalates_above_dial_and_honors_person_accept_and_deny() {
                 started_at: None,
                 deadline: None,
                 decision_key: None,
+                out_of_time: None,
             };
             wf_worker
                 .authorize_held_tool_call(Some(&row_worker), &call, || false)
@@ -297,6 +301,7 @@ fn held_tool_call_rules_decision_p99_reports_against_100ms_target() {
                 started_at: None,
                 deadline: None,
                 decision_key: None,
+                out_of_time: None,
             }
         } else {
             HeldToolCall {
@@ -311,6 +316,7 @@ fn held_tool_call_rules_decision_p99_reports_against_100ms_target() {
                 started_at: None,
                 deadline: None,
                 decision_key: None,
+                out_of_time: None,
             }
         };
         let t0 = Instant::now();
@@ -400,6 +406,7 @@ fn read_under_dial(key: &str) -> HeldToolCall<'_> {
         started_at: Some(started),
         deadline: Some(started + std::time::Duration::from_millis(100)),
         decision_key: Some(key),
+        out_of_time: None,
     }
 }
 
@@ -795,6 +802,7 @@ impl tamma_providers::driver::ApprovalHandler for EscalatingHeldHandler {
             started_at: Some(Instant::now()),
             deadline: None,
             decision_key: Some(gate.decision_key()),
+            out_of_time: None,
         };
         match self.wf.authorize_held_tool_call_with_commit(
             Some(&self.row),
@@ -967,6 +975,7 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
                 started_at: Some(Instant::now()),
                 deadline: None,
                 decision_key: Some(gate_worker.decision_key()),
+                out_of_time: None,
             };
             let claims = std::sync::atomic::AtomicUsize::new(0);
             let res = wf_worker.authorize_held_tool_call_with_commit(
@@ -1218,6 +1227,7 @@ impl tamma_providers::driver::ApprovalHandler for DelayedPostClaimHandler {
             started_at: Some(Instant::now()),
             deadline: None,
             decision_key: Some(gate.decision_key()),
+            out_of_time: None,
         };
         let res = self.wf.authorize_held_tool_call_with_commit(
             Some(&self.row),
@@ -1333,6 +1343,7 @@ fn held_tool_call_worker_win_waits_past_2s_and_automated_approval_respects_timeo
             started_at: Some(Instant::now()),
             deadline: None,
             decision_key: Some(gate.decision_key()),
+            out_of_time: None,
         };
         let decision = wf
             .authorize_held_tool_call_with_commit(
@@ -1379,6 +1390,7 @@ fn held_tool_call_past_target_keeps_the_rules_outcome_and_warns() {
         started_at: Some(past_deadline - std::time::Duration::from_millis(100)),
         deadline: Some(past_deadline),
         decision_key: Some(key),
+        out_of_time: None,
     };
 
     // 1) Past the target with NO workflow inbox -> still allowed (never turned into a denial).
@@ -1472,6 +1484,7 @@ fn held_tool_call_past_target_keeps_the_rules_outcome_and_warns() {
             started_at: Some(past_deadline - std::time::Duration::from_millis(100)),
             deadline: Some(past_deadline),
             decision_key: None,
+            out_of_time: None,
         };
         let res = wf
             .authorize_held_tool_call(Some(&row), &call, || false)
@@ -1709,6 +1722,7 @@ fn held_tool_call_worker_send_failure_recovers_durable_decision_in_bounded_time(
                 started_at: Some(Instant::now()),
                 deadline: None,
                 decision_key: Some(gate.decision_key()),
+                out_of_time: None,
             };
             let res = self
                 .wf
@@ -1868,6 +1882,7 @@ fn held_tool_call_slow_commit_never_delays_or_changes_an_automatic_allow() {
                 started_at: Some(gate_ctx.started_at),
                 deadline: Some(gate_ctx.deadline),
                 decision_key: Some(gate.decision_key()),
+                out_of_time: None,
             };
             match self.wf.authorize_held_tool_call_with_commit(
                 self.row.as_ref(),
@@ -2039,6 +2054,7 @@ fn held_tool_call_bounded_recovery_denies_within_its_wall_time_while_the_writer_
                 started_at: Some(started),
                 deadline: Some(started + std::time::Duration::from_millis(100)),
                 decision_key: Some(gate.decision_key()),
+                out_of_time: None,
             };
             let _ = self
                 .wf
@@ -2148,6 +2164,7 @@ fn held_tool_call_rollback_escalation_does_not_publish_task_after_timeout() {
                 started_at: Some(gate_ctx.started_at),
                 deadline: Some(gate_ctx.deadline),
                 decision_key: Some(gate.decision_key()),
+                out_of_time: None,
             };
             match self.wf.authorize_held_tool_call_with_commit(
                 Some(&self.row),

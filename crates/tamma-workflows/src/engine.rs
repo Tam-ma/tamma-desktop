@@ -2350,6 +2350,9 @@ pub(crate) struct StartParams {
     preview_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     visual_verify: Option<Value>,
+    /// What a step's tool call whose check ran out of time gets ([`crate::tool_checks`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_checks: Option<crate::tool_checks::ToolChecks>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) brief: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2740,6 +2743,7 @@ impl Workflows {
                 "repo_id": p.repo_id, "repo_path": repo_path, "base_ref": p.base_ref,
                 "test_command": p.test_command, "lint_command": p.lint_command, "build_command": p.build_command,
                 "preview_command": p.preview_command, "preview_url": p.preview_url, "visual_verify": p.visual_verify,
+                "tool_checks": p.tool_checks,
                 "brief": p.brief, "title": p.title, "input": p.input,
                 "started_by": principal, "confirmed_commands": confirmed, "captures_chat_inputs": true,
                 "requirements": requirements_run.as_ref().map(|run_id| json!({"state": "gathering", "run_id": run_id})),
@@ -7571,6 +7575,9 @@ pub struct HeldToolCall<'a> {
     /// rows (`outcome: "proceed" | "refuse"`) so the caller can recover a durably committed
     /// decision in bounded time if the worker's in-memory channel fails after `WORKER_WON`.
     pub decision_key: Option<&'a str>,
+    /// The check that ran out of time when the call is refused or held because of it (#1008):
+    /// recorded on its decision as `outOfTime`.
+    pub out_of_time: Option<&'static str>,
 }
 
 /// How a held tool call was denied without a decision of the rules or the person, for its
@@ -7900,6 +7907,9 @@ impl Workflows {
                 ("outsideAllowlist", json!(true)),
                 ("overTarget", json!(over)),
             ];
+            if let Some(check) = call.out_of_time {
+                extra.push(("outOfTime", json!(check)));
+            }
             if matches!(
                 audit.outcome,
                 DecisionOutcome::Proceed | DecisionOutcome::Refuse
