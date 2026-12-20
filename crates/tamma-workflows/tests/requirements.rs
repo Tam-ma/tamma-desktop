@@ -2185,7 +2185,7 @@ fn a_waiting_yes_never_approves_through_the_orchestrator_what_it_was_asked_later
         if written_before_the_question {
             queue_message(&wf, "yes");
         }
-        let (work, run) = held_approval(&h, &model, &wf);
+        let (work, run) = held_approval(&h, &model, &wf, &[]);
         set_dial(&wf, 100);
         tamma_says(&h, "", vec![ask("Approve these requirements?")]);
         let (wake, _) = ask_wakes(&h).remove(0);
@@ -2227,7 +2227,7 @@ fn the_orchestrator_still_answers_by_itself_on_a_turn_for_an_older_message() {
     let wf = open(&h, &model, None, 3);
     set_dial(&wf, 50);
     queue_message(&wf, "How is it going?");
-    let (work, run) = held_approval(&h, &model, &wf);
+    let (work, run) = held_approval(&h, &model, &wf, &[]);
     set_dial(&wf, 100);
     tamma_says(
         &h,
@@ -5181,7 +5181,14 @@ fn the_orchestrator_answers_the_requirements_questions_and_approves_them() {
 }
 
 /// Requirements written on an assumption wait for approval, held for the Orchestrator.
-fn held_approval(h: &Harness, model: &Arc<Model>, wf: &Workflows) -> (String, String) {
+/// Requirements held for the Orchestrator's approval. Ones that state `assumptions` only the
+/// person may approve.
+fn held_approval(
+    h: &Harness,
+    model: &Arc<Model>,
+    wf: &Workflows,
+    assumptions: &[&str],
+) -> (String, String) {
     let woken: Arc<Mutex<Vec<String>>> = Arc::default();
     let sink = woken.clone();
     wf.set_waker(Arc::new(move |_project: String, message: String| {
@@ -5191,7 +5198,7 @@ fn held_approval(h: &Harness, model: &Arc<Model>, wf: &Workflows) -> (String, St
         "write",
         json!({"issueId": "local", "criteria": [
             {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
-            "summary": "Invoice export.", "outOfScope": [], "assumptions": ["Totals round half up to the cent."]}),
+            "summary": "Invoice export.", "outOfScope": [], "assumptions": assumptions}),
     );
     let (work, run) = start(
         wf,
@@ -5298,7 +5305,7 @@ fn the_persons_message_while_a_question_is_held_goes_to_the_orchestrator_not_the
     let model = Model::new();
     let wf = open(&h, &model, None, 3);
     set_dial(&wf, 100);
-    let (_, run) = held_approval(&h, &model, &wf);
+    let (_, run) = held_approval(&h, &model, &wf, &["Totals round half up to the cent."]);
     // The person writes while the Orchestrator holds the approval: it is a chat turn for the
     // Orchestrator, never an unseen answer to the run.
     tamma_says(&h, "I am looking at the requirements now.", vec![]);
