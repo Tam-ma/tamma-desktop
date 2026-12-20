@@ -8967,19 +8967,13 @@ mod tests {
     /// this partial clone outright. Past every settings check (the reader built on the
     /// checkout's own, unguarded git), the read of the missing base blob still runs no
     /// `uploadpack`: `GuardedRead` itself sets `GIT_NO_LAZY_FETCH`. The same read with plain git
-    /// does run it, so the fixture is one that fetches. Needs a git that honours the variable
-    /// ([`tamma_git::repo_guard::LAZY_FETCH_GUARD_MIN`]); skipped on an older one.
+    /// does run it, so the fixture is one that fetches. The read past the settings check needs a
+    /// git that honours the variable ([`tamma_git::repo_guard::lazy_fetch_guard_available`]); on
+    /// an older one that part reports SKIPPED, and the refusal and the control still run.
     #[cfg(unix)]
     #[test]
     fn a_missing_object_is_never_fetched_even_past_the_settings_check() {
         let repo = Repo::new(&[("docs/RULES.md", "Do not print logs from handlers.\n")]);
-        if !tamma_git::repo_guard::lazy_fetch_guard_available(repo.git.version()) {
-            eprintln!(
-                "skipped: {} does not honour GIT_NO_LAZY_FETCH",
-                repo.git.version()
-            );
-            return;
-        }
         let keep = tempfile::tempdir().unwrap();
         let (prog, ran) = marker_program(keep.path(), "uploadpack", "exit 1");
         let blob = String::from_utf8(
@@ -9016,17 +9010,24 @@ mod tests {
             tamma_git::repo_guard::refused_as_partial_clone(&refused),
             "{refused:?}"
         );
-        let r = NaRepo {
-            read: GuardedRead {
-                git: repo.git.clone(),
+        if tamma_git::repo_guard::lazy_fetch_guard_available(&repo.git, repo.dir.path()) {
+            let r = NaRepo {
+                read: GuardedRead {
+                    git: repo.git.clone(),
+                    root: repo.dir.path(),
+                    scratch: tempfile::tempdir().unwrap(),
+                },
                 root: repo.dir.path(),
-                scratch: tempfile::tempdir().unwrap(),
-            },
-            root: repo.dir.path(),
-            base: "HEAD",
-        };
-        assert_eq!(r.base_file("docs/RULES.md"), None);
-        assert!(!ran.exists(), "a missing object was fetched");
+                base: "HEAD",
+            };
+            assert_eq!(r.base_file("docs/RULES.md"), None);
+            assert!(!ran.exists(), "a missing object was fetched");
+        } else {
+            eprintln!(
+                "SKIPPED (the read past the settings check): {} does not honour GIT_NO_LAZY_FETCH",
+                repo.git.version()
+            );
+        }
 
         // Control: plain git does fetch it, through the checkout's own `uploadpack`.
         let plain = repo

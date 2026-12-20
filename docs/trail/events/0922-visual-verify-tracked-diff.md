@@ -89,17 +89,32 @@ Round 6 (review of round 5):
 - **S1:** a checkout's own `protocol.<name>.allow=always` (`ftp`, a `foo::` remote helper)
   beat `-c protocol.allow=never`. Checks without `network` now set `GIT_ALLOW_PROTOCOL`
   empty, which beats every setting.
-- **S2:** `GIT_NO_LAZY_FETCH` needs git 2.45.0 (`RelNotes/2.45.0.adoc`; `git.txt` at
-  v2.45.0), not 2.44. Older git is not refused (Ubuntu 22.04 ships 2.34): with complete
-  partial-clone detection a non-partial checkout never lazy-fetches. A git older than
-  2.45.0 is recorded once as `REPO_GUARD.LAZY_FETCH_GUARD_UNAVAILABLE` (a `tracing` event;
-  tamma-git has no workflow event sink), and the deeper-layer test skips below it.
+- **S2:** `GIT_NO_LAZY_FETCH` needs git 2.45.0 (`Documentation/RelNotes/2.45.0.txt`;
+  `git.txt` at v2.45.0), not 2.44. Older git is not refused (Ubuntu 22.04 ships 2.34): with
+  complete partial-clone detection (see round 7) a non-partial checkout never lazy-fetches.
+  Round 7 replaced the version-string gate with a probe (`git --no-lazy-fetch version`
+  exits 0 on a git that has the guard). A git without it is recorded once as
+  `REPO_GUARD.LAZY_FETCH_GUARD_UNAVAILABLE` (a `tracing` event; tamma-git has no workflow
+  event sink), and on it the deeper-layer test reports SKIPPED for the guarded read while
+  the refusal and the control still run.
 - **S3:** `GuardedRead::new` had its own stricter promisor check. `for_checks` is now the
   one detector. A non-partial checkout missing an object is tested through the real
   `NaRepo::new` path, and the partial-clone test has a control: plain git does fetch.
 - **Nits:** a stale doc fixed; `ls-files --stage` lines without a tab fail closed instead of
   panicking; the "settings could not be read" arms are tested with a git that exits 2;
   `partial_clone_asks_and_says_why` also runs with a bare key.
+
+Round 7 (re-check of round 6):
+- **Blocker:** `remote.<name>.partialCloneFilter` alone makes a promisor remote, whatever
+  its value (empty, `no`, `0` are filters) and even beside `promisor = false`. The detector
+  read only `promisor`, so such a checkout passed and could lazy-fetch on an older git. The
+  regex now also matches `partialclonefilter`, and any such record is a partial clone from
+  the key alone. Real-git tests through `for_checks` cover it alone, empty, beside
+  `promisor=false`, and a promisor key in an `include.path` file and in `config.worktree`,
+  each with and without `network`; they were pushed failing first.
+- The offline `-c protocol.*=never` / `core.sshCommand=false` list was redundant with the
+  empty `GIT_ALLOW_PROTOCOL` (the floor) and is gone; the test reads that the variable is
+  set and empty offline.
 
 ## What we learned
 - Git reads a bare boolean key (`promisor` with no `=`) as true, and
