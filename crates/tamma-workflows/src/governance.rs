@@ -1070,9 +1070,10 @@ mod tests {
         // Every action asks at dial 0 but the plain reads, which are level 0 (owner's rule:
         // reads are level 0 and never ask), and Tamma's own wrappers for the MCP servers the
         // person added (list, call, start): those are level 0 because the tool call they carry
-        // is decided on its own, as `mcp__<server>__<tool>`. The shared flows' primitives
-        // over Tamma's own records are level 0 too (owner's dial: finding a project's
-        // repositories and stopping what Tamma itself recorded never asks).
+        // is decided on its own, as `mcp__<server>__<tool>`. The repository search of the shared
+        // flow `project.repos.discover` is a read, and its record is Tamma's own bookkeeping
+        // (owner ruling on #947): both level 0. So are the list and the stop of what Tamma
+        // itself recorded (owner's dial: stopping Tamma's own recorded things never asks).
         let mut reads = Vec::new();
         for desc in &cat.descriptors {
             let r = resolve_threshold(cat, &policy, &desc.key, 0);

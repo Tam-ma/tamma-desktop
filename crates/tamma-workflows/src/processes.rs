@@ -55,6 +55,8 @@ pub const RECORDED_EVENT: &str = "PROJECT.PROCESS.RECORDED";
 pub const CLOSED_EVENT: &str = "PROJECT.PROCESS.CLOSED";
 /// Recorded before `processes.stop` signals a process: the intent, written first.
 pub const STOPPING_EVENT: &str = "PROJECT.PROCESS.STOPPING";
+/// A program Tamma started that it could not record (no boot id to match it by later).
+pub const NOT_RECORDED_EVENT: &str = "PROJECT.PROCESS.NOT_RECORDED";
 /// Recorded once per process the `processes.stop` step acted on.
 pub const STOPPED_EVENT: &str = "PROJECT.PROCESS.STOPPED";
 /// Recorded by `processes.report`: what the run did, in counts.
@@ -219,15 +221,21 @@ impl ProcessControl for OsProcesses {
 
     fn signal(&self, target: Target, start: u64, signal: Signal) -> std::io::Result<()> {
         #[cfg(target_os = "linux")]
-        if !target.group {
+        if let Some(fd) = pidfd::open(target.pid) {
             // The pidfd names this very process from here on: checked once it is open, the
             // signal cannot reach a process that took the id meanwhile.
-            if let Some(fd) = pidfd::open(target.pid) {
-                if self.seen(target.pid) != Seen::Alive(start) {
-                    return Err(std::io::ErrorKind::NotFound.into());
-                }
+            if self.seen(target.pid) != Seen::Alive(start) {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            if !target.group {
                 return pidfd::send(&fd, signal);
             }
+            // A group is signalled by its id, which is its leader's: while the leader has not
+            // ended (its pidfd says so right before), that id names no other process or group.
+            if pidfd::wait_exit(&fd, Duration::ZERO) != Some(false) {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            return os_signal(target, signal);
         }
         if self.seen(target.pid) != Seen::Alive(start) {
             return Err(std::io::ErrorKind::NotFound.into());
@@ -637,23 +645,47 @@ impl StopBudget {
     }
 }
 
+/// When a signal failed because no such process is there any more (`ESRCH`, or the id now
+/// names another process), how the recorded process is seen now; `None` for any other failure.
+fn exited_meanwhile(
+    control: &dyn ProcessControl,
+    row: &RecordedRow,
+    e: &std::io::Error,
+) -> Option<Seen> {
+    #[cfg(unix)]
+    let no_such = e.raw_os_error() == Some(nix::errno::Errno::ESRCH as i32);
+    #[cfg(not(unix))]
+    let no_such = false;
+    if !(no_such || e.kind() == std::io::ErrorKind::NotFound) {
+        return None;
+    }
+    match control.seen(row.pid) {
+        Seen::Alive(start) if start == row.start_time => None,
+        Seen::Alive(_) => Some(Seen::Gone),
+        seen => Some(seen),
+    }
+}
+
 /// Stops a batch of processes [`check`] cleared: asks each one (`TERM`), waits once for all of
-/// them, then ends those still running (`KILL`) when the flow says so, each verified again
-/// right before. The waits come out of `budget`.
+/// them, then ends those still running (`KILL`) when the flow says so and enough of `budget`
+/// is left to see the kill land, each verified again right before and only once
+/// `intend_kill` wrote the intent. The waits come out of `budget`.
 pub fn stop_batch(
     control: &dyn ProcessControl,
     batch: &[(&RecordedRow, Target)],
     ask: &StopParams,
     budget: &mut StopBudget,
+    intend_kill: &mut dyn FnMut(&[&RecordedRow]) -> bool,
 ) -> Vec<Stopped> {
     let ask = ask.clamped();
     let mut out: Vec<Option<Stopped>> = vec![None; batch.len()];
     for (i, (row, target)) in batch.iter().enumerate() {
-        if control
-            .signal(*target, row.start_time, Signal::Term)
-            .is_err()
-        {
-            out[i] = Some(Stopped::SignalFailed);
+        if let Err(e) = control.signal(*target, row.start_time, Signal::Term) {
+            out[i] = Some(match exited_meanwhile(control, row, &e) {
+                Some(Seen::Unknown) => Stopped::Unverifiable,
+                Some(_) => Stopped::AlreadyGone,
+                None => Stopped::SignalFailed,
+            });
         }
     }
     let deadline = Instant::now() + budget.take(ask.grace_ms);
@@ -666,31 +698,54 @@ pub fn stop_batch(
         }
     }
     let mut killed = vec![false; batch.len()];
+    // A kill is confirmed within what is left of the step's waits: with less than the grace
+    // floor left, nothing is killed and the process is said to be still running.
+    let mut may_kill = ask.kill_after_grace && budget.left_ms >= MIN_GRACE_MS;
+    if may_kill {
+        // The intent first: a kill whose intent cannot be written is not sent.
+        let to_kill: Vec<&RecordedRow> = batch
+            .iter()
+            .zip(&out)
+            .filter(|(_, o)| o.is_none())
+            .map(|((row, _), _)| *row)
+            .collect();
+        may_kill = to_kill.is_empty() || intend_kill(&to_kill);
+    }
     for (i, (row, target)) in batch.iter().enumerate() {
         if out[i].is_some() {
             continue;
         }
-        if !ask.kill_after_grace {
+        if !may_kill {
             out[i] = Some(Stopped::StillRunning);
             continue;
         }
         // Checked again right before the kill: it may have ended, or its id been reused.
         out[i] = match control.seen(row.pid) {
             Seen::Alive(start) if start == row.start_time => {
-                if control
-                    .signal(*target, row.start_time, Signal::Kill)
-                    .is_err()
-                {
-                    Some(Stopped::SignalFailed)
-                } else {
-                    killed[i] = true;
-                    None
+                match control.signal(*target, row.start_time, Signal::Kill) {
+                    Ok(()) => {
+                        killed[i] = true;
+                        None
+                    }
+                    // It ended on its own after the wait, before the kill reached it.
+                    Err(e) => Some(match exited_meanwhile(control, row, &e) {
+                        Some(Seen::Unknown) => Stopped::Unverifiable,
+                        Some(_) => Stopped::Stopped,
+                        None => Stopped::SignalFailed,
+                    }),
                 }
             }
             Seen::Alive(_) | Seen::Gone => Some(Stopped::Stopped),
             Seen::Unknown => Some(Stopped::Unverifiable),
         };
     }
+    if !killed.contains(&true) {
+        return out
+            .into_iter()
+            .map(|o| o.unwrap_or(Stopped::StillRunning))
+            .collect();
+    }
+    // Charged only when a kill was sent.
     let deadline = Instant::now() + budget.take(ask.kill_confirm_ms);
     for (i, (row, _)) in batch.iter().enumerate() {
         if !killed[i] {
@@ -796,9 +851,28 @@ impl Workflows {
         }) else {
             return Ok(None);
         };
-        let boot = control.boot_id();
-        let now = self.now();
         let kind = spawned.kind();
+        // Without this boot's id a later stop could not tell the process from one with the
+        // same id and start time after a restart: nothing is recorded, and that is said.
+        let Some(boot) = control.boot_id() else {
+            self.tx(|tx| {
+                ev(
+                    NOT_RECORDED_EVENT,
+                    json!({
+                        "projectId": owner.project_id,
+                        "workflowId": owner.workflow_id,
+                        "threadId": owner.thread_id,
+                        "kind": kind,
+                        "reason": "boot_unknown",
+                    }),
+                )
+                .tag("projectId", owner.project_id)
+                .tag("workflowId", owner.workflow_id)
+                .emit(tx)
+            })?;
+            return Ok(None);
+        };
+        let now = self.now();
         let id = self.tx(|tx| {
             tx.execute(
                 "INSERT INTO recorded_processes
@@ -827,7 +901,6 @@ impl Workflows {
                     "recordId": id,
                     "kind": kind,
                     "group": spawned.group(),
-                    "bootKnown": boot.is_some(),
                 }),
             )
             .tag("projectId", owner.project_id)
@@ -1028,6 +1101,7 @@ impl Workflows {
                 if let Check::Signal(target) = check {
                     let mut p = payload(row);
                     p["group"] = json!(target.group);
+                    p["signal"] = json!("term");
                     ev(STOPPING_EVENT, p)
                         .tag("projectId", &wf.project_id)
                         .tag("workflowId", &wf.workflow_id)
@@ -1048,7 +1122,24 @@ impl Workflows {
                 Check::Done(_) => None,
             })
             .collect();
-        let mut signalled = stop_batch(control, &batch, ask, budget).into_iter();
+        let mut intend_kill = |to_kill: &[&RecordedRow]| {
+            let written = self.tx(|tx| {
+                for row in to_kill {
+                    let mut p = payload(row);
+                    p["signal"] = json!("kill");
+                    ev(STOPPING_EVENT, p)
+                        .tag("projectId", &wf.project_id)
+                        .tag("workflowId", &wf.workflow_id)
+                        .emit(tx)?;
+                }
+                Ok(())
+            });
+            if let Err(e) = &written {
+                tracing::warn!(error = %e, "processes.stop could not record a kill, so it sent none");
+            }
+            written.is_ok()
+        };
+        let mut signalled = stop_batch(control, &batch, ask, budget, &mut intend_kill).into_iter();
         let outcomes: Vec<(&RecordedRow, Stopped)> = rows
             .iter()
             .map(|(row, check)| match check {
@@ -1203,9 +1294,17 @@ mod tests {
         /// What the process is after a `KILL` (`None`: unchanged).
         after_kill: Option<Seen>,
         refuse_signals: bool,
+        /// The process ends just before any signal reaches it: the signal fails with `ESRCH`.
+        ends_before_signal: bool,
         boot: Option<String>,
-        sent: Mutex<Vec<(Target, Signal)>>,
-        waits: Mutex<Vec<Duration>>,
+        /// Every signal and wait, in the order they happened.
+        log: Mutex<Vec<Op>>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Op {
+        Sent(Target, Signal),
+        Waited(Duration),
     }
 
     impl Fake {
@@ -1216,16 +1315,31 @@ mod tests {
                 after_term: None,
                 after_kill: Some(Seen::Gone),
                 refuse_signals: false,
+                ends_before_signal: false,
                 boot: Some("boot-1".into()),
-                sent: Mutex::new(Vec::new()),
-                waits: Mutex::new(Vec::new()),
+                log: Mutex::new(Vec::new()),
             }
         }
+        fn log(&self) -> Vec<Op> {
+            self.log.lock().unwrap().clone()
+        }
         fn sent(&self) -> Vec<(Target, Signal)> {
-            self.sent.lock().unwrap().clone()
+            self.log()
+                .into_iter()
+                .filter_map(|op| match op {
+                    Op::Sent(t, s) => Some((t, s)),
+                    Op::Waited(_) => None,
+                })
+                .collect()
         }
         fn waits(&self) -> Vec<Duration> {
-            self.waits.lock().unwrap().clone()
+            self.log()
+                .into_iter()
+                .filter_map(|op| match op {
+                    Op::Waited(d) => Some(d),
+                    Op::Sent(..) => None,
+                })
+                .collect()
         }
     }
 
@@ -1237,10 +1351,16 @@ mod tests {
             self.group
         }
         fn signal(&self, target: Target, start: u64, signal: Signal) -> std::io::Result<()> {
+            if self.ends_before_signal {
+                *self.now.lock().unwrap() = Seen::Gone;
+                return Err(std::io::Error::from_raw_os_error(
+                    nix::errno::Errno::ESRCH as i32,
+                ));
+            }
             if self.refuse_signals || self.seen(target.pid) != Seen::Alive(start) {
                 return Err(std::io::ErrorKind::PermissionDenied.into());
             }
-            self.sent.lock().unwrap().push((target, signal));
+            self.log.lock().unwrap().push(Op::Sent(target, signal));
             let next = match signal {
                 Signal::Term => self.after_term,
                 Signal::Kill => self.after_kill,
@@ -1251,7 +1371,7 @@ mod tests {
             Ok(())
         }
         fn wait_gone(&self, pid: u32, start: u64, within: Duration) -> bool {
-            self.waits.lock().unwrap().push(within);
+            self.log.lock().unwrap().push(Op::Waited(within));
             self.seen(pid).gone_for(start)
         }
         fn boot_id(&self) -> Option<String> {
@@ -1288,6 +1408,7 @@ mod tests {
                 &[(row, target)],
                 ask,
                 &mut StopBudget::new(CEILINGS.total_stop_ms),
+                &mut |_| true,
             )[0],
         }
     }
@@ -1458,11 +1579,23 @@ mod tests {
                 ..ASK
             },
             &mut StopBudget::new(CEILINGS.total_stop_ms),
+            &mut |_| true,
         );
         assert_eq!(out, [Stopped::StillRunning, Stopped::StillRunning]);
         // Both were asked before any wait: one grace for the batch, not one each.
-        let sent = os.sent();
-        assert_eq!(sent.len(), 2);
+        let log = os.log();
+        let first_wait = log
+            .iter()
+            .position(|op| matches!(op, Op::Waited(_)))
+            .expect("a wait");
+        let terms: Vec<usize> = log
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| matches!(op, Op::Sent(_, Signal::Term)))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(terms.len(), 2, "{log:?}");
+        assert!(terms.iter().all(|t| *t < first_wait), "{log:?}");
         let waits = os.waits();
         assert_eq!(waits.len(), 2);
         assert!(waits
@@ -1470,36 +1603,122 @@ mod tests {
             .all(|w| *w <= Duration::from_millis(ASK.grace_ms)));
     }
 
+    fn one(pid: u32) -> Target {
+        Target { pid, group: false }
+    }
+
     #[test]
     fn every_wait_together_is_capped() {
-        // Only a second is left of the step's waits: the grace gets that, the kill none.
+        // A second is left of the step's waits: the grace gets 600 ms, the kill's wait the rest.
+        let os = Fake::alive(111);
+        let r = row(4242, 111, false);
+        let mut budget = StopBudget::new(1_000);
+        let out = stop_batch(
+            &os,
+            &[(&r, one(4242))],
+            &StopParams {
+                grace_ms: 600,
+                kill_after_grace: true,
+                kill_confirm_ms: 5_000,
+            },
+            &mut budget,
+            &mut |_| true,
+        );
+        assert_eq!(out, [Stopped::Killed]);
+        let waits = os.waits();
+        assert_eq!(waits.len(), 2, "{waits:?}");
+        assert!(waits[0] <= Duration::from_millis(600), "{waits:?}");
+        assert!(
+            waits[1] > Duration::ZERO && waits[1] <= Duration::from_millis(400),
+            "{waits:?}"
+        );
+        assert_eq!(budget.left_ms, 0);
+        // The budget itself never grants more than the code's total.
+        assert_eq!(
+            StopBudget::new(u64::MAX),
+            StopBudget::new(CEILINGS.total_stop_ms)
+        );
+    }
+
+    #[test]
+    fn with_less_than_the_grace_floor_left_nothing_is_killed() {
+        // The grace takes the whole second: no time is left to see a kill land.
         let os = Fake::alive(111);
         let r = row(4242, 111, false);
         let out = stop_batch(
             &os,
-            &[(
-                &r,
-                Target {
-                    pid: 4242,
-                    group: false,
-                },
-            )],
+            &[(&r, one(4242))],
             &StopParams {
                 grace_ms: 30_000,
                 kill_after_grace: true,
                 kill_confirm_ms: 5_000,
             },
             &mut StopBudget::new(1_000),
+            &mut |_| panic!("no kill is intended"),
         );
-        assert_eq!(out, [Stopped::Killed]);
-        let waits = os.waits();
-        assert!(waits[0] <= Duration::from_millis(1_000), "{waits:?}");
-        assert_eq!(waits[1], Duration::ZERO);
-        // The budget itself never grants more than the code's total.
-        assert_eq!(
-            StopBudget::new(u64::MAX),
-            StopBudget::new(CEILINGS.total_stop_ms)
+        assert_eq!(out, [Stopped::StillRunning]);
+        assert_eq!(out[0].end(), None, "the record stays open");
+        assert_eq!(os.sent(), [(one(4242), Signal::Term)]);
+        // Less than the floor left, but some: still no kill.
+        let os = Fake::alive(111);
+        let mut budget = StopBudget::new(MIN_GRACE_MS + MIN_GRACE_MS / 2);
+        let out = stop_batch(
+            &os,
+            &[(&r, one(4242))],
+            &StopParams {
+                grace_ms: MIN_GRACE_MS,
+                ..ASK
+            },
+            &mut budget,
+            &mut |_| panic!("no kill is intended"),
         );
+        assert_eq!(out, [Stopped::StillRunning]);
+        assert_eq!(budget.left_ms, MIN_GRACE_MS / 2);
+    }
+
+    #[test]
+    fn the_kills_wait_is_charged_only_when_a_kill_was_sent() {
+        let mut os = Fake::alive(111);
+        os.after_term = Some(Seen::Gone);
+        let mut budget = StopBudget::new(CEILINGS.total_stop_ms);
+        let out = stop_batch(
+            &os,
+            &[(&row(4242, 111, false), one(4242))],
+            &ASK,
+            &mut budget,
+            &mut |_| panic!("no kill is intended"),
+        );
+        assert_eq!(out, [Stopped::Stopped]);
+        assert_eq!(budget.left_ms, CEILINGS.total_stop_ms - ASK.grace_ms);
+    }
+
+    #[test]
+    fn a_kill_whose_intent_cannot_be_written_is_not_sent() {
+        let os = Fake::alive(111);
+        let mut intended = Vec::new();
+        let out = stop_batch(
+            &os,
+            &[(&row(4242, 111, false), one(4242))],
+            &ASK,
+            &mut StopBudget::new(CEILINGS.total_stop_ms),
+            &mut |rows| {
+                intended.extend(rows.iter().map(|r| r.id));
+                false
+            },
+        );
+        assert_eq!(out, [Stopped::StillRunning]);
+        assert_eq!(intended, [1]);
+        assert_eq!(os.sent(), [(one(4242), Signal::Term)]);
+    }
+
+    #[test]
+    fn a_process_that_ended_before_the_signal_is_already_gone() {
+        let mut os = Fake::alive(111);
+        os.ends_before_signal = true;
+        let how = stop_one(&os, &row(4242, 111, false), &ASK);
+        assert_eq!(how, Stopped::AlreadyGone);
+        assert_eq!(how.end(), Some("gone"));
+        assert!(os.sent().is_empty());
     }
 
     #[test]
