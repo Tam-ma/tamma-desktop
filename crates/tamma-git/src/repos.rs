@@ -605,17 +605,28 @@ mod tests {
         repo(&p.join("a"));
         repo(&p.join("b"));
         let t0 = Instant::now();
-        let calls = Cell::new(0u64);
-        // Each look at the clock moves it 10 ms, so the third folder looked at is past 25 ms.
+        let calls = Cell::new(0u32);
+        // The clock stands still for the start, the walk reaching `p` and `a`, and the three
+        // looks describing `a`; it jumps an hour at the seventh look, the walk reaching `b`.
+        // Folders are walked in sorted order, so `a` comes before `b` on every system.
         let clock = || {
             calls.set(calls.get() + 1);
-            t0 + Duration::from_millis(10 * calls.get())
+            if calls.get() <= 6 {
+                t0
+            } else {
+                t0 + Duration::from_secs(3600)
+            }
         };
         let mut ask = params(3);
-        ask.deadline_ms = 25;
+        ask.deadline_ms = 1_000;
         let found = find_with(&git(), &p, &ask, FLOORS, &clock).unwrap();
         assert_eq!(found.limited, Some(Limit::Deadline));
         assert_eq!(rels(&found), ["a"]);
+        assert_eq!(
+            calls.get(),
+            7,
+            "the walk stops at its first look past the deadline"
+        );
     }
 
     #[test]
