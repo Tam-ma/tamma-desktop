@@ -1,0 +1,58 @@
+# Temporary: loops the Claude cancel tests on Linux and Windows for the cancel-grace flake.
+# Lives only on the scratch branch; the PR is closed unmerged.
+name: scratch cancel-flake loop
+on:
+  pull_request:
+jobs:
+  loop:
+    if: github.head_ref == 'scratch/cancel-flake-loop'
+    name: loop (${{ matrix.os }}, ${{ matrix.variant }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        variant: [main, fix]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cancel-flake-${{ matrix.variant }}
+      - uses: taiki-e/install-action@nextest
+      - name: Use main's driver and tests
+        if: matrix.variant == 'main'
+        shell: bash
+        run: git checkout origin/main -- crates/tamma-providers/src && git status --short
+      - name: Loop the exact test 300 times
+        shell: bash
+        run: |
+          set +e
+          cargo nextest run --locked -p tamma-providers --lib --profile ci --no-fail-fast \
+            --stress-count 300 \
+            -E 'test(=drivers::claude::tests::stream_json_cancel_sends_interrupt_then_reports_cancelled)' \
+            > exact.log 2>&1
+          echo "exit=$?"
+          grep -E "FAIL|panicked|graceful" exact.log | head -40
+          tail -5 exact.log
+      - name: Loop every cancel test 300 times
+        shell: bash
+        run: |
+          set +e
+          cargo nextest run --locked -p tamma-providers --lib --profile ci --no-fail-fast \
+            --stress-count 300 -E 'test(/stream_json_cancel/)' > cancel.log 2>&1
+          echo "exit=$?"
+          grep -E "FAIL" cancel.log | sort | uniq -c | head -40
+          tail -5 cancel.log
+      - name: Whole tamma-providers package under nextest, 10 times
+        shell: bash
+        run: |
+          set +e
+          for i in $(seq 1 10); do
+            cargo nextest run --locked -p tamma-providers --profile ci --no-fail-fast > pkg-$i.log 2>&1
+            echo "run $i exit=$? $(grep -E '^ *Summary' pkg-$i.log)"
+            grep -E "^ *(FAIL|TIMEOUT|SIGSEGV|ABORT)" pkg-$i.log | sort -u
+          done
