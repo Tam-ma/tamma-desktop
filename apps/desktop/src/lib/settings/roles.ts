@@ -103,9 +103,12 @@ export function isRole(id: unknown): id is RoleId {
 /**
  * The Roles page's former kinds of work that stand for exactly one canonical role, as
  * `tamma_core::roles::LEGACY` maps them. `lead` stood for two (product owner and researcher),
- * so it names none.
+ * so it names none. A Map, so a name like "constructor" finds nothing.
  */
-const FORMER_ROLES: Readonly<Record<string, RoleId>> = { chat: "orchestrator", writer: "tech_writer" };
+const FORMER_ROLES: ReadonlyMap<string, RoleId> = new Map([
+  ["chat", "orchestrator"],
+  ["writer", "tech_writer"],
+]);
 
 /**
  * The one canonical role a name stands for, however it is written ("Tech writer", "tech-writer"
@@ -113,7 +116,7 @@ const FORMER_ROLES: Readonly<Record<string, RoleId>> = { chat: "orchestrator", w
  */
 export function canonicalRoleOf(name: string): RoleId | null {
   const id = name.trim().toLowerCase().replace(/[\s_-]+/g, "_");
-  return isRole(id) ? id : (FORMER_ROLES[id] ?? null);
+  return isRole(id) ? id : (FORMER_ROLES.get(id) ?? null);
 }
 
 /** Reads `provider.roles.get`. Only the roles it lists are shown (unknown names are dropped), in the fixed order. */

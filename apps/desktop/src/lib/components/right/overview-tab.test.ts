@@ -757,13 +757,15 @@ describe("Overview status from status-answer, tasks by person and role (D15-26 g
       task("W", "Writer"), task("T", "tech-writer"), task("L", "Lead"),
       // New canonical roles: an unambiguous one is the agent; a team's shared alias is a person.
       task("P", "Product Owner"), task("S", "Support"), task("O", "DevOps"), task("R", "SRE"), task("B", "DBA"),
+      // A name that is also a JavaScript object member is a person like any other.
+      task("C", "constructor"), task("X", "toString"),
     ];
     daemon.state.workflowRuns = { "wf-work": run("wf-work", "adl.feature") };
     // A sub-thread still named for the former role joins the same role group.
     daemon.state.subThreads = [{ id: "s-w", workflowId: "wf-docs", projectId: "p1", agent: "writer", title: "Docs", status: "running", lines: [] }];
     const model = buildOverviewModel({ state: daemon.state, approvals: [], lawhEnabled: false });
     const people = model.byUser.filter((g) => g.kind === "person").map((g) => g.actor).sort();
-    expect(people).toEqual(["DBA", "DevOps", "Lead", "SRE", "Support"]);
+    expect(people).toEqual(["DBA", "DevOps", "Lead", "SRE", "Support", "constructor", "toString"]);
     const agent = model.byUser.find((g) => g.actor === "Tamma")!;
     expect(agent.tasks.map((t) => t.tag).sort()).toEqual(["Orchestrator", "Product owner", "Tech writer", "Tech writer", "Tech writer"]);
     // One group per canonical role, however the tracker wrote it; the run with no sub-thread is the Orchestrator's.
