@@ -579,11 +579,13 @@ fn check_params(action: &str, params: &Value) -> Result<&'static Primitive> {
         "status.classify" => params_of::<crate::status_answer::NoParams>(action, params)
             .map(|_| &crate::status_answer::CLASSIFY),
         "status.gather" => params_of::<crate::status_answer::GatherParams>(action, params)
-            .map(|_| &crate::status_answer::GATHER),
+            .and_then(|p| p.check().map_err(WorkflowError::invalid))
+            .map(|()| &crate::status_answer::GATHER),
         "status.reconcile" => params_of::<crate::status_answer::NoParams>(action, params)
             .map(|_| &crate::status_answer::RECONCILE),
         "status.answer" => params_of::<crate::status_answer::AnswerParams>(action, params)
-            .map(|_| &crate::status_answer::ANSWER),
+            .and_then(|p| p.check().map_err(WorkflowError::invalid))
+            .map(|()| &crate::status_answer::ANSWER),
         "status.fix_stale" => params_of::<crate::status_answer::NoParams>(action, params)
             .map(|_| &crate::status_answer::FIX_STALE),
         other => Err(WorkflowError::invalid(format!(
@@ -768,14 +770,11 @@ impl Workflows {
             "repos.record" => self.repos_record(wf, &params_of::<RecordParams>(action, params)?),
             "status.classify" => self.status_classify(wf, stage_id),
             "status.gather" => {
-                let ask: crate::status_answer::GatherParams = params_of(action, params)?;
-                self.status_gather(wf, ask.clamped())
+                // `check_params` above refused limits outside the floors and ceilings.
+                self.status_gather(wf, params_of(action, params)?)
             }
             "status.reconcile" => self.status_reconcile(wf),
-            "status.answer" => {
-                let ask: crate::status_answer::AnswerParams = params_of(action, params)?;
-                self.status_answer_step(wf, &stamp(wf), ask.clamped())
-            }
+            "status.answer" => self.status_answer_step(wf, &stamp(wf), params_of(action, params)?),
             "status.fix_stale" => self.status_fix_stale(wf, stage_id, &stamp(wf)),
             // `check_params` above knows every primitive: what is left is `repos.report`.
             _ => self.repos_report(wf, stage_id),

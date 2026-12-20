@@ -379,15 +379,67 @@ impl GatherParams {
         link_rows: LINK_ROWS,
     };
 
-    pub fn clamped(&self) -> Self {
+    /// Each limit within the code's floor and ceiling, or the first one that is not, by name.
+    /// Never clamped: a flow that asks for more or less is refused when it loads.
+    pub fn check(&self) -> std::result::Result<(), String> {
         let c = Self::CEILINGS;
-        Self {
-            task_rows: self.task_rows.clamp(1, c.task_rows),
-            run_rows: self.run_rows.clamp(1, c.run_rows),
-            event_rows: self.event_rows.clamp(1, c.event_rows),
-            note_rows: self.note_rows.clamp(1, c.note_rows),
-            link_rows: self.link_rows.clamp(1, c.link_rows),
-        }
+        within(
+            "status.gather",
+            "task_rows",
+            self.task_rows,
+            MIN_ROWS,
+            c.task_rows,
+        )?;
+        within(
+            "status.gather",
+            "run_rows",
+            self.run_rows,
+            MIN_ROWS,
+            c.run_rows,
+        )?;
+        within(
+            "status.gather",
+            "event_rows",
+            self.event_rows,
+            MIN_ROWS,
+            c.event_rows,
+        )?;
+        within(
+            "status.gather",
+            "note_rows",
+            self.note_rows,
+            MIN_ROWS,
+            c.note_rows,
+        )?;
+        within(
+            "status.gather",
+            "link_rows",
+            self.link_rows,
+            MIN_ROWS,
+            c.link_rows,
+        )
+    }
+}
+
+/// The fewest rows a flow may read per source: fewer would answer from almost nothing.
+pub const MIN_ROWS: usize = 5;
+/// The shortest claim line a flow may ask for: shorter cuts most claims to nothing useful.
+pub const MIN_CLAIM_CHARS: usize = 80;
+
+/// `value` of `step`'s `limit` within `[floor, ceiling]`, or why not.
+fn within(
+    step: &str,
+    limit: &str,
+    value: usize,
+    floor: usize,
+    ceiling: usize,
+) -> std::result::Result<(), String> {
+    if (floor..=ceiling).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{step}'s {limit} is {value}; it must be between {floor} and {ceiling}"
+        ))
     }
 }
 
@@ -413,15 +465,32 @@ impl AnswerParams {
         max_claim_chars: MAX_CLAIM_CHARS,
     };
 
-    pub fn clamped(&self) -> Self {
+    /// Each limit within the code's floor and ceiling, or the first one that is not, by name.
+    /// Never clamped: a flow that asks for more or less is refused when it loads.
+    pub fn check(&self) -> std::result::Result<(), String> {
         let c = Self::CEILINGS;
-        Self {
-            max_gather_loops: self.max_gather_loops.min(c.max_gather_loops),
-            max_claims_per_section: self
-                .max_claims_per_section
-                .clamp(1, c.max_claims_per_section),
-            max_claim_chars: self.max_claim_chars.clamp(1, c.max_claim_chars),
-        }
+        let step = "status.answer";
+        within(
+            step,
+            "max_gather_loops",
+            self.max_gather_loops as usize,
+            0,
+            c.max_gather_loops as usize,
+        )?;
+        within(
+            step,
+            "max_claims_per_section",
+            self.max_claims_per_section,
+            1,
+            c.max_claims_per_section,
+        )?;
+        within(
+            step,
+            "max_claim_chars",
+            self.max_claim_chars,
+            MIN_CLAIM_CHARS,
+            c.max_claim_chars,
+        )
     }
 }
 
