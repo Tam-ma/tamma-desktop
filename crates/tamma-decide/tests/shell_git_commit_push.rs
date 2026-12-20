@@ -38,7 +38,9 @@ fn run() -> Run {
 }
 
 fn ctx(run: &Run) -> MatchContext {
-    MatchContext::for_run(&run.worktree).with_cwd(&run.worktree)
+    MatchContext::for_run(&run.worktree)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+        .with_cwd(&run.worktree)
 }
 
 fn classify(ctx: &MatchContext, map: &CommandMap, command: &str) -> Classification {
@@ -232,7 +234,7 @@ fn other_git_work_is_unchanged() {
 }
 
 fn writes(cwd: &Path, cmd: &str) -> Vec<(GitWriteKind, Option<PathBuf>, bool)> {
-    shell_git_writes(cmd, cwd, &InheritedEnv::default())
+    shell_git_writes(cmd, cwd, &InheritedEnv::empty_known())
         .unwrap()
         .into_iter()
         .map(|w| (w.kind, w.dir, w.after_other_work))

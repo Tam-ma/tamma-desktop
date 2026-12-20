@@ -165,6 +165,7 @@ fn h20_git_history_content_allowlist_closes_patch_flags_oneline_raw_and_blobs() 
     git_run(&run, &["commit", "-q", "-m", "update main"]);
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run)
         .with_home_dir(&home)
         .with_log_fallbacks(false);
@@ -271,6 +272,7 @@ fn h21_worktree_index_stash_diff_checks_and_path_disambiguation() {
     git_run(&run, &["commit", "-q", "-m", "clean init"]);
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run)
         .with_home_dir(&home)
         .with_log_fallbacks(false);
@@ -436,6 +438,7 @@ fn l1_configured_remote_urls_and_l2_recurse_submodules() {
     std::fs::write(&cfg_path, cfg_text).unwrap();
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&proj)
         .with_home_dir(&home)
         .with_log_fallbacks(false);

@@ -71,6 +71,7 @@ fn layout(run_dirs: usize) -> Layout {
 
 fn ctx(l: &Layout, sandbox_verified: bool) -> MatchContext {
     MatchContext::for_run(&l.wt)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_cwd(&l.wt)
         .with_home_dir(&l.home)
         .with_state_root(&l.state)

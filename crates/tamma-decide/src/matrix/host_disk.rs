@@ -194,13 +194,10 @@ mod hermetic {
         }
     }
 
-    /// Windows reads a variable's name in any case, as its environment does.
+    /// Windows reads a variable's name in any case, letter by letter beyond ASCII, as its
+    /// environment does.
     fn same_name(a: &OsStr, b: &OsStr) -> bool {
-        if cfg!(windows) {
-            a.eq_ignore_ascii_case(b)
-        } else {
-            a == b
-        }
+        crate::matrix::inherited_env::key(a) == crate::matrix::inherited_env::key(b)
     }
 
     /// Shows no values: an environment may hold secrets.
@@ -339,6 +336,22 @@ mod hermetic {
                 var_os("T"),
                 Some(if cfg!(windows) { "y" } else { "x" }.into())
             );
+        }
+
+        /// Windows compares names letter by letter in upper case, beyond ASCII.
+        #[cfg(windows)]
+        #[test]
+        fn windows_folds_every_letter_of_a_name() {
+            let _env = hermetic_env(&[("É", "x")]);
+            assert_eq!(var_os("é"), Some("x".into()));
+        }
+
+        /// A guard prints no value: an environment may hold secrets.
+        #[test]
+        fn debug_shows_no_value() {
+            let env = hermetic_env(&[("K", "secret")]);
+            let shown = format!("{env:?}");
+            assert!(!shown.contains("secret"), "{shown}");
         }
 
         /// A name or value that is not UTF-8 is kept as it is.

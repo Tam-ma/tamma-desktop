@@ -68,6 +68,7 @@ fn classify(l: &Layout, line: &str) -> (String, u8) {
         .replace("{WT}", &l.wt.to_string_lossy().replace('\\', "/"))
         .replace("\\n", "\n");
     let ctx = MatchContext::for_run(&l.wt)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_cwd(&l.wt)
         .with_home_dir(&l.home)
         .with_state_root(&l.state)
@@ -225,6 +226,7 @@ fn local_servers_are_within_the_default_dial() {
     std::fs::create_dir_all(&wt).unwrap();
     std::fs::create_dir_all(&scratch).unwrap();
     let ctx = MatchContext::for_run(&wt)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_cwd(&wt)
         .with_home_dir(&home)
         .with_state_root(&state)

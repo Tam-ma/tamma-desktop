@@ -71,6 +71,7 @@ impl Repo {
 
     fn ctx(&self) -> MatchContext {
         MatchContext::for_run(&self.root)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_project_root(&self.root)
             .with_log_fallbacks(false)
     }

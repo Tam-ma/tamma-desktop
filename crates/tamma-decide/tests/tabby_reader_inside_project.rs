@@ -61,6 +61,7 @@ fn tabby_repo() -> (tempfile::TempDir, MatchContext) {
     git(&repo, &["commit", "-q", "-m", "init"]);
 
     let ctx = MatchContext::for_run(&repo)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&repo)
         .with_home_dir(&home)
         .with_state_root(&state)
@@ -138,6 +139,7 @@ fn repo_with(setup: impl FnOnce(&Path)) -> (tempfile::TempDir, MatchContext, std
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "--allow-empty", "-m", "setup"]);
     let ctx = MatchContext::for_run(&repo)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&repo)
         .with_home_dir(root.join("home"))
         .with_state_root(root.join("state"))
@@ -385,6 +387,7 @@ fn a_linked_worktree_reads_its_own_index() {
         ],
     );
     let ctx = MatchContext::for_run(&linked)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&linked)
         .with_sandbox_verified(true)
         .with_log_fallbacks(false);

@@ -2444,7 +2444,7 @@ pub(crate) fn reach_with_hit(
             escapes,
             cwds: cwd.map(Path::to_path_buf).into_iter().collect(),
             lost: false,
-            cdpath: env.var_os("CDPATH").is_some_and(|v| !v.is_empty()),
+            cdpath: env.may_be_non_empty("CDPATH"),
             env,
             vars: HashMap::new(),
             prev: None,
@@ -2497,7 +2497,7 @@ pub(crate) fn reach(
         windows,
         bash,
         false,
-        &tamma_decide::matrix::InheritedEnv::default(),
+        &tamma_decide::matrix::InheritedEnv::empty_known(),
     )
 }
 
@@ -3083,7 +3083,7 @@ mod tests {
             cwds: vec![PathBuf::from(cwd)],
             lost: false,
             cdpath: true,
-            env: &tamma_decide::matrix::InheritedEnv::default(),
+            env: &tamma_decide::matrix::InheritedEnv::empty_known(),
             vars: HashMap::new(),
             prev: None,
             stack: Vec::new(),
@@ -3483,7 +3483,7 @@ mod tests {
                 false,
                 false,
                 verified,
-                &tamma_decide::matrix::InheritedEnv::default(),
+                &tamma_decide::matrix::InheritedEnv::empty_known(),
             )
         };
 
@@ -3593,7 +3593,7 @@ mod tests {
                         true,
                         true,
                         verified,
-                        &tamma_decide::matrix::InheritedEnv::default(),
+                        &tamma_decide::matrix::InheritedEnv::empty_known(),
                     ),
                     Reach::Ask,
                     "windows verified={verified}: {cmd}"

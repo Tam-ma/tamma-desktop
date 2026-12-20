@@ -1519,7 +1519,7 @@ retry_budget = 1
             &req,
             baseline,
             75,
-            &tamma_decide::matrix::InheritedEnv::default(),
+            &tamma_decide::matrix::InheritedEnv::empty_known(),
         )
         .disposition
     }
@@ -1859,7 +1859,7 @@ retry_budget = 1
             &req,
             baseline,
             75,
-            &tamma_decide::matrix::InheritedEnv::default(),
+            &tamma_decide::matrix::InheritedEnv::empty_known(),
         )
         .disposition;
         let body = f.wire.requests().last().unwrap().body.clone().unwrap();

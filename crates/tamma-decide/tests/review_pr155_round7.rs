@@ -28,6 +28,7 @@ fn classify_fixture(
 
 fn ctx() -> MatchContext {
     MatchContext::for_run("/workspace/worktrees/run-1")
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root("/workspace")
         .with_scratch_root("/workspace/scratch/run-1")
         .with_home_dir("/home/dev")
@@ -342,6 +343,7 @@ fn h9_globs_bash32_dot_wildcards_zsh_groups_extglob_and_qualifiers() {
     symlink(home.join(".zshrc"), run.join("src/a/zrc")).unwrap();
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&proj)
         .with_home_dir(&home)
         .with_log_fallbacks(false);

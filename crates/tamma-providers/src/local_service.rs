@@ -723,6 +723,7 @@ mod tests {
 
     fn base_match_ctx() -> MatchContext {
         MatchContext::for_run("/home/dev/project/wt-1")
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_project_root("/home/dev/project")
             .with_scratch_root("/home/dev/scratch")
             .with_home_dir("/home/dev")
@@ -1373,6 +1374,7 @@ mod tests {
             line_ports: &[],
         };
         let match_ctx_sub = MatchContext::for_run(&wt)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_cwd(&wt_sub)
             .with_state_root(&state_root)
             .with_log_fallbacks(false);
@@ -1394,6 +1396,7 @@ mod tests {
             ..svc_ctx_sub
         };
         let match_ctx_root = MatchContext::for_run(&wt)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_cwd(&wt)
             .with_state_root(&state_root)
             .with_log_fallbacks(false);

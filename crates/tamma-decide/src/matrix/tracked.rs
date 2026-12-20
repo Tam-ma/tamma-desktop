@@ -47,7 +47,8 @@ const GIT_ENV_HARMLESS: &[&str] = &[
 /// Whether a `GIT_…` variable not in [`GIT_ENV_HARMLESS`] is set in `env`, the environment the
 /// agent's shell inherits.
 fn git_env_set(env: &InheritedEnv) -> bool {
-    env.names().any(|k| {
+    // Names come upper-cased on Windows, where `git_dir` is `GIT_DIR`.
+    env.any_name(|k| {
         let k = k.to_string_lossy();
         k.starts_with("GIT_") && !GIT_ENV_HARMLESS.contains(&k.as_ref())
     })
@@ -449,7 +450,7 @@ mod tests {
         };
         write_index(MODE_FILE);
         assert_eq!(
-            tracked_files(&repo, &InheritedEnv::default()),
+            tracked_files(&repo, &InheritedEnv::empty_known()),
             Some(vec!["a.js".to_owned(), "src/b.js".to_owned()])
         );
         // A `GIT_…` variable the agent's shell inherits may change what git lists; one of the
@@ -457,11 +458,18 @@ mod tests {
         let inherited = |name: &str| InheritedEnv::from_vars([(name, "0")]);
         assert_eq!(tracked_files(&repo, &inherited("GIT_DIR")), None);
         assert!(tracked_files(&repo, &inherited("GIT_OPTIONAL_LOCKS")).is_some());
+        // Windows reads a name in any case: `git_dir` is `GIT_DIR` there.
+        assert_eq!(
+            tracked_files(&repo, &inherited("git_dir")).is_none(),
+            cfg!(windows)
+        );
+        // Nothing known of the shell's environment: any `GIT_…` may be set.
+        assert_eq!(tracked_files(&repo, &InheritedEnv::unknown()), None);
         // The index says link or submodule though the work tree holds a regular file.
         for mode in [0o120_000, 0o160_000] {
             write_index(mode);
             assert_eq!(
-                tracked_files(&repo, &InheritedEnv::default()),
+                tracked_files(&repo, &InheritedEnv::empty_known()),
                 None,
                 "{mode:o}"
             );
@@ -470,57 +478,57 @@ mod tests {
         // A worktree config that moves the work tree.
         let wt_config = repo.join(".git/config.worktree");
         std::fs::write(&wt_config, "[core]\n\tworktree = /\n").unwrap();
-        assert_eq!(tracked_files(&repo, &InheritedEnv::default()), None);
+        assert_eq!(tracked_files(&repo, &InheritedEnv::empty_known()), None);
         std::fs::write(&wt_config, "[core]\n\tsparseCheckout = false\n").unwrap();
-        assert!(tracked_files(&repo, &InheritedEnv::default()).is_some());
+        assert!(tracked_files(&repo, &InheritedEnv::empty_known()).is_some());
         std::fs::remove_file(&wt_config).unwrap();
         // The index says regular file, the work tree now holds a link to a file outside.
         std::fs::remove_file(repo.join("a.js")).unwrap();
         std::os::unix::fs::symlink(outside.join("b.js"), repo.join("a.js")).unwrap();
-        assert_eq!(tracked_files(&repo, &InheritedEnv::default()), None);
+        assert_eq!(tracked_files(&repo, &InheritedEnv::empty_known()), None);
         std::fs::remove_file(repo.join("a.js")).unwrap();
         std::fs::write(repo.join("a.js"), "a\n").unwrap();
-        assert!(tracked_files(&repo, &InheritedEnv::default()).is_some());
+        assert!(tracked_files(&repo, &InheritedEnv::empty_known()).is_some());
         // A `commondir` this reading can't follow (a link, or too long) is not passed over.
         let commondir = repo.join(".git/commondir");
         std::os::unix::fs::symlink(outside.join("b.js"), &commondir).unwrap();
-        assert_eq!(tracked_files(&repo, &InheritedEnv::default()), None);
+        assert_eq!(tracked_files(&repo, &InheritedEnv::empty_known()), None);
         std::fs::remove_file(&commondir).unwrap();
         std::fs::write(&commondir, ".".repeat(5000)).unwrap();
-        assert_eq!(tracked_files(&repo, &InheritedEnv::default()), None);
+        assert_eq!(tracked_files(&repo, &InheritedEnv::empty_known()), None);
         std::fs::remove_file(&commondir).unwrap();
-        assert!(tracked_files(&repo, &InheritedEnv::default()).is_some());
+        assert!(tracked_files(&repo, &InheritedEnv::empty_known()).is_some());
         // A folder on the way to the command's folder, below the top, is a link.
         std::os::unix::fs::symlink(repo.join("src"), repo.join("src-link")).unwrap();
         assert_eq!(
-            tracked_files(&repo.join("src-link"), &InheritedEnv::default()),
+            tracked_files(&repo.join("src-link"), &InheritedEnv::empty_known()),
             None
         );
         // A folder spelled with `..` (`cd lnk/..`): the shell's folder is where the link's
         // parent is, not where the spelling points.
         assert_eq!(
-            tracked_files(&repo.join("src").join(".."), &InheritedEnv::default()),
+            tracked_files(&repo.join("src").join(".."), &InheritedEnv::empty_known()),
             None
         );
         assert_eq!(
-            tracked_files(&repo.join("src/../src"), &InheritedEnv::default()),
+            tracked_files(&repo.join("src/../src"), &InheritedEnv::empty_known()),
             None
         );
         // The top itself reached through a link.
         std::os::unix::fs::symlink(&repo, top.join("repo-link")).unwrap();
         assert_eq!(
-            tracked_files(&top.join("repo-link"), &InheritedEnv::default()),
+            tracked_files(&top.join("repo-link"), &InheritedEnv::empty_known()),
             None
         );
-        assert!(tracked_files(&repo.join("src"), &InheritedEnv::default()).is_some());
+        assert!(tracked_files(&repo.join("src"), &InheritedEnv::empty_known()).is_some());
         // A folder on the way is now a link to a folder outside.
         std::fs::remove_dir_all(repo.join("src")).unwrap();
         std::os::unix::fs::symlink(&outside, repo.join("src")).unwrap();
-        assert_eq!(tracked_files(&repo, &InheritedEnv::default()), None);
+        assert_eq!(tracked_files(&repo, &InheritedEnv::empty_known()), None);
         // The command's own folder is that link (`cd src`): git lists `b.js` there, which the
         // link leads outside to.
         assert_eq!(
-            tracked_files(&repo.join("src"), &InheritedEnv::default()),
+            tracked_files(&repo.join("src"), &InheritedEnv::empty_known()),
             None
         );
     }

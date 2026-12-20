@@ -324,7 +324,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
         &bash_req,
         Disposition::Ask,
         75,
-        &InheritedEnv::default(),
+        &InheritedEnv::empty_known(),
     );
 
     let mcp_req = ApprovalRequest {
@@ -340,7 +340,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
         &mcp_req,
         Disposition::Ask,
         75,
-        &InheritedEnv::default(),
+        &InheritedEnv::empty_known(),
     );
 
     let custom_req = ApprovalRequest {
@@ -356,7 +356,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
         &custom_req,
         Disposition::Ask,
         75,
-        &InheritedEnv::default(),
+        &InheritedEnv::empty_known(),
     );
     assert_eq!(
         wire.requests().len() - before_p3,

@@ -28,6 +28,7 @@ fn classify_fixture(
 
 fn ctx() -> MatchContext {
     MatchContext::for_run("/workspace/worktrees/run-1")
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root("/workspace")
         .with_scratch_root("/workspace/scratch/run-1")
         .with_home_dir("/home/dev")
@@ -126,6 +127,7 @@ fn h1_cd_and_pushd_to_glob_expands_on_disk_and_catches_symlink_escape() {
     symlink(&home, run.join("src/sub/hl")).unwrap();
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&proj)
         .with_home_dir(&home)
         .with_log_fallbacks(false);
@@ -190,6 +192,7 @@ fn h2_leading_var_and_glob_option_injection() {
     std::fs::write(run.join("src/clean/b.rs"), "fn helper() {}\n").unwrap();
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run)
         .with_log_fallbacks(false);
 
@@ -369,14 +372,17 @@ fn m1_recursive_secret_search_and_m2_ls_lr_and_low_pwd_home_taint() {
     std::fs::write(run_rgignore.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
 
     let c_env = MatchContext::for_run(&run_with_env)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run_with_env)
         .with_home_dir(&home)
         .with_log_fallbacks(false);
     let c_clean = MatchContext::for_run(&run_clean)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run_clean)
         .with_home_dir(&home)
         .with_log_fallbacks(false);
     let c_rgignore = MatchContext::for_run(&run_rgignore)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run_rgignore)
         .with_home_dir(&home)
         .with_log_fallbacks(false);

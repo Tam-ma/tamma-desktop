@@ -161,6 +161,7 @@ fn make_repo(tag: &str, with_env: bool) -> (Tmp, PathBuf, PathBuf, MatchContext)
     git_run(&repo, &["commit", "-q", "-m", "init"]);
 
     let ctx = MatchContext::for_run(&repo)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&repo)
         .with_home_dir(&home)
         .with_test_commands(vec![vec!["cargo".into(), "test".into()]])
@@ -338,6 +339,7 @@ fn round15_over_raises_reflog_no_includes_cd_and_rg_dotfiles() {
     // Adding `.rgignore` immediately restores 85 for plain `rg foo`.
     std::fs::write(repo.join(".rgignore"), "!.env\n").expect("write .rgignore");
     let ctx_rgignore = MatchContext::for_run(&repo)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&repo)
         .with_home_dir(repo.parent().expect("parent").join("home"))
         .with_log_fallbacks(false);

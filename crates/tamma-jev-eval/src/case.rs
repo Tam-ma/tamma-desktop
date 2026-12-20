@@ -357,7 +357,7 @@ fn p4_facts(
     let (baseline, kind, operation) = approvals::p4_facts(
         &request,
         baseline,
-        &tamma_decide::matrix::InheritedEnv::default(),
+        &tamma_decide::matrix::InheritedEnv::empty_known(),
     );
     let baseline = match baseline {
         Disposition::Run => PolicyDisposition::Run,

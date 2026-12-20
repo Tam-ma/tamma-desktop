@@ -61,6 +61,7 @@ impl Run {
 
     fn ctx(&self) -> MatchContext {
         MatchContext::for_run(&self.wt)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_cwd(&self.wt)
             .with_home_dir(&self.home)
             .with_scratch_root(self.wt.parent().unwrap().join("tmp"))
@@ -496,7 +497,9 @@ fn git_init_only_in_a_fresh_run_folder() {
     );
     let tmp = tempfile::tempdir().unwrap();
     let fresh = tamma_core::paths::canonicalize(tmp.path()).unwrap();
-    let ctx = MatchContext::for_run(&fresh).with_cwd(&fresh);
+    let ctx = MatchContext::for_run(&fresh)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+        .with_cwd(&fresh);
     let cls = run.bash_in(&ctx, "git init");
     assert_eq!((cls.action_id.as_str(), cls.level), ("git.init", 25));
     assert!(run.bash_in(&ctx, "git init --bare").level > 75);

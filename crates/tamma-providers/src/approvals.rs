@@ -291,6 +291,10 @@ pub struct ReadPolicy {
     /// recorded one: [`Self::shell_env`] then gives this process's environment.
     #[serde(default, skip)]
     pub inherited_env: Option<tamma_decide::matrix::InheritedEnv>,
+    /// This process's environment, read once for this policy when no launch recorded one
+    /// ([`Self::shell_env`]).
+    #[serde(skip)]
+    pub process_env: ProcessEnvMemo,
     /// Active provider harness session ID for this turn (e.g. Claude Code's `session_id` from
     /// `TurnEvent::SessionStarted`). Used solely to allow read-only access to this session's own
     /// `tool-results/` spill directory under `~/.claude*/projects/<project>/<session>/tool-results`
@@ -334,13 +338,33 @@ impl PartialEq for ListenerProbeRef {
 
 impl Eq for ListenerProbeRef {}
 
+/// This process's environment, read at most once for a policy: a policy decides many calls, each
+/// with several rules that read the environment. Never serialized, and no part of a policy's
+/// equality.
+#[derive(Debug, Clone, Default)]
+pub struct ProcessEnvMemo(pub(crate) std::sync::OnceLock<tamma_decide::matrix::InheritedEnv>);
+
+impl PartialEq for ProcessEnvMemo {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ProcessEnvMemo {}
+
 impl ReadPolicy {
     /// The environment the agent's shell inherits ([`Self::inherited_env`]); this process's own
-    /// when no launch recorded one, as the classifier read it before it took one.
+    /// when no launch recorded one, as the classifier read it before it took one. Either way
+    /// shared, never rebuilt per call.
     pub fn shell_env(&self) -> tamma_decide::matrix::InheritedEnv {
-        self.inherited_env
-            .clone()
-            .unwrap_or_else(tamma_decide::matrix::InheritedEnv::of_this_process)
+        match &self.inherited_env {
+            Some(env) => env.clone(),
+            None => self
+                .process_env
+                .0
+                .get_or_init(tamma_decide::matrix::InheritedEnv::of_this_process)
+                .clone(),
+        }
     }
 
     /// Whether this turn has at least one runtime-validated confirmed command or unchanged
@@ -7760,7 +7784,7 @@ mod tests {
             classify_tool_operation(
                 ToolKind::Shell,
                 &req,
-                &tamma_decide::matrix::InheritedEnv::default(),
+                &tamma_decide::matrix::InheritedEnv::empty_known(),
             )
         };
         for cmd in [
@@ -8901,7 +8925,7 @@ mod tests {
                 // Globs are the matrix's to class; every concrete read is the guard's too.
                 let glob = input.to_string().contains('*');
                 assert_eq!(
-                    reads_secret_file(&r, &tamma_decide::matrix::InheritedEnv::default()),
+                    reads_secret_file(&r, &tamma_decide::matrix::InheritedEnv::empty_known()),
                     !glob,
                     "{input}"
                 );
@@ -8951,7 +8975,7 @@ mod tests {
         ] {
             let r = req(tool, &input);
             assert!(
-                reads_secret_file(&r, &tamma_decide::matrix::InheritedEnv::default()),
+                reads_secret_file(&r, &tamma_decide::matrix::InheritedEnv::empty_known()),
                 "{input}"
             );
             let policy = ReadPolicy {
@@ -8973,7 +8997,7 @@ mod tests {
             assert!(
                 !reads_secret_file(
                     &req("Bash", &json!({"command": input})),
-                    &tamma_decide::matrix::InheritedEnv::default()
+                    &tamma_decide::matrix::InheritedEnv::empty_known()
                 ),
                 "{input}"
             );
@@ -9007,7 +9031,7 @@ mod tests {
             assert!(
                 !reads_secret_file(
                     &req(tool, &input),
-                    &tamma_decide::matrix::InheritedEnv::default()
+                    &tamma_decide::matrix::InheritedEnv::empty_known()
                 ),
                 "{input}"
             );
@@ -9085,7 +9109,7 @@ mod tests {
 
         for cmd in cases {
             assert!(
-                is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::default()),
+                is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::empty_known()),
                 "expected governance: {cmd}"
             );
             for dial in [0u8, 70, 75, 90, 100] {
@@ -9126,7 +9150,7 @@ mod tests {
             "tamma status",
         ] {
             assert!(
-                !is_governance_command(safe, &tamma_decide::matrix::InheritedEnv::default()),
+                !is_governance_command(safe, &tamma_decide::matrix::InheritedEnv::empty_known()),
                 "unexpected governance: {safe}"
             );
         }
@@ -11233,21 +11257,21 @@ mod review_pr320_round4 {
         assert_eq!(
             extract_http_dns_query_hosts(
                 "curl -s https://Evil.Example.COM./",
-                &tamma_decide::matrix::InheritedEnv::default()
+                &tamma_decide::matrix::InheritedEnv::empty_known()
             ),
             vec!["evil.example.com.".to_owned()]
         );
         assert_eq!(
             extract_http_dns_query_hosts(
                 "curl -s https://localhost./ && curl -s http://127.0.0.1/",
-                &tamma_decide::matrix::InheritedEnv::default()
+                &tamma_decide::matrix::InheritedEnv::empty_known()
             ),
             Vec::<String>::new()
         );
         assert_eq!(
             extract_http_dns_query_hosts(
                 "curl -s https://api.example.com/ && wget https://api.example.com./",
-                &tamma_decide::matrix::InheritedEnv::default()
+                &tamma_decide::matrix::InheritedEnv::empty_known()
             ),
             vec!["api.example.com".to_owned(), "api.example.com.".to_owned()]
         );
@@ -11469,7 +11493,7 @@ mod heredoc_data_353 {
             "tee -a src/a.js <<'EOF' >/dev/null\nconst s = 'a\\nb'; // eval `$x`\nEOF",
             "cat >> src/a.js <<EOF\nplain text, eval and node and config\nEOF",
         ] {
-            assert!(!is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::default()), "{cmd}");
+            assert!(!is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::empty_known()), "{cmd}");
             assert_eq!(repo.primary(cmd), ("fs.write".to_owned(), Some(25)), "{cmd}");
             assert!(repo.runs(75, cmd), "{cmd}");
             assert!(!repo.runs(20, cmd), "{cmd}");
@@ -11505,7 +11529,7 @@ mod heredoc_data_353 {
             "cat <<'EOF' | tee x.sh\neval \"$x\"\nEOF",
         ] {
             assert!(
-                is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::default()),
+                is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::empty_known()),
                 "{cmd}"
             );
             assert!(!repo.runs(100, cmd), "{cmd}");
@@ -11520,7 +11544,7 @@ mod heredoc_data_353 {
         let hook = "cat > .git/hooks/pre-commit <<'EOF'\n#!/bin/sh\neval \"$x\"\nEOF";
         assert!(!is_governance_command(
             hook,
-            &tamma_decide::matrix::InheritedEnv::default()
+            &tamma_decide::matrix::InheritedEnv::empty_known()
         ));
         assert_eq!(
             repo.primary(hook),
@@ -11561,7 +11585,7 @@ mod heredoc_data_353 {
             "cat > a.txt <<'EOF'\nnc -U ~/.tamma/daemon.sock\nEOF",
         ] {
             assert!(
-                is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::default()),
+                is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::empty_known()),
                 "{cmd}"
             );
             assert!(!repo.runs(100, cmd), "{cmd}");
@@ -11580,7 +11604,7 @@ mod heredoc_data_353 {
             "cat > t.js <<'EOF'\nconst a = 1;\n",
         ] {
             assert!(
-                !is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::default()),
+                !is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::empty_known()),
                 "{cmd}"
             );
             assert_eq!(repo.primary(cmd).0, "fs.write", "{cmd}");
@@ -11594,7 +11618,7 @@ mod heredoc_data_353 {
         let repo = Repo::new();
         let cmd = "case x in a) cat > t.js <<'EOF'\neval \"$x\"\nEOF\n;; esac";
         assert!(
-            is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::default()),
+            is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::empty_known()),
             "{cmd}"
         );
         assert!(!repo.runs(100, cmd), "{cmd}");
@@ -11679,7 +11703,10 @@ mod heredoc_data_353 {
                 assert!(!repo.runs(75, &cmd), "{cmd}");
                 if body.contains("eval") {
                     assert!(
-                        is_governance_command(&cmd, &tamma_decide::matrix::InheritedEnv::default()),
+                        is_governance_command(
+                            &cmd,
+                            &tamma_decide::matrix::InheritedEnv::empty_known()
+                        ),
                         "{cmd}"
                     );
                 }
@@ -11700,24 +11727,24 @@ mod heredoc_data_353 {
             "printf '%s' \"\\é\" > src/é.txt 2>&1",
         ] {
             assert!(
-                !is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::default()),
+                !is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::empty_known()),
                 "{cmd}"
             );
             let _ = repo.runs(75, cmd);
             let _ = repo.primary(cmd);
-            let _ = without_data_heredocs(cmd, &tamma_decide::matrix::InheritedEnv::default());
+            let _ = without_data_heredocs(cmd, &tamma_decide::matrix::InheritedEnv::empty_known());
         }
         assert_eq!(
             shell_part_argvs(
                 "cat \\é.txt",
-                &tamma_decide::matrix::InheritedEnv::default()
+                &tamma_decide::matrix::InheritedEnv::empty_known()
             ),
             Some(vec![vec!["cat".to_owned(), "é.txt".to_owned()]])
         );
         assert_eq!(
             shell_part_argvs(
                 "echo \"\\é\" > é.txt",
-                &tamma_decide::matrix::InheritedEnv::default()
+                &tamma_decide::matrix::InheritedEnv::empty_known()
             ),
             Some(vec![vec!["echo".to_owned(), "\\é".to_owned()]])
         );
@@ -11786,6 +11813,9 @@ mod heredoc_data_353 {
 
 pub(crate) mod git_config;
 
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod inherited_env_tests;
 #[cfg(all(test, unix))]
 mod mounted_path_tests;
 #[cfg(test)]

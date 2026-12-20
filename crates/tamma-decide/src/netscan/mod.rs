@@ -375,6 +375,9 @@ pub struct RcPaths {
     pub curlrc: Vec<PathBuf>,
     pub wgetrc: Vec<PathBuf>,
     pub netrc: Vec<PathBuf>,
+    /// Nothing is known of the shell's environment: `CURL_HOME` or `WGETRC` may name any file,
+    /// so a startup config counts as there.
+    pub env_unknown: bool,
 }
 
 impl RcPaths {
@@ -386,9 +389,12 @@ impl RcPaths {
         env: &crate::matrix::InheritedEnv,
     ) -> Self {
         use crate::matrix::local_hosts::{curlrc_paths, wgetrc_paths, SYSTEM_WGETRC_PATHS};
+        let curlrc = curlrc_paths(home, xdg_config_home, env);
+        let wgetrc = wgetrc_paths(home, xdg_config_home, SYSTEM_WGETRC_PATHS, env);
         Self {
-            curlrc: curlrc_paths(home, xdg_config_home, env),
-            wgetrc: wgetrc_paths(home, xdg_config_home, SYSTEM_WGETRC_PATHS, env),
+            env_unknown: curlrc.is_none() || wgetrc.is_none(),
+            curlrc: curlrc.unwrap_or_default(),
+            wgetrc: wgetrc.unwrap_or_default(),
             netrc: home
                 .map(|home| vec![home.join(".netrc"), home.join("_netrc")])
                 .unwrap_or_default(),
@@ -654,10 +660,11 @@ impl Scanner<'_> {
         // `-q`/`--disable` only works as the very first option.
         let skip_rc = matches!(args.first().map(String::as_str), Some("-q" | "--disable"));
         if !skip_rc
-            && crate::matrix::local_hosts::rc_paths_have_dangerous_directives(
-                &rc.curlrc,
-                crate::matrix::local_hosts::curlrc_text_is_dangerous,
-            )
+            && (rc.env_unknown
+                || crate::matrix::local_hosts::rc_paths_have_dangerous_directives(
+                    &rc.curlrc,
+                    crate::matrix::local_hosts::curlrc_text_is_dangerous,
+                ))
         {
             self.ride("curlrc");
             self.unknown_destination();
@@ -1031,10 +1038,11 @@ impl Scanner<'_> {
             self.target(a);
         }
         if !no_config
-            && crate::matrix::local_hosts::rc_paths_have_dangerous_directives(
-                &rc.wgetrc,
-                crate::matrix::local_hosts::wgetrc_text_is_dangerous,
-            )
+            && (rc.env_unknown
+                || crate::matrix::local_hosts::rc_paths_have_dangerous_directives(
+                    &rc.wgetrc,
+                    crate::matrix::local_hosts::wgetrc_text_is_dangerous,
+                ))
         {
             self.ride("wgetrc");
             self.unknown_destination();

@@ -220,8 +220,9 @@ pub struct MatchContext {
     pub oldpwd: Option<PathBuf>,
     pub home_dir: Option<PathBuf>,
     pub xdg_config_home: Option<PathBuf>,
-    /// The environment the agent's shell inherits ([`InheritedEnv`]); empty unless the caller
-    /// gives it ([`Self::with_inherited_env`]). The classifier reads no other.
+    /// The environment the agent's shell inherits ([`InheritedEnv`]); unknown unless the caller
+    /// gives it ([`Self::with_inherited_env`]), so every rule that reads it fails closed. The
+    /// classifier reads no other.
     pub inherited_env: InheritedEnv,
     pub test_commands: Vec<Vec<String>>,
     pub preview_commands: Vec<Vec<String>>,
@@ -266,6 +267,11 @@ pub struct MatchContext {
     /// The line spells [`super::normalize::PROCESS_PIPE`]'s name itself: no word is taken for a
     /// process substitution's pipe. Set for the whole line.
     pub(crate) pipe_name_spelled: bool,
+    /// The line as written runs its parts one after another in this shell: plain commands, no
+    /// group, subshell, loop, condition or background. The parts are read from a flattened line
+    /// that no longer shows these, so whether `unset NAME` reaches a later part
+    /// ([`shell_unset_names`]) is told from the line as written. Set for the whole line.
+    pub(crate) line_runs_in_one_shell: bool,
     pub facts: FactSet,
     pub log_fallbacks: bool,
     /// The project's approved, warned and blocked hosts and this computer's secret HMACs, for
@@ -316,7 +322,7 @@ impl Default for MatchContext {
             oldpwd: None,
             home_dir: default_home_dir().map(canonicalize_if_exists),
             xdg_config_home: default_xdg_config_home().map(canonicalize_if_exists),
-            inherited_env: InheritedEnv::default(),
+            inherited_env: InheritedEnv::unknown(),
             test_commands: Vec::new(),
             preview_commands: Vec::new(),
             run_listeners: Vec::new(),
@@ -331,6 +337,7 @@ impl Default for MatchContext {
             run_commits: Vec::new(),
             sure_first_cd: None,
             pipe_name_spelled: false,
+            line_runs_in_one_shell: false,
             facts: FactSet::new(),
             log_fallbacks: true,
             net: crate::netscan::NetPolicy::default(),
@@ -3902,6 +3909,54 @@ fn classify_edit(
     best.expect("every path alternative yields a classification")
 }
 
+/// The variables a plain `unset [-v] NAME…` part removes; `None` for anything else (`unset -f`,
+/// `unset -n`, a name that is not one, or another command).
+fn shell_unset_names(part: &str) -> Option<Vec<String>> {
+    let words = shlex::split(part)?;
+    let (first, rest) = words.split_first()?;
+    if first != "unset" {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut options = true;
+    for w in rest {
+        if options && w == "--" {
+            options = false;
+        } else if options && w == "-v" {
+        } else if !w.is_empty()
+            && !w.starts_with(|c: char| c.is_ascii_digit())
+            && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            options = false;
+            names.push(w.clone());
+        } else {
+            return None;
+        }
+    }
+    (!names.is_empty()).then_some(names)
+}
+
+/// What the command `stripped` inherits from a shell with `env`, when its `env -i` / `env -u`
+/// changes it; `None` when it inherits the shell's whole.
+fn command_inherited_env(stripped: &StrippedCommand, env: &InheritedEnv) -> Option<InheritedEnv> {
+    if !stripped.env_cleared && stripped.env_unset.is_empty() {
+        return None;
+    }
+    let base = if stripped.env_cleared {
+        InheritedEnv::empty_known()
+    } else {
+        env.clone()
+    };
+    Some(base.without(&stripped.env_unset))
+}
+
+/// `env -u NAME`: the command neither inherits `name` nor keeps the line's earlier `NAME=val`.
+fn env_unset_name(assignments: &mut Vec<(String, String)>, unset: &mut Vec<String>, name: &str) {
+    let key = |k: &str| super::inherited_env::key(std::ffi::OsStr::new(k));
+    assignments.retain(|(k, _)| key(k) != key(name));
+    unset.push(name.to_owned());
+}
+
 /// Wrapper-stripping result for a single shell command segment.
 struct StrippedCommand {
     argv: Vec<String>,
@@ -3910,6 +3965,10 @@ struct StrippedCommand {
     opaque_inner_script: Option<String>,
     extra_scripts: Vec<String>,
     env_assignments: Vec<(String, String)>,
+    /// `env -i` (`-`, `--ignore-environment`): the command inherits nothing from the shell.
+    env_cleared: bool,
+    /// `env -u NAME` (`--unset`): names the command does not inherit from the shell.
+    env_unset: Vec<String>,
     saw_nohup: bool,
     stripped_wrapper: bool,
     chdir_override: Option<String>,
@@ -4261,6 +4320,8 @@ fn strip_wrappers_argv(
             opaque_inner_script: None,
             extra_scripts: Vec::new(),
             env_assignments: Vec::new(),
+            env_cleared: false,
+            env_unset: Vec::new(),
             saw_nohup: false,
             stripped_wrapper: false,
             chdir_override: None,
@@ -4278,6 +4339,8 @@ fn strip_wrappers_argv(
     let mut saw_nohup = false;
     let mut stripped_wrapper = false;
     let mut env_assignments: Vec<(String, String)> = Vec::new();
+    let mut env_cleared = false;
+    let mut env_unset: Vec<String> = Vec::new();
     let mut extra_scripts: Vec<String> = Vec::new();
     let mut wrapper_opaque = false;
     let mut chdir_override: Option<String> = None;
@@ -4434,8 +4497,50 @@ fn strip_wrappers_argv(
                     if flag.starts_with("-P") && flag.len() > 2 {
                         continue;
                     }
-                    if matches!(flag, "-u" | "--unset") && probe < argv.len() {
-                        probe += 1;
+                    // `env` unsets before it sets its own `NAME=val`: `-i` drops what the shell
+                    // and the line's earlier assignments gave, `-u NAME` that one name.
+                    if matches!(flag, "-" | "--ignore-environment") {
+                        env_assignments.clear();
+                        env_unset.clear();
+                        env_cleared = true;
+                        continue;
+                    }
+                    if let Some(name) = flag.strip_prefix("--unset=") {
+                        env_unset_name(&mut env_assignments, &mut env_unset, name);
+                        continue;
+                    }
+                    if flag == "--unset" {
+                        if let Some(name) = argv.get(probe) {
+                            env_unset_name(&mut env_assignments, &mut env_unset, name);
+                            probe += 1;
+                        }
+                        continue;
+                    }
+                    // A cluster of short options (`-i`, `-0v`, `-iu NAME`, `-uNAME`).
+                    if let Some(cluster) = flag.strip_prefix('-').filter(|c| !c.starts_with('-')) {
+                        for (at, c) in cluster.char_indices() {
+                            match c {
+                                'i' => {
+                                    env_assignments.clear();
+                                    env_unset.clear();
+                                    env_cleared = true;
+                                }
+                                '0' | 'v' => {}
+                                'u' => {
+                                    let rest = &cluster[at + 1..];
+                                    if !rest.is_empty() {
+                                        env_unset_name(&mut env_assignments, &mut env_unset, rest);
+                                    } else if let Some(name) = argv.get(probe) {
+                                        env_unset_name(&mut env_assignments, &mut env_unset, name);
+                                        probe += 1;
+                                    }
+                                    break;
+                                }
+                                // An option this reader does not take apart: what it leaves set
+                                // is unknown, so nothing more is removed.
+                                _ => break,
+                            }
+                        }
                     }
                 }
                 if saw_env_option {
@@ -4597,6 +4702,8 @@ fn strip_wrappers_argv(
         opaque_inner_script,
         extra_scripts,
         env_assignments,
+        env_cleared,
+        env_unset,
         saw_nohup,
         stripped_wrapper,
         chdir_override,
@@ -6302,6 +6409,8 @@ fn classify_bash(
     let joined = flat.as_ref().map(|f| f.joined());
     let mut whole_ctx = ctx.clone();
     whole_ctx.pipe_name_spelled |= super::normalize::spells_process_pipe(command);
+    whole_ctx.line_runs_in_one_shell =
+        is_in_simple_subset(command) && !split_shell_segments(command).1;
     whole_ctx.sure_first_cd = flat
         .as_ref()
         .and_then(|f| f.sure_cd.as_deref())
@@ -7291,48 +7400,72 @@ fn git_hooks_present(ctx: &MatchContext) -> bool {
             }
         }
     }
+    let env = &ctx.inherited_env;
     if ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]
         .iter()
-        .any(|k| ctx.inherited_env.is_set(k))
+        .any(|k| env.may_be_set(k))
     {
         return true;
     }
-    let env_path = |k: &str| {
-        ctx.inherited_env
-            .var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
+    // Every file any value the shell may see points git at (`None`: the variable unset or
+    // empty). Nothing known: a hook may run.
+    let paths = |k: &str| -> Option<Vec<Option<PathBuf>>> {
+        Some(
+            env.candidates(k)?
+                .into_iter()
+                .map(|v| v.filter(|v| !v.is_empty()).map(PathBuf::from))
+                .collect(),
+        )
     };
-    let home = ctx.home_dir.clone().or_else(|| env_path("HOME"));
+    let homes = match &ctx.home_dir {
+        Some(h) => Some(vec![Some(h.clone())]),
+        None => paths("HOME"),
+    };
+    let (Some(globals), Some(xdgs), Some(homes), Some(no_system), Some(systems)) = (
+        paths("GIT_CONFIG_GLOBAL"),
+        paths("XDG_CONFIG_HOME"),
+        homes,
+        env.candidates("GIT_CONFIG_NOSYSTEM"),
+        paths("GIT_CONFIG_SYSTEM"),
+    ) else {
+        return true;
+    };
     let mut files = vec![
         repo.common_dir.join("config"),
         repo.common_dir.join("config.worktree"),
         repo.git_dir.join("config.worktree"),
     ];
-    match env_path("GIT_CONFIG_GLOBAL") {
-        Some(g) => files.push(g),
-        None => {
-            if let Some(h) = &home {
-                files.push(h.join(".gitconfig"));
-            }
-            match (env_path("XDG_CONFIG_HOME"), &home) {
-                (Some(x), _) => files.push(x.join("git/config")),
-                (None, Some(h)) => files.push(h.join(".config/git/config")),
-                (None, None) => {}
+    for global in &globals {
+        match global {
+            Some(g) => files.push(g.clone()),
+            None => {
+                for home in homes.iter().flatten() {
+                    files.push(home.join(".gitconfig"));
+                }
+                for xdg in &xdgs {
+                    match xdg {
+                        Some(x) => files.push(x.join("git/config")),
+                        None => files
+                            .extend(homes.iter().flatten().map(|h| h.join(".config/git/config"))),
+                    }
+                }
             }
         }
     }
-    if !ctx.inherited_env.is_set("GIT_CONFIG_NOSYSTEM") {
-        match env_path("GIT_CONFIG_SYSTEM") {
-            Some(s) => files.push(s),
-            None => files.extend(
-                [
-                    "/etc/gitconfig",
-                    "/usr/local/etc/gitconfig",
-                    "/opt/homebrew/etc/gitconfig",
-                ]
-                .map(PathBuf::from),
-            ),
+    // System config counts unless every value the shell may see sets `GIT_CONFIG_NOSYSTEM`.
+    if no_system.contains(&None) {
+        for system in &systems {
+            match system {
+                Some(s) => files.push(s.clone()),
+                None => files.extend(
+                    [
+                        "/etc/gitconfig",
+                        "/usr/local/etc/gitconfig",
+                        "/opt/homebrew/etc/gitconfig",
+                    ]
+                    .map(PathBuf::from),
+                ),
+            }
         }
     }
     files.iter().any(|f| match super::host_disk::read(f) {
@@ -8653,7 +8786,7 @@ fn classify_bash_within(
         );
     }
 
-    let (segments, _saw_background_amp) = split_shell_segments(effective_cmd);
+    let (segments, saw_background_amp) = split_shell_segments(effective_cmd);
     if segments.len() > MAX_BASH_SEGMENTS {
         return oversize(matrix, resolver, "more than 256 commands");
     }
@@ -8779,9 +8912,24 @@ fn classify_bash_within(
         .iter()
         .all(|(_, sep)| matches!(sep, SegmentSep::Start | SegmentSep::And | SegmentSep::Pipe));
     let mut cd_count: usize = 0;
+    // `unset NAME` removes the name for the parts after it only where it surely ran in this
+    // shell: a line of plain commands (no group, subshell, loop, condition or background) run
+    // one after the other (`;`, `&&`).
+    let unsets_reach_later_parts = ctx.line_runs_in_one_shell
+        && in_simple_subset
+        && !saw_background_amp
+        && fn_defs.is_empty()
+        && prepared_segments
+            .iter()
+            .all(|(_, sep)| matches!(sep, SegmentSep::Start | SegmentSep::Semi | SegmentSep::And));
 
     for (seg_idx, (seg_clean, sep_before)) in prepared_segments.iter().enumerate() {
         let is_pipe_rhs = *sep_before == SegmentSep::Pipe;
+        if unsets_reach_later_parts && seg_idx > 0 {
+            if let Some(names) = shell_unset_names(&prepared_segments[seg_idx - 1].0) {
+                current_ctx.inherited_env = current_ctx.inherited_env.without(&names);
+            }
+        }
         let mut s1_floor: Option<Classification> = None;
 
         // Track `cd` / `pushd` / `popd` (including env prefixes, `env cd`, `--`, `-`, `~-`,
@@ -10000,7 +10148,8 @@ fn try_apply_dir_change(
     }
     let mut i = 0usize;
     let mut stripped_envs: Vec<(String, String)> = Vec::new();
-    let mut cdpath_non_empty = false;
+    // A relative folder is looked up in an inherited `CDPATH` first: the `cd` may land outside.
+    let mut cdpath_non_empty = current_ctx.inherited_env.may_be_non_empty("CDPATH");
     while i < tokens.len() {
         if let Some((k, v)) = split_env_assignment(&tokens[i]) {
             if i + 1 < tokens.len() {
@@ -12999,10 +13148,7 @@ fn walk_recursive_search_targets(
     let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
     let home_norm = ctx.home_dir.as_deref().map(normalize_path);
     let rg_inspects_hidden = cmd0 != "rg"
-        || ctx
-            .inherited_env
-            .var_os("RIPGREP_CONFIG_PATH")
-            .is_some_and(|v| !v.is_empty())
+        || ctx.inherited_env.may_be_non_empty("RIPGREP_CONFIG_PATH")
         || argv
             .iter()
             .skip(1)
@@ -14603,8 +14749,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     || self
                         .eff_ctx
                         .inherited_env
-                        .var_os("RIPGREP_CONFIG_PATH")
-                        .is_some_and(|v| !v.is_empty())
+                        .may_be_non_empty("RIPGREP_CONFIG_PATH")
                 {
                     return false;
                 }
@@ -14909,6 +15054,14 @@ fn classify_bash_segment_inner(
     {
         *unknown = Unknown::Nothing;
     }
+
+    // `env -i` / `env -u NAME`: the command inherits nothing, or not those names, from the shell.
+    let env_cleared_ctx_owned = command_inherited_env(&stripped, &ctx.inherited_env).map(|env| {
+        let mut c = ctx.clone();
+        c.inherited_env = env;
+        c
+    });
+    let ctx = env_cleared_ctx_owned.as_ref().unwrap_or(ctx);
 
     // Apply `env -C DIR` / `env --chdir DIR` override before git global option peeling and all
     // path resolution so `env -C ~ rm -rf Documents` / `env -C ~ sed -i 1d .zshrc` resolve in DIR.
@@ -17812,16 +17965,25 @@ const SYSTEM_GIT_CONFIG_PATHS: &[&str] = &[
     "/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig",
 ];
 
-/// `key` as the command's own prefix sets it, or else as the agent's shell inherits it (`env`).
-fn env_override_value(
+/// Every value `key` may hold for the command: the one its own prefix sets, or else each value the
+/// agent's shell may see (`env`), `None` among them when it may be unset. `None` when that cannot
+/// be told: nothing is known of the shell's environment, or a value it may see is not UTF-8 (git
+/// reads it as bytes, so treating it as unset could miss a file or rule git honours).
+fn env_override_values(
     cmd_env: &[(String, String)],
     key: &str,
     env: &InheritedEnv,
-) -> Option<String> {
+) -> Option<Vec<Option<String>>> {
     if let Some((_, v)) = cmd_env.iter().rev().find(|(k, _)| k == key) {
-        return Some(v.clone());
+        return Some(vec![Some(v.clone())]);
     }
-    env.var_os(key).and_then(|v| v.to_str()).map(str::to_owned)
+    env.candidates(key)?
+        .into_iter()
+        .map(|v| match v {
+            None => Some(None),
+            Some(v) => v.to_str().map(|v| Some(v.to_owned())),
+        })
+        .collect()
 }
 
 fn git_env_bool_is_true(val: &str) -> bool {
@@ -17837,6 +17999,151 @@ fn git_env_bool_is_true(val: &str) -> bool {
         return false;
     }
     true
+}
+
+/// The system, global and XDG config files git may read for a command (`require_exists`
+/// beside each), for every value of `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`,
+/// `GIT_CONFIG_GLOBAL`, `HOME` and `XDG_CONFIG_HOME` the shell may see. `None` (fail closed) when
+/// one cannot be told or a path cannot be placed.
+fn git_config_files_for_env(
+    cmd_env: &[(String, String)],
+    ctx: &MatchContext,
+    base_dir: Option<&Path>,
+    paths: &mut Vec<(PathBuf, bool)>,
+) -> Option<()> {
+    let env = &ctx.inherited_env;
+    let place = |paths: &mut Vec<(PathBuf, bool)>, value: &str, require_exists: bool| {
+        let rp = resolve_logical_path_for_ctx(value, base_dir, ctx);
+        if rp.unplaceable {
+            return None;
+        }
+        paths.push((rp.path, require_exists));
+        Some(())
+    };
+    // 1. System gitconfig(s): `GIT_CONFIG_SYSTEM` overrides `GIT_CONFIG_NOSYSTEM` and the
+    //    default paths.
+    let mut default_system = false;
+    for sys_val in env_override_values(cmd_env, "GIT_CONFIG_SYSTEM", env)? {
+        match sys_val {
+            Some(v) if !v.is_empty() => place(paths, &v, true)?,
+            Some(_) => {}
+            None => {
+                for no_system in env_override_values(cmd_env, "GIT_CONFIG_NOSYSTEM", env)? {
+                    default_system |= !no_system.is_some_and(|v| git_env_bool_is_true(&v));
+                }
+            }
+        }
+    }
+    if default_system {
+        for p in SYSTEM_GIT_CONFIG_PATHS {
+            paths.push((PathBuf::from(p), false));
+        }
+    }
+
+    // 2. Global gitconfig(s): `GIT_CONFIG_GLOBAL` overrides `~/.gitconfig` + XDG `git/config`.
+    // L9: A missing (`NotFound`) `GIT_CONFIG_GLOBAL` file counts as empty (matches real git),
+    // while non-`NotFound` I/O errors, directories, > 1 MiB, `[include]`, or bad syntax fail
+    // closed.
+    let mut home_files = false;
+    for glob_val in env_override_values(cmd_env, "GIT_CONFIG_GLOBAL", env)? {
+        match glob_val {
+            Some(v) if !v.is_empty() => place(paths, &v, false)?,
+            Some(_) => {}
+            None => home_files = true,
+        }
+    }
+    let Some(home) = ctx.home_dir.as_ref().filter(|_| home_files) else {
+        return Some(());
+    };
+    paths.push((home.join(".gitconfig"), false));
+    // Respect `$XDG_CONFIG_HOME` only when `ctx.home_dir` is the agent shell's home (or when
+    // explicitly set in `cmd_env`), so tests with an isolated fake `home_dir` read
+    // `<fake_home>/.config/git/config` instead of the developer's ambient XDG config.
+    let cmd_xdg = cmd_env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "XDG_CONFIG_HOME")
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.is_empty());
+    if let Some(xdg) = cmd_xdg {
+        let rp = resolve_logical_path_for_ctx(&xdg, base_dir, ctx);
+        if rp.unplaceable {
+            return None;
+        }
+        paths.push((rp.path.join("git/config"), false));
+        return Some(());
+    }
+    let using_real_home = env
+        .candidates("HOME")?
+        .into_iter()
+        .chain(env.candidates("USERPROFILE")?)
+        .flatten()
+        .any(|h| &canonicalize_if_exists(PathBuf::from(h)) == home);
+    let default_xdg = home.join(".config/git/config");
+    if !using_real_home {
+        paths.push((default_xdg, false));
+        return Some(());
+    }
+    for xdg in env.candidates("XDG_CONFIG_HOME")? {
+        paths.push((
+            xdg.filter(|v| !v.is_empty()).map_or_else(
+                || default_xdg.clone(),
+                |v| PathBuf::from(v).join("git/config"),
+            ),
+            false,
+        ));
+    }
+    Some(())
+}
+
+/// L8: the `url.*.insteadOf` / `pushInsteadOf` rules `GIT_CONFIG_COUNT` with `GIT_CONFIG_KEY_n`
+/// / `GIT_CONFIG_VALUE_n` add for the command. `None` (fail closed) for `GIT_CONFIG_PARAMETERS`
+/// that may be set, a malformed count, an include, a value that cannot be told, or a variable the
+/// shell may see more than one value of.
+fn git_config_env_rules(
+    cmd_env: &[(String, String)],
+    env: &InheritedEnv,
+    rules: &mut GitGlobalUrlRules,
+) -> Option<()> {
+    if env_override_values(cmd_env, "GIT_CONFIG_PARAMETERS", env)?
+        .iter()
+        .flatten()
+        .any(|v| !v.trim().is_empty())
+    {
+        return None;
+    }
+    let one = |key: &str| -> Option<Option<String>> {
+        match env_override_values(cmd_env, key, env)?.as_slice() {
+            [value] => Some(value.clone()),
+            _ => None,
+        }
+    };
+    let Some(count_raw) = one("GIT_CONFIG_COUNT")? else {
+        return Some(());
+    };
+    let trimmed = count_raw.trim();
+    if trimmed.is_empty() {
+        return Some(());
+    }
+    let count = trimmed.parse::<usize>().ok().filter(|c| *c <= 256)?;
+    for idx in 0..count {
+        let key = one(&format!("GIT_CONFIG_KEY_{idx}"))??;
+        let val = one(&format!("GIT_CONFIG_VALUE_{idx}"))??;
+        let kl = key.to_ascii_lowercase();
+        if kl == "include.path" || kl.starts_with("includeif.") {
+            return None;
+        }
+        if kl.starts_with("url.") && !val.is_empty() {
+            if kl.ends_with(".insteadof") && key.len() > "url..insteadof".len() {
+                let base = &key[4..key.len() - ".insteadof".len()];
+                rules.instead_of.push((val, base.to_owned()));
+            } else if kl.ends_with(".pushinsteadof") && key.len() > "url..pushinsteadof".len() {
+                let base = &key[4..key.len() - ".pushinsteadof".len()];
+                rules.push_instead_of.push((val, base.to_owned()));
+            }
+        }
+    }
+    Some(())
 }
 
 /// L3 + L4 + L5 + L6: Loads system gitconfigs, global `~/.gitconfig`, and XDG `git/config` for
@@ -17887,73 +18194,10 @@ fn load_global_git_url_rules(
     let mut paths: Vec<(PathBuf, bool)> = Vec::new();
     let base_dir = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
 
-    // 1. System gitconfig(s): `GIT_CONFIG_SYSTEM` overrides `GIT_CONFIG_NOSYSTEM` and default paths.
-    if let Some(sys_val) = env_override_value(cmd_env, "GIT_CONFIG_SYSTEM", &ctx.inherited_env) {
-        if !sys_val.is_empty() {
-            let rp = resolve_logical_path_for_ctx(&sys_val, base_dir, ctx);
-            if rp.unplaceable {
-                rules.failed_closed = true;
-            } else {
-                paths.push((rp.path, true));
-            }
-        }
-    } else {
-        let no_system = env_override_value(cmd_env, "GIT_CONFIG_NOSYSTEM", &ctx.inherited_env)
-            .is_some_and(|v| git_env_bool_is_true(&v));
-        if !no_system {
-            for p in SYSTEM_GIT_CONFIG_PATHS {
-                paths.push((PathBuf::from(p), false));
-            }
-        }
-    }
-
-    // 2. Global gitconfig(s): `GIT_CONFIG_GLOBAL` overrides `~/.gitconfig` + XDG `git/config`.
-    // L9: A missing (`NotFound`) `GIT_CONFIG_GLOBAL` file counts as empty (matches real git),
-    // while non-`NotFound` I/O errors, directories, > 1 MiB, `[include]`, or bad syntax fail closed.
-    if let Some(glob_val) = env_override_value(cmd_env, "GIT_CONFIG_GLOBAL", &ctx.inherited_env) {
-        if !glob_val.is_empty() {
-            let rp = resolve_logical_path_for_ctx(&glob_val, base_dir, ctx);
-            if rp.unplaceable {
-                rules.failed_closed = true;
-            } else {
-                paths.push((rp.path, false));
-            }
-        }
-    } else if let Some(ref home) = ctx.home_dir {
-        paths.push((home.join(".gitconfig"), false));
-        // Respect `$XDG_CONFIG_HOME` only when `ctx.home_dir` is the agent shell's home (or when
-        // explicitly set in `cmd_env`), so tests with an isolated fake `home_dir` read
-        // `<fake_home>/.config/git/config` instead of the developer's ambient XDG config.
-        let cmd_xdg = cmd_env
-            .iter()
-            .rev()
-            .find(|(k, _)| k == "XDG_CONFIG_HOME")
-            .map(|(_, v)| v.clone())
-            .filter(|v| !v.is_empty());
-        let using_real_home = ctx
-            .inherited_env
-            .var_os("HOME")
-            .or_else(|| ctx.inherited_env.var_os("USERPROFILE"))
-            .map(|h| canonicalize_if_exists(PathBuf::from(h)))
-            .is_some_and(|dh| &dh == home);
-        let xdg_path = if let Some(xdg) = cmd_xdg {
-            let rp = resolve_logical_path_for_ctx(&xdg, base_dir, ctx);
-            if rp.unplaceable {
-                rules.failed_closed = true;
-                home.join(".config/git/config")
-            } else {
-                rp.path.join("git/config")
-            }
-        } else if using_real_home {
-            ctx.inherited_env
-                .var_os("XDG_CONFIG_HOME")
-                .filter(|v| !v.is_empty())
-                .map(|v| PathBuf::from(v).join("git/config"))
-                .unwrap_or_else(|| home.join(".config/git/config"))
-        } else {
-            home.join(".config/git/config")
-        };
-        paths.push((xdg_path, false));
+    // Each value the shell may see is weighed: the files of every one are read, and anything
+    // that cannot be told (nothing known, a value that is not UTF-8) fails closed.
+    if git_config_files_for_env(cmd_env, ctx, base_dir, &mut paths).is_none() {
+        rules.failed_closed = true;
     }
 
     if !rules.failed_closed {
@@ -17976,53 +18220,9 @@ fn load_global_git_url_rules(
     // 3. L8: Honour `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` and
     //    `GIT_CONFIG_PARAMETERS` (from command env prefix or the inherited env).
     if !rules.failed_closed
-        && env_override_value(cmd_env, "GIT_CONFIG_PARAMETERS", &ctx.inherited_env)
-            .is_some_and(|v| !v.trim().is_empty())
+        && git_config_env_rules(cmd_env, &ctx.inherited_env, &mut rules).is_none()
     {
         rules.failed_closed = true;
-    }
-    if !rules.failed_closed {
-        if let Some(count_raw) = env_override_value(cmd_env, "GIT_CONFIG_COUNT", &ctx.inherited_env)
-        {
-            let trimmed = count_raw.trim();
-            if !trimmed.is_empty() {
-                match trimmed.parse::<usize>() {
-                    Ok(count) if count <= 256 => {
-                        for idx in 0..count {
-                            let k_name = format!("GIT_CONFIG_KEY_{idx}");
-                            let v_name = format!("GIT_CONFIG_VALUE_{idx}");
-                            let (Some(key), Some(val)) = (
-                                env_override_value(cmd_env, &k_name, &ctx.inherited_env),
-                                env_override_value(cmd_env, &v_name, &ctx.inherited_env),
-                            ) else {
-                                rules.failed_closed = true;
-                                break;
-                            };
-                            let kl = key.to_ascii_lowercase();
-                            if kl == "include.path" || kl.starts_with("includeif.") {
-                                rules.failed_closed = true;
-                                break;
-                            }
-                            if kl.starts_with("url.") && !val.is_empty() {
-                                if kl.ends_with(".insteadof") && key.len() > "url..insteadof".len()
-                                {
-                                    let base = &key[4..key.len() - ".insteadof".len()];
-                                    rules.instead_of.push((val, base.to_owned()));
-                                } else if kl.ends_with(".pushinsteadof")
-                                    && key.len() > "url..pushinsteadof".len()
-                                {
-                                    let base = &key[4..key.len() - ".pushinsteadof".len()];
-                                    rules.push_instead_of.push((val, base.to_owned()));
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        rules.failed_closed = true;
-                    }
-                }
-            }
-        }
     }
 
     if !has_cmd_override {
@@ -21540,14 +21740,14 @@ mod tests {
     #[test]
     fn shell_flat_text_writes_a_process_pipe_as_no_file() {
         let flat =
-            super::shell_flat_text("diff <(cat a) <(cat b)", &InheritedEnv::default()).unwrap();
+            super::shell_flat_text("diff <(cat a) <(cat b)", &InheritedEnv::empty_known()).unwrap();
         assert!(!flat.contains("/dev/fd"), "{flat}");
         assert!(flat.contains("cat a") && flat.contains("cat b"), "{flat}");
         for line in [
             "diff <(cat a) /dev/fd/tamma-process-pipe",
             "cat /dev/fd/63; diff <(cat a) <(cat b)",
         ] {
-            let flat = super::shell_flat_text(line, &InheritedEnv::default()).unwrap();
+            let flat = super::shell_flat_text(line, &InheritedEnv::empty_known()).unwrap();
             assert!(flat.contains("/dev/fd/"), "{line}: {flat}");
         }
     }
@@ -21559,10 +21759,13 @@ mod tests {
         let script = |body: usize| format!("cat <<'EOF'\n{}\nEOF\n(ls)", "a".repeat(body));
         let small = script(16);
         assert!(small.len() <= super::MAX_BASH_SCRIPT_BYTES);
-        assert!(super::shell_flat_text(&small, &InheritedEnv::default()).is_some());
+        assert!(super::shell_flat_text(&small, &InheritedEnv::empty_known()).is_some());
         let big = script(super::MAX_BASH_SCRIPT_BYTES);
         assert!(big.len() > super::MAX_BASH_SCRIPT_BYTES);
-        assert_eq!(super::shell_flat_text(&big, &InheritedEnv::default()), None);
+        assert_eq!(
+            super::shell_flat_text(&big, &InheritedEnv::empty_known()),
+            None
+        );
     }
 
     /// The approval matcher's folder rules are the shared list's: each `SECRET_DIR_FILES` entry,
@@ -21648,6 +21851,7 @@ mod tests {
 
     fn test_ctx() -> MatchContext {
         MatchContext::for_run("/workspace/worktrees/run-1")
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
             .with_project_root("/workspace")
             .with_scratch_root("/workspace/scratch/run-1")
             .with_home_dir("/home/dev")
@@ -21667,7 +21871,8 @@ mod tests {
     fn a_name_with_a_direction_mark_is_a_plain_name_in_the_run() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
-        let ctx = MatchContext::for_run(&root);
+        let ctx = MatchContext::for_run(&root)
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known());
         for name in ["x", "\u{202e}x", "caf\u{e9}", "\u{6587}\u{4ef6}"] {
             for command in [format!("ls '{name}'"), format!("ls \"{name}\"")] {
                 let cls = classify_call_with_map(
@@ -21712,7 +21917,8 @@ mod tests {
             assert!(!malformed, "{command:?}");
             let cls = classify_call_with_map(
                 shipped_matrix(),
-                &MatchContext::default(),
+                &MatchContext::default()
+                    .with_inherited_env(crate::matrix::InheritedEnv::empty_known()),
                 &ToolCall::Bash {
                     command: command.to_owned(),
                 },
@@ -21782,6 +21988,7 @@ mod tests {
         let cli = app.join(if cfg!(windows) { "tamma.exe" } else { "tamma" });
         write(&cli, b"fixture");
         let mut ctx = MatchContext::for_run(&repo)
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
             .with_home_dir(&home)
             .with_log_fallbacks(false);
         ctx.bundled_cli = BundledCli::beside(&cli);
@@ -21851,7 +22058,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_path_rules_match_drive_absolute_and_user_home_patterns() {
-        let ctx = MatchContext::for_run(r"C:\Repo").with_project_root(r"C:\Repo");
+        let ctx = MatchContext::for_run(r"C:\Repo")
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
+            .with_project_root(r"C:\Repo");
         let path = resolve_logical_path(r"Src\FILE.rs", Some(Path::new(r"c:\repo")), None);
         assert!(path_rule_matches(
             "${project.root}/src/**",
@@ -21929,6 +22138,7 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         let ctx = MatchContext::for_run(&wt)
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
             .with_scratch_root(&scratch)
             .with_state_root(&state);
         let typed = r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpITZ3cL\state\worktrees\scratch\wt-1/test.log";
@@ -22068,7 +22278,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_created_links_and_scratch_root_are_case_insensitive() {
-        let ctx = MatchContext::for_run(r"C:\run").with_scratch_root(r"C:\Scratch");
+        let ctx = MatchContext::for_run(r"C:\run")
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
+            .with_scratch_root(r"C:\Scratch");
         let scratch = resolve_logical_path(r"c:\SCRATCH", None, None);
         assert!(targets_repo_data(&scratch, &ctx));
         let links = [PathBuf::from(r"C:\run\Link")];
@@ -22947,6 +23159,7 @@ mod tests {
     #[test]
     fn escapes_before_letters_outside_ascii_never_crash_the_classifier() {
         let ctx = MatchContext::for_run("/workspace/worktrees/run-1")
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
             .with_cwd("/workspace/worktrees/run-1");
         let words = ["\\é", "\\\u{1F600}", "a\\Ã\\b", "\\\\é"];
         let shapes = [

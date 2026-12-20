@@ -6575,4 +6575,7 @@ mod approval_gate_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod approval_latency_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod inherited_env_tests;
 pub mod store_writer;

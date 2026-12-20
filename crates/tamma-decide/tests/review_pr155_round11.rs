@@ -164,6 +164,7 @@ fn h17_simplified_s1_closes_write_only_symlink_relocation_and_git_mutators() {
     git_run(&run, &["commit", "-q", "-m", "init"]);
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run)
         .with_home_dir(&home)
         .with_test_commands(vec![vec!["cargo".into(), "test".into()]])
@@ -230,6 +231,7 @@ fn h18_cd_never_prunes_prior_cwds_on_or_and_chains() {
     std::fs::write(home.join(".zshrc"), "export A=1\n").unwrap();
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run)
         .with_home_dir(&home)
         .with_log_fallbacks(false);
@@ -268,6 +270,7 @@ fn h19_git_push_floors_at_85_when_index_tracks_secret_or_fails_closed() {
     git_run(&run, &["commit", "-q", "-m", "clean init"]);
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run)
         .with_home_dir(&home)
         .with_log_fallbacks(false);
@@ -325,6 +328,7 @@ fn m9_byte_safe_v4_index_multibyte_and_300_fuzzed_indexes_never_panic() {
     git_run(&run, &["add", "\u{00e8}", "\u{00e9}"]);
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run)
         .with_home_dir(&home)
         .with_log_fallbacks(false);
@@ -450,6 +454,7 @@ fn m10_fail_closed_history_and_index_edge_cases() {
     init_git_repo(&run, Some("https://example.com/repo.git"));
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run)
         .with_home_dir(&home)
         .with_log_fallbacks(false);
@@ -590,6 +595,7 @@ fn m11_fetch_pull_ls_remote_verify_configured_remote_and_low_dotdot_refspec() {
     git_run(&run, &["commit", "-q", "-m", "init"]);
 
     let c = MatchContext::for_run(&run)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run)
         .with_home_dir(&home)
         .with_log_fallbacks(false);

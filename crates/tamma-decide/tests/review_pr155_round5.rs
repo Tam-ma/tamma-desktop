@@ -29,6 +29,7 @@ fn classify_fixture(
 
 fn ctx() -> MatchContext {
     MatchContext::for_run("/workspace/worktrees/run-1")
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root("/workspace")
         .with_scratch_root("/workspace/scratch/run-1")
         .with_home_dir("/home/dev")
@@ -216,6 +217,7 @@ fn medium1_brace_bomb_through_deep_symlink_chain_finishes_fast_and_returns_101()
                 .expect("symlink chain");
         }
         let real = MatchContext::for_run(&run)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_project_root(&run)
             .with_home_dir("/home/dev")
             .with_log_fallbacks(false);
@@ -288,7 +290,8 @@ fn medium3_symlinked_roots_like_macos_var_private_var_classify_accurately() {
         let alias_home = alias_base.join("home");
 
         // Test BOTH builder construction AND direct struct-field assignment (no builder canonicalize).
-        let mut raw_ctx = MatchContext::default();
+        let mut raw_ctx = MatchContext::default()
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known());
         raw_ctx.run_root = Some(alias_run.clone());
         raw_ctx.project_root = Some(alias_run.clone());
         raw_ctx.cwd = Some(alias_run.clone());
@@ -296,6 +299,7 @@ fn medium3_symlinked_roots_like_macos_var_private_var_classify_accurately() {
         raw_ctx.log_fallbacks = false;
 
         let builder_ctx = MatchContext::for_run(&alias_run)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_project_root(&alias_run)
             .with_home_dir(&alias_home)
             .with_log_fallbacks(false);
@@ -340,6 +344,7 @@ fn medium2_recursive_link_following_commands_catch_nested_escaping_symlinks_and_
         symlink(&home, run.join("src/sub/hl")).expect("symlink nested hl -> home");
 
         let real = MatchContext::for_run(&run)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_project_root(&run)
             .with_home_dir(&home)
             .with_log_fallbacks(false);
@@ -393,6 +398,7 @@ fn medium2_recursive_link_following_commands_catch_nested_escaping_symlinks_and_
         std::fs::create_dir_all(run2.join("src/sub")).expect("mkdir run2");
         symlink(home.join(".ssh"), run2.join("src/sub/keys")).expect("symlink keys -> .ssh");
         let real2 = MatchContext::for_run(&run2)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_project_root(&run2)
             .with_home_dir(&home)
             .with_log_fallbacks(false);
@@ -415,6 +421,7 @@ fn medium2_recursive_link_following_commands_catch_nested_escaping_symlinks_and_
             std::fs::write(run3.join(format!("big/f{i}.txt")), "x").expect("write file");
         }
         let real3 = MatchContext::for_run(&run3)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_project_root(&run3)
             .with_home_dir(&home)
             .with_log_fallbacks(false);

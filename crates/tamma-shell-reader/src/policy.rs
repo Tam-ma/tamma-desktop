@@ -49,7 +49,10 @@ impl ReaderPolicy {
         if let Some(scratch) = &f.scratch_root {
             ctx = ctx.with_scratch_root(scratch);
         }
-        ctx.with_log_fallbacks(false)
+        // It classifies for another computer and reads nothing of this one (`go_offline`): the
+        // shell is taken to inherit no variable, as before contexts carried one.
+        ctx.with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+            .with_log_fallbacks(false)
     }
 
     /// The classification of one call, and the reason a person must answer it whatever the

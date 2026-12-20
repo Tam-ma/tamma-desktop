@@ -1016,7 +1016,7 @@ impl FormValidationHost for LexicalHost {
             ArgKind::CurlUrlencodeData => super::local_hosts::curl_urlencode_data_is_safe(value),
             // The map's own examples, read for no shell: no variable is inherited.
             ArgKind::LocalVarName => {
-                super::normalize::assignment_is_local(value, &super::InheritedEnv::default())
+                super::normalize::assignment_is_local(value, &super::InheritedEnv::empty_known())
             }
             ArgKind::InertEnvAssignment => inert_env_assignment(value),
             ArgKind::TestOperand => !value.starts_with('-'),

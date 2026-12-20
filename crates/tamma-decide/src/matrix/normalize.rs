@@ -613,7 +613,7 @@ fn new_state(
         cwd: cwd.map(shell_spelling),
         oldpwd: None,
         first_sure_cd: None,
-        cdpath: env.is_set("CDPATH"),
+        cdpath: env.may_be_set("CDPATH"),
         temp_seq: 0,
         out_len: 0,
         cond: 0,
@@ -701,7 +701,7 @@ pub fn assignment_is_local(name: &str, env: &InheritedEnv) -> bool {
     if !(lower || short_upper) {
         return false;
     }
-    !names_a_setting(name) && !env.is_set(name)
+    !names_a_setting(name) && !env.may_be_set(name)
 }
 
 /// Whether `name` is a variable a shell, the loader, a runtime, a package manager or a common
@@ -2716,7 +2716,8 @@ fn may_change_fs(text: &str) -> bool {
 /// else: a function bash imports (`BASH_FUNC_NAME%%`) or a file it runs first (`BASH_ENV`,
 /// `ENV`).
 fn inherited_programs_changed(env: &InheritedEnv) -> bool {
-    env.names().any(|k| {
+    // Names come upper-cased on Windows, where `bash_env` is `BASH_ENV`.
+    env.any_name(|k| {
         k.to_str()
             .is_none_or(|k| k.starts_with("BASH_FUNC_") || matches!(k, "BASH_ENV" | "ENV"))
     })
@@ -3765,7 +3766,7 @@ impl State {
         numeric_shell_var(name)
             || (pipe_status(name)
                 && !self.status_assigned
-                && (name.starts_with('P') || !self.env.is_set("pipestatus")))
+                && (name.starts_with('P') || !self.env.may_be_set("pipestatus")))
     }
 
     /// Reads a loop's condition and body (`toks`) once, keeping no part, before its real
@@ -6687,22 +6688,22 @@ mod tests {
 
     /// [`super::split`] for a shell that inherits no variable.
     fn split(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -> Split {
-        super::split(command, scratch, cwd, &InheritedEnv::default())
+        super::split(command, scratch, cwd, &InheritedEnv::empty_known())
     }
 
     /// [`super::flatten`] for a shell that inherits no variable.
     fn flatten(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -> Option<Flat> {
-        super::flatten(command, scratch, cwd, &InheritedEnv::default())
+        super::flatten(command, scratch, cwd, &InheritedEnv::empty_known())
     }
 
     /// [`super::without_data_heredocs`] for a shell that inherits no variable.
     fn without_data_heredocs(command: &str) -> Option<DataHeredocs> {
-        super::without_data_heredocs(command, &InheritedEnv::default())
+        super::without_data_heredocs(command, &InheritedEnv::empty_known())
     }
 
     /// [`super::listing_unchanged_before`] for a shell that inherits no variable.
     fn listing_unchanged_before(command: &str, cwd: Option<&Path>) -> bool {
-        super::listing_unchanged_before(command, cwd, &InheritedEnv::default())
+        super::listing_unchanged_before(command, cwd, &InheritedEnv::empty_known())
     }
 
     /// [`f`] for a shell that inherits `env`.
@@ -6742,6 +6743,19 @@ mod tests {
 
     /// A function or startup file the shell imports from its environment may change what a
     /// program name runs. A name that is not UTF-8 cannot be read, so it counts as one.
+    /// Windows reads a name in any case: `bash_env` is `BASH_ENV` there.
+    #[cfg(windows)]
+    #[test]
+    fn windows_reads_an_inherited_startup_file_in_any_case() {
+        assert!(inherited_programs_changed(&InheritedEnv::from_vars([(
+            "bash_env", "x"
+        )])));
+        assert!(inherited_programs_changed(&InheritedEnv::from_vars([(
+            "bash_func_ls%%",
+            "x"
+        )])));
+    }
+
     #[test]
     fn an_inherited_function_startup_file_or_unreadable_name_may_change_programs() {
         let env = |name: std::ffi::OsString| InheritedEnv::from_vars([(name, "x")]);
@@ -6765,7 +6779,7 @@ mod tests {
     /// script runs may read it, so the reader fails closed and keeps the `$NAME` word.
     #[test]
     fn a_short_name_the_shell_inherits_is_not_local() {
-        let none = InheritedEnv::default();
+        let none = InheritedEnv::empty_known();
         assert!(assignment_is_local("T", &none));
         assert!(assignment_is_local("t", &none));
         let inherited = InheritedEnv::from_vars([("T", "/tmp/T")]);

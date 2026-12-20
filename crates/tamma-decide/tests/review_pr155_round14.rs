@@ -163,6 +163,7 @@ fn make_repo_and_home(tag: &str) -> (Tmp, PathBuf, PathBuf, MatchContext) {
     git_run(&repo, &["commit", "-q", "-m", "init"]);
 
     let ctx = MatchContext::for_run(&repo)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&repo)
         .with_home_dir(&home)
         .with_log_fallbacks(false);

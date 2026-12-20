@@ -2155,13 +2155,13 @@ impl TurnExecutionContext {
         self
     }
 
-    /// Records the environment the agent's shell inherits before running a turn: every variable
-    /// of `launch` (the child's `LaunchEnv`) and every one of this process's own. A name either
-    /// holds counts as inherited: the shell's profile may export what the launch allowlist
-    /// dropped, so the classifier is never weaker than when it read this process alone. Where
-    /// both hold a name, the launch value is the one the shell starts with.
+    /// Records the environment the agent's shell inherits before running a turn: `launch` (the
+    /// child's `LaunchEnv`) and this process's own. A name either holds counts as inherited: the
+    /// shell's profile may export what the launch allowlist dropped, so the classifier is never
+    /// weaker than when it read this process alone. A rule that reads a value weighs both: the
+    /// launch value (or its absence) and this process's.
     pub fn record_inherited_env<'a>(&self, launch: impl IntoIterator<Item = (&'a str, &'a str)>) {
-        let env = InheritedEnv::of_this_process().with(&InheritedEnv::from_vars(launch));
+        let env = InheritedEnv::launched(launch, tamma_decide::matrix::host_disk::vars_os());
         *self
             .inherited_env
             .lock()
@@ -2841,8 +2841,8 @@ mod inherited_env_tests {
 
     /// The agent's shell starts with its `LaunchEnv`, an allowlist, but its profile may export
     /// what the allowlist dropped: a variable the desktop has still reads as inherited, and a
-    /// name both hold takes the launch value, the one the shell starts with. Runs in a child that
-    /// has `T` set, so no other test sees it.
+    /// value is weighed as the launch gives it (or its absence) and as the desktop has it. Runs
+    /// in a child that has `T` set, so no other test sees it.
     #[test]
     #[allow(clippy::disallowed_types)]
     fn a_variable_the_launch_drops_but_the_desktop_has_is_inherited() {
@@ -2857,9 +2857,19 @@ mod inherited_env_tests {
                 .unwrap()
                 .clone()
                 .expect("recorded");
-            assert!(env.is_set("T"));
+            assert!(env.may_be_set("T"));
             assert!(!tamma_decide::matrix::is_safe_local_var_name("T", &env));
-            assert_eq!(env.var_os("TAMMA_TEST_SHARED"), Some(OsStr::new("launch")));
+            assert_eq!(
+                env.candidates("T"),
+                Some(vec![None, Some(OsStr::new("/etc"))])
+            );
+            assert_eq!(
+                env.candidates("TAMMA_TEST_SHARED"),
+                Some(vec![
+                    Some(OsStr::new("launch")),
+                    Some(OsStr::new("desktop"))
+                ])
+            );
             // The turn's policy reads it as recorded.
             let policy = crate::approvals::ReadPolicy {
                 inherited_env: Some(env.clone()),
@@ -2880,14 +2890,23 @@ mod inherited_env_tests {
     }
 
     /// A policy no launch recorded an environment for reads this process's, as the classifier
-    /// read it before it took one.
+    /// read it before it took one, and only once.
     #[test]
-    fn a_policy_without_a_recorded_env_reads_this_process() {
+    fn a_policy_without_a_recorded_env_reads_this_process_once() {
         let policy = crate::approvals::ReadPolicy::default();
+        assert!(policy.process_env.0.get().is_none());
         assert_eq!(
             policy.shell_env(),
             tamma_decide::matrix::InheritedEnv::of_this_process()
         );
-        assert!(policy.shell_env().is_set("PATH"));
+        assert!(policy.process_env.0.get().is_some());
+        assert!(policy.shell_env().is_known());
+        // A recorded environment is the one read, and the process's is never.
+        let recorded = crate::approvals::ReadPolicy {
+            inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
+            ..Default::default()
+        };
+        assert!(!recorded.shell_env().may_be_set("PATH"));
+        assert!(recorded.process_env.0.get().is_none());
     }
 }

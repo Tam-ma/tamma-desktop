@@ -359,7 +359,7 @@ fn ask_15_the_run_base_extracted_into_scratch() {
 fn asks_17_19_a_method_named_keys_is_no_governance_change() {
     for ask in [asks::ASK17, asks::ASK19] {
         assert!(
-            !is_governance_command(ask, &InheritedEnv::default()),
+            !is_governance_command(ask, &InheritedEnv::empty_known()),
             "{ask}"
         );
     }
@@ -370,7 +370,7 @@ fn asks_17_19_a_method_named_keys_is_no_governance_change() {
         "node -e \"require('./tamma').keys()\" keys",
     ] {
         assert!(
-            is_governance_command(line, &InheritedEnv::default()),
+            is_governance_command(line, &InheritedEnv::empty_known()),
             "{line}"
         );
     }
@@ -574,7 +574,7 @@ fn asks_34_59_a_comment_word_or_a_path_segment_is_no_governance_change() {
     let l = layout();
     for (n, ask) in [(34, more::ASK34), (59, more::ASK59)] {
         assert!(
-            !is_governance_command(&l.line(ask), &InheritedEnv::default()),
+            !is_governance_command(&l.line(ask), &InheritedEnv::empty_known()),
             "ask {n}"
         );
     }
@@ -588,7 +588,7 @@ fn asks_34_59_a_comment_word_or_a_path_segment_is_no_governance_change() {
         "python3 -c \"import os; os.system('tamma keys')\"",
     ] {
         assert!(
-            is_governance_command(line, &InheritedEnv::default()),
+            is_governance_command(line, &InheritedEnv::empty_known()),
             "{line}"
         );
     }
@@ -682,7 +682,7 @@ fn the_session_folders_follow_a_sure_first_cd() {
     std::fs::create_dir_all(wt.join("src")).unwrap();
     let p = |x: &Path| Some(x.to_path_buf());
     let after = |line: &str, pwd: Option<&Path>, old: Option<&Path>| {
-        session_folders_after(line, pwd, Some(scratch), old, &InheritedEnv::default())
+        session_folders_after(line, pwd, Some(scratch), old, &InheritedEnv::empty_known())
     };
     let unknown = (None, None);
     // A sure first `cd`: PWD there, OLDPWD where it was.
@@ -796,7 +796,7 @@ fn an_unknown_folder_leaves_only_paths_that_stay_what_they_are() {
             line,
             wt,
             Some(l.scratch.as_path()),
-            &InheritedEnv::default(),
+            &InheritedEnv::empty_known(),
         )
     };
     assert!(ok(&l.line(more::ASK38)));

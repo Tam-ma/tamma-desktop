@@ -109,6 +109,7 @@ pub fn layout() -> Layout {
 impl Layout {
     pub fn ctx(&self, sandbox_verified: bool) -> MatchContext {
         MatchContext::for_run(&self.wt)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_cwd(&self.wt)
             .with_home_dir(&self.home)
             .with_state_root(&self.state)
