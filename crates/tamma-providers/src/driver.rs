@@ -3314,4 +3314,67 @@ mod inherited_env_tests {
         assert!(!recorded.shell_env().may_be_set("PATH"));
         assert!(recorded.process_env.0.get().is_none());
     }
+
+    /// Which path the allowlist gate sent a call down.
+    struct PathSeen;
+
+    impl ApprovalHandler for PathSeen {
+        fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
+            ApprovalDecision::deny("decide")
+        }
+        fn decide_judged_with_gate_ctx(
+            &self,
+            _req: &ApprovalRequest,
+            _gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
+        ) -> (ApprovalDecision, bool) {
+            (ApprovalDecision::deny("judged"), false)
+        }
+        fn decide_outside_allowlist_with_gate_ctx(
+            &self,
+            _req: &ApprovalRequest,
+            _violation: &crate::tool_allowlist::AllowlistViolation,
+            _gate: &ApprovalGate,
+            _gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
+        ) -> (ApprovalDecision, bool) {
+            (ApprovalDecision::deny("outside"), false)
+        }
+    }
+
+    /// A handler with no live policy (every chat turn's) still classifies a Codex `shell` call on
+    /// a read-only step with the turn's recorded environment: `cat "${T}README.md"` reads
+    /// `/etc/README.md` when the shell inherits `T=/etc/`, so it goes to the outside-allowlist
+    /// path; with `T` unset it reads the project's README, a read the step allows, judged as
+    /// usual. Not on Windows, where no PowerShell line is ever
+    /// proven a pure read (`approvals::posix_shell`).
+    #[cfg(not(windows))]
+    #[test]
+    fn the_codex_read_check_without_a_live_policy_uses_the_turns_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("README.md"), "hello").unwrap();
+        let req = ApprovalRequest {
+            request_id: "r1".into(),
+            tool_name: "shell".into(),
+            input: serde_json::json!({ "command": "cat \"${T}README.md\"" }),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Codex),
+        };
+        let allowed = vec!["read".to_owned()];
+        let path = |env: InheritedEnv| {
+            let exec = TurnExecutionContext::default().with_approvals(Arc::new(PathSeen));
+            assert!(exec.allowlist_read_policy(&req).is_none(), "no live policy");
+            *exec.inherited_env.lock().unwrap() = Some(env);
+            match crate::tool_allowlist::decide(&exec, Some(&allowed), Some(&root), &req) {
+                ApprovalDecision::Deny { reason } => reason,
+                ApprovalDecision::AllowOnce => "allowed".to_owned(),
+            }
+        };
+        assert_eq!(path(InheritedEnv::empty_known()), "judged", "T unset");
+        assert_eq!(
+            path(InheritedEnv::from_vars([("T", "/etc/")])),
+            "outside",
+            "T=/etc/"
+        );
+    }
 }

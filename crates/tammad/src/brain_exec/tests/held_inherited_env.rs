@@ -2,9 +2,9 @@
 //! `GIT_DIR` there points git at another repository, so Tamma can't check what a commit holds.
 //!
 //! The rules refuse every shell commit they can read (101) before the commit guard is asked, so
-//! a plain held `git commit` is denied whatever the guard sees. The first two tests start past
-//! the rules, where only the guard is left to stop it, and each has a control that differs
-//! only in the environment.
+//! a plain held or in-allowlist `git commit` is denied whatever the guard sees. The first
+//! three tests start past the rules, where only the guard is left to stop it, and each has a
+//! control that differs only in the environment.
 
 use super::triage_run::{world, World};
 use super::*;
@@ -122,6 +122,34 @@ async fn an_inherited_git_dir_blocks_a_held_commit_the_rules_let_through() {
     blocked_by_the_guard(&decide(redirected()));
 }
 
+/// An in-allowlist call the rules let through: the commit guard after the rules' yes
+/// (`decide_tool_call`) reads the launch's environment too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inherited_git_dir_blocks_an_in_allowlist_commit_the_rules_let_through() {
+    let w = world().await;
+    let (_tmp, root) = repo();
+    let decide = |launched: InheritedEnv| {
+        let handler = handler(&w, &root, launched);
+        // The rules' answer, worked out beforehand: that of a command within the dial.
+        let mut gate_ctx = AllowlistGateContext::start();
+        gate_ctx.preclassified = Some(handler.policy.classify(
+            "",
+            "",
+            Some(&root),
+            &bash("git status"),
+        ));
+        handler
+            .decide_judged_with_gate_ctx(&bash(COMMIT), &gate_ctx)
+            .0
+    };
+    assert_eq!(
+        decide(InheritedEnv::empty_known()),
+        ApprovalDecision::AllowOnce,
+        "the control: nothing but the environment blocks this commit"
+    );
+    blocked_by_the_guard(&decide(redirected()));
+}
+
 /// A decision that was recorded as allowed and is read back after its answer was lost: the
 /// commit is checked again, with the launch's environment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -187,7 +215,8 @@ async fn a_steps_approvals_read_the_environment_the_agent_was_launched_with() {
             .unwrap(),
         )
         .unwrap();
-    let exec = w.executor("acme/gridcalc#150");
+    // A step that may use the shell needs a confirmed check to run.
+    let exec = w.executor_with_a_confirmed_check("acme/gridcalc#150");
     std::fs::write(exec.worktree.get().unwrap().join("notes.md"), "note\n").unwrap();
     let directive = StepDirective {
         step_id: "implement".into(),
@@ -252,4 +281,74 @@ async fn a_steps_approvals_read_the_environment_the_agent_was_launched_with() {
         !held.is_allow(),
         "the launch's environment never reached the step's approvals"
     );
+}
+
+/// A decision recorded as denied and read back after its answer was lost: a line that may commit
+/// is told how to commit instead (`steer`), judged with the launch's environment. A program the
+/// shell takes from an inherited variable (`$G commit`) is git only when the shell inherits one;
+/// with nothing inherited the same line runs no git and gets the plain denial. A
+/// redirected `GIT_DIR` doesn't change what the line does, so a plain commit is steered either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovered_denial_is_steered_with_the_launchs_environment() {
+    const DENIED: &str = "Denied by the rules";
+    let w = world().await;
+    let (_tmp, root) = repo();
+    let gate = ApprovalGate::new();
+    let recorded =
+        w.wf.authorize_held_tool_call(
+            None,
+            &HeldToolCall {
+                step: "implement",
+                tool_call: "Bash",
+                action_key: "git.commit",
+                level: Some(101),
+                hard_refusal: Some(DENIED),
+                role_denied: None,
+                title: "Run this project command?",
+                card: None,
+                started_at: None,
+                deadline: None,
+                decision_key: Some(gate.decision_key()),
+            },
+            || false,
+        )
+        .unwrap();
+    assert!(
+        matches!(recorded, HeldToolDecision::Deny { .. }),
+        "{recorded:?}"
+    );
+    let recover = |launched: InheritedEnv, command: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let decision = handler(&w, &root, launched)
+            .recover_committed_decision(&bash(command), &gate, deadline)
+            .expect("the recorded decision")
+            .0;
+        let ApprovalDecision::Deny { reason } = decision else {
+            panic!("a recorded denial came back allowed");
+        };
+        reason
+    };
+    let steered = |reason: &str| reason.contains(tamma_decide::matrix::git_write::SHELL_GIT_STEER);
+    for env in [InheritedEnv::empty_known(), redirected()] {
+        assert!(steered(&recover(env.clone(), COMMIT)), "{env:?}");
+    }
+    // The program comes from a variable: with nothing inherited the shell runs `commit`, no
+    // git at all; with `G=git` it commits.
+    let program = "$G commit -m x";
+    assert!(
+        !steered(&recover(InheritedEnv::empty_known(), program)),
+        "the control: with nothing inherited `{program}` runs no git"
+    );
+    assert!(steered(&recover(
+        InheritedEnv::from_vars([("G", "git")]),
+        program
+    )));
+    // A git command Tamma can't read is steered whatever the shell inherits: with nothing
+    // inherited `git $SUB -m x` is `git -m x`, an option Tamma doesn't know, so it may commit.
+    for env in [
+        InheritedEnv::empty_known(),
+        InheritedEnv::from_vars([("SUB", "commit")]),
+    ] {
+        assert!(steered(&recover(env.clone(), "git $SUB -m x")), "{env:?}");
+    }
 }

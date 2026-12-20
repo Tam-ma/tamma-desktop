@@ -103,6 +103,56 @@ fn level(l: &Layout, env: InheritedEnv, command: &str) -> u8 {
     .level
 }
 
+/// The level of each `git` part on the line, as the part-by-part pass reads it.
+fn git_part_levels(l: &Layout, env: InheritedEnv, command: &str) -> Vec<u8> {
+    let ctx = MatchContext::for_run(&l.run)
+        .with_inherited_env(env)
+        .with_project_root(&l.proj)
+        .with_home_dir(&l.home)
+        .with_log_fallbacks(false);
+    classify_call_with_map(
+        shipped_matrix(),
+        &ctx,
+        &ToolCall::Bash {
+            command: command.to_owned(),
+        },
+        fixture_map(),
+        &ShippedLevels,
+    )
+    .part_decisions
+    .iter()
+    .filter(|p| p.command == "git")
+    .map(|p| p.level)
+    .collect()
+}
+
+/// Each part of the line is read without what an earlier `unset` surely removed, as the whole
+/// line is: a part read with the line's environment would raise the line again. A part repeated
+/// on both sides of the `unset` is read once for each side.
+#[test]
+fn each_part_is_read_without_what_an_earlier_unset_removed() {
+    let l = layout();
+    let inherited = || InheritedEnv::from_vars([("GIT_CONFIG_GLOBAL", l.config.as_str())]);
+    let after = git_part_levels(&l, inherited(), "unset GIT_CONFIG_GLOBAL; git fetch gl");
+    assert_eq!(after.len(), 1);
+    assert!(after[0] < 101, "{after:?}");
+    let both = git_part_levels(
+        &l,
+        inherited(),
+        "git fetch gl; unset GIT_CONFIG_GLOBAL; git fetch gl",
+    );
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0], 101, "{both:?}");
+    assert!(both[1] < 101, "{both:?}");
+    // Control: an `unset` that may not have run removes nothing from the part after it.
+    let skipped = git_part_levels(
+        &l,
+        inherited(),
+        "false || unset GIT_CONFIG_GLOBAL; git fetch gl",
+    );
+    assert_eq!(skipped, vec![101]);
+}
+
 /// `unset NAME` before the command, in its shell: the command does not inherit it. A
 /// `NAME=val` given after it is read again. (`env -i` / `env -u` are read part by part:
 /// `matcher_operands::a_variable_env_removes_is_not_read_for_the_command`.)
@@ -252,5 +302,31 @@ fn a_later_command_does_not_reuse_the_config_an_earlier_one_read() {
         "git fetch gl; cd sub && git fetch gl",
     ] {
         assert_eq!(level(&l, relative(), command), 101, "{command}");
+    }
+}
+
+/// On Windows a name matches in any case: a line's lowercase `git_config_global` may be the
+/// variable git reads, so its file is weighed, also after a fetch that read the inherited one.
+#[cfg(windows)]
+#[test]
+fn a_lowercase_git_config_global_on_the_line_is_weighed() {
+    let l = layout();
+    let control = level(&l, InheritedEnv::empty_known(), "git fetch gl");
+    assert!(
+        control < 101,
+        "the control: nothing sends gl outside: {control}"
+    );
+    for command in [
+        format!("git_config_global='{}' git fetch gl", l.config),
+        format!(
+            "git fetch gl; git_config_global='{}' git fetch gl",
+            l.config
+        ),
+    ] {
+        assert_eq!(
+            level(&l, InheritedEnv::empty_known(), &command),
+            101,
+            "{command}"
+        );
     }
 }

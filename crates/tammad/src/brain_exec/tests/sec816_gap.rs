@@ -1174,3 +1174,63 @@ async fn a_held_call_with_the_store_closed_is_denied_and_warns_that_no_row_was_w
         "{logs}"
     );
 }
+
+/// A held call whose decision cannot be saved (the store's commits fail) is denied, and its
+/// denial is written like any other; the store refuses that write too here, so the WARN says it
+/// was not saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_call_whose_decision_cannot_be_saved_is_denied_and_says_its_denial_was_not_saved() {
+    use tamma_providers::driver::{ApprovalGate, ApprovalHandler};
+    use tamma_providers::tool_allowlist::{AllowlistViolation, ToolCategory};
+
+    let run = run_at_75().await;
+    let handler = BrainStepApprovals {
+        step: "implement".into(),
+        role: Role::Implementer,
+        in_worktree: true,
+        workflows: Arc::downgrade(&run.w.wf),
+        workflow: Some(run.row.clone()),
+        policy: tamma_providers::approvals::ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            workflow_step: true,
+            inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
+            ..Default::default()
+        },
+        scope: Some(run.wt.clone()),
+        cancel: CancellationToken::new(),
+        confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Default::default(),
+    };
+    // Above the dial unconfined: the person would be asked, and the ask is a commit.
+    let request = ApprovalRequest {
+        request_id: "r-unsaved".into(),
+        tool_name: "Bash".into(),
+        input: json!({ "command": "node t.js" }),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+    };
+    let violation = AllowlistViolation {
+        tool_name: "Bash".into(),
+        category: ToolCategory::Other,
+        allowed_tools: vec!["Read".into()],
+    };
+    run.w.wf.pause_held_records_for_tests(true);
+    run.w.wf.fail_held_decision_commits_for_tests(true);
+    let gate = ApprovalGate::new();
+    let ((decision, _), logs) =
+        warn_logs(|| handler.decide_outside_allowlist(&request, &violation, &gate));
+    assert!(!decision.is_allow(), "{decision:?}");
+    assert!(
+        logs.contains("its decision could not be read or saved")
+            && logs.contains(gate.decision_key()),
+        "{logs}"
+    );
+    assert!(
+        logs.contains("a held tool-call denial could not be saved before it was answered"),
+        "the unsaved denial was not logged: {logs}"
+    );
+    run.w.wf.fail_held_decision_commits_for_tests(false);
+    run.w.wf.pause_held_records_for_tests(false);
+}

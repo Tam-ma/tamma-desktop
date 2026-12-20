@@ -1,7 +1,7 @@
 //! Shared tool-allowlist enforcement across every driver.
 //!
 //! Each harness names its tools its own way (`Claude`, `Codex`, `OpenCode`, `Pi`, `Acp`).
-//! [`classify`] maps any [`ApprovalRequest`] into a normalized [`ToolCategory`], and [`decide`]
+//! [`classify_by_tool`] maps any [`ApprovalRequest`] into a normalized [`ToolCategory`], and [`decide`]
 //! checks it against the turn's [`TurnRequest::allowed_tools`](crate::driver::TurnRequest::allowed_tools)
 //! **before execution** through the harness's own approval/permission channel:
 //!
@@ -152,20 +152,6 @@ pub fn allows_full_read_set(allowed_tools: &[String]) -> bool {
 /// while the Desktop pre-execution gate blocks disallowed edits.
 pub fn is_strictly_read_only(allowed_tools: &[String]) -> bool {
     !allows_write(allowed_tools) && !allows_shell(allowed_tools)
-}
-
-/// Maps `req` to its [`ToolCategory`], optionally using `cwd` to recognize pure read-only
-/// inspection commands on Codex (which has no separate `Read` tool and reads through `shell`).
-pub fn classify(req: &ApprovalRequest, cwd: Option<&Path>) -> ToolCategory {
-    let base = classify_by_tool(req.tool_set, &req.tool_name, &req.input);
-    if base == ToolCategory::Shell
-        && req.tool_set == Some(ToolSet::Codex)
-        && req.tool_name == "shell"
-        && is_pure_read_codex_shell(req, cwd)
-    {
-        return ToolCategory::Read;
-    }
-    base
 }
 
 fn parse_mcp_double_underscore(name: &str) -> Option<(String, String)> {
@@ -369,22 +355,6 @@ pub(crate) fn is_pure_read_from_classified(classified: &crate::approvals::Classi
         }
     }
     saw_any
-}
-
-/// True only when a Codex `shell` request is strictly an in-workspace read-only inspection
-/// command (`fs.read` / `git.read`), with no writes, deletes, arbitrary execution, secret reads,
-/// or out-of-workspace paths. Fails closed when `cwd` is absent.
-fn is_pure_read_codex_shell(req: &ApprovalRequest, cwd: Option<&Path>) -> bool {
-    let Some(root) = cwd else {
-        return false;
-    };
-    let policy = crate::approvals::ReadPolicy {
-        worktree_edits: false,
-        walk_cap: Some(GATE_WALK_CAP),
-        ..Default::default()
-    };
-    let classified = policy.classify("", "", Some(root), req);
-    is_pure_read_from_classified(&classified)
 }
 
 /// Whether `allowed_tools` permits a tool call with `raw_tool_name` and normalized `category`.
@@ -621,7 +591,7 @@ mod tests {
         ];
         for (set, name, expected_cat, expected_ok) in cases {
             let r = req(set, name, json!({}));
-            let cat = classify(&r, None);
+            let cat = classify_by_tool(r.tool_set, &r.tool_name, &r.input);
             assert_eq!(cat, expected_cat, "{set:?} {name}");
             assert_eq!(
                 permits(&read_only, name, &cat),
@@ -632,56 +602,9 @@ mod tests {
     }
 
     #[test]
-    fn codex_pure_read_shell_maps_to_read_while_writes_and_exec_stay_shell() {
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("README.md");
-        std::fs::write(&file, "hello").unwrap();
-        let read_only = vec!["read".into(), "grep".into(), "glob".into()];
-
-        let cat = req(
-            Some(ToolSet::Codex),
-            "shell",
-            json!({"command": "cat README.md"}),
-        );
-        let cat_kind = classify(&cat, Some(tmp.path()));
-        // On Windows Codex runs `shell` lines in PowerShell, whose quoting, aliases and
-        // redirection the POSIX classifier cannot read (`approvals::posix_shell`), so no line is
-        // ever proven a pure read there: it stays `Shell` and a read-only step declines it.
-        if cfg!(windows) {
-            assert_eq!(cat_kind, ToolCategory::Shell);
-            assert!(!permits(&read_only, "shell", &cat_kind));
-        } else {
-            assert_eq!(cat_kind, ToolCategory::Read);
-            assert!(permits(&read_only, "shell", &cat_kind));
-        }
-        // Empty allowlist still blocks even pure reads.
-        assert!(!permits(&[], "shell", &cat_kind));
-
-        for disallowed in [
-            "echo hacked > README.md",
-            "rm README.md",
-            "npm test",
-            "curl https://example.com",
-            "cat /etc/passwd",
-        ] {
-            let r = req(
-                Some(ToolSet::Codex),
-                "shell",
-                json!({"command": disallowed}),
-            );
-            let k = classify(&r, Some(tmp.path()));
-            assert_eq!(k, ToolCategory::Shell, "should be shell: {disallowed}");
-            assert!(
-                !permits(&read_only, "shell", &k),
-                "must not permit: {disallowed}"
-            );
-        }
-    }
-
-    #[test]
     fn mcp_matching_supports_exact_and_wildcard_entries() {
         let r = req(Some(ToolSet::Codex), "mcp:tamma/workflow.status", json!({}));
-        let cat = classify(&r, None);
+        let cat = classify_by_tool(r.tool_set, &r.tool_name, &r.input);
         assert_eq!(
             cat,
             ToolCategory::Mcp {
