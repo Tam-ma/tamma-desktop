@@ -380,6 +380,8 @@ pub struct WorkflowState {
     /// The folder of a project that is still registered (no fallback to past runs).
     pub(crate) registered_project: Mutex<Option<ProjectFolder>>,
     pub(crate) project_repos: Mutex<Option<ProjectRepos>>,
+    /// Who a running provider turn is for (the daemon's turn registry).
+    pub(crate) turn_owners: Mutex<Option<crate::machine::TurnOwners>>,
     /// The project repository list the `repos.record` step writes to (installed by the host).
     pub(crate) repo_registry: Mutex<Option<Arc<dyn crate::shared_flows::RepoRegistry>>>,
     /// Whether a thread goes on (the thread runtime's), for a recorded program whose run ended.
@@ -531,6 +533,7 @@ impl Workflows {
             project_folder: Mutex::new(None),
             registered_project: Mutex::new(None),
             project_repos: Mutex::new(None),
+            turn_owners: Mutex::new(None),
             repo_registry: Mutex::new(None),
             thread_states: Mutex::new(None),
             process_control: Mutex::new(None),
@@ -633,6 +636,12 @@ impl Workflows {
     /// Every repository a project tracks: its Tamma may change these and nothing else.
     pub fn set_project_repos(&self, resolve: ProjectRepos) {
         *lock(&self.project_repos) = Some(resolve);
+    }
+
+    /// Installs the lookup of who a running provider turn is for: a busy agent process is tied
+    /// to its turn's project.
+    pub fn set_turn_owners(&self, owners: crate::machine::TurnOwners) {
+        *lock(&self.turn_owners) = Some(owners);
     }
 
     /// The repositories `project` tracks (its folder when no lookup is installed).

@@ -19,8 +19,9 @@ use common::Harness;
 use serde_json::{json, Value};
 use tamma_core::long_lived::{recording, started, RecordSink, Spawned};
 use tamma_workflows::machine::{
-    BusyProcess, HeavyKind, HeavyStep, LoadReading, LoadSource, Memory, ProcessAsk, Unreadable,
-    VolumeFree, VolumeRole, CEILINGS, CHECKED_EVENT, CHECK_FLOW, DISK_UNKNOWN_EVENT, HELD_EVENT,
+    BusyProcess, HeavyKind, HeavyStep, LoadReading, LoadSource, Memory, ProcessAsk, TurnOwner,
+    Unreadable, VolumeFree, VolumeRole, CEILINGS, CHECKED_EVENT, CHECK_FLOW, DISK_UNKNOWN_EVENT,
+    HELD_EVENT,
 };
 use tamma_workflows::processes::{
     ProcessControl, ProcessKind, ProcessOwner, Seen, Signal, Target, ThreadStates, STOPPED_EVENT,
@@ -422,6 +423,63 @@ fn each_busy_process_is_tied_to_what_started_it_as_this_project_may_see_it() {
         }
         assert!(!text.contains(&theirs), "{text}");
         assert!(!text.contains("\"other\""), "{text}");
+    }
+}
+
+/// #966 review, nit: an agent turn is tied to the project the turn registry says it is for.
+/// Another project's chat, dev-run or requirements turn is `other_project`, nothing of it
+/// shown; the asker's own dev-run turn is its own.
+#[test]
+fn each_agent_turn_is_tied_to_the_project_its_turn_is_for() {
+    let (h, _repo) = Harness::new().with_git();
+    let wf = open(&h);
+    let os = Os::with(&[(AGENT, 222), (OTHERS_AGENT, 333)]);
+    use_os(&wf, &os);
+    gate(
+        &wf,
+        Machine::new(LoadReading {
+            busiest: Ok(vec![busy(AGENT), busy(OTHERS_AGENT)]),
+            ..calm()
+        }),
+        flows(),
+    );
+    wf.set_turn_owners(Arc::new(|turn: &str| match turn {
+        "turn-mine" => Some(TurnOwner {
+            workflow_id: "devrun-mine".into(),
+            project_id: Some("proj".into()),
+        }),
+        "turn-theirs" => Some(TurnOwner {
+            workflow_id: "thread-theirs".into(),
+            project_id: Some("other".into()),
+        }),
+        _ => None,
+    }));
+    let agents = &wf.config().ports.agent_pids;
+    let _mine = {
+        let _turn = tamma_core::agent_pids::enter_turn("turn-mine");
+        agents.register(AGENT)
+    };
+    let _theirs = {
+        let _turn = tamma_core::agent_pids::enter_turn("turn-theirs");
+        agents.register(OTHERS_AGENT)
+    };
+    let run = check(&wf, "person-request");
+    let read = &run["outputs"]["read"];
+    assert_eq!(
+        read["owners"],
+        json!({"agent_turn": 1, "other_project": 1}),
+        "{read}"
+    );
+    assert!(read["busiest"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["owner"] == json!({"by": "agent_turn", "workflow_id": "devrun-mine"})));
+    let checked = h.events_of(CHECKED_EVENT);
+    for text in [run["outputs"].to_string(), checked[0].to_string()] {
+        for theirs in ["thread-theirs", "turn-theirs", "\"other\""] {
+            assert!(!text.contains(theirs), "{text}");
+        }
     }
 }
 

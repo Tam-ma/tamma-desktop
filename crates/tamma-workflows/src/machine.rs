@@ -955,6 +955,17 @@ pub fn judge(reading: &LoadReading, limits: &JudgeParams, running: Running) -> J
     j
 }
 
+/// Who a provider turn is for, as the daemon's turn registry has it: its run (a work run, a
+/// dev run, a requirements run, or a chat's) and its project, when the turn names one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnOwner {
+    pub workflow_id: String,
+    pub project_id: Option<String>,
+}
+
+/// Looks up who a running provider turn is for (the daemon's turn registry).
+pub type TurnOwners = Arc<dyn Fn(&str) -> Option<TurnOwner> + Send + Sync>;
+
 /// What started a busy process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "by", rename_all = "snake_case")]
