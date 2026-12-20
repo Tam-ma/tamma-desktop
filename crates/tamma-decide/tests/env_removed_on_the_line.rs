@@ -93,7 +93,7 @@ fn level(l: &Layout, env: InheritedEnv, command: &str) -> u8 {
         .with_project_root(&l.proj)
         .with_home_dir(&l.home)
         .with_log_fallbacks(false);
-    classify_call_with_map(
+    let c = classify_call_with_map(
         shipped_matrix(),
         &ctx,
         &ToolCall::Bash {
@@ -101,8 +101,19 @@ fn level(l: &Layout, env: InheritedEnv, command: &str) -> u8 {
         },
         fixture_map(),
         &ShippedLevels,
-    )
-    .level
+    );
+    // Scratch diagnostics only: ids and levels, no paths.
+    eprintln!(
+        "DIAG934 level {}: action={} matched_by={:?} form={:?} unknown={} parts={} fallback={}",
+        c.level,
+        c.action_id,
+        c.matched_by,
+        c.matched_form_id,
+        c.facts_unknown,
+        c.parts,
+        c.fallback_hit.is_some()
+    );
+    c.level
 }
 
 /// `unset NAME` before the command, in its shell: the command does not inherit it. A
