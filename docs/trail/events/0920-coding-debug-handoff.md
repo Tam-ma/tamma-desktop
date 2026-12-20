@@ -22,6 +22,13 @@ The automated security review found that approval failed open: a run-wide "refus
 stale, and verify edits were never checked by the guard. Approval is now offered only for the
 exact hash the guard checked and passed, on every wait, so a verify edit may only be restored.
 
+The review of #920 found that approval skipped `red_review`: an Orchestrator could approve a
+loosened red assertion with the note "fine", never seeing a diff, and no reviewer judged it.
+Approval now proposes the edit with its reason and goes to `red_review`, the path an edit with
+a reason already takes, and the question shows the changed lines. The review also found that
+the one-restore limit was a fixed cap. The rule is now progress-based: the Orchestrator may
+restore while each edit is new, and an edit already restored goes to approval or the person.
+
 ## What we learned
 A policy budget shared by several kinds of failure must not send them all to the same next
 step: here passing tests reached the debug hand-off only because both kinds spent the green
@@ -32,6 +39,10 @@ clearing code would have been untestable).
 A mutation script that adds up `test result:` lines overcounts: the fake test runner's output
 is printed inside assertion messages. Count only `test <name> ... FAILED` lines.
 
+A decision that settles a gate must not replace the gate: give the decider what it decides on
+(here the diff) and route the decision into the existing review, not around it. A "once per
+run" rule is a fixed round cap in disguise; tie the limit to progress (a new edit) instead.
+
 ## Keep doing
 Keep the shell contract test, which checks that every choice constant's value equals its name
 and appears in the shell's `DEVRUNS_CHOICES`; it caught the missing choices here. Run each
@@ -39,6 +50,7 @@ mutation against the test that should catch it, and close every gap with a test 
 here) rather than calling it out of scope.
 
 ## Stop doing
+Letting an approval stand in for a review step because both "accept" the change.
 Using silent red-test edits in tests to reach a debug hand-off. That encoded the very
 behaviour this PR removes (roombook tests now use `edits_then_fails`).
 

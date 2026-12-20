@@ -12592,7 +12592,10 @@ fn a_critical_stuck_review_is_accepted_only_by_the_person() {
             .any(|n| n.contains("The self-review keeps finding problems")),
         "{notes:?}"
     );
-    assert!(!notes.iter().any(|n| n.contains("about this bug")), "{notes:?}");
+    assert!(
+        !notes.iter().any(|n| n.contains("about this bug")),
+        "{notes:?}"
+    );
 
     // The person accepts it as a known issue: recorded as theirs.
     wf.devruns_respond(
