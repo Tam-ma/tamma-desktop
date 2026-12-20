@@ -786,7 +786,8 @@ fn migrate_21(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
 
 /// Schema 22: the processes Tamma started for a project's runs (`processes.rs`), each with
 /// its process id and the start time the OS gave it, so a later stop matches both and never
-/// a reused id. Local only: no process id leaves this table.
+/// a reused id, and the instance that recorded it (a start stops what an earlier instance
+/// left). Local only: no process id leaves this table.
 fn migrate_22(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS recorded_processes (
@@ -802,7 +803,8 @@ fn migrate_22(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
             recorded_at TEXT NOT NULL,
             ended_at TEXT,
             end_reason TEXT,
-            unverifiable_since TEXT
+            unverifiable_since TEXT,
+            instance_id TEXT
         );
         CREATE INDEX IF NOT EXISTS recorded_processes_open
             ON recorded_processes (project_id) WHERE ended_at IS NULL;

@@ -392,6 +392,11 @@ pub struct WorkflowState {
     /// Tamma started and what ended runs left has not been stopped yet: the stop flow was not
     /// there. It goes when the host provides that flow ([`Self::set_shared_flows`]).
     pub(crate) left_processes_due: std::sync::atomic::AtomicBool,
+    /// This open's id, on every process it records: at start, a record another instance made is
+    /// a leftover whatever its run's row says.
+    pub(crate) instance_id: String,
+    /// Projects whose start sweep goes on ([`Self::stop_left_processes_at_start`]).
+    pub(crate) start_sweeps: Mutex<std::collections::BTreeSet<String>>,
     /// The shared flow definitions the host provided ([`Self::set_shared_flows`]): none until
     /// it does, and the app ships none of its own.
     pub(crate) shared_flows: Mutex<Arc<crate::shared_flows::Loaded>>,
@@ -527,6 +532,8 @@ impl Workflows {
             shared_flow_starts: Mutex::new(()),
             stop_reruns: Mutex::default(),
             left_processes_due: std::sync::atomic::AtomicBool::default(),
+            instance_id: uuid::Uuid::new_v4().to_string(),
+            start_sweeps: Mutex::default(),
             shared_flows: Mutex::default(),
             shared_flows_reported_off: Mutex::default(),
             project_host: Mutex::new(None),

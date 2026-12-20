@@ -102,9 +102,13 @@ Whether a run ended is a read that goes stale: read it with the record right bef
 signal and again before the kill, not only when the list picked the record. A stop must
 never run on the caller's thread: its waits hold up the call that ended the run.
 
+After a crash a run's row can still say running while no process of the old daemon belongs
+to a live turn: each record carries the instance that made it, and only the start sweep
+counts another instance's record as a leftover. A second opener of the same file (CLI,
+tray, tests) must never do that, or it would stop the daemon's live processes.
+
 ## Open
-- Records left by an earlier daemon instance whose run row still says running (review 2,
-  item 4): proposal with the shepherd.
+- A trigger for "Tamma started", apart from `run-ended` (#994).
 - Windows records nothing yet: no start time or boot id (#969).
 - PTY terminals and MCP servers are owned by their own registries, not by a run.
 - `load-leftovers` from `machine.load.check` (#959), a person asking for the stop (#966b), and

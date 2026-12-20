@@ -662,6 +662,15 @@ const RUN_LIVE: &str = "(EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id =
    OR EXISTS (SELECT 1 FROM requirements_runs r WHERE r.run_id = p.workflow_id
        AND r.status = 'active'))";
 
+/// Whether a record's run still holds it, over a row `p`, with `:sweep` and `:instance` bound:
+/// its run is live ([`RUN_LIVE`]); in a run of the start sweep, only when this instance made the
+/// record. After a restart no process of the old daemon belongs to a live turn.
+const HELD: &str = "((:sweep = 0 OR p.instance_id IS :instance) AND {RUN_LIVE})";
+
+fn held() -> String {
+    HELD.replace("{RUN_LIVE}", RUN_LIVE)
+}
+
 const ROW_COLUMNS: &str = "p.id, p.project_id, p.workflow_id, p.thread_id, p.kind, p.pid,
      p.start_time, p.boot_id, p.process_group";
 
@@ -1055,8 +1064,8 @@ impl Workflows {
             tx.execute(
                 "INSERT INTO recorded_processes
                    (project_id, workflow_id, thread_id, kind, pid, start_time, boot_id,
-                    process_group, recorded_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    process_group, recorded_at, instance_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     owner.project_id,
                     owner.workflow_id,
@@ -1066,7 +1075,8 @@ impl Workflows {
                     start,
                     boot,
                     spawned.group(),
-                    now
+                    now,
+                    self.instance_id
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -1096,15 +1106,24 @@ impl Workflows {
         }))
     }
 
-    /// The open records of `project_id`, oldest first, each with whether its run is live.
-    fn open_records(&self, project_id: &str) -> Result<Vec<(RecordedRow, bool)>> {
+    /// The open records of `project_id`, oldest first, each with whether its run holds it
+    /// ([`HELD`]; `sweep` for a run of the start sweep).
+    fn open_records(&self, project_id: &str, sweep: bool) -> Result<Vec<(RecordedRow, bool)>> {
         self.read(|c| {
             let mut stmt = c.prepare(&format!(
-                "SELECT {ROW_COLUMNS}, {RUN_LIVE} FROM recorded_processes p
-                 WHERE p.project_id = ?1 AND p.ended_at IS NULL ORDER BY p.id"
+                "SELECT {ROW_COLUMNS}, {} FROM recorded_processes p
+                 WHERE p.project_id = :project AND p.ended_at IS NULL ORDER BY p.id",
+                held()
             ))?;
             let rows = stmt
-                .query_map([project_id], |r| Ok((row_of(r)?, r.get::<_, bool>(9)?)))?
+                .query_map(
+                    rusqlite::named_params! {
+                        ":project": project_id,
+                        ":sweep": sweep,
+                        ":instance": self.instance_id,
+                    },
+                    |r| Ok((row_of(r)?, r.get::<_, bool>(9)?)),
+                )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows
                 .into_iter()
@@ -1113,16 +1132,27 @@ impl Workflows {
         })
     }
 
-    /// One open record of `project_id`, by its id, with whether its run is live, read together:
-    /// a run that came back after the list (a retry, a resume) keeps its process.
-    fn open_record(&self, project_id: &str, id: i64) -> Result<Option<(RecordedRow, bool)>> {
+    /// One open record of `project_id`, by its id, with whether its run holds it ([`HELD`]),
+    /// read together: a run that came back after the list (a retry, a resume) keeps its process.
+    fn open_record(
+        &self,
+        project_id: &str,
+        id: i64,
+        sweep: bool,
+    ) -> Result<Option<(RecordedRow, bool)>> {
         self.read(|c| {
             Ok(c.query_row(
                 &format!(
-                    "SELECT {ROW_COLUMNS}, {RUN_LIVE} FROM recorded_processes p
-                     WHERE p.id = ?1 AND p.project_id = ?2 AND p.ended_at IS NULL"
+                    "SELECT {ROW_COLUMNS}, {} FROM recorded_processes p
+                     WHERE p.id = :id AND p.project_id = :project AND p.ended_at IS NULL",
+                    held()
                 ),
-                params![id, project_id],
+                rusqlite::named_params! {
+                    ":id": id,
+                    ":project": project_id,
+                    ":sweep": sweep,
+                    ":instance": self.instance_id,
+                },
                 |r| {
                     let live: bool = r.get(9)?;
                     Ok(row_of(r)?.map(|row| (row, live)))
@@ -1133,16 +1163,47 @@ impl Workflows {
         })
     }
 
+    /// Whether record `id`'s run still holds it ([`HELD`]); a record no longer open is not held.
+    fn record_held(&self, id: i64, sweep: bool) -> Result<bool> {
+        self.read(|c| {
+            Ok(c.query_row(
+                &format!(
+                    "SELECT {} FROM recorded_processes p WHERE p.id = :id",
+                    held()
+                ),
+                rusqlite::named_params! {
+                    ":id": id,
+                    ":sweep": sweep,
+                    ":instance": self.instance_id,
+                },
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+        })
+    }
+
+    /// Whether `wf`'s stops are the start sweep's ([`Self::start_stop_on_run_end`]).
+    fn is_start_sweep(&self, wf: &WorkflowRow) -> bool {
+        crate::service::lock(&self.start_sweeps).contains(&wf.project_id)
+    }
+
     /// The open records of `project_id` the flow asks for, whose run has ended, leaving out
     /// `skip`.
-    fn pick(&self, project_id: &str, ask: &ListParams, skip: &BTreeSet<i64>) -> Result<Picked> {
+    fn pick(
+        &self,
+        project_id: &str,
+        ask: &ListParams,
+        skip: &BTreeSet<i64>,
+        sweep: bool,
+    ) -> Result<Picked> {
         let ask = ask.clamped();
         let mut picked = Picked {
             ids: Vec::new(),
             kept_live: 0,
             limited: false,
         };
-        for (row, live) in self.open_records(project_id)? {
+        for (row, live) in self.open_records(project_id, sweep)? {
             if !ask.kinds.contains(&row.kind) || skip.contains(&row.id) {
                 continue;
             }
@@ -1160,7 +1221,8 @@ impl Workflows {
     /// `processes.list`: the project's open records the flow asks for. A read: nothing changes.
     pub(crate) fn processes_list(&self, wf: &WorkflowRow, ask: &ListParams) -> Result<Step> {
         let ask = ask.clamped();
-        let picked = self.pick(&wf.project_id, &ask, &BTreeSet::new())?;
+        let sweep = self.is_start_sweep(wf);
+        let picked = self.pick(&wf.project_id, &ask, &BTreeSet::new(), sweep)?;
         Ok(done(json!({
             "outcome": outcome::LISTED,
             "picked": picked.ids,
@@ -1208,7 +1270,9 @@ impl Workflows {
                 break;
             }
             // A run that ended meanwhile joined this run of the flow: its records are new.
-            ids = self.pick(&wf.project_id, &list, &tried)?.ids;
+            ids = self
+                .pick(&wf.project_id, &list, &tried, self.is_start_sweep(wf))?
+                .ids;
             if ids.is_empty() {
                 break;
             }
@@ -1241,11 +1305,12 @@ impl Workflows {
         budget: &mut StopBudget,
     ) -> Result<Vec<Stopped>> {
         let boot = control.boot_id();
+        let sweep = self.is_start_sweep(wf);
         let mut rows = Vec::new();
         for id in ids {
             // Read again: the record must still be open, the run's own project's, and its run
             // still ended.
-            if let Some((row, live)) = self.open_record(&wf.project_id, *id)? {
+            if let Some((row, live)) = self.open_record(&wf.project_id, *id, sweep)? {
                 let check = if live {
                     Check::Done(Stopped::KeptLive)
                 } else {
@@ -1313,7 +1378,7 @@ impl Workflows {
             written.is_ok()
         };
         // Looked at again right before any kill; a read that fails counts as live.
-        let run_ended = |row: &RecordedRow| matches!(self.run_is_live(&row.workflow_id), Ok(false));
+        let run_ended = |row: &RecordedRow| matches!(self.record_held(row.id, sweep), Ok(false));
         let mut signalled =
             stop_batch(control, &batch, ask, budget, &run_ended, &mut intend_kill).into_iter();
         let outcomes: Vec<(&RecordedRow, Stopped)> = rows
@@ -1451,7 +1516,7 @@ impl Workflows {
                 return;
             }
         };
-        self.start_stop_on_run_end(&project);
+        self.start_stop_on_run_end(&project, false);
     }
 
     /// When Tamma starts: the stop flow starts once for each project with a process still
@@ -1477,21 +1542,27 @@ impl Workflows {
         true
     }
 
+    /// The start sweep: projects with a record no run holds, counting a record an earlier
+    /// instance made as held by none ([`HELD`]).
     fn stop_left_processes_of_ended_runs(&self) {
         let projects: Result<Vec<String>> = self.read(|c| {
             let mut stmt = c.prepare(&format!(
                 "SELECT DISTINCT p.project_id FROM recorded_processes p
-                 WHERE p.ended_at IS NULL AND NOT {RUN_LIVE} ORDER BY p.project_id"
+                 WHERE p.ended_at IS NULL AND NOT {} ORDER BY p.project_id",
+                held()
             ))?;
             let rows = stmt
-                .query_map([], |r| r.get(0))?
+                .query_map(
+                    rusqlite::named_params! {":sweep": true, ":instance": self.instance_id},
+                    |r| r.get(0),
+                )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         });
         match projects {
             Ok(projects) => {
                 for project in projects {
-                    self.start_stop_on_run_end(&project);
+                    self.start_stop_on_run_end(&project, true);
                 }
             }
             Err(e) => tracing::warn!(
@@ -1504,7 +1575,13 @@ impl Workflows {
     /// Starts the stop flow for `project` on `run-ended`. A run of it already going answers
     /// the trigger, but may have listed before this run ended: the trigger then waits for that
     /// run's end, which starts one follow-up for all that wait ([`Self::stop_rerun_after`]).
-    fn start_stop_on_run_end(&self, project: &str) {
+    /// `sweep`: the start sweep's, whose runs count a record an earlier instance made as held by
+    /// none, until a stop run of the project ends. Marked before the start, which a host driver
+    /// may begin driving at once.
+    fn start_stop_on_run_end(&self, project: &str, sweep: bool) {
+        if sweep {
+            crate::service::lock(&self.start_sweeps).insert(project.to_owned());
+        }
         // Waiting before the start looks for a run already going: one that answers it is live
         // after this, so its end finds this trigger.
         let trigger = crate::service::lock(&self.stop_reruns).wait(project);
@@ -1574,8 +1651,10 @@ impl Workflows {
         });
         match project {
             Ok(Some(project)) => {
+                // The start sweep of the project ends with its run.
+                crate::service::lock(&self.start_sweeps).remove(&project);
                 if crate::service::lock(&self.stop_reruns).take(&project) {
-                    self.start_stop_on_run_end(&project);
+                    self.start_stop_on_run_end(&project, false);
                 }
             }
             Ok(None) => {}
