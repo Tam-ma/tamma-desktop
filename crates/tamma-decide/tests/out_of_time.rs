@@ -1,6 +1,8 @@
 //! #1008: a check that stops at the walk deadline fails closed, as before, and now also says
 //! it ran out of time ([`MatchContext::out_of_time`]), so a refusal it causes can name time
 //! instead of the call. A zero walk cap puts the deadline in the past: no sleep, no load.
+#![allow(clippy::disallowed_types)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;
 use std::time::Duration;
