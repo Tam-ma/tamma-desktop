@@ -299,9 +299,10 @@ async fn a_steps_approvals_read_the_environment_the_agent_was_launched_with() {
 
 /// A decision recorded as denied and read back after its answer was lost: a line that may commit
 /// is told how to commit instead (`steer`), judged with the launch's environment. A program the
-/// shell takes from an inherited variable (`$G commit`) is git only when the shell inherits one;
-/// with nothing inherited the same line runs no git and gets the plain denial. A
-/// redirected `GIT_DIR` doesn't change what the line does, so a plain commit is steered either way.
+/// shell takes from a variable (`$G commit`) is not read, even when the launch sets `G=git`: no
+/// steer is added and the recorded denial stands. A git command Tamma can't read is steered
+/// whatever the shell inherits. A redirected `GIT_DIR` doesn't change what the line does, so a
+/// plain commit is steered either way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recovered_denial_is_steered_with_the_launchs_environment() {
     const DENIED: &str = "Denied by the rules";

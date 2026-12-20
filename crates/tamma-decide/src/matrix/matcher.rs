@@ -4009,8 +4009,14 @@ fn names_surely_unset_before(parts: &[(String, SegmentSep)]) -> Vec<Vec<String>>
 
 /// For each part of a flattened line, the variables an earlier `unset` surely removed before it
 /// runs: [`names_surely_unset_before`] on the parts when the line runs in one shell
-/// (`line_runs_in_one_shell`), otherwise none. A separator the rule does not name is read as a
-/// pipe, which removes nothing.
+/// (`line_runs_in_one_shell`), otherwise none.
+///
+/// The part levels are not only a floor under the whole line's: the read lowering
+/// (`tamma_providers::approvals`) and the check-command acceptance (`test_command`) decide from
+/// them. What keeps this safe is that `line_runs_in_one_shell` holds only for a line in the simple
+/// subset that no shell of its own was flattened into (an `eval` of more than plain commands
+/// counts as one), so the flattened parts are a faithful reading of the line. That invariant is
+/// the guard.
 fn part_unsets(f: &super::normalize::Flat, one_shell: bool) -> Vec<Vec<String>> {
     if !one_shell {
         return vec![Vec::new(); f.parts.len()];
@@ -4025,6 +4031,9 @@ fn part_unsets(f: &super::normalize::Flat, one_shell: bool) -> Vec<Vec<String>> 
                 ";" => SegmentSep::Semi,
                 "&&" => SegmentSep::And,
                 "||" => SegmentSep::Or,
+                // `|`, and a fail-safe arm the compiler needs: any other separator comes only
+                // from a line outside the simple subset, which never gets here. A pipe removes
+                // nothing.
                 _ => SegmentSep::Pipe,
             };
             (p.text.clone(), sep)
@@ -6605,7 +6614,7 @@ fn classify_bash(
             // held a line break, and where it runs: a part repeated in the same folder
             // (`rg foo src` 250 times) is read once.
             // A part runs without what an earlier `unset` on the line surely removed, by the
-            // whole-command pass's rule: the line's environment would raise it again.
+            // whole-command pass's rule (see `part_unsets` for why the parts may be trusted).
             let unsets = part_unsets(f, whole_ctx.line_runs_in_one_shell);
             type Seen<'a> = HashMap<
                 (

@@ -2523,9 +2523,6 @@ impl TurnExecutionContext {
         decision
     }
 
-    /// Runs Codex shell pure-read pre-classification (including live policy lookup) AND the
-    /// resulting in-allowlist or out-of-allowlist decision inside ONE bounded worker hand-off
-    /// under one absolute deadline from `gate_ctx.started_at`.
     /// The policy a Codex `shell` call on a read-only step is read with when the handler has no
     /// live one (every chat turn's): no worktree edits, and the environment this turn recorded
     /// for the agent's shell. The gate sets its walk budget when the call is read.
@@ -2541,6 +2538,9 @@ impl TurnExecutionContext {
         }
     }
 
+    /// Runs Codex shell pure-read pre-classification (including live policy lookup) AND the
+    /// resulting in-allowlist or out-of-allowlist decision inside ONE bounded worker hand-off
+    /// under one absolute deadline from `gate_ctx.started_at`.
     pub(crate) fn decide_codex_shell_allowlist(
         &self,
         req: &ApprovalRequest,
