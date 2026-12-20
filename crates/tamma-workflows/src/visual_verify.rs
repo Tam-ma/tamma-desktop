@@ -5004,17 +5004,13 @@ fn preview_commands_fingerprint_checked_inner(
         let register_pm_dir = |dir: &Path, files: &mut std::collections::BTreeSet<String>| {
             for cfg in EXTRA_PM_FILES {
                 if let Some(rel) = relative_path_in_root(&root, dir, cfg, false) {
-                    if is_tracked(&rel) {
-                        files.insert(rel);
-                    }
+                    files.insert(rel);
                 }
             }
             if relative_path_in_root(&root, dir, ".npmrc", false).is_some_and(|r| is_tracked(&r)) {
                 for npmrc_ref in extract_npmrc_referenced_files(&dir.join(".npmrc")) {
                     if let Some(rel) = relative_path_in_root(&root, dir, &npmrc_ref, false) {
-                        if is_tracked(&rel) {
-                            files.insert(rel);
-                        }
+                        files.insert(rel);
                     }
                 }
             }
@@ -5024,9 +5020,7 @@ fn preview_commands_fingerprint_checked_inner(
             if yarnrc_tracked {
                 for yarn_ref in extract_yarnrc_referenced_files(dir) {
                     if let Some(rel) = relative_path_in_root(&root, dir, &yarn_ref, false) {
-                        if is_tracked(&rel) {
-                            files.insert(rel);
-                        }
+                        files.insert(rel);
                     }
                 }
             }
@@ -5983,7 +5977,7 @@ impl Workflows {
             && self.cfg.ports.workspace.is_some()
             && repo_path.is_some()
             && preview_head.is_some();
-        let mut will_run_isolated_flow = can_create_preview_worktree && !flow_context.is_empty();
+        let will_run_isolated_flow = can_create_preview_worktree && !flow_context.is_empty();
         let will_run_external_flow = !has_planned_preview_command
             && has_preview_url
             && !flow_context.is_empty()
@@ -5992,7 +5986,7 @@ impl Workflows {
         // A static HTML page served by Tamma's read-only loopback preview server writes no local
         // project data (though page scripts may still make browser requests), so run the
         // interactive flow whenever the user asked for work (`brief`/`requirements`/`design`).
-        let mut will_run_static_flow = !has_planned_preview_command
+        let will_run_static_flow = !has_planned_preview_command
             && !has_preview_url
             && static_dir.is_some()
             && (!asked.trim().is_empty() || !design.is_empty());
@@ -6224,13 +6218,7 @@ impl Workflows {
             if auto_detected_candidates.is_empty() {
                 preview_worktree_guard = None;
                 preview_manifest_cache = None;
-                preview_worktree_fallback_reason = None;
-                preview_worktree_skip_reason = None;
                 preview_root = inspect_root;
-                will_run_isolated_flow = false;
-                will_run_static_flow = !has_preview_url
-                    && static_dir.is_some()
-                    && (!asked.trim().is_empty() || !design.is_empty());
             }
         }
         let is_auto_detected_preview =
@@ -20786,6 +20774,304 @@ mod probes_r6 {
         assert!(
             res.flow_skipped_reason.is_none(),
             "static fallback must not leave a skip reason: {:?}",
+            res.flow_skipped_reason
+        );
+        assert_eq!(res.checks.interactions.executed_count, Some(1));
+    }
+
+    /// `git_tracked_files_union` lists the tracked paths of both checkouts (one set, `/`
+    /// separators) and leaves out ignored and untracked files; outside a git repository it
+    /// returns `None`, so the fingerprint falls back to every file.
+    #[test]
+    fn tracked_files_union_lists_both_checkouts_and_fails_closed_outside_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        for (dir, file) in [(&a, "only-a.txt"), (&b, "only-b.txt")] {
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            let g = git_repo(dir);
+            g(&["init", "-b", "main"]);
+            std::fs::write(dir.join(".gitignore"), ".npmrc\n").unwrap();
+            std::fs::write(dir.join(file), "x").unwrap();
+            std::fs::write(dir.join("sub/nested.json"), "{}").unwrap();
+            commit_all(&g);
+            std::fs::write(dir.join(".npmrc"), "registry=x\n").unwrap();
+            std::fs::write(dir.join("untracked.txt"), "x").unwrap();
+        }
+        let git = tamma_git::Git::system().unwrap();
+        let union = git_tracked_files_union(&git, Some(&a), Some(&b)).unwrap();
+        let mut got: Vec<&str> = union.iter().map(String::as_str).collect();
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            [".gitignore", "only-a.txt", "only-b.txt", "sub/nested.json"]
+        );
+
+        let not_git = tmp.path().join("not-git");
+        std::fs::create_dir_all(&not_git).unwrap();
+        assert!(git_tracked_files_union(&git, Some(&a), Some(&not_git)).is_none());
+        assert!(git_tracked_files_union(&git, Some(&not_git), Some(&a)).is_none());
+        assert!(git_tracked_files_union(&git, None, None).is_none());
+    }
+
+    /// `head_has_preview_candidate_scripts` reads the committed `package.json`, never the
+    /// working copy, and only counts a non-empty preview/start/dev/serve script that is not
+    /// disqualified.
+    #[test]
+    fn head_preview_candidate_check_reads_the_committed_package_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        let git = tamma_git::Git::system().unwrap();
+        let mut commit_pkg = |pkg: Option<&str>| {
+            std::fs::write(repo.join("index.html"), format!("<p>{pkg:?}</p>")).unwrap();
+            match pkg {
+                Some(body) => std::fs::write(repo.join("package.json"), body).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(repo.join("package.json"));
+                }
+            }
+            commit_all(&g)
+        };
+        let cases: [(Option<&str>, bool); 7] = [
+            (None, false),
+            (Some("not json"), false),
+            (Some(r#"{"name":"a"}"#), false),
+            (
+                Some(r#"{"scripts":{"build":"vite build","test":"vitest"}}"#),
+                false,
+            ),
+            (Some(r#"{"scripts":{"dev":"   ","start":"tsc"}}"#), false),
+            (Some(r#"{"scripts":{"build":"tsc","dev":"vite"}}"#), true),
+            (Some(r#"{"scripts":{"start":"node server.js"}}"#), true),
+        ];
+        for (pkg, want) in cases {
+            let head = commit_pkg(pkg);
+            assert_eq!(
+                head_has_preview_candidate_scripts(&git, &repo, &head),
+                want,
+                "package.json {pkg:?}"
+            );
+        }
+        // An uncommitted working-copy script does not count for a head without one.
+        let head = commit_pkg(Some(r#"{"name":"a"}"#));
+        std::fs::write(repo.join("package.json"), r#"{"scripts":{"dev":"vite"}}"#).unwrap();
+        assert!(!head_has_preview_candidate_scripts(&git, &repo, &head));
+        // An unknown commit reads as "no candidates".
+        assert!(!head_has_preview_candidate_scripts(
+            &git,
+            &repo,
+            "0123456789012345678901234567890123456789"
+        ));
+    }
+
+    /// A git-ignored `.npmrc` or `.yarnrc.yml` in the working copy may name a tracked file
+    /// (`pnpmfile=`, `yarnPath:`). The committed checkout has no such config, so following the
+    /// reference on one side only would flag "checkout differs" at dial 100: it must not.
+    #[test]
+    fn ignored_pm_config_naming_a_tracked_file_does_not_trigger_checkout_differs() {
+        for (case, ignored, config, tracked, extra) in [
+            (
+                "npmrc",
+                ".npmrc",
+                "pnpmfile=tools/hook.cjs\n",
+                "tools/hook.cjs",
+                None,
+            ),
+            (
+                "yarnrc",
+                ".yarnrc.yml",
+                "yarnPath: .yarn/releases/yarn-4.cjs\n",
+                ".yarn/releases/yarn-4.cjs",
+                Some("yarn.lock"),
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir_all(repo.join(Path::new(tracked).parent().unwrap())).unwrap();
+            let g = git_repo(&repo);
+            g(&["init", "-b", "main"]);
+            std::fs::write(repo.join("index.html"), "<button>Add</button>").unwrap();
+            std::fs::write(repo.join(".gitignore"), format!("{ignored}\n")).unwrap();
+            std::fs::write(
+                repo.join("package.json"),
+                r#"{"name":"a","scripts":{"dev":"vite"}}"#,
+            )
+            .unwrap();
+            std::fs::write(repo.join(tracked), "module.exports = {};\n").unwrap();
+            if let Some(lock) = extra {
+                std::fs::write(repo.join(lock), "# lock\n").unwrap();
+            }
+            let head = commit_all(&g);
+            std::fs::write(repo.join(ignored), config).unwrap();
+
+            let ws = Arc::new(
+                tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                    .unwrap(),
+            );
+            let s = svc(tmp.path(), 100, Some(ws), None);
+            let row = insert(
+                &s,
+                &format!("wf-ignored-{case}"),
+                json!({"repo_path": repo}),
+                json!({"implement": {"head": head}}),
+            );
+            let step = s
+                .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+                .unwrap();
+            let inbox = s.task_inbox(json!({"state": "pending"})).unwrap();
+            assert!(
+                matches!(step, crate::engine::Step::Done { .. }),
+                "{case}: an ignored config naming a tracked file must not pause at dial 100; pending tasks: {}",
+                inbox["tasks"]
+            );
+        }
+    }
+
+    /// When the working copy's scripts cannot be fingerprinted (a workspace selector that names
+    /// no package), the comparison fails closed: the checkout counts as different, so even dial
+    /// 100 asks, and no working-copy fingerprint is reported.
+    #[test]
+    fn unfingerprintable_working_copy_counts_as_a_different_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        std::fs::write(repo.join("index.html"), "<button>Add</button>").unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+        let head = commit_all(&g);
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"dev":"pnpm --filter ghost dev"}}"#,
+        )
+        .unwrap();
+
+        let ws = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                .unwrap(),
+        );
+        let s = svc(tmp.path(), 100, Some(ws), None);
+        let row = insert(
+            &s,
+            "wf-unfingerprintable-wc",
+            json!({"repo_path": repo, "preview_command": ["npm", "run", "dev"]}),
+            json!({"implement": {"head": head}}),
+        );
+        let step = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        assert!(
+            matches!(step, crate::engine::Step::Waiting { .. }),
+            "an unfingerprintable working copy must ask even at dial 100"
+        );
+        let inbox = s.task_inbox(json!({"state": "pending"})).unwrap();
+        let task = inbox["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["subject"]["action_key"] == ACTION_PREVIEW_COMMAND)
+            .expect("expected a pending preview_command task");
+        assert_eq!(
+            task["subject"]["checkout_differs_from_working_copy"],
+            json!(true)
+        );
+        assert!(task["subject"]["working_copy_fingerprint"].is_null());
+    }
+
+    /// The committed `head` passes the cheap script check (`start` runs `npm run compile`) but
+    /// detection inside its checkout finds no server (`compile` is `tsc`), while the working
+    /// copy has an uncommitted server script. Visual verification drops the isolated preview and
+    /// runs the static page's flow, with no skip reason.
+    #[test]
+    fn head_without_detected_server_runs_the_static_flow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        std::fs::write(
+            repo.join("index.html"),
+            "<html><body><button id=add>Add</button></body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"start":"npm run compile","compile":"tsc"}}"#,
+        )
+        .unwrap();
+        let head = commit_all(&g);
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"start":"node server.js","compile":"tsc"}}"#,
+        )
+        .unwrap();
+
+        let chat = crate::ports::ScriptedChat::new();
+        chat.push(reply(
+            r#"{"done":false,"label":"click-add","actions":[{"kind":"click","target":"Add"}]}"#,
+        ));
+        chat.push(reply(
+            r#"{"done":true,"passed":true,"summary":"Clicked Add on the static page."}"#,
+        ));
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake.set_console(vec![]);
+        fake.set_network(vec![]);
+        fake.set_snapshot(vec![tamma_computer_use::browser::backend::DomNode {
+            node_id: "add".into(),
+            role: "button".into(),
+            name: "Add".into(),
+            value: None,
+            input_type: None,
+            autocomplete: None,
+            field_name: "add".into(),
+        }]);
+        let mut rt_cfg = RuntimeConfig::new(tmp.path().join("native"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![Arc::new(fake)];
+        rt_cfg.backends = backends;
+        rt_cfg.clock = Arc::new(ManualClock::new(0));
+        let rt = Arc::new(NativeRuntime::open(rt_cfg, memory_sink().0).unwrap());
+        let mut wf_cfg = crate::WorkflowsConfig::new(
+            tmp.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        wf_cfg.ports.native = Some(rt);
+        wf_cfg.ports.workspace = Some(Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                .unwrap(),
+        ));
+        wf_cfg.ports.chat = chat.clone();
+        let s = Workflows::open(wf_cfg, Arc::new(|_| Ok(()))).unwrap();
+        let ticks: Vec<Value> = crate::tutorial::STATEMENTS
+            .iter()
+            .map(|(a, b)| json!({"screen": a, "statement": b, "at": "2026-12-01T10:00:00Z"}))
+            .collect();
+        s.governance_tutorial_complete(
+            json!({"version": crate::tutorial::TUTORIAL_VERSION, "level": 100, "ticks": ticks}),
+            "local",
+        )
+        .unwrap();
+        let row = insert(
+            &s,
+            "wf-head-no-server",
+            json!({"brief": "Add a todo with the Add button", "repo_path": repo}),
+            json!({"implement": {"head": head}}),
+        );
+        let res = done(
+            s.run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+                .unwrap(),
+        );
+        assert!(res.passed, "static flow should pass: {res:?}");
+        assert!(
+            res.flow_skipped_reason.is_none(),
+            "{:?}",
             res.flow_skipped_reason
         );
         assert_eq!(res.checks.interactions.executed_count, Some(1));
