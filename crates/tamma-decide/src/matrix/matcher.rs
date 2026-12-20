@@ -17285,12 +17285,10 @@ struct GitRepoInfo {
 }
 
 /// The repository a git command runs in: the one around its folder (after `cd`, `git -C` or
-/// `env -C`), else the run's, as when that folder is unknown.
+/// `env -C`), not the run's. `None` when the folder holds none, an unknown folder (`cd "$X"`)
+/// included: a git command in a folder outside the run is a write outside whatever its remotes.
 fn git_repo_for_command(ctx: &MatchContext, run_root: &Path) -> Option<GitRepoInfo> {
-    ctx.cwd
-        .as_deref()
-        .and_then(|cwd| resolve_git_repo_for_dir(cwd, ctx))
-        .or_else(|| resolve_git_repo_for_dir(run_root, ctx))
+    resolve_git_repo_for_dir(ctx.cwd.as_deref().unwrap_or(run_root), ctx)
 }
 
 /// Locates the git repository (`git_dir` and `common_dir`, handling both `.git/` directories,
@@ -17736,8 +17734,12 @@ impl<'a> GitConfigIncludes<'a> {
 ///   link included, as the kernel does), against the resolved roots. That catches a link outside
 ///   the run that points into it, and a spelling that differs in case on a case-insensitive disk.
 ///
-/// A target that can't be resolved at all counts as writable.
+/// The folders are the ones the write classifier ([`infer_path_scope`]) lets the agent write:
+/// the run, the project, the scratch folder and, when the sandbox gives the run a private
+/// `/tmp`, that. A target that can't be resolved at all, or one met past the walk deadline,
+/// counts as writable.
 fn git_config_includes_writable(includes: &GitConfigIncludes<'_>, ctx: &MatchContext) -> bool {
+    let sandboxed_tmp = !cfg!(windows) && ctx.sandbox_verified && ctx.private_tmp_mounted;
     let given: Vec<PathBuf> = [
         ctx.run_root.as_deref(),
         ctx.raw_run_root.as_deref(),
@@ -17748,6 +17750,12 @@ fn git_config_includes_writable(includes: &GitConfigIncludes<'_>, ctx: &MatchCon
     .into_iter()
     .flatten()
     .map(normalize_path)
+    .chain(
+        ["/tmp", "/private/tmp"]
+            .into_iter()
+            .filter(|_| sandboxed_tmp)
+            .map(PathBuf::from),
+    )
     .collect();
     let resolved_roots: Vec<PathBuf> = given
         .iter()
@@ -17755,6 +17763,9 @@ fn git_config_includes_writable(includes: &GitConfigIncludes<'_>, ctx: &MatchCon
         .collect();
     let inside = |p: &Path, roots: &[PathBuf]| roots.iter().any(|r| super::plat_path::within(p, r));
     includes.targets.iter().any(|t| {
+        if std::time::Instant::now() >= includes.walk_deadline {
+            return true;
+        }
         let written = normalize_path(t);
         if inside(&written, &given) || inside(&written, &resolved_roots) {
             return true;
@@ -17816,9 +17827,10 @@ fn git_config_slashed(p: &Path) -> Option<String> {
     })
 }
 
-/// Whether `[includeIf "<cond>"]` applies, as git decides it. `Some(false)` for a condition git
-/// does not know (git ignores it too); `None` when Tamma cannot tell (`hasconfig:`, a pattern it
-/// cannot place or match), which fails the config closed.
+/// Whether `[includeIf "<cond>"]` applies, as git decides it. `None` when Tamma cannot tell
+/// (`hasconfig:`, a pattern it cannot place or match), which fails the config closed. A kind of
+/// condition Tamma doesn't know fails closed too, on purpose unlike the git Tamma was written
+/// against (which ignores it): a later git may know it and apply the include.
 fn git_config_include_condition(
     cond: &str,
     including: &Path,
@@ -17833,10 +17845,9 @@ fn git_config_include_condition(
         // so the branch checked out now says nothing about the one git will see: the include
         // applies whatever the branch.
         return Some(true);
-    } else if cond.starts_with("hasconfig:") {
-        return None;
     } else {
-        return Some(false);
+        // `hasconfig:`, and any kind of condition a later git may add.
+        return None;
     };
     // Each header is charged to the walk deadline: a config can hold thousands of them.
     if std::time::Instant::now() >= includes.walk_deadline {
@@ -17849,9 +17860,7 @@ fn git_config_include_condition(
     let (mut pat, literal) = if let Some(rest) = pattern.strip_prefix("~/") {
         (format!("{}/{rest}", git_config_slashed(includes.home?)?), 0)
     } else if let Some(rest) = pattern.strip_prefix("./") {
-        let real = super::host_disk::canonicalize(including).ok()?;
-        let dir = git_config_slashed(real.parent()?)?;
-        (format!("{dir}/{rest}"), dir.len() + 1)
+        git_config_dot_slash_pattern(&super::host_disk::canonicalize(including).ok()?, rest)?
     } else if pattern.starts_with('~') {
         return None;
     } else {
@@ -17884,11 +17893,23 @@ fn git_config_include_condition(
     Some(matched)
 }
 
-/// git's `wildmatch` with `WM_PATHNAME`, as `gitdir:` uses it: `*` and `?` stop at `/`, `**` as a
-/// whole path component crosses folders, `[...]` sets (`!`/`^` negates, ranges), `\` escapes.
-/// `icase` folds ASCII letters only, as git's `WM_CASEFOLD` does. `None` for what it does not handle (`[:class:]`, over-long input, more than
-/// `MAX_WILDMATCH_STAR_RUNS` runs of `*`) and once `walk_deadline` passes, which fails the config
-/// closed rather than guess.
+/// A `gitdir:./<rest>` pattern read from the config at `real_including` (resolved through
+/// links), and the length of its literal prefix: the including file's folder and its `/`, as
+/// git's `prepare_include_condition_pattern` splices them. A config at the root gives `/<rest>`.
+fn git_config_dot_slash_pattern(real_including: &Path, rest: &str) -> Option<(String, usize)> {
+    let dir = git_config_slashed(real_including.parent()?)?;
+    let dir = dir.trim_end_matches('/');
+    Some((format!("{dir}/{rest}"), dir.len() + 1))
+}
+
+/// git's `wildmatch` with `WM_PATHNAME` (wildmatch.c), as `gitdir:` uses it: `*` and `?` stop at
+/// `/`; `**` as a whole path component (followed by `/`, `\/` or the end) crosses folders; `[...]`
+/// sets (`!`/`^` negates, ranges); `\` escapes. With `icase` (`WM_CASEFOLD`) git folds ASCII
+/// letters only, and not everywhere: the text and plain pattern letters are lowered, an escaped
+/// letter and the letters in a set are not, and a lowercase text letter also matches a range
+/// that holds its uppercase form. `None` for what it does not handle (`[:class:]`, over-long
+/// input, more than `MAX_WILDMATCH_STAR_RUNS` runs of `*`) and once `walk_deadline` passes,
+/// which fails the config closed rather than guess.
 fn git_wildmatch(
     pattern: &str,
     text: &str,
@@ -17906,160 +17927,199 @@ fn git_wildmatch(
     if star_runs > MAX_WILDMATCH_STAR_RUNS {
         return None;
     }
-    let (p, t) = if icase {
-        (pattern.to_ascii_lowercase(), text.to_ascii_lowercase())
-    } else {
-        (pattern.to_owned(), text.to_owned())
-    };
-    if p.len() > MAX_WILDMATCH_BYTES || t.len() > MAX_WILDMATCH_BYTES {
+    if pattern.len() > MAX_WILDMATCH_BYTES || text.len() > MAX_WILDMATCH_BYTES {
         return None;
     }
-    let mut memo = HashMap::new();
-    wildmatch_from(p.as_bytes(), t.as_bytes(), 0, 0, &mut memo, walk_deadline)
+    let m = Wildmatch {
+        p: pattern.as_bytes(),
+        t: text.as_bytes(),
+        icase,
+        deadline: walk_deadline,
+    };
+    m.from(0, 0, &mut HashMap::new())
 }
 
-/// [`git_wildmatch`] from pattern byte `pi` and text byte `ti`. Literal runs advance in a loop;
-/// only a `*` recurses, and each `(pi, ti)` is tried once.
-fn wildmatch_from(
-    p: &[u8],
-    t: &[u8],
-    mut pi: usize,
-    mut ti: usize,
-    memo: &mut HashMap<(usize, usize), Option<bool>>,
+/// One [`git_wildmatch`] call.
+struct Wildmatch<'a> {
+    p: &'a [u8],
+    t: &'a [u8],
+    icase: bool,
     deadline: std::time::Instant,
-) -> Option<bool> {
-    loop {
-        let Some(&c) = p.get(pi) else {
-            return Some(ti == t.len());
-        };
-        match c {
-            b'*' => {
-                if let Some(&hit) = memo.get(&(pi, ti)) {
-                    return hit;
+}
+
+impl Wildmatch<'_> {
+    /// A byte of the text or a plain pattern letter as git compares it.
+    fn fold(&self, b: u8) -> u8 {
+        if self.icase {
+            b.to_ascii_lowercase()
+        } else {
+            b
+        }
+    }
+
+    /// The match from pattern byte `pi` and text byte `ti`. Literal runs advance in a loop;
+    /// only a `*` recurses, and each `(pi, ti)` is tried once.
+    fn from(
+        &self,
+        mut pi: usize,
+        mut ti: usize,
+        memo: &mut HashMap<(usize, usize), Option<bool>>,
+    ) -> Option<bool> {
+        let (p, t) = (self.p, self.t);
+        loop {
+            let Some(&c) = p.get(pi) else {
+                return Some(ti == t.len());
+            };
+            match c {
+                b'*' => {
+                    if let Some(&hit) = memo.get(&(pi, ti)) {
+                        return hit;
+                    }
+                    let r = self.star(pi, ti, memo);
+                    memo.insert((pi, ti), r);
+                    return r;
                 }
-                let r = wildmatch_star(p, t, pi, ti, memo, deadline);
-                memo.insert((pi, ti), r);
-                return r;
-            }
-            b'?' => {
-                if t.get(ti).is_none_or(|&b| b == b'/') {
-                    return Some(false);
+                b'?' => {
+                    if t.get(ti).is_none_or(|&b| b == b'/') {
+                        return Some(false);
+                    }
+                    pi += 1;
+                    ti += 1;
                 }
-                pi += 1;
-                ti += 1;
-            }
-            b'[' => {
-                let Some(&tc) = t.get(ti) else {
-                    return Some(false);
-                };
-                let mut i = pi + 1;
-                let negate = matches!(p.get(i), Some(b'!' | b'^'));
-                if negate {
-                    i += 1;
-                }
-                let mut hit = false;
-                let mut first = true;
-                loop {
-                    // An unclosed `[` matches nothing, as in git.
-                    let Some(&c) = p.get(i) else {
+                b'[' => {
+                    let Some(&raw) = t.get(ti) else {
                         return Some(false);
                     };
-                    if c == b']' && !first {
-                        break;
-                    }
-                    first = false;
-                    if c == b'[' && p.get(i + 1) == Some(&b':') {
-                        return None;
-                    }
-                    let lo = if c == b'\\' {
+                    let tc = self.fold(raw);
+                    let mut i = pi + 1;
+                    let negate = matches!(p.get(i), Some(b'!' | b'^'));
+                    if negate {
                         i += 1;
-                        *p.get(i)?
-                    } else {
-                        c
-                    };
-                    let mut hi = lo;
-                    if p.get(i + 1) == Some(&b'-') && p.get(i + 2).is_some_and(|&b| b != b']') {
-                        i += 2;
-                        hi = if p[i] == b'\\' {
+                    }
+                    let mut hit = false;
+                    let mut first = true;
+                    loop {
+                        // An unclosed `[` matches nothing, as in git.
+                        let Some(&c) = p.get(i) else {
+                            return Some(false);
+                        };
+                        if c == b']' && !first {
+                            break;
+                        }
+                        first = false;
+                        if c == b'[' && p.get(i + 1) == Some(&b':') {
+                            return None;
+                        }
+                        let lo = if c == b'\\' {
                             i += 1;
                             *p.get(i)?
                         } else {
-                            p[i]
+                            c
                         };
+                        if p.get(i + 1) == Some(&b'-') && p.get(i + 2).is_some_and(|&b| b != b']') {
+                            i += 2;
+                            let hi = if p[i] == b'\\' {
+                                i += 1;
+                                *p.get(i)?
+                            } else {
+                                p[i]
+                            };
+                            let range = lo..=hi;
+                            if range.contains(&tc)
+                                || (self.icase
+                                    && tc.is_ascii_lowercase()
+                                    && range.contains(&tc.to_ascii_uppercase()))
+                            {
+                                hit = true;
+                            }
+                        } else if tc == lo {
+                            hit = true;
+                        }
+                        i += 1;
                     }
-                    if (lo..=hi).contains(&tc) {
-                        hit = true;
+                    if tc == b'/' || hit == negate {
+                        return Some(false);
                     }
-                    i += 1;
+                    pi = i + 1;
+                    ti += 1;
                 }
-                if tc == b'/' || hit == negate {
-                    return Some(false);
+                b'\\' => {
+                    // The escaped letter is compared as written, the text folded.
+                    let lit = *p.get(pi + 1)?;
+                    if t.get(ti).map(|&b| self.fold(b)) != Some(lit) {
+                        return Some(false);
+                    }
+                    pi += 2;
+                    ti += 1;
                 }
-                pi = i + 1;
-                ti += 1;
-            }
-            b'\\' => {
-                let lit = *p.get(pi + 1)?;
-                if t.get(ti) != Some(&lit) {
-                    return Some(false);
+                _ => {
+                    if t.get(ti).map(|&b| self.fold(b)) != Some(self.fold(c)) {
+                        return Some(false);
+                    }
+                    pi += 1;
+                    ti += 1;
                 }
-                pi += 2;
-                ti += 1;
-            }
-            _ => {
-                if t.get(ti) != Some(&c) {
-                    return Some(false);
-                }
-                pi += 1;
-                ti += 1;
             }
         }
     }
-}
 
-/// A `*` run at pattern byte `pi` against the text from `ti` (see [`git_wildmatch`]).
-fn wildmatch_star(
-    p: &[u8],
-    t: &[u8],
-    pi: usize,
-    ti: usize,
-    memo: &mut HashMap<(usize, usize), Option<bool>>,
-    deadline: std::time::Instant,
-) -> Option<bool> {
-    if std::time::Instant::now() >= deadline {
-        return None;
-    }
-    let mut end = pi;
-    while p.get(end) == Some(&b'*') {
-        end += 1;
-    }
-    let whole_component =
-        end - pi >= 2 && (pi == 0 || p[pi - 1] == b'/') && (end == p.len() || p[end] == b'/');
-    if whole_component {
-        if end == p.len() {
-            return Some(true);
+    /// A `*` run at pattern byte `pi` against the text from `ti`.
+    fn star(
+        &self,
+        pi: usize,
+        ti: usize,
+        memo: &mut HashMap<(usize, usize), Option<bool>>,
+    ) -> Option<bool> {
+        if std::time::Instant::now() >= self.deadline {
+            return None;
         }
-        // `**/`: no folders, or any folders ending at a `/` of the text.
-        if wildmatch_from(p, t, end + 1, ti, memo, deadline)? {
-            return Some(true);
+        let (p, t) = (self.p, self.t);
+        let mut end = pi;
+        while p.get(end) == Some(&b'*') {
+            end += 1;
         }
-        for k in ti..t.len() {
-            if t[k] == b'/' && wildmatch_from(p, t, end + 1, k + 1, memo, deadline)? {
+        if end - pi >= 2 && (pi == 0 || p[pi - 1] == b'/') {
+            // `**` as a whole component, as git's `dowild` decides it.
+            match (p.get(end), p.get(end + 1)) {
+                (None, _) => return Some(true),
+                // `**/`: no folders, or any folders ending at a `/` of the text.
+                (Some(b'/'), _) => {
+                    if self.from(end + 1, ti, memo)? {
+                        return Some(true);
+                    }
+                    return self.any_slash_then(end + 1, ti, memo);
+                }
+                // `**\/`: any folders ending at a `/` of the text, at least the `/`.
+                (Some(b'\\'), Some(b'/')) => return self.any_slash_then(end + 2, ti, memo),
+                _ => {}
+            }
+        }
+        // Any run of bytes within one path component.
+        let mut k = ti;
+        loop {
+            if self.from(end, k, memo)? {
+                return Some(true);
+            }
+            if k >= t.len() || t[k] == b'/' {
+                return Some(false);
+            }
+            k += 1;
+        }
+    }
+
+    /// Whether the pattern from `rest` matches the text after some `/` at or after `ti`.
+    fn any_slash_then(
+        &self,
+        rest: usize,
+        ti: usize,
+        memo: &mut HashMap<(usize, usize), Option<bool>>,
+    ) -> Option<bool> {
+        for k in ti..self.t.len() {
+            if self.t[k] == b'/' && self.from(rest, k + 1, memo)? {
                 return Some(true);
             }
         }
-        return Some(false);
-    }
-    // Any run of bytes within one path component.
-    let mut k = ti;
-    loop {
-        if wildmatch_from(p, t, end, k, memo, deadline)? {
-            return Some(true);
-        }
-        if k >= t.len() || t[k] == b'/' {
-            return Some(false);
-        }
-        k += 1;
+        Some(false)
     }
 }
 

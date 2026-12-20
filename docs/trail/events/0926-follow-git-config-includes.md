@@ -55,6 +55,16 @@ still fails closed, and the hook check then keeps its old text test.
 - The config git reads depends on the repo the command runs in, not the run's: `cd vendor/lib
   && git fetch` and linked worktrees that share one `config` need their own answers, so the
   caches are keyed by git dir.
+- A rule can be right and still unobservable. Round 4 gave the command's repo three states,
+  with an unknown folder failing closed. Mutations showed none of its arms changed a level:
+  a git command outside the run is already a write outside, and inside the run a git form
+  only matches in the run's own repo. The arms were deleted rather than kept as "defensive".
+  A test asserting a lowering in a nested repo failed on both the old and the new code, which
+  is how the same-repo guard came to light: run new tests on the fix too, not only the base.
+- git's `WM_CASEFOLD` is not "lowercase everything". Set letters and escaped letters keep
+  their case, and a lowercase letter also matches a range that holds its uppercase form.
+- An unknown `includeIf` condition fails closed, unlike git, which ignores it. A later git
+  may apply the include, and an applied include can lower a score by shadowing a rewrite.
 
 ## Open
 - #933: the hook check says "no hook" when the command's folder is unknown or has no repo.

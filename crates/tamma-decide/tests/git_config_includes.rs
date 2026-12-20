@@ -255,14 +255,17 @@ fn include_if_onbranch_applies_whatever_the_branch() {
 }
 
 #[test]
-fn an_unknown_include_if_condition_is_ignored_as_git_does() {
+fn an_unknown_include_if_condition_fails_closed() {
+    // git ignores a kind of condition it doesn't know, but a later git may know it and apply
+    // the include: Tamma can't tell, so the config fails closed, even when the include would
+    // only rewrite to another network host.
     let f = Fixture::new("unknown-cond");
-    f.write("outside.inc", &f.to_outside());
+    f.write("network.inc", TO_NETWORK);
     f.write(
         ".gitconfig",
-        "[includeIf \"nosuchcondition:x\"]\n\tpath = outside.inc\n",
+        "[includeIf \"nosuchcondition:x\"]\n\tpath = network.inc\n",
     );
-    assert_eq!(f.fetch_level(), ("git.fetch".to_owned(), 3));
+    assert_fails_closed(&f, "an unknown kind of condition");
 }
 
 #[test]
@@ -628,11 +631,95 @@ fn include_if_gitdir_is_judged_against_the_repo_the_command_runs_in() {
     for cmd in [
         "cd vendor/lib && git fetch origin",
         "git -C vendor/lib fetch origin",
+        "env -C vendor/lib git fetch origin",
         "git fetch origin && cd vendor/lib && git fetch origin",
+        "cd vendor/lib && git push origin main",
     ] {
         let (id, lv) = level(&f.ctx(), cmd);
         assert_eq!(lv, 101, "`{cmd}`: got {id} ({lv})");
     }
+}
+
+/// A network `origin` of the run's repo makes no fetch or push low in another repo: there,
+/// git runs outside the run. (Inside the run, a git form only matches in the run's own repo, so
+/// which repo's remotes a form reads can't change a level.)
+#[test]
+fn a_remote_of_the_run_repo_is_not_trusted_in_another_repo() {
+    let f = Fixture::new("other-remote");
+    let other = f.outside.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let st = Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .current_dir(&other)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert_eq!(
+        f.fetch_level(),
+        ("git.fetch".to_owned(), 3),
+        "the run's origin"
+    );
+    for sub in ["fetch origin", "push origin main"] {
+        let cmd = format!("cd '{}' && git {sub}", other.display());
+        let (id, lv) = level(&f.ctx(), &cmd);
+        assert!(lv >= 101, "`{cmd}`: got {id} ({lv})");
+    }
+}
+
+/// After `cd "$X"` git may run in any repository, with any remotes. The command's folder may
+/// be outside the run, so the fetch and the push are writes outside, whatever the run's remotes.
+#[test]
+fn a_git_command_in_an_unknown_folder_fails_closed() {
+    let f = Fixture::new("unknown-folder");
+    for cmd in [
+        "cd \"$X\" && git fetch origin",
+        "cd \"$X\" && git push",
+        "cd \"$X\" && git push origin main",
+    ] {
+        let (id, lv) = level(&f.ctx(), cmd);
+        assert!(lv >= 101, "`{cmd}`: got {id} ({lv})");
+    }
+}
+
+/// When the sandbox gives the run a private `/tmp`, the agent writes there freely, so an include
+/// there is one it can write first. Without that sandbox `/tmp` is outside, and the include is
+/// followed.
+#[cfg(unix)]
+#[test]
+fn an_include_in_the_sandboxed_tmp_fails_closed() {
+    let f = Fixture::new("sandboxed-tmp");
+    let dir = Path::new("/tmp").join(format!(
+        "tamma-decide-incl-{}-{}",
+        std::process::id(),
+        f.home.display().to_string().len()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Clean(PathBuf);
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _clean = Clean(dir.clone());
+    std::fs::write(dir.join("x.inc"), "[user]\n\tname = Someone\n").unwrap();
+    f.write(
+        ".gitconfig",
+        &format!("[include]\n\tpath = {}\n", dir.join("x.inc").display()),
+    );
+    assert_eq!(
+        f.fetch_level(),
+        ("git.fetch".to_owned(), 3),
+        "no private /tmp: followed"
+    );
+    let c = f
+        .ctx()
+        .with_sandbox_verified(true)
+        .with_private_tmp_mounted(true);
+    let (id, lv) = level(&c, "git fetch origin");
+    assert!(
+        lv >= 85,
+        "private /tmp: got {id} ({lv}), want it to fail closed"
+    );
 }
 
 /// Linked worktrees share one `config` but not their git dir, so `includeIf "gitdir:"` in it can

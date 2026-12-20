@@ -1364,7 +1364,34 @@ fn git_wildmatch_follows_gits_pathname_rules() {
     assert_eq!(wm("/x/[a-\\", "/x/a", false), None);
     // `gitdir/i:` folds ASCII letters only, as git's `WM_CASEFOLD` does.
     assert_eq!(wm("/x/A", "/x/a", true), Some(true));
+    assert_eq!(wm("/x/a", "/x/A", true), Some(true));
     assert_eq!(wm("/x/\u{c9}", "/x/\u{e9}", true), Some(false));
+    // ... and only where git folds: the text and plain pattern letters. A range also matches a
+    // lowercase letter whose uppercase form it holds; set letters and escaped letters are compared
+    // as written (wildmatch.c).
+    assert_eq!(
+        wm("[A-z]x", "_x", true),
+        Some(true),
+        "`_` lies between `A` and `z`"
+    );
+    assert_eq!(wm("[Z-a]", "z", true), Some(true), "`Z` is in `Z-a`");
+    assert_eq!(wm("[Z-a]", "A", true), Some(true), "`A` folds to `a`");
+    assert_eq!(wm("[Z-a]", "b", true), Some(false));
+    assert_eq!(wm("[Z-a]", "z", false), Some(false));
+    assert_eq!(
+        wm("[A]", "a", true),
+        Some(false),
+        "a set letter is not folded"
+    );
+    assert_eq!(
+        wm("\\A", "a", true),
+        Some(false),
+        "an escaped letter is not folded"
+    );
+    // `**\/` is a whole component too, but needs at least the `/`.
+    assert_eq!(wm("/a/**\\/c/**", "/a/x/y/c/.git", false), Some(true));
+    assert_eq!(wm("/a/**\\/c", "/a/c", false), Some(false));
+    assert_eq!(wm("/a/**/c", "/a/c", false), Some(true));
     // A `*` past the walk deadline stops matching and fails closed.
     assert_eq!(
         super::git_wildmatch("/home/*/x", "/home/me/x", false, Instant::now()),
@@ -1394,7 +1421,7 @@ fn git_include_conditions_follow_git_or_fail_closed() {
         "**/ before a relative pattern"
     );
     assert_eq!(cond("onbranch:release/"), Some(true));
-    assert_eq!(cond("unknownkind:x"), Some(false));
+    assert_eq!(cond("unknownkind:x"), None, "a kind a later git may know");
     assert_eq!(cond("gitdir/i:~/WORK/"), Some(true));
     assert_eq!(cond("gitdir:~/WORK/"), Some(false));
 
@@ -1561,4 +1588,33 @@ fn test_repo() -> super::GitRepoInfo {
         common_dir: git_dir.clone(),
         git_dir,
     }
+}
+
+/// A `gitdir:./` pattern from a config at the root is `/<rest>`, not `//<rest>`.
+#[test]
+fn gitdir_dot_slash_from_the_root_has_one_slash() {
+    use std::path::Path;
+    assert_eq!(
+        super::git_config_dot_slash_pattern(Path::new("/.gitconfig"), "work/"),
+        Some(("/work/".to_owned(), 1))
+    );
+    assert_eq!(
+        super::git_config_dot_slash_pattern(Path::new("/h/.gitconfig"), "work/"),
+        Some(("/h/work/".to_owned(), 3))
+    );
+}
+
+/// An include met past the walk deadline counts as writable: the config fails closed.
+#[test]
+fn an_include_met_past_the_deadline_counts_as_writable() {
+    let root = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(root.path()).unwrap();
+    std::fs::create_dir_all(base.join("run")).unwrap();
+    let ctx = super::MatchContext::for_run(base.join("run"));
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut inc = super::GitConfigIncludes::new(Vec::new(), None, later);
+    inc.targets.push(base.join("elsewhere/x.inc"));
+    assert!(!super::git_config_includes_writable(&inc, &ctx));
+    inc.walk_deadline = std::time::Instant::now();
+    assert!(super::git_config_includes_writable(&inc, &ctx));
 }
