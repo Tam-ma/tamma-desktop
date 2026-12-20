@@ -4,7 +4,7 @@
 //! - no constant cost per append: the median append of a batch of 100 within
 //!   [`COST_FACTOR`] times + 5 ms of the median plain SQLite insert of the same 100 events
 //!   (WAL, `synchronous = NORMAL`, as the store opens its writer), each insert timed right
-//!   after an append (catches a cost of about 100 ms per batch);
+//!   after an append (catches an added cost of about 15 ms per batch);
 //! - append latency that does not grow with the store: the median of the last 50 batches
 //!   (15,000 to 20,000 events) within 3x + 5 ms of the median of appends to a small store
 //!   (under 2,000 events) timed in the same window, so a load burst slows both alike;
@@ -67,8 +67,10 @@ fn percentile(mut v: Vec<Duration>, pct: usize) -> Duration {
 
 /// How many times a plain SQLite insert of the same batch the median append may take (plus
 /// 5 ms). The store also checks the batch against the log (DCB), tags it, seals it and updates
-/// its projections, so an append costs a few inserts' worth.
-const COST_FACTOR: u32 = 8;
+/// its projections, in Rust that a test build does not optimise, so an append costs 12 to 15
+/// plain inserts (scratch run 50678342189: Windows, Linux and macOS runners, ten runs each).
+/// An added 20 ms per append fails on all three.
+const COST_FACTOR: u32 = 25;
 
 /// Plain SQLite with the store's writer settings: what inserting a batch costs on this machine
 /// right now, without the store.
