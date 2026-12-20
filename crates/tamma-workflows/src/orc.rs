@@ -39,6 +39,7 @@ mod chat_confirm;
 mod intent;
 pub mod peer;
 pub mod queue;
+pub mod stop;
 pub mod subthreads;
 pub mod workdir;
 
