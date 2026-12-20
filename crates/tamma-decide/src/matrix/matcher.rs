@@ -18324,6 +18324,23 @@ fn load_global_git_url_rules(
             )
     });
     let base_dir = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
+    // DIAG934 (scratch only): names of the env, never values or paths; frames without locations.
+    if std::env::var_os("TAMMA_DIAG_934").is_some() {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let frames: Vec<&str> = bt
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("at "))
+            .filter(|l| l.contains("tamma_decide") || l.contains("env_removed"))
+            .collect();
+        eprintln!(
+            "DIAG934 git url rules: env={:?} cmd_override={has_cmd_override} cwd_set={} home_tainted={} pwd_tainted={}\n{}",
+            ctx.inherited_env,
+            ctx.cwd.is_some(),
+            ctx.home_tainted,
+            ctx.pwd_tainted,
+            frames.join("\n")
+        );
+    }
     if !has_cmd_override {
         if let Some(hit) = ctx.eval_state.lock().ok().and_then(|s| {
             let (key, rules) = s.git_global_url_rules_cache.as_ref()?;

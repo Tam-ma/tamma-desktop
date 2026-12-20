@@ -108,6 +108,8 @@ fn level(l: &Layout, env: InheritedEnv, command: &str) -> u8 {
 /// `matcher_operands::a_variable_env_removes_is_not_read_for_the_command`.)
 #[test]
 fn a_variable_the_line_unsets_is_not_read_for_the_command() {
+    // Scratch diagnostics only.
+    std::env::set_var("TAMMA_DIAG_934", "1");
     let l = layout();
     let inherited = || InheritedEnv::from_vars([("GIT_CONFIG_GLOBAL", l.config.as_str())]);
     let known = |command: &str| level(&l, inherited(), command);
