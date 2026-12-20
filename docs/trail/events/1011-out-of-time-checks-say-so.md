@@ -13,8 +13,10 @@ agent: claude-code
 approved project worktree or commands." Under load the matcher's git index scan reached the
 gate's 15 ms walk deadline and failed closed, so the read became `shell.run` (85), out of
 scope. The refusal then classified again with its own time and fell through to the generic
-text. The matcher now records which check stopped (`OutOfTime`), `Classified` carries it, and
-the refusal says time ran out, from the classification that refused. Part 1 of #1008.
+text. The matcher now records which check stopped (`OutOfTime`), only where the deadline is
+why (a real `.env` in the index or an `[include]` fails closed without blaming time),
+`Classified` carries it, and the refusal says time ran out, from the classification that
+refused. Part 1 of #1008.
 
 ## What we learned
 - A walk deadline shared across one classification turns load into a fail-closed answer that
@@ -22,7 +24,10 @@ the refusal says time ran out, from the classification that refused. Part 1 of #
 - Each classification gets a fresh `PathEvalState`; a per-request fact must live on something
   the clones share.
 - A refusal message computed by a second classification can disagree with the decision. Pass
-  the refusing classification.
+  the refusing classification. (The changed-check, rules and floor lookups in `refusal_reason`
+  still make their own checks; only the out-of-time verdict is sure to be the decision's.)
+- Report a time-out only where the clock is why a check stopped: inferring it afterwards from
+  "failed closed and the deadline has passed" blames time for real refusals.
 
 ## Keep doing
 Test time-outs with a deadline already in the past (zero cap or `Instant::now()`), never with

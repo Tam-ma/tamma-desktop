@@ -1,7 +1,6 @@
 //! #1008: a check that stops at the walk deadline fails closed, as before, and now also says
 //! it ran out of time ([`MatchContext::out_of_time`]), so a refusal it causes can name time
 //! instead of the call. A zero walk cap puts the deadline in the past: no sleep, no load.
-#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;
@@ -22,13 +21,9 @@ fn repo() -> Repo {
     let tmp = tempfile::tempdir().unwrap();
     let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     std::fs::write(root.join("README.md"), "hi\n").unwrap();
+    let git = tamma_git::Git::system().unwrap();
     for args in [&["init", "-q", "-b", "main"][..], &["add", "README.md"]] {
-        let ok = std::process::Command::new("git")
-            .args(args)
-            .current_dir(&root)
-            .status()
-            .unwrap();
-        assert!(ok.success(), "git {args:?} failed");
+        git.cmd(&root).args(args.iter().copied()).run().unwrap();
     }
     Repo { _tmp: tmp, root }
 }

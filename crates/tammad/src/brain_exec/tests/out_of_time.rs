@@ -59,8 +59,8 @@ fn a_read_whose_check_ran_out_of_time_is_refused_as_that() {
 
     // The reason is the refusing classification's, never a second one's.
     assert_eq!(
-        refusal_reason(&late, Some(&repo), &call, Some(&classified)),
-        out_of_time_refusal(check),
+        refusal_reason(&late, Some(&repo), &call, &classified),
+        out_of_time_refusal(check, &classified.request),
     );
 }
 
@@ -81,28 +81,32 @@ fn a_held_call_whose_check_ran_out_of_time_is_refused_as_that() {
             classified.reason,
             classified.out_of_time,
         ),
-        out_of_time_refusal(check),
+        out_of_time_refusal(check, &classified.request),
     );
 }
 
-// --- What the run's `tool_checks.on_time_out` does (#1008 part 2) ---
+#[test]
+fn trying_again_is_offered_outright_only_when_nothing_is_refused_by_rule() {
+    let (_dir, repo) = node_repo();
+    let late = out_of_time(&step_policy(true, Some(&repo)));
+    let mut classified = late.classify("", "", Some(&repo), &bash("git diff --check"));
+    let check = classified
+        .out_of_time
+        .expect("a check past its deadline did not say it ran out of time");
+    assert!(out_of_time_refusal(check, &classified.request).contains("Try it again"));
+    classified.request.action.primary.refused = true;
+    let refused = out_of_time_refusal(check, &classified.request);
+    assert!(
+        refused.contains("may help") && !refused.contains("Try it again"),
+        "{refused}"
+    );
+}
+
+// The held path (a call outside the step's allowlist), through its real call site.
 
 use super::triage_run::{world, World};
 use tamma_providers::driver::ApprovalHandler;
 use tamma_providers::tool_allowlist::AllowlistGateContext;
-
-/// A run started with `tool_checks` (`None`: not set), as its row.
-fn run_with(w: &World, tool_checks: Option<serde_json::Value>) -> WorkflowRow {
-    let mut start = serde_json::json!({"definition_id": "adl.issue-to-pr", "project_id": "billing",
-        "brief": "Check the diff", "dry_run": true, "wait": false});
-    if let Some(value) = tool_checks {
-        start["tool_checks"] = value;
-    }
-    let started = w.wf.workflow_start(start, "desktop").unwrap();
-    assert_eq!(started["status"], "running", "{started}");
-    w.wf.workflow_row(started["workflow_id"].as_str().unwrap())
-        .unwrap()
-}
 
 /// An implement step's approvals in `repo`, for `workflow`.
 fn step(w: &World, repo: &std::path::Path, workflow: Option<WorkflowRow>) -> BrainStepApprovals {
@@ -135,6 +139,49 @@ fn late_gate(
     gate
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_call_whose_check_ran_out_of_time_is_refused_as_that_by_the_gate() {
+    use tamma_providers::tool_allowlist::{AllowlistViolation, ToolCategory};
+    let w = world().await;
+    let (_dir, repo) = node_repo();
+    let step = step(&w, &repo, None);
+    let call = bash("git diff --check");
+    let gate_ctx = late_gate(&step, &repo, &call);
+    let classified = gate_ctx.preclassified.clone().unwrap();
+    let check = classified.out_of_time.unwrap();
+    let violation = AllowlistViolation {
+        tool_name: "Bash".into(),
+        category: ToolCategory::Shell,
+        allowed_tools: vec!["Read".into()],
+    };
+    let gate = tamma_providers::driver::ApprovalGate::new();
+
+    let (decision, _) = tokio::task::block_in_place(|| {
+        step.decide_outside_allowlist_with_gate_ctx(&call, &violation, &gate, &gate_ctx)
+    });
+    match decision {
+        ApprovalDecision::Deny { reason } => {
+            assert_eq!(reason, out_of_time_refusal(check, &classified.request));
+        }
+        ApprovalDecision::AllowOnce => panic!("a call whose check ran out of time was allowed"),
+    }
+}
+
+// What the run's `tool_checks.on_time_out` does (#1008 part 2).
+
+/// A run started with `tool_checks` (`None`: not set), as its row.
+fn run_with(w: &World, tool_checks: Option<serde_json::Value>) -> WorkflowRow {
+    let mut start = serde_json::json!({"definition_id": "adl.issue-to-pr", "project_id": "billing",
+        "brief": "Check the diff", "dry_run": true, "wait": false});
+    if let Some(value) = tool_checks {
+        start["tool_checks"] = value;
+    }
+    let started = w.wf.workflow_start(start, "desktop").unwrap();
+    assert_eq!(started["status"], "running", "{started}");
+    w.wf.workflow_row(started["workflow_id"].as_str().unwrap())
+        .unwrap()
+}
+
 /// The `DECISION.MADE` rows that name a check that ran out of time.
 fn out_of_time_decisions(w: &World) -> Vec<serde_json::Value> {
     w.wf.flush();
@@ -159,12 +206,15 @@ async fn by_default_a_call_whose_check_ran_out_of_time_is_refused_and_recorded()
     let step = step(&w, &repo, Some(run));
     let call = bash("git diff --check");
     let gate = late_gate(&step, &repo, &call);
-    let check = gate.preclassified.as_ref().unwrap().out_of_time.unwrap();
+    let classified = gate.preclassified.clone().unwrap();
+    let check = classified.out_of_time.unwrap();
 
     let (decision, _) =
         tokio::task::block_in_place(|| step.decide_judged_with_gate_ctx(&call, &gate));
     match decision {
-        ApprovalDecision::Deny { reason } => assert_eq!(reason, out_of_time_refusal(check)),
+        ApprovalDecision::Deny { reason } => {
+            assert_eq!(reason, out_of_time_refusal(check, &classified.request));
+        }
         ApprovalDecision::AllowOnce => panic!("a call whose check ran out of time was allowed"),
     }
     let rows = out_of_time_decisions(&w);
@@ -246,12 +296,8 @@ async fn a_held_call_refused_because_its_check_ran_out_of_time_records_the_check
     let step = step(&w, &repo, Some(run));
     let call = bash("git diff --check");
     let gate_ctx = late_gate(&step, &repo, &call);
-    let check = gate_ctx
-        .preclassified
-        .as_ref()
-        .unwrap()
-        .out_of_time
-        .unwrap();
+    let classified = gate_ctx.preclassified.clone().unwrap();
+    let check = classified.out_of_time.unwrap();
     let violation = AllowlistViolation {
         tool_name: "Bash".into(),
         category: ToolCategory::Shell,
@@ -263,7 +309,9 @@ async fn a_held_call_refused_because_its_check_ran_out_of_time_records_the_check
         step.decide_outside_allowlist_with_gate_ctx(&call, &violation, &gate, &gate_ctx)
     });
     match decision {
-        ApprovalDecision::Deny { reason } => assert_eq!(reason, out_of_time_refusal(check)),
+        ApprovalDecision::Deny { reason } => {
+            assert_eq!(reason, out_of_time_refusal(check, &classified.request));
+        }
         ApprovalDecision::AllowOnce => panic!("a call whose check ran out of time was allowed"),
     }
     let rows = out_of_time_decisions(&w);
