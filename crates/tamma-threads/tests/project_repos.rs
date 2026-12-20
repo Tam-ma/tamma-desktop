@@ -125,6 +125,8 @@ fn found_repositories_are_recorded_once_with_names_and_facts() {
     }
     // Names come from folder names: they stay local too.
     assert!(e.get("names").is_none() && !text.contains("\"web\""), "{e}");
+    // The store took every event the flow's record produced.
+    assert!(fx.rejected().is_empty(), "{:?}", fx.rejected());
 }
 
 #[test]

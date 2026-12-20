@@ -43,7 +43,9 @@ writes its own intent event first, as the first ask does. A signal that finds th
 already ended (`ESRCH`) reports it gone. A process with no readable boot id is not recorded,
 and `PROJECT.PROCESS.NOT_RECORDED` says so. A drive that fails still stops what its ended run
 left. The cloud brain's checks are recorded for their run, and a run's own test runner leads
-its own process group. On Linux a group is signalled only while its leader's pidfd shows it
+its own process group. A record whose process the OS cannot verify is never signalled; once
+it is as old as the flow's `unverifiable_max_age_ms` (floor 1 h, ceiling 7 days) it is closed
+unsignalled and `PROJECT.PROCESS.AGED_OUT` says so, so such rows do not pile up. On Linux a group is signalled only while its leader's pidfd shows it
 has not ended. The spawn ratchet checks each spawn on its own, ignores comments and now scans
 the daemon. The engine API stays at 2: this PR and #967 both raise it, and they ship in the
 same release.

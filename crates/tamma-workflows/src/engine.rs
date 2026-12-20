@@ -8497,6 +8497,8 @@ impl Workflows {
             None => self.read(|c| crate::policy::decide(c, action_key))?,
             Some(level) => self.read(|c| crate::policy::decide_at_level(c, action_key, level))?,
         };
+        // A shipped build has no test hook here: no branch and no lock.
+        #[cfg(feature = "test-fixtures")]
         let force_human = force_human || self.asked_for_tests(action_key);
         if force_human && resolved.decision == Decision::Automated {
             resolved.decision = Decision::Human;
