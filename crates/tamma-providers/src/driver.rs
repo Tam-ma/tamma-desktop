@@ -2564,7 +2564,10 @@ impl TurnExecutionContext {
         let mut worker_ctx = gate_ctx.clone();
         let gate = Arc::new(ApprovalGate::new());
         let worker_gate = Arc::clone(&gate);
-        let mut fallback = self.codex_read_fallback_policy();
+        let mut fallback = crate::approvals::ReadPolicy {
+            worktree_edits: false,
+            ..Default::default()
+        }; // scratch mutation: this process's environment
         let handle = std::thread::spawn(move || {
             if worker_gate.is_timed_out() {
                 let _ = tx.send((ApprovalDecision::deny("approval timed out"), false));
