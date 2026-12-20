@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 20;
+pub const SCHEMA_VERSION: i64 = 21;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -739,8 +739,26 @@ fn migrate_19(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
-/// Schema 20: the project chat's message queue ([`crate::orc::queue`]).
+/// Schema 20: indexed durable state table for held out-of-allowlist tool decisions so bounded
+/// recovery reads O(1) by `decision_key` on a separate read connection. A row is open
+/// (`escalated`: asked, not answered) or terminal; recovery answers only a terminal one.
 fn migrate_20(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS held_tool_decisions (
+             decision_key TEXT PRIMARY KEY,
+             state TEXT NOT NULL CHECK (state IN ('proceed', 'refuse', 'expired', 'escalated')),
+             decider TEXT NOT NULL,
+             reason TEXT,
+             decision_ms INTEGER NOT NULL,
+             deadline_exceeded INTEGER NOT NULL DEFAULT 0,
+             updated_at TEXT NOT NULL
+         );",
+    )?;
+    Ok(())
+}
+
+/// Schema 21: the project chat's message queue ([`crate::orc::queue`]).
+fn migrate_21(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     tx.execute_batch(crate::orc::queue::SCHEMA)?;
     Ok(())
 }
@@ -766,6 +784,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (18, migrate_18),
     (19, migrate_19),
     (20, migrate_20),
+    (21, migrate_21),
 ];
 
 /// Opens (creating if needed) and migrates the database.
@@ -804,6 +823,17 @@ pub fn open(path: &Path, now: &str) -> Result<Connection> {
         }
         tx.commit()?;
     }
+    Ok(conn)
+}
+
+/// Opens a separate read-only WAL connection for bounded O(1) recovery lookups that must never
+/// contend with the writer connection's mutex during a stalled commit.
+pub fn open_readonly(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(25))?;
     Ok(conn)
 }
 
@@ -1126,5 +1156,23 @@ mod tests {
                 "expected outbox_side_quests partial index with no table scan for {event_type}:\n{lookup_plan}"
             );
         }
+    }
+
+    #[test]
+    fn workflows_database_opens_with_synchronous_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        let conn = open(&path, "2026-12-17T00:00:00Z").unwrap();
+        let sync_mode: i64 = conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            sync_mode, 2,
+            "workflows.sqlite must stay PRAGMA synchronous = FULL (2)"
+        );
+        let journal: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
     }
 }
