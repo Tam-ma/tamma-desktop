@@ -328,13 +328,14 @@ fn icon_lost_to_no_buffer_space(network: &[NetworkEntry], doc_url: &str) -> bool
     network.iter().any(|n| {
         n.url == "failed:net::ERR_NO_BUFFER_SPACE"
             && n.resource_type == "other"
+            && n.initiator_type.as_deref() == Some("other")
             && n.loader_id.as_deref() == Some(loader)
     })
 }
 
 #[test]
 fn only_an_icon_request_refused_for_buffer_space_repeats_the_visit() {
-    let entry = |url: &str, resource_type: &str, loader: &str| NetworkEntry {
+    let entry = |url: &str, resource_type: &str, initiator: &str, loader: &str| NetworkEntry {
         method: "GET".into(),
         url: url.into(),
         status: 0,
@@ -342,27 +343,33 @@ fn only_an_icon_request_refused_for_buffer_space_repeats_the_visit() {
         resource_type: resource_type.into(),
         request_headers: Vec::new(),
         request_id: None,
-        initiator_type: None,
+        initiator_type: Some(initiator.into()),
         loader_id: Some(loader.into()),
     };
     let doc = "http://127.0.0.1:1/slow";
-    let lost = |url, resource_type, loader| {
-        let network = [
-            entry(doc, "document", "slow"),
-            entry(url, resource_type, loader),
-        ];
+    let page = || entry(doc, "document", "script", "slow");
+    let lost = |url, resource_type, initiator, loader| {
+        let network = [page(), entry(url, resource_type, initiator, loader)];
         icon_lost_to_no_buffer_space(&network, doc)
     };
     const NO_BUFFER: &str = "failed:net::ERR_NO_BUFFER_SPACE";
-    assert!(lost(NO_BUFFER, "other", "slow"));
-    assert!(!lost("failed:net::ERR_FAILED", "other", "slow"));
-    assert!(!lost("failed:net::ERR_CONNECTION_REFUSED", "other", "slow"));
-    assert!(!lost(NO_BUFFER, "script", "slow"), "not the icon");
-    assert!(!lost(NO_BUFFER, "other", "start"), "another document's");
-    assert!(!icon_lost_to_no_buffer_space(
-        &[entry(doc, "document", "slow")],
-        doc
-    ));
+    assert!(lost(NO_BUFFER, "other", "other", "slow"));
+    for other_error in [
+        "failed:net::ERR_FAILED",
+        "failed:net::ERR_CONNECTION_REFUSED",
+    ] {
+        assert!(!lost(other_error, "other", "other", "slow"));
+    }
+    assert!(!lost(NO_BUFFER, "script", "other", "slow"), "not an icon");
+    assert!(
+        !lost(NO_BUFFER, "other", "script", "slow"),
+        "a request the page's script made"
+    );
+    assert!(
+        !lost(NO_BUFFER, "other", "other", "start"),
+        "another document's"
+    );
+    assert!(!icon_lost_to_no_buffer_space(&[page()], doc));
 }
 
 /// Visits to the slow page before the test gives up on a machine without socket buffers.
@@ -373,9 +380,13 @@ fn a_click_navigation_that_commits_after_the_settle_still_waits_for_its_icon() {
     let Some((backend, tab, _dir)) = browser() else {
         return;
     };
+    // Kept until the test ends. Dropping a site connects to it to end its thread, which can hang
+    // without socket buffers, and a site still listening keeps its port from being used again.
+    let mut sites = Vec::new();
     for visit in 1..=MAX_VISITS {
         // A new origin each time, so Chrome remembers nothing of an earlier visit's icon.
-        let site = slow_site();
+        sites.push(slow_site());
+        let site = &sites[visit - 1];
         backend.navigate(&tab, &site.url("/")).unwrap();
 
         click_link(&backend, &tab, "Go slow");
