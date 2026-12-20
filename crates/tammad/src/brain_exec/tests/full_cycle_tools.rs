@@ -1070,9 +1070,10 @@ async fn driver_to_decision_on_15k_file_repo_reports_against_100ms_target() {
     );
 }
 
-/// Under SQLite write contention (a 160 ms write lock), a held `Read` under dial 75 is still
-/// allowed at once (the rules read past the lock and the record is written after the answer),
-/// while a hard refusal (`Read .env`) still refuses.
+/// Under SQLite write contention, a held `Read` under dial 75 is still allowed at once (the
+/// rules read past the lock and the record is written after the answer), while a hard refusal
+/// (`Read .env`) still refuses. "At once" is shown by order, not by a clock: the write lock is
+/// held until the allow has come back, so an allow that waited for it could not return first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_tool_call_sqlite_contention_never_delays_an_allow_and_refusals_still_win() {
     use std::sync::Barrier;
@@ -1109,16 +1110,22 @@ async fn held_tool_call_sqlite_contention_never_delays_an_allow_and_refusals_sti
     let exec = TurnExecutionContext::default().with_approvals(handler);
     let empty_allowlist: Vec<String> = Vec::new();
 
-    // Hold a 160 ms SQLite write lock: the rules read past it, and the allow's record waits for
-    // it on the writer, after the answer.
+    // Hold a SQLite write lock until the test lets go of it (dropping the sender, which a failed
+    // assertion does too): the rules read past it, and the allow's record waits for it on the
+    // writer, after the answer. An allow that waited for the lock would hold it until the 60 s
+    // limit, which only turns that wait into a failure instead of a hang.
     let db_path = w.workflows_db.clone();
     let lock_acquired = Arc::new(Barrier::new(2));
     let lock_acq_c = Arc::clone(&lock_acquired);
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let released_c = Arc::clone(&released);
     let locker = std::thread::spawn(move || {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
         lock_acq_c.wait();
-        std::thread::sleep(std::time::Duration::from_millis(160));
+        let _ = held.recv_timeout(std::time::Duration::from_secs(60));
+        released_c.store(true, std::sync::atomic::Ordering::SeqCst);
         conn.execute_batch("ROLLBACK;").unwrap();
     });
     lock_acquired.wait();
@@ -1131,26 +1138,29 @@ async fn held_tool_call_sqlite_contention_never_delays_an_allow_and_refusals_sti
         suggestions: None,
         tool_set: Some(ToolSet::Claude),
     };
-    let t = std::time::Instant::now();
     let dec = tool_allowlist::decide(&exec, Some(&empty_allowlist), Some(&repo_root), &read_req);
-    let wall_ms = t.elapsed().as_millis();
-    locker.join().unwrap();
-
+    assert!(
+        !released.load(std::sync::atomic::Ordering::SeqCst),
+        "the allow waited behind the write lock"
+    );
     assert!(
         matches!(dec, ApprovalDecision::AllowOnce),
         "a held Read under the dial is allowed whatever the write lock does: {dec:?}"
     );
-    assert!(
-        wall_ms < 150,
-        "the allow must not wait behind the 160 ms write lock, took {wall_ms} ms"
-    );
+    drop(release);
+    locker.join().unwrap();
+
+    // Its record lands once the lock is gone. `overTarget` only reports whether the rules took
+    // longer than their 100 ms target, which a busy test machine decides, so it is only
+    // required to be recorded.
     let audits = held_audit_payloads(&w);
     assert_eq!(audits.len(), 1, "{audits:?}");
     assert_eq!(audits[0]["actionKey"], "fs.read");
     assert_eq!(audits[0]["outcome"], "proceed");
-    assert_eq!(audits[0]["overTarget"], false);
+    assert!(audits[0]["overTarget"].is_boolean(), "{}", audits[0]);
 
-    // Hard refusal (`Read .env`) still wins even under 160 ms SQLite write contention.
+    // Hard refusal (`Read .env`) still wins even under 160 ms SQLite write contention. A refusal
+    // is written before it is answered, so it waits for the lock: this one lets go after 160 ms.
     let db_path2 = w.workflows_db.clone();
     let lock_acquired2 = Arc::new(Barrier::new(2));
     let lock_acq2_c = Arc::clone(&lock_acquired2);
