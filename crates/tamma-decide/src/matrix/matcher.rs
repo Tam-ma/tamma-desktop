@@ -12320,9 +12320,16 @@ fn walk_for_escaping_symlinks(
                 };
                 for entry in entries.flatten() {
                     visited_entries += 1;
-                    let timed_out = (visited_entries & 255) == 0
-                        && walk_deadline.is_some_and(|d| ctx.note_if_past(d, OutOfTime::LinkWalk));
-                    if visited_entries > MAX_SYMLINK_WALK_ENTRIES || timed_out {
+                    let over_count = visited_entries > MAX_SYMLINK_WALK_ENTRIES;
+                    // Time is noted only when it alone stops the walk: not past the entry cap,
+                    // and no escape found yet (that one stands whatever the clock says).
+                    let timed_out = !over_count
+                        && (visited_entries & 255) == 0
+                        && walk_deadline.is_some_and(|d| std::time::Instant::now() >= d);
+                    if timed_out && root_outcome == SymlinkWalkOutcome::Clean {
+                        ctx.note_out_of_time(OutOfTime::LinkWalk);
+                    }
+                    if over_count || timed_out {
                         if root_outcome == SymlinkWalkOutcome::Clean {
                             root_outcome = SymlinkWalkOutcome::Outside;
                         }
@@ -12657,8 +12664,10 @@ fn walk_single_root_for_sensitive_files(
         for entry in entries.flatten() {
             local_entries += 1;
             let over_count = prior_entries.saturating_add(local_entries) > entry_cap;
-            let timed_out =
-                (local_entries & 63) == 0 && ctx.note_if_past(walk_deadline, OutOfTime::FolderWalk);
+            // Time is noted only when it alone stops the walk, not past the entry cap.
+            let timed_out = !over_count
+                && (local_entries & 63) == 0
+                && ctx.note_if_past(walk_deadline, OutOfTime::FolderWalk);
             if over_count || timed_out {
                 outcome = TreeWalkOutcome::OverBudget;
                 break 'bfs;
