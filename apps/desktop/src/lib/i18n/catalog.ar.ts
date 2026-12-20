@@ -2178,6 +2178,8 @@ export const ar: Record<MessageKey, string> = {
   "repos.loading": "جارٍ تحميل المستودعات…",
   "repos.unavailable": "المستودعات غير متاحة الآن.",
   "repos.none": "لم يُعثر على مستودعات في هذا المشروع بعد.",
+  "repos.notSearched": "لم يُبحث في هذا المشروع عن مستودعات بعد.",
+  "repos.searchFailed": "لم يكتمل آخر بحث عن المستودعات. ابحث مجددًا، أو أضفها بمسارها.",
   "repos.scan": "ابحث مجددًا",
   "repos.scanning": "جارٍ البحث…",
   "repos.limited": "توقف البحث مبكرًا، لذا قد تنقص بعض المستودعات. أضفها بمسارها.",

@@ -7,7 +7,7 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import { arr, obj, s } from "../../ipc/daemon-ops";
   import { daemon } from "../../stores/daemon.svelte";
-  import { repoDiscoveryPending, type RepoSearchOff } from "../../stores/reducer";
+  import { repoDiscoveryPending, repoSearchEnd, type RepoSearchOff } from "../../stores/reducer";
   import { plainText } from "../../text-entry";
 
   let { projectId }: { projectId: string } = $props();
@@ -45,6 +45,9 @@
    *  the run's events, so it clears when the run ends, and the list is read again then. */
   const run = $derived(repoDiscoveryPending(daemon.state, projectId));
   const pending = $derived(run === "waiting" ? "repos.waiting" : run === "running" ? "repos.running" : "");
+  /** What an empty list means: nothing there, or nothing looked through yet. */
+  const EMPTY = { "": "repos.notSearched", done: "repos.none", failed: "repos.searchFailed" } as const;
+  const empty = $derived(EMPTY[repoSearchEnd(daemon.state, projectId)]);
   let pendingFor = "";
   let error = $state("");
   let unavailable = $state(false);
@@ -156,7 +159,7 @@
   {#if unavailable}<p class="text-muted" data-testid="project-repos-unavailable">{i18n.t("repos.unavailable")}</p>
   {:else if !loaded}<p class="text-muted">{i18n.t("repos.loading")}</p>
   {:else if !repos.length}
-    {#if !scanOff}<p class="text-muted">{i18n.t("repos.none")}</p>{/if}
+    {#if !scanOff && !pending}<p class="text-muted" data-testid="project-repos-empty">{i18n.t(empty)}</p>{/if}
   {:else}
     <ul class="flex flex-col gap-1">
       {#each repos as repo (repo.name)}

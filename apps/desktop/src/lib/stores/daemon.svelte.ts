@@ -297,6 +297,7 @@ export class DaemonStore {
         this.unsubscribe = unsubscribe;
         this.subscriptionCount += 1;
         this.connection.phase = "connected";
+        this.openActiveProject();
         const features = info.daemonStatus?.connected ? (info.daemonStatus.daemon?.features ?? []) : [];
         if (features.includes("workflows")) {
           await this.readAutonomy().catch(e => { this.policyReadError = toTransportError(e).message; });
@@ -453,6 +454,7 @@ export class DaemonStore {
 
   private flush(batch: DaemonEvent[]): void {
     const effects = applyBatch(this.state, batch);
+    this.openActiveProject();
     let secretsChanged = false;
     this.settleRetry(batch);
     for (const item of batch) {
@@ -531,10 +533,30 @@ export class DaemonStore {
       this.projectSelectSeq += 1;
       this.markAgentMessagesRead(projectId);
       // Each project can chat with its own model, so the composer's label follows it.
-      if (changed && this.isLive) void this.loadChatProvider();
-      if (changed && this.isLive) void this.checkRepository(projectId, "project-opened").catch(() => {});
-      if (changed && this.isLive) void this.discoverRepositories(projectId).catch(() => {});
+      if (changed && this.isLive) this.openProject(projectId);
     }
+  }
+
+  /** The projects opened since the app started: a reconnect replays them and opens none again. */
+  private opened = new Set<string>();
+
+  /** What opening a project does. The daemon's own rules decide what really runs. */
+  private openProject(projectId: string): void {
+    this.opened.add(projectId);
+    void this.loadChatProvider();
+    void this.checkRepository(projectId, "project-opened").catch(() => {});
+    void this.discoverRepositories(projectId).catch(() => {});
+  }
+
+  /**
+   * Opens the project that is active without anyone selecting it: at startup the daemon's events
+   * name it. Once per project while the app runs. A project not known to be registered yet waits
+   * for the event that says so.
+   */
+  private openActiveProject(): void {
+    const project = this.activeProject;
+    if (!this.isLive || !project?.registered || project.scratch || this.opened.has(project.id)) return;
+    this.openProject(project.id);
   }
 
   /**

@@ -3,6 +3,7 @@
  * state in place (works on plain objects in tests and on `$state` proxies in
  * the store) and returns UI effects (auto-open, menu, routes) for the shell.
  */
+import { obj } from "../ipc/daemon-ops";
 import { DEFAULT_CONFIG, type StudioConfig } from "../config/studio";
 import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
@@ -319,8 +320,8 @@ export function recordRepoHygiene(state: DaemonState, projectId: string, raw: Re
   };
 }
 
-/** A repository search's run and the status its start answered with. */
-export type RepoDiscoveryState = { workflowId: string; status: string };
+/** A repository search's run, the status its start answered with, and whether a step failed. */
+export type RepoDiscoveryState = { workflowId: string; status: string; failed: boolean };
 
 /**
  * Why a search cannot run: its flow is not on this computer ("unavailable"), or its definition
@@ -337,7 +338,8 @@ export function recordRepoDiscovery(state: DaemonState, projectId: string, raw: 
   const workflowId = raw["workflow_id"];
   const status = raw["status"];
   if (typeof workflowId !== "string" || typeof status !== "string") return;
-  state.repoDiscovery[projectId] = { workflowId, status };
+  const failed = Object.values(obj(raw["outputs"])).some((step) => obj(step)["outcome"] === "failed");
+  state.repoDiscovery[projectId] = { workflowId, status, failed };
 }
 
 /**
@@ -351,6 +353,18 @@ export function repoDiscoveryPending(state: DaemonState, projectId: string): "" 
   const status = state.workflowRuns[found.workflowId]?.status ?? found.status;
   if (status === "waiting") return "waiting";
   return status === "running" || status === "escalated" ? "running" : "";
+}
+
+/**
+ * How the project's latest repository search ended: "done" when it looked through the project,
+ * "failed" when it could not, "" when none has ended since the app started. Only "done" lets an
+ * empty list mean that there are no repositories.
+ */
+export function repoSearchEnd(state: DaemonState, projectId: string): "" | "done" | "failed" {
+  const found = state.repoDiscovery[projectId];
+  if (!found || repoDiscoveryPending(state, projectId)) return "";
+  const status = state.workflowRuns[found.workflowId]?.status ?? found.status;
+  return status === "completed" && !found.failed ? "done" : "failed";
 }
 
 /**

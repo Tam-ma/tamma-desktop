@@ -53,10 +53,32 @@ it.each([
   expect(Boolean(screen.queryByTestId("project-repo-remove-web"))).toBe(removable);
 });
 
-it("says so when nothing was found", async () => {
-  host({ project_repos_list: () => ({ repos: [] }) });
+it.each([
+  ["completed", "changed", en["repos.none"]],
+  ["completed", "failed", en["repos.searchFailed"]],
+  ["cancelled", "", en["repos.searchFailed"]],
+])("an empty list says nothing was found only after a search looked (%s, %s)", async (status, outcome, words) => {
+  host({
+    project_repos_list: () => ({ repos: [] }),
+    project_repos_discover: () => ({ skipped: false, workflow_id: "wf", status, outputs: { report: { outcome } } }),
+  });
   render(ProjectRepos, { projectId: "p" });
-  expect(await screen.findByText(en["repos.none"])).toBeVisible();
+  // Nothing has searched this project yet, so nothing is claimed about it.
+  expect(await screen.findByTestId("project-repos-empty")).toHaveTextContent(en["repos.notSearched"]);
+  expect(screen.getByTestId("project-repos-scan")).toBeEnabled();
+  await fireEvent.click(screen.getByTestId("project-repos-scan"));
+  await waitFor(() => expect(screen.getByTestId("project-repos-empty")).toHaveTextContent(words));
+});
+
+it("an empty list during a search says only that it is going", async () => {
+  host({
+    project_repos_list: () => ({ repos: [] }),
+    project_repos_discover: () => ({ skipped: false, workflow_id: "wf", status: "waiting", outputs: {} }),
+  });
+  render(ProjectRepos, { projectId: "p" });
+  await fireEvent.click(await screen.findByTestId("project-repos-scan"));
+  expect(await screen.findByTestId("project-repos-pending")).toHaveTextContent(en["repos.waiting"]);
+  expect(screen.queryByTestId("project-repos-empty")).toBeNull();
 });
 
 it("a failed read shows a fixed line, not the raw reply and not an alert", async () => {
@@ -149,7 +171,7 @@ it("a search that opening the project started shows as waiting in the list", asy
       status: "idle", activeSubThreads: 0, pendingDecisions: 0, currentTask: "" },
   ];
   daemon.selectProject("p");
-  await waitFor(() => expect(daemon.state.repoDiscovery["p"]).toEqual({ workflowId: "wf", status: "waiting" }));
+  await waitFor(() => expect(daemon.state.repoDiscovery["p"]).toEqual({ workflowId: "wf", status: "waiting", failed: false }));
   render(ProjectRepos, { projectId: "p" });
   expect(await screen.findByTestId("project-repos-pending")).toHaveTextContent(en["repos.waiting"]);
 });

@@ -113,6 +113,11 @@ to opening a project was dropped because it named no run. An answer that says "n
 state to show, not one to skip. It also found that a provided folder could take a built-in
 workflow's id and stop it from starting; the loader now refuses every id the engine defines.
 
+"Opening a project" ran only when someone selected it. At startup the daemon's events make a
+project active without a selection, so for a person with one project nothing ever opened: no
+search and no repository check. The store now opens the active project once per app start, and
+an empty list says "not searched yet" until a search has looked.
+
 ## Open
 - Discovery is off in the app until #962's store reader hands the definition in: every start answers
   `flow_unavailable` and runs nothing. Until then "Add by path" is the only way to add a repository,

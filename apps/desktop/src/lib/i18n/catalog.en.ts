@@ -2177,6 +2177,8 @@ export const en = {
   "repos.loading": "Loading repositories…",
   "repos.unavailable": "Repositories are unavailable right now.",
   "repos.none": "No repositories found in this project yet.",
+  "repos.notSearched": "This project hasn't been searched for repositories yet.",
+  "repos.searchFailed": "The last search for repositories didn't finish. Scan again, or add them by path.",
   "repos.scan": "Scan again",
   "repos.scanning": "Scanning…",
   "repos.limited": "The scan stopped early, so some repositories may be missing. Add them by path.",
