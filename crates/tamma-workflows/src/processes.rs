@@ -1330,7 +1330,7 @@ impl Workflows {
         let cap = i64::try_from(cap).unwrap_or(i64::MAX);
         self.read(|c| {
             let mut stmt = c.prepare(&format!(
-                "SELECT {ROW_COLUMNS}, ranked.n FROM recorded_processes p
+                "SELECT {ROW_COLUMNS}, ranked.n AS rank FROM recorded_processes p
                  JOIN (SELECT id, ROW_NUMBER() OVER
                          (PARTITION BY project_id ORDER BY id DESC) AS n
                        FROM recorded_processes WHERE ended_at IS NULL) ranked
@@ -1338,7 +1338,8 @@ impl Workflows {
                  WHERE ranked.n <= ?1 + 1 ORDER BY p.id DESC"
             ))?;
             let rows = stmt
-                .query_map([cap], |r| Ok((row_of(r)?, r.get::<_, i64>(9)?)))?
+                // By name: the row's columns grow.
+                .query_map([cap], |r| Ok((row_of(r)?, r.get::<_, i64>("rank")?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let limited = rows.iter().any(|(_, n)| *n > cap);
             Ok((
