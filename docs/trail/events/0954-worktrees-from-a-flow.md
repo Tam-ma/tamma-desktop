@@ -32,6 +32,8 @@ setting asks the forge; it is asked only when a checkout is really made, as befo
 
 ## Open
 - B2: multi-repo runs under `runs/<workflow>/<name>/`, all-or-none on failure, cleanup.
-- The other places that still make a checkout directly (`orc/workdir.rs`, the devruns driver,
-  `workflow_forge.rs`, the `workspace.create` RPC) should ask the flow too.
+- #955 (after this PR, before B2): the other places that still make a checkout directly
+  (`orc/workdir.rs`, the devruns driver, `workflow_forge.rs`, the `workspace.create` RPC) ask
+  the flow too, and a lint fails on any direct call to the worktree-add layer outside the
+  primitives.
 - The tutorial-levels fixture needs regenerating for `worktree.status`.
