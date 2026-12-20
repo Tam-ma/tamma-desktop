@@ -81,6 +81,7 @@ fn repository_fetch_and_push_urls_are_read_into_separate_ordered_lists() {
             &mut fetch,
             &mut push,
             Instant::now() + Duration::from_secs(60),
+            &mut super::GitConfigIncludes::new(None, None),
         );
         assert!(!incomplete);
         if collect {
@@ -1306,4 +1307,44 @@ fn when_only_a_run_root_is_known_the_activity_view_places_the_next_command_in_th
         .map(|p| (p.command.as_str(), p.action_id.as_str()))
         .collect();
     assert_eq!(parts, [("cd", "fs.read"), ("cat", "fs.read")]);
+}
+
+/// `gitdir:` and `onbranch:` patterns match as git's `wildmatch` with `WM_PATHNAME` does.
+#[test]
+fn git_wildmatch_follows_gits_pathname_rules() {
+    use super::git_wildmatch as wm;
+    let yes = [
+        ("/home/me/work/**", "/home/me/work/repo/.git", false),
+        ("**/repo/.git", "/home/me/work/repo/.git", false),
+        ("/home/**/.git", "/home/me/work/repo/.git", false),
+        ("/home/**/.git", "/home/.git", false),
+        ("/home/me/*/repo/.git", "/home/me/work/repo/.git", false),
+        ("/home/me/w?rk/**", "/home/me/work/x", false),
+        ("/home/me/[vw]ork/**", "/home/me/work/x", false),
+        ("/home/me/[!v]ork/**", "/home/me/work/x", false),
+        ("/home/me/[a-z]ork/**", "/home/me/work/x", false),
+        ("/home/me/\\*/x", "/home/me/*/x", false),
+        ("/HOME/ME/WORK/**", "/home/me/work/x", true),
+        ("release/**", "release/1.0/hotfix", false),
+        ("main", "main", false),
+    ];
+    for (p, t, icase) in yes {
+        assert_eq!(wm(p, t, icase), Some(true), "{p:?} should match {t:?}");
+    }
+    let no = [
+        ("/home/me/*/.git", "/home/me/work/repo/.git", false),
+        ("/home/me/w?rk/**", "/home/me/w/rk/x", false),
+        ("/home/me/[v]ork/**", "/home/me/work/x", false),
+        ("/home/me/[!w]ork/**", "/home/me/work/x", false),
+        ("/HOME/ME/WORK/**", "/home/me/work/x", false),
+        ("/home/me/[work/**", "/home/me/work/x", false),
+        ("release/**", "main", false),
+        ("main", "main2", false),
+    ];
+    for (p, t, icase) in no {
+        assert_eq!(wm(p, t, icase), Some(false), "{p:?} should not match {t:?}");
+    }
+    // What it does not handle fails closed instead of guessing.
+    assert_eq!(wm("/home/[[:alpha:]]ork/**", "/home/work/x", false), None);
+    assert_eq!(wm(&"a".repeat(5000), "a", false), None);
 }
