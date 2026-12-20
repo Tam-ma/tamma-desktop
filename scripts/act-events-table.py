@@ -40,6 +40,8 @@ OWN = [
     ("forge.pr.review", "PR.REVIEW.POSTED"),
     ("forge.pr.comment", "PR.REPLY.POSTED"),
     ("forge.pr.create", "PR.LINK.CHANGED"),
+    ("forge.pr.edit", "STATUS.STALE.UPDATED/FLAGGED (status-answer fix-stale)"),
+    ("forge.pr.label", "STATUS.STALE.UPDATED/FLAGGED (status-answer fix-stale)"),
     ("ci.rerun", "CI.RERUN.REQUESTED"),
     ("tracker.read", None),
     ("tracker.", "TRACKER.MUTATION.SETTLED"),

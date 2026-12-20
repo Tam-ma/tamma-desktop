@@ -2450,7 +2450,7 @@ id       = "forge.pr.label"
 level    = 55
 about    = "Set labels on a pull request."
 examples = ["label the PR 'bug'"]
-match    = ["api(PUT /api/v1/git/*/pull-requests/*/labels)"]
+match    = ["api(PUT /api/v1/git/*/pull-requests/*/labels)", "stage(status_fix_stale.pr_label)"]
 traits   = { group = "source-control-write", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
 app      = "forge"
 verb     = ["write"]
@@ -2595,7 +2595,7 @@ id       = "forge.pr.edit"
 level    = 60
 about    = "Change the title or description of the run's own pull request."
 examples = ["update the PR description"]
-match    = ["mcp(forge:update_pull_request)"]
+match    = ["mcp(forge:update_pull_request)", "stage(status_fix_stale.pr_edit)"]
 when     = { "pr.author" = "run" }
 traits   = { group = "source-control-write", scope = "remote_own", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
 app      = "forge"

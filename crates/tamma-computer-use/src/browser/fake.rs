@@ -56,6 +56,8 @@ struct FakeState {
     fail_declared_icons: bool,
     /// Optional custom console entries (replaces default fixture entries when set).
     console_override: Option<Vec<ConsoleEntry>>,
+    /// Optional custom DOM snapshot nodes (replaces default `NODES` when set).
+    snapshot_override: Option<Vec<DomNode>>,
     /// Optional custom network entries (replaces default fixture entries when set).
     network_override: Option<Vec<NetworkEntry>>,
     /// When true, `network` returns an error (for testing transient retrieval failure).
@@ -191,6 +193,11 @@ impl FakeBrowserBackend {
     /// Replaces the default fake console entries (pass `vec![]` for a clean console).
     pub fn set_console(&self, entries: Vec<ConsoleEntry>) {
         lock(&self.state).console_override = Some(entries);
+    }
+
+    /// Replaces the default fake DOM snapshot nodes returned by `snapshot()`.
+    pub fn set_snapshot(&self, nodes: Vec<DomNode>) {
+        lock(&self.state).snapshot_override = Some(nodes);
     }
 
     /// Replaces the default fake network entries (pass `vec![]` for a clean network log).
@@ -418,6 +425,22 @@ impl BrowserBackend for FakeBrowserBackend {
         let st = lock(&self.state);
         if !st.tabs.contains_key(tab) {
             return Err(CuError::not_found("tab is closed"));
+        }
+        if let Some(custom) = st.snapshot_override.as_ref() {
+            return Ok(custom
+                .iter()
+                .map(|node| {
+                    let mut n = node.clone();
+                    if let Some(v) = st
+                        .typed
+                        .get(&(tab.to_owned(), n.node_id.clone()))
+                        .or_else(|| st.selected.get(&(tab.to_owned(), n.node_id.clone())))
+                    {
+                        n.value = Some(v.clone());
+                    }
+                    n
+                })
+                .collect());
         }
         Ok(NODES
             .iter()

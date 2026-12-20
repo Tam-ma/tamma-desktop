@@ -15,8 +15,14 @@
 //!    Done / Waiting (and on whom) / What's next with full source links, run the deterministic
 //!    computed claim-source check (NOT model-judged), and loop back to `gather` if any state
 //!    claim lacks a source read in this run.
-//! 5. `fix-stale` (`orchestrator` bookkeeping): flag every stale PR body/doc/label via
-//!    `STATUS.STALE.FLAGGED` and persist structured follow-up items in run outputs.
+//! 5. `fix-stale` (`orchestrator` bookkeeping): update each stale PR description line or PR
+//!    label at its action's own level (`forge.pr.edit`, `forge.pr.label`), through the normal
+//!    action gate: under the dial it runs at once, above it the person is asked in the inbox,
+//!    and a denied or declined edit is flagged instead. A stale doc, or an item with no safe
+//!    edit, is flagged. Each edit records `STATUS.STALE.UPDATED`, each flag
+//!    `STATUS.STALE.FLAGGED` (see [`crate::status_fix_stale`]). Today's `gather` sets no edit
+//!    target (it never reads PR descriptions or labels live), so every stale item is still
+//!    flagged until a live PR reader feeds this path.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -68,6 +74,7 @@ fn desktop_link(workflow_id: Option<&str>, cursor: Option<i64>) -> String {
 pub const DEFINITION_ID: &str = "status-answer";
 pub const DEFINITION_ALIAS: &str = "adl.status-answer";
 pub const STALE_FLAGGED_EVENT: &str = "STATUS.STALE.FLAGGED";
+pub const STALE_UPDATED_EVENT: &str = "STATUS.STALE.UPDATED";
 /// Event types follow `AGGREGATE.ACTION.STATUS`, which the event store enforces.
 pub const ANSWERED_EVENT: &str = "STATUS.ANSWER.COMPLETED";
 /// Maximum gather retries when the deterministic claim-source check finds unsourced claims.
@@ -146,6 +153,34 @@ pub struct GatheredSource {
     pub waiting_on: Option<String>,
     /// Full link or canonical reference (`https://...`, `event:#42`, `run:wf-1`, `task:t-1`).
     pub link: String,
+    /// For a doc, PR description or label: where the stale text is, so `fix-stale` can
+    /// update it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<StaleTarget>,
+}
+
+/// Where a doc, PR description or label read in `gather` lives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StaleTarget {
+    /// One line of a pull request's description.
+    PrBody {
+        repo: String,
+        number: u64,
+        /// The line as read, exactly.
+        line: String,
+    },
+    /// A label on a pull request.
+    PrLabel {
+        repo: String,
+        number: u64,
+        label: String,
+        /// The label the live state calls for, when the project has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live_label: Option<String>,
+    },
+    /// A document in the repository.
+    Doc { path: String },
 }
 
 /// Classification output from step 1 (`classify`).
@@ -199,6 +234,11 @@ pub struct StaleSourceFinding {
     pub live_link: String,
     pub live_state: String,
     pub suggested_action: String,
+    /// What the stale source says (its state, as read).
+    #[serde(default)]
+    pub stale_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<StaleTarget>,
 }
 
 /// Reconciled truth produced by step 3 (`reconcile`).
@@ -1451,6 +1491,8 @@ pub fn reconcile_sources(
                             "Update or flag {} (currently says '{}'; live source {} reports '{}')",
                             candidate.link, candidate.state, winner.link, winner.state
                         ),
+                        stale_state: candidate.state.clone(),
+                        target: candidate.target.clone(),
                     });
                 }
             }
@@ -1826,6 +1868,7 @@ fn gather_tasks(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceR
             // own truth, not a guess.
             waiting_on: (norm_state == "pending").then(|| "You".into()),
             link: desktop_link(Some(&task_wf_id), None),
+            target: None,
         });
     }
     Ok(SourceRead {
@@ -1979,6 +2022,7 @@ fn gather_runs(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRe
             summary,
             waiting_on,
             link: desktop_link(Some(&wf_id), None),
+            target: None,
         });
     }
     Ok(SourceRead {
@@ -2071,6 +2115,7 @@ fn gather_events(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<Source
             title,
             summary,
             link: desktop_link(workflow_id, Some(id)),
+            target: None,
         });
     }
     Ok(SourceRead {
@@ -2142,6 +2187,7 @@ fn gather_thread_notes(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<
             summary: text,
             waiting_on: None,
             link: desktop_link(workflow_id, None),
+            target: None,
         });
     }
     Ok(SourceRead {
@@ -2220,6 +2266,7 @@ fn gather_issue_links(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<S
             // the link's own state names them, so "You" is recorded, not guessed.
             waiting_on: matches!(norm_state, "waiting" | "failed").then(|| "You".into()),
             link,
+            target: None,
         });
     }
     Ok(SourceRead {
@@ -2552,53 +2599,6 @@ impl Workflows {
         })
     }
 
-    fn status_fix_stale(&self, wf: &WorkflowRow) -> Result<Step> {
-        let stale_items: Vec<StaleSourceFinding> = wf
-            .outputs
-            .get("answer")
-            .and_then(|v| v.get("stale_items"))
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-
-        if !stale_items.is_empty() {
-            self.tx(|tx| {
-                for item in &stale_items {
-                    ev(
-                        STALE_FLAGGED_EVENT,
-                        json!({
-                            "projectId": wf.project_id,
-                            "workflowId": wf.workflow_id,
-                            "entityKey": item.entity_key,
-                            "staleSourceId": item.stale_source_id,
-                            "staleLink": item.stale_link,
-                            "liveSourceId": item.live_source_id,
-                            "liveLink": item.live_link,
-                            "liveState": item.live_state,
-                            "suggestedAction": item.suggested_action,
-                        }),
-                    )
-                    .tag("projectId", &wf.project_id)
-                    .tag("workflowId", &wf.workflow_id)
-                    .emit(tx)?;
-                }
-                Ok(())
-            })?;
-        }
-
-        Ok(Step::Done {
-            capture: Some(json!({
-                "owner_role": "orchestrator",
-                "bookkeeping": true,
-                "flagged": stale_items.len(),
-            })),
-            document_id: None,
-            output: Some(json!({
-                "flagged_count": stale_items.len(),
-                "follow_ups": stale_items,
-            })),
-        })
-    }
-
     /// `workflow.status_answer {project_id}`: Tamma Desktop's Overview status. Runs the same
     /// `status-answer` flow a chat status question runs, for a broad question ("what's the
     /// status?"), and returns its reconciled, sourced claims and stale items. Nothing is posted
@@ -2848,6 +2848,7 @@ mod tests {
                 summary: "Awaiting owner approval on Lawh".into(),
                 waiting_on: Some("owner".into()),
                 link: "https://github.com/Tam-ma/tamma-desktop/pull/855".into(),
+                target: None,
             },
             GatheredSource {
                 source_id: "lawh:pag_01MA1B76F6VXEEPRXDKGZ3ZY4R".into(),
@@ -2862,6 +2863,7 @@ mod tests {
                 summary: "Owner selected confirm-first & paid-after-subs".into(),
                 waiting_on: None,
                 link: "https://lawh.tamma.dev/tamma/model-routing".into(),
+                target: None,
             },
             GatheredSource {
                 source_id: "event:100".into(),
@@ -2876,6 +2878,7 @@ mod tests {
                 summary: "started".into(),
                 waiting_on: None,
                 link: "event:#100".into(),
+                target: None,
             },
             GatheredSource {
                 source_id: "event:105".into(),
@@ -2890,6 +2893,7 @@ mod tests {
                 summary: "all checks green".into(),
                 waiting_on: None,
                 link: "event:#105".into(),
+                target: None,
             },
         ];
 
@@ -2934,6 +2938,7 @@ mod tests {
                 summary: "ok".into(),
                 waiting_on: None,
                 link: "event:#1".into(),
+                target: None,
             },
             GatheredSource {
                 source_id: "s-old-run".into(),
@@ -2948,6 +2953,7 @@ mod tests {
                 summary: "old".into(),
                 waiting_on: None,
                 link: "event:#0".into(),
+                target: None,
             },
         ];
 
@@ -3505,6 +3511,7 @@ mod tests {
             summary: String::new(),
             waiting_on: None,
             link: format!("tamma://workflow/{id}"),
+            target: None,
         };
         let sources = vec![
             src("a", "completed"),
@@ -3612,6 +3619,7 @@ mod tests {
             summary: String::new(),
             waiting_on: None,
             link: format!("tamma://workflow/{id}"),
+            target: None,
         }
     }
 
