@@ -76,7 +76,7 @@ import { parseSecretHookStatus, type SecretHookStatus } from "./secret-hook";
 import { startErrorCode, type StartErrorCode } from "../welcome/start-error";
 import { clarificationQuestions } from "../lawh/clarification";
 import { commandCandidates } from "../lawh/test-command";
-import { applyBatch, initialDaemonState, recordRepoHygiene, type DaemonState, type Effect } from "./reducer";
+import { applyBatch, initialDaemonState, recordRepoDiscovery, recordRepoHygiene, type DaemonState, type Effect } from "./reducer";
 import { lawhAccess } from "../lawh/access.svelte";
 
 export type ConnectionPhase = "idle" | "connecting" | "connected" | "error";
@@ -537,11 +537,19 @@ export class DaemonStore {
     }
   }
 
-  /** Runs the shared flow that finds the project's repositories; the flow skips it after a recent run. */
+  /**
+   * Runs the shared flow that finds the project's repositories; the flow skips it after a recent
+   * run. The run it names is kept, so the project's repository list shows a search still going.
+   */
   async discoverRepositories(projectId: string): Promise<void> {
     const project = this.state.projects.find((p) => p.id === projectId);
     if (!project?.registered || project.scratch) return;
-    await this.call({ op: "project_repos_discover", project_id: projectId, trigger: "project-opened" });
+    this.noteRepoDiscovery(projectId, await this.call({ op: "project_repos_discover", project_id: projectId, trigger: "project-opened" }));
+  }
+
+  /** Keeps the run a `project_repos_discover` answer names. */
+  noteRepoDiscovery(projectId: string, reply: unknown): void {
+    recordRepoDiscovery(this.state, projectId, obj(reply));
   }
 
   /** Runs the repository check (`project-opened` is skipped after a recent run). */

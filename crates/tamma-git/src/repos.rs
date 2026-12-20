@@ -174,17 +174,25 @@ pub fn find_with(
     let mut limited = None;
     let mut repos = Vec::new();
     let mut queue: VecDeque<(PathBuf, u32)> = starts.into_iter().map(|s| (s, 0)).collect();
+    let out_of_time = || clock().duration_since(started) >= deadline;
     'walk: while let Some((dir, depth)) = queue.pop_front() {
-        if clock().duration_since(started) >= deadline {
+        if out_of_time() {
             limited = Some(Limit::Deadline);
             break;
         }
         if dir.join(".git").symlink_metadata().is_ok() {
-            if let Some(repo) = repository_at(git, &project, &dir) {
-                keep(&mut repos, repo);
-                if !applied.descend_into_repos {
-                    continue;
+            match repository_at(git, &project, &dir, &out_of_time) {
+                Err(Late) => {
+                    limited = Some(Limit::Deadline);
+                    break;
                 }
+                Ok(Some(repo)) => {
+                    keep(&mut repos, repo);
+                    if !applied.descend_into_repos {
+                        continue;
+                    }
+                }
+                Ok(None) => {}
             }
         }
         if depth >= applied.max_depth {
@@ -279,14 +287,44 @@ fn start_folder(project: &Path, root: &str) -> Result<PathBuf> {
 /// one. The same reads and credential cut as [`find`], for a folder the person names.
 pub fn describe(git: &Git, project: &Path, dir: &Path) -> Option<FoundRepo> {
     let project = canonicalize(project).ok()?;
-    repository_at(git, &project, dir)
+    repository_at(git, &project, dir, &|| false).ok().flatten()
 }
 
-/// The repository whose top folder is `dir`, or `None` when `dir` is not one.
-fn repository_at(git: &Git, project: &Path, dir: &Path) -> Option<FoundRepo> {
+/// The time to describe a repository ran out between its Git reads.
+struct Late;
+
+/// The repository whose top folder is `dir` (inside `project`), or `None` when `dir` is not
+/// one. `out_of_time` is asked before each Git read; once it says so, the search stops.
+fn repository_at(
+    git: &Git,
+    project: &Path,
+    dir: &Path,
+    out_of_time: &dyn Fn() -> bool,
+) -> std::result::Result<Option<FoundRepo>, Late> {
+    let late = std::cell::Cell::new(false);
+    let in_time = || {
+        late.set(late.get() || out_of_time());
+        !late.get()
+    };
+    let described = describe_in_time(git, project, dir, &in_time);
+    if late.get() {
+        return Err(Late);
+    }
+    Ok(described)
+}
+
+fn describe_in_time(
+    git: &Git,
+    project: &Path,
+    dir: &Path,
+    in_time: &dyn Fn() -> bool,
+) -> Option<FoundRepo> {
+    if !in_time() {
+        return None;
+    }
     let id = RepoIdentity::discover(git, dir).ok()?;
     let dir = canonicalize(dir).ok()?;
-    if id.toplevel != dir || !dir.starts_with(project) {
+    if id.toplevel != dir {
         return None;
     }
     let rel = dir.strip_prefix(project).ok()?;
@@ -299,6 +337,9 @@ fn repository_at(git: &Git, project: &Path, dir: &Path) -> Option<FoundRepo> {
             .join("/")
     };
     let short = |args: &[&str]| {
+        if !in_time() {
+            return None;
+        }
         git.cmd(&dir)
             .args(args)
             .run_allow_fail()
@@ -338,16 +379,25 @@ fn repository_at(git: &Git, project: &Path, dir: &Path) -> Option<FoundRepo> {
     })
 }
 
-/// `url` with any `user:password@` removed from a `scheme://` address. Everything up to the
-/// last `@` goes, even across a `/` (a password may hold one): an `@` in the path cuts the
-/// address short, but a password is never kept.
+/// `url` with any `user:password@` removed from a `scheme://` address. The user part sits in
+/// the authority, which ends at the first `/`, `?` or `#`, so an `@` in the path stays. An
+/// authority with no `@` whose port is not a number cannot be an address Git uses as written:
+/// it is a password holding a raw `/`, so everything up to the last `@` goes.
 pub fn without_credentials(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_owned();
     };
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    if let Some((_, host)) = authority.rsplit_once('@') {
+        return format!("{scheme}://{host}{tail}");
+    }
+    let port_is_not_a_number = !authority.ends_with(']')
+        && authority
+            .rsplit_once(':')
+            .is_some_and(|(_, port)| !port.chars().all(|c| c.is_ascii_digit()));
     match rest.rsplit_once('@') {
-        Some((_, host)) => format!("{scheme}://{host}"),
-        None => url.to_owned(),
+        Some((_, host)) if port_is_not_a_number => format!("{scheme}://{host}"),
+        _ => url.to_owned(),
     }
 }
 
@@ -403,7 +453,7 @@ mod tests {
             skip_case: SkipCase::Sensitive,
             descend_into_repos: false,
             max_entries: 1000,
-            deadline_ms: 60_000,
+            deadline_ms: 9_000,
         }
     }
 
@@ -514,9 +564,13 @@ mod tests {
         assert_eq!(found.applied.max_depth, FLOORS.depth);
         assert_eq!(found.applied.max_entries, FLOORS.entries);
         assert_eq!(found.applied.deadline_ms, FLOORS.deadline_ms);
-        // Asking for less keeps what was asked.
-        let found = find(&git(), &p, &params(2)).unwrap();
-        assert_eq!(found.applied, params(2));
+        // Asking for less keeps what was asked: each bound of the ask is under its floor.
+        let modest = params(2);
+        assert!(modest.max_depth < FLOORS.depth);
+        assert!(modest.max_entries < FLOORS.entries);
+        assert!(modest.deadline_ms < FLOORS.deadline_ms);
+        let found = find(&git(), &p, &modest).unwrap();
+        assert_eq!(found.applied, modest);
     }
 
     #[test]
@@ -562,6 +616,49 @@ mod tests {
         let found = find_with(&git(), &p, &ask, FLOORS, &clock).unwrap();
         assert_eq!(found.limited, Some(Limit::Deadline));
         assert_eq!(rels(&found), ["a"]);
+    }
+
+    #[test]
+    fn the_deadline_is_looked_at_between_a_repositorys_git_reads() {
+        let (_tmp, p) = real_tmp();
+        repo(&p.join("a"));
+        // The clock stands still for `still` looks, then jumps an hour. Looks 1-3 are the
+        // start and the walk reaching `p` and `a`; describing `a` looks before each of its
+        // three Git reads (identity, remotes, branch).
+        for (still, found) in [(3, false), (4, false), (5, false), (6, true)] {
+            let t0 = Instant::now();
+            let calls = Cell::new(0u32);
+            let clock = || {
+                calls.set(calls.get() + 1);
+                if calls.get() <= still {
+                    t0
+                } else {
+                    t0 + Duration::from_secs(3600)
+                }
+            };
+            let mut ask = params(3);
+            ask.deadline_ms = 1_000;
+            let result = find_with(&git(), &p, &ask, FLOORS, &clock).unwrap();
+            if found {
+                assert_eq!(result.limited, None, "{still}");
+                assert_eq!(rels(&result), ["a"], "{still}");
+            } else {
+                assert_eq!(result.limited, Some(Limit::Deadline), "{still}");
+                assert!(result.repos.is_empty(), "{still}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_repository_outside_the_project_is_not_described() {
+        let (_tmp, p) = real_tmp();
+        let project = p.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        repo(&p.join("outside"));
+        assert!(describe(&git(), &project, &p.join("outside")).is_none());
+        repo(&project.join("inside"));
+        let inside = describe(&git(), &project, &project.join("inside")).unwrap();
+        assert_eq!(inside.rel, "inside");
     }
 
     #[test]
@@ -623,20 +720,33 @@ mod tests {
 
     #[test]
     fn a_password_holding_a_slash_or_an_at_sign_is_cut_whole() {
-        let pass = ["pa", "/ss"].concat();
-        let url = format!("https://user:{pass}@example.invalid/org/x.git");
-        assert_eq!(
-            without_credentials(&url),
-            "https://example.invalid/org/x.git"
-        );
-        let pass = ["p@", "ss/x"].concat();
-        let url = format!("https://user:{pass}@example.invalid/org/x.git");
-        assert_eq!(
-            without_credentials(&url),
-            "https://example.invalid/org/x.git"
-        );
-        // An `@` in a path shortens the address rather than risk keeping a password.
-        assert_eq!(without_credentials("https://h/x@y"), "https://y");
+        let cut = |pass: &str| {
+            let url = format!("https://user:{pass}@example.invalid/org/x.git");
+            without_credentials(&url)
+        };
+        for pass in [
+            ["pa", "/ss"].concat(),
+            ["pa", "%2Fss"].concat(),
+            ["p@", "ss"].concat(),
+            ["p%40", "ss%2Fx"].concat(),
+        ] {
+            assert_eq!(cut(&pass), "https://example.invalid/org/x.git", "{pass}");
+        }
+    }
+
+    #[test]
+    fn an_at_sign_after_the_host_is_part_of_the_path() {
+        for url in [
+            "https://h/x@y",
+            "https://h:8443/x@y",
+            "https://[::1]:8443/x@y",
+            "https://h?q=a@b",
+            "https://h#a@b",
+        ] {
+            assert_eq!(without_credentials(url), url);
+        }
+        assert_eq!(without_credentials("https://a:b@h/x@y"), "https://h/x@y");
+        assert_eq!(without_credentials("ssh://git@h:22/x@y"), "ssh://h:22/x@y");
     }
 
     #[test]
@@ -747,9 +857,11 @@ mod tests {
     fn one_canonical_form_only() {
         // `std::fs::canonicalize` gives `\\?\C:\..` on Windows, which never equals the
         // repository identity's form; this module uses `tamma_core::paths::canonicalize` only.
-        let banned = ["std::fs::", "canonicalize("].concat();
-        let source = include_str!("repos.rs");
-        assert!(!source.contains(&banned));
+        let lines = tamma_core::paths::other_canonicalizers(include_str!("repos.rs"));
+        assert!(
+            lines.is_empty(),
+            "repos.rs canonicalizes another way on lines {lines:?}"
+        );
     }
 
     #[test]

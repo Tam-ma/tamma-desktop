@@ -56,6 +56,11 @@ pub struct TriggerRule {
     /// Skip the start when a run of this flow for the project completed this recently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_if_completed_within_secs: Option<i64>,
+    /// The outcomes of a completed run's last step that make it count for
+    /// `skip_if_completed_within_secs`. Without the list, a completed run counts when no step
+    /// failed or was limited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcomes: Option<Vec<String>>,
 }
 
 /// One shipped shared flow.
@@ -125,6 +130,8 @@ pub fn primitive(id: &str) -> Option<&'static Primitive> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Broken {
     pub id: String,
+    /// The version the definition names, when it can be read.
+    pub version: Option<u64>,
     pub reason: String,
 }
 
@@ -154,6 +161,9 @@ pub fn load(files: &[(&str, &str)]) -> Loaded {
             Ok(flow) => loaded.flows.push(flow),
             Err(reason) => loaded.broken.push(Broken {
                 id: (*id).to_owned(),
+                version: serde_json::from_str::<Value>(text)
+                    .ok()
+                    .and_then(|v| v["version"].as_u64()),
                 reason,
             }),
         }
@@ -326,13 +336,24 @@ fn output_of(wf: &WorkflowRow, action: &str) -> Value {
         .unwrap_or_default()
 }
 
-/// Whether a finished run's outputs say a step failed (it does not count as a recent run).
-fn any_step_failed(outputs: &str) -> bool {
-    serde_json::from_str::<serde_json::Map<String, Value>>(outputs).is_ok_and(|steps| {
-        steps
+/// Whether a completed run of `flow`, with these step outputs, counts as a recent run under
+/// `rule`: its last step's outcome is one the rule lists or, without a list, no step failed or
+/// was limited. Outputs that do not read as steps count only without a list.
+fn counts_as_recent(flow: &SharedFlow, rule: &TriggerRule, outputs: &str) -> bool {
+    let steps: serde_json::Map<String, Value> = serde_json::from_str(outputs).unwrap_or_default();
+    let outcome = |step: &Value| step["outcome"].as_str().map(str::to_owned);
+    match &rule.outcomes {
+        Some(listed) => flow
+            .stages
+            .last()
+            .and_then(|last| steps.get(last.id()))
+            .and_then(outcome)
+            .is_some_and(|o| listed.contains(&o)),
+        None => !steps
             .values()
-            .any(|o| o["outcome"] == "failed" || o["result"] == "failed")
-    })
+            .filter_map(outcome)
+            .any(|o| o == "failed" || o == "limited"),
+    }
 }
 
 /// The kind of a search error, without its text (which can name a folder).
@@ -395,12 +416,9 @@ impl Workflows {
         let Some(project) = self.hygiene_folder(&wf.project_id)? else {
             return failed("no_folder");
         };
-        let git = match self.cfg.ports.workspace.as_ref() {
-            Some(ws) => ws.git().clone(),
-            None => match tamma_git::Git::system() {
-                Ok(git) => git,
-                Err(_) => return failed("git_missing"),
-            },
+        // The host's Git; without its workspace (Git did not open at start) there is none.
+        let Some(git) = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone()) else {
+            return failed("git_missing");
         };
         let found = match tamma_git::repos::find(&git, &project, &ask) {
             Ok(found) => found,
@@ -497,6 +515,12 @@ impl Workflows {
         let find = output_of(wf, "repos.find");
         let record = output_of(wf, "repos.record");
         let n = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
+        // Why nothing was recorded: the search's reason when it failed, else the record's.
+        let reason = if find["outcome"] == "failed" {
+            &find["reason"]
+        } else {
+            &record["reason"]
+        };
         let outcome = if record["outcome"] != "recorded" {
             "failed"
         } else if !find["limited"].is_null() {
@@ -523,6 +547,7 @@ impl Workflows {
                     "flowVersion": s.flow_version,
                     "trigger": s.trigger,
                     "outcome": outcome,
+                    "reason": reason,
                     "limited": find["limited"],
                     "found": n(&find, "found"),
                     "active": n(&record, "active"),
@@ -538,7 +563,7 @@ impl Workflows {
             .tag("workflowId", &wf.workflow_id)
             .emit(tx)
         })?;
-        Ok(done(json!({"outcome": "reported", "result": outcome})))
+        Ok(done(json!({"outcome": outcome, "reason": reason})))
     }
 
     /// `workflow.shared.run {flow_id, project_id, trigger, wait?}`: starts a shared flow for a
@@ -554,13 +579,18 @@ impl Workflows {
     pub fn shared_flow_run_in(&self, flows: &Loaded, raw: Value, principal: &str) -> Result<Value> {
         let flow_id = raw["flow_id"].as_str().unwrap_or_default();
         if let Some(off) = flows.broken(flow_id) {
-            self.tx(|tx| {
-                ev(
-                    DISABLED_EVENT,
-                    json!({"flow": off.id, "reason": off.reason}),
-                )
-                .emit(tx)
-            })?;
+            // Said once per flow and version while this process runs; every start is refused.
+            let first = crate::service::lock(&self.shared_flows_reported_off)
+                .insert((off.id.clone(), off.version));
+            if first {
+                self.tx(|tx| {
+                    ev(
+                        DISABLED_EVENT,
+                        json!({"flow": off.id, "flowVersion": off.version, "reason": off.reason}),
+                    )
+                    .emit(tx)
+                })?;
+            }
             return Err(WorkflowError::coded(
                 tamma_core::ErrorCode::InvalidParams,
                 "WORKFLOW.SHARED_FLOW.DISABLED",
@@ -626,7 +656,7 @@ impl Workflows {
                     (rule.skip_if_completed_within_secs, latest(false)?)
                 {
                     if status == "completed"
-                        && !any_step_failed(&outputs)
+                        && counts_as_recent(flow, rule, &outputs)
                         && self.secs_since(&at) < within
                     {
                         return reply(&id, Some("recent"));
@@ -743,6 +773,65 @@ mod tests {
         assert!(!def.stages[0].mutating());
         assert!(def.stages[1].mutating());
         assert_eq!(def.stages[1].action_key(), "effect:project.repos.record");
+    }
+
+    #[test]
+    fn a_run_counts_as_recent_by_the_outcomes_its_trigger_lists() {
+        let flow = shared_flow(REPOS_DISCOVER).unwrap();
+        let opened = &flow.triggers["project-opened"];
+        let listed: Vec<&str> = opened
+            .outcomes
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(listed, ["changed", "unchanged"]);
+        let run = |report: &str| {
+            json!({
+                "find": {"outcome": "found"},
+                "record": {"outcome": "recorded"},
+                "report": {"outcome": report},
+            })
+            .to_string()
+        };
+        assert!(counts_as_recent(flow, opened, &run("changed")));
+        assert!(counts_as_recent(flow, opened, &run("unchanged")));
+        assert!(!counts_as_recent(flow, opened, &run("limited")));
+        assert!(!counts_as_recent(flow, opened, &run("failed")));
+        assert!(!counts_as_recent(flow, opened, "{}"));
+        assert!(!counts_as_recent(flow, opened, "not steps"));
+        // A flow may count a limited search as done.
+        let lenient = TriggerRule {
+            outcomes: Some(vec!["limited".into()]),
+            ..opened.clone()
+        };
+        assert!(counts_as_recent(flow, &lenient, &run("limited")));
+        // Without a list: any failed or limited step holds it back.
+        let plain = TriggerRule {
+            outcomes: None,
+            ..opened.clone()
+        };
+        assert!(counts_as_recent(flow, &plain, &run("unchanged")));
+        assert!(!counts_as_recent(flow, &plain, &run("limited")));
+        let find_failed = json!({"find": {"outcome": "failed"}, "report": {"outcome": "x"}});
+        assert!(!counts_as_recent(flow, &plain, &find_failed.to_string()));
+        assert!(counts_as_recent(flow, &plain, "not steps"));
+    }
+
+    #[test]
+    fn a_step_naming_no_primitive_counts_as_a_change_under_its_own_key() {
+        // A loaded flow names only primitives; a step built any other way fails closed.
+        let step = StageDef::Action {
+            stage_id: "x".into(),
+            action: "repos.unknown".into(),
+            params: json!({}),
+        };
+        assert!(step.mutating());
+        assert_eq!(step.action_key(), "shared-flow:repos.unknown");
+        assert!(crate::governance::shipped_catalog()
+            .descriptors
+            .iter()
+            .all(|d| d.key != step.action_key()));
     }
 
     #[test]

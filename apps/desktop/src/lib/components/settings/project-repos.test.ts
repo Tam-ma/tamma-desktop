@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { en } from "../../i18n/catalog.en";
 import type { DaemonOp } from "../../ipc/daemon-ops";
 import { daemon } from "../../stores/daemon.svelte";
+import { applyStoredEvents } from "../../stores/projection";
 import { initialDaemonState } from "../../stores/reducer";
 import ProjectRepos from "./ProjectRepos.svelte";
 
@@ -96,6 +97,45 @@ it.each([
   await screen.findAllByTestId("project-repo");
   await fireEvent.click(screen.getByTestId("project-repos-scan"));
   expect(await screen.findByTestId("project-repos-pending")).toHaveTextContent(words);
+});
+
+/** The run `wf` of project `p` ended, as the daemon's event says. */
+function runEnded(type: "WORKFLOW.RUN.COMPLETED" | "WORKFLOW.RUN.FAILED" | "WORKFLOW.RUN.CANCELLED") {
+  applyStoredEvents(daemon.state, [{ seq: "1", type, payload: {}, tags: [{ key: "workflowId", value: "wf" }, { key: "projectId", value: "p" }],
+    event_id: "e1", correlation_id: "c", schema_version: 1, recorded_at: "2026-12-20T12:00:00Z" }], false, []);
+}
+
+it.each(["WORKFLOW.RUN.COMPLETED", "WORKFLOW.RUN.FAILED", "WORKFLOW.RUN.CANCELLED"] as const)(
+  "a waiting search's line clears when %s arrives, and the list is read again",
+  async (type) => {
+    let listed = [WEB];
+    const calls = host({
+      project_repos_list: () => ({ repos: listed }),
+      project_repos_discover: () => ({ flow_id: "project.repos.discover", skipped: false, workflow_id: "wf", status: "waiting", outputs: {} }),
+    });
+    render(ProjectRepos, { projectId: "p" });
+    await screen.findAllByTestId("project-repo");
+    await fireEvent.click(screen.getByTestId("project-repos-scan"));
+    expect(await screen.findByTestId("project-repos-pending")).toHaveTextContent(en["repos.waiting"]);
+    const reads = calls.filter((op) => op.op === "project_repos_list").length;
+    listed = [WEB, { ...API, state: "active" }];
+    runEnded(type);
+    await waitFor(() => expect(screen.queryByTestId("project-repos-pending")).toBeNull());
+    await waitFor(() => expect(screen.getAllByTestId("project-repo")).toHaveLength(2));
+    expect(calls.filter((op) => op.op === "project_repos_list")).toHaveLength(reads + 1);
+  },
+);
+
+it("a search that opening the project started shows as waiting in the list", async () => {
+  host({ project_repos_list: () => ({ repos: [WEB] }), project_repos_discover: () => ({ skipped: false, workflow_id: "wf", status: "waiting" }) });
+  daemon.state.projects = [
+    { id: "p", name: "Shop", scratch: false, registered: true, completed: false, branch: null, pr: null,
+      status: "idle", activeSubThreads: 0, pendingDecisions: 0, currentTask: "" },
+  ];
+  daemon.selectProject("p");
+  await waitFor(() => expect(daemon.state.repoDiscovery["p"]).toEqual({ workflowId: "wf", status: "waiting" }));
+  render(ProjectRepos, { projectId: "p" });
+  expect(await screen.findByTestId("project-repos-pending")).toHaveTextContent(en["repos.waiting"]);
 });
 
 it("a finished search shows no pending line", async () => {

@@ -401,6 +401,91 @@ fn adding_the_main_checkout_replaces_a_listed_linked_worktree() {
     assert!(listed[0].path.ends_with("tools"));
 }
 
+/// A repository whose main checkout is outside the project, with two linked worktrees inside
+/// it, `copy-a` and `copy-b`.
+fn two_linked_copies(fx: &Fx, root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let main = fx.base.join("elsewhere/tools");
+    let (a, b) = (root.join("copy-a"), root.join("copy-b"));
+    main_and_linked(&main, &a);
+    git(
+        &main,
+        &["worktree", "add", "-q", b.to_string_lossy().as_ref()],
+    );
+    (main, a, b)
+}
+
+fn drop_worktree(main: &Path, linked: &Path) {
+    git(
+        main,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            linked.to_string_lossy().as_ref(),
+        ],
+    );
+}
+
+#[test]
+fn a_listed_checkout_that_is_gone_moves_to_a_live_linked_worktree_when_recorded() {
+    let fx = Fx::new();
+    let (t, id, root) = shop(&fx);
+    let (main, a, _) = two_linked_copies(&fx, &root);
+    // The search lists the repository once, at one of its copies; record it at `copy-a`.
+    let only_a: Vec<_> = search(&root)
+        .into_iter()
+        .map(|mut f| {
+            if f.rel.starts_with("copy") {
+                f.path = tamma_core::paths::canonicalize(&a).unwrap();
+                f.rel = "copy-a".into();
+            }
+            f
+        })
+        .collect();
+    t.record_found(&id, &only_a, OnGone::MarkMissing, &stamp())
+        .unwrap();
+    let name = t
+        .project_repo_list(&id)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.path.ends_with("copy-a"))
+        .unwrap()
+        .name;
+    drop_worktree(&main, &a);
+    let summary = t
+        .record_found(&id, &search(&root), OnGone::MarkMissing, &stamp())
+        .unwrap();
+    assert_eq!(summary.changed, 1);
+    let listed = t.project_repo_list(&id).unwrap();
+    assert_eq!(listed.len(), 3);
+    let tools = listed.iter().find(|r| r.name == name).unwrap();
+    assert!(tools.path.ends_with("copy-b"), "{}", tools.path);
+    assert_eq!(tools.state, "active");
+}
+
+#[test]
+fn adding_a_live_linked_worktree_moves_a_listed_checkout_that_is_gone() {
+    let fx = Fx::new();
+    let (t, id, root) = shop(&fx);
+    let (main, a, b) = two_linked_copies(&fx, &root);
+    let first = ok(
+        &t,
+        "project.repos.add",
+        json!({"project_id": id, "path": a}),
+    );
+    drop_worktree(&main, &a);
+    let again = ok(
+        &t,
+        "project.repos.add",
+        json!({"project_id": id, "path": b}),
+    );
+    assert_eq!(again["name"], first["name"]);
+    let listed = t.project_repo_list(&id).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].path.ends_with("copy-b"), "{}", listed[0].path);
+    assert_eq!(listed[0].state, "active");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_link_to_a_folder_outside_cannot_be_added() {

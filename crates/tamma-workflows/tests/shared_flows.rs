@@ -56,6 +56,11 @@ impl RepoRegistry for Recorded {
     }
 }
 
+/// A harness with the host's Git workspace, which the search uses.
+fn harness() -> Harness {
+    Harness::new().with_git().0
+}
+
 fn repo(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     git(dir, &["init", "-q", "-b", "main"]);
@@ -112,7 +117,7 @@ fn found_rows(h: &Harness, workflow_id: &str) -> i64 {
 
 #[test]
 fn discovery_finds_what_the_flow_asks_for_and_records_it() {
-    let h = Harness::new();
+    let h = harness();
     let root = project(&h);
     let (wf, registry) = open(&h, &root, false);
     let out = run(&wf, "project-added");
@@ -145,7 +150,7 @@ fn discovery_finds_what_the_flow_asks_for_and_records_it() {
 
 #[test]
 fn nothing_a_run_records_or_reports_holds_a_folder_path() {
-    let h = Harness::new();
+    let h = harness();
     let root = project(&h);
     let (wf, _) = open(&h, &root, false);
     let id = run(&wf, "project-added")["workflow_id"]
@@ -170,7 +175,7 @@ fn nothing_a_run_records_or_reports_holds_a_folder_path() {
 
 #[test]
 fn before_the_tutorial_a_first_project_is_recorded_without_a_question() {
-    let h = Harness::new();
+    let h = harness();
     let root = project(&h);
     let (wf, registry) = open(&h, &root, true);
     let out = run(&wf, "project-added");
@@ -186,7 +191,7 @@ fn before_the_tutorial_a_first_project_is_recorded_without_a_question() {
 
 #[test]
 fn a_run_already_going_is_answered_with_its_status_never_skipped_silently() {
-    let h = Harness::new();
+    let h = harness();
     let root = project(&h);
     let (wf, _) = open(&h, &root, false);
     // No driver in this harness: the run stays `running`.
@@ -206,7 +211,7 @@ fn a_run_already_going_is_answered_with_its_status_never_skipped_silently() {
 
 #[test]
 fn two_triggers_at_once_start_one_run() {
-    let h = Harness::new();
+    let h = harness();
     let root = project(&h);
     let (wf, _) = open(&h, &root, false);
     let ids: Vec<serde_json::Value> = std::thread::scope(|s| {
@@ -220,7 +225,7 @@ fn two_triggers_at_once_start_one_run() {
 
 #[test]
 fn a_failed_run_does_not_hold_back_the_next_open() {
-    let h = Harness::new();
+    let h = harness();
     let root = project(&h);
     let wf = h.open();
     wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
@@ -234,7 +239,7 @@ fn a_failed_run_does_not_hold_back_the_next_open() {
 
 #[test]
 fn a_run_that_fails_keeps_nothing_it_found() {
-    let h = Harness::new();
+    let h = harness();
     let root = project(&h);
     let wf = h.open();
     wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
@@ -256,7 +261,7 @@ fn a_run_that_fails_keeps_nothing_it_found() {
 
 #[test]
 fn a_shared_flow_never_starts_through_a_plain_workflow_start() {
-    let h = Harness::new();
+    let h = harness();
     let root = project(&h);
     let (wf, registry) = open(&h, &root, false);
     // Not even pointed at another folder: the step looks the project folder up by its id.
@@ -279,24 +284,37 @@ fn a_shared_flow_never_starts_through_a_plain_workflow_start() {
 
 #[test]
 fn a_flow_whose_definition_did_not_load_is_off_and_says_why() {
-    let h = Harness::new();
+    let h = harness();
     let wf = h.open();
-    let flows = load(&[("broken.flow", "{\"id\": ")]);
-    let refused = wf
-        .shared_flow_run_in(
+    let flows = load(&[
+        ("broken.flow", "{\"id\": "),
+        ("other.flow", "{\"id\": \"other.flow\", \"version\": 3}"),
+    ]);
+    let start = |flow_id: &str| {
+        wf.shared_flow_run_in(
             &flows,
-            json!({"flow_id": "broken.flow", "project_id": "proj", "trigger": "project-added"}),
+            json!({"flow_id": flow_id, "project_id": "proj", "trigger": "project-added"}),
             "local:test",
         )
-        .unwrap_err();
-    assert_eq!(refused.stable_code(), Some("WORKFLOW.SHARED_FLOW.DISABLED"));
+        .unwrap_err()
+    };
+    // Every start is refused; each flow and version is reported off once.
+    for flow_id in ["broken.flow", "broken.flow", "other.flow", "other.flow"] {
+        assert_eq!(
+            start(flow_id).stable_code(),
+            Some("WORKFLOW.SHARED_FLOW.DISABLED")
+        );
+    }
     let off = h.events_of(DISABLED_EVENT);
-    assert_eq!(off.len(), 1);
+    assert_eq!(off.len(), 2);
     assert_eq!(off[0]["flow"], "broken.flow");
+    assert!(off[0]["flowVersion"].is_null());
     assert!(off[0]["reason"]
         .as_str()
         .unwrap()
         .contains("does not parse"));
+    assert_eq!(off[1]["flow"], "other.flow");
+    assert_eq!(off[1]["flowVersion"], 3);
 }
 
 #[test]
@@ -332,7 +350,7 @@ fn every_shipped_definition_matches_the_format_schema() {
 
 #[test]
 fn only_triggers_the_flow_declares_start_it_with_their_rules() {
-    let h = Harness::new();
+    let h = harness();
     let root = project(&h);
     let (wf, _) = open(&h, &root, false);
     let refused = wf
@@ -365,7 +383,7 @@ fn only_triggers_the_flow_declares_start_it_with_their_rules() {
 
 #[test]
 fn a_removed_project_starts_nothing() {
-    let h = Harness::new();
+    let h = harness();
     let wf = h.open();
     wf.set_registered_project_folder(Arc::new(|_| Ok(None)));
     let out = run(&wf, "project-added");
@@ -376,10 +394,86 @@ fn a_removed_project_starts_nothing() {
 
 #[test]
 fn without_a_registry_the_run_says_it_recorded_nothing() {
-    let h = Harness::new();
+    let h = harness();
     let root = project(&h);
     let wf = h.open();
     wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
-    run(&wf, "project-added");
-    assert_eq!(h.events_of(REPOS_EVENT)[0]["outcome"], "failed");
+    let out = run(&wf, "project-added");
+    assert_eq!(out["outputs"]["report"]["reason"], "no_registry", "{out}");
+    let report = &h.events_of(REPOS_EVENT)[0];
+    assert_eq!(report["outcome"], "failed");
+    assert_eq!(report["reason"], "no_registry");
+}
+
+/// The reason the report gives when the start finds the project at its folder and every later
+/// look finds `later` instead. Checks the step's output and the event say the same.
+fn reason_when(h: &Harness, later: Option<PathBuf>) -> serde_json::Value {
+    let root = project(h);
+    let wf = h.open();
+    let looks = std::sync::atomic::AtomicUsize::new(0);
+    wf.set_registered_project_folder(Arc::new(move |_| {
+        let first = looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        Ok(if first {
+            Some(root.clone())
+        } else {
+            later.clone()
+        })
+    }));
+    wf.set_repo_registry(Arc::new(Recorded::default()));
+    let out = run(&wf, "person-request");
+    assert_eq!(out["status"], "completed", "{out}");
+    let event = h.events_of(REPOS_EVENT).pop().unwrap();
+    assert_eq!(event["outcome"], "failed", "{event}");
+    assert_eq!(event["found"], 0);
+    assert_eq!(out["outputs"]["report"]["outcome"], "failed", "{out}");
+    assert_eq!(out["outputs"]["report"]["reason"], event["reason"]);
+    event["reason"].clone()
+}
+
+#[test]
+fn a_search_that_cannot_run_reports_why() {
+    // The project went away between the start and the search.
+    assert_eq!(reason_when(&harness(), None), "no_folder");
+    // Its folder is no longer there.
+    let h = harness();
+    let gone = h.base.join("gone");
+    assert_eq!(reason_when(&h, Some(gone)), "io");
+    // A folder that is not a full path is refused.
+    assert_eq!(
+        reason_when(&harness(), Some(PathBuf::from("shop"))),
+        "refused"
+    );
+}
+
+#[test]
+fn without_git_the_search_reports_it() {
+    // No Git workspace on this host.
+    let h = Harness::new();
+    let root = h.base.join("shop");
+    assert_eq!(reason_when(&h, Some(root)), "git_missing");
+}
+
+#[test]
+fn a_run_that_waits_on_the_person_is_answered_with_its_wait_by_every_trigger() {
+    let h = harness();
+    let root = project(&h);
+    let (wf, registry) = open(&h, &root, false);
+    // The record step's gate asks the person, so the run stops there.
+    wf.ask_person_for_tests("effect:project.repos.record");
+    let first = run(&wf, "project-added");
+    let waits = first["status"].as_str().unwrap().to_owned();
+    assert!(waits == "waiting" || waits == "escalated", "{first}");
+    assert_eq!(
+        common::status(&wf, first["workflow_id"].as_str().unwrap())["status"],
+        waits
+    );
+    for trigger in ["project-opened", "person-request", "project-added"] {
+        for wait in [false, true] {
+            let again = start(&wf, trigger, wait);
+            assert_eq!(again["skipped"], false, "{again}");
+            assert_eq!(again["workflow_id"], first["workflow_id"]);
+            assert_eq!(again["status"], waits.as_str());
+        }
+    }
+    assert!(registry.calls.lock().unwrap().is_empty());
 }
