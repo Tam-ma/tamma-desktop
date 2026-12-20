@@ -399,6 +399,9 @@ jobs:
           fi
           python3 scripts/test-desktop-update-manifest.py
           python3 scripts/desktop-update-manifest.py release-assets "$TAG" release-notes.txt
+          # What a flow definition can name, for Tam-ma/flows CI (docs/spec/FLOW-TOOLING.md).
+          cp crates/tamma-workflows/flows/shared-flow.schema.json \
+            crates/tamma-workflows/flows/flow-catalog.v1.json release-assets/
           (cd release-assets && sha256sum * > SHA256SUMS.txt)
           ls -lh release-assets/
           if gh release view "$TAG" >/dev/null 2>&1; then

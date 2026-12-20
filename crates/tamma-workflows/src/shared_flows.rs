@@ -111,11 +111,68 @@ impl std::fmt::Display for FlowVersion {
 }
 
 /// What a definition needs to run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Requires {
     /// The lowest engine API version, written `>=N`.
     pub engine: EngineAtLeast,
+    /// Every flow a step of this one starts (a step names it in its `flow` parameter), each
+    /// with the caret range of versions it takes. A run resolves each range when it starts
+    /// and keeps that version.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub flows: BTreeMap<String, FlowRange>,
+}
+
+/// `^major.minor` or `^major.minor.patch`: the versions from that one up to, not including,
+/// the next major (the next minor while the major is 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct FlowRange {
+    pub from: FlowVersion,
+    /// Whether the range was written with its patch number.
+    pub with_patch: bool,
+}
+
+impl FlowRange {
+    pub fn matches(&self, v: FlowVersion) -> bool {
+        let below = if self.from.major == 0 {
+            v.major == 0 && v.minor == self.from.minor
+        } else {
+            v.major == self.from.major
+        };
+        below && v >= self.from
+    }
+}
+
+impl TryFrom<String> for FlowRange {
+    type Error = String;
+
+    fn try_from(text: String) -> std::result::Result<Self, String> {
+        let bad = || format!("a flow range is ^major.minor or ^major.minor.patch (got {text:?})");
+        let rest = text.strip_prefix('^').ok_or_else(bad)?;
+        let with_patch = rest.split('.').count() == 3;
+        let full = if with_patch {
+            rest.to_owned()
+        } else {
+            format!("{rest}.0")
+        };
+        if rest.split('.').count() < 2 {
+            return Err(bad());
+        }
+        let from = FlowVersion::try_from(full).map_err(|_| bad())?;
+        Ok(FlowRange { from, with_patch })
+    }
+}
+
+impl From<FlowRange> for String {
+    fn from(r: FlowRange) -> String {
+        let v = r.from;
+        if r.with_patch {
+            format!("^{v}")
+        } else {
+            format!("^{}.{}", v.major, v.minor)
+        }
+    }
 }
 
 /// `>=N`: the engine API version a definition needs at least.
@@ -353,6 +410,11 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
             return Err(format!("step {stage_id} is named twice"));
         }
         check_params(action, params).map_err(|e| format!("step {stage_id}: {e}"))?;
+        if let Some((param, max)) = crate::flow_tooling::loosened_floor(action, params) {
+            return Err(format!(
+                "step {stage_id}: {param} is above its floor, at most {max}"
+            ));
+        }
         last_action = Some(action.as_str());
     }
     let Some(last) = last_action else {

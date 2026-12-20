@@ -1,0 +1,143 @@
+{
+  "actions": [
+    {
+      "floors": [
+        {
+          "max": 6,
+          "param": "max_depth"
+        },
+        {
+          "max": 50000,
+          "param": "max_entries"
+        },
+        {
+          "max": 10000,
+          "param": "deadline_ms"
+        }
+      ],
+      "id": "repos.find",
+      "inputs": {
+        "additionalProperties": false,
+        "properties": {
+          "deadline_ms": {
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "descend_into_repos": {
+            "type": "boolean"
+          },
+          "max_depth": {
+            "maximum": 6,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_entries": {
+            "maximum": 50000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "roots": {
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "skip": {
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "skip_case": {
+            "enum": [
+              "platform",
+              "sensitive",
+              "insensitive"
+            ]
+          }
+        },
+        "required": [
+          "roots",
+          "max_depth",
+          "skip",
+          "skip_case",
+          "descend_into_repos",
+          "max_entries",
+          "deadline_ms"
+        ],
+        "type": "object"
+      },
+      "level": 0,
+      "mutating": false,
+      "outcomes": [
+        "found",
+        "failed"
+      ],
+      "roles": [],
+      "title": "Look for the project's repositories"
+    },
+    {
+      "floors": [],
+      "id": "repos.record",
+      "inputs": {
+        "additionalProperties": false,
+        "properties": {
+          "on_gone": {
+            "enum": [
+              "mark_missing",
+              "forget"
+            ]
+          }
+        },
+        "required": [
+          "on_gone"
+        ],
+        "type": "object"
+      },
+      "level": 0,
+      "mutating": true,
+      "outcomes": [
+        "recorded",
+        "skipped",
+        "failed"
+      ],
+      "roles": [],
+      "title": "Record the project's repositories?"
+    },
+    {
+      "floors": [],
+      "id": "repos.report",
+      "inputs": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "level": 0,
+      "mutating": false,
+      "outcomes": [
+        "changed",
+        "unchanged",
+        "limited",
+        "failed"
+      ],
+      "roles": [],
+      "title": "Report the project's repositories"
+    }
+  ],
+  "definitionFormat": 1,
+  "engine": {
+    "baseline": 1,
+    "current": 1,
+    "features": {
+      "action:repos.find": 1,
+      "action:repos.record": 1,
+      "action:repos.report": 1,
+      "kind:action": 1
+    }
+  },
+  "flowFloors": [],
+  "source": "tamma-desktop",
+  "version": 1
+}

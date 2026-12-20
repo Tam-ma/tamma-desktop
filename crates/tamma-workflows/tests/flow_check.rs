@@ -1,0 +1,818 @@
+//! `tamma flow check`: the checks a folder of flow definitions passes before it is deployed
+//! (#962 W0). Every flow here is a made-up sample written for these tests.
+#![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde_json::{json, Value};
+use tamma_workflows::flow_tooling::{
+    self, check, needed_bump, Against, Bump, Finding, Report, MAX_VERSION_BYTES,
+};
+use tamma_workflows::shared_flows::{SharedFlow, ENGINE_API_VERSION};
+
+/// A sample flow: report only, with one trigger.
+fn sample(id: &str, version: &str) -> Value {
+    json!({
+        "id": id,
+        "version": version,
+        "requires": {"engine": ">=1"},
+        "title": "Sample",
+        "description": "A made-up flow for a test.",
+        "triggers": {"person-request": {}},
+        "stages": [{"kind": "action", "stage_id": "report", "action": "repos.report", "params": {}}],
+    })
+}
+
+fn find_step(params: Value) -> Value {
+    json!({"kind": "action", "stage_id": "find", "action": "repos.find", "params": params})
+}
+
+fn find_params() -> Value {
+    json!({"roots": ["."], "max_depth": 2, "skip": [".*"], "skip_case": "platform",
+           "descend_into_repos": false, "max_entries": 100, "deadline_ms": 500})
+}
+
+fn write(dir: &Path, id: &str, version: &str, doc: &Value) {
+    write_bytes(dir, id, version, &serde_json::to_vec_pretty(doc).unwrap());
+}
+
+fn write_bytes(dir: &Path, id: &str, version: &str, bytes: &[u8]) {
+    let folder = dir.join(id);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(format!("{version}.json")), bytes).unwrap();
+}
+
+fn run(dirs: &[&Path], against: &[Against]) -> Report {
+    check(dirs, against).unwrap()
+}
+
+fn codes(report: &Report) -> Vec<&'static str> {
+    report.findings.iter().map(|f| f.code).collect()
+}
+
+fn only(report: &Report) -> &Finding {
+    assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+    &report.findings[0]
+}
+
+#[test]
+fn a_good_folder_has_no_findings_and_names_each_version_with_its_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    let mut two = sample("sample.two", "1.0.0");
+    two["stages"] = json!([find_step(find_params())]);
+    write(dir.path(), "sample.two", "1.0.0", &two);
+    let report = run(&[dir.path()], &[]);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert_eq!(report.checked.len(), 2);
+    assert_eq!(report.checked[0].id, "sample.one");
+    assert_eq!(report.checked[0].version, "1.0.0");
+    assert_eq!(report.checked[0].sha256.len(), 64);
+}
+
+#[test]
+fn a_file_must_sit_at_its_id_and_version() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.other", "1.0.0"),
+    );
+    write(
+        dir.path(),
+        "sample.two",
+        "1.0.1",
+        &sample("sample.two", "1.0.0"),
+    );
+    write(
+        dir.path(),
+        "sample.three",
+        "v1",
+        &sample("sample.three", "1.0.0"),
+    );
+    std::fs::write(dir.path().join("loose.json"), b"{}").unwrap();
+    let report = run(&[dir.path()], &[]);
+    assert_eq!(codes(&report), ["path", "path", "path", "path"]);
+    // A file that was skipped is never listed as checked.
+    assert!(report.checked.is_empty(), "{:?}", report.checked);
+}
+
+#[test]
+fn json_that_does_not_parse_and_an_oversize_file_are_findings() {
+    let dir = tempfile::tempdir().unwrap();
+    write_bytes(dir.path(), "sample.one", "1.0.0", b"{ not json");
+    let mut big = sample("sample.two", "1.0.0");
+    big["description"] = json!("x".repeat(MAX_VERSION_BYTES));
+    write(dir.path(), "sample.two", "1.0.0", &big);
+    let report = run(&[dir.path()], &[]);
+    assert_eq!(codes(&report), ["json", "size"]);
+    assert!(report.checked.is_empty());
+}
+
+#[test]
+fn the_format_schema_is_checked_with_a_pointer_and_never_a_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bad = sample("sample.one", "1.0.0");
+    bad["title"] = json!("");
+    bad["secret_words"] = json!("do-not-print-me");
+    write(dir.path(), "sample.one", "1.0.0", &bad);
+    let report = run(&[dir.path()], &[]);
+    assert!(
+        codes(&report).iter().all(|c| *c == "schema"),
+        "{:?}",
+        report.findings
+    );
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.at.as_deref() == Some("/title")));
+    let out = serde_json::to_string(&report).unwrap();
+    assert!(!out.contains("do-not-print-me"), "{out}");
+    assert!(report.checked.is_empty());
+}
+
+#[test]
+fn no_finding_ever_quotes_a_value_from_the_definition() {
+    // A secret-looking value in every place a check can fail on: the schema, an action's
+    // inputs, a floor, an outcome and a required flow.
+    let secret = format!("sk-{}", "Zq9".repeat(12));
+    let dir = tempfile::tempdir().unwrap();
+    let mut params = find_params();
+    params["roots"] = json!([secret]);
+    params["skip_case"] = json!(secret);
+    params["max_entries"] = json!(u64::from(tamma_git::repos::FLOORS.entries) + 7);
+    let mut bad = sample("sample.one", "1.0.0");
+    bad["title"] = json!(1);
+    bad["description"] = json!({ "x": secret });
+    bad["triggers"] = json!({"project-opened":
+        {"skip_if_completed_within_secs": 60, "outcomes": [secret]}});
+    bad["stages"] = json!([find_step(params),
+        {"kind": "action", "stage_id": "s2", "action": secret, "params": {"flow": secret}}]);
+    write(dir.path(), "sample.one", "1.0.0", &bad);
+    let mut other = sample("sample.two", "1.0.0");
+    other["triggers"] = json!({"project-opened":
+        {"skip_if_completed_within_secs": 60, "outcomes": [secret]}});
+    other["requires"]["flows"] = json!({"sample.three": "^9.9"});
+    write(dir.path(), "sample.two", "1.0.0", &other);
+    let report = run(&[dir.path()], &[]);
+    assert!(!report.findings.is_empty());
+    let out = serde_json::to_string(&report).unwrap();
+    assert!(!out.contains("Zq9Zq9"), "{out}");
+}
+
+#[test]
+fn a_made_up_key_is_never_repeated_in_a_pointer() {
+    // A secret pasted as a key: the pointer stops at its parent.
+    let secret = format!("sk-{}", "Zq9".repeat(12));
+    let dir = tempfile::tempdir().unwrap();
+    let mut bad = sample("sample.one", "1.0.0");
+    bad["triggers"] = json!({ secret.clone(): {"extra": 1} });
+    bad["requires"]["flows"] = json!({ secret.clone(): 7 });
+    write(dir.path(), "sample.one", "1.0.0", &bad);
+    let report = run(&[dir.path()], &[]);
+    let at: Vec<_> = report
+        .findings
+        .iter()
+        .filter_map(|f| f.at.as_deref())
+        .collect();
+    assert_eq!(at, ["/requires/flows", "/triggers"]);
+    assert!(codes(&report).iter().all(|c| *c == "schema"));
+}
+
+#[test]
+fn an_unknown_action_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bad = sample("sample.one", "1.0.0");
+    bad["stages"][0]["action"] = json!("repos.delete_everything");
+    write(dir.path(), "sample.one", "1.0.0", &bad);
+    let report = run(&[dir.path()], &[]);
+    let f = only(&report);
+    assert_eq!(f.code, "action");
+    assert_eq!(f.at.as_deref(), Some("/stages/0/action"));
+}
+
+#[test]
+fn params_an_action_does_not_take_are_refused_by_its_inputs_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut params = find_params();
+    params["follow_symlinks"] = json!(true);
+    let mut bad = sample("sample.one", "1.0.0");
+    bad["stages"] = json!([find_step(params)]);
+    write(dir.path(), "sample.one", "1.0.0", &bad);
+    let report = run(&[dir.path()], &[]);
+    assert_eq!(codes(&report), ["inputs"]);
+    assert_eq!(report.findings[0].at.as_deref(), Some("/stages/0/params"));
+}
+
+#[test]
+fn a_flow_cannot_loosen_a_code_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let floors = tamma_git::repos::FLOORS;
+    let mut params = find_params();
+    params["max_entries"] = json!(u64::from(floors.entries) + 1);
+    let mut bad = sample("sample.one", "1.0.0");
+    bad["stages"] = json!([find_step(params)]);
+    write(dir.path(), "sample.one", "1.0.0", &bad);
+    let report = run(&[dir.path()], &[]);
+    let f = only(&report);
+    assert_eq!(f.code, "floor");
+    assert_eq!(f.at.as_deref(), Some("/stages/0/params/max_entries"));
+    assert_eq!(f.needs.as_deref(), Some(&*format!("<={}", floors.entries)));
+
+    // At the floor is fine: a flow may ask for as much as the floor, never more.
+    let mut params = find_params();
+    params["max_entries"] = json!(floors.entries);
+    params["max_depth"] = json!(floors.depth);
+    params["deadline_ms"] = json!(floors.deadline_ms);
+    let mut ok = sample("sample.one", "1.0.0");
+    ok["stages"] = json!([find_step(params)]);
+    write(dir.path(), "sample.one", "1.0.0", &ok);
+    assert!(run(&[dir.path()], &[]).findings.is_empty());
+}
+
+#[test]
+fn the_app_loader_refuses_a_loosened_floor_too() {
+    let mut params = find_params();
+    params["max_depth"] = json!(tamma_git::repos::FLOORS.depth + 1);
+    let mut doc = sample("sample.one", "1.0.0");
+    doc["stages"] = json!([find_step(params)]);
+    let text = doc.to_string();
+    let loaded = tamma_workflows::shared_flows::load(&[("sample.one", &text)]);
+    let why = &loaded.broken("sample.one").unwrap().reason;
+    assert!(why.contains("max_depth") && why.contains("floor"), "{why}");
+}
+
+#[test]
+fn a_trigger_counts_only_outcomes_the_last_step_gives() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bad = sample("sample.one", "1.0.0");
+    bad["triggers"] = json!({"project-opened":
+        {"skip_if_completed_within_secs": 60, "outcomes": ["unchanged", "exploded"]}});
+    write(dir.path(), "sample.one", "1.0.0", &bad);
+    let report = run(&[dir.path()], &[]);
+    let f = only(&report);
+    assert_eq!(f.code, "outcome");
+    assert_eq!(f.at.as_deref(), Some("/triggers/project-opened/outcomes/1"));
+}
+
+#[test]
+fn a_definition_for_a_newer_engine_is_named_with_what_it_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut newer = sample("sample.one", "1.0.0");
+    let need = ENGINE_API_VERSION + 1;
+    newer["requires"]["engine"] = json!(format!(">={need}"));
+    // A newer engine may read what this one cannot: nothing past `requires` is checked.
+    newer["stages"] = json!([{"kind": "parallel", "branches": []}]);
+    write(dir.path(), "sample.one", "1.0.0", &newer);
+    let report = run(&[dir.path()], &[]);
+    let f = only(&report);
+    assert_eq!(f.code, "engine_too_new");
+    assert_eq!(f.needs.as_deref(), Some(&*format!(">={need}")));
+}
+
+#[test]
+fn the_declared_engine_must_cover_every_feature_the_flow_uses() {
+    let doc = sample("sample.one", "1.0.0");
+    let mut features = BTreeMap::new();
+    features.insert("kind:action".to_owned(), 1);
+    features.insert("action:repos.report".to_owned(), 3);
+    assert_eq!(flow_tooling::min_engine_with(&features, &doc), 3);
+    features.insert("action:repos.report".to_owned(), 1);
+    assert_eq!(flow_tooling::min_engine_with(&features, &doc), 1);
+    // Every feature this engine has is at most its own version, and the catalog says so.
+    let catalog = flow_tooling::catalog();
+    let listed = catalog["engine"]["features"].as_object().unwrap();
+    assert!(listed.contains_key("kind:action"));
+    for p in tamma_workflows::shared_flows::PRIMITIVES {
+        let v = listed[&format!("action:{}", p.id)].as_u64().unwrap();
+        assert!(v >= 1 && v <= u64::from(ENGINE_API_VERSION));
+    }
+}
+
+#[test]
+fn an_empty_folder_is_valid_to_check_and_to_compare_against() {
+    let empty = tempfile::tempdir().unwrap();
+    let report = run(&[empty.path()], &[Against::Folder(empty.path().to_owned())]);
+    assert!(report.findings.is_empty() && report.checked.is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    let report = run(&[dir.path()], &[Against::Folder(empty.path().to_owned())]);
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn against_folders_are_merged_so_moving_a_flow_between_them_is_no_change() {
+    let (shared, local) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write(
+        shared.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    write(
+        local.path(),
+        "sample.two",
+        "1.0.0",
+        &sample("sample.two", "1.0.0"),
+    );
+    // After: both in shared, local empty.
+    let (new_shared, new_local) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write(
+        new_shared.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    write(
+        new_shared.path(),
+        "sample.two",
+        "1.0.0",
+        &sample("sample.two", "1.0.0"),
+    );
+    let against = [
+        Against::Folder(shared.path().to_owned()),
+        Against::Folder(local.path().to_owned()),
+    ];
+    let report = run(&[new_shared.path(), new_local.path()], &against);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    // Dropping one is still `removed`, wherever it was.
+    std::fs::remove_dir_all(new_shared.path().join("sample.two")).unwrap();
+    let report = run(&[new_shared.path(), new_local.path()], &against);
+    assert_eq!(codes(&report), ["removed"]);
+}
+
+/// A sample flow whose only step starts another flow (a param the inputs schema of every
+/// action today refuses, so `inputs` is found as well).
+fn starter(requires_flows: Value) -> Value {
+    let mut d = sample("sample.starter", "1.0.0");
+    d["requires"]["flows"] = requires_flows;
+    d["stages"] = json!([{"kind": "action", "stage_id": "go", "action": "repos.report",
+                          "params": {"flow": "sample.one"}}]);
+    d
+}
+
+#[test]
+fn a_flow_started_by_a_step_must_be_declared_in_requires_flows() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    write(dir.path(), "sample.starter", "1.0.0", &starter(json!({})));
+    let report = run(&[dir.path()], &[]);
+    assert!(
+        codes(&report).contains(&"flow_undeclared"),
+        "{:?}",
+        report.findings
+    );
+    let f = report
+        .findings
+        .iter()
+        .find(|f| f.code == "flow_undeclared")
+        .unwrap();
+    assert_eq!(f.at.as_deref(), Some("/stages/0/params/flow"));
+
+    write(
+        dir.path(),
+        "sample.starter",
+        "1.0.0",
+        &starter(json!({"sample.one": "^1.0"})),
+    );
+    let report = run(&[dir.path()], &[]);
+    assert!(
+        !codes(&report).contains(&"flow_undeclared"),
+        "{:?}",
+        report.findings
+    );
+    assert!(
+        !codes(&report).contains(&"flow_range"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn a_required_range_must_match_a_version_here_or_in_against() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = starter(json!({"sample.one": "^1.2.0"}));
+    write(dir.path(), "sample.starter", "1.0.0", &d);
+    write(
+        dir.path(),
+        "sample.one",
+        "1.1.0",
+        &sample("sample.one", "1.1.0"),
+    );
+    let report = run(&[dir.path()], &[]);
+    let f = report
+        .findings
+        .iter()
+        .find(|f| f.code == "flow_range")
+        .unwrap();
+    assert_eq!(f.at.as_deref(), Some("/requires/flows/sample.one"));
+    // A published 1.2.3 in --against meets it.
+    let before = tempfile::tempdir().unwrap();
+    write(
+        before.path(),
+        "sample.one",
+        "1.2.3",
+        &sample("sample.one", "1.2.3"),
+    );
+    write(
+        dir.path(),
+        "sample.one",
+        "1.2.3",
+        &sample("sample.one", "1.2.3"),
+    );
+    let report = run(&[dir.path()], &[Against::Folder(before.path().to_owned())]);
+    assert!(
+        !codes(&report).contains(&"flow_range"),
+        "{:?}",
+        report.findings
+    );
+    // ^1.2 never takes 2.0.0.
+    let dir2 = tempfile::tempdir().unwrap();
+    write(dir2.path(), "sample.starter", "1.0.0", &d);
+    write(
+        dir2.path(),
+        "sample.one",
+        "2.0.0",
+        &sample("sample.one", "2.0.0"),
+    );
+    assert!(codes(&run(&[dir2.path()], &[])).contains(&"flow_range"));
+}
+
+#[test]
+fn a_required_flow_no_step_starts_is_a_finding() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    let mut d = sample("sample.starter", "1.0.0");
+    d["requires"]["flows"] = json!({"sample.one": "^1.0.0"});
+    write(dir.path(), "sample.starter", "1.0.0", &d);
+    let report = run(&[dir.path()], &[]);
+    let f = only(&report);
+    assert_eq!(f.code, "flow_unused");
+    assert_eq!(f.at.as_deref(), Some("/requires/flows/sample.one"));
+}
+
+#[test]
+fn requires_flows_is_an_object_of_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    for flows in [
+        json!([{"id": "sample.one", "range": "^1.0"}]),
+        json!({"sample.one": "1.0.0"}),
+    ] {
+        let mut d = sample("sample.starter", "1.0.0");
+        d["requires"]["flows"] = flows.clone();
+        write(dir.path(), "sample.starter", "1.0.0", &d);
+        let report = run(&[dir.path()], &[]);
+        assert_eq!(
+            codes(&report)[0],
+            "schema",
+            "{flows}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn caret_ranges() {
+    use tamma_workflows::shared_flows::{FlowRange, FlowVersion};
+    let v = |s: &str| FlowVersion::try_from(s.to_owned()).unwrap();
+    let r = |s: &str| FlowRange::try_from(s.to_owned()).unwrap();
+    assert!(r("^1.2").matches(v("1.2.0")));
+    assert!(r("^1.2").matches(v("1.9.4")));
+    assert!(!r("^1.2").matches(v("1.1.9")));
+    assert!(!r("^1.2").matches(v("2.0.0")));
+    assert!(r("^1.2.3").matches(v("1.2.3")));
+    assert!(!r("^1.2.3").matches(v("1.2.2")));
+    assert!(r("^0.2").matches(v("0.2.5")));
+    assert!(!r("^0.2").matches(v("0.3.0")));
+    for text in ["^1.2", "^1.2.0", "^0.2.5"] {
+        assert_eq!(String::from(r(text)), text);
+    }
+    for bad in ["1.2", "^1", "^01.2", "^1.2.3.4", ">=1.2", "^1.x", ""] {
+        assert!(FlowRange::try_from(bad.to_owned()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn an_id_in_two_folders_is_a_finding() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    write(
+        a.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    write(
+        b.path(),
+        "sample.one",
+        "1.1.0",
+        &sample("sample.one", "1.1.0"),
+    );
+    let report = run(&[a.path(), b.path()], &[]);
+    assert_eq!(codes(&report), ["duplicate"]);
+}
+
+fn flow(doc: &Value) -> SharedFlow {
+    serde_json::from_value(doc.clone()).unwrap()
+}
+
+#[test]
+fn the_bump_a_change_needs() {
+    let old = {
+        let mut d = sample("sample.one", "1.0.0");
+        d["stages"] = json!([find_step(find_params()),
+            {"kind": "action", "stage_id": "report", "action": "repos.report", "params": {}}]);
+        d
+    };
+    let with = |f: &dyn Fn(&mut Value)| {
+        let mut d = old.clone();
+        f(&mut d);
+        flow(&d)
+    };
+    let o = flow(&old);
+    assert_eq!(
+        needed_bump(&o, &with(&|d| d["title"] = json!("Other"))),
+        Bump::Patch
+    );
+    assert_eq!(
+        needed_bump(
+            &o,
+            &with(&|d| d["stages"][0]["params"]["max_depth"] = json!(1))
+        ),
+        Bump::Patch
+    );
+    assert_eq!(
+        needed_bump(&o, &with(&|d| d["triggers"]["project-added"] = json!({}))),
+        Bump::Minor
+    );
+    assert_eq!(
+        needed_bump(
+            &o,
+            &with(&|d| {
+                d["stages"].as_array_mut().unwrap().push(
+                json!({"kind": "action", "stage_id": "again", "action": "repos.report", "params": {}})
+            )
+            })
+        ),
+        Bump::Minor
+    );
+    // Contract changes: a step id gone, a step's action changed, steps reordered, a trigger gone.
+    assert_eq!(
+        needed_bump(&o, &with(&|d| d["stages"][1]["stage_id"] = json!("tell"))),
+        Bump::Major
+    );
+    assert_eq!(
+        needed_bump(
+            &o,
+            &with(&|d| {
+                d["stages"][1]["action"] = json!("repos.record");
+                d["stages"][1]["params"] = json!({"on_gone": "forget"});
+            })
+        ),
+        Bump::Major
+    );
+    assert_eq!(
+        needed_bump(
+            &o,
+            &with(&|d| d["stages"].as_array_mut().unwrap().reverse())
+        ),
+        Bump::Major
+    );
+    assert_eq!(
+        needed_bump(&o, &with(&|d| d["triggers"] = json!({"project-added": {}}))),
+        Bump::Major
+    );
+    // Raising the engine it needs is at least minor; a flow it starts, too.
+    assert_eq!(
+        needed_bump(&o, &with(&|d| d["requires"]["engine"] = json!(">=2"))),
+        Bump::Minor
+    );
+    assert_eq!(
+        needed_bump(
+            &o,
+            &with(&|d| d["requires"]["flows"] = json!({"sample.two": "^1.0"}))
+        ),
+        Bump::Minor
+    );
+}
+
+#[test]
+fn a_version_that_bumps_too_little_is_a_finding() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    let mut next = sample("sample.one", "1.0.1");
+    next["stages"][0]["stage_id"] = json!("tell");
+    write(dir.path(), "sample.one", "1.0.1", &next);
+    let report = run(&[dir.path()], &[]);
+    let f = only(&report);
+    assert_eq!((f.code, f.version.as_deref()), ("bump", Some("1.0.1")));
+    assert_eq!(f.needs.as_deref(), Some("major"));
+
+    // 2.0.0 is enough.
+    std::fs::remove_file(dir.path().join("sample.one/1.0.1.json")).unwrap();
+    next["version"] = json!("2.0.0");
+    write(dir.path(), "sample.one", "2.0.0", &next);
+    assert!(run(&[dir.path()], &[]).findings.is_empty());
+}
+
+#[test]
+fn a_published_version_never_changes_or_goes_away() {
+    let before = tempfile::tempdir().unwrap();
+    write(
+        before.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    write(
+        before.path(),
+        "sample.two",
+        "1.0.0",
+        &sample("sample.two", "1.0.0"),
+    );
+    let after = tempfile::tempdir().unwrap();
+    let mut changed = sample("sample.one", "1.0.0");
+    changed["title"] = json!("Edited in place");
+    write(after.path(), "sample.one", "1.0.0", &changed);
+    let against = [Against::Folder(before.path().to_owned())];
+    let report = run(&[after.path()], &against);
+    assert_eq!(codes(&report), ["changed", "removed"]);
+    assert_eq!(report.findings[1].flow.as_deref(), Some("sample.two"));
+
+    // Unchanged, the same folder passes against itself.
+    assert!(run(&[before.path()], &against).findings.is_empty());
+}
+
+#[test]
+fn a_new_version_below_the_newest_published_is_a_finding() {
+    let before = tempfile::tempdir().unwrap();
+    write(
+        before.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    write(
+        before.path(),
+        "sample.one",
+        "1.1.0",
+        &sample("sample.one", "1.1.0"),
+    );
+    let after = tempfile::tempdir().unwrap();
+    for v in ["1.0.0", "1.1.0", "1.0.1"] {
+        write(after.path(), "sample.one", v, &sample("sample.one", v));
+    }
+    let report = run(
+        &[after.path()],
+        &[Against::Folder(before.path().to_owned())],
+    );
+    let f = only(&report);
+    assert_eq!(
+        (f.code, f.version.as_deref()),
+        ("below_newest", Some("1.0.1"))
+    );
+}
+
+#[test]
+fn against_an_index_signed_or_bare_compares_hashes() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    let good = run(&[dir.path()], &[]).checked[0].sha256.clone();
+    let payload = |sha: &str| {
+        json!({"schema": "tamma.flow-index.v1", "target": "desktop", "channel": "production",
+               "seq": 3, "commit": "0", "flows": {"sample.one": {"source": "shared", "active": "1.0.0",
+               "versions": {"1.0.0": {"path": "flows/sample.one/1.0.0.json", "sha256": sha,
+               "size": 1, "requires": {"engine": ">=1"}}}}}})
+    };
+    let files = tempfile::tempdir().unwrap();
+    let bare = files.path().join("bare.json");
+    std::fs::write(&bare, payload(&"0".repeat(64)).to_string()).unwrap();
+    let report = run(&[dir.path()], &[Against::Index(bare)]);
+    assert_eq!(codes(&report), ["changed"]);
+
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(payload(&good).to_string().as_bytes());
+    let signed = files.path().join("index.json");
+    std::fs::write(
+        &signed,
+        json!({"schema": "tamma.signed-flow-index.v1", "payload": encoded, "signatures": []})
+            .to_string(),
+    )
+    .unwrap();
+    assert!(run(&[dir.path()], &[Against::Index(signed)])
+        .findings
+        .is_empty());
+}
+
+#[test]
+fn an_unreadable_folder_or_index_is_an_error_not_a_finding() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(check(&[&dir.path().join("missing")], &[]).is_err());
+    let index = dir.path().join("index.json");
+    std::fs::write(&index, b"not json").unwrap();
+    assert!(check(&[dir.path()], &[Against::Index(index.clone())]).is_err());
+    std::fs::write(&index, b"{\"payload\": \"!!\"}").unwrap();
+    assert!(check(&[dir.path()], &[Against::Index(index)]).is_err());
+}
+
+#[test]
+fn the_checked_in_catalog_is_current() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("flows")
+        .join(flow_tooling::CATALOG_FILE);
+    let want = flow_tooling::catalog_text();
+    if std::env::var_os("TAMMA_UPDATE_FLOW_CATALOG").is_some() {
+        std::fs::write(&path, &want).unwrap();
+    }
+    let have = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        have == want,
+        "{} is stale: run this test with TAMMA_UPDATE_FLOW_CATALOG=1",
+        path.display()
+    );
+}
+
+#[test]
+fn the_catalog_has_the_agreed_shape_and_its_inputs_match_the_actions() {
+    let catalog = flow_tooling::catalog();
+    for field in ["source", "version", "actions", "flowFloors", "engine"] {
+        assert!(catalog.get(field).is_some(), "{field}");
+    }
+    assert_eq!(catalog["engine"]["baseline"], 1);
+    assert_eq!(catalog["engine"]["current"], ENGINE_API_VERSION);
+    let actions = catalog["actions"].as_array().unwrap();
+    assert_eq!(
+        actions.len(),
+        tamma_workflows::shared_flows::PRIMITIVES.len()
+    );
+    for a in actions {
+        for field in [
+            "id", "title", "level", "mutating", "inputs", "roles", "outcomes", "floors",
+        ] {
+            assert!(a.get(field).is_some(), "{}: {field}", a["id"]);
+        }
+        // Every floor names a parameter the inputs schema has, with that maximum.
+        for floor in a["floors"].as_array().unwrap() {
+            let p = floor["param"].as_str().unwrap();
+            assert_eq!(a["inputs"]["properties"][p]["maximum"], floor["max"], "{p}");
+        }
+    }
+    // The inputs schema and the action's own parameter check agree on a sample.
+    let find = actions.iter().find(|a| a["id"] == "repos.find").unwrap();
+    let v = jsonschema::validator_for(&find["inputs"]).unwrap();
+    assert!(v.is_valid(&find_params()));
+    for field in find_params().as_object().unwrap().keys() {
+        let mut less = find_params();
+        less.as_object_mut().unwrap().remove(field);
+        assert!(!v.is_valid(&less), "{field} is required");
+    }
+}
+
+#[test]
+fn what_only_the_app_loader_refuses_is_a_loader_finding() {
+    // Two steps with one id: the format schema allows it, the loader does not.
+    let dir = tempfile::tempdir().unwrap();
+    let mut bad = sample("sample.one", "1.0.0");
+    let step = bad["stages"][0].clone();
+    bad["stages"] = json!([step.clone(), step]);
+    write(dir.path(), "sample.one", "1.0.0", &bad);
+    let report = run(&[dir.path()], &[]);
+    let f = only(&report);
+    assert_eq!(f.code, "loader");
+    assert!(f.at.is_none() && f.needs.is_none());
+    // It was read and every check ran on it.
+    assert_eq!(report.checked.len(), 1);
+}

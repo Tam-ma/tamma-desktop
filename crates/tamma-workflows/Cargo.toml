@@ -25,6 +25,9 @@ rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+base64.workspace = true
+# The definition format and each action's inputs (`flow_tooling`, `flows/shared-flow.schema.json`).
+jsonschema = { version = "0.30", default-features = false }
 shlex = "2.0"
 # Reads JUnit XML and TRX test reports (devruns::runner_report).
 quick-xml = { version = "0.42", default-features = false }
@@ -56,8 +59,6 @@ tamma-computer-use = { workspace = true, features = ["test-fixtures"] }
 tamma-decide = { workspace = true, features = ["test-fixtures"] }
 socket2.workspace = true
 tracing-subscriber.workspace = true
-# The shared-flow definition format (`flows/shared-flow.schema.json`).
-jsonschema = { version = "0.30", default-features = false }
 
 [lints]
 workspace = true

@@ -21,6 +21,7 @@ pub mod commands;
 mod decision_export;
 pub mod desktop;
 pub mod exit;
+pub mod flow;
 pub mod format;
 pub mod governance;
 pub mod handoff;
@@ -65,6 +66,10 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
     // Pure-local commands never resolve the state root or start a runtime.
     if let Some(Command::Desktop(args)) = &cli.command {
         return commands::desktop(args).map(Some);
+    }
+    // Flow tooling runs in CI: no daemon, no state root, no network.
+    if let Some(Command::Flow { action }) = &cli.command {
+        return flow::run(action).map(Some);
     }
     // Git's pre-commit hook and the uninstaller's cleanup: no daemon, no state root made.
     if let Some(Command::Hook {
@@ -206,8 +211,13 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
             Some(Command::Desktop(args)) => commands::desktop(&args),
             Some(Command::Secrets { action }) => secrets_guard::run(&ctx, &action).await,
             Some(Command::Unattended { action }) => unattended::run(&ctx, &action).await,
-            Some(Command::Mcp(_) | Command::Hook { .. } | Command::Hooks { .. }) => {
-                unreachable!("`mcp`, `hook` and `hooks` returned above")
+            Some(
+                Command::Mcp(_)
+                | Command::Hook { .. }
+                | Command::Hooks { .. }
+                | Command::Flow { .. },
+            ) => {
+                unreachable!("`mcp`, `hook`, `hooks` and `flow` returned above")
             }
         }?;
         Ok(Some(outcome))

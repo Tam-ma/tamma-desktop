@@ -374,7 +374,12 @@ fn every_shipped_definition_matches_the_format_schema_and_its_file() {
     for entry in std::fs::read_dir(&dir).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name().into_string().unwrap();
-        if name == "shared-flow.schema.json" {
+        let tooling = [
+            "shared-flow.schema.json",
+            "flow-catalog.v1.json",
+            "README.md",
+        ];
+        if tooling.contains(&name.as_str()) {
             continue;
         }
         // Every version is its own file: `flows/<id>/<major.minor.patch>.json`.
