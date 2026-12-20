@@ -311,9 +311,32 @@ fn written_before(
     if written.waits.contains(&wait_key(kind, id, wait_id)) && !asked_again()? {
         return Ok(());
     }
-    Err(WorkflowError::invalid(
-        "The person wrote this message before that question was put to them, so it is no answer to it. The question stays theirs: say so, and leave it to them.",
-    ))
+    Err(WorkflowError::invalid(WRITTEN_BEFORE))
+}
+
+/// Why words written before a question was put to the person do not answer it.
+const WRITTEN_BEFORE: &str = "The person wrote this message before that question was put to them, so it is no answer to it. The question stays theirs: say so, and leave it to them.";
+
+/// Refuses `workflow.resume` of a run that stopped with the person's question (its not-done
+/// card) on a turn for words written (`written`) before it stopped: resuming takes the card as
+/// answered, as the "Address …" shortcut does, and only words written with it in view may.
+pub(crate) fn resume_after_stop(
+    conn: &Connection,
+    workflow_id: &str,
+    written: Option<&super::queue::Written>,
+) -> Result<()> {
+    let Some(written) = written else {
+        return Ok(());
+    };
+    let wf = crate::engine::load_workflow(conn, workflow_id)?;
+    let card = wf
+        .escalation
+        .as_ref()
+        .is_some_and(|e| e["user_escalation_bookmark"].is_string());
+    if wf.status == "escalated" && card && !saw_stop(written, &wf) {
+        return Err(WorkflowError::invalid(WRITTEN_BEFORE));
+    }
+    Ok(())
 }
 
 /// Drops the hold on `(kind, id)`: it was answered.

@@ -70,7 +70,11 @@
 
   // An edit that changed nothing has nothing to lose.
   $effect(() => {
-    if (late && edit && (!edit.text.trim() || edit.text.trim() === edit.original.trim())) delete ui.queueEdits[projectId];
+    if (late && edit && (!edit.text.trim() || edit.text.trim() === edit.original.trim())) {
+      // Given up: what it sent unanswered is too, and the same words later are a new message.
+      sendIds.forget(`${projectId}:edit`);
+      delete ui.queueEdits[projectId];
+    }
   });
   // "Too late" replaces whatever was said about the change before.
   $effect(() => {

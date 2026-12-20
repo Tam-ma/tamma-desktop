@@ -5281,6 +5281,14 @@ fn error_details(code: &str, e: &ClientError) -> Option<Value> {
         return None;
     };
     let data = rpc.data.as_ref()?.as_object()?;
+    if matches!(code, "CHAT.QUEUE.FULL" | "CHAT.TEXT.TOO_LONG") {
+        // The limit the message broke, for the app to say in the person's language.
+        let limit = data
+            .get("limit")
+            .and_then(Value::as_u64)
+            .filter(|n| (1..=10_000_000).contains(n))?;
+        return Some(json!({ "limit": limit }));
+    }
     if code != "STATUS_ANSWER.INCOMPLETE" {
         return None;
     }

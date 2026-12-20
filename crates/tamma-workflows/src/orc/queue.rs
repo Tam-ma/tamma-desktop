@@ -10,10 +10,12 @@
 //!
 //! A message moves `waiting → picked → done | failed | interrupted`, or `waiting → removed`.
 //! Edit, remove and the claim that picks a message up are each one conditional update in one
-//! transaction, so exactly one of them wins. A turn that was cut off is never run again: the
-//! effects a turn has (a started run, a start card, an answer) are not keyed to the message, so
-//! a second turn could repeat them. It shows as `interrupted` until the person sends it again
-//! or removes it. A message Tamma answered (`done`) or the person removed keeps its id and
+//! transaction, so exactly one of them wins. A turn that was cut off is never run again on its
+//! own: it shows as `interrupted` until the person sends it again or removes it. A run or start
+//! card a turn makes carries the message's id (`input.queued_message`), so a turn for the same
+//! message never starts or proposes that work a second time while it is open. A turn's other
+//! effects (an answer, a thread launched, a schedule run, a project made) are not keyed to the
+//! message, and Send again can repeat them. A message Tamma answered (`done`) or the person removed keeps its id and
 //! state but not its text or files; one whose turn failed or was refused keeps both. Once the
 //! daemon is stopping nothing more is picked up: what waits is read after the restart.
 //!
@@ -54,6 +56,10 @@ const OTHER: &str = "other";
 
 /// Whether a turn that failed with `code` says nothing about its message: no account can
 /// answer, or the disk is full, and the next message would fail the same way.
+///
+/// A safety floor, not policy: it only keeps the queue from failing every waiting message in
+/// turn. A code missing here fails one message more before the person sees why; a flow may
+/// pause sooner, never later.
 fn outage(code: &str) -> bool {
     use crate::ports::{NO_ACCOUNT, PROVIDERS_UNAVAILABLE, QUOTA_EXHAUSTED, WAITING_FOR_LIMITS};
     matches!(
@@ -140,6 +146,12 @@ CREATE TABLE IF NOT EXISTS chat_queue_paused (
     failure TEXT NOT NULL,
     resumes_itself INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS workflows_by_queued_message
+    ON workflows(json_extract(params, '$.input.queued_message'))
+    WHERE json_extract(params, '$.input.queued_message') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS start_proposals_by_queued_message
+    ON orc_messages(json_extract(body, '$.input.queued_message'))
+    WHERE kind = 'start.proposal';
 ";
 
 #[derive(Debug, Deserialize)]
@@ -199,6 +211,7 @@ struct Picked {
 /// daemon that died between the start and the turn's record of it still finds it.
 const OPEN_RUN: &str = "(SELECT w.workflow_id FROM workflows w
     WHERE json_extract(w.params, '$.input.queued_message') = chat_queue.queue_id
+      AND json_extract(w.params, '$.input.queued_message') IS NOT NULL
       AND w.status IN ('running', 'waiting', 'escalated')
     ORDER BY w.created_at DESC LIMIT 1)";
 
@@ -214,7 +227,8 @@ const OPEN_CARD: &str = "EXISTS(SELECT 1 FROM orc_messages m
 fn list_sql() -> String {
     format!(
         "SELECT queue_id, command_id, text, attachments, state, failure, created_at,
-            {OPEN_RUN} IS NOT NULL
+            CASE WHEN state IN ('picked', 'failed', 'interrupted') THEN {OPEN_RUN} IS NOT NULL
+                ELSE 0 END
          FROM chat_queue
          WHERE project_id = ?1 AND state IN ('waiting', 'picked', 'failed', 'interrupted')
          ORDER BY seq"
@@ -391,7 +405,9 @@ fn room(tx: &Connection, project: &str) -> Result<usize> {
             ErrorCode::Conflict,
             "CHAT.QUEUE.FULL",
             format!("{MAX_WAITING} messages are already waiting in this project. Remove one or wait until Tamma reads them."),
-        ));
+        )
+        // The app says the limit in the person's language, from here.
+        .with_data(json!({"code": "CHAT.QUEUE.FULL", "limit": MAX_WAITING})));
     }
     Ok(ahead)
 }
@@ -887,7 +903,8 @@ impl Workflows {
             _ => ("interrupted", None),
         };
         // The outage ends by itself only if Tamma can see now that no account can answer, and so
-        // will see when one can.
+        // will see when one can. A safety floor: where it cannot see that, looking would spend a
+        // message each minute, so the person says when.
         let resumes_itself = failure
             .filter(|code| outage(code))
             .map(|_| !self.chat_can_answer(&m.project));

@@ -155,6 +155,7 @@ pub const FAULT_POINTS: &[&str] = &[
     "workflow.auto_continue.resume",
     "workflow.failed.remove",
     "orc.queue.settle",
+    "orc.tool.before_record",
 ];
 
 impl Faults {

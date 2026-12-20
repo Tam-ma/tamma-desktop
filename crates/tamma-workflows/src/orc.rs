@@ -1356,7 +1356,9 @@ fn chat_text(text: &str) -> Result<String> {
             tamma_core::ErrorCode::InvalidParams,
             "CHAT.TEXT.TOO_LONG",
             format!("`text` exceeds {MAX_TEXT_CHARS} characters"),
-        ));
+        )
+        // The app says the limit in the person's language, from here.
+        .with_data(json!({"code": "CHAT.TEXT.TOO_LONG", "limit": MAX_TEXT_CHARS})));
     }
     Ok(trimmed.to_owned())
 }
@@ -3146,6 +3148,10 @@ impl Workflows {
             },
             "workflow.resume" => self
                 .own_row("workflows", "workflow_id", &args, project)
+                .and_then(|()| {
+                    let id = args["workflow_id"].as_str().unwrap_or_default();
+                    self.read(|c| asks::resume_after_stop(c, id, written))
+                })
                 .and_then(|()| self.workflow_resume(args, &principal)),
             "workflow.cancel" => self
                 .own_row("workflows", "workflow_id", &args, project)

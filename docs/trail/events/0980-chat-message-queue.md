@@ -66,8 +66,17 @@ Nine of twelve UI and draft tests failed with main's `Composer.svelte` and `ui.s
 - A pause lifted with no event leaves the app's banner up, and pressing Try now leaves no record.
   Every change to the queue's state needs its event, the pause included.
 - A client-side retry id outlives the person's intent. A "yes" whose answer was lost must not make
-  the same "yes" months later count as already sent. Drop the id when the draft is emptied, and
-  let it expire after a few minutes.
+  the same "yes" months later count as already sent. Drop the id when the draft or the late edit
+  is emptied, and let it expire after 15 minutes. That window is safe only because the daemon
+  keeps every id for good: a test pins it.
+- Every path that takes the person's open question as answered needs the same consent floor:
+  the requirements run, `workflow.answer`, the "Address …" shortcut, and `workflow.resume`, which
+  releases a not-done card. The fourth was found in review, not by a test.
+- A per-row correlated lookup by a JSON field reads every run for each queued message. Give it an
+  expression index (partial, with the same `IS NOT NULL` or `kind` term in the query, so SQLite
+  can use it), and pin it with `EXPLAIN QUERY PLAN`.
+- A limit that appears in UI text belongs to the daemon: send it with the refusal, so the two
+  never disagree.
 - A stamp of what the person saw must come from the screen they acted on. Reading it after the
   click can include a question that arrived in between.
 - A test that counts calls to a shared hook races the daemon's startup recovery, which calls the

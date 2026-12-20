@@ -3,8 +3,11 @@ import { toTransportError } from "../ipc/transport";
 const STORAGE_KEY = "tamma.desktop.send-ids.v1";
 
 /**
- * How long an unanswered id stands for the same words. A press after a lost answer comes within
- * minutes; the same short words much later ("yes") are a new message, never a replay of the old.
+ * How long an unanswered id stands for the same words: a safety floor, not policy. A press after
+ * a lost answer comes within minutes; the same short words much later ("yes") are a new message,
+ * never a replay of the old. It holds only while the daemon remembers an id at least this long:
+ * the daemon keeps every id for good (`the_daemon_remembers_a_command_id_far_longer_than_the_app_keeps_it`
+ * in `crates/tamma-workflows/tests/chat_queue.rs`), so a retry within it is never a second copy.
  */
 const KEEP_MS = 15 * 60_000;
 
