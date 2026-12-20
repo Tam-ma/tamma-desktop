@@ -748,6 +748,105 @@ fn work_whose_role_a_repository_now_defines_differently_stops() {
     );
 }
 
+/// Work in `api` that ran one turn, then `change` happens, then a person's next message.
+fn next_message_after(change: impl FnOnce(&Fx, &tamma_threads::Threads, &str, &Path)) -> Value {
+    let fx = Fx::new();
+    let t = threads(&fx);
+    let (project, parent, api) = project_with_api(&fx, &t);
+    let child = child_in_api(&t, &parent, &api, false);
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    change(&fx, &t, &project, &api);
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": child, "text": "One more"}),
+    );
+    // The drive itself succeeds: the thread stops, it does not hang with its message queued.
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    thread(&t, &child)
+}
+
+fn stopped_because(got: &Value, why: &str) {
+    let row = &got["thread"];
+    assert_eq!(row["work_state"], "failed", "{got}");
+    let error = row["last_error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("the repository it works in changed and needs a look first")
+            && error.contains(why),
+        "{got}"
+    );
+    let messages = got["messages"].as_array().unwrap();
+    assert!(
+        messages
+            .iter()
+            .all(|m| m["state"] != "queued" && m["state"] != "active"),
+        "{got}"
+    );
+}
+
+#[test]
+fn work_in_a_repository_taken_off_the_list_stops_at_its_next_message() {
+    let got = next_message_after(|_, t, project, _| {
+        ok(
+            t,
+            "project.repos.remove",
+            json!({"project_id": project, "name": "api"}),
+        );
+    });
+    stopped_because(&got, "no longer in the project's list");
+}
+
+#[test]
+fn work_in_a_repository_whose_folder_is_gone_stops_at_its_next_message() {
+    let got = next_message_after(|_, _, _, api| std::fs::remove_dir_all(api).unwrap());
+    stopped_because(&got, "no longer a checkout inside the project");
+}
+
+#[cfg(unix)]
+#[test]
+fn work_in_a_repository_swapped_for_a_link_stops_at_its_next_message() {
+    let got = next_message_after(|fx, _, _, api| {
+        let outside = fx.base.join("outside");
+        committed_repo(&outside, "other.rs");
+        std::fs::remove_dir_all(api).unwrap();
+        std::os::unix::fs::symlink(&outside, api).unwrap();
+    });
+    stopped_because(&got, "no longer a checkout inside the project");
+}
+
+#[test]
+fn a_flow_reading_setup_from_the_project_folder_refuses_a_child_in_another_repository() {
+    let fx = Fx::new();
+    let mut cfg = fx.config();
+    let mut flow: Value = serde_json::from_str(include_str!(
+        "../../tamma-workflows/tests/fixtures/sample-flows/sample.worktrees.make/1.0.0.json"
+    ))
+    .unwrap();
+    assert_eq!(flow["stages"][2]["params"]["setup_from"], "project_folder");
+    flow["stages"][0]["params"]["child_repos"] = json!("project");
+    cfg.worktree_flow = Some(
+        tamma_workflows::worktree_flow::Plan::from_definition(
+            "sample.worktrees.make",
+            &flow.to_string(),
+        )
+        .unwrap(),
+    );
+    let t = tamma_threads::Threads::open(cfg, fx.sink()).unwrap();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    let d = ok(&t, "thread.delegate", delegate(&parent, &api));
+    assert_eq!(d["thread"]["workspace_state"], "failed", "{d}");
+    let child = d["thread"]["thread_id"].as_str().unwrap();
+    assert!(
+        thread(&t, child)
+            .to_string()
+            .contains("a flow for such work says setup_from: repository"),
+        "{d}"
+    );
+    // A child in the parent's own repository is checked out as before.
+    let home = ok(&t, "thread.delegate", delegate(&parent, &fx.repo));
+    assert_eq!(home["thread"]["workspace_state"], "ready", "{home}");
+}
+
 #[test]
 fn a_repository_cap_below_the_floor_is_named_in_the_refusal() {
     let fx = Fx::new();

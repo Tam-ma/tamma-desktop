@@ -656,4 +656,38 @@ mod tests {
         plan_of(&flow).unwrap().prepare(&ws, &c).unwrap();
         assert_eq!(*roots.lock().unwrap(), [folder, fx.project.clone()]);
     }
+
+    #[test]
+    fn work_in_another_repository_reads_its_setup_only_where_the_flow_says() {
+        let fx = clone_behind_upstream();
+        let (ws, roots) = recording_workspace(&fx.base);
+        let folder = fx.base.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        // `project` read from the project's list (under `base`), the project folder elsewhere.
+        let elsewhere = Checkout {
+            project_folder: Some(&folder),
+            ..checkout(THREAD_CHECKOUT, &fx.project, Some(&fx.base))
+        };
+        // `project_folder` would silently mean the other repository: refused, before any step.
+        let refused = sample_plan().prepare(&ws, &elsewhere).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("a flow for such work says setup_from: repository"),
+            "{refused}"
+        );
+        assert!(roots.lock().unwrap().is_empty());
+        let mut flow = sample_json();
+        flow["stages"][2]["params"]["setup_from"] = json!("repository");
+        let plan = plan_of(&flow).unwrap();
+        plan.prepare(&ws, &elsewhere).unwrap();
+        // Work in the project's own repository reads the project folder's.
+        let home = Checkout {
+            owner: "t2",
+            project_folder: Some(&folder),
+            ..checkout(THREAD_CHECKOUT, &fx.project, None)
+        };
+        plan.prepare(&ws, &home).unwrap();
+        assert_eq!(*roots.lock().unwrap(), [fx.project.clone(), folder]);
+    }
 }

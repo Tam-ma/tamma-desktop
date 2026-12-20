@@ -885,18 +885,107 @@ fn another_repositorys_no_stops_a_cross_project_message_even_when_the_computer_s
     set_cross_project(&h, Some(&api), true);
     ok(&h.t, "thread.send", message(&target, &token));
     // A file that cannot be read may hold a no to any message, so even the first check refuses.
-    let file = api.join(".tamma/local.toml");
+    let dir = api.join(".tamma");
+    let file = dir.join("local.toml");
+    let unreadable = || {
+        assert_eq!(
+            refusal(&h, &target, &token),
+            (
+                "AGENT_MESSAGING_DISABLED".to_owned(),
+                "agent messaging is disabled: the repository api has a .tamma/local.toml that \
+                 cannot be read"
+                    .to_owned()
+            )
+        );
+    };
     std::fs::write(&file, "not toml [").unwrap();
+    unreadable();
+    // A no in a form the settings do not take is still a no.
+    for text in ["agents = false\n", "[agents]\nmessaging = false\n"] {
+        std::fs::write(&file, text).unwrap();
+        unreadable();
+    }
+    // A folder where the file should be.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    unreadable();
+    std::fs::remove_dir(&file).unwrap();
+    ok(&h.t, "thread.send", message(&target, &token));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        // The file, or its folder, as a link to one that says yes.
+        let elsewhere = h.fx.base.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let yes = elsewhere.join("local.toml");
+        std::fs::write(&yes, "[agents.messaging]\ncross_project = true\n").unwrap();
+        symlink(&yes, &file).unwrap();
+        unreadable();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        symlink(&elsewhere, &dir).unwrap();
+        unreadable();
+        std::fs::remove_file(&dir).unwrap();
+        // A folder that cannot be listed (an account that reads everything sees it anyway).
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&dir).is_err() {
+            unreadable();
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    ok(&h.t, "thread.send", message(&target, &token));
+    h.end(join);
+}
+
+#[test]
+fn a_repository_list_that_changes_while_a_message_is_checked_refuses_it() {
+    let h = Harness::with(Arc::new(AllowAll));
+    let (child, _) = child_in_api(&h);
+    let web = h.fx.repo.join("services/web");
+    std::fs::create_dir_all(&web).unwrap();
+    common::git(&web, &["init", "-q", "-b", "main"]);
+    let project = ok(&h.t, "thread.get", json!({"thread_id": child}))["thread"]["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let target = h.root("another-project");
+    set_cross_project(&h, None, true);
+    set_cross_project(&h, Some(&web), false);
+    let (join, req) = h.start(&child);
+    let token = req.agent_token.unwrap().expose().to_owned();
+    // After the sender's repositories were read and before the send is written, the project
+    // records `web`, which says no.
+    let (t, once) = (
+        h.t.clone(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    h.fx.faults.on(
+        "messaging.after_read",
+        Arc::new(move || {
+            if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                ok(
+                    &t,
+                    "project.repos.add",
+                    json!({"project_id": project, "path": web}),
+                );
+            }
+        }),
+    );
     assert_eq!(
         refusal(&h, &target, &token),
         (
             "AGENT_MESSAGING_DISABLED".to_owned(),
-            "agent messaging is disabled: the repository api has a .tamma/local.toml that cannot be read"
+            "agent messaging is disabled: the project's repositories or messaging settings \
+             changed while this was checked; try again"
                 .to_owned()
         )
     );
-    std::fs::remove_file(&file).unwrap();
-    ok(&h.t, "thread.send", message(&target, &token));
+    // Read again, `web`'s no counts.
+    assert_eq!(
+        refusal(&h, &target, &token),
+        off("the repository services/web turns it off")
+    );
     h.end(join);
 }
 
