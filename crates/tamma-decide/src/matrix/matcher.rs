@@ -4007,6 +4007,37 @@ fn names_surely_unset_before(parts: &[(String, SegmentSep)]) -> Vec<Vec<String>>
     out
 }
 
+/// For each part of a flattened line, the variables an earlier `unset` surely removed before it
+/// runs: [`names_surely_unset_before`] on the parts, under the conditions the whole-command pass
+/// reads the joined line with (one shell, the simple subset, nothing in the background, no
+/// function definitions). Otherwise none.
+fn part_unsets(f: &super::normalize::Flat, one_shell: bool) -> Vec<Vec<String>> {
+    let joined = f.joined();
+    if !one_shell
+        || !is_in_simple_subset(&joined)
+        || split_shell_segments(&joined).1
+        || !extract_and_strip_function_defs(&joined).1.is_empty()
+    {
+        return vec![Vec::new(); f.parts.len()];
+    }
+    let parts: Vec<(String, SegmentSep)> = f
+        .parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let sep = match p.sep {
+                _ if i == 0 => SegmentSep::Start,
+                "&&" => SegmentSep::And,
+                "||" => SegmentSep::Or,
+                "|" | "|&" => SegmentSep::Pipe,
+                _ => SegmentSep::Semi,
+            };
+            (p.text.clone(), sep)
+        })
+        .collect();
+    names_surely_unset_before(&parts)
+}
+
 /// The variables a plain `unset [-v] NAME…` part removes; `None` for anything else (`unset -f`,
 /// `unset -n`, a name that is not one, or another command).
 fn shell_unset_names(part: &str) -> Option<Vec<String>> {
@@ -6578,10 +6609,22 @@ fn classify_bash(
             // Each part is read on its own, from its text, whether it reads a pipe, whether it
             // held a line break, and where it runs: a part repeated in the same folder
             // (`rg foo src` 250 times) is read once.
-            type Seen<'a> =
-                HashMap<(&'a str, bool, Option<Option<&'a str>>, Option<PathBuf>), Range<usize>>;
+            // A part runs without what an earlier `unset` on the line surely removed, by the
+            // whole-command pass's rule: the line's environment would raise it again.
+            let unsets = part_unsets(f, whole_ctx.line_runs_in_one_shell);
+            type Seen<'a> = HashMap<
+                (
+                    &'a str,
+                    bool,
+                    Option<Option<&'a str>>,
+                    Option<PathBuf>,
+                    &'a [String],
+                ),
+                Range<usize>,
+            >;
             let mut seen: Seen<'_> = HashMap::new();
-            for p in &f.parts {
+            for (p, unset) in f.parts.iter().zip(&unsets) {
+                part_ctx.inherited_env = ctx.inherited_env.without(unset);
                 // Track `cd` so each part is placed where it runs (details only: the level
                 // comes from the whole command above).
                 if let Some(dir) = literal_cd_target(&p.text) {
@@ -6617,6 +6660,7 @@ fn classify_bash(
                     p.sep == "|",
                     p.line_breaks.then_some(p.semis.as_deref()),
                     part_ctx.cwd.clone(),
+                    unset.as_slice(),
                 );
                 if let Some(earlier) = seen.get(&key) {
                     parts.extend_from_within(earlier.clone());

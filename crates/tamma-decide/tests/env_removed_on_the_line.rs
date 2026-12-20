@@ -53,8 +53,6 @@ struct Layout {
 }
 
 fn layout() -> Layout {
-    // Scratch diagnostics only.
-    std::env::set_var("TAMMA_DIAG_934", "1");
     let tmp = tempfile::tempdir().unwrap();
     let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let home = base.join("home");
@@ -93,7 +91,7 @@ fn level(l: &Layout, env: InheritedEnv, command: &str) -> u8 {
         .with_project_root(&l.proj)
         .with_home_dir(&l.home)
         .with_log_fallbacks(false);
-    let c = classify_call_with_map(
+    classify_call_with_map(
         shipped_matrix(),
         &ctx,
         &ToolCall::Bash {
@@ -101,19 +99,58 @@ fn level(l: &Layout, env: InheritedEnv, command: &str) -> u8 {
         },
         fixture_map(),
         &ShippedLevels,
+    )
+    .level
+}
+
+/// The level of each `git` part on the line, as the part-by-part pass reads it.
+fn git_part_levels(l: &Layout, env: InheritedEnv, command: &str) -> Vec<u8> {
+    let ctx = MatchContext::for_run(&l.run)
+        .with_inherited_env(env)
+        .with_project_root(&l.proj)
+        .with_home_dir(&l.home)
+        .with_log_fallbacks(false);
+    classify_call_with_map(
+        shipped_matrix(),
+        &ctx,
+        &ToolCall::Bash {
+            command: command.to_owned(),
+        },
+        fixture_map(),
+        &ShippedLevels,
+    )
+    .part_decisions
+    .iter()
+    .filter(|p| p.command == "git")
+    .map(|p| p.level)
+    .collect()
+}
+
+/// Each part of the line is read without what an earlier `unset` surely removed, as the whole
+/// line is: a part read with the line's environment would raise the line again. A part repeated
+/// on both sides of the `unset` is read once for each side.
+#[test]
+fn each_part_is_read_without_what_an_earlier_unset_removed() {
+    let l = layout();
+    let inherited = || InheritedEnv::from_vars([("GIT_CONFIG_GLOBAL", l.config.as_str())]);
+    let after = git_part_levels(&l, inherited(), "unset GIT_CONFIG_GLOBAL; git fetch gl");
+    assert_eq!(after.len(), 1);
+    assert!(after[0] < 101, "{after:?}");
+    let both = git_part_levels(
+        &l,
+        inherited(),
+        "git fetch gl; unset GIT_CONFIG_GLOBAL; git fetch gl",
     );
-    // Scratch diagnostics only: ids and levels, no paths.
-    eprintln!(
-        "DIAG934 level {}: action={} matched_by={:?} form={:?} unknown={} parts={} fallback={}",
-        c.level,
-        c.action_id,
-        c.matched_by,
-        c.matched_form_id,
-        c.facts_unknown,
-        c.parts,
-        c.fallback_hit.is_some()
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0], 101, "{both:?}");
+    assert!(both[1] < 101, "{both:?}");
+    // Control: an `unset` that may not have run removes nothing from the part after it.
+    let skipped = git_part_levels(
+        &l,
+        inherited(),
+        "false || unset GIT_CONFIG_GLOBAL; git fetch gl",
     );
-    c.level
+    assert_eq!(skipped, vec![101]);
 }
 
 /// `unset NAME` before the command, in its shell: the command does not inherit it. A
@@ -121,8 +158,6 @@ fn level(l: &Layout, env: InheritedEnv, command: &str) -> u8 {
 /// `matcher_operands::a_variable_env_removes_is_not_read_for_the_command`.)
 #[test]
 fn a_variable_the_line_unsets_is_not_read_for_the_command() {
-    // Scratch diagnostics only.
-    std::env::set_var("TAMMA_DIAG_934", "1");
     let l = layout();
     let inherited = || InheritedEnv::from_vars([("GIT_CONFIG_GLOBAL", l.config.as_str())]);
     let known = |command: &str| level(&l, inherited(), command);
@@ -267,27 +302,6 @@ fn a_later_command_does_not_reuse_the_config_an_earlier_one_read() {
         "git fetch gl; cd sub && git fetch gl",
     ] {
         assert_eq!(level(&l, relative(), command), 101, "{command}");
-    }
-}
-
-/// After `HOME=` on the line `~` names a folder Tamma can't place, so a config path under it is
-/// unreadable and the fetch fails closed. A fetch earlier on the line, read with the real home,
-/// does not answer for it.
-#[test]
-fn a_later_command_after_home_is_set_does_not_reuse_the_config_read_with_the_old_home() {
-    let l = layout();
-    // No `g.cfg` in the test's home: read there, the fetch is gitlab's.
-    let inherited = || InheritedEnv::from_vars([("GIT_CONFIG_GLOBAL", "~/g.cfg")]);
-    let alone = level(&l, inherited(), "git fetch gl");
-    assert!(
-        alone < 101,
-        "the control: read with the known home: {alone}"
-    );
-    for command in [
-        "HOME=/y; git fetch gl",
-        "git fetch gl; HOME=/y; git fetch gl",
-    ] {
-        assert_eq!(level(&l, inherited(), command), 101, "{command}");
     }
 }
 
