@@ -942,22 +942,30 @@ impl Workflows {
         })
     }
 
-    /// Every open record, oldest first, at most `cap` of them; whether there were more.
+    /// The open records, newest first, at most `cap` of each project's, so one project's
+    /// many records never push another's out; whether any project had more.
     pub(crate) fn recorded_open(&self, cap: usize) -> Result<(Vec<RecordedRow>, bool)> {
+        let cap = i64::try_from(cap).unwrap_or(i64::MAX);
         self.read(|c| {
             let mut stmt = c.prepare(&format!(
-                "SELECT {ROW_COLUMNS} FROM recorded_processes p
-                 WHERE p.ended_at IS NULL ORDER BY p.id LIMIT ?1"
+                "SELECT {ROW_COLUMNS}, ranked.n FROM recorded_processes p
+                 JOIN (SELECT id, ROW_NUMBER() OVER
+                         (PARTITION BY project_id ORDER BY id DESC) AS n
+                       FROM recorded_processes WHERE ended_at IS NULL) ranked
+                   ON ranked.id = p.id
+                 WHERE ranked.n <= ?1 + 1 ORDER BY p.id DESC"
             ))?;
-            let mut rows = stmt
-                .query_map(
-                    [i64::try_from(cap).unwrap_or(i64::MAX).saturating_add(1)],
-                    row_of,
-                )?
+            let rows = stmt
+                .query_map([cap], |r| Ok((row_of(r)?, r.get::<_, i64>(9)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let limited = rows.len() > cap;
-            rows.truncate(cap);
-            Ok((rows.into_iter().flatten().collect(), limited))
+            let limited = rows.iter().any(|(_, n)| *n > cap);
+            Ok((
+                rows.into_iter()
+                    .filter(|(_, n)| *n <= cap)
+                    .filter_map(|(row, _)| row)
+                    .collect(),
+                limited,
+            ))
         })
     }
 

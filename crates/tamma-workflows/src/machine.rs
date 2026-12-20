@@ -1972,7 +1972,7 @@ mod tests {
     }
 
     #[test]
-    fn a_read_ties_busy_processes_to_at_most_the_codes_cap_of_records() {
+    fn a_read_ties_busy_processes_to_each_projects_newest_records_up_to_the_codes_cap() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = crate::WorkflowsConfig::new(
             dir.path().join("workflows"),
@@ -1980,21 +1980,31 @@ mod tests {
         );
         let wf = Workflows::open(cfg, crate::events::null_sink()).unwrap();
         wf.tx(|tx| {
-            for pid in [4_100_001, 4_100_002, 4_100_003] {
+            for (project, pid) in [
+                ("proj", 4_100_001),
+                ("other", 4_100_009),
+                ("proj", 4_100_002),
+                ("proj", 4_100_003),
+            ] {
                 tx.execute(
                     "INSERT INTO recorded_processes (project_id, workflow_id, kind, pid,
                        start_time, process_group, recorded_at)
-                     VALUES ('proj', 'run', 'preview', ?1, 7, 0, '2026-12-20T00:00:00Z')",
-                    [pid],
+                     VALUES (?1, 'run', 'preview', ?2, 7, 0, '2026-12-20T00:00:00Z')",
+                    rusqlite::params![project, pid],
                 )?;
             }
             Ok(())
         })
         .unwrap();
+        let pids = |rows: &[crate::processes::RecordedRow]| -> Vec<u32> {
+            rows.iter().map(|r| r.pid).collect()
+        };
+        // Each project's newest, up to the cap: the busy project never pushes the other out.
         let (rows, limited) = wf.recorded_open(2).unwrap();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(pids(&rows), [4_100_003, 4_100_002, 4_100_009]);
         assert!(limited);
         let (rows, limited) = wf.recorded_open(3).unwrap();
-        assert_eq!((rows.len(), limited), (3, false));
+        assert_eq!(pids(&rows), [4_100_003, 4_100_002, 4_100_009, 4_100_001]);
+        assert!(!limited);
     }
 }
