@@ -611,7 +611,6 @@ export function formatAccountDisplayName(
   return `${p} ${a}`;
 }
 
-/** "Waiting for GLM Work — resumes at Tue 23:39" (local time). */
 /** How a held heavy step leaves the load gate: each ends the wait the run shows. */
 const MACHINE_GATE_ENDS = new Set(["released", "waited_out", "failed", "cancelled", "closed"]);
 
@@ -639,6 +638,7 @@ export function machineWaitText(w: { limits: string[] }): string {
   return i18n.t("machine.waiting", { limits });
 }
 
+/** "Waiting for GLM Work — resumes at Tue 23:39" (local time). */
 export function limitsWaitText(w: { accounts: string[]; resumesAt: number | null; canAutoCheck?: boolean }): string {
   const account = w.accounts.length ? w.accounts.join(", ") : i18n.t("limits.anAccount");
   if (w.resumesAt !== null) return i18n.t("limits.runWaiting", { account, time: formatResetTime(w.resumesAt) });
@@ -684,6 +684,16 @@ export function runChipText(run: WorkflowRunState, approvals: number): string {
   if (run.status === "waiting" && run.waitingForLimits) return formatStatusLabel("waiting_for_limits");
   if (run.status === "running" && run.waitingForMachine) return machineWaitText(run.waitingForMachine);
   return formatStatusLabel(run.status);
+}
+
+/** Ends the run's hold at the load gate. The project's line goes with it only while it still
+ *  says that hold (a run with a step gets its step back on the next sync). */
+function endMachineWait(state: DaemonState, run: WorkflowRunState): void {
+  const was = run.waitingForMachine;
+  if (!was) return;
+  delete run.waitingForMachine;
+  const proj = ensureProject(state, run.projectId);
+  if (was.shown !== undefined && proj.currentTask === was.shown) proj.currentTask = "";
 }
 
 /** Forgets what the run's coding run was doing (the run went on, or ended). */
@@ -852,8 +862,10 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
 
   const activeRun = waitingRun ?? runningRun;
   if (activeRun?.status === "running" && activeRun.waitingForMachine) {
-    // Held at the load gate: said whether or not the run has named its step yet.
+    // Held at the load gate: said whether or not the run has named its step yet, and kept so
+    // the hold's end clears it in the language it was shown in.
     proj.currentTask = machineWaitText(activeRun.waitingForMachine);
+    activeRun.waitingForMachine.shown = proj.currentTask;
   } else if (activeRun?.currentStageId) {
     const stageTitle = workflowStageMeta(activeRun.currentStageId).title;
     proj.currentTask = activeRun.status === "escalated"
@@ -2598,11 +2610,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         const over = Array.isArray(p["over"]) ? p["over"].filter((l): l is string => typeof l === "string") : [];
         run.waitingForMachine = { limits: over };
       } else if (outcome && MACHINE_GATE_ENDS.has(outcome)) {
-        const was = run.waitingForMachine;
-        delete run.waitingForMachine;
-        // The project's line said the hold: it goes with it (a run with a step gets its step back).
-        const proj = state.projects.find((x) => x.id === run.projectId);
-        if (was && proj?.currentTask === machineWaitText(was)) proj.currentTask = "";
+        endMachineWait(state, run);
       } else {
         return;
       }
@@ -2687,6 +2695,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!run) return;
       run.status = "failed";
       clearCodingRun(run);
+      endMachineWait(state, run);
       const failure = parseFailure(p["failure"]) ?? (str(p, "message") ? { code: str(p, "error_code") ?? "", message: str(p, "message")!, details: undefined } : undefined);
       if (failure) run.failure = failure;
       const stageId = str(p, "stage_id") ?? run.currentStageId;
@@ -2715,6 +2724,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!run) return;
       run.status = "failed";
       clearCodingRun(run);
+      endMachineWait(state, run);
       const failure =
         parseFailure(p["failure"]) ??
         (str(p, "message") ? { code: str(p, "error_code") ?? "", message: str(p, "message")!, details: undefined } : undefined);
@@ -2755,6 +2765,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       markCompletionClosed(state, run.workflowId);
       run.currentStageId = null;
       clearCodingRun(run);
+      endMachineWait(state, run);
       const reason = str(p, "reason");
       if (reason) run.reason = reason;
       for (const st of Object.values(run.stages)) {

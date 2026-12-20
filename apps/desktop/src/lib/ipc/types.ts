@@ -557,7 +557,8 @@ export interface WorkflowRunState {
    * as the gate names them (`memory`, `heavy_steps.build`…). Cleared when the step leaves the
    * gate.
    */
-  waitingForMachine?: { limits: string[] };
+  /** A heavy step the load gate holds: what it waits on, and the line the project showed for it. */
+  waitingForMachine?: { limits: string[]; shown?: string };
   /** Waiting for an account's usage to reset (every account for the step is out). */
   waitingForLimits?: { accounts: string[]; accountIds?: string[]; resumesAt: number | null; canAutoCheck?: boolean };
   /**

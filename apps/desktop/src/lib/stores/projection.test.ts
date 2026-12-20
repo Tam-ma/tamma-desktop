@@ -281,7 +281,7 @@ describe("live projection", () => {
       expect(s.workflowRuns["wf-1"]!.waitingForMachine).toBeUndefined();
       gate("held", ["memory", "heavy_steps.build"]);
       const run = s.workflowRuns["wf-1"]!;
-      expect(run.waitingForMachine).toEqual({ limits: ["memory", "heavy_steps.build"] });
+      expect(run.waitingForMachine?.limits).toEqual(["memory", "heavy_steps.build"]);
       // The limit in words, never the gate's name for it.
       expect(runChipText(run, 0)).toBe("Waiting: this computer is busy (memory, builds)");
       expect(s.projects.find((p) => p.id === "shop")?.currentTask).toBe("Waiting: this computer is busy (memory, builds)");
