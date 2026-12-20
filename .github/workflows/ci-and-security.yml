@@ -7,9 +7,6 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# Rust caches: only runs on main save them (`save-if`), and every PR restores main's. A PR's own
-# copy can be read by that PR alone, and those copies filled the repository's 10 GB limit and
-# pushed main's caches out.
 permissions:
   contents: read
 
@@ -269,6 +266,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # Every Rust cache in this file is saved only by runs on main (`save-if`), and PRs restore
+      # main's. A PR's own copy can be read by that PR alone, and those copies filled the
+      # repository's 10 GB limit and pushed main's caches out.
       # One cache for the Linux workspace jobs. Only this job saves it: Clippy and the doc
       # tests build the dependencies both ways, so it holds what the other jobs need too.
       - uses: Swatinem/rust-cache@v2
@@ -644,7 +644,12 @@ jobs:
         id: archive
         run: |
           cargo nextest archive --locked --workspace --profile ci --archive-file nextest-archive.tar.zst
-          echo "sha256=$(sha256sum nextest-archive.tar.zst | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          sha=$(sha256sum nextest-archive.tar.zst | cut -d' ' -f1)
+          if [ -z "$sha" ]; then
+            echo "::error::no sha256 for the test archive"
+            exit 1
+          fi
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
       - name: Upload test archive
         id: upload
         uses: actions/upload-artifact@v4
@@ -729,50 +734,61 @@ jobs:
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
       # A download can end short with no error: in run 50674711791 shard 3/6's copy failed to
-      # unpack ("incomplete frame"). So the copy is checked against the build job's sha256 and
-      # downloaded once more if it differs; a second bad copy fails the shard and says so.
+      # unpack ("incomplete frame"). So the copy is checked against the build job's sha256, and a
+      # missing or different copy is downloaded once more into retry/. The second copy is used
+      # where it lies, so nothing depends on deleting or replacing the first one (a virus scanner
+      # may still hold it open). A second bad copy fails the shard and says so.
       - name: Download test archive
         id: download
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: nextest-archive-windows
-      # TEMPORARY, removed before merge: damages shard 1's first copy to show the check and the
-      # second download working.
-      - name: "TEMPORARY: damage shard 1's first copy"
-        if: matrix.shard == 1
+      # TEMPORARY, removed before merge: shard 1 loses its first copy and shard 2's is cut
+      # short, to show the check and the second download working in both cases.
+      - name: "TEMPORARY: break the first copy on shards 1 and 2"
+        if: matrix.shard <= 2
         run: |
-          head -c 1000000 nextest-archive.tar.zst > damaged.tar.zst
-          mv damaged.tar.zst nextest-archive.tar.zst
+          if [ "${{ matrix.shard }}" = 1 ]; then
+            rm nextest-archive.tar.zst
+          else
+            head -c 1000000 nextest-archive.tar.zst > damaged.tar.zst
+            mv damaged.tar.zst nextest-archive.tar.zst
+          fi
       - name: Check test archive
         id: check
         env:
           WANT: ${{ needs.rust-workspace-windows.outputs.archive-sha256 }}
         run: |
+          if [ -z "$WANT" ]; then
+            echo "::error::the build job reported no sha256 for the test archive"
+            exit 1
+          fi
           got=$(sha256sum nextest-archive.tar.zst 2>/dev/null | cut -d' ' -f1 || true)
-          if [ -n "$WANT" ] && [ "$got" = "$WANT" ]; then
-            echo "ok=true" >> "$GITHUB_OUTPUT"
+          if [ "$got" = "$WANT" ]; then
+            echo "archive=nextest-archive.tar.zst" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::test archive sha256 '${got}', expected '${WANT}': downloading it again"
-            rm -f nextest-archive.tar.zst
-            echo "ok=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Download test archive (second try)
-        if: steps.check.outputs.ok != 'true'
+        if: steps.check.outputs.archive == ''
         uses: actions/download-artifact@v4
         with:
           name: nextest-archive-windows
+          path: retry
       - name: Check test archive (second try)
-        if: steps.check.outputs.ok != 'true'
+        id: recheck
+        if: steps.check.outputs.archive == ''
         env:
           WANT: ${{ needs.rust-workspace-windows.outputs.archive-sha256 }}
         run: |
-          got=$(sha256sum nextest-archive.tar.zst 2>/dev/null | cut -d' ' -f1 || true)
-          if [ -z "$WANT" ] || [ "$got" != "$WANT" ]; then
+          got=$(sha256sum retry/nextest-archive.tar.zst 2>/dev/null | cut -d' ' -f1 || true)
+          if [ "$got" != "$WANT" ]; then
             echo "::error::the test archive was damaged in both downloads: sha256 '${got}', expected '${WANT}' from the build job"
             exit 1
           fi
           echo "second download matches the build job's sha256"
+          echo "archive=retry/nextest-archive.tar.zst" >> "$GITHUB_OUTPUT"
       # One process per test with a time limit (see .config/nextest.toml): a test that hangs
       # fails by itself and the rest of the shard still runs. The archive is extracted into
       # this checkout's target folder, the same path the build job used, so paths compiled
@@ -782,7 +798,7 @@ jobs:
           TAMMA_REQUIRE_HEADLESS_CHROME: "1"
         run: >-
           cargo nextest run --profile ci
-          --archive-file nextest-archive.tar.zst
+          --archive-file ${{ steps.check.outputs.archive || steps.recheck.outputs.archive }}
           --extract-to . --extract-overwrite
           --workspace-remap .
           --partition hash:${{ matrix.shard }}/${{ strategy.job-total }}
