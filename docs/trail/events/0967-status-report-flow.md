@@ -24,18 +24,32 @@ went into the definition format. A trigger rule `each_start_runs` gives every st
 its own run: the shared-flow start otherwise answers with a run already going, which would have
 given one person's question another question's answer.
 
-The Orchestrator chat and the Overview start the flow as a shared flow. The old ids still load
-the runs recorded under them, and a plain start under any of them is refused.
+The Orchestrator chat and the Overview start the flow through `workflow.shared.run`, like any
+other caller. The old ids still load the runs recorded under them. A `workflow.start` under an
+old id starts `status.report` and records the id on the start event (`started_as`); a plain
+start of `status.report` is refused.
+
+Review changes: the steps now find each other by action, not by step id, so a definition may
+name its steps freely; the load refuses a deliverable that is not a step and status steps out
+of order. `max_gather_loops` counts loop-backs (0 gathers once; the shipped 2 is the old three
+gathers). Events carry the flow and the version the run pinned through the shared `FlowStamp`;
+a run from before the flow carries no version rather than a null one. The engine API is 2 and
+the flow needs it: an engine-1 build refuses the flow by name (tested through
+`load_for_engine`). #947 had a bug where a start used the shipped graph instead of the loaded
+one; starts now take the loaded definition.
 
 ## What we learned
 A rule that suits one shared flow (one run per project at a time) can be wrong for the next.
 Make it a trigger rule the definition sets, not engine behaviour.
 
 When a flow is renamed, its old ids have three jobs: old runs must still load, new starts under
-them must be refused, and anything that filters by id (here, "never read your own runs") must
-include them.
+them must reach the new flow, and anything that filters by id (here, "never read your own runs")
+must include them all, in every query, built from one list.
+
+Finding a step by its id ties the code to one definition's names; finding it by its action lets
+the definition own its names, and the load can check the order instead.
 
 ## Open
 - Lite and Full call it by id (TAM-128).
-- The presentation limits in `render_answer` are candidates for `answer` parameters.
+- Whether the status steps keep level 0 for every source is #968.
 - The SaaS port, through the supervisor.

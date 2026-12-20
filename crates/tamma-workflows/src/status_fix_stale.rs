@@ -284,8 +284,11 @@ fn base_payload(
     p.insert("projectId".into(), json!(wf.project_id));
     p.insert("workflowId".into(), json!(wf.workflow_id));
     // The flow and the full version the run pinned (`status.report` is a shared local flow).
+    // A run started before it was one pinned no version: the field is left out, never null.
     p.insert("flowId".into(), json!(stamp.flow_id));
-    p.insert("flowVersion".into(), json!(stamp.flow_version));
+    if let Some(version) = &stamp.flow_version {
+        p.insert("flowVersion".into(), json!(version));
+    }
     p.insert("entityKey".into(), json!(item.entity_key));
     p.insert("staleSourceId".into(), json!(item.stale_source_id));
     p.insert("staleLink".into(), json!(item.stale_link));
@@ -386,9 +389,9 @@ impl Workflows {
     ) -> Result<Step> {
         let stale_items: Vec<StaleSourceFinding> =
             crate::status_answer::output_of(wf, "status.answer")
-            .and_then(|v| v.get("stale_items"))
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
+                .and_then(|v| v.get("stale_items"))
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
         // Outcomes saved by an earlier pass of this step (an answered card, a restart).
         let mut items: Map<String, Value> = wf
             .outputs
@@ -1073,10 +1076,7 @@ mod tests {
 
         // The next pass checks again, with a new effect key, and makes the edit.
         let wf = row(&f, &id);
-        assert!(matches!(
-            fix_stale(&f, &wf).unwrap(),
-            Step::Done { .. }
-        ));
+        assert!(matches!(fix_stale(&f, &wf).unwrap(), Step::Done { .. }));
         assert_eq!(body(&f), format!("Summary\n\n{DONE_LINE}\n"));
         let edits = f.forge.stale_edits();
         assert_eq!(edits.len(), 1);
@@ -1109,10 +1109,7 @@ mod tests {
         );
 
         let wf = row(&f, &id);
-        assert!(matches!(
-            fix_stale(&f, &wf).unwrap(),
-            Step::Done { .. }
-        ));
+        assert!(matches!(fix_stale(&f, &wf).unwrap(), Step::Done { .. }));
         let flagged = events(&f, &id, STALE_FLAGGED_EVENT);
         assert_eq!(flagged.len(), 2);
         assert_eq!(
@@ -1122,10 +1119,7 @@ mod tests {
 
         // No third pass: the forge would now accept the edit, and it is never asked.
         let wf = row(&f, &id);
-        assert!(matches!(
-            fix_stale(&f, &wf).unwrap(),
-            Step::Done { .. }
-        ));
+        assert!(matches!(fix_stale(&f, &wf).unwrap(), Step::Done { .. }));
         assert!(f.forge.stale_edits().is_empty());
         assert_eq!(labels(), before);
         assert_eq!(events(&f, &id, STALE_FLAGGED_EVENT).len(), 2);
@@ -1197,10 +1191,7 @@ mod tests {
 
         // The step running again in the same run (a restart, an answered card) redoes nothing.
         let wf = row(&f, &id);
-        assert!(matches!(
-            fix_stale(&f, &wf).unwrap(),
-            Step::Done { .. }
-        ));
+        assert!(matches!(fix_stale(&f, &wf).unwrap(), Step::Done { .. }));
         assert_eq!(f.forge.stale_edits().len(), 2);
         assert_eq!(events(&f, &id, STALE_UPDATED_EVENT).len(), 2);
 

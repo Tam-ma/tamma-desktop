@@ -641,11 +641,21 @@ impl Workflows {
         match action {
             "repos.find" => self.repos_find(wf, params_of(action, params)?),
             "repos.record" => self.repos_record(wf, &params_of::<RecordParams>(action, params)?),
-            "status.classify" => self.run_status_answer(wf, stage_id, LocalOp::StatusClassify, &stamp(wf)),
-            "status.gather" => self.run_status_answer(wf, stage_id, LocalOp::StatusGather, &stamp(wf)),
-            "status.reconcile" => self.run_status_answer(wf, stage_id, LocalOp::StatusReconcile, &stamp(wf)),
-            "status.answer" => self.run_status_answer(wf, stage_id, LocalOp::StatusAnswer, &stamp(wf)),
-            "status.fix_stale" => self.run_status_answer(wf, stage_id, LocalOp::StatusFixStale, &stamp(wf)),
+            "status.classify" => {
+                self.run_status_answer(wf, stage_id, LocalOp::StatusClassify, &stamp(wf))
+            }
+            "status.gather" => {
+                self.run_status_answer(wf, stage_id, LocalOp::StatusGather, &stamp(wf))
+            }
+            "status.reconcile" => {
+                self.run_status_answer(wf, stage_id, LocalOp::StatusReconcile, &stamp(wf))
+            }
+            "status.answer" => {
+                self.run_status_answer(wf, stage_id, LocalOp::StatusAnswer, &stamp(wf))
+            }
+            "status.fix_stale" => {
+                self.run_status_answer(wf, stage_id, LocalOp::StatusFixStale, &stamp(wf))
+            }
             // `check_params` above knows every primitive: what is left is `repos.report`.
             _ => self.repos_report(wf, stage_id),
         }

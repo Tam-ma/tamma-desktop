@@ -2173,17 +2173,14 @@ fn gather_events(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<Source
         own_ids_sql()
     ))?;
     let rows = stmt
-        .query_map(
-            params![ctx.project_id, ctx.rows.event_rows as i64],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            },
-        )?
+        .query_map(params![ctx.project_id, ctx.rows.event_rows as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let truncated = truncation_note(rows.len(), ctx.rows.event_rows, "events");
     let mut out = Vec::new();
@@ -2599,15 +2596,19 @@ impl Workflows {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        // Test-only hook: inject an unverified draft claim on loop 1 so contract tests
-        // can verify that the deterministic claim-source check catches it and loops back to gather.
+        // Test-only hooks: inject an unverified draft claim on loop 1 (or on every loop) so
+        // tests can verify that the deterministic claim-source check catches it and loops back
+        // to gather, as many times as the flow allows.
         let loop_num = gather_out.get("loop").and_then(Value::as_u64).unwrap_or(1);
         #[cfg(test)]
-        if loop_num == 1 {
-            if let Ok(extra) = serde_json::from_value::<StatusClaim>(
-                input_param(wf, "inject_unsourced_claim_on_first_pass").clone(),
-            ) {
-                reconciled.claims.push(extra);
+        for (key, this_pass) in [
+            ("inject_unsourced_claim_on_first_pass", loop_num == 1),
+            ("inject_unsourced_claim_every_pass", true),
+        ] {
+            if let Ok(extra) = serde_json::from_value::<StatusClaim>(input_param(wf, key).clone()) {
+                if this_pass {
+                    reconciled.claims.push(extra);
+                }
             }
         }
         #[cfg(not(test))]
@@ -3276,6 +3277,303 @@ mod tests {
             })
             .unwrap();
         assert_eq!(retried, 1);
+    }
+
+    const SHIPPED: &str = include_str!("../flows/status.report/1.0.0.json");
+
+    /// The shipped definition with `edit` applied, as text.
+    fn edited(edit: impl FnOnce(&mut Value)) -> String {
+        let mut flow: Value = serde_json::from_str(SHIPPED).unwrap();
+        edit(&mut flow);
+        flow.to_string()
+    }
+
+    fn open_wfs(dir: &tempfile::TempDir) -> Workflows {
+        Workflows::open(
+            WorkflowsConfig::new(
+                dir.path().to_path_buf(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
+            null_sink(),
+        )
+        .unwrap()
+    }
+
+    /// A claim no source read in the run backs: the answer's check never passes.
+    fn unsourced() -> Value {
+        json!({
+            "bucket": "waiting",
+            "entity_key": "phantom",
+            "statement": "Unsourced guess",
+            "waiting_on": "You",
+            "source_id": "never-read",
+            "source_link": "memory"
+        })
+    }
+
+    /// Starts `text` as `status.report` for proj-1 without running it.
+    fn start(wfs: &Workflows, text: &str, input: Value) -> String {
+        let flows = crate::shared_flows::load(&[(DEFINITION_ID, text)]);
+        assert!(flows.broken.is_empty(), "{:?}", flows.broken);
+        let started = wfs
+            .shared_flow_run_in(
+                &flows,
+                json!({"flow_id": DEFINITION_ID, "trigger": "person-request", "wait": false,
+                       "project_id": "proj-1", "input": input}),
+                "user:owner",
+            )
+            .unwrap();
+        started["workflow_id"].as_str().unwrap().to_owned()
+    }
+
+    fn finish(wfs: &Workflows, id: &str) -> WorkflowRow {
+        assert_eq!(wfs.drive(id).unwrap(), "completed");
+        wfs.read(|c| crate::engine::load_workflow(c, id)).unwrap()
+    }
+
+    fn count(wfs: &Workflows, event_type: &str) -> i64 {
+        wfs.read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM outbox WHERE event_type = ?1",
+                [event_type],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+    }
+
+    /// `n` events of proj-1 for the gather to read.
+    fn seed_events(wfs: &Workflows, n: usize) {
+        wfs.tx(|tx| {
+            for i in 0..n {
+                ev(
+                    "WORKFLOW.STAGE.COMPLETED",
+                    json!({"projectId": "proj-1", "issueId": format!("D{i}")}),
+                )
+                .tag("projectId", "proj-1")
+                .emit(tx)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn max_gather_loops_counts_the_loop_backs_and_stops_at_the_ceiling() {
+        // 0 gathers once and never loops back; above the ceiling is the ceiling.
+        for (asked, gathers) in [(0, 1), (1, 2), (MAX_LOOP_BACKS, 3), (5, 3)] {
+            let dir = tempfile::tempdir().unwrap();
+            let wfs = open_wfs(&dir);
+            let text = edited(|f| f["stages"][3]["params"]["max_gather_loops"] = json!(asked));
+            let id = start(
+                &wfs,
+                &text,
+                json!({"question": "Did we decide model-routing?",
+                       "inject_unsourced_claim_every_pass": unsourced()}),
+            );
+            let row = finish(&wfs, &id);
+            assert_eq!(
+                row.outputs["answer"]["gather_loops"].as_u64(),
+                Some(gathers),
+                "max_gather_loops {asked}"
+            );
+            assert_eq!(
+                count(&wfs, "WORKFLOW.STAGE.RETRIED"),
+                i64::try_from(gathers - 1).unwrap(),
+                "max_gather_loops {asked}"
+            );
+            // Out of loops, the unsourced claim is left out and the answer says so.
+            let reply = row.outputs["answer"]["reply"].as_str().unwrap();
+            assert!(!reply.contains("Unsourced guess"), "{reply}");
+        }
+    }
+
+    #[test]
+    fn a_flow_that_names_its_steps_otherwise_still_loops_back_to_its_gather() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = open_wfs(&dir);
+        let names = ["ask", "read", "weigh", "reply", "tidy"];
+        let text = edited(|f| {
+            for (stage, name) in f["stages"].as_array_mut().unwrap().iter_mut().zip(names) {
+                stage["stage_id"] = json!(name);
+            }
+            f["deliverable"] = json!("reply");
+        });
+        let id = start(
+            &wfs,
+            &text,
+            json!({"question": "Did we decide model-routing?",
+                   "inject_unsourced_claim_on_first_pass": unsourced()}),
+        );
+        let row = finish(&wfs, &id);
+        assert_eq!(row.outputs["reply"]["gather_loops"].as_u64(), Some(2));
+        assert_eq!(row.outputs["read"]["loop"].as_u64(), Some(2));
+        assert_eq!(
+            row.outputs["reply"]["computed_check"]["ok"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(count(&wfs, "WORKFLOW.STAGE.RETRIED"), 1);
+    }
+
+    #[test]
+    fn a_flow_asking_for_more_rows_than_the_ceiling_reads_the_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = open_wfs(&dir);
+        seed_events(&wfs, EVENT_ROWS + 1);
+        let text = edited(|f| f["stages"][1]["params"]["event_rows"] = json!(1_000_000));
+        let id = start(&wfs, &text, json!({"question": OVERVIEW_QUESTION}));
+        let row = finish(&wfs, &id);
+        let notes = row.outputs["gather"]["notes"].to_string();
+        assert!(
+            notes.contains(&format!("Searched the newest {EVENT_ROWS} events only.")),
+            "{notes}"
+        );
+    }
+
+    #[test]
+    fn a_flow_asking_for_fewer_rows_reads_fewer() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = open_wfs(&dir);
+        seed_events(&wfs, 5);
+        let text = edited(|f| f["stages"][1]["params"]["event_rows"] = json!(2));
+        let id = start(&wfs, &text, json!({"question": OVERVIEW_QUESTION}));
+        let row = finish(&wfs, &id);
+        let notes = row.outputs["gather"]["notes"].to_string();
+        assert!(
+            notes.contains("Searched the newest 2 events only."),
+            "{notes}"
+        );
+    }
+
+    #[test]
+    fn a_run_from_before_the_shared_flow_reads_and_loops_with_the_ceilings() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = open_wfs(&dir);
+        seed_events(&wfs, EVENT_ROWS + 1);
+        // A flow that would read 2 events and never loop: the old run below has none of it.
+        let text = edited(|f| {
+            f["stages"][1]["params"]["event_rows"] = json!(2);
+            f["stages"][3]["params"]["max_gather_loops"] = json!(0);
+        });
+        let id = start(
+            &wfs,
+            &text,
+            json!({"question": OVERVIEW_QUESTION,
+                   "inject_unsourced_claim_every_pass": unsourced()}),
+        );
+        // What a run recorded before #957 looks like: the old id, local steps, no parameters
+        // and no pinned version.
+        let legacy: Vec<StageDef> = [
+            ("classify", LocalOp::StatusClassify),
+            ("gather", LocalOp::StatusGather),
+            ("reconcile", LocalOp::StatusReconcile),
+            ("answer", LocalOp::StatusAnswer),
+            ("fix-stale", LocalOp::StatusFixStale),
+        ]
+        .into_iter()
+        .map(|(stage_id, op)| StageDef::Local {
+            stage_id: stage_id.into(),
+            op,
+        })
+        .collect();
+        wfs.tx(|tx| {
+            tx.execute(
+                "UPDATE workflows SET definition_id = 'status-answer', graph = ?2,
+                    params = json_remove(params, '$.input.flow_version', '$.input.trigger')
+                 WHERE workflow_id = ?1",
+                params![id, serde_json::to_string(&legacy)?],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let row = finish(&wfs, &id);
+        assert_eq!(row.definition_id, "status-answer");
+        let notes = row.outputs["gather"]["notes"].to_string();
+        assert!(
+            notes.contains(&format!("Searched the newest {EVENT_ROWS} events only.")),
+            "{notes}"
+        );
+        assert_eq!(
+            row.outputs["answer"]["gather_loops"].as_u64(),
+            Some(u64::from(MAX_GATHER_LOOPS))
+        );
+    }
+
+    #[test]
+    fn the_run_records_the_trigger_checked_not_the_one_in_its_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = open_wfs(&dir);
+        let id = start(
+            &wfs,
+            SHIPPED,
+            json!({"question": "Is it done?", "trigger": "project-added"}),
+        );
+        let row = finish(&wfs, &id);
+        assert_eq!(row.params["input"]["trigger"], "person-request");
+        assert_eq!(row.params["input"]["flow_version"], "1.0.0");
+    }
+
+    #[test]
+    fn an_earlier_status_run_under_any_id_is_left_out_of_every_read() {
+        for own in std::iter::once(DEFINITION_ID).chain(LEGACY_IDS) {
+            let c = scratch_db();
+            // Two runs of the same issue: the older would be a replaced run, the newer a run
+            // to report, and both have an event.
+            c.execute_batch(&format!(
+                "INSERT INTO workflows VALUES ('wf-s1','{own}','status-x','p1','failed',4,NULL,'2026-12-17T10:00:00Z');
+                 INSERT INTO workflows VALUES ('wf-s2','{own}','status-x','p1','completed',4,NULL,'2026-12-18T10:00:00Z');"
+            ))
+            .unwrap();
+            for id in ["wf-s1", "wf-s2"] {
+                c.execute(
+                    "INSERT INTO outbox (event_type, payload, created_at) VALUES ('WORKFLOW.STAGE.COMPLETED', ?1, '2026-12-18T10:00:00Z')",
+                    [json!({"projectId": "p1", "workflowId": id}).to_string()],
+                )
+                .unwrap();
+            }
+            let ctx = GatherCtx {
+                run_id: "wf-now",
+                project_id: "p1",
+                tokens: &[],
+                rows: GatherParams::CEILINGS,
+            };
+            let (replaced, notes) = replaced_runs(&c, &ctx).unwrap();
+            assert!(
+                replaced.is_empty() && notes.is_empty(),
+                "{own}: {replaced:?}"
+            );
+            let runs = gather_runs(&c, &ctx).unwrap();
+            assert!(runs.sources.is_empty(), "{own}: {:?}", runs.sources);
+            let events = gather_events(&c, &ctx).unwrap();
+            assert!(events.sources.is_empty(), "{own}: {:?}", events.sources);
+        }
+    }
+
+    #[test]
+    fn task_rows_is_the_number_of_cards_read() {
+        let c = scratch_db();
+        for i in 0..3 {
+            c.execute(
+                "INSERT INTO tasks VALUES (?1,'decision','wf-1','D1','p1','Pick db','','pending',NULL,1,'2026-12-18T00:00:00Z')",
+                [format!("t-{i}")],
+            )
+            .unwrap();
+        }
+        let ctx = GatherCtx {
+            run_id: "wf-now",
+            project_id: "p1",
+            tokens: &[],
+            rows: GatherParams {
+                task_rows: 1,
+                ..GatherParams::CEILINGS
+            },
+        };
+        let read = gather_tasks(&c, &ctx).unwrap();
+        assert_eq!(read.sources.len(), 1);
+        assert_eq!(
+            read.truncated.as_deref(),
+            Some("Searched the newest 1 cards and decisions only.")
+        );
     }
 
     #[test]
