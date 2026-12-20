@@ -23,7 +23,10 @@
           "browser",
           "test_runner"
         ],
-        "max_processes": 50
+        "max_processes": 50,
+        "kept_by_thread": [
+          "preview"
+        ]
       }
     },
     {
@@ -34,7 +37,9 @@
         "grace_ms": 5000,
         "kill_after_grace": true,
         "kill_confirm_ms": 2000,
-        "unverifiable_max_age_ms": 86400000
+        "unverifiable_max_age_ms": 86400000,
+        "max_passes": 3,
+        "total_wait_ms": 40000
       }
     },
     {

@@ -3602,6 +3602,7 @@ impl Workflows {
         self.cancel_cleanup(&p.workflow_id);
         // The run's own guards have ended what they hold by now; what is still open is left.
         self.stop_left_processes(&p.workflow_id);
+        self.stop_rerun_after(&p.workflow_id);
         if let Some(err) = cloud_err {
             return Err(err);
         }
@@ -11037,7 +11038,10 @@ impl Drop for AfterDrive<'_> {
         }
         match self.wf.run_is_live(self.workflow_id) {
             Ok(true) => {}
-            Ok(false) => self.wf.stop_left_processes(self.workflow_id),
+            Ok(false) => {
+                self.wf.stop_left_processes(self.workflow_id);
+                self.wf.stop_rerun_after(self.workflow_id);
+            }
             Err(e) => tracing::warn!(
                 code = e.stable_code().unwrap_or("internal"),
                 "whether the run ended was not read"

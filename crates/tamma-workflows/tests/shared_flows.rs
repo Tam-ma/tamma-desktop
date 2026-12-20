@@ -12,9 +12,10 @@ use std::sync::{Arc, Mutex};
 use common::{git, Harness};
 use serde_json::json;
 use tamma_git::repos::FoundRepo;
+use tamma_workflows::engine::StageDef;
 use tamma_workflows::shared_flows::{
-    load, shared_flow, FlowStamp, FlowVersion, OnGone, RecordSummary, RepoRegistry, DISABLED_EVENT,
-    FOUND_EVENT, REPOS_DISCOVER, REPOS_EVENT,
+    load, outcome, primitive, shared_flow, FlowStamp, FlowVersion, OnGone, RecordSummary,
+    RepoRegistry, DISABLED_EVENT, FOUND_EVENT, REPOS_DISCOVER, REPOS_EVENT,
 };
 
 /// One `record_found` call: project, relative folders, gone rule, stamp.
@@ -421,8 +422,8 @@ fn every_shipped_definition_matches_the_format_schema_and_its_file() {
     bad["stages"][0]["kind"] = json!("local");
     assert!(!validator.is_valid(&bad));
     // A trigger's skip and its outcomes, on a sample flow written for this test: both the
-    // schema and the loader refuse a skip without outcomes, outcomes without a skip, and an
-    // empty list.
+    // schema and the loader refuse a skip without outcomes, outcomes without a skip, an
+    // empty list, an outcome listed twice, a negative skip, and either given as null.
     let sample = |rule: serde_json::Value| {
         json!({
             "id": "sample.throttle",
@@ -443,6 +444,10 @@ fn every_shipped_definition_matches_the_format_schema_and_its_file() {
         json!({"skip_if_completed_within_secs": 600}),
         json!({"outcomes": ["unchanged"]}),
         json!({"skip_if_completed_within_secs": 600, "outcomes": []}),
+        json!({"skip_if_completed_within_secs": 600, "outcomes": ["unchanged", "unchanged"]}),
+        json!({"skip_if_completed_within_secs": -1, "outcomes": ["unchanged"]}),
+        json!({"skip_if_completed_within_secs": null, "outcomes": ["unchanged"]}),
+        json!({"skip_if_completed_within_secs": 600, "outcomes": null}),
     ] {
         let flow = sample(rule.clone());
         assert!(!validator.is_valid(&flow), "schema: {rule}");
@@ -453,6 +458,81 @@ fn every_shipped_definition_matches_the_format_schema_and_its_file() {
             "loader: {rule}"
         );
     }
+}
+
+/// A registry that finds nothing changed since the last record.
+#[derive(Debug)]
+struct Unchanged;
+
+impl RepoRegistry for Unchanged {
+    fn record_found(
+        &self,
+        _: &str,
+        found: &[FoundRepo],
+        _: OnGone,
+        _: &FlowStamp,
+    ) -> tamma_workflows::Result<RecordSummary> {
+        Ok(RecordSummary {
+            active: u32::try_from(found.len()).unwrap(),
+            repo_ids: found.iter().map(|f| f.repo_id.clone()).collect(),
+            ..RecordSummary::default()
+        })
+    }
+}
+
+#[test]
+fn every_outcome_a_step_gives_is_one_its_primitive_lists() {
+    // Each step of the shipped flow, with its primitive.
+    let steps: Vec<_> = shared_flow(REPOS_DISCOVER)
+        .unwrap()
+        .stages
+        .iter()
+        .map(|stage| match stage {
+            StageDef::Action {
+                stage_id, action, ..
+            } => (stage_id.as_str(), primitive(action).unwrap()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let mut given = std::collections::BTreeSet::new();
+    let mut check = |out: &serde_json::Value| {
+        assert_eq!(out["status"], "completed", "{out}");
+        for (stage_id, p) in &steps {
+            let said = out["outputs"][stage_id]["outcome"].as_str().unwrap();
+            assert!(p.outcomes.contains(&said), "{} gave {said}: {out}", p.id);
+            given.insert((p.id, said.to_owned()));
+        }
+    };
+    // Found, recorded, changed.
+    let h = harness();
+    let (wf, _) = open(&h, &project(&h), false);
+    check(&run(&wf, "person-request"));
+    // Found, recorded, unchanged.
+    let h = harness();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    wf.set_repo_registry(Arc::new(Unchanged));
+    check(&run(&wf, "person-request"));
+    // Found, then no list to record in: failed, failed.
+    let h = harness();
+    let root = project(&h);
+    let wf = h.open();
+    wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
+    check(&run(&wf, "person-request"));
+    // A search that cannot run: failed, skipped, failed.
+    let h = Harness::new();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    check(&run(&wf, "person-request"));
+    // Every outcome the primitives list was given, but a limited search: no test project is
+    // large or slow enough to reach the shipped flow's limits. The report's branch for it is
+    // the same `outcome::LIMITED` the list holds.
+    let listed: std::collections::BTreeSet<_> = steps
+        .iter()
+        .flat_map(|(_, p)| p.outcomes.iter().map(move |o| (p.id, (*o).to_owned())))
+        .collect();
+    let missing: Vec<_> = listed.difference(&given).collect();
+    assert_eq!(missing, [&("repos.report", outcome::LIMITED.to_owned())]);
 }
 
 #[test]

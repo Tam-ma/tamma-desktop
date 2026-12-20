@@ -45,11 +45,75 @@ pub const CHECK_FLOW: &str = "machine.load.check";
 pub const CHECKED_EVENT: &str = "MACHINE.LOAD.CHECKED";
 /// Recorded when the gate holds a heavy step, lets it go, or it leaves the queue.
 pub const HELD_EVENT: &str = "MACHINE.LOAD.HELD";
-/// The trigger `load.leftovers` starts `project.processes.stop` with.
-pub const LEFTOVERS: &str = "load-leftovers";
-/// In `load.leftovers`'s `stop_on`: the gate, holding a heavy step, starts
-/// `project.processes.stop` for the asking project's leftovers (once per hold).
+/// The trigger `load.leftovers` starts its stop flow with.
+pub const LEFTOVERS_TRIGGER: &str = "load-leftovers";
+/// In `load.leftovers`'s `stop_on`: the gate, holding a heavy step, starts the stop flow for
+/// the asking project's leftovers (once per hold).
 pub const HEAVY_HOLD: &str = "heavy-hold";
+
+/// Every `outcome` the `load.*` steps give.
+pub mod outcome {
+    pub const READ: &str = "read";
+    pub const OK: &str = "ok";
+    pub const BUSY: &str = "busy";
+    pub const UNKNOWN: &str = "unknown";
+    /// Nothing the stop flow can act on.
+    pub const NONE: &str = "none";
+    /// Counted only: the flow does not stop on this trigger.
+    pub const REPORTED: &str = "reported";
+    /// A new run of the stop flow started.
+    pub const STOP_STARTED: &str = "stop_started";
+    /// No new run started; `reason` says why.
+    pub const STOP_NOT_STARTED: &str = "stop_not_started";
+    /// The stop flow is not installed or is off: nothing was counted or stopped.
+    pub const UNAVAILABLE: &str = "unavailable";
+}
+
+/// `load.read`: the machine now, each busy process tied to what started it.
+pub const READ: crate::shared_flows::Primitive = crate::shared_flows::Primitive {
+    id: "load.read",
+    action_key: "platform-task:machine.load.read",
+    mutating: false,
+    title: "Read how busy this computer is",
+    outcomes: &[outcome::READ],
+    after: &[],
+};
+
+/// `load.judge`: the reading against the flow's limits.
+pub const JUDGE: crate::shared_flows::Primitive = crate::shared_flows::Primitive {
+    id: "load.judge",
+    action_key: "platform-task:machine.load.read",
+    mutating: false,
+    title: "Judge the reading against the flow's limits",
+    outcomes: &[outcome::OK, outcome::BUSY, outcome::UNKNOWN],
+    after: &["load.read"],
+};
+
+/// `load.leftovers`: counting, and on the flow's triggers stopping, what ended runs left.
+pub const LEFTOVERS: crate::shared_flows::Primitive = crate::shared_flows::Primitive {
+    id: "load.leftovers",
+    action_key: "effect:process.stop.recorded",
+    mutating: true,
+    title: "Stop the processes Tamma's ended runs left behind?",
+    outcomes: &[
+        outcome::NONE,
+        outcome::REPORTED,
+        outcome::STOP_STARTED,
+        outcome::STOP_NOT_STARTED,
+        outcome::UNAVAILABLE,
+    ],
+    after: &["load.read"],
+};
+
+/// `load.report`: the check's result in counts.
+pub const REPORT: crate::shared_flows::Primitive = crate::shared_flows::Primitive {
+    id: "load.report",
+    action_key: "platform-task:machine.load.read",
+    mutating: false,
+    title: "Report how busy this computer is",
+    outcomes: &[outcome::OK, outcome::BUSY, outcome::UNKNOWN],
+    after: &["load.judge"],
+};
 
 const MB: u64 = 1024 * 1024;
 
@@ -72,6 +136,8 @@ pub struct Ceilings {
     /// The most heavy steps of one kind at once.
     pub max_heavy_of_kind: u32,
     pub queue_wait_ms: u64,
+    /// The shortest queue wait (a floor: a flow cannot fail or let a step go at its first look).
+    pub min_queue_wait_ms: u64,
     pub recheck_ms: u64,
     /// The shortest look-again interval (a floor, so a flow cannot make the gate spin).
     pub min_recheck_ms: u64,
@@ -90,6 +156,7 @@ pub const CEILINGS: Ceilings = Ceilings {
     max_heavy_steps: 16,
     max_heavy_of_kind: 16,
     queue_wait_ms: 3_600_000,
+    min_queue_wait_ms: 1_000,
     recheck_ms: 60_000,
     min_recheck_ms: 250,
     recorded_open: 1_000,
@@ -188,6 +255,34 @@ pub struct KindLimit {
     pub max: u32,
 }
 
+/// A step asking the gate for a place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeavyStep<'a> {
+    Kind(HeavyKind),
+    /// A project check of this family (`tests`, `lint`, `build`): the flow's `checks` say
+    /// which kind it counts as.
+    Check(&'a str),
+}
+
+impl From<HeavyKind> for HeavyStep<'_> {
+    fn from(kind: HeavyKind) -> Self {
+        Self::Kind(kind)
+    }
+}
+
+/// The kind each family of project checks counts as. A family left out counts as the heaviest
+/// kind ([`JudgeParams::kind_of`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckKinds {
+    #[serde(default)]
+    pub tests: Option<HeavyKind>,
+    #[serde(default)]
+    pub lint: Option<HeavyKind>,
+    #[serde(default)]
+    pub build: Option<HeavyKind>,
+}
+
 /// How many heavy steps of each kind may run at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -218,6 +313,43 @@ impl HeavyLimits {
             mutation_run: c(self.mutation_run),
             browser: c(self.browser),
         }
+    }
+}
+
+/// A value the gate reads, and the limit on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Measure {
+    Cpu,
+    Memory,
+    Disk,
+}
+
+/// One limit of the gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Limit {
+    Of(Measure),
+    /// Heavy steps of every kind together.
+    HeavySteps,
+    /// Heavy steps of one kind.
+    HeavyKind(HeavyKind),
+}
+
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Of(Measure::Cpu) => f.write_str("cpu"),
+            Self::Of(Measure::Memory) => f.write_str("memory"),
+            Self::Of(Measure::Disk) => f.write_str("disk"),
+            Self::HeavySteps => f.write_str("heavy_steps"),
+            Self::HeavyKind(kind) => write!(f, "heavy_steps.{}", kind.as_str()),
+        }
+    }
+}
+
+impl Serialize for Limit {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_str(self)
     }
 }
 
@@ -267,6 +399,7 @@ pub struct JudgeParams {
     pub min_free_disk_mb: u64,
     pub max_heavy_steps: u32,
     pub heavy: HeavyLimits,
+    pub checks: CheckKinds,
     pub queue_wait_ms: u64,
     pub recheck_ms: u64,
     pub on_unknown: UnknownRules,
@@ -287,10 +420,17 @@ impl JudgeParams {
             min_free_disk_mb: self.min_free_disk_mb.max(CEILINGS.min_free_disk_mb),
             max_heavy_steps: self.max_heavy_steps.clamp(1, CEILINGS.max_heavy_steps),
             heavy: self.heavy.clamped(),
-            queue_wait_ms: self.queue_wait_ms.min(CEILINGS.queue_wait_ms),
+            queue_wait_ms: self
+                .queue_wait_ms
+                .clamp(CEILINGS.min_queue_wait_ms, CEILINGS.queue_wait_ms),
             recheck_ms: self
                 .recheck_ms
                 .clamp(CEILINGS.min_recheck_ms, CEILINGS.recheck_ms),
+            // A step never writes to a disk that stayed full: no flow can let it go on.
+            on_timeout: TimeoutRules {
+                disk: OnTimeout::Fail,
+                ..self.on_timeout
+            },
             ..*self
         }
     }
@@ -311,6 +451,7 @@ impl JudgeParams {
                 mutation_run: kind,
                 browser: kind,
             },
+            checks: CheckKinds::default(),
             queue_wait_ms: CEILINGS.queue_wait_ms,
             recheck_ms: CEILINGS.recheck_ms,
             on_unknown: UnknownRules {
@@ -327,20 +468,42 @@ impl JudgeParams {
         }
     }
 
-    fn on_unknown(&self, limit: &str) -> OnUnknown {
-        match limit {
-            "cpu" => self.on_unknown.cpu,
-            "memory" => self.on_unknown.memory,
-            _ => self.on_unknown.disk,
+    /// The kind `step` counts as: its own, or the one the flow gives its family of checks. A
+    /// family the flow gives none counts as the kind with the fewest places (a build among
+    /// equals): never as a lighter one.
+    fn kind_of(&self, step: HeavyStep<'_>) -> HeavyKind {
+        let family = match step {
+            HeavyStep::Kind(kind) => return kind,
+            HeavyStep::Check(family) => family,
+        };
+        let mapped = match family {
+            "tests" => self.checks.tests,
+            "lint" => self.checks.lint,
+            "build" => self.checks.build,
+            _ => None,
+        };
+        mapped.unwrap_or_else(|| {
+            HeavyKind::ALL
+                .into_iter()
+                .min_by_key(|k| (self.heavy.of(*k), *k != HeavyKind::Build))
+                .unwrap_or(HeavyKind::Build)
+        })
+    }
+
+    fn on_unknown(&self, measure: Measure) -> OnUnknown {
+        match measure {
+            Measure::Cpu => self.on_unknown.cpu,
+            Measure::Memory => self.on_unknown.memory,
+            Measure::Disk => self.on_unknown.disk,
         }
     }
 
-    fn on_timeout(&self, limit: &str) -> OnTimeout {
+    fn on_timeout(&self, limit: Limit) -> OnTimeout {
         match limit {
-            "cpu" => self.on_timeout.cpu,
-            "memory" => self.on_timeout.memory,
-            "disk" => self.on_timeout.disk,
-            _ => self.on_timeout.heavy_steps,
+            Limit::Of(Measure::Cpu) => self.on_timeout.cpu,
+            Limit::Of(Measure::Memory) => self.on_timeout.memory,
+            Limit::Of(Measure::Disk) => self.on_timeout.disk,
+            Limit::HeavySteps | Limit::HeavyKind(_) => self.on_timeout.heavy_steps,
         }
     }
 }
@@ -349,10 +512,33 @@ impl JudgeParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LeftoverParams {
-    /// The triggers on which leftovers start `project.processes.stop`. On any other trigger
-    /// they are counted and reported, never stopped. [`HEAVY_HOLD`] lets the gate start it
-    /// when it holds a heavy step.
+    /// The flow that stops leftovers (started on [`LEFTOVERS_TRIGGER`]). What it lists is what
+    /// counts as left over.
+    pub flow: String,
+    /// The triggers on which leftovers start `flow`. On any other trigger they are counted and
+    /// reported, never stopped. [`HEAVY_HOLD`] lets the gate start it when it holds a heavy
+    /// step. Each other entry is one of the check's own triggers.
     pub stop_on: Vec<String>,
+}
+
+/// Refuses a definition whose `load.leftovers` stops on a trigger the flow never starts on (a
+/// typo would silently never stop).
+pub(crate) fn check_stop_on(
+    flow: &crate::shared_flows::SharedFlow,
+) -> std::result::Result<(), String> {
+    let Some(ask) = stage_params::<LeftoverParams>(&flow.stages, LEFTOVERS.id) else {
+        return Ok(());
+    };
+    match ask
+        .stop_on
+        .iter()
+        .find(|t| *t != HEAVY_HOLD && !flow.triggers.contains_key(*t))
+    {
+        Some(unknown) => Err(format!(
+            "load.leftovers stops on {unknown}, which is neither {HEAVY_HOLD} nor a trigger of the flow"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// `load.report` takes no parameters.
@@ -626,19 +812,19 @@ pub fn mount_for(path: &str, mounts: &[String]) -> Option<usize> {
 /// unreadable (never "fine"), and what was unreadable.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Judged {
-    pub over: Vec<String>,
-    pub unknown: Vec<String>,
+    pub over: Vec<Limit>,
+    pub unknown: Vec<Measure>,
     pub unreadable: Vec<String>,
 }
 
 impl Judged {
     pub fn outcome(&self) -> &'static str {
         if !self.over.is_empty() {
-            "busy"
+            outcome::BUSY
         } else if !self.unknown.is_empty() {
-            "unknown"
+            outcome::UNKNOWN
         } else {
-            "ok"
+            outcome::OK
         }
     }
 }
@@ -662,26 +848,26 @@ pub fn judge(reading: &LoadReading, limits: &JudgeParams, running: Running) -> J
         ..Judged::default()
     };
     if running.total >= limits.max_heavy_steps {
-        j.over.push("heavy_steps".into());
+        j.over.push(Limit::HeavySteps);
     }
     if let Some((kind, n)) = running.of_kind {
         if n >= limits.heavy.of(kind) {
-            j.over.push(format!("heavy_steps.{}", kind.as_str()));
+            j.over.push(Limit::HeavyKind(kind));
         }
     }
     match reading.load_1m {
         Ok(load) if load > limits.max_load_per_cpu * f64::from(reading.cpus.max(1)) => {
-            j.over.push("cpu".into());
+            j.over.push(Limit::Of(Measure::Cpu));
         }
         Ok(_) => {}
-        Err(_) => j.unknown.push("cpu".into()),
+        Err(_) => j.unknown.push(Measure::Cpu),
     }
     match reading.memory {
         Ok(m) if m.available_bytes < limits.min_free_memory_mb.saturating_mul(MB) => {
-            j.over.push("memory".into());
+            j.over.push(Limit::Of(Measure::Memory));
         }
         Ok(_) => {}
-        Err(_) => j.unknown.push("memory".into()),
+        Err(_) => j.unknown.push(Measure::Memory),
     }
     let min_disk = limits.min_free_disk_mb.saturating_mul(MB);
     if reading
@@ -689,9 +875,9 @@ pub fn judge(reading: &LoadReading, limits: &JudgeParams, running: Running) -> J
         .iter()
         .any(|(_, v)| v.is_ok_and(|v| v.free_bytes < min_disk))
     {
-        j.over.push("disk".into());
+        j.over.push(Limit::Of(Measure::Disk));
     } else if reading.volumes.iter().any(|(_, v)| v.is_err()) {
-        j.unknown.push("disk".into());
+        j.unknown.push(Measure::Disk);
     }
     j
 }
@@ -746,21 +932,29 @@ struct GateState {
     /// Waiting steps, oldest first: only the first may read and take a place.
     queue: VecDeque<u64>,
     next_ticket: u64,
-    /// The last reading and when it was taken (clock ms): reused until the flow's next look.
-    last: Option<(i64, Arc<LoadReading>)>,
+    /// The last reading, what it was asked for and when it was taken (clock ms): reused until
+    /// the flow's next look, for the same volumes and process count only (another project's
+    /// disk is another reading).
+    last: Option<(GateKey, i64, Arc<LoadReading>)>,
     /// Limits a step already waited out: a later step crossing only these waits one look, not
     /// the whole wait again, until a reading shows them met.
-    exhausted: BTreeSet<String>,
+    exhausted: BTreeSet<Limit>,
     /// The daemon is shutting down: nothing more is let in.
     closed: bool,
 }
+
+/// The volumes (with none for a folder not known) and the process count a gate reading is of.
+type GateKey = (Vec<(VolumeRole, Option<PathBuf>)>, usize);
+
+/// The processes a gate reading lists: it judges none.
+const GATE_TOP: usize = 0;
 
 /// The limits the gate applies now.
 struct Policy {
     read: ReadParams,
     judge: JudgeParams,
-    /// Whether a hold starts the stop of the asking project's leftovers.
-    stop_on_hold: bool,
+    /// The flow a hold starts for the asking project's leftovers, when the check says so.
+    stop_on_hold: Option<String>,
     /// The flow's version; `None` when the gate applies the ceilings.
     version: Option<String>,
     /// Why the flow's own limits are not used.
@@ -784,7 +978,7 @@ impl LoadGate {
             read: ReadParams::ceilings(),
             judge: JudgeParams::ceilings(),
             // With the flow off, the gate only waits: it stops nothing on its own.
-            stop_on_hold: false,
+            stop_on_hold: None,
             version: None,
             off: Some(off),
         };
@@ -802,7 +996,8 @@ impl LoadGate {
                 read: read.clamped(),
                 judge: judge.clamped(),
                 stop_on_hold: stage_params::<LeftoverParams>(&flow.stages, "load.leftovers")
-                    .is_some_and(|l| l.stop_on.iter().any(|t| t == HEAVY_HOLD)),
+                    .filter(|l| l.stop_on.iter().any(|t| t == HEAVY_HOLD))
+                    .map(|l| l.flow),
                 version: Some(flow.version.to_string()),
                 off: None,
             },
@@ -1003,6 +1198,17 @@ fn done(output: Value) -> Step {
     }
 }
 
+/// Why `reply` (of `workflow.shared.run`) started no new run; `None` when it did.
+fn not_started(reply: &Value) -> Option<&str> {
+    if reply["joined"] == true {
+        Some("already_running")
+    } else if reply["skipped"] == true {
+        Some(reply["reason"].as_str().unwrap_or("skipped"))
+    } else {
+        None
+    }
+}
+
 fn ms(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
@@ -1097,7 +1303,11 @@ impl Workflows {
 
     /// Takes a place for a heavy step of `run` (see [`Self::heavy_step`]); dropping it lets the
     /// next step in.
-    pub(crate) fn heavy_permit(&self, run: Option<&str>, kind: HeavyKind) -> Result<HeavyPermit> {
+    pub(crate) fn heavy_permit<'s>(
+        &self,
+        run: Option<&str>,
+        step: impl Into<HeavyStep<'s>>,
+    ) -> Result<HeavyPermit> {
         let Some(gate) = crate::service::lock(&self.load_gate).clone() else {
             return Ok(HeavyPermit::free());
         };
@@ -1112,6 +1322,7 @@ impl Workflows {
             return Ok(HeavyPermit::free());
         }
         let policy = gate.policy();
+        let kind = policy.judge.kind_of(step.into());
         if let Some(off) = &policy.off {
             if !gate.said_disabled.swap(true, Ordering::SeqCst) {
                 self.tx(|tx| {
@@ -1172,6 +1383,7 @@ impl Workflows {
         if lookup_failed {
             self.gate_event(&asking, "lookup_failed", &Judged::default(), 0);
         }
+        let key: GateKey = (paths, GATE_TOP);
         let limits = policy.judge;
         let started = self.clock_ms();
         let full = started.saturating_add(ms(limits.queue_wait_ms));
@@ -1228,8 +1440,8 @@ impl Workflows {
             let fresh = state
                 .last
                 .as_ref()
-                .filter(|(at, _)| now.saturating_sub(*at) < recheck)
-                .map(|(_, r)| r.clone());
+                .filter(|(of, at, _)| *of == key && now.saturating_sub(*at) < recheck)
+                .map(|(.., r)| r.clone());
             let reading = match fresh {
                 Some(r) => r,
                 None => {
@@ -1244,13 +1456,13 @@ impl Workflows {
                     let r = Arc::new(self.read_load(
                         &gate.reader,
                         &gate.source,
-                        &paths,
-                        0,
+                        &key.0,
+                        key.1,
                         until,
                         &give_up,
                     ));
                     state = crate::service::lock(&gate.state);
-                    state.last = Some((self.clock_ms(), r.clone()));
+                    state.last = Some((key.clone(), self.clock_ms(), r.clone()));
                     r
                 }
             };
@@ -1260,11 +1472,11 @@ impl Workflows {
             };
             let mut judged = judge(&reading, &limits, running);
             // An unreadable limit the flow holds on counts as crossed.
-            let (hold, go): (Vec<String>, Vec<String>) = judged
+            let (hold, go): (Vec<Measure>, Vec<Measure>) = judged
                 .unknown
                 .drain(..)
-                .partition(|l| limits.on_unknown(l) == OnUnknown::Hold);
-            judged.over.extend(hold);
+                .partition(|m| limits.on_unknown(*m) == OnUnknown::Hold);
+            judged.over.extend(hold.into_iter().map(Limit::Of));
             judged.unknown = go;
             // A limit met again is no longer waited out.
             state.exhausted.retain(|l| judged.over.contains(l));
@@ -1299,12 +1511,12 @@ impl Workflows {
                 if judged
                     .over
                     .iter()
-                    .any(|l| limits.on_timeout(l) == OnTimeout::Fail)
+                    .any(|l| limits.on_timeout(*l) == OnTimeout::Fail)
                 {
                     drop(state);
                     return leave("failed", &judged);
                 }
-                state.exhausted.extend(judged.over.iter().cloned());
+                state.exhausted.extend(judged.over.iter().copied());
                 self.admit(&gate, state, ticket, kind, run);
                 self.gate_event(&asking, "waited_out", &judged, now - started);
                 return Ok(self.permit(gate, kind, run));
@@ -1312,10 +1524,8 @@ impl Workflows {
             if held.is_none() {
                 drop(state);
                 self.gate_event(&asking, "held", &judged, now - started);
-                if policy.stop_on_hold {
-                    if let Some(p) = asking.project {
-                        self.stop_leftovers_on_hold(&asking, p, &judged, now - started);
-                    }
+                if let (Some(flow), Some(p)) = (&policy.stop_on_hold, asking.project) {
+                    self.stop_leftovers_on_hold(&asking, flow, p, &judged, now - started);
                 }
                 held = Some(judged);
                 continue;
@@ -1370,7 +1580,12 @@ impl Workflows {
                 "MACHINE.LOAD.BUSY",
                 format!(
                     "the machine stayed too busy for this step: {}",
-                    judged.over.join(", ")
+                    judged
+                        .over
+                        .iter()
+                        .map(Limit::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ),
             ),
             "closed" => (
@@ -1387,54 +1602,65 @@ impl Workflows {
         Err(WorkflowError::coded(code, stable, message))
     }
 
-    /// Runs `step` as a heavy step of `run`: with the gate on, it waits in line while the
+    /// Runs `work` as a heavy step of `run`: with the gate on, it waits in line while the
     /// flow's limits are crossed, up to the flow's longest wait, then goes on or fails as the
     /// flow says. Each hold and each way out is an event. A step inside a heavy step of the
     /// same run on the same thread uses the outer step's place.
-    pub fn heavy_step<T>(
+    pub fn heavy_step<'s, T>(
         &self,
         run: Option<&str>,
-        kind: HeavyKind,
-        step: impl FnOnce() -> T,
+        step: impl Into<HeavyStep<'s>>,
+        work: impl FnOnce() -> T,
     ) -> Result<T> {
-        let _place = self.heavy_permit(run, kind)?;
-        Ok(step())
+        let _place = self.heavy_permit(run, step)?;
+        Ok(work())
     }
 
-    /// A held step's project has leftovers: starts `project.processes.stop` for them, once per
-    /// hold, and says so. The stop runs on its own; the step keeps waiting.
+    /// A held step's project has leftovers: starts `flow` for them, once per hold, and says so
+    /// when a new run started. The stop runs on its own; the step keeps waiting.
     fn stop_leftovers_on_hold(
         &self,
         asking: &Asking<'_>,
+        flow: &str,
         project: &str,
         judged: &Judged,
         waited_ms: i64,
     ) {
-        match self.leftovers_of(project) {
-            Ok(0) => {}
-            Ok(_) => {
-                let started = self.shared_flow_run(
-                    json!({
-                        "flow_id": crate::processes::STOP_FLOW,
-                        "project_id": project,
-                        "trigger": LEFTOVERS,
-                        "wait": false,
-                    }),
-                    "tamma:machine-load",
-                );
-                match started {
-                    Ok(_) => self.gate_event(asking, "leftovers_stop_started", judged, waited_ms),
-                    Err(e) => tracing::warn!(
-                        code = e.stable_code().unwrap_or("internal"),
-                        "the stop of a held step's leftovers did not start"
-                    ),
-                }
+        let started = self.leftovers_of(flow, project).and_then(|n| {
+            if n == 0 {
+                return Ok(false);
             }
+            let reply = self.start_stop_flow(flow, project, false)?;
+            if not_started(&reply).is_some() {
+                return Ok(false);
+            }
+            // The start asked the host's driver to run it; without one it runs here (its waits
+            // are capped).
+            if let Some(id) = reply["workflow_id"].as_str().filter(|_| !self.has_kicker()) {
+                self.drive(id)?;
+            }
+            Ok(true)
+        });
+        match started {
+            Ok(true) => self.gate_event(asking, "leftovers_stop_started", judged, waited_ms),
+            Ok(false) => {}
             Err(e) => tracing::warn!(
                 code = e.stable_code().unwrap_or("internal"),
-                "a held step's leftovers were not read"
+                "a held step's leftovers were not stopped"
             ),
         }
+    }
+
+    fn start_stop_flow(&self, flow: &str, project: &str, wait: bool) -> Result<Value> {
+        self.shared_flow_run(
+            json!({
+                "flow_id": flow,
+                "project_id": project,
+                "trigger": LEFTOVERS_TRIGGER,
+                "wait": wait,
+            }),
+            "tamma:machine-load",
+        )
     }
 
     fn gate_event(&self, asking: &Asking<'_>, outcome: &str, judged: &Judged, waited_ms: i64) {
@@ -1475,12 +1701,15 @@ impl Workflows {
         if pid == std::process::id() {
             return Ok(Owner::Tamma);
         }
-        let Seen::Alive(start) = self.process_control().seen(pid) else {
+        let control = self.process_control();
+        let Seen::Alive(start) = control.seen(pid) else {
             return Ok(Owner::NotTammas);
         };
+        // The boot too: after a restart another process can have the id and the start time.
+        let boot = control.boot_id();
         if let Some(row) = recorded
             .iter()
-            .find(|r| r.pid == pid && r.start_time == start)
+            .find(|r| r.pid == pid && r.start_time == start && boot.is_some() && r.boot_id == boot)
         {
             return Ok(if row.project_id == project_id {
                 Owner::Recorded {
@@ -1515,14 +1744,19 @@ impl Workflows {
         })
     }
 
-    /// How many of `project_id`'s open records are left over: their run ended, and their
-    /// thread, when they have one, too.
-    fn leftovers_of(&self, project_id: &str) -> Result<usize> {
-        Ok(self
-            .open_records(project_id)?
-            .into_iter()
-            .filter(|(row, live)| !self.still_owned(row, *live))
-            .count())
+    /// How many of `project_id`'s open records the stop flow `flow` can act on now: what its
+    /// own `processes.list` step would pick, and can be verified. An error when `flow` is not
+    /// installed or is off, or lists nothing.
+    fn leftovers_of(&self, flow: &str, project_id: &str) -> Result<usize> {
+        let ask = crate::shared_flows::loaded()
+            .flow(flow)
+            .and_then(|f| {
+                stage_params::<crate::processes::ListParams>(&f.stages, crate::processes::LIST.id)
+            })
+            .ok_or_else(|| {
+                WorkflowError::invalid(format!("the stop flow {flow} is not available"))
+            })?;
+        self.stoppable(project_id, &ask)
     }
 
     /// `load.read`: the machine now, each busy process tied to what started it. A read.
@@ -1551,9 +1785,8 @@ impl Workflows {
                 "owner": owner,
             }));
         }
-        let leftovers = self.leftovers_of(&wf.project_id)?;
         Ok(done(json!({
-            "outcome": "read",
+            "outcome": outcome::READ,
             "cpus": reading.cpus,
             "load_1m": reading.load_1m.ok(),
             "memory_total_mb": reading.memory.ok().map(|m| m.total_bytes / MB),
@@ -1566,7 +1799,6 @@ impl Workflows {
             }).collect::<Vec<_>>(),
             "busiest": busiest,
             "owners": owners,
-            "leftovers": leftovers,
             "recorded_limited": recorded_limited,
             "unreadable": reading.unreadable_fields(),
             "applied": ask,
@@ -1644,38 +1876,45 @@ impl Workflows {
         })))
     }
 
-    /// `load.leftovers`: the project's recorded processes whose run ended. On a trigger the
-    /// flow lists in `stop_on` it starts `project.processes.stop` (`load-leftovers`); on any
-    /// other it only counts them.
+    /// `load.leftovers`: the project's records the stop flow (`flow`) can act on. On a trigger
+    /// the check lists in `stop_on` it starts that flow; on any other it only counts them.
     pub(crate) fn load_leftovers(
         &self,
         wf: &WorkflowRow,
         stamp: &FlowStamp,
-        read: &Value,
         ask: &LeftoverParams,
     ) -> Result<Step> {
-        let leftovers = read["leftovers"].as_u64().unwrap_or(0);
+        let leftovers = match self.leftovers_of(&ask.flow, &wf.project_id) {
+            Ok(n) => n,
+            Err(e) => {
+                return Ok(done(json!({
+                    "outcome": outcome::UNAVAILABLE,
+                    "leftovers": null,
+                    "reason": e.message,
+                })))
+            }
+        };
         if leftovers == 0 {
-            return Ok(done(json!({"outcome": "none", "leftovers": 0})));
+            return Ok(done(json!({"outcome": outcome::NONE, "leftovers": 0})));
         }
         let stops = stamp
             .trigger
             .as_ref()
             .is_some_and(|t| ask.stop_on.contains(t));
         if !stops {
-            return Ok(done(json!({"outcome": "reported", "leftovers": leftovers})));
+            return Ok(done(
+                json!({"outcome": outcome::REPORTED, "leftovers": leftovers}),
+            ));
         }
-        let reply = self.shared_flow_run(
-            json!({
-                "flow_id": crate::processes::STOP_FLOW,
-                "project_id": wf.project_id,
-                "trigger": LEFTOVERS,
-                "wait": true,
-            }),
-            "tamma:machine-load",
-        )?;
+        let reply = self.start_stop_flow(&ask.flow, &wf.project_id, true)?;
+        let why_not = not_started(&reply);
         Ok(done(json!({
-            "outcome": "stop_started",
+            "outcome": if why_not.is_none() {
+                outcome::STOP_STARTED
+            } else {
+                outcome::STOP_NOT_STARTED
+            },
+            "reason": why_not,
             "leftovers": leftovers,
             "stop_workflow_id": reply["workflow_id"],
             "stop_status": reply["status"],
@@ -1692,7 +1931,8 @@ impl Workflows {
         judged: &Value,
         leftovers: &Value,
     ) -> Result<Step> {
-        let outcome = judged["outcome"].as_str().unwrap_or("failed").to_owned();
+        // The loader lets no report run without its judge step, which always says one.
+        let outcome = &judged["outcome"];
         self.tx(|tx| {
             ev(
                 CHECKED_EVENT,
@@ -1708,8 +1948,9 @@ impl Workflows {
                     "unknown": judged["unknown"],
                     "unreadable": judged["unreadable"],
                     "owners": read["owners"],
-                    "leftovers": read["leftovers"],
+                    "leftovers": leftovers["leftovers"],
                     "stop": leftovers["outcome"],
+                    "stopReason": leftovers["reason"],
                 }),
             )
             .tag("projectId", &wf.project_id)
@@ -1740,6 +1981,7 @@ mod tests {
                 mutation_run: KindLimit { max: 1 },
                 browser: KindLimit { max: 1 },
             },
+            checks: CheckKinds::default(),
             queue_wait_ms: 600_000,
             recheck_ms: 5_000,
             on_unknown: UnknownRules {
@@ -1786,20 +2028,23 @@ mod tests {
             total: 2,
             of_kind: None,
         };
-        assert_eq!(judge(&calm(), &limits(), two).over, ["heavy_steps"]);
+        assert_eq!(judge(&calm(), &limits(), two).over, [Limit::HeavySteps]);
         let one_build = Running {
             total: 1,
             of_kind: Some((HeavyKind::Build, 1)),
         };
         assert_eq!(
             judge(&calm(), &limits(), one_build).over,
-            ["heavy_steps.build"]
+            [Limit::HeavyKind(HeavyKind::Build)]
         );
         let busy_cpu = LoadReading {
             load_1m: Ok(12.1),
             ..calm()
         };
-        assert_eq!(judge(&busy_cpu, &limits(), idle()).over, ["cpu"]);
+        assert_eq!(
+            judge(&busy_cpu, &limits(), idle()).over,
+            [Limit::Of(Measure::Cpu)]
+        );
         let low_memory = LoadReading {
             memory: Ok(Memory {
                 total_bytes: 16_384 * MB,
@@ -1807,7 +2052,10 @@ mod tests {
             }),
             ..calm()
         };
-        assert_eq!(judge(&low_memory, &limits(), idle()).over, ["memory"]);
+        assert_eq!(
+            judge(&low_memory, &limits(), idle()).over,
+            [Limit::Of(Measure::Memory)]
+        );
         let full_disk = LoadReading {
             volumes: vec![(
                 VolumeRole::TammaHome,
@@ -1818,7 +2066,10 @@ mod tests {
             )],
             ..calm()
         };
-        assert_eq!(judge(&full_disk, &limits(), idle()).over, ["disk"]);
+        assert_eq!(
+            judge(&full_disk, &limits(), idle()).over,
+            [Limit::Of(Measure::Disk)]
+        );
     }
 
     #[test]
@@ -1827,7 +2078,10 @@ mod tests {
         let judged = judge(&nothing, &limits(), idle());
         assert_eq!(judged.outcome(), "unknown");
         assert!(judged.over.is_empty());
-        assert_eq!(judged.unknown, ["cpu", "memory", "disk"]);
+        assert_eq!(
+            judged.unknown,
+            [Measure::Cpu, Measure::Memory, Measure::Disk]
+        );
         assert_eq!(
             judged.unreadable,
             ["load", "memory", "disk.project", "processes"]
@@ -1836,7 +2090,7 @@ mod tests {
         let mut half = calm();
         half.volumes
             .push((VolumeRole::TammaHome, Err(Unreadable::NoFolder)));
-        assert_eq!(judge(&half, &limits(), idle()).unknown, ["disk"]);
+        assert_eq!(judge(&half, &limits(), idle()).unknown, [Measure::Disk]);
     }
 
     #[test]
@@ -1884,7 +2138,10 @@ mod tests {
             min_free_memory_mb: u64::MAX,
             ..limits()
         };
-        assert_eq!(judge(&calm(), &huge, idle()).over, ["memory"]);
+        assert_eq!(
+            judge(&calm(), &huge, idle()).over,
+            [Limit::Of(Measure::Memory)]
+        );
         let read = ReadParams {
             top_processes: 1_000,
             volumes: vec![],
@@ -1893,6 +2150,51 @@ mod tests {
         .clamped();
         assert_eq!(read.top_processes, CEILINGS.top_processes);
         assert_eq!(read.read_timeout_ms, CEILINGS.min_read_timeout_ms);
+    }
+
+    /// A disk that stayed full fails the step whatever the flow asks, and no flow can skip the
+    /// wait.
+    #[test]
+    fn no_flow_loosens_the_disk_floor_or_skips_the_wait() {
+        let ask = JudgeParams {
+            queue_wait_ms: 0,
+            on_timeout: TimeoutRules {
+                disk: OnTimeout::Proceed,
+                ..limits().on_timeout
+            },
+            ..limits()
+        }
+        .clamped();
+        assert_eq!(ask.on_timeout.disk, OnTimeout::Fail);
+        assert_eq!(ask.queue_wait_ms, CEILINGS.min_queue_wait_ms);
+    }
+
+    /// A family of checks counts as the kind the flow gives it; one it gives none, or the code
+    /// does not know, as the kind with the fewest places.
+    #[test]
+    fn an_unmapped_family_of_checks_counts_as_the_heaviest_kind() {
+        let mapped = JudgeParams {
+            checks: CheckKinds {
+                tests: Some(HeavyKind::TestRun),
+                lint: Some(HeavyKind::TestRun),
+                build: None,
+            },
+            ..limits()
+        };
+        let kind = |p: &JudgeParams, family| p.kind_of(HeavyStep::Check(family));
+        assert_eq!(kind(&mapped, "tests"), HeavyKind::TestRun);
+        assert_eq!(kind(&mapped, "lint"), HeavyKind::TestRun);
+        assert_eq!(kind(&mapped, "build"), HeavyKind::Build);
+        assert_eq!(kind(&mapped, "audit"), HeavyKind::Build);
+        let mut few_tests = mapped;
+        few_tests.heavy.build.max = 3;
+        few_tests.heavy.mutation_run.max = 3;
+        few_tests.heavy.browser.max = 3;
+        assert_eq!(kind(&few_tests, "build"), HeavyKind::TestRun);
+        assert_eq!(
+            mapped.kind_of(HeavyKind::Browser.into()),
+            HeavyKind::Browser
+        );
     }
 
     fn p(pid: u32, memory_mb: u64, cpu: Option<f32>) -> BusyProcess {

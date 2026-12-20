@@ -33,6 +33,8 @@ struct Os {
     on_term: Mutex<Option<Hook>>,
     /// The OS gives no boot id.
     no_boot: std::sync::atomic::AtomicBool,
+    /// Processes go on after a `TERM`.
+    ignores_term: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Os {
@@ -75,7 +77,10 @@ impl ProcessControl for Os {
                 hook(target.pid);
             }
         }
-        self.seen.lock().unwrap().insert(target.pid, Seen::Gone);
+        if !(signal == Signal::Term && self.ignores_term.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            self.seen.lock().unwrap().insert(target.pid, Seen::Gone);
+        }
         Ok(())
     }
     fn wait_gone(&self, pid: u32, start: u64, _within: Duration) -> bool {
@@ -364,30 +369,23 @@ fn run_with(wf: &Workflows, def: &Value) -> Value {
     common::status(wf, out["workflow_id"].as_str().unwrap())
 }
 
-fn shipped() -> Value {
-    serde_json::from_str(include_str!("../flows/project.processes.stop/1.0.0.json")).unwrap()
-}
-
 #[test]
 fn a_flow_asking_for_more_than_the_ceilings_gets_the_ceilings() {
     let h = Harness::new();
     let wf = open(&h);
     wf.set_process_control(Os::with(&[]));
-    let mut def = shipped();
+    let mut def = sample();
     def["stages"][0]["params"]["max_processes"] = json!(100_000);
     def["stages"][1]["params"]["grace_ms"] = json!(3_600_000);
     def["stages"][1]["params"]["kill_confirm_ms"] = json!(3_600_000);
     def["stages"][1]["params"]["unverifiable_max_age_ms"] = json!(u64::MAX);
     let run = run_with(&wf, &def);
     let outputs = &run["outputs"];
+    assert_eq!(outputs["a"]["applied"]["max_processes"], 200, "{outputs}");
+    assert_eq!(outputs["b"]["applied"]["grace_ms"], 30_000);
+    assert_eq!(outputs["b"]["applied"]["kill_confirm_ms"], 5_000);
     assert_eq!(
-        outputs["list"]["applied"]["max_processes"], 200,
-        "{outputs}"
-    );
-    assert_eq!(outputs["stop"]["applied"]["grace_ms"], 30_000);
-    assert_eq!(outputs["stop"]["applied"]["kill_confirm_ms"], 5_000);
-    assert_eq!(
-        outputs["stop"]["applied"]["unverifiable_max_age_ms"],
+        outputs["b"]["applied"]["unverifiable_max_age_ms"],
         CEILINGS.unverifiable_max_age_ms
     );
 }
@@ -397,11 +395,11 @@ fn a_flow_asking_for_no_grace_still_asks_first() {
     let h = Harness::new();
     let wf = open(&h);
     wf.set_process_control(Os::with(&[]));
-    let mut def = shipped();
+    let mut def = sample();
     def["stages"][1]["params"]["grace_ms"] = json!(0);
     let run = run_with(&wf, &def);
     assert_eq!(
-        run["outputs"]["stop"]["applied"]["grace_ms"],
+        run["outputs"]["b"]["applied"]["grace_ms"],
         tamma_workflows::processes::MIN_GRACE_MS
     );
 }
@@ -485,6 +483,69 @@ fn a_run_that_ends_while_the_flow_stops_is_picked_up_by_the_same_run() {
     let report = &h.events_of(REPORT_EVENT)[0];
     assert_eq!(report["passes"], 2, "{report}");
     assert_eq!(report["counts"]["stopped"], 2, "{report}");
+}
+
+/// Runs end while a stop run that lists only once goes on: their triggers join it after its
+/// list, so one follow-up run (one, however many triggers) picks their processes up.
+#[test]
+fn triggers_that_join_a_stop_run_get_one_follow_up_once_it_ends() {
+    let (h, _repo) = Harness::new().with_git();
+    let wf = open(&h);
+    let kicked = Arc::new(Mutex::new(Vec::new()));
+    let log = kicked.clone();
+    wf.set_kicker(Arc::new(move |id| log.lock().unwrap().push(id)));
+    let os = Os::with(&[(4242, Seen::Alive(111)), (5353, Seen::Alive(222))]);
+    wf.set_process_control(os.clone());
+    let live = live_run(&wf);
+    std::mem::forget(recording(wf.run_recorder(&live), || {
+        started(ProcessKind::Preview, 5353, true)
+    }));
+    let kept = last_record_id(&h);
+    let gone = left_behind(&h, &wf, "proj", 4242);
+    let (ending, run) = (wf.clone(), live.clone());
+    *os.on_term.lock().unwrap() = Some(Box::new(move |pid| {
+        if pid == 4242 {
+            ending
+                .workflow_cancel(json!({"workflow_id": run}), "local:test")
+                .unwrap();
+            // A second run's end, with no run row: its drive fails and still triggers.
+            ending.drive("run-gone").unwrap_err();
+        }
+    }));
+    let mut once = sample();
+    once["stages"][1]["params"]["max_passes"] = json!(1);
+    kicked.lock().unwrap().clear();
+
+    run_with(&wf, &once);
+    assert_eq!(row_end(&h, gone).as_deref(), Some("stopped"));
+    assert_eq!(row_end(&h, kept), None, "ended after this run's only list");
+
+    let follow_up: Vec<String> = kicked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|id| common::status(&wf, id)["definition_id"] == STOP_FLOW)
+        .cloned()
+        .collect();
+    assert_eq!(follow_up.len(), 1, "{follow_up:?}");
+    wf.drive(&follow_up[0]).unwrap();
+    assert_eq!(row_end(&h, kept).as_deref(), Some("stopped"));
+    let triggers: Vec<Value> = h
+        .events_of(REPORT_EVENT)
+        .iter()
+        .map(|e| e["trigger"].clone())
+        .collect();
+    assert_eq!(triggers, ["person-request", "run-ended"]);
+    assert_eq!(
+        kicked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|id| common::status(&wf, id)["definition_id"] == STOP_FLOW)
+            .count(),
+        1,
+        "the follow-up starts no other"
+    );
 }
 
 #[test]
@@ -636,47 +697,82 @@ mod os {
 }
 
 /// A record whose process the OS cannot verify stays open (nothing is signalled on a guess)
-/// until it is as old as the flow allows; then it is closed, unsignalled, and that is said.
+/// until it has been unverifiable for the flow's age, counted from the first time it could not
+/// be verified, never from when it was recorded. Then it is closed, unsignalled, and said.
 #[test]
-fn an_unverifiable_record_is_closed_unsignalled_once_it_is_the_flows_age() {
-    for (age, def) in [
-        (86_400_000, shipped()),
-        (7_200_000, {
-            let mut def = shipped();
-            def["stages"][1]["params"]["unverifiable_max_age_ms"] = json!(7_200_000);
-            def
-        }),
-    ] {
-        let h = Harness::new();
-        let wf = open(&h);
-        let os = Os::with(&[(4242, Seen::Alive(111))]);
-        wf.set_process_control(os.clone());
-        let id = left_behind(&h, &wf, "proj", 4242);
-        os.seen.lock().unwrap().insert(4242, Seen::Unknown);
-
-        h.clock.advance(age - 1);
-        run_with(&wf, &def);
-        assert_eq!(row_end(&h, id), None, "{age}");
-        assert!(h.events_of(AGED_OUT_EVENT).is_empty(), "{age}");
-
-        h.clock.advance(1);
-        run_with(&wf, &def);
-        assert_eq!(row_end(&h, id).as_deref(), Some("aged_out"), "{age}");
-        let aged = h.events_of(AGED_OUT_EVENT);
-        assert_eq!(aged.len(), 1, "{age}");
-        assert_eq!(aged[0]["recordId"], id);
-        assert_eq!(aged[0]["maxAgeMs"], age);
-        assert_eq!(aged[0]["flowId"], STOP_FLOW);
-        assert!(os.sent().is_empty(), "{age}");
-    }
+fn an_unverifiable_record_ages_out_counting_from_its_first_unverifiable_sighting() {
+    let age: i64 = 7_200_000; // the sample's unverifiable_max_age_ms
+    let h = Harness::new();
+    let wf = open(&h);
+    let os = Os::with(&[(4242, Seen::Alive(111))]);
+    wf.set_process_control(os.clone());
+    // An old record: only now, days later, can its process not be verified.
+    let id = left_behind(&h, &wf, "proj", 4242);
+    h.clock.advance(3 * 86_400_000);
+    os.seen.lock().unwrap().insert(4242, Seen::Unknown);
+    run_with(&wf, &sample());
+    assert_eq!(
+        row_end(&h, id),
+        None,
+        "first sighting: the count starts now"
+    );
+    h.clock.advance(age - 1);
+    run_with(&wf, &sample());
+    assert_eq!(row_end(&h, id), None);
+    assert!(h.events_of(AGED_OUT_EVENT).is_empty());
+    h.clock.advance(1);
+    run_with(&wf, &sample());
+    assert_eq!(row_end(&h, id).as_deref(), Some("aged_out"));
+    let aged = h.events_of(AGED_OUT_EVENT);
+    assert_eq!(aged.len(), 1);
+    assert_eq!(aged[0]["recordId"], id);
+    assert_eq!(aged[0]["maxAgeMs"], age);
+    assert_eq!(aged[0]["flowId"], STOP_FLOW);
+    assert!(os.sent().is_empty());
 }
 
-/// The stop flow is written for this engine.
+/// A read that verifies the process clears the count: the age is unverifiable time only.
 #[test]
-fn the_stop_flow_requires_this_engine() {
+fn a_verified_read_starts_the_unverifiable_count_again() {
+    let age: i64 = 7_200_000;
+    let h = Harness::new();
+    let wf = open(&h);
+    let os = Os::with(&[(4242, Seen::Alive(111))]);
+    os.ignores_term
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    wf.set_process_control(os.clone());
+    let id = left_behind(&h, &wf, "proj", 4242);
+    // The sample asked not to kill: a verified process that outlives its TERM stays open.
+    let mut no_kill = sample();
+    no_kill["stages"][1]["params"]["kill_after_grace"] = json!(false);
+    os.seen.lock().unwrap().insert(4242, Seen::Unknown);
+    run_with(&wf, &no_kill);
+    h.clock.advance(age - 1);
+    os.seen.lock().unwrap().insert(4242, Seen::Alive(111));
+    run_with(&wf, &no_kill);
+    assert_eq!(row_end(&h, id), None, "verified and still running");
+    os.seen.lock().unwrap().insert(4242, Seen::Unknown);
+    h.clock.advance(1);
+    run_with(&wf, &no_kill);
     assert_eq!(
-        shipped()["requires"]["engine"],
-        format!(">={}", tamma_workflows::shared_flows::ENGINE_API_VERSION)
+        row_end(&h, id),
+        None,
+        "the count started again at the verified read"
+    );
+    h.clock.advance(age);
+    run_with(&wf, &no_kill);
+    assert_eq!(row_end(&h, id).as_deref(), Some("aged_out"));
+}
+
+/// A stop flow needs the engine that has its primitives: an engine-1 build refuses it by name.
+#[test]
+fn an_engine_one_build_refuses_a_stop_flow_by_name() {
+    let text = sample().to_string();
+    let flows = tamma_workflows::shared_flows::load_for_engine(&[(STOP_FLOW, text.as_str())], 1);
+    assert!(flows.flow(STOP_FLOW).is_none());
+    assert_eq!(
+        flows.broken[0].reason,
+        format!("{STOP_FLOW} 1.0.0 needs engine >=2; this engine is 1")
     );
 }
 
@@ -694,8 +790,8 @@ fn every_step_gives_an_outcome_its_primitive_declares() {
             left_behind(&h, &wf, "proj", 4242);
             os.seen.lock().unwrap().insert(4242, now);
         }
-        let run = run_with(&wf, &shipped());
-        for stage in shipped()["stages"].as_array().unwrap() {
+        let run = run_with(&wf, &sample());
+        for stage in sample()["stages"].as_array().unwrap() {
             let (id, action) = (
                 stage["stage_id"].as_str().unwrap(),
                 stage["action"].as_str().unwrap(),
@@ -720,4 +816,60 @@ fn every_step_gives_an_outcome_its_primitive_declares() {
         .map(|o| (*o).to_owned())
         .collect();
     assert_eq!(seen, declared);
+}
+
+/// A made-up stop flow for tests: the real definition lives in Tam-ma/flows.
+fn sample() -> Value {
+    json!({
+        "id": STOP_FLOW,
+        "version": "1.0.0",
+        "requires": {"engine": ">=2"},
+        "title": "Sample stop",
+        "description": "A sample flow for tests.",
+        "triggers": {"run-ended": {}, "person-request": {}, "load-leftovers": {}},
+        "stages": [
+            {"kind": "action", "stage_id": "a", "action": "processes.list",
+             "params": {"kinds": ["preview", "browser", "test_runner"], "max_processes": 7}},
+            {"kind": "action", "stage_id": "b", "action": "processes.stop",
+             "params": {"grace_ms": 300, "kill_after_grace": true, "kill_confirm_ms": 400,
+                        "unverifiable_max_age_ms": 7_200_000, "max_passes": 2,
+                        "total_wait_ms": 9_000}},
+            {"kind": "action", "stage_id": "c", "action": "processes.report", "params": {}}
+        ]
+    })
+}
+
+/// Each stop step reads the step before it: a flow missing one, or with them out of order, is
+/// refused when it loads, by name.
+#[test]
+fn a_stop_flow_missing_a_step_or_out_of_order_is_refused() {
+    let broken = |edit: &dyn Fn(&mut Vec<Value>)| {
+        let mut def = sample();
+        edit(def["stages"].as_array_mut().unwrap());
+        let text = def.to_string();
+        let flows = load(&[(STOP_FLOW, text.as_str())]);
+        assert!(flows.flow(STOP_FLOW).is_none());
+        flows.broken[0].reason.clone()
+    };
+    assert!(load(&[(STOP_FLOW, sample().to_string().as_str())])
+        .flow(STOP_FLOW)
+        .is_some());
+    let no_list = broken(&|s| {
+        s.remove(0);
+    });
+    assert!(
+        no_list.contains("processes.stop") && no_list.contains("processes.list"),
+        "{no_list}"
+    );
+    let no_stop = broken(&|s| {
+        s.remove(1);
+    });
+    assert!(
+        no_stop.contains("processes.report") && no_stop.contains("processes.stop"),
+        "{no_stop}"
+    );
+    let swapped = broken(&|s| s.swap(1, 2));
+    assert!(swapped.contains("processes.report"), "{swapped}");
+    let list_last = broken(&|s| s.rotate_left(1));
+    assert!(list_last.contains("processes.list"), "{list_last}");
 }

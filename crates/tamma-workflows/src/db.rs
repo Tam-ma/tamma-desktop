@@ -783,7 +783,8 @@ fn migrate_21(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
             process_group INTEGER NOT NULL DEFAULT 0,
             recorded_at TEXT NOT NULL,
             ended_at TEXT,
-            end_reason TEXT
+            end_reason TEXT,
+            unverifiable_since TEXT
         );
         CREATE INDEX IF NOT EXISTS recorded_processes_open
             ON recorded_processes (project_id) WHERE ended_at IS NULL;
@@ -989,7 +990,13 @@ mod tests {
         let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
         assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
         assert!(backup_path(&path, 20).exists());
-        for column in ["workflow_id", "start_time", "boot_id", "process_group"] {
+        for column in [
+            "workflow_id",
+            "start_time",
+            "boot_id",
+            "process_group",
+            "unverifiable_since",
+        ] {
             assert!(
                 has_column(&conn, "recorded_processes", column).unwrap(),
                 "{column}"

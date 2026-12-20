@@ -732,19 +732,22 @@ Return a JSON object with:
         }
     }
 
-    /// Runs `f` as a heavy step of this step's run (#959): it waits in the machine-load line
+    /// Runs `f` as a heavy step of this step's run (#959), a check of `family`: it waits in the machine-load line
     /// as the flow says, and every long-lived program it starts is recorded for the run, so a
     /// check left running after the run ends is stopped with the rest (#958). Without a run
     /// there is nothing to wait for or record against.
     fn for_run<T>(
         &self,
-        kind: tamma_workflows::machine::HeavyKind,
+        family: &str,
         f: impl FnOnce() -> T,
     ) -> Result<T, tamma_workflows::WorkflowError> {
         match (self.workflows.upgrade(), &self.workflow) {
-            (Some(w), Some(wf)) => w.heavy_step(Some(&wf.workflow_id), kind, || {
-                tamma_core::long_lived::recording(w.run_recorder(&wf.workflow_id), f)
-            }),
+            (Some(w), Some(wf)) => {
+                let step = tamma_workflows::machine::HeavyStep::Check(family);
+                w.heavy_step(Some(&wf.workflow_id), step, || {
+                    tamma_core::long_lived::recording(w.run_recorder(&wf.workflow_id), f)
+                })
+            }
             _ => Ok(f()),
         }
     }
@@ -890,11 +893,6 @@ Return a JSON object with:
                 (Some(_), None) => CheckConfinement::SandboxFailed,
                 (None, _) => CheckConfinement::Unsandboxed,
             };
-            // A build or a lint compiles the project; everything else runs its tests.
-            let kind = match family {
-                "build" | "lint" => tamma_workflows::machine::HeavyKind::Build,
-                _ => tamma_workflows::machine::HeavyKind::TestRun,
-            };
             let output = loop {
                 if !gate(confinement) {
                     return CallOutcome::blocked("governance.denied");
@@ -902,7 +900,7 @@ Return a JSON object with:
                 ran = true;
                 match (confinement, &sandbox, &scratch) {
                     (CheckConfinement::Sandboxed, Some(sandbox), Some(scratch)) => {
-                        let started = self.for_run(kind, || {
+                        let started = self.for_run(family, || {
                             run_check_confined(
                                 sandbox,
                                 scratch,
@@ -934,7 +932,8 @@ Return a JSON object with:
                     // No sandbox on this host (gated as above), or the sandbox failed and the
                     // check was allowed as an unconfirmed command.
                     _ => {
-                        match self.for_run(kind, || run_bounded(root, &argv, ctx, &self.agent_pids))
+                        match self
+                            .for_run(family, || run_bounded(root, &argv, ctx, &self.agent_pids))
                         {
                             Ok(output) => break output,
                             Err(e) => return held_out(&e),

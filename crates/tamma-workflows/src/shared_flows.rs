@@ -158,14 +158,31 @@ impl From<EngineAtLeast> for String {
 #[serde(deny_unknown_fields)]
 pub struct TriggerRule {
     /// Skip the start when a run of this flow for the project completed this recently.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skip_if_completed_within_secs: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub skip_if_completed_within_secs: Option<u64>,
     /// The outcomes of a completed run's last step that make it count for
-    /// `skip_if_completed_within_secs`. Given exactly when the skip is, never empty, and each
-    /// one an outcome the last step's primitive can give: a definition otherwise is refused
-    /// when it loads.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `skip_if_completed_within_secs`. Given exactly when the skip is, never empty, never
+    /// naming one twice, and each one an outcome the last step's primitive can give: a
+    /// definition otherwise is refused when it loads.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub outcomes: Option<Vec<String>>,
+}
+
+/// A rule field that may be left out but, when there, holds a value: `null` does not parse.
+fn given<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
 }
 
 /// One shipped shared flow.
@@ -196,6 +213,18 @@ impl SharedFlow {
     }
 }
 
+/// Every `outcome` a primitive's step gives. The steps emit these, and [`Primitive::outcomes`]
+/// lists them, so a trigger's `outcomes` are checked against what the steps really say.
+pub mod outcome {
+    pub const FOUND: &str = "found";
+    pub const RECORDED: &str = "recorded";
+    pub const SKIPPED: &str = "skipped";
+    pub const CHANGED: &str = "changed";
+    pub const UNCHANGED: &str = "unchanged";
+    pub const LIMITED: &str = "limited";
+    pub const FAILED: &str = "failed";
+}
+
 /// A primitive action a shared flow's step can name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Primitive {
@@ -208,81 +237,56 @@ pub struct Primitive {
     pub title: &'static str,
     /// Every `outcome` its step can give (a closed set).
     pub outcomes: &'static [&'static str],
+    /// The primitives whose output this one reads: each must run in an earlier step, or the
+    /// definition is refused when it loads.
+    pub after: &'static [&'static str],
 }
 
 /// Every primitive a shared flow can call.
 pub const PRIMITIVES: &[Primitive] = &[
-    Primitive {
-        id: "repos.find",
-        action_key: "platform-task:project.repos.find",
-        mutating: false,
-        title: "Look for the project's repositories",
-        outcomes: &["found", "failed"],
-    },
-    Primitive {
-        id: "repos.record",
-        action_key: "effect:project.repos.record",
-        mutating: true,
-        title: "Record the project's repositories?",
-        outcomes: &["recorded", "skipped", "failed"],
-    },
-    Primitive {
-        id: "repos.report",
-        action_key: "platform-task:project.repos.find",
-        mutating: false,
-        title: "Report the project's repositories",
-        outcomes: &["changed", "unchanged", "limited", "failed"],
-    },
-    Primitive {
-        id: "processes.list",
-        action_key: "platform-task:project.processes.list",
-        mutating: false,
-        title: "List the processes Tamma recorded for the project",
-        outcomes: &["listed"],
-    },
-    Primitive {
-        id: "processes.stop",
-        action_key: "effect:process.stop.recorded",
-        mutating: true,
-        title: "Stop the processes Tamma's runs left behind?",
-        outcomes: &["done"],
-    },
-    Primitive {
-        id: "processes.report",
-        action_key: "platform-task:project.processes.list",
-        mutating: false,
-        title: "Report the processes Tamma stopped",
-        outcomes: &["stopped", "partial", "nothing"],
-    },
-    Primitive {
-        id: "load.read",
-        action_key: "platform-task:machine.load.read",
-        mutating: false,
-        title: "Read how busy this computer is",
-        outcomes: &["read"],
-    },
-    Primitive {
-        id: "load.judge",
-        action_key: "platform-task:machine.load.read",
-        mutating: false,
-        title: "Judge the reading against the flow's limits",
-        outcomes: &["ok", "busy", "unknown"],
-    },
-    Primitive {
-        id: "load.leftovers",
-        action_key: "effect:process.stop.recorded",
-        mutating: true,
-        title: "Stop the processes Tamma's ended runs left behind?",
-        outcomes: &["none", "reported", "stop_started"],
-    },
-    Primitive {
-        id: "load.report",
-        action_key: "platform-task:machine.load.read",
-        mutating: false,
-        title: "Report how busy this computer is",
-        outcomes: &["ok", "busy", "unknown", "failed"],
-    },
+    FIND,
+    RECORD,
+    REPORT,
+    crate::processes::LIST,
+    crate::processes::STOP,
+    crate::processes::REPORT,
+    crate::machine::READ,
+    crate::machine::JUDGE,
+    crate::machine::LEFTOVERS,
+    crate::machine::REPORT,
 ];
+
+const FIND: Primitive = Primitive {
+    id: "repos.find",
+    action_key: "platform-task:project.repos.find",
+    mutating: false,
+    title: "Look for the project's repositories",
+    outcomes: &[outcome::FOUND, outcome::FAILED],
+    after: &[],
+};
+
+const RECORD: Primitive = Primitive {
+    id: "repos.record",
+    action_key: "effect:project.repos.record",
+    mutating: true,
+    title: "Record the project's repositories?",
+    outcomes: &[outcome::RECORDED, outcome::SKIPPED, outcome::FAILED],
+    after: &[],
+};
+
+const REPORT: Primitive = Primitive {
+    id: "repos.report",
+    action_key: "platform-task:project.repos.find",
+    mutating: false,
+    title: "Report the project's repositories",
+    outcomes: &[
+        outcome::CHANGED,
+        outcome::UNCHANGED,
+        outcome::LIMITED,
+        outcome::FAILED,
+    ],
+    after: &[],
+};
 
 pub fn primitive(id: &str) -> Option<&'static Primitive> {
     PRIMITIVES.iter().find(|p| p.id == id)
@@ -321,9 +325,15 @@ impl Loaded {
 /// Loads `files` (`(id, definition)`), checking each one; a bad one is set aside with its
 /// reason and never stops the others.
 pub fn load(files: &[(&str, &str)]) -> Loaded {
+    load_for_engine(files, ENGINE_API_VERSION)
+}
+
+/// [`load`] as an engine of version `engine` would: a definition needing a newer engine is
+/// refused by name.
+pub fn load_for_engine(files: &[(&str, &str)], engine: u32) -> Loaded {
     let mut loaded = Loaded::default();
     for (id, text) in files {
-        match check(id, text) {
+        match check(id, text, engine) {
             Ok(flow) => loaded.flows.push(flow),
             Err(reason) => loaded.broken.push(Broken {
                 id: (*id).to_owned(),
@@ -337,7 +347,7 @@ pub fn load(files: &[(&str, &str)]) -> Loaded {
     loaded
 }
 
-fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
+fn check(id: &str, text: &str, this_engine: u32) -> std::result::Result<SharedFlow, String> {
     let raw: Value =
         serde_json::from_str(text).map_err(|e| format!("the definition does not parse: {e}"))?;
     // The version and the engine it needs come first: a definition for a newer engine may use
@@ -365,9 +375,9 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
             ))
         }
     };
-    if engine.0 > ENGINE_API_VERSION {
+    if engine.0 > this_engine {
         return Err(format!(
-            "{id} {version} needs engine >={}; this engine is {ENGINE_API_VERSION}",
+            "{id} {version} needs engine >={}; this engine is {this_engine}",
             engine.0
         ));
     }
@@ -391,14 +401,21 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
                     "trigger {trigger} lists outcomes but never skips after a recent run"
                 ))
             }
-            (_, Some(listed)) if listed.is_empty() => {
+            (Some(_), Some(listed)) if listed.is_empty() => {
                 return Err(format!("trigger {trigger} lists no outcomes"))
             }
-            _ => {}
+            (Some(_), Some(listed)) => {
+                let mut seen = std::collections::BTreeSet::new();
+                if let Some(twice) = listed.iter().find(|o| !seen.insert(o.as_str())) {
+                    return Err(format!("trigger {trigger} lists the outcome {twice} twice"));
+                }
+            }
+            (None, None) => {}
         }
     }
     let mut ids = std::collections::BTreeSet::new();
-    let mut last_action = None;
+    let mut ran = std::collections::BTreeSet::new();
+    let mut last = None;
     for stage in &flow.stages {
         let StageDef::Action {
             stage_id,
@@ -411,17 +428,24 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
         if !ids.insert(stage_id.as_str()) {
             return Err(format!("step {stage_id} is named twice"));
         }
-        check_params(action, params).map_err(|e| format!("step {stage_id}: {e}"))?;
-        last_action = Some(action.as_str());
+        let primitive =
+            check_params(action, params).map_err(|e| format!("step {stage_id}: {e}"))?;
+        if let Some(missing) = primitive.after.iter().find(|p| !ran.contains(*p)) {
+            return Err(format!(
+                "step {stage_id} ({action}) reads a {missing} step, which must come before it"
+            ));
+        }
+        ran.insert(primitive.id);
+        last = Some(primitive);
     }
-    let Some(last) = last_action else {
+    let Some(last) = last else {
         return Err("the flow has no step".into());
     };
+    crate::machine::check_stop_on(&flow)?;
     // The outcomes a trigger counts are ones its last step's primitive can give.
-    let last = primitive(last);
     for (trigger, rule) in &flow.triggers {
         for listed in rule.outcomes.iter().flatten() {
-            if !last.is_some_and(|p| p.outcomes.contains(&listed.as_str())) {
+            if !last.outcomes.contains(&listed.as_str()) {
                 return Err(format!(
                     "trigger {trigger} counts the outcome {listed}, which the last step never gives"
                 ));
@@ -431,19 +455,28 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
     Ok(flow)
 }
 
-/// Whether `params` are what the primitive `action` takes.
-fn check_params(action: &str, params: &Value) -> Result<()> {
+/// The primitive `action` names, when `params` are what it takes.
+fn check_params(action: &str, params: &Value) -> Result<&'static Primitive> {
     match action {
-        "repos.find" => params_of::<tamma_git::repos::FindParams>(action, params).map(drop),
-        "repos.record" => params_of::<RecordParams>(action, params).map(drop),
-        "repos.report" => params_of::<ReportParams>(action, params).map(drop),
-        "processes.list" => params_of::<crate::processes::ListParams>(action, params).map(drop),
-        "processes.stop" => params_of::<crate::processes::StopParams>(action, params).map(drop),
-        "processes.report" => params_of::<crate::processes::ReportParams>(action, params).map(drop),
-        "load.read" => params_of::<crate::machine::ReadParams>(action, params).map(drop),
-        "load.judge" => params_of::<crate::machine::JudgeParams>(action, params).map(drop),
-        "load.leftovers" => params_of::<crate::machine::LeftoverParams>(action, params).map(drop),
-        "load.report" => params_of::<crate::machine::ReportParams>(action, params).map(drop),
+        "repos.find" => params_of::<tamma_git::repos::FindParams>(action, params).map(|_| &FIND),
+        "repos.record" => params_of::<RecordParams>(action, params).map(|_| &RECORD),
+        "repos.report" => params_of::<ReportParams>(action, params).map(|_| &REPORT),
+        "processes.list" => params_of::<crate::processes::ListParams>(action, params)
+            .map(|_| &crate::processes::LIST),
+        "processes.stop" => params_of::<crate::processes::StopParams>(action, params)
+            .map(|_| &crate::processes::STOP),
+        "processes.report" => params_of::<crate::processes::ReportParams>(action, params)
+            .map(|_| &crate::processes::REPORT),
+        "load.read" => {
+            params_of::<crate::machine::ReadParams>(action, params).map(|_| &crate::machine::READ)
+        }
+        "load.judge" => {
+            params_of::<crate::machine::JudgeParams>(action, params).map(|_| &crate::machine::JUDGE)
+        }
+        "load.leftovers" => params_of::<crate::machine::LeftoverParams>(action, params)
+            .map(|_| &crate::machine::LEFTOVERS),
+        "load.report" => params_of::<crate::machine::ReportParams>(action, params)
+            .map(|_| &crate::machine::REPORT),
         other => Err(WorkflowError::invalid(format!(
             "no primitive action named {other}"
         ))),
@@ -582,6 +615,8 @@ fn counts_as_recent(flow: &SharedFlow, rule: &TriggerRule, outputs: &str) -> boo
         .last()
         .and_then(|last| steps.get(last.id()))
         .and_then(|step| step["outcome"].as_str())
+        // A rule asked this always lists its outcomes: only a trigger with a skip asks, and
+        // the loader refuses a skip without them.
         .is_some_and(|o| rule.outcomes.iter().flatten().any(|listed| listed == o))
 }
 
@@ -656,12 +691,7 @@ impl Workflows {
             "load.judge" => {
                 self.load_judge(&output_of(wf, "load.read"), &params_of(action, params)?)
             }
-            "load.leftovers" => self.load_leftovers(
-                wf,
-                &stamp(wf),
-                &output_of(wf, "load.read"),
-                &params_of(action, params)?,
-            ),
+            "load.leftovers" => self.load_leftovers(wf, &stamp(wf), &params_of(action, params)?),
             "load.report" => self.load_report(
                 wf,
                 stage_id,
@@ -676,7 +706,7 @@ impl Workflows {
     }
 
     fn repos_find(&self, wf: &WorkflowRow, ask: tamma_git::repos::FindParams) -> Result<Step> {
-        let failed = |reason: &str| Ok(done(json!({"outcome": "failed", "reason": reason})));
+        let failed = |reason: &str| Ok(done(json!({"outcome": outcome::FAILED, "reason": reason})));
         // The project's own folder, looked up by its id: never a folder a caller passed in.
         let Some(project) = self.hygiene_folder(&wf.project_id)? else {
             return failed("no_folder");
@@ -691,7 +721,7 @@ impl Workflows {
             Err(e) => return failed(find_error(&e)),
         };
         let facts = json!({
-            "outcome": "found",
+            "outcome": outcome::FOUND,
             "found": found.repos.len(),
             "limited": found.limited,
             "entries": found.entries,
@@ -762,19 +792,21 @@ impl Workflows {
     }
 
     fn repos_record(&self, wf: &WorkflowRow, ask: &RecordParams) -> Result<Step> {
-        if output_of(wf, "repos.find")["outcome"] != "found" {
+        if output_of(wf, "repos.find")["outcome"] != outcome::FOUND {
             return Ok(done(
-                json!({"outcome": "skipped", "reason": "nothing_found"}),
+                json!({"outcome": outcome::SKIPPED, "reason": "nothing_found"}),
             ));
         }
         let registry = crate::service::lock(&self.repo_registry).clone();
         let Some(registry) = registry else {
-            return Ok(done(json!({"outcome": "failed", "reason": "no_registry"})));
+            return Ok(done(
+                json!({"outcome": outcome::FAILED, "reason": "no_registry"}),
+            ));
         };
         let found = self.repos_found(&wf.workflow_id)?;
         let summary = registry.record_found(&wf.project_id, &found, ask.on_gone, &stamp(wf))?;
         let mut out = serde_json::to_value(&summary)?;
-        out["outcome"] = json!("recorded");
+        out["outcome"] = json!(outcome::RECORDED);
         Ok(done(out))
     }
 
@@ -783,24 +815,24 @@ impl Workflows {
         let record = output_of(wf, "repos.record");
         let n = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
         // Why nothing was recorded: the search's reason when it failed, else the record's.
-        let reason = if find["outcome"] == "failed" {
+        let reason = if find["outcome"] == outcome::FAILED {
             &find["reason"]
         } else {
             &record["reason"]
         };
-        let outcome = if record["outcome"] != "recorded" {
-            "failed"
+        let outcome = if record["outcome"] != outcome::RECORDED {
+            outcome::FAILED
         } else if !find["limited"].is_null() {
-            "limited"
+            outcome::LIMITED
         } else if n(&record, "added")
             + n(&record, "changed")
             + n(&record, "missing")
             + n(&record, "forgotten")
             == 0
         {
-            "unchanged"
+            outcome::UNCHANGED
         } else {
-            "changed"
+            outcome::CHANGED
         };
         let s = stamp(wf);
         self.tx(|tx| {
@@ -915,17 +947,17 @@ impl Workflows {
                 "outputs": run["outputs"],
             }))
         };
-        let workflow_id = {
+        let (workflow_id, joined) = {
             let _one_start = crate::service::lock(&self.shared_flow_starts);
             if let Some((id, ..)) = latest(true)? {
-                id
+                (id, true)
             } else {
                 if let (Some(within), Some((id, status, at, outputs))) =
                     (rule.skip_if_completed_within_secs, latest(false)?)
                 {
                     if status == "completed"
                         && counts_as_recent(flow, rule, &outputs)
-                        && self.secs_since(&at) < within
+                        && i128::from(self.secs_since(&at)) < i128::from(within)
                     {
                         return reply(&id, Some("recent"));
                     }
@@ -951,14 +983,21 @@ impl Workflows {
                     principal,
                     flow.definition(),
                 )?;
-                serde_json::from_value::<String>(started["workflow_id"].clone())?
+                (
+                    serde_json::from_value::<String>(started["workflow_id"].clone())?,
+                    false,
+                )
             }
         };
         // One driver per run: a caller that waits on a run already going waits for its driver.
         if raw["wait"].as_bool().unwrap_or(false) {
             self.drive(&workflow_id)?;
         }
-        reply(&workflow_id, None)
+        // `joined`: a run already going answered this start; its steps may have read what
+        // this trigger is about before it came.
+        let mut answer = reply(&workflow_id, None)?;
+        answer["joined"] = json!(joined);
+        Ok(answer)
     }
 }
 
@@ -1259,5 +1298,73 @@ mod tests {
         )
         .is_err());
         assert!(params_of::<ReportParams>("repos.report", &Value::Null).is_ok());
+    }
+
+    /// A small sample flow, written for these tests: one step, `last` taking `params`, and a
+    /// `project-opened` trigger with `rule`. Returns why it did not load, if it did not.
+    fn sample_refused(last: &str, params: Value, rule: Value) -> Option<String> {
+        let text = json!({
+            "id": "sample.throttle",
+            "version": "1.0.0",
+            "requires": {"engine": ">=1"},
+            "title": "Sample",
+            "description": "A sample flow for a test.",
+            "triggers": {"project-opened": rule},
+            "stages": [{"kind": "action", "stage_id": "last", "action": last, "params": params}],
+        })
+        .to_string();
+        let loaded = load(&[("sample.throttle", &text)]);
+        loaded.broken("sample.throttle").map(|b| b.reason.clone())
+    }
+
+    #[test]
+    fn a_trigger_rule_names_no_outcome_twice_skips_no_negative_time_and_gives_no_null() {
+        let skip = |rule: Value| sample_refused("repos.report", json!({}), rule);
+        assert_eq!(
+            skip(json!({"skip_if_completed_within_secs": 600, "outcomes": ["unchanged"]})),
+            None
+        );
+        assert_eq!(
+            skip(json!({"skip_if_completed_within_secs": 600,
+                        "outcomes": ["unchanged", "changed", "unchanged"]})),
+            Some("trigger project-opened lists the outcome unchanged twice".into())
+        );
+        for rule in [
+            json!({"skip_if_completed_within_secs": -1, "outcomes": ["unchanged"]}),
+            json!({"skip_if_completed_within_secs": null, "outcomes": ["unchanged"]}),
+            json!({"skip_if_completed_within_secs": 600, "outcomes": null}),
+            json!({"skip_if_completed_within_secs": null, "outcomes": null}),
+            json!({"skip_if_completed_within_secs": null}),
+            json!({"outcomes": null}),
+        ] {
+            let why = skip(rule.clone());
+            assert!(
+                why.as_deref()
+                    .is_some_and(|w| w.starts_with("the definition does not parse")),
+                "{rule}: {why:?}"
+            );
+        }
+        // Left out, both are fine: the trigger starts the flow every time.
+        assert_eq!(skip(json!({})), None);
+    }
+
+    #[test]
+    fn the_outcomes_a_trigger_counts_are_those_of_its_last_step() {
+        let ending_in_find = |listed: Value| {
+            sample_refused(
+                "repos.find",
+                json!({"roots": ["."], "max_depth": 1, "skip": [], "skip_case": "platform",
+                       "descend_into_repos": false, "max_entries": 10, "deadline_ms": 100}),
+                json!({"skip_if_completed_within_secs": 600, "outcomes": listed}),
+            )
+        };
+        assert_eq!(ending_in_find(json!(["found"])), None);
+        assert_eq!(
+            ending_in_find(json!(["changed"])),
+            Some(
+                "trigger project-opened counts the outcome changed, which the last step never gives"
+                    .into()
+            )
+        );
     }
 }

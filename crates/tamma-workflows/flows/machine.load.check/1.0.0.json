@@ -2,7 +2,10 @@
   "id": "machine.load.check",
   "version": "1.0.0",
   "requires": {
-    "engine": ">=2"
+    "engine": ">=2",
+    "flows": {
+      "project.processes.stop": "^1.0.0"
+    }
   },
   "title": "Check how busy this computer is",
   "description": "Read CPU load, memory, free disk on Tamma's volume and the project's, and the busiest processes, each tied to the Tamma run, thread or project that started it or marked not Tamma's. A value the computer cannot give is listed as unreadable, never taken as fine. Judge the reading against this flow's limits, which the Orchestrator also applies before heavy steps (test runs, builds, mutation runs, browser checks). Count the processes Tamma's ended runs left behind, and stop them only when a person asks.",
@@ -37,6 +40,7 @@
           "mutation_run": {"max": 1},
           "browser": {"max": 1}
         },
+        "checks": {"tests": "test_run", "lint": "build", "build": "build"},
         "queue_wait_ms": 600000,
         "recheck_ms": 5000,
         "on_unknown": {"cpu": "proceed", "memory": "proceed", "disk": "proceed"},
@@ -48,6 +52,7 @@
       "stage_id": "leftovers",
       "action": "load.leftovers",
       "params": {
+        "flow": "project.processes.stop",
         "stop_on": ["person-request", "heavy-hold"]
       }
     },
