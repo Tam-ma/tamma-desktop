@@ -36,7 +36,9 @@ Loops on the failing commit never reproduced it:
   counts every `url` and `pushurl` toward `MAX_GIT_CONFIG_ENTRIES` (10k), so the cap bounds the
   walk without timing. Before, 100k `url =` lines under one remote passed the cap.
 - The same flake class was latent in sibling tests. With the default walk budget forced to 0
-  (`TAMMA_TEST_WALK_BUDGET_MS=0`, test builds only), 45 of 808 tamma-decide tests failed. The
+  (`TAMMA_TEST_WALK_BUDGET_MS=0`), 45 of 808 tamma-decide tests failed. The variable is read
+  only with the `test-fixtures` feature, which crates turn on only in dev-dependencies. A CI
+  step checks the library without it and fails if a no-dev build turns it on. The
   review-round tests 9 to 15 now give their walks 600 s, and CI runs them at 0 ms so a new one
   fails on every run, not only on a slow runner.
 - `cargo test --test a --test b` stops at the first failing binary. Mutation runs need
@@ -51,7 +53,7 @@ Loops on the failing commit never reproduced it:
   matcher_operands, rounds 5 and 8, shell_git_commit_push, review_pr320_escapes,
   review_pr625_escapes, gridcalc_v0154_classify, read_root_original_checkout, issue_591,
   pr675_review, tabby_reader_inside_project, command_map_entries and command_map_bench. They
-  need the same budget and a place in the CI guard, in a follow-up PR.
+  need the same budget and a place in the CI guard, in a follow-up PR: #929.
 - `SYSTEM_GIT_CONFIG_PATHS` has no Windows path, so `insteadOf` rules in git's system config
   on Windows are not read. It gets its own PR.
 - Four tests failed only under full-suite load on macOS and passed alone:

@@ -312,6 +312,17 @@ jobs:
             --test review_pr155_round9 --test review_pr155_round10 --test review_pr155_round11 \
             --test review_pr155_round12 --test review_pr155_round13 --test review_pr155_round14 \
             --test review_pr155_round15
+      # `TAMMA_TEST_WALK_BUDGET_MS` and every other test-only key exist only with the
+      # `test-fixtures` feature. Shipped builds must not have it: the library must build without
+      # it, and no crate may turn it on outside its dev-dependencies.
+      - name: Shipped builds leave test fixtures out
+        if: steps.check.outputs.has_cargo == 'true'
+        run: |
+          cargo check --locked -p tamma-decide --lib
+          if cargo tree --locked --workspace -e no-dev -i tamma-decide -f '{p} {f}' | grep -n 'test-fixtures'; then
+            echo "::error::a shipped build enables tamma-decide's test-fixtures feature"
+            exit 1
+          fi
       # #316: the Linux sandbox's escape tests must run, not skip. First as the runner comes
       # (no bubblewrap: the Landlock + seccomp mechanism), then with bubblewrap installed and
       # unprivileged user namespaces allowed, where the full level must pass too.
