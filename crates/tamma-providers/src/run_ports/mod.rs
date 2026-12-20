@@ -238,17 +238,17 @@ pub fn process_is_zombie(pid: u32) -> Option<bool> {
     }
 }
 
-/// Whether process group `group` still has a process that runs: a member that is not a zombie.
-/// A zombie runs no code, so a group of zombies only waits to be collected. `None` when the OS
-/// cannot say (Windows, or the process list could not be read).
-pub fn process_group_has_live_member(group: u32) -> Option<bool> {
+/// The processes of group `group` that are not zombies (a zombie runs no code and only waits to
+/// be collected). `None` when the OS cannot say (Windows, or the process list could not be
+/// read): never an empty group on a guess.
+pub fn process_group_members(group: u32) -> Option<Vec<u32>> {
     #[cfg(target_os = "macos")]
     {
-        macos_libproc::group_has_live_member(group)
+        macos_libproc::group_members(group)
     }
     #[cfg(target_os = "linux")]
     {
-        linux_procfs::group_has_live_member(group)
+        linux_procfs::group_members(group)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {

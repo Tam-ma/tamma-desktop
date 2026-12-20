@@ -107,6 +107,12 @@ to a live turn: each record carries the instance that made it, and only the star
 counts another instance's record as a leftover. A second opener of the same file (CLI,
 tray, tests) must never do that, or it would stop the daemon's live processes.
 
+Signalling a group by its id after its leader ended needs its own floor: the id can name a
+later, unrelated group once the old one is gone. Never the daemon's own group, and only while
+every running process of it started at or after the recorded leader. A listing that reads
+nothing is not an empty group unless the OS says no such group (`killpg` with no signal,
+`ESRCH`); an unreadable `/proc` is "cannot say", never "gone".
+
 ## Open
 - A trigger for "Tamma started", apart from `run-ended` (#994).
 - Windows records nothing yet: no start time or boot id (#969).
