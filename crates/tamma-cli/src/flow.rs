@@ -62,12 +62,14 @@ pub fn check_outcome(report: &Report) -> Outcome {
         .map(|c| format!("checked {}@{} {}", c.id, c.version, c.sha256))
         .collect();
     for f in &report.findings {
-        let what = match (&f.flow, &f.version, &f.file) {
-            (Some(id), Some(v), _) => format!("{id}@{v}"),
-            (Some(id), None, _) => id.clone(),
-            (None, _, Some(file)) => file.clone(),
-            (None, _, None) => String::new(),
-        };
+        // `id@version`, `id`, or the stray file.
+        let what: String = f
+            .flow
+            .iter()
+            .cloned()
+            .chain(f.version.iter().map(|v| format!("@{v}")))
+            .chain(f.file.iter().cloned())
+            .collect();
         let mut line = format!("{}: {what}", f.code);
         if let Some(at) = &f.at {
             line.push_str(&format!(" at {at}"));

@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tamma_workflows::flow_tooling::{
     self, check, needed_bump, Against, Bump, Finding, Report, MAX_VERSION_BYTES,
 };
-use tamma_workflows::shared_flows::{SharedFlow, ENGINE_API_VERSION};
+use tamma_workflows::shared_flows::{load, SharedFlow, ENGINE_API_VERSION};
 
 /// A sample flow: report only, with one trigger.
 fn sample(id: &str, version: &str) -> Value {
@@ -138,33 +138,276 @@ fn the_format_schema_is_checked_with_a_pointer_and_never_a_value() {
     assert!(report.checked.is_empty());
 }
 
+/// For each finding code that can see a value: a definition, as text, that gives it, with a
+/// sentinel word at the value the check looked at.
+fn sentinels() -> Vec<(&'static str, String, &'static str)> {
+    let edited = |id: &str, edit: &dyn Fn(&mut Value)| {
+        let mut d = sample(id, "1.0.0");
+        edit(&mut d);
+        d.to_string()
+    };
+    let find_with = |field: &'static str, v: Value| {
+        move |d: &mut Value| {
+            let mut params = find_params();
+            params[field] = v.clone();
+            d["stages"] = json!([find_step(params)]);
+        }
+    };
+    vec![
+        ("json", r#"{"title": "zqjson" "#.to_owned(), "zqjson"),
+        ("json", r#"{"zqkey": 1, "zqkey": 2}"#.to_owned(), "zqkey"),
+        ("path", edited("sample.zqpath", &|_| {}), "zqpath"),
+        (
+            "schema",
+            edited("sample.x", &|d| d["title"] = json!(["zqschema"])),
+            "zqschema",
+        ),
+        (
+            "action",
+            edited("sample.x", &|d| {
+                d["stages"][0]["action"] = json!("zqaction.go")
+            }),
+            "zqaction",
+        ),
+        (
+            "inputs",
+            edited("sample.x", &find_with("skip_case", json!("zqinputs"))),
+            "zqinputs",
+        ),
+        (
+            "inputs",
+            edited("sample.x", &find_with("roots", json!(["/zqroot"]))),
+            "zqroot",
+        ),
+        (
+            "inputs",
+            edited("sample.x", &find_with("zqparam", json!(1))),
+            "zqparam",
+        ),
+        (
+            "floor",
+            edited("sample.x", &find_with("max_entries", json!(987_654_321))),
+            "987654321",
+        ),
+        (
+            "unreadable",
+            edited("sample.x", &|d| {
+                d["requires"]["engine"] = json!(">=98765432109")
+            }),
+            "98765432109",
+        ),
+        (
+            "outcome",
+            edited("sample.x", &|d| {
+                d["triggers"]["project-opened"] =
+                    json!({"skip_if_completed_within_secs": 60, "outcomes": ["zqoutcome"]});
+            }),
+            "zqoutcome",
+        ),
+        (
+            "step_twice",
+            edited("sample.x", &|d| {
+                d["stages"][0]["stage_id"] = json!("zqstep");
+                let step = d["stages"][0].clone();
+                d["stages"] = json!([step.clone(), step]);
+            }),
+            "zqstep",
+        ),
+        (
+            "flow_undeclared",
+            edited("sample.x", &|d| {
+                d["stages"][0]["params"] = json!({"flow": "sample.zqflow"})
+            }),
+            "zqflow",
+        ),
+    ]
+}
+
 #[test]
-fn no_finding_ever_quotes_a_value_from_the_definition() {
-    // A secret-looking value in every place a check can fail on: the schema, an action's
-    // inputs, a floor, an outcome and a required flow.
-    let secret = format!("sk-{}", "Zq9".repeat(12));
+fn no_finding_and_no_loader_reason_quotes_the_value_it_refused() {
+    for (code, text, word) in sentinels() {
+        let dir = tempfile::tempdir().unwrap();
+        write_bytes(dir.path(), "sample.x", "1.0.0", text.as_bytes());
+        let report = run(&[dir.path()], &[]);
+        assert!(
+            codes(&report).contains(&code),
+            "{code}: {:?}",
+            report.findings
+        );
+        let out = serde_json::to_string(&report).unwrap();
+        assert!(!out.contains(word), "{code}: {out}");
+        let loaded = load(&[("sample.x", &text)]);
+        let off = format!("{:?}", loaded.broken("sample.x").unwrap());
+        assert!(!off.contains(word), "{code}: {off}");
+    }
+}
+
+#[test]
+fn a_key_given_twice_is_refused_by_both_at_any_depth() {
+    let good = sample("sample.one", "1.0.0").to_string();
+    for (one, two) in [
+        (r#""title":"Sample""#, r#""title":"Other","title":"Sample""#),
+        (r#""engine":">=1""#, r#""engine":">=1","engine":">=1""#),
+        (r#""params":{}"#, r#""params":{},"params":{}"#),
+    ] {
+        let text = good.replace(one, two);
+        assert_ne!(text, good);
+        let dir = tempfile::tempdir().unwrap();
+        write_bytes(dir.path(), "sample.one", "1.0.0", text.as_bytes());
+        let report = run(&[dir.path()], &[]);
+        assert_eq!(only(&report).code, "json");
+        let reason = &load(&[("sample.one", &text)])
+            .broken("sample.one")
+            .unwrap()
+            .reason
+            .clone();
+        assert!(reason.contains("gives a key twice"), "{reason}");
+    }
+    // Every kind of value reads as before.
+    let text = r#"{"a":[null,true,-1,2,1.5,"x",{"b":{}}]}"#;
+    assert_eq!(
+        flow_tooling::parse_json(text.as_bytes()).unwrap(),
+        serde_json::from_str::<Value>(text).unwrap()
+    );
+}
+
+#[test]
+fn params_every_search_refuses_are_refused_by_both() {
+    let catalog = flow_tooling::catalog();
+    let find = catalog["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "repos.find")
+        .unwrap();
+    let schema = jsonschema::validator_for(&find["inputs"]).unwrap();
+    let refuse = [
+        ("roots", json!(["/etc"]), "/stages/0/params/roots/0"),
+        ("roots", json!([".", "../x"]), "/stages/0/params/roots/1"),
+        ("roots", json!(["a/../.."]), "/stages/0/params/roots/0"),
+        ("roots", json!(["C:/x"]), "/stages/0/params/roots/0"),
+        ("roots", json!([""]), "/stages/0/params/roots/0"),
+        ("roots", json!([]), "/stages/0/params/roots"),
+        ("skip", json!(["a/b"]), "/stages/0/params/skip/0"),
+        ("skip", json!(["a\\b"]), "/stages/0/params/skip/0"),
+        ("skip", json!([""]), "/stages/0/params/skip/0"),
+    ];
+    for (field, v, at) in &refuse {
+        let mut params = find_params();
+        params[field] = v.clone();
+        let asked: tamma_git::repos::FindParams = serde_json::from_value(params.clone()).unwrap();
+        assert!(asked.refused().is_some(), "the search takes {v}");
+        let mut bad = sample("sample.one", "1.0.0");
+        bad["stages"] = json!([find_step(params)]);
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "sample.one", "1.0.0", &bad);
+        let report = run(&[dir.path()], &[]);
+        let f = only(&report);
+        assert_eq!((f.code, f.at.as_deref()), ("inputs", Some(*at)), "{v}");
+        let loaded = load(&[("sample.one", &bad.to_string())]);
+        assert!(loaded.broken("sample.one").is_some(), "{v}");
+    }
+    for (field, v) in [
+        (
+            "roots",
+            json!([".", "web", "a/b", ".hidden", "..odd", "./x"]),
+        ),
+        ("skip", json!([".*", "node_modules", "a b"])),
+        ("skip", json!([])),
+    ] {
+        let mut params = find_params();
+        params[field] = v.clone();
+        let asked: tamma_git::repos::FindParams = serde_json::from_value(params.clone()).unwrap();
+        assert_eq!(asked.refused(), None, "{v}");
+        assert!(schema.is_valid(&params), "{v}");
+    }
+}
+
+#[test]
+fn only_so_many_problems_are_listed_and_the_rest_are_said_to_exist() {
+    let with = |n: usize| {
+        let mut bad = sample("sample.one", "1.0.0");
+        bad["stages"] = (0..n).map(|_| json!({"kind": 1})).collect();
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "sample.one", "1.0.0", &bad);
+        run(&[dir.path()], &[])
+    };
+    let many = with(flow_tooling::MAX_PROBLEMS + 5);
+    assert_eq!(many.findings.len(), flow_tooling::MAX_PROBLEMS + 1);
+    assert_eq!(many.findings.last().unwrap().code, "more");
+    assert!(!codes(&with(2)).contains(&"more"));
+}
+
+#[test]
+fn an_against_folder_of_another_shape_is_an_error_never_nothing_published() {
+    let new = tempfile::tempdir().unwrap();
+    write(
+        new.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    let one = sample("sample.one", "1.0.0");
+    // A store's channel folder: an index beside `flows/<id>/`.
+    let store = tempfile::tempdir().unwrap();
+    write(&store.path().join("flows"), "sample.one", "1.0.0", &one);
+    std::fs::write(store.path().join("index.json"), b"{}").unwrap();
+    // One level too high: `published/` holding `shared/`.
+    let high = tempfile::tempdir().unwrap();
+    write(&high.path().join("shared"), "sample.one", "1.0.0", &one);
+    // The same with nothing in it yet but a `.gitkeep`.
+    let high_empty = tempfile::tempdir().unwrap();
+    std::fs::create_dir(high_empty.path().join("shared")).unwrap();
+    std::fs::write(high_empty.path().join("shared/.gitkeep"), b"").unwrap();
+    // One level too deep: the folder of one flow.
+    let deep = tempfile::tempdir().unwrap();
+    write(deep.path(), "sample.one", "1.0.0", &one);
+    // A file name that only looks right.
+    let odd = tempfile::tempdir().unwrap();
+    write(
+        odd.path(),
+        "sample.one",
+        "1.1.0",
+        &sample("sample.one", "1.1.0"),
+    );
+    std::fs::write(odd.path().join("sample.one/1.0.0.JSON"), one.to_string()).unwrap();
+    for (dir, stray) in [
+        (store.path().to_owned(), "flows/sample.one"),
+        (high.path().to_owned(), "shared/sample.one"),
+        (high_empty.path().to_owned(), "shared"),
+        (deep.path().join("sample.one"), "1.0.0.json"),
+        (odd.path().to_owned(), "sample.one/1.0.0.JSON"),
+    ] {
+        let err = check(&[new.path()], &[Against::Folder(dir)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&format!(": {stray} is not")), "{stray}: {err}");
+        assert!(!err.contains("made-up"), "{err}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_flow_folder_is_a_finding_as_the_loader_passes_it_over() {
+    let real = tempfile::tempdir().unwrap();
+    write(
+        real.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
     let dir = tempfile::tempdir().unwrap();
-    let mut params = find_params();
-    params["roots"] = json!([secret]);
-    params["skip_case"] = json!(secret);
-    params["max_entries"] = json!(u64::from(tamma_git::repos::FLOORS.entries) + 7);
-    let mut bad = sample("sample.one", "1.0.0");
-    bad["title"] = json!(1);
-    bad["description"] = json!({ "x": secret });
-    bad["triggers"] = json!({"project-opened":
-        {"skip_if_completed_within_secs": 60, "outcomes": [secret]}});
-    bad["stages"] = json!([find_step(params),
-        {"kind": "action", "stage_id": "s2", "action": secret, "params": {"flow": secret}}]);
-    write(dir.path(), "sample.one", "1.0.0", &bad);
-    let mut other = sample("sample.two", "1.0.0");
-    other["triggers"] = json!({"project-opened":
-        {"skip_if_completed_within_secs": 60, "outcomes": [secret]}});
-    other["requires"]["flows"] = json!({"sample.three": "^9.9"});
-    write(dir.path(), "sample.two", "1.0.0", &other);
+    std::os::unix::fs::symlink(
+        real.path().join("sample.one"),
+        dir.path().join("sample.one"),
+    )
+    .unwrap();
     let report = run(&[dir.path()], &[]);
-    assert!(!report.findings.is_empty());
-    let out = serde_json::to_string(&report).unwrap();
-    assert!(!out.contains("Zq9Zq9"), "{out}");
+    let f = only(&report);
+    assert_eq!((f.code, f.file.as_deref()), ("path", Some("sample.one")));
+    assert!(tamma_workflows::shared_flows::load_dir(dir.path())
+        .flows
+        .is_empty());
 }
 
 #[test]
@@ -244,7 +487,7 @@ fn the_app_loader_refuses_a_loosened_floor_too() {
     let mut doc = sample("sample.one", "1.0.0");
     doc["stages"] = json!([find_step(params)]);
     let text = doc.to_string();
-    let loaded = tamma_workflows::shared_flows::load(&[("sample.one", &text)]);
+    let loaded = load(&[("sample.one", &text)]);
     let why = &loaded.broken("sample.one").unwrap().reason;
     assert!(why.contains("max_depth") && why.contains("floor"), "{why}");
 }
@@ -753,7 +996,11 @@ fn an_unreadable_folder_or_index_is_an_error_not_a_finding() {
     let index = dir.path().join("index.json");
     std::fs::write(&index, b"not json").unwrap();
     assert!(check(&[dir.path()], &[Against::Index(index.clone())]).is_err());
-    std::fs::write(&index, b"{\"payload\": \"!!\"}").unwrap();
+    std::fs::write(
+        &index,
+        json!({"schema": flow_tooling::SIGNED_INDEX_SCHEMA, "payload": "!!"}).to_string(),
+    )
+    .unwrap();
     assert!(check(&[dir.path()], &[Against::Index(index)]).is_err());
 }
 
@@ -811,8 +1058,7 @@ fn the_catalog_has_the_agreed_shape_and_its_inputs_match_the_actions() {
 }
 
 #[test]
-fn what_only_the_app_loader_refuses_is_a_loader_finding() {
-    // Two steps with one id: the format schema allows it, the loader does not.
+fn a_step_id_used_twice_is_a_finding() {
     let dir = tempfile::tempdir().unwrap();
     let mut bad = sample("sample.one", "1.0.0");
     let step = bad["stages"][0].clone();
@@ -820,10 +1066,98 @@ fn what_only_the_app_loader_refuses_is_a_loader_finding() {
     write(dir.path(), "sample.one", "1.0.0", &bad);
     let report = run(&[dir.path()], &[]);
     let f = only(&report);
-    assert_eq!(f.code, "loader");
-    assert!(f.at.is_none() && f.needs.is_none());
+    assert_eq!(f.code, "step_twice");
+    assert_eq!(f.at.as_deref(), Some("/stages/1/stage_id"));
     // It was read and every check ran on it.
     assert_eq!(report.checked.len(), 1);
+}
+
+/// The app's loader and `check` both refuse `doc`, for the same format mismatch at `at`.
+fn both_refuse(id: &str, doc: &Value, at: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), id, "1.0.0", doc);
+    let report = run(&[dir.path()], &[]);
+    let f = only(&report);
+    assert_eq!((f.code, f.at.as_deref()), ("schema", Some(at)));
+    let loaded = load(&[(id, &doc.to_string())]);
+    assert!(loaded.flow(id).is_none(), "the loader took it");
+    assert_eq!(
+        loaded.broken(id).unwrap().reason,
+        format!("it does not match the definition format, at {at}")
+    );
+}
+
+#[test]
+fn an_id_without_a_dot_is_refused_by_both() {
+    both_refuse("sample", &sample("sample", "1.0.0"), "/id");
+}
+
+#[test]
+fn an_empty_title_is_refused_by_both() {
+    let mut bad = sample("sample.one", "1.0.0");
+    bad["title"] = json!("");
+    both_refuse("sample.one", &bad, "/title");
+}
+
+#[test]
+fn an_empty_description_is_refused_by_both() {
+    let mut bad = sample("sample.one", "1.0.0");
+    bad["description"] = json!("");
+    both_refuse("sample.one", &bad, "/description");
+}
+
+#[test]
+fn an_empty_stage_id_is_refused_by_both() {
+    let mut bad = sample("sample.one", "1.0.0");
+    bad["stages"][0]["stage_id"] = json!("");
+    both_refuse("sample.one", &bad, "/stages/0/stage_id");
+}
+
+#[test]
+fn a_trigger_name_outside_the_format_is_refused_by_both() {
+    let mut bad = sample("sample.one", "1.0.0");
+    bad["triggers"] = json!({"Project Opened": {}});
+    both_refuse("sample.one", &bad, "/triggers");
+}
+
+#[test]
+fn a_report_step_without_params_is_refused_by_both() {
+    let mut bad = sample("sample.one", "1.0.0");
+    bad["stages"][0].as_object_mut().unwrap().remove("params");
+    both_refuse("sample.one", &bad, "/stages/0/params");
+}
+
+#[test]
+fn an_unknown_key_in_a_step_is_refused_by_both() {
+    let mut bad = sample("sample.one", "1.0.0");
+    bad["stages"][0]["parms"] = json!({});
+    both_refuse("sample.one", &bad, "/stages/0");
+}
+
+#[test]
+fn a_loader_reason_never_quotes_the_definition() {
+    let secret = format!("sk-{}", "Zq9".repeat(12));
+    let edits: [fn(&mut Value, &str); 8] = [
+        |d, s| d["version"] = json!(s),
+        |d, s| d["id"] = json!(format!("sample.{}", s.to_lowercase().replace("sk-", "x"))),
+        |d, s| d["title"] = json!({ s: s }),
+        |d, s| d["triggers"] = json!({ s: {} }),
+        |d, s| d["requires"]["engine"] = json!(s),
+        |d, s| d["stages"][0]["params"] = json!({ s: s }),
+        |d, s| d["stages"][0]["action"] = json!(s),
+        |d, s| {
+            d["requires"]["engine"] = json!(">=99");
+            d["version"] = json!(s);
+        },
+    ];
+    for (i, edit) in edits.iter().enumerate() {
+        let mut bad = sample("sample.one", "1.0.0");
+        edit(&mut bad, &secret);
+        let loaded = load(&[("sample.one", &bad.to_string())]);
+        let off = loaded.broken("sample.one").unwrap();
+        let said = format!("{:?} {}", off.version, off.reason).to_lowercase();
+        assert!(!said.contains("zq9zq9"), "{i}: {said}");
+    }
 }
 
 #[test]
@@ -850,7 +1184,7 @@ fn numbers_too_large_to_read_are_findings() {
     let mut engine = sample("sample.one", "1.0.0");
     engine["requires"]["engine"] = json!(">=99999999999");
     write(dir.path(), "sample.one", "1.0.0", &engine);
-    assert_eq!(codes(&run(&[dir.path()], &[])), ["loader"]);
+    assert_eq!(codes(&run(&[dir.path()], &[])), ["unreadable"]);
 
     let dir = tempfile::tempdir().unwrap();
     let d = starter(json!({"sample.one": "^99999999999.0"}));
@@ -861,7 +1195,27 @@ fn numbers_too_large_to_read_are_findings() {
         "1.0.0",
         &sample("sample.one", "1.0.0"),
     );
-    assert!(codes(&run(&[dir.path()], &[])).contains(&"flow_range"));
+    assert!(codes(&run(&[dir.path()], &[])).contains(&"unreadable"));
+}
+
+#[test]
+fn a_whole_number_written_as_a_decimal_is_refused_by_both() {
+    // JSON Schema counts 2.0 as an integer; the action cannot read it.
+    let mut params = find_params();
+    params["max_depth"] = json!(2.0);
+    let mut bad = sample("sample.one", "1.0.0");
+    bad["stages"] = json!([find_step(params)]);
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "sample.one", "1.0.0", &bad);
+    let report = run(&[dir.path()], &[]);
+    let f = only(&report);
+    assert_eq!(
+        (f.code, f.at.as_deref()),
+        ("unreadable", Some("/stages/0/params"))
+    );
+    assert!(load(&[("sample.one", &bad.to_string())])
+        .broken("sample.one")
+        .is_some());
 }
 
 #[test]
@@ -917,18 +1271,47 @@ fn an_index_that_does_not_read_is_an_error_that_quotes_nothing() {
     let index = dir.path().join("index.json");
     let empty = tempfile::tempdir().unwrap();
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&secret);
-    let version = |v: &str, body: Value| json!({"flows": {"sample.one": {"versions": {v: body}}}});
+    let index_of = |flows: Value| json!({"schema": flow_tooling::INDEX_SCHEMA, "flows": flows});
+    let version = |v: &str, body: Value| index_of(json!({"sample.one": {"versions": {v: body}}}));
+    let sealed = |payload: &str| {
+        json!({"schema": flow_tooling::SIGNED_INDEX_SCHEMA, "payload":
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload)})
+    };
     for (doc, why) in [
-        (json!({ "payload": payload }), "the payload is not JSON"),
-        (json!({ "flows": secret }), "no flows"),
-        (json!({"flows": {"sample.one": secret}}), "no versions"),
         (
-            version(&secret, json!({"sha256": "0"})),
+            json!({"schema": flow_tooling::SIGNED_INDEX_SCHEMA, "payload": payload}),
+            "the payload is not JSON",
+        ),
+        (
+            json!({"schema": flow_tooling::SIGNED_INDEX_SCHEMA, "note": secret}),
+            "no payload",
+        ),
+        // Another schema, or none, on the index or on a signed payload.
+        (json!({ "flows": {} }), "its schema is not"),
+        (json!({"schema": secret, "flows": {}}), "its schema is not"),
+        (
+            json!({"payload": payload, "signatures": []}),
+            "its schema is not",
+        ),
+        (sealed(r#"{"flows": {}}"#), "its schema is not"),
+        (
+            sealed(r#"{"schema": "tamma.flow-index.v2", "flows": {}}"#),
+            "its schema is not",
+        ),
+        (index_of(json!(secret)), "no flows"),
+        (index_of(json!({"sample.one": secret})), "no versions"),
+        (
+            index_of(json!({ secret.clone(): {"versions": {}} })),
+            "a flow id is not one",
+        ),
+        (version("1.0.0", json!({ "sha256": secret })), "no sha256"),
+        (
+            version(&secret, json!({"sha256": "0".repeat(64)})),
             "not major.minor.patch",
         ),
         (version("1.0.0", json!({ "sha": secret })), "no sha256"),
         (
-            json!({ "flows": {}, "pad": "x".repeat(flow_tooling::MAX_INDEX_BYTES) }),
+            json!({ "schema": flow_tooling::INDEX_SCHEMA, "flows": {}, "pad": "x".repeat(flow_tooling::MAX_INDEX_BYTES) }),
             "too large",
         ),
     ] {
@@ -938,5 +1321,19 @@ fn an_index_that_does_not_read_is_an_error_that_quotes_nothing() {
             .to_string();
         assert!(err.contains(why), "{why}: {err}");
         assert!(!err.contains("Zq9Zq9"), "{err}");
+    }
+}
+
+#[test]
+fn every_catalog_action_has_inputs_and_the_level_the_action_matrix_gives() {
+    let matrix = tamma_decide::matrix::shipped_matrix();
+    let catalog = flow_tooling::catalog();
+    for a in catalog["actions"].as_array().unwrap() {
+        let p = tamma_workflows::shared_flows::primitive(a["id"].as_str().unwrap()).unwrap();
+        // A key the matrix does not know, or an action with no schema, would read as null.
+        let id = matrix.canonical_action_id(p.action_key).unwrap();
+        let (level, _) = tamma_decide::matrix::effective_level(id).unwrap();
+        assert_eq!(a["level"], json!(level), "{}", p.id);
+        assert!(a["inputs"].is_object(), "{}", p.id);
     }
 }

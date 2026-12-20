@@ -27,6 +27,11 @@ pub const CATALOG_FILE: &str = "flow-catalog.v1.json";
 pub const CATALOG_FORMAT: u32 = 1;
 /// The largest version file a store holds (docs/STORE.md in Tam-ma/flows).
 pub const MAX_VERSION_BYTES: usize = 4 << 20;
+/// The most problems listed for one definition; past it, one `more` problem says so.
+pub const MAX_PROBLEMS: usize = 50;
+/// The `schema` of an index payload, and of the signed envelope around one.
+pub const INDEX_SCHEMA: &str = "tamma.flow-index.v1";
+pub const SIGNED_INDEX_SCHEMA: &str = "tamma.signed-flow-index.v1";
 /// The largest index a store holds.
 pub const MAX_INDEX_BYTES: usize = 1 << 20;
 
@@ -34,6 +39,9 @@ const SCHEMA_TEXT: &str = include_str!("../flows/shared-flow.schema.json");
 
 /// The engine version that introduced each feature a definition can use: `kind:<stage kind>`
 /// and `action:<primitive>`. A definition must declare at least the highest one it uses.
+///
+/// Every feature is at 1 today, so `engine_too_low` needs a higher number to show: the `flow`
+/// parameter (a step that starts a flow, #966) is the first that will have its own.
 const FEATURES: &[(&str, u32)] = &[
     ("kind:action", 1),
     ("action:repos.find", 1),
@@ -71,49 +79,48 @@ pub fn floors(action: &str) -> &'static [Floor] {
     }
 }
 
-/// The first parameter of `params` above a floor of `action`, with that floor.
-pub fn loosened_floor(action: &str, params: &Value) -> Option<(&'static str, u64)> {
-    floors(action).iter().find_map(|f| {
-        let asked = params.get(f.param)?.as_u64()?;
-        (asked > f.max).then_some((f.param, f.max))
+/// Makes an action's inputs schema.
+type Inputs = fn() -> Value;
+
+/// The parameters each primitive takes, as a JSON Schema. A floor is its parameter's maximum.
+const INPUTS: &[(&str, Inputs)] = &[
+    ("repos.find", find_inputs),
+    ("repos.record", record_inputs),
+    ("repos.report", report_inputs),
+];
+
+fn find_inputs() -> Value {
+    let caps = tamma_git::repos::FLOORS;
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["roots", "max_depth", "skip", "skip_case", "descend_into_repos",
+                     "max_entries", "deadline_ms"],
+        "properties": {
+            "roots": {"type": "array", "minItems": 1,
+                      "items": {"type": "string", "pattern": tamma_git::repos::ROOT_PATTERN}},
+            "max_depth": {"type": "integer", "minimum": 0, "maximum": caps.depth},
+            "skip": {"type": "array",
+                     "items": {"type": "string", "pattern": tamma_git::repos::SKIP_PATTERN}},
+            "skip_case": {"enum": ["platform", "sensitive", "insensitive"]},
+            "descend_into_repos": {"type": "boolean"},
+            "max_entries": {"type": "integer", "minimum": 0, "maximum": caps.entries},
+            "deadline_ms": {"type": "integer", "minimum": 0, "maximum": caps.deadline_ms},
+        },
     })
 }
 
-/// The parameters each primitive takes, as a JSON Schema. A floor is its parameter's maximum.
-fn inputs(action: &str) -> Option<Value> {
-    let max = |param: &str| {
-        floors(action)
-            .iter()
-            .find(|f| f.param == param)
-            .map(|f| f.max)
-    };
-    let strings = json!({"type": "array", "items": {"type": "string", "minLength": 1}});
-    let schema = match action {
-        "repos.find" => json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["roots", "max_depth", "skip", "skip_case", "descend_into_repos",
-                         "max_entries", "deadline_ms"],
-            "properties": {
-                "roots": strings,
-                "max_depth": {"type": "integer", "minimum": 0, "maximum": max("max_depth")},
-                "skip": strings,
-                "skip_case": {"enum": ["platform", "sensitive", "insensitive"]},
-                "descend_into_repos": {"type": "boolean"},
-                "max_entries": {"type": "integer", "minimum": 0, "maximum": max("max_entries")},
-                "deadline_ms": {"type": "integer", "minimum": 0, "maximum": max("deadline_ms")},
-            },
-        }),
-        "repos.record" => json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["on_gone"],
-            "properties": {"on_gone": {"enum": ["mark_missing", "forget"]}},
-        }),
-        "repos.report" => json!({"type": "object", "additionalProperties": false}),
-        _ => return None,
-    };
-    Some(schema)
+fn record_inputs() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["on_gone"],
+        "properties": {"on_gone": {"enum": ["mark_missing", "forget"]}},
+    })
+}
+
+fn report_inputs() -> Value {
+    json!({"type": "object", "additionalProperties": false})
 }
 
 /// The definition format's JSON Schema.
@@ -161,7 +168,7 @@ pub fn catalog() -> Value {
                 "title": p.title,
                 "level": level,
                 "mutating": p.mutating,
-                "inputs": inputs(p.id),
+                "inputs": inputs_validator(p.id).map(|(schema, _)| schema),
                 // Primitives run under the engine, not an AI role.
                 "roles": [],
                 "outcomes": p.outcomes,
@@ -327,6 +334,70 @@ fn pointer_key(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
 }
 
+/// A JSON value in which no object gives a key twice. A plain read keeps the last one, so two
+/// readers could see two different definitions.
+struct Unrepeated(Value);
+
+impl<'de> serde::Deserialize<'de> for Unrepeated {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(Unrepeated(v)) = seq.next_element()? {
+                    items.push(v);
+                }
+                Ok(items.into())
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Value, A::Error> {
+                let mut fields = serde_json::Map::new();
+                while let Some((key, Unrepeated(v))) = map.next_entry::<String, _>()? {
+                    if fields.insert(key, v).is_some() {
+                        return Err(serde::de::Error::custom("an object gives a key twice"));
+                    }
+                }
+                Ok(fields.into())
+            }
+        }
+        d.deserialize_any(Visit).map(Unrepeated)
+    }
+}
+
+/// Reads JSON, refusing an object that gives a key twice, at any depth. The error names a line
+/// and column, never the text.
+pub fn parse_json(bytes: &[u8]) -> serde_json::Result<Value> {
+    serde_json::from_slice::<Unrepeated>(bytes).map(|v| v.0)
+}
+
 /// Every property name a JSON Schema declares, at any depth.
 fn declared_names(schema: &Value, out: &mut BTreeSet<String>) {
     match schema {
@@ -354,25 +425,43 @@ fn declared_pointer(schema: &Value, pointer: &str) -> String {
         .collect()
 }
 
-fn schema_validator() -> &'static jsonschema::Validator {
-    static V: OnceLock<jsonschema::Validator> = OnceLock::new();
+/// The format schema, with its validator.
+fn schema_validator() -> &'static (Value, jsonschema::Validator) {
+    static V: OnceLock<(Value, jsonschema::Validator)> = OnceLock::new();
     V.get_or_init(|| {
-        jsonschema::validator_for(&definition_schema())
-            .expect("the built-in format schema is valid")
+        let schema = definition_schema();
+        let v = jsonschema::validator_for(&schema).expect("the built-in format schema is valid");
+        (schema, v)
     })
+}
+
+/// Where each thing `schema` refuses in `doc` is. A missing field is named by the pointer it
+/// would have. The validator's own message is never used: it can quote the value.
+fn refused_at(schema: &(Value, jsonschema::Validator), doc: &Value) -> BTreeSet<String> {
+    schema
+        .1
+        .iter_errors(doc)
+        .map(|e| {
+            let mut at = declared_pointer(&schema.0, e.instance_path.as_str());
+            if let jsonschema::error::ValidationErrorKind::Required { property } = &e.kind {
+                at.extend(property.as_str().map(|p| format!("/{p}")));
+            }
+            at
+        })
+        .collect()
 }
 
 /// The inputs schema of the primitive `action`, with its validator.
 fn inputs_validator(action: &str) -> Option<&'static (Value, jsonschema::Validator)> {
     static V: OnceLock<BTreeMap<&'static str, (Value, jsonschema::Validator)>> = OnceLock::new();
     V.get_or_init(|| {
-        PRIMITIVES
+        INPUTS
             .iter()
-            .filter_map(|p| {
-                let schema = inputs(p.id)?;
+            .map(|(action, inputs)| {
+                let schema = inputs();
                 let v =
                     jsonschema::validator_for(&schema).expect("a built-in inputs schema is valid");
-                Some((p.id, (schema, v)))
+                (*action, (schema, v))
             })
             .collect()
     })
@@ -385,8 +474,9 @@ struct File {
     version: FlowVersion,
     folder: usize,
     sha256: String,
-    /// The parsed definition, when every check ran on it.
-    doc: Option<Value>,
+    /// Every check ran on it.
+    checked: bool,
+    flow: Option<SharedFlow>,
 }
 
 fn read_dir_sorted(dir: &Path) -> Result<Vec<std::fs::DirEntry>, CheckError> {
@@ -396,6 +486,16 @@ fn read_dir_sorted(dir: &Path) -> Result<Vec<std::fs::DirEntry>, CheckError> {
         .map_err(|e| CheckError(format!("cannot read {}: {e}", dir.display())))?;
     entries.sort_by_key(std::fs::DirEntry::file_name);
     Ok(entries)
+}
+
+/// Whether `id` is a flow id, by the format schema's own rule.
+fn is_flow_id(id: &str) -> bool {
+    static V: OnceLock<jsonschema::Validator> = OnceLock::new();
+    V.get_or_init(|| {
+        jsonschema::validator_for(&schema_validator().0["properties"]["id"])
+            .expect("the built-in id schema is valid")
+    })
+    .is_valid(&json!(id))
 }
 
 fn is_hidden(name: &str) -> bool {
@@ -417,15 +517,18 @@ fn walk(
         if is_hidden(&name) {
             continue;
         }
-        if !entry.path().is_dir() {
+        // A linked folder is not one: the app's loader does not follow it either.
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             stray(name);
             continue;
         }
+        let mut empty = true;
         for file in read_dir_sorted(&entry.path())? {
             let file_name = file.file_name().to_string_lossy().into_owned();
             if is_hidden(&file_name) {
                 continue;
             }
+            empty = false;
             let version = file_name
                 .strip_suffix(".json")
                 .and_then(|v| FlowVersion::try_from(v.to_owned()).ok());
@@ -433,6 +536,10 @@ fn walk(
                 Some(v) if file.path().is_file() => found.push((name.clone(), v, file.path())),
                 _ => stray(format!("{name}/{file_name}")),
             }
+        }
+        // `shared/` with nothing in it yet is a folder of flows, not a flow.
+        if empty && !is_flow_id(&name) {
+            stray(name);
         }
     }
     Ok(found)
@@ -486,11 +593,12 @@ pub fn check_with_features(
                 version,
                 folder: index,
                 sha256: hex_sha256(&bytes),
-                doc: None,
+                checked: false,
+                flow: None,
             };
-            let (doc, findings) = check_file(&file, &bytes, features);
-            file.doc = doc;
-            report.findings.extend(findings);
+            report
+                .findings
+                .extend(check_file(&mut file, &bytes, features));
             files.push(file);
         }
     }
@@ -499,7 +607,7 @@ pub fn check_with_features(
         .findings
         .sort_by(|a, b| (&a.flow, &a.version, &a.file).cmp(&(&b.flow, &b.version, &b.file)));
     for f in &files {
-        if f.doc.is_some() {
+        if f.checked {
             report.checked.push(Checked {
                 id: f.id.clone(),
                 version: f.version.to_string(),
@@ -512,87 +620,130 @@ pub fn check_with_features(
     Ok(report)
 }
 
-/// The checks on one file. Returns the definition when every check ran.
-fn check_file(
-    file: &File,
-    bytes: &[u8],
-    features: &BTreeMap<String, u32>,
-) -> (Option<Value>, Vec<Finding>) {
-    let finding = |code: &'static str, at: Option<String>, needs: Option<String>| Finding {
-        code,
-        flow: Some(file.id.clone()),
-        version: Some(file.version.to_string()),
-        sha256: Some(file.sha256.clone()),
-        file: None,
-        at,
-        needs,
-    };
-    let mut out = Vec::new();
-    let Ok(doc) = serde_json::from_slice::<Value>(bytes) else {
-        return (None, vec![finding("json", None, None)]);
-    };
-    if doc["id"].as_str() != Some(file.id.as_str())
-        || doc["version"].as_str() != Some(file.version.to_string().as_str())
-    {
-        return (None, vec![finding("path", None, None)]);
+/// One thing wrong inside a definition. `at` is a JSON pointer of names the format declares,
+/// trigger names and flow ids.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub code: &'static str,
+    pub at: Option<String>,
+    pub needs: Option<String>,
+}
+
+/// The reason a person sees. It never quotes the definition.
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.code {
+            "schema" => "it does not match the definition format",
+            "action" => "a step names an action this engine does not have",
+            "inputs" => "a step's parameters are not what its action takes",
+            "floor" => "a parameter asks for more than its floor",
+            "engine_too_new" | "engine_too_low" => "it needs another engine version",
+            "more" => "there are more problems than these",
+            "step_twice" => "a step is named twice",
+            "outcome" => "a trigger counts an outcome the last step never gives",
+            "flow_undeclared" => "a step starts a flow that requires.flows does not list",
+            "flow_unused" => "requires.flows lists a flow no step starts",
+            _ => "it holds a value the app cannot read",
+        })?;
+        match self.at.as_deref() {
+            None => {}
+            Some("") => f.write_str(", at the top level")?,
+            Some(at) => write!(f, ", at {at}")?,
+        }
+        if let Some(needs) = &self.needs {
+            write!(f, " (needs {needs})")?;
+        }
+        Ok(())
     }
+}
+
+/// What reading one definition gave.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reading {
+    /// Every check ran. Reading stops early at a newer engine or a format mismatch.
+    pub complete: bool,
+    /// The flow, when the app can read it. Only with no problems may it run.
+    pub flow: Option<SharedFlow>,
+    pub problems: Vec<Problem>,
+}
+
+/// Reads one definition and runs every check that needs nothing but the definition. The app's
+/// loader and `tamma flow check` both use this, so they never disagree.
+pub fn read_definition(doc: &Value, features: &BTreeMap<String, u32>) -> Reading {
+    let problem =
+        |code: &'static str, at: Option<String>, needs: Option<String>| Problem { code, at, needs };
+    let capped = |mut problems: Vec<Problem>| {
+        if problems.len() > MAX_PROBLEMS {
+            problems.truncate(MAX_PROBLEMS);
+            problems.push(problem("more", None, None));
+        }
+        problems
+    };
+    let stopped = |problems: Vec<Problem>| Reading {
+        complete: false,
+        flow: None,
+        problems: capped(problems),
+    };
     // The engine first: a definition for a newer engine may use what this one cannot read.
     let declared = doc["requires"]["engine"]
         .as_str()
         .and_then(|e| EngineAtLeast::try_from(e.to_owned()).ok());
     if let Some(engine) = declared.filter(|e| e.0 > ENGINE_API_VERSION) {
         let needs = Some(String::from(engine));
-        return (None, vec![finding("engine_too_new", None, needs)]);
+        return stopped(vec![problem("engine_too_new", None, needs)]);
     }
-    let schema = schema_validator();
-    let pointers: BTreeSet<String> = schema
-        .iter_errors(&doc)
-        .map(|e| declared_pointer(&definition_schema(), e.instance_path.as_str()))
-        .collect();
+    let pointers = refused_at(schema_validator(), doc);
     if !pointers.is_empty() {
         let found = pointers
             .into_iter()
-            .map(|at| finding("schema", Some(at), None));
-        return (None, found.collect());
+            .map(|at| problem("schema", Some(at), None));
+        return stopped(found.collect());
     }
+    let mut out = Vec::new();
     let stages = doc["stages"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let mut started: Vec<(String, String)> = Vec::new();
+    let mut step_ids = BTreeSet::new();
     for (i, stage) in stages.iter().enumerate() {
         let action = stage["action"].as_str().unwrap_or_default();
         let params = &stage["params"];
         let base = format!("/stages/{i}/params");
+        if !step_ids.insert(stage["stage_id"].as_str()) {
+            let at = format!("/stages/{i}/stage_id");
+            out.push(problem("step_twice", Some(at), None));
+        }
         if let Some(flow) = params["flow"].as_str() {
             started.push((flow.to_owned(), format!("{base}/flow")));
         }
-        let Some((schema, validator)) = inputs_validator(action) else {
-            out.push(finding("action", Some(format!("/stages/{i}/action")), None));
+        let Some(takes) = inputs_validator(action) else {
+            out.push(problem("action", Some(format!("/stages/{i}/action")), None));
             continue;
         };
         let mut floored = BTreeSet::new();
         for f in floors(action) {
             if params[f.param].as_u64().is_some_and(|asked| asked > f.max) {
-                let at = format!("{base}/{}", pointer_key(f.param));
-                floored.insert(at.clone());
-                out.push(finding("floor", Some(at), Some(format!("<={}", f.max))));
+                let at = format!("/{}", f.param);
+                out.push(problem(
+                    "floor",
+                    Some(format!("{base}{at}")),
+                    Some(format!("<={}", f.max)),
+                ));
+                floored.insert(at);
             }
         }
-        let inputs: BTreeSet<String> = validator
-            .iter_errors(params)
-            .map(|e| {
-                let at = declared_pointer(schema, e.instance_path.as_str());
-                format!("{base}{at}")
-            })
-            .filter(|at| !floored.contains(at))
-            .collect();
+        let refused = refused_at(takes, params);
+        if refused.is_empty() && !shared_flows::takes(action, params) {
+            // The schema counts 2.0 as a whole number; the action does not.
+            out.push(problem("unreadable", Some(base.clone()), None));
+        }
         out.extend(
-            inputs
-                .into_iter()
-                .map(|at| finding("inputs", Some(at), None)),
+            refused
+                .difference(&floored)
+                .map(|at| problem("inputs", Some(format!("{base}{at}")), None)),
         );
     }
-    let need = min_engine_with(features, &doc);
+    let need = min_engine_with(features, doc);
     if declared.is_some_and(|d| d.0 < need) {
-        out.push(finding("engine_too_low", None, Some(format!(">={need}"))));
+        out.push(problem("engine_too_low", None, Some(format!(">={need}"))));
     }
     // The outcomes a trigger counts are ones its last step's primitive gives.
     let last = stages
@@ -601,15 +752,11 @@ fn check_file(
         .and_then(shared_flows::primitive);
     if let (Some(last), Some(triggers)) = (last, doc["triggers"].as_object()) {
         for (name, rule) in triggers {
-            for (j, o) in rule["outcomes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .enumerate()
-            {
+            let counted = rule["outcomes"].as_array().into_iter().flatten();
+            for (j, o) in counted.enumerate() {
                 if !o.as_str().is_some_and(|o| last.outcomes.contains(&o)) {
                     let at = format!("/triggers/{}/outcomes/{j}", pointer_key(name));
-                    out.push(finding("outcome", Some(at), None));
+                    out.push(problem("outcome", Some(at), None));
                 }
             }
         }
@@ -617,24 +764,58 @@ fn check_file(
     let declared_flows = doc["requires"]["flows"].as_object();
     for (flow, at) in &started {
         if !declared_flows.is_some_and(|d| d.contains_key(flow)) {
-            out.push(finding("flow_undeclared", Some(at.clone()), None));
+            out.push(problem("flow_undeclared", Some(at.clone()), None));
         }
     }
     for flow in declared_flows.into_iter().flat_map(|d| d.keys()) {
         if !started.iter().any(|(s, _)| s == flow) {
             let at = format!("/requires/flows/{}", pointer_key(flow));
-            out.push(finding("flow_unused", Some(at), None));
+            out.push(problem("flow_unused", Some(at), None));
         }
     }
-    // Last, the app's own loader: anything it refuses that the checks above did not name.
-    if out.is_empty() {
-        let text = String::from_utf8_lossy(bytes);
-        let loaded = shared_flows::load(&[(file.id.as_str(), &text)]);
-        if loaded.broken(&file.id).is_some() {
-            out.push(finding("loader", None, None));
-        }
+    let flow = serde_json::from_value::<SharedFlow>(doc.clone()).ok();
+    if flow.is_none() {
+        // The format allows any number of digits; the app reads 32 or 64 bits.
+        out.push(problem("unreadable", None, None));
     }
-    (Some(doc), out)
+    Reading {
+        complete: true,
+        flow,
+        problems: capped(out),
+    }
+}
+
+/// The checks on one file: where it sits, then [`read_definition`].
+fn check_file(file: &mut File, bytes: &[u8], features: &BTreeMap<String, u32>) -> Vec<Finding> {
+    let finding = |p: Problem| Finding {
+        code: p.code,
+        flow: Some(file.id.clone()),
+        version: Some(file.version.to_string()),
+        sha256: Some(file.sha256.clone()),
+        file: None,
+        at: p.at,
+        needs: p.needs,
+    };
+    let only = |code: &'static str| {
+        vec![finding(Problem {
+            code,
+            at: None,
+            needs: None,
+        })]
+    };
+    let Ok(doc) = parse_json(bytes) else {
+        return only("json");
+    };
+    if doc["id"].as_str() != Some(file.id.as_str())
+        || doc["version"].as_str() != Some(file.version.to_string().as_str())
+    {
+        return only("path");
+    }
+    let reading = read_definition(&doc, features);
+    let findings = reading.problems.into_iter().map(finding).collect();
+    file.checked = reading.complete;
+    file.flow = reading.flow;
+    findings
 }
 
 /// What `against` says was published: `(id, version) → sha256`, merged.
@@ -643,8 +824,17 @@ fn published(against: &[Against]) -> Result<BTreeMap<(String, FlowVersion), Stri
     for source in against {
         let found = match source {
             Against::Folder(dir) => {
+                let mut strays = Vec::new();
+                let found = walk(dir, &mut |file| strays.push(file))?;
+                // A folder of another shape would read as nothing published, and pass.
+                if let Some(stray) = strays.first() {
+                    return Err(CheckError(format!(
+                        "cannot compare with {}: {stray} is not <id>/<major.minor.patch>.json",
+                        dir.display()
+                    )));
+                }
                 let mut map = BTreeMap::new();
-                for (id, version, path) in walk(dir, &mut |_| {})? {
+                for (id, version, path) in found {
                     let bytes = std::fs::read(&path)
                         .map_err(|e| CheckError(format!("cannot read {}: {e}", path.display())))?;
                     map.insert((id, version), hex_sha256(&bytes));
@@ -672,17 +862,24 @@ fn published(against: &[Against]) -> Result<BTreeMap<(String, FlowVersion), Stri
 fn index_hashes(path: &Path) -> Result<BTreeMap<(String, FlowVersion), String>, CheckError> {
     let bad = |why: &str| CheckError(format!("{} is not a flow index: {why}", path.display()));
     let bytes = read_capped(path, MAX_INDEX_BYTES)?.ok_or_else(|| bad("too large"))?;
-    let mut doc: Value = serde_json::from_slice(&bytes).map_err(|_| bad("not JSON"))?;
-    if let Some(payload) = doc["payload"].as_str() {
+    let mut doc = parse_json(&bytes).map_err(|_| bad("not JSON"))?;
+    if doc["schema"] == SIGNED_INDEX_SCHEMA {
         use base64::Engine as _;
+        let payload = doc["payload"].as_str().ok_or_else(|| bad("no payload"))?;
         let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(payload.trim_end_matches('='))
             .map_err(|_| bad("the payload is not base64url"))?;
-        doc = serde_json::from_slice(&raw).map_err(|_| bad("the payload is not JSON"))?;
+        doc = parse_json(&raw).map_err(|_| bad("the payload is not JSON"))?;
+    }
+    if doc["schema"] != INDEX_SCHEMA {
+        return Err(bad(&format!("its schema is not {INDEX_SCHEMA}")));
     }
     let flows = doc["flows"].as_object().ok_or_else(|| bad("no flows"))?;
     let mut map = BTreeMap::new();
     for (id, entry) in flows {
+        if !is_flow_id(id) {
+            return Err(bad("a flow id is not one"));
+        }
         let versions = entry["versions"]
             .as_object()
             .ok_or_else(|| bad("a flow has no versions"))?;
@@ -691,6 +888,7 @@ fn index_hashes(path: &Path) -> Result<BTreeMap<(String, FlowVersion), String>, 
                 .map_err(|_| bad("a version is not major.minor.patch"))?;
             let sha = v["sha256"]
                 .as_str()
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b"0123456789abcdef".contains(&b)))
                 .ok_or_else(|| bad("a version has no sha256"))?;
             map.insert((id.clone(), parsed), sha.to_owned());
         }
@@ -741,13 +939,8 @@ fn across(files: &[File], published: &BTreeMap<(String, FlowVersion), String>) -
             let Some(old) = old.filter(|o| o.version != new.version) else {
                 continue;
             };
-            let parse = |f: &File| {
-                f.doc
-                    .clone()
-                    .and_then(|d| serde_json::from_value::<SharedFlow>(d).ok())
-            };
-            if let (Some(o), Some(n)) = (parse(old), parse(new)) {
-                let needs = needed_bump(&o, &n);
+            if let (Some(o), Some(n)) = (&old.flow, &new.flow) {
+                let needs = needed_bump(o, n);
                 if !needs.met_by(old.version, new.version) {
                     out.push(Finding {
                         code: "bump",
@@ -766,22 +959,11 @@ fn across(files: &[File], published: &BTreeMap<(String, FlowVersion), String>) -
         .chain(published.keys().map(|(id, v)| (id.as_str(), *v)))
         .collect();
     for f in files {
-        let Some(flows) = f
-            .doc
-            .as_ref()
-            .and_then(|d| d["requires"]["flows"].as_object())
-        else {
-            continue;
-        };
+        let flows = f.flow.iter().flat_map(|flow| &flow.requires.flows);
         for (flow, range) in flows {
-            let range = range
-                .as_str()
-                .and_then(|r| shared_flows::FlowRange::try_from(r.to_owned()).ok());
-            let met = range.is_some_and(|r| {
-                known
-                    .iter()
-                    .any(|(id, v)| *id == flow.as_str() && r.matches(*v))
-            });
+            let met = known
+                .iter()
+                .any(|(id, v)| *id == flow.as_str() && range.matches(*v));
             if !met {
                 out.push(Finding {
                     code: "flow_range",

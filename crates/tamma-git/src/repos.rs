@@ -18,9 +18,11 @@
 //! without the `\\?\` prefix), the same form the repository identity and the project list use.
 
 use std::collections::VecDeque;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tamma_core::paths::canonicalize;
 
@@ -45,6 +47,16 @@ pub const FLOORS: Caps = Caps {
     entries: 50_000,
     deadline_ms: 10_000,
 };
+
+/// A start folder: names separated by `/`, none of them `..`, so it never names anything outside
+/// the project. `\\` and `:` are refused everywhere, as Windows reads them as a path. One rule
+/// for [`find`] and for the inputs schema a flow definition is checked with.
+pub const ROOT_PATTERN: &str = concat!(
+    r"^(\.|\.?[^./\\:][^/\\:]*|\.\.[^/\\:]+)",
+    r"(/(\.|\.?[^./\\:][^/\\:]*|\.\.[^/\\:]+))*$"
+);
+/// A skip pattern matches one folder name, so it holds no separator.
+pub const SKIP_PATTERN: &str = r"^[^/\\]+$";
 
 /// How skip patterns compare with folder names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +101,25 @@ pub struct FindParams {
 }
 
 impl FindParams {
+    /// Why every search refuses this request, whatever the project holds.
+    pub fn refused(&self) -> Option<&'static str> {
+        static PATTERNS: LazyLock<(Regex, Regex)> = LazyLock::new(|| {
+            let read = |p| Regex::new(p).expect("a built-in pattern is valid");
+            (read(ROOT_PATTERN), read(SKIP_PATTERN))
+        });
+        let (root, skip) = &*PATTERNS;
+        if self.roots.is_empty() {
+            return Some("no start folder");
+        }
+        if !self.roots.iter().all(|r| root.is_match(r)) {
+            return Some("a start folder leaves the project folder");
+        }
+        if !self.skip.iter().all(|s| skip.is_match(s)) {
+            return Some("a skip pattern is not one folder name");
+        }
+        None
+    }
+
     /// The request with every bound clamped to `caps`.
     pub fn clamped_to(&self, caps: Caps) -> FindParams {
         FindParams {
@@ -155,12 +186,8 @@ pub fn find_with(
     if !project.is_dir() {
         return Err(unsafe_path("the project folder is not a folder"));
     }
-    if let Some(bad) = applied
-        .skip
-        .iter()
-        .find(|p| p.is_empty() || p.contains(['/', '\\']))
-    {
-        return Err(unsafe_path(&format!("skip pattern `{bad}`")));
+    if let Some(why) = params.refused() {
+        return Err(unsafe_path(why));
     }
     let mut starts = Vec::new();
     for root in &applied.roots {
@@ -261,15 +288,7 @@ fn keep(repos: &mut Vec<FoundRepo>, repo: FoundRepo) {
 /// The start folder `root` names inside `project`, refused when it could leave it.
 fn start_folder(project: &Path, root: &str) -> Result<PathBuf> {
     let refuse = || GitError::UnsafePath(format!("start folder `{root}`"));
-    let rel = Path::new(root);
-    if root.is_empty()
-        || rel
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
-    {
-        return Err(refuse());
-    }
-    let joined = project.join(rel);
+    let joined = project.join(root);
     if joined
         .symlink_metadata()
         .is_ok_and(|m| m.file_type().is_symlink())
@@ -546,6 +565,38 @@ mod tests {
             find(&git(), &p, &ask),
             Err(GitError::UnsafePath(_))
         ));
+    }
+
+    #[test]
+    fn find_refuses_exactly_what_the_request_rule_refuses() {
+        let (_tmp, p) = real_tmp();
+        for dir in ["web", "a/b", ".hidden", "..odd"] {
+            std::fs::create_dir_all(p.join(dir)).unwrap();
+        }
+        let ask = |roots: &[&str], skip: &[&str]| FindParams {
+            roots: roots.iter().map(|r| (*r).to_owned()).collect(),
+            skip: skip.iter().map(|s| (*s).to_owned()).collect(),
+            ..params(1)
+        };
+        for ok in [".", "web", "a/b", "./a/b", ".hidden", "..odd"] {
+            assert_eq!(ask(&[ok], &[".*", "dist"]).refused(), None, "{ok}");
+            assert!(find(&git(), &p, &ask(&[ok], &["dist"])).is_ok(), "{ok}");
+        }
+        let mut bad = vec![ask(&[], &[])];
+        for root in [
+            "", "/etc", "..", "../x", "a/..", "a/../b", "a//b", "a\\b", "C:/x",
+        ] {
+            bad.push(ask(&[root], &[]));
+            bad.push(ask(&["web", root], &[]));
+        }
+        bad.extend(["", "a/b", "a\\b"].map(|skip| ask(&["."], &[skip])));
+        for ask in bad {
+            assert!(ask.refused().is_some(), "{ask:?}");
+            assert!(
+                matches!(find(&git(), &p, &ask), Err(GitError::UnsafePath(_))),
+                "{ask:?}"
+            );
+        }
     }
 
     #[test]

@@ -5403,6 +5403,7 @@ dependencies = [
  "hex",
  "junction",
  "nix 0.28.0",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml_ng",

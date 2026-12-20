@@ -30,8 +30,12 @@ Each folder holds `<id>/<major.minor.patch>.json`. Several folders are merged, a
 `--against` sources are merged too, so moving a flow between folders is not a change. An
 `--against` source is a folder of the same shape, or a store index (signed, or its bare
 payload). The index's signature is not verified here: the index only says which versions and
-hashes were published. An empty folder is valid; a folder that does not exist is an error. Files
-and folders whose name starts with a dot are ignored.
+hashes were published. An index's `schema` must be `tamma.flow-index.v1`, in an envelope of
+`tamma.signed-flow-index.v1` when it is signed. An empty folder is valid; a folder that does not
+exist is an error. Files and folders whose name starts with a dot are ignored. Anything else in a
+checked folder that is not `<id>/<major.minor.patch>.json`, a linked folder included, is a
+`path` finding. In an `--against` folder it is an error (exit 2), because a folder of another
+shape would otherwise read as nothing published.
 
 | Exit code | Meaning |
 |---|---|
@@ -44,13 +48,17 @@ check, including one with findings from those checks. A version skipped early (`
 `json`, `engine_too_new`, `schema`) is not in it.
 
 `findings` lists `{code, flow, version, sha256, file, at, needs}`, leaving out fields that do not
-apply. `at` is a JSON pointer.
+apply. `at` is a JSON pointer; a missing field is named by the pointer it would have.
+
+The app's loader runs the same checks on each definition it loads (all but `path`, `size`,
+`duplicate`, `flow_range` and the version rules, which need the files around it), so it never
+accepts what `check` refuses there. Its reasons name a problem and a pointer, never a value.
 
 | Code | Found when | `needs` |
 |---|---|---|
 | `path` | A file is not at `<id>/<version>.json`, or its `id` or `version` says otherwise | |
 | `size` | A file is over 4 MiB | `<=4194304` |
-| `json` | A file is not JSON | |
+| `json` | A file is not JSON, or an object in it gives a key twice | |
 | `engine_too_new` | `requires.engine` is above this engine; nothing after it is checked | `>=N` |
 | `schema` | The definition does not match the format schema | |
 | `action` | A step names an action this engine does not have | |
@@ -61,7 +69,9 @@ apply. `at` is a JSON pointer.
 | `flow_undeclared` | A step starts a flow that `requires.flows` does not list | |
 | `flow_unused` | `requires.flows` lists a flow no step starts | |
 | `flow_range` | A `requires.flows` range matches no version, checked or published | |
-| `loader` | The app's loader refuses the definition for another reason | |
+| `step_twice` | Two steps have one `stage_id` | |
+| `more` | The definition has more than the 50 problems listed | |
+| `unreadable` | It matches the format but holds a value the app cannot read, such as a version number over 32 bits or `2.0` for a whole number | |
 | `duplicate` | One flow id is in two checked folders | |
 | `bump` | A version's number rises less than its change needs | `minor`, `major` |
 | `below_newest` | A new version is below the newest published one | |
@@ -72,7 +82,9 @@ apply. `at` is a JSON pointer.
 
 Output holds ids, versions, hashes, codes and pointers, never a definition's values. A schema
 error is a code and a pointer, because a validator's own message can quote the value. A pointer
-stops before a key the schema does not declare, because an author can write anything there.
+holds the names the format declares, indexes, and, once a definition matches the format, its
+trigger names and the flow ids in `requires.flows`. It stops before any other key, because an
+author can write anything there.
 
 ### Version rules
 
@@ -81,7 +93,7 @@ A change needs at least:
 - **major**: a step id gone, a kept step's action changed, kept steps reordered, or a trigger
   gone;
 - **minor**: a step or trigger added, a higher `requires.engine`, or any change to
-  `requires.flows`;
+  `requires.flows` (a flow added or removed, or a range changed in either direction);
 - **patch**: anything else.
 
 ### Flows that start flows
@@ -90,7 +102,7 @@ A step that starts a flow names it in its `flow` parameter, and the definition l
 caret range:
 
 ```json
-"requires": { "engine": ">=2", "flows": { "sample.other": "^1.0.0" } }
+"requires": { "engine": ">=1", "flows": { "sample.other": "^1.0.0" } }
 ```
 
 `^1.2` and `^1.2.0` match 1.2.0 up to, not including, 2.0.0. While the major is 0, the range

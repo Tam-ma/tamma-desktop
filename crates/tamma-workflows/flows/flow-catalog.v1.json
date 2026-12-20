@@ -39,14 +39,15 @@
           },
           "roots": {
             "items": {
-              "minLength": 1,
+              "pattern": "^(\\.|\\.?[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+)(/(\\.|\\.?[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+))*$",
               "type": "string"
             },
+            "minItems": 1,
             "type": "array"
           },
           "skip": {
             "items": {
-              "minLength": 1,
+              "pattern": "^[^/\\\\]+$",
               "type": "string"
             },
             "type": "array"

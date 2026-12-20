@@ -312,7 +312,6 @@ pub enum StageDef {
     Action {
         stage_id: String,
         action: String,
-        #[serde(default)]
         params: Value,
     },
 }

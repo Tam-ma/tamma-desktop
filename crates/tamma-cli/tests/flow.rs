@@ -194,3 +194,115 @@ fn engine_prints_the_version_the_schema_and_the_catalog() {
     let text = String::from_utf8(human.stdout).unwrap();
     assert!(text.starts_with(&format!("engine {engine}, ")), "{text}");
 }
+
+/// Definitions that each give one finding, with a sentinel word at the value the check refused.
+#[test]
+fn neither_stream_shows_the_value_a_check_refused() {
+    let find = |field: &str, v: Value| {
+        let mut params = json!({"roots": ["."], "max_depth": 2, "skip": [], "skip_case": "platform",
+            "descend_into_repos": false, "max_entries": 100, "deadline_ms": 500});
+        params[field] = v;
+        json!([{"kind": "action", "stage_id": "find", "action": "repos.find", "params": params}])
+    };
+    let step = |action: &str, params: Value| json!({"kind": "action", "stage_id": "zqstep", "action": action, "params": params});
+    let report = step("repos.report", json!({}));
+    let throttle = json!({"project-opened":
+        {"skip_if_completed_within_secs": 60, "outcomes": ["zqoutcome"]}});
+    let cases = [
+        ("schema", "title", json!(["zqschema"]), "zqschema"),
+        (
+            "action",
+            "stages",
+            json!([step("zqaction.go", json!({}))]),
+            "zqaction",
+        ),
+        (
+            "inputs",
+            "stages",
+            find("skip_case", json!("zqinputs")),
+            "zqinputs",
+        ),
+        (
+            "inputs",
+            "stages",
+            find("roots", json!(["/zqroot"])),
+            "zqroot",
+        ),
+        (
+            "floor",
+            "stages",
+            find("max_entries", json!(987_654_321)),
+            "987654321",
+        ),
+        ("outcome", "triggers", throttle, "zqoutcome"),
+        ("step_twice", "stages", json!([report, report]), "zqstep"),
+        (
+            "unreadable",
+            "requires",
+            json!({"engine": ">=98765432109"}),
+            "98765432109",
+        ),
+        (
+            "flow_undeclared",
+            "stages",
+            json!([step("repos.report", json!({"flow": "sample.zqflow"}))]),
+            "zqflow",
+        ),
+        ("path", "id", json!("sample.zqpath"), "zqpath"),
+        ("json", "", json!(null), "zqjson"),
+    ];
+    // All in one folder, so the binary runs twice, not twice per case.
+    let dir = tempfile::tempdir().unwrap();
+    let id = |i: usize| format!("sample.case-{i}");
+    for (i, (code, field, v, _)) in cases.iter().enumerate() {
+        write(dir.path(), &id(i), "1.0.0", "Sample");
+        let file = dir.path().join(id(i)).join("1.0.0.json");
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let text = if *code == "json" {
+            r#"{"zqjson": "zqjson", "zqjson": 1}"#.to_owned()
+        } else {
+            doc[*field] = v.clone();
+            doc.to_string()
+        };
+        std::fs::write(&file, text).unwrap();
+    }
+    let out = tamma(dir.path(), &["flow", "check", ".", "--json"]);
+    let human = tamma(dir.path(), &["flow", "check", "."]);
+    let findings = json_out(&out)["findings"].clone();
+    for (i, (code, _, _, word)) in cases.iter().enumerate() {
+        let found = findings.as_array().unwrap().iter();
+        assert!(
+            found
+                .clone()
+                .any(|f| f["flow"] == id(i).as_str() && f["code"] == *code),
+            "{code}: {findings}"
+        );
+        for o in [&out, &human] {
+            assert_eq!(o.status.code(), Some(1));
+            for stream in [&o.stdout, &o.stderr] {
+                let text = String::from_utf8_lossy(stream);
+                assert!(!text.contains(word), "{code}: {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_mis_shaped_against_folder_exits_2_and_says_which_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("new"), "sample.one", "1.0.0", "Sample");
+    write(
+        &dir.path().join("pub/shared"),
+        "sample.one",
+        "1.0.0",
+        "Sample",
+    );
+    let out = tamma(
+        dir.path(),
+        &["flow", "check", "new", "--against", "pub", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(json_out(&out)
+        .to_string()
+        .contains("shared/sample.one is not"));
+}
