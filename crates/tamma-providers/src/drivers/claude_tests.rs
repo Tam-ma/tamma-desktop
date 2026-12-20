@@ -316,14 +316,7 @@ fn stream_json_cancel_sends_interrupt_then_reports_cancelled() {
         m.emit(cancelled_result());
         m.wait_eof();
     });
-    let control = TurnControl::new();
-    let trigger = control.clone();
-    let exec = TurnExecutionContext::new(Arc::new(FnSink(move |e: TurnEvent| {
-        if matches!(e, TurnEvent::TextDelta { .. }) {
-            trigger.cancel();
-        }
-    })))
-    .with_control(control);
+    let exec = cancel_on_first_delta();
     let wire = StreamJsonWire;
     let e = drive_session(
         peer,
@@ -410,6 +403,106 @@ fn stream_json_cancel_counts_an_answer_that_arrived_while_the_driver_was_busy() 
         !killed.load(Ordering::SeqCst),
         "the answer was in before the deadline"
     );
+}
+
+/// A peer that answers the interrupt but then holds stdout open is still killed, by
+/// `exit_grace` counted from its answer. The long cancel grace means only that bound can kill.
+#[test]
+fn stream_json_cancel_kills_a_peer_that_answered_but_never_exits_after_exit_grace() {
+    let exit_grace = Duration::from_millis(200);
+    let answered_at = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let peer_side = answered_at.clone();
+    let (peer, killed) = mock(move |m| {
+        m.recv();
+        m.emit(text_delta("working"));
+        assert_eq!(m.recv()["request"]["subtype"], "interrupt");
+        *peer_side.lock().unwrap() = Some(Instant::now());
+        m.emit(cancelled_result());
+        m.wait_eof();
+        // Never closes stdout while the driver waits.
+        std::thread::sleep(WAIT * 2);
+    });
+    let exec = cancel_on_first_delta();
+    let limits = SessionLimits {
+        exit_grace,
+        ..patient_limits()
+    };
+    let wire = StreamJsonWire;
+    let e = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, limits).unwrap_err();
+    let returned = Instant::now();
+    assert_eq!(e.kind, ErrorKind::Cancelled);
+    assert!(
+        killed.load(Ordering::SeqCst),
+        "a peer that never exits is killed"
+    );
+    let answered = answered_at.lock().unwrap().expect("the peer answered");
+    let after_answer = returned - answered;
+    assert!(
+        after_answer >= exit_grace,
+        "killed {after_answer:?} after the answer"
+    );
+    assert!(after_answer < WAIT, "by exit_grace, not the cancel grace");
+}
+
+/// The real stdout reader stamps a line when it reads it, not when the driver takes it. The
+/// test takes the line `HELD` after the read; a stamp up to `HELD - SLACK` late still passes, so
+/// only a reader that stamps later than that (or before the read) fails.
+#[test]
+fn line_reader_stamps_a_line_when_it_arrives() {
+    const HELD: Duration = Duration::from_millis(1500);
+    const SLACK: Duration = Duration::from_millis(500);
+    struct SlowOnce {
+        yielded_at: Arc<std::sync::Mutex<Option<Instant>>>,
+        done: bool,
+    }
+    impl Read for SlowOnce {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.done {
+                return Ok(0);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            let line = b"{\"type\":\"result\"}\n";
+            buf[..line.len()].copy_from_slice(line);
+            self.done = true;
+            *self.yielded_at.lock().unwrap() = Some(Instant::now());
+            Ok(line.len())
+        }
+    }
+    let yielded_at = Arc::new(std::sync::Mutex::new(None));
+    let lines = spawn_line_reader(SlowOnce {
+        yielded_at: yielded_at.clone(),
+        done: false,
+    });
+    let deadline = Instant::now() + WAIT;
+    let yielded = loop {
+        if let Some(at) = *yielded_at.lock().unwrap() {
+            break at;
+        }
+        assert!(Instant::now() < deadline, "the reader never read");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    std::thread::sleep(HELD);
+    let (stamp, line) = lines.recv_timeout(WAIT).expect("a line");
+    let taken = Instant::now();
+    assert_eq!(line, "{\"type\":\"result\"}\n");
+    assert!(yielded <= stamp, "stamped before the read returned");
+    assert!(
+        stamp + (HELD - SLACK) <= taken,
+        "stamped {:?} after the read, when taken",
+        stamp - yielded
+    );
+}
+
+/// A context whose turn is cancelled when the first text delta reaches the sink.
+fn cancel_on_first_delta() -> TurnExecutionContext {
+    let control = TurnControl::new();
+    let trigger = control.clone();
+    TurnExecutionContext::new(Arc::new(FnSink(move |e: TurnEvent| {
+        if matches!(e, TurnEvent::TextDelta { .. }) {
+            trigger.cancel();
+        }
+    })))
+    .with_control(control)
 }
 
 fn text_delta(text: &str) -> Value {

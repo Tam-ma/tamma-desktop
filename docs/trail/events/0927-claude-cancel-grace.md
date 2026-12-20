@@ -17,13 +17,17 @@ work counted against the peer. A probe showed the mock answering 0.1 ms after th
 interrupt. `classify_text` on the cancelled result then took about 200 ms, because its
 regexes are compiled lazily on first use. On the next loop turn the 300 ms test grace had
 passed, and the driver killed a peer that had already answered. Run one process per test
-(as nextest does), the test failed 34 of 500 times on an idle Mac. In production, with the
-5 s grace, a slow sink or a peer that answers but takes over 5 s to exit is killed while it
-saves its session.
+(as nextest does), the test failed 34 of 500 times on an idle Mac. In production (both
+graces 5 s) the same bug kills a peer that answered in time whenever the driver's own work
+pushes it past the deadline, for example a slow sink. It also counted the exit from the
+interrupt, so a peer that answered late in the cancel grace had only the rest of it to
+exit.
 
 Each stdout line now carries the time the reader thread received it. A cancelled peer is
 killed only when nothing it sent arrived before the deadline. Once it answers the
-interrupt, only `exit_grace` bounds its exit, counted from the answer.
+interrupt, `exit_grace` counted from the answer bounds its exit, whatever `cancel_grace` is.
+A peer that answers and then never exits is still killed, at answer + `exit_grace` (5 s by
+default).
 
 ## What we learned
 - A deadline for another process must be judged by when its answer arrived, not by when
@@ -33,10 +37,10 @@ interrupt, only `exit_grace` bounds its exit, counted from the answer.
   cold in every test. `cargo test` hides that, because an earlier test in the same process
   warms it. A timing test that passes under `cargo test --workspace` can fail under nextest
   every time it is the first to touch such state.
-- A test whose peer answers should not race the grace at all. The two regression tests use
-  a `Barrier` handshake, so the answer is queued before the interrupt goes out. Only the
-  thing under test (a slow sink, a slow exit) can then cross the short grace. The original
-  test uses a grace of `WAIT`.
+- A test whose peer answers should not race the grace at all. The regression tests for a
+  slow sink and a slow exit use a `Barrier` handshake, so the answer is queued before the
+  interrupt goes out and only the thing under test can cross the short grace. The original
+  test, and the test that the exit is still bounded, use a cancel grace of `WAIT`.
 
 ## Keep doing
 Before calling a timing failure a flake, put a timing probe on the failing path and run the

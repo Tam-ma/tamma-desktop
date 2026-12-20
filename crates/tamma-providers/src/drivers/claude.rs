@@ -1515,7 +1515,7 @@ fn drive_inner(
     // Every result's tokens so far, failed ones included: reported as a running total, as
     // every driver reports usage, so a turn that fails after a result still has them all.
     let mut spent = crate::driver::TokenUsage::default();
-    let mut interrupted_at: Option<Instant> = None;
+    let mut interrupted = false;
     // When a cancelled peer is killed: `cancel_grace` after the interrupt for it to answer,
     // then, once it has answered, `exit_grace` after the answer for it to close stdout.
     let mut kill_at: Option<Instant> = None;
@@ -1525,10 +1525,12 @@ fn drive_inner(
 
     'frames: loop {
         let now = Instant::now();
-        if exec.cancel.is_cancelled() && interrupted_at.is_none() {
+        if exec.cancel.is_cancelled() && !interrupted {
             interrupt_seq += 1;
             peer.send(&wire.interrupt_frame(interrupt_seq));
-            interrupted_at = Some(now);
+            interrupted = true;
+            // A cancel that comes after the result was read keeps this deadline: no second
+            // result is coming, so the peer has `cancel_grace` to close stdout.
             kill_at = Some(now + limits.cancel_grace);
         }
         if exec.working_time(now, started) >= limits.turn_timeout {
@@ -1540,7 +1542,7 @@ fn drive_inner(
                 launched_model,
             ));
         }
-        if outcome.is_none() && interrupted_at.is_none() && peer.stdin_open() {
+        if outcome.is_none() && !interrupted && peer.stdin_open() {
             while let Some(text) = exec.try_steer() {
                 peer.send(&wire.user_frame(&text));
             }
@@ -1552,7 +1554,9 @@ fn drive_inner(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         // Only what the peer sent before the deadline counts: time the driver spent on its
-        // own work (a slow sink, classifying a result) is never held against the peer.
+        // own work (a slow sink, classifying a result) is never held against the peer. So the
+        // kill comes once the backlog that arrived before the deadline has been read; a long
+        // backlog delays it, at most until the `turn_timeout` check above.
         let heard_at = received.as_ref().map_or_else(Instant::now, |(at, _)| *at);
         if kill_at.is_some_and(|at| heard_at >= at) {
             peer.process.kill();
@@ -1584,7 +1588,7 @@ fn drive_inner(
                 Inbound::Approval(req) => {
                     exec.sink
                         .on_event(TurnEvent::ApprovalRequested(req.clone()));
-                    let decision = if interrupted_at.is_some() {
+                    let decision = if interrupted {
                         ApprovalDecision::deny("the turn is being cancelled")
                     } else if allowed_tools.is_some_and(|t| !t.contains(&req.tool_name)) {
                         ApprovalDecision::deny("the tool is not in this turn's allowlist")
@@ -1682,7 +1686,7 @@ fn drive_inner(
                     });
                     // Ending input lets the harness finish any queued input and exit.
                     peer.close_stdin();
-                    if interrupted_at.is_some() {
+                    if interrupted {
                         // It answered the interrupt: from now on only its exit is bounded.
                         kill_at = Some(arrived + limits.exit_grace);
                     }
@@ -1710,7 +1714,7 @@ fn drive_inner(
         peer.process.kill();
     }
     let stderr = peer.take_stderr();
-    if interrupted_at.is_some() {
+    if interrupted {
         return Err(attach_claude_partial(
             cancelled(),
             outcome.take(),
