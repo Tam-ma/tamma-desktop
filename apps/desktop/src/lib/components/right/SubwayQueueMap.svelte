@@ -9,6 +9,7 @@
   - Auto-scrolls to keep "You are here" in view and flows right-to-left in Arabic (`dir="rtl"`).
 -->
 <script lang="ts">
+  import { isolate } from "../../i18n/bidi";
   import { i18n } from "../../i18n/i18n.svelte";
   import {
     STATUS_META,
@@ -17,6 +18,7 @@
     type SubwayBranch,
     type SubwayStation,
   } from "../../overview/model";
+  import { subwayScrollTarget } from "../../overview/subway-scroll";
   import Icon from "../primitives/Icon.svelte";
 
   let {
@@ -38,6 +40,8 @@
   const BRANCH_GAP_Y = 40;
   /** A branch off the last station (no later fan-in station yet) ends inside the line's padding. */
   const TAIL_X = PAD_X - 12;
+  /** Half a branch pill's widest width (`max-w-[128px]`): its centre is kept this far from either edge. */
+  const PILL_HALF = 64;
 
   const maxBranches = $derived(
     map.stations.reduce((max, st) => Math.max(max, st.branches.length), 0),
@@ -74,6 +78,11 @@
     return (x1 + x2) / 2;
   }
 
+  /** Where a branch pill is centred: over its branch, but never so near an edge that it clips. */
+  function pillX(stationIdx: number, branch: SubwayBranch): number {
+    return Math.min(Math.max(branchDotX(stationIdx, branch), PILL_HALF), svgWidth - PILL_HALF);
+  }
+
   let hoveredId = $state<string | null>(null);
   let activeTip = $derived.by(() => {
     if (!hoveredId) return null;
@@ -101,10 +110,18 @@
   /** Scroll only the subway map's own horizontal container so the outer right pane keeps its vertical scroll. */
   function centerCurrentHorizontally(): void {
     if (!scroller || scroller.clientWidth <= 0 || currentIndex < 0 || currentIndex >= stationCount) return;
-    const cx = stationX(currentIndex);
-    const maxScroll = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
-    const target = Math.max(0, Math.min(maxScroll, cx - scroller.clientWidth / 2));
-    scroller.scrollLeft = target;
+    const current = map.stations[currentIndex];
+    // Its branch pills come into view with it when they fit, so a pill is never half shown.
+    const extents = (current?.branches ?? []).map((br) => {
+      const x = pillX(currentIndex, br);
+      return [x - PILL_HALF, x + PILL_HALF] as const;
+    });
+    scroller.scrollLeft = subwayScrollTarget({
+      stationX: stationX(currentIndex),
+      extents,
+      clientWidth: scroller.clientWidth,
+      maxScroll: Math.max(0, scroller.scrollWidth - scroller.clientWidth),
+    });
   }
 
   // Re-center ONLY when the active station or reading direction changes — never on unrelated live updates.
@@ -156,7 +173,7 @@
     </div>
   {:else}
     <div class="flex items-center justify-between gap-2 text-2xs text-muted">
-      <span class="truncate font-medium text-fg" title={map.lineTitle}>{map.lineTitle}</span>
+      <span dir="auto" class="truncate font-medium text-fg rtl:text-right" title={isolate(map.lineTitle)}>{map.lineTitle}</span>
       <span class="shrink-0 font-mono tabular-nums">
         {map.stations.filter((s) => s.status === "done").length}/{map.stations.length}
       </span>
@@ -233,7 +250,7 @@
 
             <!-- Parallel branch station nodes -->
             {#each st.branches as br, bIdx (br.id)}
-              {@const bx = branchDotX(i, br)}
+              {@const bx = pillX(i, br)}
               {@const by = branchY(bIdx)}
               {#if br.status === "blocked" || br.status === "waiting_on_person"}
                 <polygon
@@ -292,7 +309,7 @@
             onblur={() => { if (hoveredId === st.id) hoveredId = null; }}
             onclick={() => onSelect(st.title, st.target)}
           >
-            <span class="block truncate text-[11px] leading-4 font-medium text-fg" title={st.title}><bdi>{st.title}</bdi></span>
+            <span dir="auto" class="block truncate text-[11px] leading-4 font-medium text-fg" title={isolate(st.title)}>{st.title}</span>
             <span class="inline-flex max-w-full items-center justify-center gap-0.5 text-[10px] leading-4 {isAlert ? (st.status === 'blocked' ? 'text-danger' : 'text-warn') : st.isCurrent ? 'text-accent' : st.status === 'done' ? 'text-ok' : 'text-muted'}">
               <Icon name={meta.icon} size={10} />
               <span class="truncate">{i18n.t(meta.labelKey)}</span>
@@ -303,13 +320,13 @@
 
           <!-- Parallel branch buttons -->
           {#each st.branches as br, bIdx (br.id)}
-            {@const bx = branchDotX(i, br)}
+            {@const bx = pillX(i, br)}
             {@const by = branchY(bIdx)}
             {@const bMeta = STATUS_META[br.status]}
             <button
               type="button"
               dir={i18n.dir}
-              class="absolute -translate-x-1/2 rounded border border-line bg-surface px-1.5 py-0.5 text-[10px] whitespace-nowrap text-fg shadow-sm hover:border-accent focus-visible:outline-2 focus-visible:outline-accent"
+              class="absolute max-w-[128px] -translate-x-1/2 rounded border border-line bg-surface px-1.5 py-0.5 text-center text-[10px] leading-[14px] whitespace-normal text-fg shadow-sm hover:border-accent focus-visible:outline-2 focus-visible:outline-accent"
               style:left="{bx}px"
               style:top="{by + 9}px"
               aria-label="{br.role}: {br.label} — {i18n.t(bMeta.labelKey)}{br.reason ? `: ${br.reason}` : ''}"
@@ -323,10 +340,10 @@
               onblur={() => { if (hoveredId === br.id) hoveredId = null; }}
               onclick={() => onSelect(br.label, br.target)}
             >
-              <span class="inline-flex items-center gap-1">
-                <Icon name={bMeta.icon} size={10} />
+              <span class="inline-flex flex-wrap items-center justify-center gap-x-1">
+                <Icon name={bMeta.icon} size={10} class="shrink-0" />
                 <span class="font-medium">{br.role}</span>
-                <span class="max-w-20 truncate text-muted"><bdi>{br.label}</bdi></span>
+                <span dir="auto" class="break-words text-muted">{br.label}</span>
               </span>
             </button>
           {/each}
