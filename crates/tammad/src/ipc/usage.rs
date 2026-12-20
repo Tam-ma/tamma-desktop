@@ -281,7 +281,7 @@ mod tests {
         assert_eq!(v["total"]["tokens"]["input"], 6_000);
         let roles = v["groups"]["role"].as_array().unwrap();
         assert_eq!(roles.len(), 2);
-        assert!(roles.iter().any(|r| r["key"] == "chat"));
+        assert!(roles.iter().any(|r| r["key"] == "orchestrator"));
         assert!(roles.iter().any(|r| r["key"] == "developer"));
 
         let all = call(&store, None, "provider.usage.totals", Some(json!({}))).unwrap();

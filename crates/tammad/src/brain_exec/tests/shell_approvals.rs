@@ -573,7 +573,7 @@ async fn an_editing_steps_confirmed_check_runs_through_execute_without_a_gate() 
             serde_json::from_value(json!({"roles": [
                 {"role": "architect", "entries": entries},
                 {"role": "reviewer", "entries": entries},
-                {"role": "chat", "entries": entries},
+                {"role": "orchestrator", "entries": entries},
                 {"role": "developer", "entries": entries},
             ]}))
             .unwrap(),

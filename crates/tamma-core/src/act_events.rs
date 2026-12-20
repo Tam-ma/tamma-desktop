@@ -70,6 +70,9 @@ pub const ACTS_DROPPED: &str = "ACT.ACTS.DROPPED";
 /// Tamma cleared one item of its own storage (the Storage page): a file or folder removed, a
 /// folder emptied, or a log truncated, and what that freed.
 pub const STORAGE_CLEARED: &str = "ACT.STORAGE.CLEARED";
+/// Tamma wrote one of its own state files (its provider accounts and rankings, ...) in full,
+/// all or nothing: which file, how many bytes, and whether it was written.
+pub const STATE_WRITTEN: &str = "ACT.STATE.WRITTEN";
 
 /// Every act event type, for filters and the contract test.
 pub const ALL_TYPES: &[&str] = &[
@@ -100,6 +103,7 @@ pub const ALL_TYPES: &[&str] = &[
     PROCESS_STARTED,
     ACTS_DROPPED,
     STORAGE_CLEARED,
+    STATE_WRITTEN,
 ];
 
 /// The one tag every act event carries: its thread.
@@ -1350,6 +1354,7 @@ pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
         PROCESS_STARTED => &["program", "subcommand", "argc", "cwd", "actor", "coalesced"],
         ACTS_DROPPED => &["actor", "count", "noSink", "queueFull", "sinkFailed"],
         STORAGE_CLEARED => &["op", "path", "category", "bytes", "files", "status"],
+        STATE_WRITTEN => &["path", "bytes", "status", "actor", "coalesced"],
         APPROVAL_REQUESTED => APPROVAL_FIELDS,
         _ => return None,
     })
@@ -1416,7 +1421,7 @@ fn longest_string(v: &Value) -> usize {
 
 /// Tamma's own act types (outside any run): `decidedBy` and `actor` are `"tamma"` when absent.
 fn own_type(event_type: &str) -> bool {
-    matches!(event_type, PROCESS_STARTED | ACTS_DROPPED)
+    matches!(event_type, PROCESS_STARTED | ACTS_DROPPED | STATE_WRITTEN)
 }
 
 /// The reader's form of a stored act event, for tests: [`slim`] undone. Fills `decision` with
@@ -2695,7 +2700,7 @@ mod tests {
         assert_eq!(Decision::Denied.as_str(), "denied");
         assert_eq!(Decision::Pending.as_str(), "pending");
         assert_eq!(Decision::Unknown.as_str(), "unknown");
-        assert_eq!(ALL_TYPES.len(), 27);
+        assert_eq!(ALL_TYPES.len(), 28);
         for t in ALL_TYPES {
             assert!(crate::event::EventType::parse(t).is_ok(), "{t}");
         }

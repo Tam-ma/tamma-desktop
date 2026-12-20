@@ -6,13 +6,14 @@ import {
   defaultModelOffered,
   deniedByRules,
   effectiveEntries,
+  isRole,
   modelOptions,
   parseRolesView,
   reorderByKey,
   setEntryModel,
   suggestedRankings,
   suggestionFor,
-  WORK_ROLE_IDS,
+  ROLE_IDS,
 } from "./roles";
 import { RolesPrompt, ROLES_PAGE } from "./rolesPrompt.svelte";
 
@@ -22,18 +23,39 @@ const codex = { instance_id: "codex-1", model: "gpt-5" };
 function raw(saved: Partial<Record<string, typeof claude[]>>, extra: Record<string, unknown> = {}) {
   return {
     revision: 4,
-    roles: WORK_ROLE_IDS.map((id) => ({ id, routing_roles: [], saved: id in saved, entries: saved[id] ?? [], rules: null, older_orders: [] })),
+    roles: ROLE_IDS.map((id) => ({ id, routing_roles: [], saved: id in saved, entries: saved[id] ?? [], rules: null })),
     suggested: [claude, codex],
-    needs_ranking: Object.keys(saved).length < WORK_ROLE_IDS.length,
+    needs_ranking: Object.keys(saved).length < ROLE_IDS.length,
     ...extra,
   };
 }
 
 describe("roles", () => {
-  it("keeps the fixed role order with Chat first and drops unknown roles", () => {
-    const view = parseRolesView({ ...raw({ chat: [claude] }), roles: [{ id: "lead", saved: true, entries: [codex] }, { id: "pilot", saved: true }, { id: "chat", saved: true, entries: [claude] }] });
-    expect(view.roles.map((r) => r.id)).toEqual(["chat", "lead"]);
+  it("shows only the roles the daemon lists, in the fixed order with the orchestrator first, and drops older or unknown names", () => {
+    const view = parseRolesView({
+      ...raw({ orchestrator: [claude] }),
+      tier: "lite",
+      roles: [
+        { id: "researcher", saved: true, entries: [codex] },
+        { id: "lead", saved: true, entries: [codex] },
+        { id: "triager", saved: true, entries: [codex] },
+        { id: "pilot", saved: true },
+        { id: "orchestrator", saved: true, entries: [claude] },
+      ],
+    });
+    expect(view.roles.map((r) => r.id)).toEqual(["orchestrator", "researcher"]);
+    expect(view.tier).toBe("lite");
     expect(view.revision).toBe(4);
+    expect(parseRolesView({ roles: [] }).tier).toBeNull();
+    expect(parseRolesView({ roles: [], tier: "pro" }).tier).toBeNull();
+  });
+
+  it("knows the 15 canonical roles and no older name", () => {
+    expect(ROLE_IDS).toEqual([
+      "orchestrator", "product_owner", "developer", "devops", "sre", "tester", "architect", "reviewer",
+      "pentester", "tech_writer", "ux_designer", "researcher", "dba", "scrum_master", "support",
+    ]);
+    for (const old of ["chat", "lead", "writer", "triager", "planner", "security", "implementer"]) expect(isRole(old), old).toBe(false);
   });
 
   it("moves an entry with the arrow keys, Home and End", () => {
@@ -68,37 +90,37 @@ describe("roles", () => {
     expect(deniedByRules({ allow: ["anthropic"], deny: [] }, routed)).toBe(true);
   });
 
-  it("keeps older orders visible and saveable, and changed rules travel with their role", () => {
+  it("keeps an unsaved role's shown order saveable, and changed rules travel with their role", () => {
     const view = parseRolesView({
-      ...raw({ chat: [claude] }),
-      roles: WORK_ROLE_IDS.map((id) =>
+      ...raw({ orchestrator: [claude] }),
+      roles: ROLE_IDS.map((id) =>
         id === "developer"
-          ? { id, saved: false, entries: [codex], rules: { allow: ["openai"], deny: [] }, older_orders: ["debugger", "repairer", "devops"] }
-          : { id, saved: id === "chat", entries: id === "chat" ? [claude] : [], rules: null, older_orders: [] },
+          ? { id, saved: false, entries: [codex], rules: { allow: ["openai"], deny: [] } }
+          : { id, saved: id === "orchestrator", entries: id === "orchestrator" ? [claude] : [], rules: null },
       ),
     });
     const developer = view.roles.find((r) => r.id === "developer")!;
-    // An older order of one step is what the page shows (not the suggestion).
+    // The order the daemon shows for it is what the page shows (not the suggestion).
     expect(effectiveEntries(developer, view.suggested)).toEqual([codex]);
-    // It can be saved as is: every step then uses it.
-    expect(changedRoles(view, { chat: [claude], developer: [codex] })).toEqual([{ role: "developer", entries: [codex] }]);
+    // It can be saved as is.
+    expect(changedRoles(view, { orchestrator: [claude], developer: [codex] })).toEqual([{ role: "developer", entries: [codex] }]);
     // Accepting the suggestion keeps the order already shown for it.
     expect(suggestedRankings(view).find((r) => r.role === "developer")!.entries).toEqual([codex]);
     // Rules alone change: the ranking is sent as shown, with the new rules.
-    const saved = parseRolesView(raw({ chat: [claude], developer: [codex] }));
-    expect(changedRoles(saved, { chat: [claude], developer: [codex] }, { developer: { allow: [], deny: ["claude"] } })).toEqual([
+    const saved = parseRolesView(raw({ orchestrator: [claude], developer: [codex] }));
+    expect(changedRoles(saved, { orchestrator: [claude], developer: [codex] }, { developer: { allow: [], deny: ["claude"] } })).toEqual([
       { role: "developer", entries: [codex], rules: { allow: [], deny: ["claude"] } },
     ]);
   });
 
-  it("suggests the Chat-first order only for roles without one, and saves only what changed", () => {
-    const view = parseRolesView(raw({ chat: [claude], developer: [codex, claude] }));
+  it("suggests the orchestrator-first order only for roles without one, and saves only what changed", () => {
+    const view = parseRolesView(raw({ orchestrator: [claude], developer: [codex, claude] }));
     expect(view.needsRanking).toBe(true);
     const suggested = suggestedRankings(view);
-    expect(suggested.map((r) => r.role)).toEqual(["tester", "architect", "reviewer", "writer", "ux_designer", "lead"]);
+    expect(suggested.map((r) => r.role)).toEqual(ROLE_IDS.filter((id) => id !== "orchestrator" && id !== "developer"));
     expect(suggested[0]!.entries).toEqual([claude, codex]);
-    expect(changedRoles(view, { chat: [claude], developer: [codex, claude] })).toEqual([]);
-    expect(changedRoles(view, { chat: [claude], developer: [claude, codex] })).toEqual([{ role: "developer", entries: [claude, codex] }]);
+    expect(changedRoles(view, { orchestrator: [claude], developer: [codex, claude] })).toEqual([]);
+    expect(changedRoles(view, { orchestrator: [claude], developer: [claude, codex] })).toEqual([{ role: "developer", entries: [claude, codex] }]);
   });
 });
 
@@ -115,9 +137,9 @@ describe("suggestions per role", () => {
   });
 
   it("saves each unset role's own suggestion and never a saved role", () => {
-    const view = parseRolesView(raw({ developer: [codex] }, { suggested_by_role: Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, { entries: [opus], specific: true }])) }));
+    const view = parseRolesView(raw({ developer: [codex] }, { suggested_by_role: Object.fromEntries(ROLE_IDS.map((id) => [id, { entries: [opus], specific: true }])) }));
     const rankings = suggestedRankings(view);
-    expect(rankings.map((r) => r.role)).toEqual(WORK_ROLE_IDS.filter((id) => id !== "developer"));
+    expect(rankings.map((r) => r.role)).toEqual(ROLE_IDS.filter((id) => id !== "developer"));
     expect(rankings.every((r) => r.entries[0]!.model === "opus")).toBe(true);
   });
 });
@@ -163,7 +185,7 @@ describe("the first-run question", () => {
   const ui = () => ({ showSettings: vi.fn(), notice: null });
 
   it("lets the run start when every role has an order", async () => {
-    const call = vi.fn().mockResolvedValue(raw(Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, [claude]]))));
+    const call = vi.fn().mockResolvedValue(raw(Object.fromEntries(ROLE_IDS.map((id) => [id, [claude]]))));
     const prompt = new RolesPrompt({ call }, ui());
     await expect(prompt.ensure()).resolves.toBe(true);
     expect(prompt.open).toBe(false);
@@ -180,8 +202,8 @@ describe("the first-run question", () => {
     const op = call.mock.calls[1]![0];
     expect(op.op).toBe("roles_set");
     expect(op.expected_revision).toBe(4);
-    expect(op.roles).toHaveLength(WORK_ROLE_IDS.length);
-    expect(op.roles[0]).toEqual({ role: "chat", entries: [claude, codex] });
+    expect(op.roles).toHaveLength(ROLE_IDS.length);
+    expect(op.roles[0]).toEqual({ role: "orchestrator", entries: [claude, codex] });
   });
 
   it("choosing in Settings opens Roles and holds the run; nothing is saved", async () => {

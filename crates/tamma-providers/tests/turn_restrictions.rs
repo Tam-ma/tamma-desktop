@@ -82,7 +82,7 @@ fn turns_without_a_saved_ranking_ask_and_never_run() {
         tamma_providers::roles::NEEDS_RANKING,
         "{data}"
     );
-    assert_eq!(data["roles"], json!(["chat"]), "{data}");
+    assert_eq!(data["roles"], json!(["orchestrator"]), "{data}");
     assert!(
         error.message.contains("Settings → AI accounts → Roles"),
         "{error:?}"
@@ -296,9 +296,9 @@ fn default_chain_fails_closed_and_reviews_stay_on_enforcing_accounts() {
             .iter()
             .map(|id| json!({"instance_id": id, "model": "m"}))
             .collect();
-        let roles: Vec<Value> = tamma_providers::roles::WORK_ROLES
+        let roles: Vec<Value> = tamma_providers::roles::CanonicalRole::ALL
             .iter()
-            .map(|w| json!({"role": w.id, "entries": entries}))
+            .map(|r| json!({"role": r.as_str(), "entries": entries}))
             .collect();
         hub.set_roles(spec(json!({"roles": roles}))).unwrap();
     };
