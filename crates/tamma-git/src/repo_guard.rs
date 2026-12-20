@@ -516,6 +516,13 @@ mod tests {
             (b"remote.origin.promisor\n", false),
             (b"extensions.partialclone\norigin", true),
             (b"extensions.partialclone", true),
+            // A filter makes a promisor remote whatever its value: `0`, `no` and an empty
+            // value are filters, not booleans.
+            (b"remote.origin.partialclonefilter\nblob:none", true),
+            (b"remote.origin.partialclonefilter\n", true),
+            (b"remote.origin.partialclonefilter\n0", true),
+            (b"remote.origin.partialclonefilter\nno", true),
+            (b"remote.origin.partialclonefilter", true),
         ] {
             assert_eq!(
                 super::sets_partial_clone(record),
@@ -523,6 +530,59 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(record)
             );
+        }
+    }
+
+    /// Every way a checkout's settings make a promisor remote is a partial clone, refused with
+    /// and without `network`: `remote.<name>.partialCloneFilter` alone (any value, empty
+    /// included, even beside `promisor = false`: git registers the remote from the filter), and
+    /// a promisor key set in an included file or in the worktree's own `config.worktree`.
+    #[test]
+    fn every_promisor_form_is_refused_with_and_without_network() {
+        let git = Git::system().unwrap();
+        for case in [
+            "filter alone",
+            "empty filter",
+            "filter beside promisor=false",
+            "promisor in an included file",
+            "promisor in config.worktree",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            let run = |args: &[&str]| {
+                git.cmd(&repo).args(args).run().unwrap();
+            };
+            run(&["init", "-q"]);
+            match case {
+                "filter alone" => run(&["config", "remote.origin.partialclonefilter", "blob:none"]),
+                "empty filter" => run(&["config", "remote.origin.partialclonefilter", ""]),
+                "filter beside promisor=false" => {
+                    run(&["config", "remote.origin.promisor", "false"]);
+                    run(&["config", "remote.origin.partialclonefilter", "blob:none"]);
+                }
+                "promisor in an included file" => {
+                    let included = dir.path().join("included.gitconfig");
+                    std::fs::write(&included, "[remote \"origin\"]\n\tpromisor = true\n").unwrap();
+                    run(&["config", "include.path", &included.to_string_lossy()]);
+                }
+                "promisor in config.worktree" => {
+                    run(&["config", "extensions.worktreeConfig", "true"]);
+                    run(&["config", "--worktree", "remote.origin.promisor", "true"]);
+                }
+                _ => unreachable!(),
+            }
+            for network in [false, true] {
+                let checked = super::for_checks(&git, &repo, network);
+                assert!(
+                    checked
+                        .as_ref()
+                        .err()
+                        .is_some_and(super::refused_as_partial_clone),
+                    "{case}, network {network}: {:?}",
+                    checked.err()
+                );
+            }
         }
     }
 
