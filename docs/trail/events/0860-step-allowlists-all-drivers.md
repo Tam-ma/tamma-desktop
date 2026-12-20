@@ -108,6 +108,14 @@ now print each decision against the 100 ms target and assert only a 2 s regressi
   layered config on the 100 ms path. So Planner/Reviewer/Orchestrator keep a documented
   fail-closed floor, and #945 (matrix role column) replaces it (supervisor ruling, relayed by
   the shepherd). A test checks every id and prefix the floor names is a matrix action.
+- CI (Linux) failed `a_park_retried_after_a_failed_fsync_writes_its_line_once` with 2 failed
+  park acts, not 1. It was not a double write: the byte check before it passed. The act sink is
+  process-wide, `cargo test` runs a crate's tests as threads of one process, and every temp
+  folder's path shows as the same redacted text, so the unlocked torn-park test's failed park
+  landed in the count. Locally 199/200 runs of the old tests failed under `cargo test`, and
+  nextest (a process per test) never shows it. Tests now collect by the act's key (the
+  file's real path) with `act_own::collect_where`, and interleave another recorder's acts.
+  Loop a sink-counting test with `cargo test`, not nextest.
 - A `#[cfg(feature = ...)]` attribute belongs to the item right after it: inserting a new
   function between an attribute and its function moves the gate. `cargo check -p <crate>`
   without the feature catches it; clippy over the crate's tests does not, since the crate's

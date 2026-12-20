@@ -294,6 +294,10 @@ pub fn record(act: OwnAct) {
     if ON_WRITER.with(Cell::get) {
         return;
     }
+    #[cfg(any(test, feature = "test-fixtures"))]
+    if !kept_by_test(&act) {
+        return;
+    }
     let s = shared();
     let installed = if s.any.load(Ordering::Acquire) {
         lock(&s.installed).clone()
@@ -579,6 +583,40 @@ pub fn collect() -> (SinkGuard, Arc<Mutex<Vec<OwnEvent>>>) {
 /// matrix's level for the one id a test records), so coalescing behaves as it does for real.
 #[cfg(any(test, feature = "test-fixtures"))]
 pub fn collect_with_levels(levels: Levels) -> (SinkGuard, Arc<Mutex<Vec<OwnEvent>>>) {
+    *lock(test_keep()) = None;
+    collect_installing(levels)
+}
+
+/// Which acts a test's sink takes: `None` takes them all.
+#[cfg(any(test, feature = "test-fixtures"))]
+type TestKeep = Arc<dyn Fn(&OwnAct) -> bool + Send + Sync>;
+
+#[cfg(any(test, feature = "test-fixtures"))]
+fn test_keep() -> &'static Mutex<Option<TestKeep>> {
+    static KEEP: Mutex<Option<TestKeep>> = Mutex::new(None);
+    &KEEP
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+fn kept_by_test(act: &OwnAct) -> bool {
+    lock(test_keep()).as_ref().is_none_or(|keep| keep(act))
+}
+
+/// [`collect_with_levels`] that takes only the acts `keep` accepts, by their rate-limit key
+/// (which names the file or program exactly, where an event's shown path may not). Another
+/// test's acts are never seen, even with no [`test_lock`] held around them: every temp folder
+/// shows as the same redacted path, so an event's payload cannot tell two tests apart.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn collect_where(
+    levels: Levels,
+    keep: impl Fn(&OwnAct) -> bool + Send + Sync + 'static,
+) -> (SinkGuard, Arc<Mutex<Vec<OwnEvent>>>) {
+    *lock(test_keep()) = Some(Arc::new(keep));
+    collect_installing(levels)
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+fn collect_installing(levels: Levels) -> (SinkGuard, Arc<Mutex<Vec<OwnEvent>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let into = seen.clone();
     lock(&shared().limiter).keys.clear();
@@ -597,6 +635,34 @@ pub fn collect_with_levels(levels: Levels) -> (SinkGuard, Arc<Mutex<Vec<OwnEvent
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A test that collects only its own acts never sees another's, though both are recorded
+    /// while its sink is in.
+    #[test]
+    fn collect_where_takes_only_the_acts_it_keeps() {
+        let _l = test_lock();
+        let (sink, seen) = collect_where(|_| Some(1), |a| a.key.starts_with("mine/"));
+        record(act("theirs/a"));
+        record(act("mine/a"));
+        assert!(flush());
+        drop(sink);
+        let (all, everything) = collect();
+        record(act("theirs/b"));
+        assert!(flush());
+        drop(all);
+        let marked = |v: &Arc<Mutex<Vec<OwnEvent>>>| {
+            lock(v)
+                .iter()
+                .filter(|e| e.payload["program"] == MARK)
+                .count()
+        };
+        assert_eq!(marked(&seen), 1, "only its own act");
+        assert_eq!(
+            marked(&everything),
+            1,
+            "a plain collect takes every act again"
+        );
+    }
 
     /// Marks this module's acts: other tests in the crate start programs while a sink is in.
     const MARK: &str = "act-own-test";

@@ -1094,6 +1094,19 @@ mod tests {
         assert_eq!(rec.pending("torn"), None);
     }
 
+    /// Collects only the acts of the recorder in `dir`, by their key (the file's real path).
+    /// An event's shown path cannot tell recorders apart: every temp folder shows redacted, so
+    /// another test's recorder, running at the same time, would land in the count.
+    fn collect_for(
+        dir: &Path,
+    ) -> (
+        tamma_core::act_own::SinkGuard,
+        Arc<std::sync::Mutex<Vec<tamma_core::act_own::OwnEvent>>>,
+    ) {
+        let mine = format!("{}{}", dir.to_string_lossy(), std::path::MAIN_SEPARATOR);
+        tamma_core::act_own::collect_where(matrix_level, move |a| a.key.starts_with(&mine))
+    }
+
     /// The `ACT.STATE.WRITTEN` events for one held-decision file (`journal` or `parked`) of
     /// the recorder at `shown`, as (status, coalesced count or 1, has `coalesced`).
     fn held_file_acts(
@@ -1140,8 +1153,8 @@ mod tests {
     #[test]
     fn journal_appends_are_recorded_and_a_failure_is_never_folded_into_kept_ones() {
         let _lock = tamma_core::act_own::test_lock();
-        let (sink, seen) = tamma_core::act_own::collect_with_levels(matrix_level);
         let dir = tempfile::tempdir().unwrap();
+        let (sink, seen) = collect_for(dir.path());
         let rec = HeldRecorder::new(dir.path());
         for i in 0..11 {
             rec.append(&mut lock(&rec.journal), &record(&format!("kept-{i}")))
@@ -1150,6 +1163,16 @@ mod tests {
         rec.tear_appends.store(true, Ordering::Release);
         assert!(rec
             .append(&mut lock(&rec.journal), &record("lost"))
+            .is_err());
+        // Another recorder's appends, kept and failed, are not this one's.
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = HeldRecorder::new(other_dir.path());
+        other
+            .append(&mut lock(&other.journal), &record("other-kept"))
+            .unwrap();
+        other.tear_appends.store(true, Ordering::Release);
+        assert!(other
+            .append(&mut lock(&other.journal), &record("other-lost"))
             .is_err());
         assert!(tamma_core::act_own::flush());
         drop(sink);
@@ -1185,8 +1208,8 @@ mod tests {
     #[test]
     fn repeated_failed_parks_fold_into_a_count() {
         let _lock = tamma_core::act_own::test_lock();
-        let (sink, seen) = tamma_core::act_own::collect_with_levels(matrix_level);
         let dir = tempfile::tempdir().unwrap();
+        let (sink, seen) = collect_for(dir.path());
         std::fs::create_dir(dir.path().join(DEAD_LETTER_FILE)).unwrap();
         let rec = HeldRecorder::new(dir.path());
         for _ in 0..12 {
@@ -1210,11 +1233,17 @@ mod tests {
     #[test]
     fn a_park_retried_after_a_failed_fsync_writes_its_line_once() {
         let _lock = tamma_core::act_own::test_lock();
-        let (sink, seen) = tamma_core::act_own::collect_with_levels(matrix_level);
         let dir = tempfile::tempdir().unwrap();
+        let (sink, seen) = collect_for(dir.path());
         let rec = HeldRecorder::new(dir.path());
         rec.fail_park_syncs.store(true, Ordering::Release);
         assert!(rec.park(&record("synced-late")).is_err());
+        // Another test's recorder fails a park while this sink is in (what CI saw): it is
+        // not this recorder's, so it is not counted.
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = HeldRecorder::new(other_dir.path());
+        other.tear_parks.store(true, Ordering::Release);
+        assert!(other.park(&record("other")).is_err());
         rec.fail_park_syncs.store(false, Ordering::Release);
         rec.park(&record("synced-late")).unwrap();
         assert!(tamma_core::act_own::flush());
