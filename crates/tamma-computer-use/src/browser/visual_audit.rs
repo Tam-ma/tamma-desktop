@@ -85,6 +85,22 @@ pub fn parse_page_audit(value: Value) -> Result<PageVisualAudit> {
         .map_err(|e| CuError::internal(format!("invalid visual audit result: {e}")))
 }
 
+/// Returns the visual-audit JavaScript expression with HTTP same-origin link probing
+/// enabled (`probe_links = true`) or disabled (`probe_links = false`, keeping layout,
+/// images, static link syntax/anchor checks, and WCAG AA contrast while avoiding repeated
+/// GET requests with session cookies across interactive flow turns).
+pub fn visual_audit_script(probe_links: bool) -> std::borrow::Cow<'static, str> {
+    if probe_links {
+        std::borrow::Cow::Borrowed(VISUAL_AUDIT_SCRIPT)
+    } else {
+        std::borrow::Cow::Owned(VISUAL_AUDIT_SCRIPT.replacen(
+            "const MAX_LINK_CHECKS = 20;",
+            "const MAX_LINK_CHECKS = 0;",
+            1,
+        ))
+    }
+}
+
 /// Async JavaScript audit expression evaluated in the headless page (`awaitPromise: true`).
 ///
 /// Link checks are strictly same-origin loopback only, capped by count (20), concurrency (4),
@@ -443,10 +459,15 @@ pub const VISUAL_AUDIT_SCRIPT: &str = r##"(async () => {
         let status = 0;
         let timedOut = false;
         try {
-          let resp = await timedFetch(job.checkUrl, 'HEAD');
-          if (resp.status === 405) {
-            resp = await timedFetch(job.checkUrl, 'GET');
-          }
+          // Probe same-origin links with GET (matching real anchor navigation and avoiding
+          // false 404/405 responses + console errors on GET-only routes), cancelling the body
+          // immediately after headers arrive so large downloads are never buffered.
+          const resp = await timedFetch(job.checkUrl, 'GET');
+          try {
+            if (resp.body && typeof resp.body.cancel === 'function') {
+              await resp.body.cancel();
+            }
+          } catch (_e) {}
           status = resp.status;
         } catch (err) {
           timedOut = err && err.name === 'AbortError';
@@ -575,3 +596,37 @@ pub const VISUAL_AUDIT_SCRIPT: &str = r##"(async () => {
     contrast_measured_count: contrastMeasuredCount,
   };
 })()"##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_probe_uses_get_and_cancels_body_instead_of_head() {
+        assert!(
+            VISUAL_AUDIT_SCRIPT.contains("timedFetch(job.checkUrl, 'GET')"),
+            "same-origin link probe must use GET so GET-only routes do not emit bogus HEAD 404s"
+        );
+        assert!(
+            VISUAL_AUDIT_SCRIPT.contains("resp.body.cancel()"),
+            "link probe should cancel body stream after headers arrive"
+        );
+        assert!(
+            !VISUAL_AUDIT_SCRIPT.contains("timedFetch(job.checkUrl, 'HEAD')"),
+            "link probe must not send HEAD"
+        );
+    }
+
+    #[test]
+    fn visual_audit_script_can_disable_http_link_probes() {
+        let with_probes = visual_audit_script(true);
+        assert!(with_probes.contains("const MAX_LINK_CHECKS = 20;"));
+
+        let without_probes = visual_audit_script(false);
+        assert!(without_probes.contains("const MAX_LINK_CHECKS = 0;"));
+        assert!(!without_probes.contains("const MAX_LINK_CHECKS = 20;"));
+        // Layout, images, static link syntax, and contrast checks remain intact.
+        assert!(without_probes.contains("brokenLinks.push"));
+        assert!(without_probes.contains("contrastIssues.push"));
+    }
+}

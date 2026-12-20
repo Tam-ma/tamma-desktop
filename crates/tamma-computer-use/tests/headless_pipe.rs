@@ -6,6 +6,9 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod chrome_test_group;
+
+use chrome_test_group::{assert_in_chrome_test_group, chrome_test_group_error, CHROME_TEST_GROUP};
 use serde_json::json;
 use tamma_computer_use::browser::backend::TabTarget;
 use tamma_computer_use::browser::{
@@ -14,6 +17,7 @@ use tamma_computer_use::browser::{
 
 #[test]
 fn the_headless_browser_answers_over_its_pipe_and_opens_no_port() {
+    assert_in_chrome_test_group();
     let Some(bin) = find_chromium_binary() else {
         assert!(
             std::env::var("TAMMA_REQUIRE_HEADLESS_CHROME").as_deref() != Ok("1"),
@@ -44,4 +48,14 @@ fn the_headless_browser_answers_over_its_pipe_and_opens_no_port() {
     );
     backend.close_tab(&tab);
     assert!(backend.evaluate_json(&tab, "1").is_err());
+}
+
+#[test]
+fn a_chrome_test_outside_the_chrome_test_group_is_an_error() {
+    // Plain `cargo test` sets no group; nextest sets the group the filter put the test in.
+    assert_eq!(chrome_test_group_error(None), None);
+    assert_eq!(chrome_test_group_error(Some(CHROME_TEST_GROUP)), None);
+    let error = chrome_test_group_error(Some("@global")).unwrap();
+    assert!(error.contains("\"@global\""), "{error}");
+    assert!(error.contains(".config/nextest.toml"), "{error}");
 }
