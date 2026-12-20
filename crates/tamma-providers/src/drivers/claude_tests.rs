@@ -64,7 +64,7 @@ impl PeerProcess for MockProcess {
 /// The mock harness side of the conversation.
 struct MockPeer {
     rx: mpsc::Receiver<Value>,
-    tx: mpsc::Sender<String>,
+    tx: mpsc::Sender<StampedLine>,
 }
 
 impl MockPeer {
@@ -73,7 +73,7 @@ impl MockPeer {
     }
 
     fn emit(&self, v: Value) {
-        let _ = self.tx.send(format!("{v}\n"));
+        let _ = self.tx.send((Instant::now(), format!("{v}\n")));
     }
 
     /// Waits until the driver closes stdin.
@@ -297,21 +297,23 @@ fn stream_json_fails_closed_without_handler_and_answers_questions_and_unknown_co
         TurnEvent::UserQuestionRequested(q) if q.questions[0]["question"] == "Which db?")));
 }
 
+/// Limits whose cancel grace outlasts any scheduling stall, for tests where the peer answers.
+fn patient_limits() -> SessionLimits {
+    SessionLimits {
+        cancel_grace: WAIT,
+        ..limits()
+    }
+}
+
 #[test]
 fn stream_json_cancel_sends_interrupt_then_reports_cancelled() {
     let (peer, killed) = mock(|m| {
         m.recv();
-        m.emit(
-            json!({"type": "stream_event", "event": {"type": "content_block_delta",
-            "delta": {"type": "text_delta", "text": "working"}}}),
-        );
+        m.emit(text_delta("working"));
         let f = m.recv();
         assert_eq!(f["type"], "control_request");
         assert_eq!(f["request"]["subtype"], "interrupt");
-        m.emit(
-            json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
-            "result": ""}),
-        );
+        m.emit(cancelled_result());
         m.wait_eof();
     });
     let control = TurnControl::new();
@@ -323,12 +325,100 @@ fn stream_json_cancel_sends_interrupt_then_reports_cancelled() {
     })))
     .with_control(control);
     let wire = StreamJsonWire;
-    let e = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, limits()).unwrap_err();
+    let e = drive_session(
+        peer,
+        &wire,
+        &[wire.user_frame("go")],
+        &exec,
+        patient_limits(),
+    )
+    .unwrap_err();
     assert_eq!(e.kind, ErrorKind::Cancelled);
     assert!(
         !killed.load(Ordering::SeqCst),
         "graceful interrupt, no kill"
     );
+}
+
+/// A peer whose answer is in before the interrupt goes out (the sink cancels on the first
+/// delta and holds the driver until the mock has written its result) but that takes longer
+/// than the cancel grace to exit is not killed: once it has answered, only `exit_grace` bounds
+/// its exit. Nothing here races the grace except the slow exit itself.
+#[test]
+fn stream_json_cancel_spares_a_peer_that_answered_but_exits_slowly() {
+    let grace = limits().cancel_grace;
+    let answered = Arc::new(std::sync::Barrier::new(2));
+    let peer_side = answered.clone();
+    let (peer, killed) = mock(move |m| {
+        m.recv();
+        m.emit(text_delta("working"));
+        m.emit(cancelled_result());
+        peer_side.wait();
+        assert_eq!(m.recv()["request"]["subtype"], "interrupt");
+        m.wait_eof();
+        // Still flushing its session after stdin closed: stdout stays open past the grace.
+        std::thread::sleep(grace * 2);
+    });
+    let control = TurnControl::new();
+    let trigger = control.clone();
+    let exec = TurnExecutionContext::new(Arc::new(FnSink(move |e: TurnEvent| {
+        if matches!(e, TurnEvent::TextDelta { .. }) {
+            trigger.cancel();
+            answered.wait();
+        }
+    })))
+    .with_control(control);
+    let wire = StreamJsonWire;
+    let e = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, limits()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Cancelled);
+    assert!(!killed.load(Ordering::SeqCst), "it answered in time");
+}
+
+/// The driver itself is late (a slow sink holds its thread past the grace) while the peer's
+/// answer has been waiting since before the interrupt went out: the answer counts, and nothing
+/// is killed. The real case is a cold `classify_text` on the cancelled result, ~200 ms in a
+/// fresh debug test process.
+#[test]
+fn stream_json_cancel_counts_an_answer_that_arrived_while_the_driver_was_busy() {
+    let grace = limits().cancel_grace;
+    let answered = Arc::new(std::sync::Barrier::new(2));
+    let peer_side = answered.clone();
+    let (peer, killed) = mock(move |m| {
+        m.recv();
+        m.emit(text_delta("working"));
+        m.emit(text_delta("stall"));
+        m.emit(cancelled_result());
+        peer_side.wait();
+        assert_eq!(m.recv()["request"]["subtype"], "interrupt");
+        m.wait_eof();
+    });
+    let control = TurnControl::new();
+    let trigger = control.clone();
+    let exec = TurnExecutionContext::new(Arc::new(FnSink(move |e: TurnEvent| match e {
+        TurnEvent::TextDelta { text } if text == "working" => {
+            trigger.cancel();
+            answered.wait();
+        }
+        TurnEvent::TextDelta { text } if text == "stall" => std::thread::sleep(grace * 2),
+        _ => {}
+    })))
+    .with_control(control);
+    let wire = StreamJsonWire;
+    let e = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, limits()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Cancelled);
+    assert!(
+        !killed.load(Ordering::SeqCst),
+        "the answer was in before the deadline"
+    );
+}
+
+fn text_delta(text: &str) -> Value {
+    json!({"type": "stream_event", "event": {"type": "content_block_delta",
+        "delta": {"type": "text_delta", "text": text}}})
+}
+
+fn cancelled_result() -> Value {
+    json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "result": ""})
 }
 
 #[test]
