@@ -65,6 +65,12 @@ A test helper that asks for "less than the floor" must be checked to be under th
 helper asked for a 60 s deadline against a 10 s floor, and the test of "asking for less keeps
 what was asked" failed only on CI. The test now asserts each bound of the ask is under its floor.
 
+A test clock that moves a fixed step per look breaks as soon as the code looks at the clock
+more often: the deadline checks added between a repository's Git reads made the first repo late
+in the middle of being described, and the test, never run locally without a build slot, failed
+only on CI. Deadline tests now hold the clock still for a counted number of looks and then jump,
+and assert the look count, so a new look shows up as a test failure that names it.
+
 A rule that decides whether a run "counts" (the throttle) is policy, so it is a flow parameter
 (`outcomes` on the trigger), not a hard-coded "no step failed".
 
