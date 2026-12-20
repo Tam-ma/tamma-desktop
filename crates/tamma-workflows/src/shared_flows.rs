@@ -314,7 +314,7 @@ const FIND: Primitive = Primitive {
     action_key: "platform-task:project.repos.find",
     mutating: false,
     title: "Look for the project's repositories",
-    description: "Looks in the project's folder for Git repositories, within the limits given. It reads folder names, each repository's default branch and its remote, and opens no file.",
+    description: "Looks in the project's folder for Git repositories, within the limits given. It reads folder names, each repository's default branch and its remote, and opens none of the project's own files.",
     outcomes: &[outcome::FOUND, outcome::FAILED],
 };
 
