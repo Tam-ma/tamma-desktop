@@ -1753,7 +1753,7 @@ fn an_engine_one_build_refuses_a_load_check_by_name() {
 }
 
 /// Why the loader refuses the sample check once `edit` changed it.
-fn refused(edit: impl FnOnce(&mut Value)) -> String {
+fn refused_after(edit: impl FnOnce(&mut Value)) -> String {
     let mut def = common::sample_check();
     edit(&mut def);
     let text = def.to_string();
@@ -1766,7 +1766,7 @@ fn refused(edit: impl FnOnce(&mut Value)) -> String {
 #[test]
 fn a_check_missing_a_step_or_out_of_order_is_refused() {
     let drop_step = |i: usize| {
-        refused(move |d| {
+        refused_after(move |d| {
             d["stages"].as_array_mut().unwrap().remove(i);
         })
     };
@@ -1780,12 +1780,12 @@ fn a_check_missing_a_step_or_out_of_order_is_refused() {
         no_judge.contains("load.report") && no_judge.contains("load.judge"),
         "{no_judge}"
     );
-    let leftovers_first = refused(|d| d["stages"].as_array_mut().unwrap().swap(0, 2));
+    let leftovers_first = refused_after(|d| d["stages"].as_array_mut().unwrap().swap(0, 2));
     assert!(
         leftovers_first.contains("load.leftovers"),
         "{leftovers_first}"
     );
-    let report_before_judge = refused(|d| d["stages"].as_array_mut().unwrap().swap(1, 3));
+    let report_before_judge = refused_after(|d| d["stages"].as_array_mut().unwrap().swap(1, 3));
     assert!(
         report_before_judge.contains("load.report"),
         "{report_before_judge}"
@@ -1795,16 +1795,16 @@ fn a_check_missing_a_step_or_out_of_order_is_refused() {
 /// Names are checked when the definition loads: a typo never becomes a silent default.
 #[test]
 fn a_name_the_code_does_not_know_is_refused_at_load() {
-    let stop_on = refused(|d| d["stages"][2]["params"]["stop_on"] = json!(["person-requst"]));
+    let stop_on = refused_after(|d| d["stages"][2]["params"]["stop_on"] = json!(["person-requst"]));
     assert!(stop_on.contains("person-requst"), "{stop_on}");
-    let unknown = refused(|d| d["stages"][1]["params"]["on_unknown"]["dsk"] = json!("hold"));
+    let unknown = refused_after(|d| d["stages"][1]["params"]["on_unknown"]["dsk"] = json!("hold"));
     assert!(unknown.contains("dsk"), "{unknown}");
-    let family = refused(|d| d["stages"][1]["params"]["checks"]["lnt"] = json!("build"));
+    let family = refused_after(|d| d["stages"][1]["params"]["checks"]["lnt"] = json!("build"));
     assert!(family.contains("lnt"), "{family}");
     // The flow a step starts is one the definition declares.
-    let undeclared = refused(|d| d["requires"]["flows"] = json!({"sample.other": "^1.0"}));
+    let undeclared = refused_after(|d| d["requires"]["flows"] = json!({"sample.other": "^1.0"}));
     assert!(undeclared.contains(STOP_FLOW), "{undeclared}");
-    let range = refused(|d| d["requires"]["flows"] = json!({STOP_FLOW: ">=1"}));
+    let range = refused_after(|d| d["requires"]["flows"] = json!({STOP_FLOW: ">=1"}));
     assert!(range.contains("range"), "{range}");
 }
 
