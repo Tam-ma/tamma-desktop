@@ -143,6 +143,23 @@ still fails closed, and the hook check then keeps its old text test.
     git uses to be the run's.
   - A missing run folder is "remotes unknown" for every network command, not only push. Tests
     that used a synthetic run folder for a low `git fetch` were leaning on a fail-open path.
+- Round 11 lessons:
+  - A floor applied before the rules takes the name at a tie. `consider` keeps the first
+    classification at a level, and the push floor ran before `git.push.shell` was chosen, so a
+    101 push on a synthetic run folder became `fs.write.outside`. Nine table tests went red
+    (one inline, eight in the review tables). The push raises now run after the rules, so a
+    push's own action keeps its name at the same level and an override still can't loosen it.
+  - "The run's own" means the repo git uses is the run's, whatever moved git there: `-C` and
+    `cd` into a nested checkout as well as `--git-dir`/`GIT_DIR`. Compare the repos every time
+    the run folder exists, not only when a dir is named.
+  - A helper that answers "verified" must fail closed with no disk to check. The synthetic
+    `/workspace` fallback in `is_verified_configured_git_remote_for` was a fail-open path;
+    tests that need a low fetch or push use a real repo.
+  - Run the full crate suite, not only the filtered binaries, before a push that changes a
+    shared default: the filtered set missed eight of the nine table tests.
+  - A check no mutation can catch is code to delete. `dirs.unusable` and the run-folder
+    `exists` filter in `is_run_repo_push_remote` repeated what `git_repo_for_command` already
+    returns, so they went.
 - #946: `insteadOf` rewrites of literal URL operands; the outside floor for a repo config that
   failed closed; a strict `.git` file reader for the folder walk (git dies there, it doesn't
   climb); `.git` symlink folders; `is_git_directory` for a named gitfile's target.

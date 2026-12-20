@@ -1718,3 +1718,111 @@ fn a_push_to_another_repos_origin_is_not_owned_by_the_run() {
         assert_eq!(owned(&words, &env), None, "{label}");
     }
 }
+
+/// A push from inside a nested repo, after `-C` or a `cd`, writes to that repo's `origin`,
+/// not the run's: it is never the run's own branch, even with no git dir named.
+#[test]
+fn a_push_from_a_nested_repo_is_not_owned_by_the_run() {
+    let (_tmp, run, nested) = run_and_nested_repo();
+    let base = super::MatchContext::for_run(&run);
+    let owned = |words: &[&str], cwd: Option<&std::path::Path>| {
+        let mut ctx = base.clone();
+        ctx.cwd = cwd.map(std::path::Path::to_path_buf);
+        let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+        let peeled = super::peel_git_global_options(&words, &ctx);
+        let dirs = super::CommandGitDirs::of(Some(&peeled), &[], &ctx);
+        let git_ctx = super::git_cwd_ctx(&ctx, &dirs);
+        let mut facts = crate::matrix::FactSet::new();
+        super::infer_bash_facts("git", &peeled.argv, &git_ctx, &dirs, &[], &mut facts);
+        facts.get("branch.owned_by_run").map(str::to_owned)
+    };
+    let push = ["git", "push", "origin", "tamma/x"];
+    let subdir = run.join("src");
+    std::fs::create_dir_all(&subdir).unwrap();
+    assert_eq!(owned(&push, None).as_deref(), Some("true"), "control");
+    assert_eq!(
+        owned(&push, Some(&subdir)).as_deref(),
+        Some("true"),
+        "control: a folder of the run's repo"
+    );
+    assert_eq!(
+        owned(
+            &["git", "-C", "vendor/lib", "push", "origin", "tamma/x"],
+            None
+        ),
+        None,
+        "git -C vendor/lib"
+    );
+    assert_eq!(owned(&push, Some(&nested)), None, "cd vendor/lib");
+}
+
+/// S1's trailing push run after `cd` into a nested repo is that repo's, not the run's.
+#[test]
+fn an_s1_push_after_cd_into_a_nested_repo_is_not_the_runs() {
+    let (_tmp, run, nested) = run_and_nested_repo();
+    let matrix = crate::matrix::shipped_matrix();
+    let ctx = super::MatchContext::for_run(&run);
+    let line = "git push origin tamma/x";
+    assert!(super::is_s1_commit_or_verified_push_segment(
+        matrix,
+        line,
+        &ctx,
+        &[Some(run.clone())]
+    ));
+    assert!(!super::is_s1_commit_or_verified_push_segment(
+        matrix,
+        line,
+        &ctx,
+        &[Some(nested.clone())]
+    ));
+    assert!(!super::is_s1_commit_or_verified_push_segment(
+        matrix,
+        line,
+        &ctx,
+        &[Some(run), Some(nested)]
+    ));
+}
+
+/// With no run folder on disk, or git dirs the line can't read, nothing vouches for a push
+/// remote: the name is not verified and the branch is not the run's.
+#[test]
+fn a_push_remote_with_no_run_folder_is_not_verified() {
+    let (_tmp, run, _nested) = run_and_nested_repo();
+    let dirs = |ctx: &super::MatchContext| super::CommandGitDirs::of(None, &[], ctx);
+    let real = super::MatchContext::for_run(&run);
+    assert!(super::is_run_repo_push_remote(
+        "origin",
+        &real,
+        &dirs(&real),
+        &[]
+    ));
+    let mut tainted = real.clone();
+    tainted.git_dirs_tainted = true;
+    assert!(!super::is_run_repo_push_remote(
+        "origin",
+        &tainted,
+        &dirs(&tainted),
+        &[]
+    ));
+    for ctx in [
+        super::MatchContext::default(),
+        super::MatchContext::for_run("/tamma-test-missing/run"),
+    ] {
+        let d = dirs(&ctx);
+        assert!(!super::is_verified_configured_git_remote_for(
+            "origin",
+            true,
+            &ctx,
+            &d,
+            &[]
+        ));
+        assert!(!super::is_verified_configured_git_remote_for(
+            "origin",
+            false,
+            &ctx,
+            &d,
+            &[]
+        ));
+        assert!(!super::is_run_repo_push_remote("origin", &ctx, &d, &[]));
+    }
+}

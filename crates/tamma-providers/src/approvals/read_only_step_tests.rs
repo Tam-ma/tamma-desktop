@@ -187,3 +187,44 @@ fn a_temp_folder_inside_the_run_folder_is_not_the_temp_folder() {
         Some(OrchestratorAnswer::ProjectWrite)
     );
 }
+
+/// The line is classed as if the temp folder (or, with none, an empty folder) were the whole
+/// run, so the project's repo lies outside it: `git fetch origin` writes into that repo's
+/// `.git`, a write outside the temp folder (`fs.write.outside`), with a temp folder or without.
+/// The same held before #926 made a missing run folder fail closed; this pins it. A line that
+/// fetches is out of a read-only step's scope by itself, as a network request, so the
+/// Orchestrator's answer is none either way.
+#[test]
+fn a_fetch_counts_as_a_write_outside_the_temp_folder() {
+    let (_t, run, scratch) = project();
+    for args in [
+        &["init", "-q"][..],
+        &["remote", "add", "origin", "https://example.com/r.git"][..],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&run)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+    let command = "git fetch origin";
+    let line = request("Bash", json!({ "command": command }));
+    let no_temp = ReadPolicy {
+        sandbox_verified: true,
+        ..Default::default()
+    };
+    let with_temp = ReadPolicy {
+        scratch_dir: Some(scratch.clone()),
+        ..no_temp.clone()
+    };
+    let editing = ReadPolicy {
+        worktree_edits: true,
+        ..no_temp.clone()
+    };
+    assert!(no_temp.shell_writes_outside_scratch(&run, None, command, &editing, &line));
+    assert!(with_temp.shell_writes_outside_scratch(&run, Some(&scratch), command, &editing, &line));
+    for policy in [&no_temp, &with_temp] {
+        assert_eq!(policy.read_only_step_answer(Some(&run), &line), None);
+    }
+}

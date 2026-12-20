@@ -1203,8 +1203,26 @@ fn a_work_tree_with_no_folder_keeps_the_run_repo() {
     }
 }
 
+/// With `cwd` unset a relative `--git-dir` is placed from the run root, where git runs: the
+/// run's own git dir, with a network `origin`, reads as the run's and the fetch stays below 101.
+/// Read from anywhere else (the process's own folder) the repo would be unknown.
+#[test]
+fn a_relative_git_dir_with_no_folder_is_placed_from_the_run_root() {
+    let f = Fixture::new("git-dir-no-cwd");
+    let mut c = f.ctx();
+    c.cwd = None;
+    for cmd in [
+        "git --git-dir=.git fetch origin",
+        "git --git-dir .git fetch origin",
+        "GIT_DIR=.git git fetch origin",
+    ] {
+        let (id, lv) = level(&c, cmd);
+        assert!(lv < 101, "`{cmd}`: got {id} ({lv})");
+    }
+}
+
 /// A `--git-dir`/`GIT_DIR` naming a file git refuses as a gitfile (`read_gitfile_gently`: over
-/// its size limit, not starting `gitdir: `, more than one path, or a path that is no folder)
+/// its size limit, not starting `gitdir: ` (or with no prefix at all), more than one path, or a path that is no folder)
 /// leaves the repo, and so the remotes, unknown: the fetch fails closed. Control: a well-formed
 /// gitfile to a repo with a network `origin` stays below 101.
 #[test]
@@ -1220,6 +1238,7 @@ fn a_named_gitfile_git_refuses_fails_closed() {
     let gitfiles = [
         ("ok", format!("gitdir: {target}\n")),
         ("no-space", format!("gitdir:{target}\n")),
+        ("no-prefix", format!("{target}\n")),
         ("two-lines", format!("gitdir: {target}\nmore\n")),
         ("line-before", format!("x\ngitdir: {target}\n")),
         (

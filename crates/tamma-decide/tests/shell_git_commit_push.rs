@@ -154,6 +154,7 @@ fn every_push_form_asks_at_101() {
         "git push",
         "git push -u origin feature",
         "git push origin HEAD",
+        "git push origin tamma/issue-42",
         "git push origin feature:refs/heads/feature",
         "git -C app push",
         "git push origin v1.0.0",
