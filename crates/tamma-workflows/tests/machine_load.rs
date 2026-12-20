@@ -138,11 +138,23 @@ fn calm() -> LoadReading {
     }
 }
 
+/// Less free memory than the sample flow asks for, more than the code's floor.
 fn low_memory() -> LoadReading {
     LoadReading {
         memory: Ok(Memory {
             total_bytes: 16_384 * MB,
-            available_bytes: 100 * MB,
+            available_bytes: 500 * MB,
+        }),
+        ..calm()
+    }
+}
+
+/// Less free memory than the code's floor.
+fn memory_under_the_floor() -> LoadReading {
+    LoadReading {
+        memory: Ok(Memory {
+            total_bytes: 16_384 * MB,
+            available_bytes: (CEILINGS.min_free_memory_mb - 1) * MB,
         }),
         ..calm()
     }
@@ -994,6 +1006,38 @@ fn a_full_disk_the_flow_waited_out_fails_the_step() {
     let err = step.join().unwrap().unwrap_err();
     assert_eq!(err.stable_code(), Some("MACHINE.LOAD.BUSY"));
     assert_eq!(wait_for(&h, "failed")["over"], json!(["disk"]));
+}
+
+/// #966 review, item 10: memory under the code's floor never runs a heavy step, whatever the
+/// flow says after the wait: the step fails and says why, as a full disk does. Over the flow's
+/// limit only, the flow's `proceed` lets it go.
+#[test]
+fn memory_under_the_codes_floor_fails_the_step_after_the_wait() {
+    let h = Harness::new();
+    let wf = open(&h);
+    gate(&wf, Machine::new(memory_under_the_floor()), flows());
+    let step = {
+        let wf = wf.clone();
+        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::Build, || 1))
+    };
+    wait_for(&h, "held");
+    later(&h, &wf, WAIT);
+    let err = step.join().unwrap().unwrap_err();
+    assert_eq!(err.stable_code(), Some("MACHINE.LOAD.BUSY"));
+    assert!(err.message.contains("memory"), "{}", err.message);
+    assert_eq!(wait_for(&h, "failed")["over"], json!(["memory"]));
+
+    let h = Harness::new();
+    let wf = open(&h);
+    gate(&wf, Machine::new(low_memory()), flows());
+    let step = {
+        let wf = wf.clone();
+        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::Build, || 1))
+    };
+    wait_for(&h, "held");
+    later(&h, &wf, WAIT);
+    assert_eq!(step.join().unwrap().unwrap(), 1);
+    assert_eq!(wait_for(&h, "waited_out")["over"], json!(["memory"]));
 }
 
 #[test]
