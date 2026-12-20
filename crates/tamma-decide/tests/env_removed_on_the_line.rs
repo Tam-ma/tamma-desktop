@@ -120,6 +120,8 @@ fn a_variable_the_line_unsets_is_not_read_for_the_command() {
         "unset -v GIT_CONFIG_GLOBAL && git fetch gl",
         "unset OTHER GIT_CONFIG_GLOBAL; git fetch gl",
         "true; unset GIT_CONFIG_GLOBAL; true && git fetch gl",
+        // After `&&` the unset ran if the part chained after it runs.
+        "true && unset GIT_CONFIG_GLOBAL && git fetch gl",
     ] {
         assert_eq!(known(command), 85, "{command}");
         assert_eq!(
@@ -128,13 +130,23 @@ fn a_variable_the_line_unsets_is_not_read_for_the_command() {
             "{command}"
         );
     }
-    assert_eq!(
-        known(&format!(
+    // Given again after the unset, on the command or exported before it: read.
+    for command in [
+        format!(
             "unset GIT_CONFIG_GLOBAL; GIT_CONFIG_GLOBAL={} git fetch gl",
             l.config
-        )),
-        101
-    );
+        ),
+        format!(
+            "unset GIT_CONFIG_GLOBAL; export GIT_CONFIG_GLOBAL={}; git fetch gl",
+            l.config
+        ),
+        format!(
+            "unset GIT_CONFIG_GLOBAL && export GIT_CONFIG_GLOBAL={} && git fetch gl",
+            l.config
+        ),
+    ] {
+        assert_eq!(known(&command), 101, "{command}");
+    }
 }
 
 /// An `unset` that may not have run in the command's shell removes nothing: in a subshell, in
@@ -156,6 +168,14 @@ fn an_unset_that_may_not_reach_the_command_removes_nothing() {
         "unset -f GIT_CONFIG_GLOBAL; git fetch gl",
         "unset OTHER; git fetch gl",
         "git fetch gl; unset GIT_CONFIG_GLOBAL",
+        // After `&&` the unset may not have run: nothing is removed past the next `;`.
+        "false && unset GIT_CONFIG_GLOBAL; git fetch gl",
+        "true && unset GIT_CONFIG_GLOBAL && true; git fetch gl",
+        // `unset` may fail (a read-only name) or not be the builtin.
+        "readonly GIT_CONFIG_GLOBAL; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        "declare -r GIT_CONFIG_GLOBAL; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        "typeset -r GIT_CONFIG_GLOBAL; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        "enable -n unset; unset GIT_CONFIG_GLOBAL; git fetch gl",
     ] {
         assert_eq!(level(&l, inherited(), command), 101, "{command}");
     }

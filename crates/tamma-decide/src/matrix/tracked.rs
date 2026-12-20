@@ -46,7 +46,7 @@ const GIT_ENV_HARMLESS: &[&str] = &[
 
 /// Whether a `GIT_…` variable not in [`GIT_ENV_HARMLESS`] is set in `env`, the environment the
 /// agent's shell inherits.
-fn git_env_set(env: &InheritedEnv) -> bool {
+pub(crate) fn git_env_set(env: &InheritedEnv) -> bool {
     // Names come upper-cased on Windows, where `git_dir` is `GIT_DIR`.
     env.any_name(|k| {
         let k = k.to_string_lossy();

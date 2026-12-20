@@ -2417,7 +2417,7 @@ fn decide_tool_call(
     };
     if workflows.upgrade().is_some_and(authorized) {
         // A shell commit or push runs only after Tamma's secret-file check.
-        match tamma_providers::shell_git_guard::check_request(scope, request) {
+        match tamma_providers::shell_git_guard::check_request(scope, request, &policy.shell_env()) {
             Ok(()) => ApprovalDecision::AllowOnce,
             Err(blocked) => ApprovalDecision::deny(blocked.message()),
         }
@@ -2425,6 +2425,7 @@ fn decide_tool_call(
         tamma_providers::shell_git_guard::steer(
             ApprovalDecision::deny("Project policy requires approval."),
             request,
+            &policy.shell_env(),
         )
     }
 }

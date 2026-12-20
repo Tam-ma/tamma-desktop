@@ -7,8 +7,24 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::json;
+use tamma_decide::matrix::InheritedEnv;
 use tamma_providers::driver::{ApprovalDecision, ApprovalRequest};
-use tamma_providers::shell_git_guard::{check, check_request, steer, Blocked};
+use tamma_providers::shell_git_guard::{
+    check as guard_check, check_request as guard_check_request, steer as guard_steer, Blocked,
+};
+
+/// The guard as a shell with no inherited `GIT_…` variable sees it.
+fn check(command: &str, cwd: Option<&Path>) -> Result<(), Blocked> {
+    guard_check(command, cwd, &InheritedEnv::empty_known())
+}
+
+fn check_request(root: Option<&Path>, req: &ApprovalRequest) -> Result<(), Blocked> {
+    guard_check_request(root, req, &InheritedEnv::empty_known())
+}
+
+fn steer(decision: ApprovalDecision, req: &ApprovalRequest) -> ApprovalDecision {
+    guard_steer(decision, req, &InheritedEnv::empty_known())
+}
 
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
@@ -272,6 +288,41 @@ fn a_checkout_setting_that_names_a_program_stops_the_push_check() {
     std::fs::write(r.dir.join("app.js"), "2\n").unwrap();
     assert!(check("git commit -am x", Some(&r.dir)).is_ok());
     assert!(!mark.exists());
+}
+
+#[test]
+fn a_git_variable_only_the_agents_shell_inherits_fails_closed() {
+    // The turn's recorded environment is what the agent's shell runs with, not this process's.
+    let r = repo();
+    std::fs::write(r.dir.join("app.js"), "2\n").unwrap();
+    git(&r.dir, &["add", "app.js"]);
+    assert!(check("git commit -m x", Some(&r.dir)).is_ok());
+    for name in [
+        "GIT_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_WORK_TREE",
+        "GIT_CONFIG_GLOBAL",
+    ] {
+        let env = InheritedEnv::from_vars([(name, "elsewhere")]);
+        assert!(
+            matches!(
+                guard_check("git commit -m x", Some(&r.dir), &env),
+                Err(Blocked::Unreadable)
+            ),
+            "{name}"
+        );
+        let req = bash("git commit -m x");
+        assert!(
+            matches!(
+                guard_check_request(Some(&r.dir), &req, &env),
+                Err(Blocked::Unreadable)
+            ),
+            "{name}"
+        );
+    }
+    // A variable git reads only to name an author or open an editor changes nothing checked.
+    let env = InheritedEnv::from_vars([("GIT_AUTHOR_NAME", "dev"), ("GIT_EDITOR", "true")]);
+    assert!(guard_check("git commit -m x", Some(&r.dir), &env).is_ok());
 }
 
 #[test]

@@ -23,8 +23,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::sync::Arc;
 
-/// Variables by [`key`]; each holds the name as given and its value.
-type Vars = BTreeMap<OsString, (OsString, OsString)>;
+/// Variables by [`key`]: each spelling of the name as given, with its value. On Windows two
+/// spellings (`GIT_DIR`, `git_dir`) are one variable there, and which value it ends up with is
+/// not known: both are kept.
+type Vars = BTreeMap<OsString, BTreeMap<OsString, OsString>>;
 
 /// What a classification knows of the shell's environment. Its `Debug` shows names only: a value
 /// may be a credential (an agent's API key rides in its launch environment).
@@ -32,8 +34,9 @@ type Vars = BTreeMap<OsString, (OsString, OsString)>;
 pub struct InheritedEnv {
     /// `None`: nothing is known.
     known: Option<Arc<Sources>>,
-    /// Names known not to be set (`env -u NAME`, `unset NAME`), by [`key`], whatever else is
-    /// known. Empty for a known environment: [`InheritedEnv::without`] removes them there.
+    /// Names known not to be set (`env -u NAME`, `unset NAME`), exactly as spelled, whatever
+    /// else is known. Empty for a known environment: [`InheritedEnv::without`] removes them
+    /// there.
     unset: Arc<BTreeSet<OsString>>,
 }
 
@@ -51,6 +54,12 @@ pub type Candidates<'a> = Vec<Option<&'a OsStr>>;
 
 impl std::fmt::Debug for InheritedEnv {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names = |vars: &Vars| {
+            vars.values()
+                .flat_map(|v| v.keys())
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         match &self.known {
             None => f
                 .debug_struct("InheritedEnv(unknown)")
@@ -58,11 +67,8 @@ impl std::fmt::Debug for InheritedEnv {
                 .finish(),
             Some(s) => f
                 .debug_struct("InheritedEnv")
-                .field(
-                    "launch",
-                    &s.launch.values().map(|(k, _)| k).collect::<Vec<_>>(),
-                )
-                .field("also", &s.also.values().map(|(k, _)| k).collect::<Vec<_>>())
+                .field("launch", &names(&s.launch))
+                .field("also", &names(&s.also))
                 .finish(),
         }
     }
@@ -91,13 +97,18 @@ pub(crate) fn key(name: &OsStr) -> OsString {
     }
 }
 
+/// Whether two names are one variable in the shell's environment ([`key`]).
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
+    a == b || key(OsStr::new(a)) == key(OsStr::new(b))
+}
+
 fn vars<K: Into<OsString>, V: Into<OsString>>(vars: impl IntoIterator<Item = (K, V)>) -> Vars {
-    vars.into_iter()
-        .map(|(k, v)| {
-            let (k, v) = (k.into(), v.into());
-            (key(&k), (k, v))
-        })
-        .collect()
+    let mut out = Vars::new();
+    for (k, v) in vars {
+        let (k, v) = (k.into(), v.into());
+        out.entry(key(&k)).or_default().insert(k, v);
+    }
+    out
 }
 
 impl InheritedEnv {
@@ -142,15 +153,28 @@ impl InheritedEnv {
         }
     }
 
-    /// The same environment with `names` unset, as `env -u NAME` and `unset NAME` leave it.
+    /// The same environment with `names` unset, as `env -u NAME` and `unset NAME` leave it. A
+    /// name is removed only as spelled: the shell's names are case-sensitive, so `unset git_dir`
+    /// leaves a `GIT_DIR` on Windows too. On Windows nothing is removed from an environment
+    /// that is not known, which may hold the name in another spelling.
     pub fn without<N: AsRef<OsStr>>(&self, names: impl IntoIterator<Item = N>) -> Self {
-        let keys: BTreeSet<OsString> = names.into_iter().map(|n| key(n.as_ref())).collect();
+        let names: BTreeSet<OsString> = names.into_iter().map(|n| n.as_ref().to_owned()).collect();
+        if names.is_empty() {
+            return self.clone();
+        }
         match &self.known {
             Some(s) => {
                 let keep = |vars: &Vars| {
                     vars.iter()
-                        .filter(|(k, _)| !keys.contains(*k))
-                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .map(|(k, spellings)| {
+                            let left = spellings
+                                .iter()
+                                .filter(|(n, _)| !names.contains(*n))
+                                .map(|(n, v)| (n.clone(), v.clone()))
+                                .collect::<BTreeMap<_, _>>();
+                            (k.clone(), left)
+                        })
+                        .filter(|(_, left)| !left.is_empty())
                         .collect::<Vars>()
                 };
                 Self {
@@ -161,9 +185,10 @@ impl InheritedEnv {
                     unset: Arc::default(),
                 }
             }
+            None if cfg!(windows) => self.clone(),
             None => Self {
                 known: None,
-                unset: Arc::new(self.unset.iter().cloned().chain(keys).collect()),
+                unset: Arc::new(self.unset.iter().cloned().chain(names).collect()),
             },
         }
     }
@@ -174,18 +199,13 @@ impl InheritedEnv {
         Self::from_vars(super::host_disk::vars_os())
     }
 
-    /// Whether anything is known.
-    pub fn is_known(&self) -> bool {
-        self.known.is_some()
-    }
-
-    /// Whether `name` may be set in the shell: in either source, or anywhere when nothing is
-    /// known.
+    /// Whether `name` may be set in the shell: in either source, in any spelling the platform
+    /// takes for it, or anywhere when nothing is known.
     pub fn may_be_set(&self, name: impl AsRef<OsStr>) -> bool {
-        let k = key(name.as_ref());
         let Some(s) = &self.known else {
-            return !self.unset.contains(&k);
+            return !self.unset.contains(name.as_ref());
         };
+        let k = key(name.as_ref());
         s.launch.contains_key(&k) || s.also.contains_key(&k)
     }
 
@@ -199,13 +219,16 @@ impl InheritedEnv {
     /// Every value the shell may see for `name`, `None` among them when it may be unset; `None`
     /// when nothing is known. A rule that reads a value weighs each and keeps the riskiest.
     pub fn candidates(&self, name: impl AsRef<OsStr>) -> Option<Candidates<'_>> {
-        let k = key(name.as_ref());
-        if self.unset.contains(&k) {
+        if self.known.is_none() && self.unset.contains(name.as_ref()) {
             return Some(vec![None]);
         }
         let s = self.known.as_ref()?;
-        let mut out: Candidates<'_> = vec![s.launch.get(&k).map(|(_, v)| v.as_os_str())];
-        if let Some((_, v)) = s.also.get(&k) {
+        let k = key(name.as_ref());
+        let mut out: Candidates<'_> = match s.launch.get(&k) {
+            None => vec![None],
+            Some(spellings) => spellings.values().map(|v| Some(v.as_os_str())).collect(),
+        };
+        for v in s.also.get(&k).into_iter().flat_map(BTreeMap::values) {
             if !out.contains(&Some(v.as_os_str())) {
                 out.push(Some(v.as_os_str()));
             }
@@ -260,17 +283,44 @@ mod tests {
         assert!(env.any_name(|k| k == "GIT_DIR"));
     }
 
+    /// Two spellings of one Windows variable: which value it ends up with is not known, so
+    /// both are weighed.
+    #[cfg(windows)]
+    #[test]
+    fn windows_keeps_every_spelling_of_a_name() {
+        let env =
+            InheritedEnv::launched([("GIT_DIR", "/a"), ("git_dir", "/b")], [("Git_Dir", "/c")]);
+        assert_eq!(
+            env.candidates("GIT_DIR"),
+            Some(vec![some("/a"), some("/b"), some("/c")])
+        );
+        assert_eq!(
+            env.without(["git_dir"]).candidates("GIT_DIR"),
+            Some(vec![some("/a"), some("/c")])
+        );
+    }
+
+    /// [`key`]'s other branches: a letter whose upper case is longer stays as it is; a name that
+    /// is not Unicode is upper-cased in its ASCII letters only.
+    #[cfg(windows)]
+    #[test]
+    fn windows_key_keeps_long_upper_cases_and_names_that_are_not_unicode() {
+        use std::os::windows::ffi::OsStringExt;
+        assert_eq!(key(OsStr::new("straße")), OsString::from("STRAßE"));
+        let lone = OsString::from_wide(&[0xD800, u16::from(b'a')]);
+        assert_eq!(key(&lone), OsString::from_wide(&[0xD800, u16::from(b'A')]));
+        assert!(InheritedEnv::from_vars([(lone.clone(), OsString::from("x"))]).may_be_set(&lone));
+    }
+
     /// Nothing known: every name may be set, no value is known, and every name test holds.
     #[test]
     fn an_unknown_environment_fails_closed() {
         let env = InheritedEnv::default();
-        assert!(!env.is_known());
         assert!(env.may_be_set("T"));
         assert!(env.any_name(|_| false));
         assert_eq!(env.candidates("HOME"), None);
         assert!(env.may_be_non_empty("RIPGREP_CONFIG_PATH"));
         let empty = InheritedEnv::empty_known();
-        assert!(empty.is_known());
         assert!(!empty.any_name(|_| true));
         assert_eq!(empty.candidates("HOME"), Some(vec![None]));
         assert!(!empty.may_be_non_empty("RIPGREP_CONFIG_PATH"));
@@ -305,18 +355,21 @@ mod tests {
         assert!(!without.any_name(|k| k == "GIT_DIR"));
         assert_eq!(without.candidates("T"), Some(vec![None, some("x")]));
         let unknown = InheritedEnv::unknown().without(["GIT_DIR"]);
-        assert!(!unknown.is_known());
-        assert!(!unknown.may_be_set("GIT_DIR"));
-        assert_eq!(unknown.candidates("GIT_DIR"), Some(vec![None]));
-        assert!(!unknown.may_be_non_empty("GIT_DIR"));
         assert!(unknown.may_be_set("T"));
         assert_eq!(unknown.candidates("T"), None);
+        // On Windows an unknown environment may hold the name in another spelling.
+        assert_eq!(unknown.may_be_set("GIT_DIR"), cfg!(windows));
         assert_eq!(
-            InheritedEnv::from_vars([("git_dir", "x")])
-                .without(["GIT_DIR"])
-                .may_be_set("git_dir"),
-            !cfg!(windows)
+            unknown.candidates("GIT_DIR"),
+            (!cfg!(windows)).then(|| vec![None])
         );
+        assert_eq!(unknown.may_be_non_empty("GIT_DIR"), cfg!(windows));
+        // Removed only as spelled, on every platform: the shell's names are case-sensitive, so
+        // keeping the other spelling fails closed (a changed expectation, by the shepherd's
+        // ruling on the #934 review).
+        assert!(InheritedEnv::from_vars([("git_dir", "x")])
+            .without(["GIT_DIR"])
+            .may_be_set("git_dir"));
     }
 
     /// A value may be a credential: printing the environment shows its names only.

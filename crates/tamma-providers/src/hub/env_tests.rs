@@ -684,7 +684,7 @@ fn the_launch_environment_is_recorded_for_the_turns_approval_checks() {
         .unwrap()
         .clone()
         .expect("the launch recorded the agent's environment");
-    assert!(env.is_known());
+    assert!(env.candidates("PATH").is_some());
     assert_eq!(
         env.candidates("LAUNCH_ONLY_SETTING"),
         Some(vec![Some(std::ffi::OsStr::new("launch"))])

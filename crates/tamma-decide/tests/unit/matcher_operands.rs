@@ -1519,6 +1519,54 @@ fn each_environment_rule_reads_the_context_and_never_the_process() {
     );
 }
 
+/// An inherited `CDPATH` is looked up only for a bare relative folder: `cd .`, `cd ./sub` and
+/// `cd ../project/sub` go where they say, as the normalizer reads them, so they aren't pinned
+/// outside.
+#[test]
+fn an_inherited_cdpath_leaves_dot_folders_where_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = env_rules_layout(dir.path());
+    let away = l.project.parent().unwrap().join("away");
+    let base = vec![("HOME".to_owned(), l.home.to_str().unwrap().to_owned())];
+    let mut vars = base.clone();
+    vars.push(("CDPATH".to_owned(), away.to_str().unwrap().to_owned()));
+    let decide = |env: super::InheritedEnv, command: &str| {
+        let ctx = super::MatchContext::for_run(&l.project)
+            .with_project_root(&l.project)
+            .with_home_dir(&l.home)
+            .with_log_fallbacks(false)
+            .with_inherited_env(env);
+        let c = super::classify_call_with_map(
+            crate::matrix::shipped_matrix(),
+            &ctx,
+            &super::ToolCall::Bash {
+                command: command.to_owned(),
+            },
+            super::CommandMap::builtin_ref(),
+            &super::ShippedLevels,
+        );
+        format!("{} {}", c.action_id, c.level)
+    };
+    let without = || super::InheritedEnv::from_vars(base.clone());
+    let with = || super::InheritedEnv::from_vars(vars.clone());
+    for command in [
+        "cd . && rm -f x",
+        "cd ./sub && rm -f x",
+        "cd ../project/sub && rm -f x",
+    ] {
+        assert_eq!(
+            decide(without(), command),
+            decide(with(), command),
+            "{command}"
+        );
+    }
+    // A bare folder is looked up in `CDPATH` first: it may be `away/sub`.
+    assert_ne!(
+        decide(without(), "cd sub && rm -f x"),
+        decide(with(), "cd sub && rm -f x")
+    );
+}
+
 /// The desktop's case (a shepherd ruling): the desktop has `GIT_CONFIG_GLOBAL=/dev/null`, the
 /// agent's launch environment lacks it, so the shell may read `~/.gitconfig` after all and its
 /// `pushInsteadOf` rewrite counts.
@@ -1568,7 +1616,7 @@ fn a_context_without_an_environment_fails_closed() {
         .with_project_root(&l.project)
         .with_home_dir(&l.home)
         .with_log_fallbacks(false);
-    assert!(!ctx.inherited_env.is_known());
+    assert_eq!(ctx.inherited_env.candidates("HOME"), None);
     assert!(super::load_global_git_url_rules(&[], &ctx).failed_closed);
     assert!(super::git_hooks_present(&ctx));
     assert!(super::super::local_hosts::curlrc_has_dangerous_directives(
@@ -1686,5 +1734,35 @@ fn a_variable_env_removes_is_not_read_for_the_command() {
         format!("env -u GIT_CONFIG_GLOBAL GIT_CONFIG_GLOBAL={config} git fetch team:x"),
     ] {
         assert!(rules(&line), "{line}");
+    }
+}
+
+/// A value the line gives in the name's own spelling is what the program sees. On Windows,
+/// where `git_config_global` and `GIT_CONFIG_GLOBAL` are one variable, another spelling may be
+/// what it sees, or the inherited value may: both are weighed. Elsewhere it is another variable.
+#[test]
+fn a_line_value_overrides_by_the_platforms_spelling_rule() {
+    let env = super::InheritedEnv::from_vars([("GIT_CONFIG_GLOBAL", "/inherited")]);
+    let pairs = |p: &[(&str, &str)]| {
+        p.iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let values =
+        |line: &[(&str, &str)]| super::env_override_values(&pairs(line), "GIT_CONFIG_GLOBAL", &env);
+    let some = |v: &str| Some(v.to_owned());
+    assert_eq!(
+        values(&[("GIT_CONFIG_GLOBAL", "/x")]),
+        Some(vec![some("/x")])
+    );
+    assert_eq!(
+        values(&[("git_config_global", "/x"), ("GIT_CONFIG_GLOBAL", "/y")]),
+        Some(vec![some("/y")])
+    );
+    let other_spelling = values(&[("git_config_global", "/x")]);
+    if cfg!(windows) {
+        assert_eq!(other_spelling, Some(vec![some("/x"), some("/inherited")]));
+    } else {
+        assert_eq!(other_spelling, Some(vec![some("/inherited")]));
     }
 }

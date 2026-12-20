@@ -31,10 +31,18 @@ rules and git hooks. The #932 thread-local is gone from the classifier's fixture
 - A name the line removes is not inherited by the command (from the #926 review): `env -i`
   clears every one (and the line's earlier `NAME=val`), `env -u NAME` and `unset NAME` clear
   that one. `unset` counts only where it surely ran in the command's shell: a line of plain
-  commands joined by `;` or `&&`, with no group, subshell, pipe, background or condition. A
-  `NAME=val` after the clearing is read again.
+  commands with no group, subshell, pipe, `||`, background or condition. An unconditional
+  `unset` (first, or after `;`) covers every later part; one reached through `&&` covers only
+  the parts chained after it by `&&`, up to the next `;`. A `readonly`, `declare`, `typeset`,
+  `local`, `enable`, `builtin` or `command` anywhere in the line drops every removal (the variable may be
+  read-only, or `unset` turned off). A `NAME=val` or `export NAME=…` after the clearing is read
+  again.
 - On Windows a name matches in any case: `InheritedEnv`, the inherited programs check,
-  `GIT_*` and the test guard fold names with the same per-character Unicode uppercase.
+  `GIT_*` and the test guard fold names with the same per-character Unicode uppercase. Names
+  that fold to the same key keep every spelling and value, and a rule weighs them all. A line's
+  `git_config_global=/x` may override `GIT_CONFIG_GLOBAL`, so its value is weighed with the
+  inherited ones; only the exact spelling replaces them. A removal (`env -u`, `unset`) takes
+  only the exact spelling, so `unset git_dir` leaves an inherited `GIT_DIR` in place.
 - #932's test guard (`host_disk::hermetic_env`) stays for what still reads the process:
   `env_floor`, `MatchContext::default`'s home and config folders, and
   `InheritedEnv::of_this_process`. The classifier's fixtures no longer need it, so their guards
@@ -43,7 +51,17 @@ rules and git hooks. The #932 thread-local is gone from the classifier's fixture
   letter set still pass. `host_disk::var` had no caller left and is removed.
 - `env_read_sites` fails on a `std::env` read in `tamma-decide`'s code outside `host_disk`, so
   the next one cannot bypass the context or the guard.
-- Code that has no turn reads tammad's environment explicitly, as before (TAM-127 lists it).
+- The shell commit/push guard (`shell_git_guard`) takes the turn's recorded environment, and a
+  `GIT_…` variable in it that may name another repository, index or config (anything but the
+  author, editor, pager, askpass and lock names) fails the commit or push closed. Before, the
+  guard never looked at an inherited `GIT_DIR`.
+- Other code that has no turn reads tammad's environment explicitly, as before (TAM-127 lists
+  it).
+- `env_read_sites` also finds a read imported by name (`use std::env::{var_os}`,
+  `use std::env::*`, the module under another name) and the bare calls after it, and skips
+  braces inside strings and chars when it drops a `#[cfg(test)]` module.
+- An inherited `CDPATH` pins `cd` outside only for a bare relative folder: `cd .`, `./x` and
+  `../x` go where they say, as the normalizer reads them.
 - `InheritedEnv`'s `Debug` prints names only: the launch environment holds API keys.
 
 Shepherd rulings on the review of this PR:
@@ -55,6 +73,17 @@ Shepherd rulings on the review of this PR:
    closed; tests and the shell reader say `empty_known()`.
 3. Names fold case on Windows in the inherited programs check and `GIT_*`.
 4. A value that is not UTF-8 (`GIT_CONFIG_PARAMETERS=\xff`) fails closed.
+
+Shepherd rulings on the re-review at `e1b77291a`:
+5. A skipped `unset` removes nothing: a removal reaches a later part only through `;` (the
+   `unset` itself unconditional) or, through `&&`, the parts chained after it up to the next
+   `;`.
+6. `readonly`, `declare -r`, `typeset -r`, `local -r` or `enable` earlier in the line drops
+   every removal.
+7. On Windows a removal matches the exact name only; override and presence fold case and weigh
+   every candidate. This reverses an expectation of the first round: `without(["GIT_DIR"])`
+   now leaves `git_dir` set.
+8. The commit/push guard reads the turn's environment (TAM-127, in part).
 
 ## What we learned
 - The map's own examples were checked against tammad's environment. With `line` set, the
@@ -79,6 +108,9 @@ Shepherd rulings on the review of this PR:
   and could not see any rule.
 - `env -i`/`env -u` on a git command that reaches a remote is already 101 whatever the
   environment, so their removal is tested part by part, on the rule that reads the variable.
+- The first `unset` rule removed the name for every later part once the line ran in one shell,
+  so `false && unset X; git …` lost `X` although the `unset` never ran. Running in one shell is
+  not enough: each separator between the `unset` and the command must guarantee it ran.
 
 ## Keep doing
 - Classify with the command map in a rule's test, and check the two sides differ before
@@ -87,9 +119,12 @@ Shepherd rulings on the review of this PR:
   with the bug restored.
 
 ## Open
-- TAM-127 (https://linear.app/hamzalabs/issue/TAM-127): `env_access`/`shell_reach`,
-  `shell_git_guard`, `local_service`, the workflows hook scanner and `test_command.rs` read
-  tammad's environment because no turn is in scope; they should take the turn's.
+- TAM-127 (https://linear.app/hamzalabs/issue/TAM-127), in part: `shell_git_guard` now takes
+  the turn's environment. `env_access`/`shell_reach`, `local_service`, the workflows hook
+  scanner and `test_command.rs` still read tammad's because no turn is in scope.
+- #950 (https://github.com/Tam-ma/tamma-desktop/issues/950): the env floor (`env_floor`,
+  `floor_env`) still reads tammad's environment through `host_disk`, and `ReaderPolicy` uses
+  `empty_known()` for a shell on another computer.
 - Conservative by design (shepherd ruling): `assignment_is_local` and the tracked-files listing
   do not see an earlier `unset`/`env -u` on the line, and `export -n NAME` is not read. Both can
   only make Tamma more cautious.

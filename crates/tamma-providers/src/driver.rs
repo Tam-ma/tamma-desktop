@@ -2900,7 +2900,7 @@ mod inherited_env_tests {
             tamma_decide::matrix::InheritedEnv::of_this_process()
         );
         assert!(policy.process_env.0.get().is_some());
-        assert!(policy.shell_env().is_known());
+        assert!(policy.shell_env().candidates("PATH").is_some());
         // A recorded environment is the one read, and the process's is never.
         let recorded = crate::approvals::ReadPolicy {
             inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),

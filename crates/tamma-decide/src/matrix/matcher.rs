@@ -3909,6 +3909,60 @@ fn classify_edit(
     best.expect("every path alternative yields a classification")
 }
 
+/// For each part of a line of plain commands, the variables an earlier `unset` surely removed
+/// before it runs, in this shell:
+/// - an `unset` that runs whatever came before it (first, or after `;`) removes them for every
+///   later part;
+/// - one after `&&` may not have run: it removes them only for the parts chained after it by
+///   `&&`, up to the next `;`;
+/// - a later part that names the variable again (`export X=…`, `X=…`, `read X`) may set it: the
+///   removal ends there;
+/// - any `||` or pipe on the line, or a part that may make `unset` fail or not be the builtin
+///   (`readonly`, `declare`/`typeset`/`local` with their options, `enable`), and nothing is
+///   removed.
+fn names_surely_unset_before(parts: &[(String, SegmentSep)]) -> Vec<Vec<String>> {
+    let mut out = vec![Vec::new(); parts.len()];
+    let first_word = |p: &str| {
+        shlex::split(p)
+            .and_then(|w| w.into_iter().next())
+            .unwrap_or_default()
+    };
+    if parts
+        .iter()
+        .any(|(_, sep)| matches!(sep, SegmentSep::Or | SegmentSep::Pipe))
+        || parts.iter().any(|(p, _)| {
+            matches!(
+                first_word(p).as_str(),
+                "readonly" | "declare" | "typeset" | "local" | "enable" | "builtin" | "command"
+            )
+        })
+    {
+        return out;
+    }
+    let mut sure: Vec<String> = Vec::new();
+    let mut chain: Vec<String> = Vec::new();
+    for i in 1..parts.len() {
+        let (prev, prev_sep) = (&parts[i - 1].0, parts[i - 1].1);
+        let sep = parts[i].1;
+        match shell_unset_names(prev) {
+            Some(names) if matches!(prev_sep, SegmentSep::Start | SegmentSep::Semi) => {
+                sure.extend(names);
+            }
+            Some(names) if sep == SegmentSep::And => chain.extend(names),
+            Some(_) => {}
+            None => {
+                sure.retain(|n| !prev.contains(n.as_str()));
+                chain.retain(|n| !prev.contains(n.as_str()));
+            }
+        }
+        if sep == SegmentSep::Semi {
+            chain.clear();
+        }
+        out[i] = sure.iter().chain(&chain).cloned().collect();
+    }
+    out
+}
+
 /// The variables a plain `unset [-v] NAME…` part removes; `None` for anything else (`unset -f`,
 /// `unset -n`, a name that is not one, or another command).
 fn shell_unset_names(part: &str) -> Option<Vec<String>> {
@@ -3952,8 +4006,8 @@ fn command_inherited_env(stripped: &StrippedCommand, env: &InheritedEnv) -> Opti
 
 /// `env -u NAME`: the command neither inherits `name` nor keeps the line's earlier `NAME=val`.
 fn env_unset_name(assignments: &mut Vec<(String, String)>, unset: &mut Vec<String>, name: &str) {
-    let key = |k: &str| super::inherited_env::key(std::ffi::OsStr::new(k));
-    assignments.retain(|(k, _)| key(k) != key(name));
+    // As spelled: the shell's names are case-sensitive (`env -u git_dir` leaves `GIT_DIR`).
+    assignments.retain(|(k, _)| k != name);
     unset.push(name.to_owned());
 }
 
@@ -7167,7 +7221,9 @@ fn collect_shell_git_writes(
                     .iter()
                     .all(|stage| matches!(stage.sep, "" | ";" | "&&"))
         });
-    let mut here = cwd;
+    // A `GIT_…` variable the shell inherits may send every git command at another repository,
+    // index or config: no commit or push in the line is known to write here.
+    let mut here = cwd.filter(|_| !super::tracked::git_env_set(env));
     for (index, p) in flat.parts.iter().enumerate() {
         if let Some(dir) = literal_cd_target(&p.text) {
             let top_level = literal_cds.as_ref().is_some_and(|stages| {
@@ -8915,21 +8971,19 @@ fn classify_bash_within(
     // `unset NAME` removes the name for the parts after it only where it surely ran in this
     // shell: a line of plain commands (no group, subshell, loop, condition or background) run
     // one after the other (`;`, `&&`).
-    let unsets_reach_later_parts = ctx.line_runs_in_one_shell
+    let unset_before = if ctx.line_runs_in_one_shell
         && in_simple_subset
         && !saw_background_amp
         && fn_defs.is_empty()
-        && prepared_segments
-            .iter()
-            .all(|(_, sep)| matches!(sep, SegmentSep::Start | SegmentSep::Semi | SegmentSep::And));
+    {
+        names_surely_unset_before(&prepared_segments)
+    } else {
+        vec![Vec::new(); prepared_segments.len()]
+    };
 
     for (seg_idx, (seg_clean, sep_before)) in prepared_segments.iter().enumerate() {
         let is_pipe_rhs = *sep_before == SegmentSep::Pipe;
-        if unsets_reach_later_parts && seg_idx > 0 {
-            if let Some(names) = shell_unset_names(&prepared_segments[seg_idx - 1].0) {
-                current_ctx.inherited_env = current_ctx.inherited_env.without(&names);
-            }
-        }
+        current_ctx.inherited_env = ctx.inherited_env.without(&unset_before[seg_idx]);
         let mut s1_floor: Option<Classification> = None;
 
         // Track `cd` / `pushd` / `popd` (including env prefixes, `env cd`, `--`, `-`, `~-`,
@@ -10036,10 +10090,13 @@ fn record_segment_side_effects<F: FnMut(Classification)>(
     // `declare`/`typeset`/`local`, or `printf -v`) taints the cwd/home model for all later
     // segments so `$PWD/...` or `~/...` deletes/writes escalate to 101 rather than staying at 85.
     let mut taint_var = |name: &str| {
-        if matches!(name, "PWD" | "OLDPWD" | "CDPATH") {
+        if ["PWD", "OLDPWD", "CDPATH"]
+            .iter()
+            .any(|n| super::inherited_env::same_name(name, n))
+        {
             current_ctx.pwd_tainted = true;
             current_ctx.cwd = Some(PathBuf::from("/__tamma_outside_unknown__"));
-        } else if name == "HOME" {
+        } else if super::inherited_env::same_name(name, "HOME") {
             current_ctx.home_tainted = true;
         }
     };
@@ -10132,6 +10189,12 @@ struct DirChangeResult {
     input_targets: Vec<String>,
 }
 
+/// Whether `cd` goes to `target` without looking in `$CDPATH`: `.`, `..` and folders that start
+/// with one (the normalizer's rule).
+fn cdpath_skips(target: &str) -> bool {
+    target == "." || target == ".." || target.starts_with("./") || target.starts_with("../")
+}
+
 /// Tracks `cd`, `pushd`, `popd`, `builtin cd`, `command cd`, `env cd`, `VAR=val cd`, `cd -- <dir>`,
 /// `cd -`, `cd ~-` across compound shell segments. Returns `Some(DirChangeResult)` if this segment
 /// was a directory-change statement.
@@ -10153,7 +10216,7 @@ fn try_apply_dir_change(
     while i < tokens.len() {
         if let Some((k, v)) = split_env_assignment(&tokens[i]) {
             if i + 1 < tokens.len() {
-                if k == "CDPATH" && !v.is_empty() {
+                if super::inherited_env::same_name(k, "CDPATH") && !v.is_empty() {
                     cdpath_non_empty = true;
                 }
                 stripped_envs.push((k.to_owned(), v.to_owned()));
@@ -10169,7 +10232,7 @@ fn try_apply_dir_change(
                     && (tokens[probe].starts_with('-') || is_env_assignment(&tokens[probe]))
                 {
                     if let Some((k, v)) = split_env_assignment(&tokens[probe]) {
-                        if k == "CDPATH" && !v.is_empty() {
+                        if super::inherited_env::same_name(k, "CDPATH") && !v.is_empty() {
                             cdpath_non_empty = true;
                         }
                         env_pairs.push((k.to_owned(), v.to_owned()));
@@ -10306,7 +10369,7 @@ fn try_apply_dir_change(
         || target == "~+"
         || target.starts_with("~-/")
         || target.starts_with('+')
-        || ((cdpath_non_empty || current_ctx.pwd_tainted)
+        || (((cdpath_non_empty && !cdpath_skips(target)) || current_ctx.pwd_tainted)
             && !target.starts_with('/')
             && !target.starts_with('~'))
     {
@@ -14742,14 +14805,12 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 .is_none()
             }
             FormGuard::RejectRecursiveSecretWalkRgDotfiles => {
-                if self
-                    .cmd_env
-                    .iter()
-                    .any(|(k, v)| k == "RIPGREP_CONFIG_PATH" && !v.is_empty())
-                    || self
-                        .eff_ctx
-                        .inherited_env
-                        .may_be_non_empty("RIPGREP_CONFIG_PATH")
+                if self.cmd_env.iter().any(|(k, v)| {
+                    super::inherited_env::same_name(k, "RIPGREP_CONFIG_PATH") && !v.is_empty()
+                }) || self
+                    .eff_ctx
+                    .inherited_env
+                    .may_be_non_empty("RIPGREP_CONFIG_PATH")
                 {
                     return false;
                 }
@@ -17974,16 +18035,39 @@ fn env_override_values(
     key: &str,
     env: &InheritedEnv,
 ) -> Option<Vec<Option<String>>> {
-    if let Some((_, v)) = cmd_env.iter().rev().find(|(k, _)| k == key) {
-        return Some(vec![Some(v.clone())]);
+    let (given, exact) = line_values(cmd_env, key);
+    let mut out: Vec<Option<String>> = given.into_iter().map(|v| Some(v.to_owned())).collect();
+    if exact {
+        return Some(out);
     }
-    env.candidates(key)?
-        .into_iter()
-        .map(|v| match v {
-            None => Some(None),
-            Some(v) => v.to_str().map(|v| Some(v.to_owned())),
-        })
-        .collect()
+    // Only another spelling on the line (Windows, where `git_dir=…` is `GIT_DIR`): the line's
+    // value may be the one the program sees, or the inherited one may.
+    for v in env.candidates(key)? {
+        let v = match v {
+            None => None,
+            Some(v) => Some(v.to_str()?.to_owned()),
+        };
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    Some(out)
+}
+
+/// What the line's own `NAME=val` give `name`: the last value of each spelling the platform
+/// takes for it ([`super::inherited_env::same_name`]), and whether one is spelled exactly so
+/// (which then holds, as the program gets it).
+fn line_values<'a>(cmd_env: &'a [(String, String)], name: &str) -> (Vec<&'a str>, bool) {
+    let mut by_spelling: std::collections::BTreeMap<&str, &str> = Default::default();
+    for (k, v) in cmd_env {
+        if super::inherited_env::same_name(k, name) {
+            by_spelling.insert(k, v);
+        }
+    }
+    if let Some(v) = by_spelling.get(name) {
+        return (vec![v], true);
+    }
+    (by_spelling.into_values().collect(), false)
 }
 
 fn git_env_bool_is_true(val: &str) -> bool {
@@ -18059,18 +18143,19 @@ fn git_config_files_for_env(
     // Respect `$XDG_CONFIG_HOME` only when `ctx.home_dir` is the agent shell's home (or when
     // explicitly set in `cmd_env`), so tests with an isolated fake `home_dir` read
     // `<fake_home>/.config/git/config` instead of the developer's ambient XDG config.
-    let cmd_xdg = cmd_env
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "XDG_CONFIG_HOME")
-        .map(|(_, v)| v.clone())
-        .filter(|v| !v.is_empty());
-    if let Some(xdg) = cmd_xdg {
-        let rp = resolve_logical_path_for_ctx(&xdg, base_dir, ctx);
+    let (cmd_xdg, exact) = line_values(cmd_env, "XDG_CONFIG_HOME");
+    let mut line_set = false;
+    for xdg in cmd_xdg.into_iter().filter(|v| !v.is_empty()) {
+        let rp = resolve_logical_path_for_ctx(xdg, base_dir, ctx);
         if rp.unplaceable {
             return None;
         }
         paths.push((rp.path.join("git/config"), false));
+        line_set = true;
+    }
+    // Spelled exactly so, the line's value is the one git sees; another spelling (Windows) may
+    // or may not be, so the inherited folders are read too.
+    if line_set && exact {
         return Some(());
     }
     let using_real_home = env

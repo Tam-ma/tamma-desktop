@@ -2538,7 +2538,11 @@ impl RegistryApprovals {
         req: &ApprovalRequest,
         decision: ApprovalDecision,
     ) -> ApprovalDecision {
-        match crate::shell_git_guard::check_request(self.turn.cwd.as_deref(), req) {
+        match crate::shell_git_guard::check_request(
+            self.turn.cwd.as_deref(),
+            req,
+            &self.turn.shell_env(),
+        ) {
             Ok(()) => decision,
             Err(blocked) => {
                 let denied = ApprovalDecision::deny(blocked.message());
@@ -2610,6 +2614,7 @@ impl ApprovalHandler for RegistryApprovals {
                         "the request is no longer available"
                     }),
                     req,
+                    &policy.shell_env(),
                 );
             }
             Disposition::Ask => {}
@@ -2654,7 +2659,7 @@ impl ApprovalHandler for RegistryApprovals {
         let decision = if decision.is_allow() {
             self.check_shell_git(req, decision)
         } else {
-            crate::shell_git_guard::steer(decision, req)
+            crate::shell_git_guard::steer(decision, req, &self.turn.shell_env())
         };
         self.turn.act_answer(req, decision.is_allow());
         let (removed, meta) = {
