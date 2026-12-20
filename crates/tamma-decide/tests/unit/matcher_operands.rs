@@ -50,10 +50,7 @@ fn local_output_operands_are_preserved_across_common_file_utilities() {
 
 #[test]
 fn repository_fetch_and_push_urls_are_read_into_separate_ordered_lists() {
-    use std::{
-        collections::BTreeMap,
-        time::{Duration, Instant},
-    };
+    use std::collections::BTreeMap;
     let directory = tempfile::tempdir().unwrap();
     let config = directory.path().join("config");
     std::fs::write(
@@ -80,12 +77,7 @@ fn repository_fetch_and_push_urls_are_read_into_separate_ordered_lists() {
             &mut remotes,
             &mut fetch,
             &mut push,
-            Instant::now() + Duration::from_secs(60),
-            &mut super::GitConfigIncludes::new(
-                Vec::new(),
-                None,
-                Instant::now() + Duration::from_secs(60),
-            ),
+            &mut super::GitConfigIncludes::new(Vec::new(), None),
         );
         assert!(!incomplete);
         if collect {
@@ -1412,9 +1404,8 @@ fn a_single_quoted_windows_path_is_read_as_written() {
 /// `gitdir:` and `onbranch:` patterns match as git's `wildmatch` with `WM_PATHNAME` does.
 #[test]
 fn git_wildmatch_follows_gits_pathname_rules() {
-    use std::time::{Duration, Instant};
-    let later = Instant::now() + Duration::from_secs(60);
-    let wm = |p: &str, t: &str, icase: bool| super::git_wildmatch(p, t, icase, later);
+    let plenty = std::cell::Cell::new(usize::MAX);
+    let wm = |p: &str, t: &str, icase: bool| super::git_wildmatch(p, t, icase, &plenty);
     let yes = [
         ("/home/me/work/**", "/home/me/work/repo/.git", false),
         ("**/repo/.git", "/home/me/work/repo/.git", false),
@@ -1493,9 +1484,17 @@ fn git_wildmatch_follows_gits_pathname_rules() {
     assert_eq!(wm("/a/**\\/c/**", "/a/x/y/c/.git", false), Some(true));
     assert_eq!(wm("/a/**\\/c", "/a/c", false), Some(false));
     assert_eq!(wm("/a/**/c", "/a/c", false), Some(true));
-    // A `*` past the walk deadline stops matching and fails closed.
+    // Matching stops when its steps run out, and fails closed: `a` against `a` takes two (the
+    // letter, then the end of the pattern).
+    let steps = |n: usize| {
+        let left = std::cell::Cell::new(n);
+        (super::git_wildmatch("a", "a", false, &left), left.get())
+    };
+    assert_eq!(steps(2), (Some(true), 0));
+    assert_eq!(steps(1), (None, 0));
+    let none_left = std::cell::Cell::new(0);
     assert_eq!(
-        super::git_wildmatch("/home/*/x", "/home/me/x", false, Instant::now()),
+        super::git_wildmatch("/home/*/x", "/home/me/x", false, &none_left),
         None
     );
 }
@@ -1505,11 +1504,9 @@ fn git_wildmatch_follows_gits_pathname_rules() {
 #[test]
 fn git_include_conditions_follow_git_or_fail_closed() {
     use std::path::{Path, PathBuf};
-    use std::time::{Duration, Instant};
-    let later = Instant::now() + Duration::from_secs(60);
     let home = PathBuf::from("/h");
     let git_dir = PathBuf::from("/h/work/repo/.git");
-    let inc = super::GitConfigIncludes::new(vec![git_dir.clone()], Some(home.as_path()), later);
+    let inc = super::GitConfigIncludes::new(vec![git_dir.clone()], Some(home.as_path()));
     let cfg = Path::new("/h/.gitconfig");
     let cond = |c: &str| super::git_config_include_condition(c, cfg, &inc);
     assert_eq!(cond("hasconfig:remote.*.url:https://x/**"), None);
@@ -1526,16 +1523,17 @@ fn git_include_conditions_follow_git_or_fail_closed() {
     assert_eq!(cond("gitdir/i:~/WORK/"), Some(true));
     assert_eq!(cond("gitdir:~/WORK/"), Some(false));
 
-    let no_home = super::GitConfigIncludes::new(vec![git_dir.clone()], None, later);
+    let no_home = super::GitConfigIncludes::new(vec![git_dir.clone()], None);
     assert_eq!(
         super::git_config_include_condition("gitdir:~/work/", cfg, &no_home),
         None,
         "~/ with no home"
     );
-    // Each header is charged to the deadline, even one with no wildcard to match.
-    let late = super::GitConfigIncludes::new(vec![git_dir], Some(home.as_path()), Instant::now());
+    // Each header takes a matching step, even one with no wildcard to match.
+    let spent = super::GitConfigIncludes::new(vec![git_dir], Some(home.as_path()));
+    spent.match_steps.set(0);
     assert_eq!(
-        super::git_config_include_condition("gitdir:/h/work/repo/.git", cfg, &late),
+        super::git_config_include_condition("gitdir:/h/work/repo/.git", cfg, &spent),
         None
     );
 }
@@ -1545,11 +1543,9 @@ fn git_include_conditions_follow_git_or_fail_closed() {
 fn a_git_dir_that_is_not_unicode_fails_closed() {
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
-    use std::time::{Duration, Instant};
     let dir = PathBuf::from(std::ffi::OsStr::from_bytes(b"/h/w\xff/.git"));
     assert_eq!(super::git_config_slashed(&dir), None);
-    let inc =
-        super::GitConfigIncludes::new(vec![dir], None, Instant::now() + Duration::from_secs(60));
+    let inc = super::GitConfigIncludes::new(vec![dir], None);
     assert_eq!(
         super::git_config_include_condition("gitdir:/h/**", Path::new("/h/.gitconfig"), &inc),
         None
@@ -1573,8 +1569,6 @@ fn git_config_slashed_writes_paths_as_gitdir_sees_them() {
 /// folder is matched literally, as git's `include_by_gitdir` does.
 #[test]
 fn gitdir_dot_slash_is_relative_to_the_including_file() {
-    use std::time::{Duration, Instant};
-    let later = Instant::now() + Duration::from_secs(60);
     let root = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(root.path()).unwrap();
     for dir in [
@@ -1593,7 +1587,7 @@ fn gitdir_dot_slash_is_relative_to_the_including_file() {
         std::fs::write(base.join(file), "").unwrap();
     }
     let at = |git_dir: &str, cfg: &str, cond: &str| {
-        let inc = super::GitConfigIncludes::new(vec![base.join(git_dir)], None, later);
+        let inc = super::GitConfigIncludes::new(vec![base.join(git_dir)], None);
         super::git_config_include_condition(cond, &base.join(cfg), &inc)
     };
     assert_eq!(
@@ -1676,11 +1670,7 @@ fn git_config_resolved_location_follows_the_kernel() {
 
     let ctx = super::MatchContext::for_run(base.join("real"))
         .with_inherited_env(super::InheritedEnv::empty_known());
-    let mut inc = super::GitConfigIncludes::new(
-        Vec::new(),
-        None,
-        std::time::Instant::now() + std::time::Duration::from_secs(60),
-    );
+    let mut inc = super::GitConfigIncludes::new(Vec::new(), None);
     inc.targets.push(relative);
     assert!(super::git_config_includes_writable(&inc, &ctx));
 }
@@ -1709,20 +1699,49 @@ fn gitdir_dot_slash_from_the_root_has_one_slash() {
     );
 }
 
-/// An include met past the walk deadline counts as writable: the config fails closed.
+/// One read takes at most 4 MiB from disk, the file and every file it includes together: at the
+/// cap it is read, one file more fails closed. No clock is involved.
 #[test]
-fn an_include_met_past_the_deadline_counts_as_writable() {
+fn a_config_read_stops_at_its_byte_cap() {
+    const MIB: usize = 1024 * 1024;
     let root = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(root.path()).unwrap();
-    std::fs::create_dir_all(base.join("run")).unwrap();
-    let ctx = super::MatchContext::for_run(base.join("run"))
-        .with_inherited_env(super::InheritedEnv::empty_known());
-    let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let mut inc = super::GitConfigIncludes::new(Vec::new(), None, later);
-    inc.targets.push(base.join("elsewhere/x.inc"));
-    assert!(!super::git_config_includes_writable(&inc, &ctx));
-    inc.walk_deadline = std::time::Instant::now();
-    assert!(super::git_config_includes_writable(&inc, &ctx));
+    let base = tamma_core::paths::canonicalize(root.path()).unwrap();
+    // A file of exactly 1 MiB (the per-file cap) that starts with `head`.
+    let write = |name: &str, head: &str| {
+        let mut text = head.to_owned();
+        while text.len() < MIB {
+            let line = "# padding padding padding padding padding padding padding padding\n";
+            text.push_str(&line[..line.len().min(MIB - text.len())]);
+        }
+        text.truncate(MIB - 1);
+        text.push('\n');
+        std::fs::write(base.join(name), &text).unwrap();
+        base.join(name)
+    };
+    let read = |included: usize| {
+        let mut head = "[include]\n".to_owned();
+        for i in 0..included {
+            let inc = write(&format!("inc{i}"), "");
+            head.push_str(&format!(
+                "\tpath = {}\n",
+                super::git_config_slashed(&inc).unwrap()
+            ));
+        }
+        let top = write("top", &head);
+        let mut includes = super::GitConfigIncludes::new(Vec::new(), None);
+        let failed = super::parse_git_config_into(
+            &top,
+            true,
+            true,
+            &mut std::collections::BTreeMap::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut includes,
+        );
+        (failed, includes.bytes_read)
+    };
+    assert_eq!(read(3), (false, 4 * MIB as u64), "at the cap");
+    assert!(read(4).0, "one file past the cap");
 }
 
 /// A run repo with a network `origin`, and a nested repo whose `origin` is another network URL.

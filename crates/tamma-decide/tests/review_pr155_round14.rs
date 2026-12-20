@@ -166,8 +166,7 @@ fn make_repo_and_home(tag: &str) -> (Tmp, PathBuf, PathBuf, MatchContext) {
         .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&repo)
         .with_home_dir(&home)
-        .with_log_fallbacks(false)
-        .with_walk_budget(std::time::Duration::from_secs(600));
+        .with_log_fallbacks(false);
     (tmp, home, repo, ctx)
 }
 

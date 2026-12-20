@@ -24,6 +24,20 @@ Loops on the failing commit never reproduced it:
 
 `with_walk_budget(Duration::ZERO)` reproduces it every time.
 
+After the merge with #926 and #934, the shepherd ruled that a test failing because a config read
+was late shows the defect itself, not a slow runner, so no test gets a 600 s budget for it. Git's
+config files (and the files they include) and `packed-refs` are now read with no clock at all.
+Size and work caps bound the read instead:
+- 1 MiB per file and 4 MiB per read across every file it includes (`MAX_GIT_CONFIG_READ_BYTES`);
+- 10,000 entries (remotes, `url`/`pushurl` values, rewrite rules and include paths);
+- 1,000,000 `gitdir:` matching steps per read (`MAX_GIT_CONFIG_MATCH_STEPS`), each `includeIf`
+  header and each step of the wildmatch counting one;
+- 4 MiB for `packed-refs`.
+Past a cap the read fails closed (101). A slow disk or a busy machine now gets the same answer as
+a fast one: round 12's L1 checks run again with a zero walk budget and must give the same levels.
+The tests that read only configs lost their 600 s budgets; the ones that also scan the git index
+or walk folders keep theirs until those reads lose their clock too (the index scan PR, #991).
+
 ## What we learned
 - A score of 85 against an expected 101 looked like a scoring bug, not timing. It was both: a
   timeout path that fell back *below* the correct answer. A fail-closed fallback must score at
@@ -56,10 +70,13 @@ Loops on the failing commit never reproduced it:
   once per file, so a file that includes others would not have counted theirs. The count is now
   kept with the include state, across every file of one read, and tested at the cap. An include
   Tamma can't follow is a config it can't read, so it scores 101 like the others.
+- A deadline as a bound on work makes the answer depend on the machine. Where the input has a
+  size, a cap on the size (and on the work per byte, here the match steps) bounds the time just
+  as well and gives the same answer everywhere.
 
 ## Keep doing
-- A test that checks what a walk finds sets `with_walk_budget` (#326). A test of the timeout
-  path sets it to zero and asserts the floor.
+- A read that can be bounded by its size has no clock. A test of it runs once with a zero walk
+  budget and asserts the same answers as with time to spare.
 
 ## Open
 - With the default budget at 0, 28 more tamma-decide tests outside rounds 9 to 15 still fail:

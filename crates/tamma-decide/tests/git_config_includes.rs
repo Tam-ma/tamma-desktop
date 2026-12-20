@@ -13,7 +13,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
 use tamma_decide::matrix::{
@@ -111,7 +110,6 @@ impl Fixture {
             .with_project_root(&self.repo)
             .with_home_dir(&self.home)
             .with_log_fallbacks(false)
-            .with_walk_budget(Duration::from_secs(600))
     }
 
     /// A config body that rewrites `origin` to the folder outside the project.
@@ -521,8 +519,7 @@ fn include_if_gitdir_matches_through_links_as_git_does() {
         .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&via_link)
         .with_home_dir(&g.home)
-        .with_log_fallbacks(false)
-        .with_walk_budget(Duration::from_secs(600));
+        .with_log_fallbacks(false);
     let (id, lv) = level(&c, "git fetch origin");
     assert_eq!(lv, 101, "run through a link: got {id} ({lv})");
 }
@@ -598,8 +595,7 @@ fn an_include_in_the_project_or_scratch_folder_fails_closed() {
             .with_project_root(&proj)
             .with_scratch_root(&scratch)
             .with_home_dir(&f.home)
-            .with_log_fallbacks(false)
-            .with_walk_budget(Duration::from_secs(600));
+            .with_log_fallbacks(false);
         let (id, lv) = level(&c, "git fetch origin");
         assert!(lv >= 85, "{tag}: got {id} ({lv}), want it to fail closed");
     }
@@ -1383,7 +1379,7 @@ fn an_inherited_git_dir_names_the_repo_a_fetch_reads() {
 
 /// The `url` values of an included file count toward the 10,000-entry cap of the file that
 /// includes it, with the includes themselves: at the cap the config is read, one past it fails
-/// closed. No timing: the walks get all the time they want.
+/// closed. Config reads look at no clock, so no walk budget is given.
 #[test]
 fn urls_in_included_files_count_toward_the_entry_cap() {
     let url = "\turl = https://example.com/many.git\n";

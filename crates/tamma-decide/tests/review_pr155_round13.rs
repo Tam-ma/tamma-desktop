@@ -18,7 +18,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
 use tamma_decide::matrix::{
@@ -367,8 +366,7 @@ fn l3_global_and_xdg_gitconfig_insteadof_and_fail_closed() {
         .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&proj)
         .with_home_dir(&home)
-        .with_log_fallbacks(false)
-        .with_walk_budget(std::time::Duration::from_secs(600));
+        .with_log_fallbacks(false);
 
     // L3: `gl` rewrites to outside via `~/.gitconfig` -> 101 for fetch/pull/ls-remote/push!
     floor_with(
@@ -462,14 +460,12 @@ fn l4_oversized_git_config_fails_closed_fast() {
     assert!(cfg.len() > 1024 * 1024);
     std::fs::write(&cfg_path, cfg).unwrap();
 
-    // The walks get all the time they want, so the 101 below comes from the size cap and never
-    // from a walk deadline passing on a slow runner.
+    // Config reads look at no clock: the 101 below comes from the size cap.
     let c = MatchContext::for_run(&run)
         .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run)
         .with_home_dir(&home)
-        .with_log_fallbacks(false)
-        .with_walk_budget(Duration::from_secs(600));
+        .with_log_fallbacks(false);
 
     let ((), reads) = measure_reads(|| {
         floor_with(
@@ -532,8 +528,7 @@ fn l4_url_and_pushurl_values_count_toward_the_entry_cap() {
             .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_project_root(&run)
             .with_home_dir(&home)
-            .with_log_fallbacks(false)
-            .with_walk_budget(Duration::from_secs(600));
+            .with_log_fallbacks(false);
         for cmd in [
             "git fetch origin",
             "git fetch --all",
@@ -599,8 +594,7 @@ fn l4_entry_cap_counts_config_and_config_worktree_together() {
             .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_project_root(&run)
             .with_home_dir(&home)
-            .with_log_fallbacks(false)
-            .with_walk_budget(Duration::from_secs(600));
+            .with_log_fallbacks(false);
         for cmd in ["git fetch origin", "git fetch --all"] {
             let (id, lv) = bash_with(&c, cmd);
             if want_over_cap {

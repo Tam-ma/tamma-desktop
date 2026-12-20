@@ -165,8 +165,7 @@ fn make_repo(tag: &str, with_env: bool) -> (Tmp, PathBuf, PathBuf, MatchContext)
         .with_project_root(&repo)
         .with_home_dir(&home)
         .with_test_commands(vec![vec!["cargo".into(), "test".into()]])
-        .with_log_fallbacks(false)
-        .with_walk_budget(std::time::Duration::from_secs(600));
+        .with_log_fallbacks(false);
     (tmp, home, repo, ctx)
 }
 

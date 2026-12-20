@@ -601,8 +601,7 @@ fn m11_fetch_pull_ls_remote_verify_configured_remote_and_low_dotdot_refspec() {
         .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&run)
         .with_home_dir(&home)
-        .with_log_fallbacks(false)
-        .with_walk_budget(std::time::Duration::from_secs(600));
+        .with_log_fallbacks(false);
 
     // Outside-project local path remotes -> 101.
     floor_with(

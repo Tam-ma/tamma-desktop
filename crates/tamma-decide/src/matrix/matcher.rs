@@ -89,8 +89,8 @@ struct GitConfigRemotes {
     /// L3/L4: Set when a config file, or a file it includes, could not be read/parsed cleanly or
     /// followed (a cycle, more than 10 levels, `hasconfig:`), exceeded `MAX_GIT_CONFIG_BYTES`
     /// (1 MiB) or `MAX_GIT_CONFIG_ENTRIES` (10k remotes, `url`/`pushurl` values, rewrite rules and
-    /// include paths together), or hit the 150ms walk deadline -> fail closed: scored as a remote
-    /// outside the project (101).
+    /// include paths together), `MAX_GIT_CONFIG_READ_BYTES` or `MAX_GIT_CONFIG_MATCH_STEPS` ->
+    /// fail closed: scored as a remote outside the project (101). No clock: the caps bound the work.
     failed_closed: bool,
 }
 
@@ -7624,20 +7624,11 @@ fn git_hooks_present(ctx: &MatchContext) -> bool {
             }
         }
     }
-    let walk_deadline = ctx
-        .eval_state
-        .lock()
-        .ok()
-        .map(|mut s| {
-            *s.walk_deadline
-                .get_or_insert_with(|| ctx.walk_deadline_from_now())
-        })
-        .unwrap_or_else(|| ctx.walk_deadline_from_now());
     // `~/` in an include is the shell's home: each it may have is weighed.
     files.iter().any(|f| {
         homes
             .iter()
-            .any(|h| git_config_may_set_hooks_path(f, &repo, ctx, h.as_deref(), walk_deadline))
+            .any(|h| git_config_may_set_hooks_path(f, &repo, ctx, h.as_deref()))
     })
 }
 
@@ -7651,9 +7642,8 @@ fn git_config_may_set_hooks_path(
     repo: &GitRepoInfo,
     ctx: &MatchContext,
     home: Option<&Path>,
-    walk_deadline: std::time::Instant,
 ) -> bool {
-    let mut includes = GitConfigIncludes::for_repo(repo, ctx, walk_deadline);
+    let mut includes = GitConfigIncludes::for_repo(repo, ctx);
     includes.home = home;
     let failed = parse_git_config_into(
         path,
@@ -7662,7 +7652,6 @@ fn git_config_may_set_hooks_path(
         &mut BTreeMap::new(),
         &mut Vec::new(),
         &mut Vec::new(),
-        walk_deadline,
         &mut includes,
     );
     let says_hooks = |f: &Path, or_include: bool| match super::host_disk::read(f) {
@@ -18137,9 +18126,9 @@ fn is_valid_git_config_key(s: &str) -> bool {
 }
 
 /// H25 + M1: Loads and caches `<common_dir>/packed-refs` once per classification (capped at 4 MiB,
-/// bounded by the shared walk deadline (150 ms), stored in an `Arc<HashSet<String>>` so lookups
-/// are O(1) with zero cloning). Returns `None` on I/O error / size overflow / deadline so callers
-/// fail closed.
+/// stored in an `Arc<HashSet<String>>` so lookups are O(1) with zero cloning). Returns `None` on
+/// I/O error or size overflow so callers fail closed. The size cap bounds the work, not a clock:
+/// a slow disk or a busy machine gives the same answer as a fast one.
 fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<HashSet<String>>> {
     if let Some(hit) = ctx
         .eval_state
@@ -18148,24 +18137,6 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
         .and_then(|s| s.git_packed_refs_cache.get(&repo.common_dir).cloned())
     {
         return hit;
-    }
-
-    let walk_deadline = ctx
-        .eval_state
-        .lock()
-        .ok()
-        .map(|mut s| {
-            *s.walk_deadline
-                .get_or_insert_with(|| ctx.walk_deadline_from_now())
-        })
-        .unwrap_or_else(|| ctx.walk_deadline_from_now());
-
-    if std::time::Instant::now() >= walk_deadline {
-        if let Ok(mut s) = ctx.eval_state.lock() {
-            s.git_packed_refs_cache
-                .insert(repo.common_dir.clone(), None);
-        }
-        return None;
     }
 
     let packed_path = repo.common_dir.join("packed-refs");
@@ -18177,10 +18148,7 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
             .ok()
             .and_then(|content| {
                 let mut refs = HashSet::new();
-                for (line_idx, line) in content.lines().enumerate() {
-                    if (line_idx & 1023) == 0 && std::time::Instant::now() >= walk_deadline {
-                        return None;
-                    }
+                for line in content.lines() {
                     let t = line.trim();
                     if t.is_empty() || t.starts_with('#') || t.starts_with('^') {
                         continue;
@@ -18214,10 +18182,12 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
 /// and inline keys on the same line after `[section]` headers. Fails closed (`true`) on
 /// non-`NotFound` I/O errors (or any `NotFound` when `require_exists` is true), size >
 /// `MAX_GIT_CONFIG_BYTES` (1 MiB), entry count > `MAX_GIT_CONFIG_ENTRIES` (10k),
-/// malformed headers/lines, or exceeding the 150ms deadline.
+/// malformed headers/lines, more than `MAX_GIT_CONFIG_READ_BYTES` read in all, or more than
+/// `MAX_GIT_CONFIG_MATCH_STEPS` of `gitdir:` matching. It never looks at a clock: these caps bound
+/// the work, so a slow disk or a busy machine gets the same answer as a fast one.
 ///
 /// Follows `[include] path` and `[includeIf "<condition>"] path` as git does
-/// ([`GitConfigIncludes`]): into the same tables, under the same deadline and entry cap. A missing
+/// ([`GitConfigIncludes`]): into the same tables, under the same caps. A missing
 /// include is skipped; an include that is a folder or unreadable, a cycle, nesting deeper than
 /// git's 10 levels, a `hasconfig:` condition or a path Tamma cannot place fails closed.
 #[allow(clippy::too_many_arguments)]
@@ -18228,7 +18198,6 @@ fn parse_git_config_into(
     remotes: &mut BTreeMap<String, (Vec<String>, Vec<String>)>,
     instead_of: &mut Vec<(String, String)>,
     push_instead_of: &mut Vec<(String, String)>,
-    walk_deadline: std::time::Instant,
     includes: &mut GitConfigIncludes<'_>,
 ) -> bool {
     // `stack` holds the files being read, outermost first: its length is this file's include
@@ -18259,7 +18228,6 @@ fn parse_git_config_into(
         remotes,
         instead_of,
         push_instead_of,
-        walk_deadline,
         includes,
     );
     includes.stack.pop();
@@ -18270,6 +18238,16 @@ fn parse_git_config_into(
 /// top file are read, and an eleventh that exists stops git.
 const MAX_GIT_CONFIG_INCLUDE_DEPTH: usize = 10;
 
+/// The most one read (a config and every file it includes, or the system, global and XDG files
+/// together) takes from disk. Past it the config fails closed. With `MAX_GIT_CONFIG_BYTES` per
+/// file and `MAX_GIT_CONFIG_ENTRIES` include paths, this is what bounds the time a read can take,
+/// in place of a clock.
+const MAX_GIT_CONFIG_READ_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The `gitdir:` matching one read may do: each `includeIf` header and each step of
+/// [`git_wildmatch`] counts. Past it the config fails closed. A real config uses a few hundred.
+const MAX_GIT_CONFIG_MATCH_STEPS: usize = 1_000_000;
+
 /// What following `[include]`/`[includeIf]` needs while one config and its includes are read.
 struct GitConfigIncludes<'a> {
     /// The git dir of the repo the command runs in, as git may see it, for `gitdir:`/`gitdir/i:`:
@@ -18278,8 +18256,11 @@ struct GitConfigIncludes<'a> {
     git_dirs: Vec<PathBuf>,
     /// Home, for `~/` in include paths and `gitdir:` patterns.
     home: Option<&'a Path>,
-    /// When the walks of this classification stop: `gitdir:` matching is charged to it too.
-    walk_deadline: std::time::Instant,
+    /// The `gitdir:` matching steps left for this read ([`MAX_GIT_CONFIG_MATCH_STEPS`]): each
+    /// header and each step of [`git_wildmatch`] takes one.
+    match_steps: std::cell::Cell<usize>,
+    /// The bytes of every file read so far ([`MAX_GIT_CONFIG_READ_BYTES`]).
+    bytes_read: u64,
     /// Every include path met, resolved, whether the file exists or not: a file the agent may
     /// write before git reads it makes the config one Tamma cannot judge
     /// ([`git_config_includes_writable`]).
@@ -18287,7 +18268,7 @@ struct GitConfigIncludes<'a> {
     /// The files being read, outermost first (canonical): including one of them is a cycle.
     stack: Vec<PathBuf>,
     /// Include paths met so far, counted toward `MAX_GIT_CONFIG_ENTRIES` so the number of files
-    /// one config can reach stays bounded without the deadline.
+    /// one config can reach stays bounded.
     count: usize,
     /// The `url` and `pushurl` values read so far, in every file: they count toward the same cap.
     url_values: usize,
@@ -18296,15 +18277,12 @@ struct GitConfigIncludes<'a> {
 }
 
 impl<'a> GitConfigIncludes<'a> {
-    fn new(
-        git_dirs: Vec<PathBuf>,
-        home: Option<&'a Path>,
-        walk_deadline: std::time::Instant,
-    ) -> Self {
+    fn new(git_dirs: Vec<PathBuf>, home: Option<&'a Path>) -> Self {
         Self {
             git_dirs,
             home,
-            walk_deadline,
+            match_steps: std::cell::Cell::new(MAX_GIT_CONFIG_MATCH_STEPS),
+            bytes_read: 0,
             targets: Vec::new(),
             stack: Vec::new(),
             count: 0,
@@ -18315,11 +18293,7 @@ impl<'a> GitConfigIncludes<'a> {
 
     /// For the repository the command runs in: its git dir, and, when that is the run's, the same
     /// dir under the run root as given before links were resolved, when that differs.
-    fn for_repo(
-        repo: &GitRepoInfo,
-        ctx: &'a MatchContext,
-        walk_deadline: std::time::Instant,
-    ) -> Self {
+    fn for_repo(repo: &GitRepoInfo, ctx: &'a MatchContext) -> Self {
         let mut git_dirs = vec![repo.git_dir.clone()];
         git_dirs.extend(repo.written_git_dir.clone());
         if let (Some(run), Some(raw)) = (ctx.run_root.as_deref(), ctx.raw_run_root.as_deref()) {
@@ -18328,7 +18302,7 @@ impl<'a> GitConfigIncludes<'a> {
                 git_dirs.push(raw_git_dir);
             }
         }
-        Self::new(git_dirs, ctx.home_dir.as_deref(), walk_deadline)
+        Self::new(git_dirs, ctx.home_dir.as_deref())
     }
 }
 
@@ -18347,8 +18321,7 @@ impl<'a> GitConfigIncludes<'a> {
 ///
 /// The folders are the ones the write classifier ([`infer_path_scope`]) lets the agent write:
 /// the run, the project, the scratch folder and, when the sandbox gives the run a private
-/// `/tmp`, that. A target that can't be resolved at all, or one met past the walk deadline,
-/// counts as writable.
+/// `/tmp`, that. A target that can't be resolved at all counts as writable.
 fn git_config_includes_writable(includes: &GitConfigIncludes<'_>, ctx: &MatchContext) -> bool {
     let sandboxed_tmp = !cfg!(windows) && ctx.sandbox_verified && ctx.private_tmp_mounted;
     let given: Vec<PathBuf> = [
@@ -18376,9 +18349,6 @@ fn git_config_includes_writable(includes: &GitConfigIncludes<'_>, ctx: &MatchCon
         .collect();
     let inside = |p: &Path, roots: &[PathBuf]| roots.iter().any(|r| super::plat_path::within(p, r));
     includes.targets.iter().any(|t| {
-        if std::time::Instant::now() >= includes.walk_deadline {
-            return true;
-        }
         let written = normalize_path(t);
         if inside(&written, &given) || inside(&written, &resolved_roots) {
             return true;
@@ -18462,10 +18432,8 @@ fn git_config_include_condition(
         // `hasconfig:`, and any kind of condition a later git may add.
         return None;
     };
-    // Each header is charged to the walk deadline: a config can hold thousands of them.
-    if std::time::Instant::now() >= includes.walk_deadline {
-        return None;
-    }
+    // Each header takes a matching step: a config can hold thousands of them.
+    take_git_config_match_step(&includes.match_steps)?;
     // As git's `prepare_include_condition_pattern` (config.c): `~/` from home; `./` from the
     // folder of the including file resolved through links, matched literally up to that folder;
     // any other pattern that isn't absolute matches at any depth (`**/`); a trailing `/` matches
@@ -18500,7 +18468,7 @@ fn git_config_include_condition(
             head == lit
         };
         if same {
-            matched |= git_wildmatch(rest, tail, icase, includes.walk_deadline)?;
+            matched |= git_wildmatch(rest, tail, icase, &includes.match_steps)?;
         }
     }
     Some(matched)
@@ -18521,13 +18489,13 @@ fn git_config_dot_slash_pattern(real_including: &Path, rest: &str) -> Option<(St
 /// letters only, and not everywhere: the text and plain pattern letters are lowered, an escaped
 /// letter and the letters in a set are not, and a lowercase text letter also matches a range
 /// that holds its uppercase form. `None` for what it does not handle (`[:class:]`, over-long
-/// input, more than `MAX_WILDMATCH_STAR_RUNS` runs of `*`) and once `walk_deadline` passes,
-/// which fails the config closed rather than guess.
+/// input, more than `MAX_WILDMATCH_STAR_RUNS` runs of `*`) and once `steps` runs out, which fails
+/// the config closed rather than guess.
 fn git_wildmatch(
     pattern: &str,
     text: &str,
     icase: bool,
-    walk_deadline: std::time::Instant,
+    steps: &std::cell::Cell<usize>,
 ) -> Option<bool> {
     const MAX_WILDMATCH_BYTES: usize = 4096;
     const MAX_WILDMATCH_STAR_RUNS: usize = 32;
@@ -18547,9 +18515,16 @@ fn git_wildmatch(
         p: pattern.as_bytes(),
         t: text.as_bytes(),
         icase,
-        deadline: walk_deadline,
+        steps,
     };
     m.from(0, 0, &mut HashMap::new())
+}
+
+/// Takes one of the matching steps left in `steps`; `None` once they are spent.
+fn take_git_config_match_step(steps: &std::cell::Cell<usize>) -> Option<()> {
+    let left = steps.get().checked_sub(1)?;
+    steps.set(left);
+    Some(())
 }
 
 /// One [`git_wildmatch`] call.
@@ -18557,7 +18532,7 @@ struct Wildmatch<'a> {
     p: &'a [u8],
     t: &'a [u8],
     icase: bool,
-    deadline: std::time::Instant,
+    steps: &'a std::cell::Cell<usize>,
 }
 
 impl Wildmatch<'_> {
@@ -18580,6 +18555,7 @@ impl Wildmatch<'_> {
     ) -> Option<bool> {
         let (p, t) = (self.p, self.t);
         loop {
+            take_git_config_match_step(self.steps)?;
             let Some(&c) = p.get(pi) else {
                 return Some(ti == t.len());
             };
@@ -18686,9 +18662,7 @@ impl Wildmatch<'_> {
         ti: usize,
         memo: &mut HashMap<(usize, usize), Option<bool>>,
     ) -> Option<bool> {
-        if std::time::Instant::now() >= self.deadline {
-            return None;
-        }
+        take_git_config_match_step(self.steps)?;
         let (p, t) = (self.p, self.t);
         let mut end = pi;
         while p.get(end) == Some(&b'*') {
@@ -18741,7 +18715,7 @@ impl Wildmatch<'_> {
 
 /// Whether what has been read passes `MAX_GIT_CONFIG_ENTRIES`. Every remote, `url`, `pushurl`,
 /// rewrite rule and include path counts, across all the files read into the same tables, so the
-/// remote walk that follows is bounded by the cap rather than by the walk deadline.
+/// remote walk that follows is bounded by the cap, not by a clock.
 fn git_config_over_cap(
     remotes: &BTreeMap<String, (Vec<String>, Vec<String>)>,
     instead_of: &[(String, String)],
@@ -18761,7 +18735,6 @@ fn parse_git_config_file(
     remotes: &mut BTreeMap<String, (Vec<String>, Vec<String>)>,
     instead_of: &mut Vec<(String, String)>,
     push_instead_of: &mut Vec<(String, String)>,
-    walk_deadline: std::time::Instant,
     includes: &mut GitConfigIncludes<'_>,
 ) -> bool {
     const MAX_GIT_CONFIG_LINE_BYTES: usize = 64 * 1024;
@@ -18778,9 +18751,6 @@ fn parse_git_config_file(
     if path == Path::new("/dev/null") {
         return false;
     }
-    if std::time::Instant::now() >= walk_deadline {
-        return true;
-    }
     let meta = match super::host_disk::metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return require_exists,
         Err(_) => return true,
@@ -18795,6 +18765,11 @@ fn parse_git_config_file(
     if !meta.is_file() || meta.len() > MAX_GIT_CONFIG_BYTES {
         return true;
     }
+    // Every file of one read together: includes can reach many files of up to 1 MiB each.
+    includes.bytes_read = includes.bytes_read.saturating_add(meta.len());
+    if includes.bytes_read > MAX_GIT_CONFIG_READ_BYTES {
+        return true;
+    }
     let Ok(raw_content) = super::read_meter::read_to_string(path) else {
         return true;
     };
@@ -18806,10 +18781,7 @@ fn parse_git_config_file(
     let mut logical_lines: Vec<String> = Vec::new();
     let mut pending = String::new();
     let mut continuing = false;
-    for (phys_idx, phys) in content.lines().enumerate() {
-        if (phys_idx & 1023) == 0 && std::time::Instant::now() >= walk_deadline {
-            return true;
-        }
+    for phys in content.lines() {
         if !continuing {
             let trimmed_start = phys.trim_start();
             if trimmed_start.is_empty()
@@ -18846,10 +18818,7 @@ fn parse_git_config_file(
     }
 
     let mut section = Section::None;
-    for (line_idx, line) in logical_lines.iter().enumerate() {
-        if (line_idx & 1023) == 0 && std::time::Instant::now() >= walk_deadline {
-            return true;
-        }
+    for line in &logical_lines {
         let mut rem = line.trim();
         while !rem.is_empty() {
             if rem.starts_with('#') || rem.starts_with(';') {
@@ -18961,7 +18930,6 @@ fn parse_git_config_file(
                                 remotes,
                                 instead_of,
                                 push_instead_of,
-                                walk_deadline,
                                 includes,
                             ) {
                                 return true;
@@ -19247,16 +19215,6 @@ fn load_global_git_url_rules(
         }
     }
 
-    let walk_deadline = ctx
-        .eval_state
-        .lock()
-        .ok()
-        .map(|mut s| {
-            *s.walk_deadline
-                .get_or_insert_with(|| ctx.walk_deadline_from_now())
-        })
-        .unwrap_or_else(|| ctx.walk_deadline_from_now());
-
     let mut rules = GitGlobalUrlRules::default();
     let mut dummy_remotes = BTreeMap::new();
     let mut paths: Vec<(PathBuf, bool)> = Vec::new();
@@ -19268,7 +19226,7 @@ fn load_global_git_url_rules(
     }
 
     if !rules.failed_closed {
-        let mut includes = GitConfigIncludes::for_repo(repo, ctx, walk_deadline);
+        let mut includes = GitConfigIncludes::for_repo(repo, ctx);
         for (path, require_exists) in paths {
             if parse_git_config_into(
                 &path,
@@ -19277,7 +19235,6 @@ fn load_global_git_url_rules(
                 &mut dummy_remotes,
                 &mut rules.instead_of,
                 &mut rules.push_instead_of,
-                walk_deadline,
                 &mut includes,
             ) {
                 rules.failed_closed = true;
@@ -19316,7 +19273,8 @@ fn load_global_git_url_rules(
 /// `pushInsteadOf`) from `<common_dir>/config` (and `<git_dir>/config.worktree`), memoized once
 /// per repo in `PathEvalState` (worktrees that share a `common_dir` differ in
 /// `config.worktree` and in what `includeIf "gitdir:"` matches, and a git dir named by
-/// `GIT_COMMON_DIR` or written another way reads another config) and bounded by L4 caps (1 MiB / 10k entries / 150ms).
+/// `GIT_COMMON_DIR` or written another way reads another config) and bounded by L4 caps
+/// (1 MiB a file, 4 MiB in all, 10k entries), not by a clock.
 fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitConfigRemotes {
     if let Some(hit) = ctx
         .eval_state
@@ -19327,18 +19285,8 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
         return hit;
     }
 
-    let walk_deadline = ctx
-        .eval_state
-        .lock()
-        .ok()
-        .map(|mut s| {
-            *s.walk_deadline
-                .get_or_insert_with(|| ctx.walk_deadline_from_now())
-        })
-        .unwrap_or_else(|| ctx.walk_deadline_from_now());
-
     let mut cfg = GitConfigRemotes::default();
-    let mut includes = GitConfigIncludes::for_repo(repo, ctx, walk_deadline);
+    let mut includes = GitConfigIncludes::for_repo(repo, ctx);
     if parse_git_config_into(
         &repo.common_dir.join("config"),
         true,
@@ -19346,7 +19294,6 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
         &mut cfg.remotes,
         &mut cfg.instead_of,
         &mut cfg.push_instead_of,
-        walk_deadline,
         &mut includes,
     ) {
         cfg.failed_closed = true;
@@ -19360,7 +19307,6 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
             &mut cfg.remotes,
             &mut cfg.instead_of,
             &mut cfg.push_instead_of,
-            walk_deadline,
             &mut includes,
         )
     {
@@ -19414,8 +19360,7 @@ fn rewrite_git_remote_url(
 /// - Local path or `file://` URL outside the project -> `RemoteUrlRisk::OutsideProject` (101)
 /// - Local path or `file://` URL inside the project, or `ext::...` -> `InsideProjectOrLocal` (85)
 /// - A config that failed closed (unreadable, an include Tamma can't follow, malformed, over
-///   a cap or past the walk deadline) -> `OutsideProject` (101): it may name a remote outside the
-///   project
+///   a cap) -> `OutsideProject` (101): it may name a remote outside the project
 /// - Network URL -> `SafeNetwork`
 fn evaluate_configured_remote_url_risk(
     repo: &GitRepoInfo,
@@ -19426,9 +19371,8 @@ fn evaluate_configured_remote_url_risk(
 ) -> RemoteUrlRisk {
     let cfg = load_repo_git_config_remotes(repo, ctx);
     let global_rules = load_global_git_url_rules(cmd_env, repo, ctx);
-    // Both loaders above stop at the shared walk deadline and fail closed. A config Tamma could
-    // not read may name a remote outside the project, so it scores as one (as offline does):
-    // never lower than reading it in time would have.
+    // A config Tamma could not read (over a cap, malformed, an include it can't follow) may name
+    // a remote outside the project, so it scores as one, as offline does.
     let mut worst = if cfg.failed_closed || global_rules.failed_closed {
         RemoteUrlRisk::OutsideProject
     } else {
@@ -19472,7 +19416,7 @@ fn evaluate_configured_remote_url_risk(
             }
         }
     } else {
-        // Bounded without a deadline: the parser counts every remote, `url` and `pushurl` toward
+        // Bounded without a clock: the parser counts every remote, `url` and `pushurl` toward
         // `MAX_GIT_CONFIG_ENTRIES` and fails closed past it, and the walk stops at the first
         // remote outside the project.
         for (urls, pushurls) in cfg.remotes.values() {

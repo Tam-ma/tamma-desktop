@@ -90,9 +90,7 @@ fn level(l: &Layout, env: InheritedEnv, command: &str) -> u8 {
         .with_inherited_env(env)
         .with_project_root(&l.proj)
         .with_home_dir(&l.home)
-        .with_log_fallbacks(false)
-        // What each config says, not how fast it is read: a late one is 101 (#923).
-        .with_walk_budget(std::time::Duration::from_secs(600));
+        .with_log_fallbacks(false);
     classify_call_with_map(
         shipped_matrix(),
         &ctx,

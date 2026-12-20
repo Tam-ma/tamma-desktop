@@ -446,19 +446,22 @@ fn l1_fixture() -> (Tmp, PathBuf, PathBuf, PathBuf) {
 #[test]
 fn l1_configured_remote_urls_and_l2_recurse_submodules() {
     let (_tmp, home, proj, run) = l1_fixture();
-    // This test checks what the remote walk finds, not how fast it is: a slow runner must not
-    // run out of the 150 ms walk deadline (Windows CI run 50568038613).
+    // Config reads look at no clock, so this needs no walk budget: the answers are the same with
+    // none left (`l1_remote_scores_are_the_same_with_no_walk_time_left`).
     let c = MatchContext::for_run(&run)
         .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
         .with_project_root(&proj)
         .with_home_dir(&home)
-        .with_log_fallbacks(false)
-        .with_walk_budget(std::time::Duration::from_secs(600));
+        .with_log_fallbacks(false);
 
+    l1_l2_checks(&c);
+}
+
+fn l1_l2_checks(c: &MatchContext) {
     // L1: configured outside local / file:// / insteadOf remotes -> 101 for push/fetch/pull/ls-remote
     // and for `git fetch --all`.
     floor_with(
-        &c,
+        c,
         "L1 configured outside remote URLs -> 101",
         101,
         &[
@@ -483,7 +486,7 @@ fn l1_configured_remote_urls_and_l2_recurse_submodules() {
     // L1: configured inside-project local remote -> 85 (not 101). A push from the agent's
     // shell is `git.push.shell` (101) wherever it goes (repo-hygiene PR 5).
     assert_eq!(
-        bash_with(&c, "git push inproj tamma/x"),
+        bash_with(c, "git push inproj tamma/x"),
         ("git.push.shell".to_owned(), 101)
     );
     for cmd in [
@@ -491,7 +494,7 @@ fn l1_configured_remote_urls_and_l2_recurse_submodules() {
         "git pull inproj main",
         "git ls-remote inproj",
     ] {
-        let (id, lv) = bash_with(&c, cmd);
+        let (id, lv) = bash_with(c, cmd);
         assert_eq!(
             lv, 85,
             "L1 inside-project local remote `{cmd}` got {id} ({lv}), want 85"
@@ -500,7 +503,7 @@ fn l1_configured_remote_urls_and_l2_recurse_submodules() {
 
     // L1: network URL remotes stay low (`origin` and `pushout` on fetch).
     table_with(
-        &c,
+        c,
         "L1 network URL remotes stay low",
         &[
             ("git fetch origin", "git.fetch", 3),
@@ -513,7 +516,7 @@ fn l1_configured_remote_urls_and_l2_recurse_submodules() {
 
     // L2: `git push --recurse-submodules=*` other than `no`/`check` -> 85; `no`/`check` stay 60.
     floor_with(
-        &c,
+        c,
         "L2 git push --recurse-submodules other than no/check -> 85",
         85,
         &[
@@ -525,7 +528,7 @@ fn l1_configured_remote_urls_and_l2_recurse_submodules() {
         ],
     );
     table_with(
-        &c,
+        c,
         "L2 git push deferred from initial map -> 85",
         &[
             (
@@ -542,12 +545,11 @@ fn l1_configured_remote_urls_and_l2_recurse_submodules() {
     );
 }
 
-/// A classification whose shared walk deadline has passed must not score a configured remote
-/// that leads outside the project lower than one it had time to read. Windows CI run
-/// 50568038613 scored `git fetch --all` at 85 when the deadline passed before the
-/// configured-remote walk of `--all` began.
+/// The remote checks read git's config with no clock: with no walk time left they give the
+/// same answers as with time to spare. Windows CI run 50568038613 scored `git fetch --all` at 85
+/// when the shared walk deadline passed before the configured-remote walk of `--all` began.
 #[test]
-fn l1_outside_remote_stays_101_when_the_walk_deadline_has_passed() {
+fn l1_remote_scores_are_the_same_with_no_walk_time_left() {
     let (_tmp, home, proj, run) = l1_fixture();
     let c = MatchContext::for_run(&run)
         .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
@@ -555,15 +557,5 @@ fn l1_outside_remote_stays_101_when_the_walk_deadline_has_passed() {
         .with_home_dir(&home)
         .with_log_fallbacks(false)
         .with_walk_budget(std::time::Duration::ZERO);
-    floor_with(
-        &c,
-        "L1 outside remotes with no walk time left -> 101",
-        101,
-        &[
-            "git fetch --all",
-            "git fetch",
-            "git fetch loc",
-            "git pull loc main",
-        ],
-    );
+    l1_l2_checks(&c);
 }
