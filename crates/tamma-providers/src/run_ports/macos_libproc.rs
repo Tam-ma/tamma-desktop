@@ -137,8 +137,11 @@ pub(super) fn process_info(pid: u32) -> Option<ProcessInfo> {
 /// `SZOMB` in `<sys/proc.h>`: a process that has ended and waits for its parent to collect it.
 const SZOMB: u32 = 5;
 
-/// Whether `pid` is a zombie: `proc_pidinfo(PROC_PIDTBSDINFO)` answers for a zombie too, with
-/// `pbi_status` `SZOMB`. `None` when the OS does not answer.
+/// The `arg` with which `proc_pidinfo(PROC_PIDTBSDINFO)` answers for a zombie too. With 0 it
+/// says there is no such process (`ESRCH`), although a signal still finds one.
+const FIND_ZOMBIES: u64 = 1;
+
+/// Whether `pid` is a zombie (`pbi_status` is `SZOMB`). `None` when the OS does not answer.
 pub(super) fn is_zombie(pid: u32) -> Option<bool> {
     let pid_i = i32::try_from(pid).ok().filter(|p| *p > 0)?;
     let mut bsd = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
@@ -148,7 +151,7 @@ pub(super) fn is_zombie(pid: u32) -> Option<bool> {
         libc::proc_pidinfo(
             pid_i,
             libc::PROC_PIDTBSDINFO,
-            0,
+            FIND_ZOMBIES,
             bsd.as_mut_ptr().cast::<c_void>(),
             bsd_sz,
         )
@@ -441,6 +444,32 @@ pub(super) fn snapshot(deadline: Instant) -> ProbeSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_child_that_ended_is_a_zombie_until_it_is_collected() {
+        let mut child = tamma_core::process::Cmd::new("/bin/sleep")
+            .arg("600")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        assert_eq!(is_zombie(pid), Some(false));
+        child.kill().expect("kill sleep");
+        // Returns once the child has ended, and leaves it uncollected.
+        let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: `info` is valid writable memory for one `siginfo_t`.
+        let ret = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(ret, 0);
+        assert_eq!(is_zombie(pid), Some(true));
+        child.wait().expect("collect sleep");
+        assert_eq!(is_zombie(pid), None);
+    }
 
     /// `proc_listallpids` lists the newest processes first, so a list cut short drops the oldest
     /// ones: launchd (PID 1) is always the oldest, and a long-running dev server goes with it.

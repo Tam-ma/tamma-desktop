@@ -517,17 +517,20 @@ fn triggers_that_join_a_stop_run_get_one_follow_up_once_it_ends() {
     once["stages"][1]["params"]["max_passes"] = json!(1);
     kicked.lock().unwrap().clear();
 
-    run_with(&wf, &once);
+    let first = run_with(&wf, &once);
     assert_eq!(row_end(&h, gone).as_deref(), Some("stopped"));
     assert_eq!(row_end(&h, kept), None, "ended after this run's only list");
 
-    let follow_up: Vec<String> = kicked
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|id| common::status(&wf, id)["definition_id"] == STOP_FLOW)
-        .cloned()
-        .collect();
+    // Every stop run kicked, but the first one, which its own start kicked too.
+    let follow_ups = || -> Vec<String> {
+        let kicked = kicked.lock().unwrap().clone();
+        kicked
+            .into_iter()
+            .filter(|id| first["workflow_id"] != id.as_str())
+            .filter(|id| common::status(&wf, id)["definition_id"] == STOP_FLOW)
+            .collect()
+    };
+    let follow_up = follow_ups();
     assert_eq!(follow_up.len(), 1, "{follow_up:?}");
     wf.drive(&follow_up[0]).unwrap();
     assert_eq!(row_end(&h, kept).as_deref(), Some("stopped"));
@@ -537,16 +540,7 @@ fn triggers_that_join_a_stop_run_get_one_follow_up_once_it_ends() {
         .map(|e| e["trigger"].clone())
         .collect();
     assert_eq!(triggers, ["person-request", "run-ended"]);
-    assert_eq!(
-        kicked
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|id| common::status(&wf, id)["definition_id"] == STOP_FLOW)
-            .count(),
-        1,
-        "the follow-up starts no other"
-    );
+    assert_eq!(follow_ups(), follow_up, "the follow-up starts no other");
 }
 
 #[test]
@@ -625,6 +619,8 @@ fn a_start_stops_what_ended_runs_left_before_it_once_per_project() {
 
     let after = open(&h);
     after.set_process_control(os.clone());
+    // The live run still waits on the person after the restart (the hook is not stored).
+    after.ask_person_for_tests("effect:project.repos.record");
     after.recover().unwrap();
     for id in left {
         assert_eq!(row_end(&h, id).as_deref(), Some("stopped"));
@@ -645,6 +641,7 @@ fn a_start_stops_what_ended_runs_left_before_it_once_per_project() {
     // The next start finds nothing left.
     let again = open(&h);
     again.set_process_control(os);
+    again.ask_person_for_tests("effect:project.repos.record");
     again.recover().unwrap();
     assert_eq!(h.events_of(REPORT_EVENT).len(), 2);
 }
@@ -657,6 +654,7 @@ fn flows_that_come_after_the_start_stop_what_was_left_once() {
     let (h, _repo) = Harness::new().with_git();
     let before = open(&h);
     let os = Os::with(&[4242, 4343, 5353].map(|pid| (pid, Seen::Alive(111))));
+    before.set_process_control(os.clone());
     let at_start = left_behind(&h, &before, "one", 4242);
     drop(before);
 
@@ -689,8 +687,8 @@ fn providing_flows_without_a_start_stops_nothing() {
     let h = Harness::new();
     let before = open(&h);
     let os = Os::with(&[(4242, Seen::Alive(111))]);
-    let id = left_behind(&h, &before, "proj", 4242);
     before.set_process_control(os.clone());
+    let id = left_behind(&h, &before, "proj", 4242);
     before.set_shared_flows(common::sample_flows(&[(STOP_FLOW, &sample())]));
     assert!(os.sent().is_empty());
     assert_eq!(row_end(&h, id), None);

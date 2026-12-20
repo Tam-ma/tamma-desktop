@@ -80,6 +80,12 @@ An RAII guard is a good stop, but it is no record. Anything that must survive a 
 row written while the process runs and closed by the guard after the process is gone. Recording
 it from each caller misses the next caller; recording it where the program starts does not.
 
+macOS's `proc_pidinfo` says there is no such process for a zombie, while a signal still finds one,
+unless its `arg` is 1. A stopped process its parent had not collected read as unverifiable.
+
+An id's prefix is not the run's engine. A caller that knows the engine calls it; going through the
+general drive lost a debug run with another kind of id, and only a log line said so.
+
 "The OS cannot say" must never read as "gone": a check that treats `Unknown` as ended kills
 nothing wrong today and closes a row for a process that may still run. Only "no such process",
 a zombie, or another start time is gone.
