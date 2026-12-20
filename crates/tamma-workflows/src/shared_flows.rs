@@ -605,10 +605,12 @@ fn check_params(action: &str, params: &Value) -> Result<&'static Primitive> {
             .map(|()| &crate::status_answer::ANSWER),
         "status.fix_stale" => params_of::<crate::status_answer::NoParams>(action, params)
             .map(|_| &crate::status_answer::FIX_STALE),
-        other => Err(WorkflowError::invalid(format!(
-            "no primitive action named {other}"
-        ))),
+        other => Err(no_primitive(other)),
     }
+}
+
+fn no_primitive(action: &str) -> WorkflowError {
+    WorkflowError::invalid(format!("no primitive action named {action}"))
 }
 
 /// How `repos.record` treats a recorded repository a search no longer finds.
@@ -781,20 +783,38 @@ impl Workflows {
         action: &str,
         params: &Value,
     ) -> Result<Step> {
-        check_params(action, params)?;
+        // Each primitive by name, its parameters checked as at load (the run's stored steps
+        // may come from elsewhere); any other action fails the step.
         match action {
             "repos.find" => self.repos_find(wf, params_of(action, params)?),
             "repos.record" => self.repos_record(wf, &params_of::<RecordParams>(action, params)?),
-            "status.classify" => self.status_classify(wf, stage_id),
-            "status.gather" => {
-                // `check_params` above refused limits outside the floors and ceilings.
-                self.status_gather(wf, params_of(action, params)?)
+            "repos.report" => {
+                params_of::<ReportParams>(action, params)?;
+                self.repos_report(wf, stage_id)
             }
-            "status.reconcile" => self.status_reconcile(wf),
-            "status.answer" => self.status_answer_step(wf, &stamp(wf), params_of(action, params)?),
-            "status.fix_stale" => self.status_fix_stale(wf, stage_id, &stamp(wf)),
-            // `check_params` above knows every primitive: what is left is `repos.report`.
-            _ => self.repos_report(wf, stage_id),
+            "status.classify" => {
+                params_of::<crate::status_answer::NoParams>(action, params)?;
+                self.status_classify(wf, stage_id)
+            }
+            "status.gather" => {
+                let ask: crate::status_answer::GatherParams = params_of(action, params)?;
+                ask.check().map_err(WorkflowError::invalid)?;
+                self.status_gather(wf, ask)
+            }
+            "status.reconcile" => {
+                params_of::<crate::status_answer::NoParams>(action, params)?;
+                self.status_reconcile(wf)
+            }
+            "status.answer" => {
+                let ask: crate::status_answer::AnswerParams = params_of(action, params)?;
+                ask.check().map_err(WorkflowError::invalid)?;
+                self.status_answer_step(wf, &stamp(wf), ask)
+            }
+            "status.fix_stale" => {
+                params_of::<crate::status_answer::NoParams>(action, params)?;
+                self.status_fix_stale(wf, stage_id, &stamp(wf))
+            }
+            other => Err(no_primitive(other)),
         }
     }
 
