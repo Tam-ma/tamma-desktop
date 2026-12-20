@@ -7,7 +7,15 @@
 >    skip, but still runs #916's crate-level selection.
 > 3. Turn the file-level selection on only after a 2–4 week shadow report.
 >
-> The design study below is kept as written, except for its housekeeping notes.
+> The design study below is kept as written, except for its housekeeping notes and the
+> corrections from the #916 review:
+> - Every test count and test-second figure here is a **script replay**: `select-crates.py` run on
+>   each PR's changed files, priced with one green Windows run. It is not CI time saved. In real
+>   CI the `changes` job's path filters already skip Rust jobs: #913 and #908 ran neither Rust job,
+>   and #893 ran Linux but not Windows. The last section gives the numbers with those filters
+>   applied.
+> - "The test audit" below is a separate supervisor audit of the test suite. It is not in this
+>   repo, so the claims that cite it can't be checked here.
 
 ## Summary
 
@@ -27,8 +35,8 @@ On 20 recent PRs, file-level selection with a map covering 6 of the 24 crates cu
 | `LLVM_PROFILE_FILE=…/%p-%m.profraw` gives per-test profiles | **Not enough on its own.** Use a nextest run-wrapper (`[scripts.wrapper]`, experimental `wrapper-scripts`, nextest 0.9.154) that sets `LLVM_PROFILE_FILE=<root>/<hash(NEXTEST_BINARY_ID, NEXTEST_TEST_NAME)>/%p-%m.profraw` and writes the test id into that folder | The PID in the file name doesn't say which test made it, and nextest doesn't record PIDs. The wrapper sees `NEXTEST_BINARY_ID` and `NEXTEST_TEST_NAME`, and child processes inherit the variable (verified). |
 | llvm-profdata/llvm-cov per profile is the bottleneck | **Never merge and export per test.** Per profile, run `llvm-profdata show --all-functions --covered <profraw>` to get the executed functions. Build one function→file table with a single `llvm-cov export -format=lcov` over all binaries, using any one-profile profdata. | Merge plus export per test: 84 s/test, about 210 CPU-hours for 9k tests. `show --covered` costs about 0.13 CPU-s per profile. The one export costs 51–59 s per map. |
 | Build on the coverage job | **Don't reuse the macOS coverage job's merge.** | That job fails on every main run (`llvm-profdata merge` SIGTRAP on one bad profile). Per-test folders isolate a bad profile to one test, which becomes "unknown" and always runs. 0 of about 8,400 per-test profiles failed to read. |
-| Fail open for `include_str!`/fixtures through #916's scan | **Compile-time inputs come from Cargo dep-info** (`deps/*.d`, which lists every file a crate compiles in, including `include_str!`/`#[path]` targets). Keep #916's scan only for runtime reads, and narrow it with the map (below). | #916's scan reports `docs/**` and `apps/**` as "compiled into tamma-providers, tamma-workflows". These are temporary project paths in `#[cfg(test)]` modules of `src/completion.rs`, `spec_docs.rs`, `visual_verify.rs`, `devruns/trusted.rs` and `providers/src/env_access.rs`. dep-info lists none of them. Result: docs-only PRs #913 and #908 and the desktop-UI PR #893 run 5,959 tests (18,587 s). |
-| `docs/spec` is a full trigger | **Select the readers** (`tamma-store::act_sites`, `event_store_forever`, `tamma-sensitive-paths::paths`, `tamma-providers::act_events`, AUDIT §12) | #897 and #910 go from 8,467 tests to 3,781 and 7,405. |
+| Fail open for `include_str!`/fixtures through #916's scan | **Compile-time inputs come from Cargo dep-info** (`deps/*.d`, which lists every file a crate compiles in, including `include_str!`/`#[path]` targets). Keep #916's scan only for runtime reads, and narrow it with the map (below). | #916's scan reports `docs/**` and `apps/**` as "compiled into tamma-providers, tamma-workflows". These are temporary project paths in `#[cfg(test)]` modules of `src/completion.rs`, `spec_docs.rs`, `visual_verify.rs`, `devruns/trusted.rs` and `providers/src/env_access.rs`. dep-info lists none of them. In a script replay, docs-only PRs #913 and #908 and the desktop-UI PR #893 select 5,959 tests (18,587 s). In real CI the path filters skipped those jobs (Windows for all three, Linux for #913 and #908), so the cost appears only when such files change together with Rust-area files. |
+| `docs/spec` is a full trigger | **Select the readers** (`tamma-store::act_sites`, `event_store_forever`, `tamma-sensitive-paths::paths`: the crates whose source names `docs/spec`) | In a script replay, #897 and #910 go from 8,467 tests to 3,781 and 7,405 at file level. |
 | One map from the merge base | **Map at commit C, the newest map that is an ancestor of the merge base. Changed set = `git diff C..HEAD`**, so main commits after C count as changed. Fail open if C is more than about 150 commits or 7 days old. | A nightly map is then always safe, and it gets less precise as it ages. |
 | OS-specific files always fail open | **No.** Use one Linux map. Tests missing from the map always run. Files the map never saw fall back to crate level. Fail open per hunk, only for hunks inside `cfg(windows)`/`cfg(target_os)` items. | Only 85 Windows tests (88 s) are absent from the macOS list. But 12 of the 99 changed `.rs` files in the sample, in 8 of the 20 PRs, contain `cfg(windows)`, so failing open per file would throw away much of the gain. |
 
@@ -46,7 +54,7 @@ Inputs: PR head H, merge base B, map M at commit C, M's dep-info index, #916's m
 3. Full triggers (keep #916's list except `docs/spec`): any `Cargo.toml`, `Cargo.lock`, `.cargo/`, `rust-toolchain*`, `.config/nextest.toml`, this workflow, `build-support/`, the selector script, or an unattributed file. These run everything.
 4. For each `.rs` file f in a crate:
    - If f is in M, select the tests that executed any function in f.
-   - If f isn't in M (a new file, OS-only, never executed, `build.rs`, a proc-macro crate), use #916 crate level for f: the owner crate plus its dependents.
+   - If f isn't in M (a new file, OS-only, never executed, `build.rs`, a proc-macro crate), use #916 crate level for f: the owner crate plus its dependents. For a proc-macro crate, #916 reads the dep-info of its `.so`/`.dylib`/`.dll` artifact, and any file in it selects the crate plus its dependents, because a macro change can alter the code of every crate that uses it.
    - If a changed hunk is inside a `cfg(windows)` or `cfg(target_os = …)` item, use crate level on that OS's job. Not measured.
    - If a hunk touches a non-function item (`const`/`static`, a trait or `impl` header, `macro_rules!`, `derive` or serde attributes), select every test that executed any file of the owner crate. That is narrower than #916, which takes every test of every dependent. Proposed; measure it in shadow mode.
 5. For each non-Rust file:
@@ -63,9 +71,9 @@ Inputs: PR head H, merge base B, map M at commit C, M's dep-info index, #916's m
 |---|---|
 | No map, unreadable map, toolchain/nextest/OS mismatch, map older than about 150 commits or 7 days, any selector error | #916 |
 | Full triggers in step 3, or a non-Rust file no crate can be traced to | whole workspace |
-| `.rs` file not in the map; `build.rs`; proc-macro crate | #916 crate level for that file |
+| `.rs` file not in the map; `build.rs`; any file a proc-macro crate compiles in | #916 crate level: the owner crate plus its dependents |
 | A file in a crate's dep-info (`include_str!`/`include_bytes!`/`#[path]`) | crate level plus dependents |
-| Runtime-read fixtures and docs (AUDIT §12, #916's scan) | the tests that executed the naming file |
+| Runtime-read fixtures and docs (#916's scan) | the tests that executed the naming file |
 | Hunk inside a `cfg(<os>)` item | crate level, on that OS's job |
 | Hunk in a const/static/trait/impl header/macro/derive | tests that touched the owner crate |
 | A test whose profile was lost or unreadable; tests absent from the map | always run |
@@ -97,7 +105,7 @@ Inputs: PR head H, merge base B, map M at commit C, M's dep-info index, #916's m
 4. Turn on (c) for the Windows job first; most of the time is there. Then Linux.
 5. Add runtime-read tracing to the map job (Linux `strace -f -e trace=openat,execve` in the same wrapper). Then retire #916's text scan for runtime reads. That makes docs-only PRs select close to 0 tests.
 6. Function-level selection only if the shadow data shows a gain. In my sample it narrowed 1 of 20 PRs (below).
-7. Separately, add a nextest test group with `max-threads = 1` for the Chrome binaries (AUDIT §5). That cuts the flakes most of the misses below come from.
+7. Separately, add a nextest test group with `max-threads = 1` for the Chrome binaries (the test audit's flake findings). That cuts the flakes most of the misses below come from.
 
 **TypeScript/Vitest and C# are out of scope.** Vitest has `vitest related <files>`, which uses the import graph; adding it is cheap but not part of this design.
 
@@ -120,7 +128,7 @@ Machine: Mac, M3 Ultra (28 cores), shared with other jobs (load average about 60
 - **Whole workspace on this Mac, extrapolated:** about 168 s build + about 1,050 s tests + about 150 s processing, roughly 23 min.
 - **Linux 4-core runner, estimated:**
   - Build: 12–16 min. Anchors: the macOS 3-core coverage job built the instrumented workspace in 13m54s; Linux "Format, Clippy & Test" takes 33 min. Plus 17% for instrumentation.
-  - Tests: 25–35 min. Anchors: Windows 4-core nextest is 86 min for 20.5k test-seconds, and AUDIT §1 puts Windows at about 4× Linux; overhead factor 1.0–1.2. Cross-check: the macOS 3-core coverage job ran the instrumented tests in about 50 min under `cargo test`.
+  - Tests: 25–35 min. Anchors: Windows 4-core nextest is 86 min for 20.5k test-seconds, and the test audit puts Windows at about 4× Linux; overhead factor 1.0–1.2. Cross-check: the macOS 3-core coverage job ran the instrumented tests in about 50 min under `cargo test`.
   - Processing: about 8 min (9.5k profiles × 0.13 CPU-s ÷ 4 cores, plus the export).
   - **Total: about 45–60 min.**
 
@@ -131,7 +139,8 @@ Method:
 - (b) is #916's `select-crates.py`, run on each PR's merge tree.
 - (c) is section 2, using **one map from main 81c80ae82**, built on macOS for 6 crates. That is an approximation: the map already contains each PR's own code, and the other 18 crates are taken at crate level (conservative).
 - The per-hunk `cfg` and non-function rules are not applied.
-- (c+) is an estimate for non-crate-only PRs, assuming runtime reads are traced (readers from AUDIT §12).
+- (c+) is an estimate for non-crate-only PRs, assuming runtime reads are traced (readers as listed in the test audit).
+- All columns are script replays. In real CI the path filters skipped the Rust jobs of #913 and #908 and the Windows job of #893, so their (a) and (b) costs were never paid there.
 
 | PR | files | (a) tests / s | (b) #916 | (c) file level | why (c) stays large |
 |---|---:|---|---|---|---|
@@ -151,7 +160,7 @@ Method:
 | 896 | 1 | ″ | 6,052 / 18,661 | 1,667 / 15,272 | approvals.rs is central |
 | 895 | 29 | ″ | 8,233 / 20,295 | 8,233 / 20,295 | tamma-core, sandbox |
 | 894 | 13 | ″ | 4,404 / 16,676 | 4,311 / 16,602 | workflows/lib.rs never seen by the map, so crate level |
-| 893 | 37 (desktop UI) | ″ | 5,959 / 18,587 | 2,481 / 16,931 (**c+: 0**) | #916 false positive |
+| 893 | 37 (desktop UI) | ″ | 5,959 / 18,587 | 2,481 / 16,931 (**c+: 0**) | #916 false positive in the replay; real CI skipped Windows by path filter |
 | 892 | 7 | ″ | 6,052 / 18,661 | 5,959 / 18,587 | providers/lib.rs never seen by the map |
 | 891 | 1 test file | ″ | 4,404 / 16,676 | **81 / 1,977** | |
 | 890 | 1 | ″ | 4,404 / 16,676 | 1,002 / 12,782 | completion.rs |
@@ -222,7 +231,7 @@ Method:
 - Real Linux and Windows runner times. Everything is local, on a loaded machine.
 - A whole-workspace map. 6 of 24 crates are mapped (93% of test time); the other 18 are taken at crate level in (c).
 - A map per merge base. One map from main is used, and it already includes each PR's code.
-- Runtime-read tracing (no `strace` on macOS without root); (c+) is an estimate from AUDIT §12.
+- Runtime-read tracing (no `strace` on macOS without root); (c+) is an estimate from the test audit's list of readers.
 - The per-hunk `cfg` and non-function rules.
 - Function-level selection: only 3 of 7 partitions ran. I stopped when disk fell below the 45 GiB stop line.
 - How nextest handles filtersets of thousands of exact test names.
@@ -248,15 +257,29 @@ workspace.
   longer count. This removes the `docs/**` and `apps/**` false positives.
 - **`docs/spec` selects its readers** (`DOCS_SPEC_READERS`: tamma-store and
   tamma-sensitive-paths, the only crates whose source names `docs/spec` in a string). A guard
-  test fails when another crate starts naming it. `tamma-providers::act_events` enforces the
-  contract that `docs/spec/ACT-EVENTS.md` describes, but it doesn't read the file, so it isn't a
-  reader.
+  test fails when another crate starts naming it.
 - **A change under `crates/X/tests/`** (or `benches/`, `examples/`) selects X alone, plus any
   crate whose dep-info shows it compiles the file in. For example, a `#[path]` include from
   another crate's tests selects that crate alone; an include from another crate's lib selects
   that crate and its dependents.
 
-Replayed with the method of measurement 2 (one tree, each PR's changed files, Windows times from
+The review of #916 added:
+- **Proc-macro crates.** A proc-macro builds as a `.so`, `.dylib` or `.dll` even in a check build.
+  Its dep-info is read from that artifact, and a file it compiles in selects the crate plus its
+  dependents.
+- **A guard over runtime reads.** A test lists every quoted string in crate sources that names an
+  existing repo file outside the crate. Each must be found by the scan or be on an explicit list
+  of strings that aren't reads (test fixtures, temporary project paths). A new real reader fails
+  the test until the scan finds it.
+- **Renames and deletions.** The diff uses `--no-renames`, so a moved file counts at both its old
+  and new path.
+- **No source of changes.** Without `--merge-commit` or `--changed-files`, the script tests the
+  whole workspace and says why. `--base`/`--head` are gone.
+- **Empty shards.** A shard with no selected tests passes with nextest's warning
+  (`--no-tests warn`).
+- The script's tests also run on `windows-latest`, which covers its drive and case handling.
+
+Script replay with the method of measurement 2 (one tree, each PR's changed files, Windows times from
 run 50551498458; dep-info from a local `cargo check --workspace --all-targets`):
 
 | | tests | test-seconds |
@@ -265,8 +288,20 @@ run 50551498458; dep-info from a local `cargo check --workspace --all-targets`):
 | (b) #916 before the fixes | 121,185 | 368,222 |
 | (b) #916 after the fixes | 94,709 | 302,582 (−18% vs before, −26% vs whole) |
 
-The docs-only PRs #913 and #908 and the desktop-UI PR #893 now select nothing (each was 5,959
-tests). The one-test-file PRs #902, #901, #900 and #891 select tamma-workflows and tamma-store
+These are script replays, not CI time saved: they ignore the `changes` job's path filters. In
+real CI, #913 and #908 changed no `code` or `rust` path, so both Rust jobs were skipped, and #893
+changed `code` but not `rust` paths, so Windows was skipped and Linux ran. With those filters
+applied to the Windows job (the 17 PRs it ran for):
+
+| Windows, path filters applied | tests | test-seconds |
+|---|---:|---:|
+| whole workspace | 143,939 | 348,398 |
+| #916 before the fixes | 103,308 | 312,460 (−10% vs whole) |
+| #916 after the fixes | 94,709 | 302,581 (−3% vs before, −13% vs whole) |
+
+The fixes make the docs-only PRs #913 and #908 and the desktop-UI PR #893 select nothing (each
+was 5,959 tests in the replay). In real CI that saves only #893's Linux test step; the path
+filters already skipped the rest. The one-test-file PRs #902, #901, #900 and #891 select tamma-workflows and tamma-store
 (3,112 tests, 14,925 s, down from 4,404 and 16,676 s). tamma-store's source scans read every
 crate. #897 (`docs/spec`) runs 6,075 tests instead of all 8,467. Every failing test in
 measurement 3 that failed on a PR run stays selected. Push runs test the whole workspace. The
