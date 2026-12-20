@@ -1547,15 +1547,18 @@ async fn codex_shell_allowlist_bounds_live_policy_read_under_one_deadline() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::sync::{mpsc, Barrier, Mutex};
     use std::time::Duration;
-    const HOLD: Duration = Duration::from_secs(60);
     use tamma_providers::driver::{
         ApprovalDecision, ApprovalHandler, ApprovalRequest, TurnExecutionContext,
     };
     use tamma_providers::tool_actions::ToolSet;
     use tamma_providers::tool_allowlist;
+    const HOLD: Duration = Duration::from_secs(60);
 
     // 1) Real `BrainStepApprovals` with an unrelated writer holding `workflows.sqlite` until
     //    `decide` has answered, and a 75 ms `approval_timeout`: must NOT wait behind the writer.
+    //    The live-policy read itself goes through the store's dedicated WAL `read_conn`, which
+    //    the writer never blocks: this hold guards `decide`'s writer paths only. Part 2 holds
+    //    the policy read.
     {
         let w = world().await;
         w.wf.governance_dial_set(json!({"value": 75}), "local:test")
@@ -1629,6 +1632,7 @@ async fn codex_shell_allowlist_bounds_live_policy_read_under_one_deadline() {
     //    by `approval_timeout` from gate entry, discarding the late result!
     {
         struct SlowPolicyHandler {
+            started: Mutex<mpsc::Sender<()>>,
             held: Mutex<mpsc::Receiver<()>>,
             finished: Arc<AtomicBool>,
         }
@@ -1641,6 +1645,11 @@ async fn codex_shell_allowlist_bounds_live_policy_read_under_one_deadline() {
                 _req: &ApprovalRequest,
             ) -> Option<(tamma_providers::approvals::ReadPolicy, Option<PathBuf>)> {
                 let _ = self
+                    .started
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .send(());
+                let _ = self
                     .held
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1650,10 +1659,12 @@ async fn codex_shell_allowlist_bounds_live_policy_read_under_one_deadline() {
             }
         }
         let (release, held) = mpsc::channel::<()>();
+        let (started, read_started) = mpsc::channel::<()>();
         let read_finished = Arc::new(AtomicBool::new(false));
         let exec = TurnExecutionContext::default()
             .with_approval_timeout(Duration::from_millis(75))
             .with_approvals(Arc::new(SlowPolicyHandler {
+                started: Mutex::new(started),
                 held: Mutex::new(held),
                 finished: Arc::clone(&read_finished),
             }));
@@ -1675,6 +1686,11 @@ async fn codex_shell_allowlist_bounds_live_policy_read_under_one_deadline() {
             !dec.is_allow(),
             "timed-out slow allowlist_read_policy must deny: {dec:?}"
         );
+        // The read did begin (on the timed worker): a `decide` that skipped it would also
+        // answer before it finished, and prove nothing.
+        read_started
+            .recv_timeout(HOLD)
+            .expect("decide never started the slow allowlist_read_policy");
         drop(release);
     }
 }
