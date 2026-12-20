@@ -288,6 +288,7 @@ describe("live projection", () => {
       gate(end, ["memory"]);
       expect(s.workflowRuns["wf-1"]!.waitingForMachine, end).toBeUndefined();
       expect(runChipText(s.workflowRuns["wf-1"]!, 0), end).not.toMatch(/busy/);
+      expect(s.projects.find((p) => p.id === "shop")?.currentTask, end).not.toMatch(/busy/);
     }
   });
 
@@ -296,11 +297,14 @@ describe("live projection", () => {
     const fx: Effect[] = [];
     applyStoredEvents(s, [ev("WORKFLOW.RUN.STARTED", { workflow_id: "wf-1", project_id: "shop", status: "running" })], false, fx);
     applyStoredEvents(s, [ev("MACHINE.LOAD.HELD", { workflowId: "wf-1", projectId: "shop", outcome: "held", over: ["disk", "cpu"] })], false, fx);
+    // Arabic is behind its experimental flag.
+    i18n.setExperimental(["arabic"]);
     i18n.setLocale("ar");
     try {
       expect(runChipText(s.workflowRuns["wf-1"]!, 0)).toBe("بانتظار: هذا الحاسوب مشغول (مساحة القرص، المعالج)");
     } finally {
       i18n.setLocale("en");
+      i18n.setExperimental([]);
     }
   });
 
