@@ -16,10 +16,24 @@ prints the engine version, the schema and the catalog, which is generated from c
 in. The loader now refuses a parameter above its floor; before, the primitive lowered it when it
 ran.
 
+The review found that the loader and the check disagreed: the loader took an empty title or a
+misspelled step key that the schema refuses, and the check took a start folder outside the project
+that every search refuses. Both now read a definition with one function, and the search and its
+inputs schema share one pattern.
+
 ## What we learned
 A JSON Schema validator's message quotes the value that failed, and its instance path holds the
 author's own keys. Both can carry a secret into a public CI log, so a finding is a code and a
 pointer that stops before any key the schema does not declare.
+
+A comparison that skips what it does not recognise passes when it is pointed at the wrong folder:
+`--against` one level too high read as nothing published and exited 0. Anything unexpected on the
+published side is now an error.
+
+A mutation run does not need a build per mutation. Every mutation went behind one environment
+variable, so one build and four parallel runs covered 78 of them in about a minute. Two survived
+and showed missing tests. A test that puts several faults in one definition stops at the first
+check, so each refusal needs its own definition.
 
 `apps/desktop/src-tauri` has its own `Cargo.lock`. Moving a test dependency of a workspace crate to
 a normal one changes that file too, and only a `--locked` command there shows it.
