@@ -10,6 +10,7 @@
 //! request types that the server marks `deny_unknown_fields` keep that attribute here too.
 
 use serde::{Deserialize, Serialize};
+pub use tamma_core::roles::CanonicalRole;
 
 /// Protocol version string echoed in every response.
 pub const PROTOCOL_VERSION: &str = "v1";
@@ -128,27 +129,114 @@ pub enum CellPool {
     Saas,
 }
 
-/// Agent role a step must be executed as.
+/// Agent role a step must be executed as (D15-1).
+///
+/// The 15 canonical roles ([`tamma_core::roles::CanonicalRole`]) plus the three v1/v2 names a
+/// run started before v3 still sends: `planner`, `implementer` and `repairer`. Those keep
+/// their own name on the wire and their step semantics here (a repairer's step reads the last
+/// check output, a planner's step saves the plan), and route as their canonical role
+/// ([`Role::canonical`]): `architect`, `developer`, `developer`. Any other name, `triager`
+/// included, fails to deserialize, so a directive carrying it is rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
-    Planner,
-    Implementer,
-    Tester,
-    Repairer,
-    Reviewer,
     Orchestrator,
+    ProductOwner,
+    Developer,
+    Devops,
+    Sre,
+    Tester,
+    Architect,
+    Reviewer,
+    Pentester,
+    TechWriter,
+    UxDesigner,
+    Researcher,
+    Dba,
+    ScrumMaster,
+    Support,
+    /// v1/v2: routes as [`Role::Architect`].
+    Planner,
+    /// v1/v2: routes as [`Role::Developer`].
+    Implementer,
+    /// v1/v2: routes as [`Role::Developer`].
+    Repairer,
 }
 
 impl Role {
+    /// The 15 canonical roles, in [`tamma_core::roles::CanonicalRole::ALL`]'s order.
+    pub const ALL_CANONICAL: [Role; 15] = [
+        Role::Orchestrator,
+        Role::ProductOwner,
+        Role::Developer,
+        Role::Devops,
+        Role::Sre,
+        Role::Tester,
+        Role::Architect,
+        Role::Reviewer,
+        Role::Pentester,
+        Role::TechWriter,
+        Role::UxDesigner,
+        Role::Researcher,
+        Role::Dba,
+        Role::ScrumMaster,
+        Role::Support,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Role::Planner => "planner",
             Role::Implementer => "implementer",
-            Role::Tester => "tester",
             Role::Repairer => "repairer",
-            Role::Reviewer => "reviewer",
-            Role::Orchestrator => "orchestrator",
+            other => other.canonical().as_str(),
+        }
+    }
+
+    /// The canonical role this step's turn routes and records as.
+    pub const fn canonical(self) -> CanonicalRole {
+        match self {
+            Role::Orchestrator => CanonicalRole::Orchestrator,
+            Role::ProductOwner => CanonicalRole::ProductOwner,
+            Role::Developer | Role::Implementer | Role::Repairer => CanonicalRole::Developer,
+            Role::Devops => CanonicalRole::Devops,
+            Role::Sre => CanonicalRole::Sre,
+            Role::Tester => CanonicalRole::Tester,
+            Role::Architect | Role::Planner => CanonicalRole::Architect,
+            Role::Reviewer => CanonicalRole::Reviewer,
+            Role::Pentester => CanonicalRole::Pentester,
+            Role::TechWriter => CanonicalRole::TechWriter,
+            Role::UxDesigner => CanonicalRole::UxDesigner,
+            Role::Researcher => CanonicalRole::Researcher,
+            Role::Dba => CanonicalRole::Dba,
+            Role::ScrumMaster => CanonicalRole::ScrumMaster,
+            Role::Support => CanonicalRole::Support,
+        }
+    }
+
+    /// A v1/v2 name (`planner`, `implementer`, `repairer`).
+    pub const fn is_legacy(self) -> bool {
+        matches!(self, Role::Planner | Role::Implementer | Role::Repairer)
+    }
+}
+
+impl From<CanonicalRole> for Role {
+    fn from(role: CanonicalRole) -> Self {
+        match role {
+            CanonicalRole::Orchestrator => Role::Orchestrator,
+            CanonicalRole::ProductOwner => Role::ProductOwner,
+            CanonicalRole::Developer => Role::Developer,
+            CanonicalRole::Devops => Role::Devops,
+            CanonicalRole::Sre => Role::Sre,
+            CanonicalRole::Tester => Role::Tester,
+            CanonicalRole::Architect => Role::Architect,
+            CanonicalRole::Reviewer => Role::Reviewer,
+            CanonicalRole::Pentester => Role::Pentester,
+            CanonicalRole::TechWriter => Role::TechWriter,
+            CanonicalRole::UxDesigner => Role::UxDesigner,
+            CanonicalRole::Researcher => Role::Researcher,
+            CanonicalRole::Dba => Role::Dba,
+            CanonicalRole::ScrumMaster => Role::ScrumMaster,
+            CanonicalRole::Support => Role::Support,
         }
     }
 }
@@ -251,6 +339,31 @@ pub struct StartRunRequest {
     /// Where the run comes from on this computer: opaque ids only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_context: Option<RunContext>,
+    /// What this client can do beyond its protocol version (Tamma #732, #745). A v2 start
+    /// declares [`CAPABILITY_FILE_ISSUE`]; the cell ignores values it does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+    /// This run fixes an issue another run filed with `when: fix_next` (Tamma #745). Sent with
+    /// that run's `follow_up.run_id` as `client_request_id`, so a second start replays the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up_of: Option<FollowUpOf>,
+}
+
+/// The client runs the `file_issue` step: it files (or reuses, by exact title) a tracker issue
+/// for review findings deferred as a known issue or tech debt (Tamma #745).
+pub const CAPABILITY_FILE_ISSUE: &str = "file_issue";
+
+/// The capabilities a start declares: `file_issue` on v2 runs only (a v1 run never gets it).
+pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
+    (protocol_version == Some(PROTOCOL_VERSION_V2)).then(|| vec![CAPABILITY_FILE_ISSUE.to_owned()])
+}
+
+/// A start's link to the run whose deferred issue it fixes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FollowUpOf {
+    pub run_id: String,
+    pub issue_number: u64,
 }
 
 /// What started a run on this computer.
@@ -359,6 +472,160 @@ pub enum ExactCall {
         tool: String,
         args_schema_ref: String,
     },
+    /// File (or reuse, by exact title) a tracker issue for deferred review findings (#745).
+    FileIssue(FileIssueCall),
+}
+
+/// The `file_issue` exact call. Every text in it is untrusted: the body is posted as given,
+/// with nothing added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileIssueCall {
+    /// `known-issue` | `tech-debt`.
+    pub kind: String,
+    /// One line. With the project it names the hidden marker a filing is reused by.
+    pub title: String,
+    pub body: String,
+    /// The kind label and `tamma:p0`..`tamma:p3`.
+    pub labels: Vec<String>,
+    pub doc_location_hint: String,
+    pub code_comment: FileIssueCodeComment,
+    /// `backlog` | `fix_next`.
+    pub when: String,
+    pub finding_ids: Vec<String>,
+}
+
+/// Where a code comment `<PREFIX> #<number>: …` goes, when the project documents issues so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileIssueCodeComment {
+    /// `KNOWN ISSUE` | `TECH-DEBT`.
+    pub prefix: String,
+    /// `file:line` sites, when known.
+    pub sites: Vec<String>,
+}
+
+/// The kinds, labels, whens, prefixes and doc locations the `file_issue` call and receipt use.
+pub mod file_issue {
+    pub const STAGE: &str = "file_issue";
+    /// The approval key the client's own action matrix and dial decide.
+    pub const ACTION_KEY: &str = "file_issue";
+    pub const KNOWN_ISSUE: &str = "known-issue";
+    pub const TECH_DEBT: &str = "tech-debt";
+    pub const BACKLOG: &str = "backlog";
+    pub const FIX_NEXT: &str = "fix_next";
+    pub const KNOWN_ISSUE_PREFIX: &str = "KNOWN ISSUE";
+    pub const TECH_DEBT_PREFIX: &str = "TECH-DEBT";
+    pub const DOC_LOCATIONS: [&str; 6] = [
+        "dev_bugs",
+        "wiki",
+        "code_comment",
+        "changelog",
+        "pr_body",
+        "none",
+    ];
+    pub const UNSUPPORTED: &str = "unsupported";
+    pub const MAX_TITLE_CHARS: usize = 200;
+    pub const MAX_BODY_CHARS: usize = 8_000;
+    pub const MAX_URL_CHARS: usize = 2_048;
+}
+
+impl FileIssueCall {
+    /// The call holds only values the cell can send: a known kind with its label and prefix, a
+    /// `tamma:pN` label, a known `when`, and a title and body within the cell's limits. A call
+    /// outside them is never filed.
+    pub fn is_valid(&self) -> bool {
+        use file_issue::*;
+        let (label, prefix) = match self.kind.as_str() {
+            KNOWN_ISSUE => (KNOWN_ISSUE, KNOWN_ISSUE_PREFIX),
+            TECH_DEBT => (TECH_DEBT, TECH_DEBT_PREFIX),
+            _ => return false,
+        };
+        let title = self.title.trim();
+        !title.is_empty()
+            && title.chars().count() <= MAX_TITLE_CHARS
+            && !title.chars().any(char::is_control)
+            && self.body.chars().count() <= MAX_BODY_CHARS
+            && matches!(self.when.as_str(), BACKLOG | FIX_NEXT)
+            && self.code_comment.prefix == prefix
+            && self.labels.iter().any(|l| l == label)
+            && self.labels.iter().all(|l| {
+                l == label
+                    || matches!(
+                        l.as_str(),
+                        "tamma:p0" | "tamma:p1" | "tamma:p2" | "tamma:p3"
+                    )
+            })
+            && self.labels.len() == 2
+    }
+}
+
+/// The issue a `file_issue` step filed or reused (required with `action_outcome: done`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FiledIssue {
+    pub number: u64,
+    /// The issue's web page; none for an issue kept in the repository's own file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub reused: bool,
+    /// `dev_bugs` | `wiki` | `code_comment` | `changelog` | `pr_body` | `none`.
+    pub doc_location: String,
+}
+
+impl FiledIssue {
+    /// What the cell accepts: a positive number, a known doc location, an http(s) url if any.
+    pub fn is_valid(&self) -> bool {
+        self.number > 0
+            && self.number <= i32::MAX as u64
+            && file_issue::DOC_LOCATIONS.contains(&self.doc_location.as_str())
+            && self.url.as_deref().is_none_or(|u| {
+                u.len() <= file_issue::MAX_URL_CHARS
+                    && (u.starts_with("https://") || u.starts_with("http://"))
+                    && !u.chars().any(|c| c.is_control() || c.is_whitespace())
+            })
+    }
+}
+
+/// The run to start after delivery for a deferral filed with `when: fix_next`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowUp {
+    pub issue_number: u64,
+    #[serde(default)]
+    pub when: String,
+    /// `<run_id>.follow-up.<issue_number>`.
+    pub run_id: String,
+}
+
+/// Review findings a run deferred, as its `complete` body reports them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deferral {
+    /// `known_issue` | `tech_debt`.
+    pub kind: String,
+    /// `backlog` | `fix_next`.
+    pub when: String,
+    /// `orchestrator` | `person`.
+    pub by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub finding_ids: Vec<String>,
+    #[serde(default)]
+    pub filed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_filed_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_url: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_location: Option<String>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<FollowUp>,
 }
 
 impl ExactCall {
@@ -369,6 +636,7 @@ impl ExactCall {
             ExactCall::VerifyGate { .. } => "verify_gate",
             ExactCall::GitAction { .. } => "git_action",
             ExactCall::McpTool { .. } => "mcp_tool",
+            ExactCall::FileIssue(_) => "file_issue",
         }
     }
 }
@@ -437,12 +705,20 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         | "git_action.no_workspace"
         | "git_action.failed"
         | "git_action.sync_conflict"
+        | "git_action.no_remote"
+        | "git_action.premerge_failed"
         | "mcp_tool.not_approved"
         | "git_action.no_executor"
         | "verify_gate.no_executor"
         | "provider_turn.no_executor"
         | "mcp_tool.no_executor"
-        | "step.failed" => Some(value),
+        | "step.failed"
+        // `file_issue`: a client that cannot file issues says `unsupported` (Tamma #745).
+        | "unsupported"
+        | "file_issue.failed"
+        | "file_issue.no_permission"
+        | "file_issue.no_token"
+        | "file_issue.invalid_call" => Some(value),
         // The `git-commit-push` / `repo-hygiene` step and run outcomes (REPO-HYGIENE-CONTRACT).
         v if is_hygiene_outcome(v) => Some(value),
         _ => None,
@@ -665,6 +941,36 @@ pub struct StepReceipt {
     /// `desktop-coding` stages: Desktop's own test counts, the red tests' hash, the checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding: Option<crate::devruns::CodingReceipt>,
+    /// Review stages (self-review): every finding as an id and two closed values. The id is
+    /// model-written but cleaned to at most 32 characters of `[A-Za-z0-9_-]`; no other text is
+    /// sent. The cell blocks only on a security finding or a major one tied to an acceptance
+    /// criterion, the plan or a regression, and keeps the rest as notes (Tamma PR #739). The
+    /// list is built by `tamma_workflows::devruns::receipt::read_review_issues`, which keeps it
+    /// within the cell's limits (32 entries, 32 characters a field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_issues: Option<Vec<ReviewIssueRef>>,
+    /// `file_issue` stage: the issue filed or reused (with `action_outcome: done`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filed_issue: Option<FiledIssue>,
+    /// The role the hub admitted this step's AI turn as (D15-1): read from the dispatch that
+    /// ran it (`ProviderHub::run_turn_streaming` → `run_turn_inner` admission, the last
+    /// attempt after any failover), never copied from the directive. `None` for a
+    /// deterministic or bookkeeping step, which runs no provider turn; that step's logical
+    /// owner is catalog metadata, not a receipt field.
+    ///
+    /// Kept on this computer for now: D15-2 sends it to the Brain once every hop
+    /// (`ALLOWED_RECEIPT_FIELDS`, the gateway, `BrainCellDtos.StepReceipt`,
+    /// `DesktopTriagePolicy.ReceiptJsonFor`) keeps it.
+    #[serde(default, skip_serializing)]
+    pub executed_role: Option<CanonicalRole>,
+}
+
+/// One review finding on the wire: the cell's `ReviewIssueRef` (`id`, `severity`, `category`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewIssueRef {
+    pub id: String,
+    pub severity: String,
+    pub category: String,
 }
 
 /// `desktop-requirements` step results: `assess` reports `verdict`, `ask` reports
@@ -789,6 +1095,10 @@ pub struct AwaitHumanDirective {
     pub options: Vec<WaitOption>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumption_reason: Option<String>,
     pub expires_at_ms: u64,
     /// Questions to answer in one go (`desktop-requirements`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -961,6 +1271,34 @@ pub struct RunSummary {
     /// `desktop-coding`: the run's result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding: Option<crate::devruns::CodingSummary>,
+    /// Review findings this run deferred (a known issue or tech debt), filed or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Boxed: it would make every `Decision` as large as it is.
+    pub deferral: Option<Box<Deferral>>,
+    /// Review findings its child runs deferred, carried up at fan-in (follow-ups on the root).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_deferrals: Vec<Deferral>,
+}
+
+impl RunSummary {
+    /// The follow-up runs this (root) run handed out, one per issue.
+    pub fn follow_ups(&self) -> Vec<FollowUp> {
+        let mut out: Vec<FollowUp> = Vec::new();
+        for f in self
+            .deferral
+            .as_deref()
+            .into_iter()
+            .chain(self.child_deferrals.iter())
+            .filter(|d| d.filed)
+            .filter_map(|d| d.follow_up.clone())
+        {
+            let expected = format!("{}.follow-up.{}", self.run_id, f.issue_number);
+            if f.run_id == expected && !out.iter().any(|o| o.issue_number == f.issue_number) {
+                out.push(f);
+            }
+        }
+        out
+    }
 }
 
 /// Explicit terminal outcome of a completed run.
@@ -1046,6 +1384,12 @@ pub struct ActiveWait {
     pub options: Vec<WaitOption>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<WaitQuestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumption_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
 }
@@ -1295,6 +1639,32 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A Lite push in a project with no git remote reports `git_action.no_remote`: the code is
+    /// on the allowlist, so the Brain receives it (an unknown code drops every note).
+    #[test]
+    fn the_no_remote_code_is_a_receipt_reason_and_reaches_the_brain() {
+        assert_eq!(
+            receipt_reason("git_action.no_remote"),
+            Some("git_action.no_remote")
+        );
+        assert_eq!(receipt_reason("git_action.no_remote_x"), None);
+        let receipt = crate::driver::build_receipt(vec![crate::driver::CallOutcome::blocked(
+            "git_action.no_remote",
+        )]);
+        let v = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(v["notes"], "git_action.no_remote", "{v}");
+    }
+
+    /// A delivery whose done checks fail on the commit reports `git_action.premerge_failed`.
+    #[test]
+    fn the_premerge_failed_code_is_a_receipt_reason_and_reaches_the_brain() {
+        let receipt = crate::driver::build_receipt(vec![crate::driver::CallOutcome::failed(
+            "git_action.premerge_failed",
+        )]);
+        let v = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(v["notes"], "git_action.premerge_failed", "{v}");
+    }
+
     #[test]
     fn evaluation_omits_free_text_from_receipt_metadata() {
         let marker = "synthetic-provider-output";
@@ -1482,5 +1852,206 @@ mod tests {
         };
         assert!(err.is_run_missing());
         assert_eq!(err.code(), Some(ErrorCode::UnknownInstance));
+    }
+
+    #[test]
+    fn review_issues_round_trip_and_are_left_out_when_absent() {
+        let raw = serde_json::json!({
+            "status": "succeeded",
+            "review_approved": false,
+            "tests_passed": true,
+            "review_issues": [
+                {"id": "nan-sort", "severity": "major", "category": "edge_case"},
+                {"id": "ac2", "severity": "blocking", "category": "acceptance"},
+            ],
+        });
+        let r: StepReceipt = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(r.review_issues.as_ref().map(Vec::len), Some(2));
+        assert_eq!(serde_json::to_value(&r).unwrap(), raw);
+
+        // Without findings the field is left out, as older cells expect.
+        let none = StepReceipt {
+            review_issues: None,
+            ..r
+        };
+        assert!(serde_json::to_value(&none)
+            .unwrap()
+            .get("review_issues")
+            .is_none());
+    }
+
+    /// The call exactly as the cell sends it (wiki/desktop/File-Issue-Directive.md).
+    fn spec_call() -> serde_json::Value {
+        json!({
+            "type": "file_issue",
+            "kind": "tech-debt",
+            "title": "Tech debt: self-review findings sum_order in \"Add CSV export\"",
+            "body": "## Findings\n- `sum_order` (minor, plan)\n",
+            "labels": ["tech-debt", "tamma:p2"],
+            "doc_location_hint": "project_conventions",
+            "code_comment": { "prefix": "TECH-DEBT", "sites": [] },
+            "when": "fix_next",
+            "finding_ids": ["sum_order"]
+        })
+    }
+
+    #[test]
+    fn the_file_issue_call_reads_exactly_and_refuses_unknown_fields() {
+        let call: ExactCall = serde_json::from_value(spec_call()).unwrap();
+        let ExactCall::FileIssue(f) = &call else {
+            panic!("{call:?}")
+        };
+        assert!(f.is_valid());
+        assert_eq!(call.kind(), "file_issue");
+        assert_eq!(serde_json::to_value(&call).unwrap(), spec_call());
+        let mut extra = spec_call();
+        extra["assignee"] = json!("someone");
+        assert!(serde_json::from_value::<ExactCall>(extra).is_err());
+        let mut extra = spec_call();
+        extra["code_comment"]["template"] = json!("x");
+        assert!(serde_json::from_value::<ExactCall>(extra).is_err());
+        // Values outside the closed sets are never filed.
+        for (field, bad) in [
+            ("kind", json!("bug")),
+            ("when", json!("someday")),
+            ("labels", json!(["tech-debt", "urgent"])),
+            ("labels", json!(["known-issue", "tamma:p2"])),
+            ("title", json!("")),
+            ("title", json!("a\nb")),
+        ] {
+            let mut v = spec_call();
+            v[field] = bad;
+            let ExactCall::FileIssue(f) = serde_json::from_value::<ExactCall>(v).unwrap() else {
+                unreachable!()
+            };
+            assert!(!f.is_valid(), "{field}");
+        }
+        let mut v = spec_call();
+        v["code_comment"]["prefix"] = json!("KNOWN ISSUE");
+        let ExactCall::FileIssue(f) = serde_json::from_value::<ExactCall>(v).unwrap() else {
+            unreachable!()
+        };
+        assert!(!f.is_valid());
+    }
+
+    #[test]
+    fn a_v2_start_declares_file_issue_and_a_v1_start_does_not() {
+        assert_eq!(
+            capabilities_for(Some(PROTOCOL_VERSION_V2)),
+            Some(vec!["file_issue".to_owned()])
+        );
+        assert_eq!(capabilities_for(Some("v1")), None);
+        assert_eq!(capabilities_for(None), None);
+        let req = crate::devruns::start_request(
+            crate::devruns::DESKTOP_CODING_WORKFLOW_ID,
+            RunContext {
+                device_id: "d".into(),
+                thread_id: "t".into(),
+                project_id: None,
+                request_id: None,
+                origin: RunOrigin::Chat,
+            },
+            &[],
+            "r1",
+        );
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["capabilities"], json!(["file_issue"]));
+        assert!(v.get("follow_up_of").is_none());
+    }
+
+    #[test]
+    fn a_filed_issue_must_have_a_number_a_known_place_and_a_web_url() {
+        let ok = FiledIssue {
+            number: 812,
+            url: Some("https://github.com/acme/app/issues/812".into()),
+            reused: false,
+            doc_location: "dev_bugs".into(),
+        };
+        assert!(ok.is_valid());
+        assert!(FiledIssue {
+            url: None,
+            ..ok.clone()
+        }
+        .is_valid());
+        assert!(!FiledIssue {
+            number: 0,
+            ..ok.clone()
+        }
+        .is_valid());
+        assert!(!FiledIssue {
+            doc_location: "elsewhere".into(),
+            ..ok.clone()
+        }
+        .is_valid());
+        assert!(!FiledIssue {
+            url: Some("javascript:alert(1)".into()),
+            ..ok.clone()
+        }
+        .is_valid());
+        let receipt = StepReceipt {
+            action_outcome: Some(ActionOutcome::Done),
+            filed_issue: Some(ok),
+            ..crate::driver::build_receipt(vec![])
+        };
+        let v = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(v["action_outcome"], "done");
+        assert_eq!(
+            v["filed_issue"],
+            json!({"number": 812, "url": "https://github.com/acme/app/issues/812", "reused": false, "doc_location": "dev_bugs"})
+        );
+        assert_eq!(receipt_reason("unsupported"), Some("unsupported"));
+    }
+
+    #[test]
+    fn a_root_hands_out_one_follow_up_per_issue_with_its_own_run_id() {
+        let summary: RunSummary = serde_json::from_value(json!({
+            "run_id": "run-123", "steps_executed": 9, "receipt_chain_hash": "c",
+            "deferral": {"kind": "tech_debt", "when": "fix_next", "by": "orchestrator",
+                "priority": "p2", "finding_ids": ["sum_order"], "filed": true, "issue_number": 812,
+                "issue_url": "https://github.com/acme/app/issues/812", "doc_location": "dev_bugs",
+                "summary": "Deferred as tech debt #812 (fix queued next).",
+                "follow_up": {"issue_number": 812, "when": "after_delivery", "run_id": "run-123.follow-up.812"}},
+            "child_deferrals": [
+                {"kind": "known_issue", "when": "fix_next", "by": "person", "finding_ids": ["a"],
+                 "filed": true, "issue_number": 812, "doc_location": "none", "summary": "s",
+                 "follow_up": {"issue_number": 812, "when": "after_delivery", "run_id": "run-123.follow-up.812"}},
+                {"kind": "known_issue", "when": "fix_next", "by": "person", "finding_ids": ["b"],
+                 "filed": true, "issue_number": 9, "doc_location": "none", "summary": "s",
+                 "follow_up": {"issue_number": 9, "when": "after_delivery", "run_id": "other.follow-up.9"}},
+                {"kind": "tech_debt", "when": "backlog", "by": "person", "finding_ids": ["c"],
+                 "filed": false, "not_filed_reason": "skipped", "summary": "Deferred as tech debt, not filed (skipped)."}
+            ]
+        }))
+        .unwrap();
+        let f = summary.follow_ups();
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].run_id, "run-123.follow-up.812");
+        assert_eq!(
+            summary.child_deferrals[2].not_filed_reason.as_deref(),
+            Some("skipped")
+        );
+    }
+
+    #[test]
+    fn a_follow_up_starts_only_with_the_run_id_its_parent_handed_out() {
+        let mut req = crate::devruns::start_request(
+            crate::devruns::DESKTOP_CODING_WORKFLOW_ID,
+            RunContext {
+                device_id: "d".into(),
+                thread_id: "t".into(),
+                project_id: None,
+                request_id: None,
+                origin: RunOrigin::Issue,
+            },
+            &[],
+            "run-123.follow-up.812",
+        );
+        req.follow_up_of = Some(FollowUpOf {
+            run_id: "run-123".into(),
+            issue_number: 812,
+        });
+        crate::client::validate_start(&req).unwrap();
+        req.client_request_id = Some("run-123.follow-up.9".into());
+        assert!(crate::client::validate_start(&req).is_err());
     }
 }

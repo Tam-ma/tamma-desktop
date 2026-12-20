@@ -227,6 +227,19 @@ pub fn is_agent_principal(principal: &str) -> bool {
             .any(|p| principal.starts_with(p))
 }
 
+fn req_stepped_recorded(tx: &Connection, run_id: &str, step_seq: u32) -> Result<bool> {
+    let found: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM outbox WHERE event_type = 'REQUIREMENTS.RUN.STEPPED' \
+             AND json_extract(payload, '$.runId') = ?1 \
+             AND json_extract(payload, '$.stepSeq') = ?2 LIMIT 1",
+            rusqlite::params![run_id, step_seq],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
 fn event(
     tx: &Connection,
     event_type: &'static str,
@@ -259,6 +272,17 @@ fn event(
         )
         .emit(tx)
 }
+
+/// Failed stages in a streak of replies that did not succeed before the work run pauses
+/// ([`STAGE_RETRY_MS`]) and says so.
+const MAX_STAGE_FAILURES: u32 = 3;
+/// Replies in a row that did not succeed (failed, sent back for revision, blocked) before the
+/// same pause: a model that never gives a usable reply must not loop without end.
+const MAX_STAGE_TROUBLE: u32 = 8;
+/// Pauses in a row before a step that keeps failing stops the run instead.
+const MAX_STAGE_PAUSES: u32 = 3;
+/// How long a paused requirements step waits before it is tried again by itself.
+pub(crate) const STAGE_RETRY_MS: i64 = 5 * 60 * 1000;
 
 /// A fixed-text Tamma message in the project's thread (never request text or answers).
 fn thread_note(tx: &Connection, row: &RequirementsRunRow, text: &str, now: &str) -> Result<()> {
@@ -390,6 +414,12 @@ pub(crate) fn release_held(
                "automated": false, "askedBy": crate::orc::asks::BY}),
     )?;
     thread_note(tx, &row, note, now)?;
+    crate::engine::set_stage_waiting_on_person(
+        tx,
+        row.work_workflow_id.as_deref(),
+        true,
+        "requirements",
+    )?;
     Ok(true)
 }
 
@@ -442,6 +472,153 @@ fn view(conn: &Connection, row: &RequirementsRunRow) -> Result<Value> {
     Ok(v)
 }
 
+/// Why an approval wait must stay with the person rather than being approved automatically
+/// or by the orchestrator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovalBlock {
+    /// A message routed as an answer while writing may be missing from the document.
+    Unwritten,
+    /// The document states assumptions or leaves points open (unless the person chose to
+    /// skip questions or settled them in chat).
+    AssumptionsOrOpenPoints,
+    /// The wait names no action key, so only the person can approve it.
+    NoActionKey,
+}
+
+/// Whether the document rests on assumptions (from local state, Brain's wait flag, or the
+/// document text) or leaves points open that only the person can settle.
+fn approval_on_assumptions(
+    row: &RequirementsRunRow,
+    data: &store::LocalData,
+    wait: &super::ReqWait,
+) -> bool {
+    let assumed = row.assumed || wait.assumed;
+    let reason = data
+        .assumption_reason
+        .as_deref()
+        .or(wait.assumption_reason.as_deref());
+    let assumes = assumed
+        || data
+            .document
+            .as_deref()
+            .is_some_and(stages::states_assumptions);
+    (assumes && !stages::decides_open_points(reason))
+        || data
+            .document
+            .as_deref()
+            .is_some_and(|d| !stages::open_points(d).is_empty())
+}
+
+/// Shared safety check used by both automated approval and orchestrator approval
+/// (`workflow.answer` with `choice == "approve"`): unwritten late messages, assumptions or
+/// open points, and the wait's action key. Returns `Ok(action_key)` when safe to check the
+/// automation level against `action_key`, or `Err(ApprovalBlock)` when only the person may
+/// approve.
+fn approval_safety_check<'a>(
+    row: &RequirementsRunRow,
+    data: &store::LocalData,
+    wait: &'a super::ReqWait,
+) -> std::result::Result<&'a str, ApprovalBlock> {
+    if data.answers.iter().any(|r| r.unwritten) {
+        return Err(ApprovalBlock::Unwritten);
+    }
+    if approval_on_assumptions(row, data, wait) {
+        return Err(ApprovalBlock::AssumptionsOrOpenPoints);
+    }
+    wait.action_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .ok_or(ApprovalBlock::NoActionKey)
+}
+
+/// Ordering key for comparing which of two resolved action thresholds is stricter:
+/// disabled/unknown beats enabled, `always_escalate` beats non-escalating, and a higher
+/// `min_autonomy` beats a lower one.
+fn threshold_strictness(t: &crate::governance::ResolvedThreshold) -> (bool, bool, u8) {
+    (!t.enabled, t.always_escalate, t.min_autonomy)
+}
+
+fn same_action_key(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let matrix = tamma_decide::matrix::shipped_matrix();
+    matrix.canonical_action_id(a).is_some()
+        && matrix.canonical_action_id(a) == matrix.canonical_action_id(b)
+}
+
+fn is_automated_threshold(t: &crate::governance::ResolvedThreshold) -> bool {
+    !t.always_escalate && t.decision == crate::governance::Decision::Automated && t.automated
+}
+
+/// Evaluates whether a requirements approval wait may be approved automatically or by the
+/// orchestrator. Applies [`approval_safety_check`] and enforces `doc.accept.acceptance_criteria`
+/// as the minimum level: if Brain names a different action key, the stricter of the two levels
+/// applies and a warning event (`REQUIREMENTS.APPROVE.ACTION_KEY_MISMATCH`) is recorded.
+fn evaluate_approval_policy(
+    tx: &Connection,
+    row: &RequirementsRunRow,
+    data: &store::LocalData,
+    wait: &super::ReqWait,
+) -> Result<std::result::Result<crate::governance::ResolvedThreshold, ApprovalBlock>> {
+    evaluate_approval_policy_with_warn(tx, row, data, wait, true)
+}
+
+fn evaluate_approval_policy_with_warn(
+    tx: &Connection,
+    row: &RequirementsRunRow,
+    data: &store::LocalData,
+    wait: &super::ReqWait,
+    emit_mismatch: bool,
+) -> Result<std::result::Result<crate::governance::ResolvedThreshold, ApprovalBlock>> {
+    let key = match approval_safety_check(row, data, wait) {
+        Ok(k) => k,
+        Err(block) => return Ok(Err(block)),
+    };
+    let base = crate::policy::decide(tx, policy::APPROVE_ACTION_KEY)?;
+    let canonical = tamma_decide::matrix::shipped_matrix().canonical_action_id(key);
+    if canonical == Some(policy::APPROVE_ACTION_KEY) {
+        return Ok(Ok(base));
+    }
+    let other = crate::policy::decide(tx, key)?;
+    if emit_mismatch {
+        tracing::warn!(
+            run_id = %row.run_id,
+            wait_id = %wait.wait_id,
+            action_key = key,
+            expected = policy::APPROVE_ACTION_KEY,
+            action_min_autonomy = other.min_autonomy,
+            expected_min_autonomy = base.min_autonomy,
+            "requirements approval wait named an unexpected action key; applying the stricter level"
+        );
+        event(
+            tx,
+            "REQUIREMENTS.APPROVE.ACTION_KEY_MISMATCH",
+            row,
+            json!({
+                "waitId": wait.wait_id,
+                "actionKey": key,
+                "expectedActionKey": policy::APPROVE_ACTION_KEY,
+                "actionMinAutonomy": other.min_autonomy,
+                "expectedMinAutonomy": base.min_autonomy,
+            }),
+        )?;
+    }
+    let base_ok = is_automated_threshold(&base);
+    let other_ok = is_automated_threshold(&other);
+    let stricter = if !other_ok && base_ok {
+        other
+    } else if !base_ok && other_ok {
+        base
+    } else if threshold_strictness(&other) > threshold_strictness(&base) {
+        other
+    } else {
+        base
+    };
+    Ok(Ok(stricter))
+}
+
 /// Where why a requirements write was sent back is kept for its next attempt.
 const RETRY_SCOPE: &str = "requirements.retry";
 /// Where every change the person asked for at approval is kept, in order (keyed by the
@@ -473,7 +650,8 @@ pub(crate) struct ApprovedRequirements {
     /// The document: what is built, the acceptance criteria, what is out of scope and the
     /// assumptions.
     pub document: String,
-    /// `automation` when the automation level approved it; the person otherwise.
+    /// `orchestrator` (or legacy `automation`) when approved on the person's behalf; the person
+    /// otherwise.
     pub approved_by: Option<String>,
     /// The questions asked while the requirements were gathered and the person's answers
     /// (empty when none were asked).
@@ -502,13 +680,21 @@ impl ApprovedRequirements {
         })
     }
 
+    fn approval_line(&self) -> &'static str {
+        match self.approved_by.as_deref() {
+            Some(crate::orc::asks::BY) => {
+                "Approved by the orchestrator (automation level, not read by the person)."
+            }
+            Some("automation") => {
+                "Approved by the person's automation level, not read by the person."
+            }
+            _ => "Approved by the person.",
+        }
+    }
+
     /// The document as text, headed by who approved it (the body of [`Self::agent_input`]).
     pub(crate) fn text(&self) -> String {
-        let by = if self.approved_by.as_deref() == Some("automation") {
-            "Approved by the person's automation level, not read by the person."
-        } else {
-            "Approved by the person."
-        };
+        let by = self.approval_line();
         format!(
             "Approved requirements and acceptance criteria. {by} Plan and build to them; the reviews check the work against them. Name each acceptance criterion's id (AC-n) in the test that covers it.{}\n\n{}",
             self.open_points_rule(),
@@ -536,11 +722,7 @@ impl ApprovedRequirements {
 
     /// The document as a stage input (`acceptance-criteria`), headed by who approved it.
     pub(crate) fn agent_input(&self) -> crate::ports::AgentInput {
-        let by = if self.approved_by.as_deref() == Some("automation") {
-            "Approved by the person's automation level, not read by the person."
-        } else {
-            "Approved by the person."
-        };
+        let by = self.approval_line();
         crate::ports::AgentInput {
             document_id: self.input_id(),
             document_type: DocumentTypeKey::AcceptanceCriteria,
@@ -913,17 +1095,27 @@ impl Workflows {
                 continue;
             }
             driving.remove(run_id);
+            if !matches!(result.as_deref(), Ok(status::ACTIVE)) {
+                lock(&self.req_brain_roles).remove(run_id);
+            }
             self.drive_done.notify_all();
             return result;
         }
     }
 
     fn requirements_pass(&self, run_id: &str) -> Result<String> {
-        let mut consecutive_stage_failures = 0u32;
         let mut write_reruns = 0u32;
         loop {
             let row = self.read(|c| store::load(c, run_id))?;
             if row.status != status::ACTIVE {
+                return Ok(row.status);
+            }
+            // A paused step waits out its delay (or the person's Continue): a recovery, a
+            // re-drive or the Orchestrator's resume never runs it early.
+            if self
+                .read(|c| store::trouble(c, run_id))?
+                .paused_at(self.now_ms())
+            {
                 return Ok(row.status);
             }
             let backend = match self.requirements_backend(&row.engine) {
@@ -935,7 +1127,7 @@ impl Workflows {
             };
             let now_ms = self.now_ms();
             let token = row.bookmark_token.clone().unwrap_or_default();
-            let mut stage_failed = false;
+            let mut receipt_status = None;
             let call = match row.phase.as_str() {
                 phase::START => {
                     let ctx = self.read(|c| wire_context(c, &row))?;
@@ -965,13 +1157,17 @@ impl Workflows {
                                 }
                                 return Ok(row.status);
                             }
+                            // No account left and none waits on a reset: the work run stops at
+                            // once and the chat lists every account and why.
+                            Err(e) if e.stable_code() == Some(crate::ports::NO_ACCOUNT) => {
+                                self.requirements_error(&row, &e)?;
+                                self.stop_work_run(&row, &e)?;
+                                return Ok(row.status);
+                            }
                             Err(e) => return Err(e),
                         },
                     };
-                    stage_failed = matches!(
-                        receipt.status,
-                        super::ReceiptStatus::Failed | super::ReceiptStatus::NeedsRevision
-                    );
+                    receipt_status = Some(receipt.status);
                     backend.next_step(&token, row.step_seq, &row.stage, &receipt, now_ms)
                 }
                 phase::RESPOND => {
@@ -979,7 +1175,15 @@ impl Workflows {
                     let choice = row.pending_choice.as_deref().unwrap_or_default();
                     // A replay after a restart answers as of when the person answered.
                     let at = row.choice_at_ms.unwrap_or(now_ms);
-                    backend.respond(&token, wait_id.unwrap_or_default(), choice, at)
+                    let respond_run_id = row.remote_run_id.as_deref().unwrap_or(&row.run_id);
+                    backend.respond(
+                        respond_run_id,
+                        &token,
+                        wait_id.unwrap_or_default(),
+                        choice,
+                        row.answered_by.as_deref(),
+                        at,
+                    )
                 }
                 phase::HUMAN => {
                     return Ok(row.status);
@@ -989,24 +1193,10 @@ impl Workflows {
             match call {
                 Ok(advance) => {
                     self.requirements_apply(run_id, advance)?;
-                    if stage_failed {
-                        consecutive_stage_failures = consecutive_stage_failures.saturating_add(1);
-                        if consecutive_stage_failures >= 3 {
-                            self.requirements_error(
-                                &row,
-                                &WorkflowError::internal(
-                                    "Requirements stage failed repeatedly; pausing before retrying.",
-                                ),
-                            )?;
+                    if let Some(st) = receipt_status {
+                        if self.count_stage_outcome(&row, st)? {
                             return Ok(status::ACTIVE.into());
                         }
-                        if consecutive_stage_failures >= 2 {
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                100 * u64::from(consecutive_stage_failures),
-                            ));
-                        }
-                    } else {
-                        consecutive_stage_failures = 0;
                     }
                 }
                 Err(e) => {
@@ -1017,8 +1207,161 @@ impl Workflows {
         }
     }
 
+    /// Counts a step's outcome in the run's trouble with it ([`store::StageTrouble`], kept
+    /// across restarts and resumes). Every reply that did not succeed (failed, sent back for
+    /// revision, blocked) is one streak; three failed ones in it, or eight of any kind, pause
+    /// the step for [`STAGE_RETRY_MS`] with a chat note. After [`MAX_STAGE_PAUSES`] pauses in a
+    /// row it stops the run instead, and says why. A step that succeeds clears it all. `true`
+    /// when the step was paused or stopped (the pass ends).
+    fn count_stage_outcome(
+        &self,
+        row: &RequirementsRunRow,
+        outcome: super::ReceiptStatus,
+    ) -> Result<bool> {
+        use super::ReceiptStatus;
+        let now_ms = self.now_ms();
+        // Read, counted and written in one transaction: a Continue that releases the step
+        // meanwhile ([`store::release_trouble`]) is never overwritten by a stale count.
+        let (t, why) = self.tx(|tx| {
+            let mut t = store::trouble(tx, &row.run_id)?;
+            if outcome == ReceiptStatus::Succeeded {
+                if t != store::StageTrouble::default() {
+                    store::set_trouble(tx, &row.run_id, &store::StageTrouble::default())?;
+                }
+                return Ok((store::StageTrouble::default(), None));
+            }
+            t.in_a_row = t.in_a_row.saturating_add(1);
+            if outcome == ReceiptStatus::Failed {
+                t.failed = t.failed.saturating_add(1);
+            }
+            let why = if t.failed >= MAX_STAGE_FAILURES {
+                Some(format!(
+                    "The requirements {} step failed {} times in a row",
+                    row.stage, t.failed
+                ))
+            } else if t.in_a_row >= MAX_STAGE_TROUBLE {
+                Some(format!(
+                    "The requirements {} step did not give a usable reply {} times in a row",
+                    row.stage, t.in_a_row
+                ))
+            } else {
+                None
+            };
+            if why.is_some() {
+                t.in_a_row = 0;
+                t.failed = 0;
+                if t.pauses >= MAX_STAGE_PAUSES {
+                    // Paused enough: the run stops, and only a Continue tries it again.
+                    t.paused_until_ms = Some(i64::MAX);
+                } else {
+                    t.pauses += 1;
+                    t.paused_until_ms = Some(now_ms.saturating_add(STAGE_RETRY_MS));
+                }
+            }
+            store::set_trouble(tx, &row.run_id, &t)?;
+            Ok((t, why))
+        })?;
+        let Some(why) = why else {
+            if t.failed >= 2 {
+                std::thread::sleep(std::time::Duration::from_millis(100 * u64::from(t.failed)));
+            }
+            return Ok(false);
+        };
+        if t.paused_until_ms == Some(i64::MAX) {
+            let e = WorkflowError::coded(
+                tamma_core::ErrorCode::Internal,
+                crate::ports::REQUIREMENTS_STALLED,
+                format!(
+                    "{why} again after Tamma paused it {} times, so Tamma stopped the run. Check the accounts in Settings → AI accounts, then press Continue.",
+                    t.pauses
+                ),
+            );
+            self.requirements_error(row, &e)?;
+            self.stop_work_run(row, &e)?;
+            return Ok(true);
+        }
+        let e = WorkflowError::internal(format!(
+            "Requirements stage failed repeatedly: {why}; pausing before retrying."
+        ));
+        self.requirements_error(row, &e)?;
+        // Never a silent pause: the work run waits a while, says so in the chat, and tries
+        // the step again by itself.
+        self.pause_work_run(row, &why)?;
+        Ok(true)
+    }
+
+    /// Stops the work run this requirements run belongs to with `e` (the thread says why, and
+    /// the Orchestrator is told): its step would otherwise sit at "Working" with nothing
+    /// running.
+    fn stop_work_run(&self, row: &RequirementsRunRow, e: &WorkflowError) -> Result<()> {
+        match self.work_run_of(row) {
+            Some(wf) => {
+                self.fail_workflow(&wf, e)?;
+            }
+            // No work run to stop: the chat still hears why.
+            None => {
+                let text = match crate::ports::accounts_of(&e.message) {
+                    Some(accounts) => format!(
+                        "No account can run the requirements {} step, so Tamma stopped.\n{}\nWhen an account is back or signed in again, press Continue.",
+                        row.stage,
+                        tamma_providers::health::accounts_lines(&accounts)
+                    ),
+                    None => format!(
+                        "The requirements {} step stopped: {}",
+                        row.stage,
+                        tamma_core::redact::sanitize(crate::ports::without_accounts(&e.message), 300)
+                    ),
+                };
+                let now = self.now();
+                self.tx(|tx| thread_note(tx, row, &text, &now))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Parks the work run this requirements run belongs to for [`STAGE_RETRY_MS`] and says so
+    /// in the chat (`why`); the backoff sweep then resumes it, which drives the step again.
+    fn pause_work_run(&self, row: &RequirementsRunRow, why: &str) -> Result<()> {
+        let minutes = STAGE_RETRY_MS / 60_000;
+        let text =
+            format!("{why}, so Tamma paused it. It tries again by itself in {minutes} minutes.");
+        let retry_after_ms = self.now_ms().saturating_add(STAGE_RETRY_MS);
+        if let Some(wf) = self.work_run_of(row) {
+            if self.pause_for_retry(&wf, retry_after_ms, &text)? {
+                return Ok(());
+            }
+        }
+        // No work run Tamma could park (none, or it stopped or waits on something else):
+        // nothing tries the step again by itself, so the chat says how to.
+        let text = format!("{why}, so Tamma paused it. Press Continue to try it again.");
+        let now = self.now();
+        self.tx(|tx| thread_note(tx, row, &text, &now))
+    }
+
+    /// The work run this requirements run belongs to, when there is one and it loads.
+    fn work_run_of(&self, row: &RequirementsRunRow) -> Option<crate::engine::WorkflowRow> {
+        let Some(work_id) = &row.work_workflow_id else {
+            tracing::warn!(run_id = %row.run_id, "requirements run has no work run to tell");
+            return None;
+        };
+        match self.read(|c| crate::engine::load_workflow(c, work_id)) {
+            Ok(wf) => Some(wf),
+            Err(e) => {
+                tracing::warn!(run_id = %row.run_id, work_id, error = %e, "work run did not load");
+                None
+            }
+        }
+    }
+
     fn requirements_error(&self, row: &RequirementsRunRow, e: &WorkflowError) -> Result<()> {
-        tracing::warn!(run_id = %row.run_id, error = %e, "requirements call failed");
+        // A step no account can run carries every account in its message: the log gets only
+        // its first line and a count ([`crate::ports::loggable`]).
+        tracing::warn!(
+            run_id = %row.run_id,
+            code = e.stable_code().unwrap_or_default(),
+            error = %crate::ports::loggable(&e.message),
+            "requirements call failed"
+        );
         let message = tamma_core::redact::sanitize(&e.message, 300);
         let now_ms = self.now_ms();
         self.tx(|tx| {
@@ -1073,24 +1416,26 @@ impl Workflows {
         };
         // A round that comes from a change at approval is assessed with the change, never by
         // Jev from the first request alone.
-        let jev = (row.stage == ASSESS
+        let may_use_jev = row.stage == ASSESS
             && row.round == 0
             && data.answers.is_empty()
-            && data.change_request.is_none())
-        .then(|| {
-            let correlation = work
-                .as_ref()
-                .and_then(|w| w.correlation_id.parse().ok())
-                .unwrap_or_else(uuid::Uuid::now_v7);
-            crate::lifecycle::clarity::decide(
-                self.cfg.ports.decisions.as_ref(),
-                &data.request,
-                false,
-                correlation,
-            )
-        })
-        .flatten()
-        .and_then(|action| stages::assess_from_jev(action, &inp));
+            && data.change_request.is_none();
+        let jev = may_use_jev
+            .then(|| {
+                let correlation = work
+                    .as_ref()
+                    .and_then(|w| w.correlation_id.parse().ok())
+                    .unwrap_or_else(uuid::Uuid::now_v7);
+                crate::lifecycle::clarity::decide(
+                    self.cfg.ports.decisions.as_ref(),
+                    &data.request,
+                    false,
+                    correlation,
+                )
+            })
+            .flatten()
+            .and_then(|action| stages::assess_from_jev(action, &inp));
+        let decided_by_jev = jev.is_some();
         let out = match jev {
             Some(out) => out,
             None => {
@@ -1115,6 +1460,7 @@ impl Workflows {
                     }
                 });
                 let op_id = format!("{}-{}-{}", row.run_id, row.stage, row.step_seq);
+                let live_turn_id = uuid::Uuid::now_v7().to_string();
                 let workflow_id = row
                     .work_workflow_id
                     .clone()
@@ -1125,9 +1471,21 @@ impl Workflows {
                 } else {
                     super::BRAIN_WORKFLOW_ID
                 };
+                let brain_role = lock(&self.req_brain_roles).get(&row.run_id).cloned();
                 let (set, available) = stages::inputs(definition, &row.run_id, &row.stage, &inp);
+                let set = set.with_brain_role(brain_role.as_deref());
                 set.enforce(&available)?;
                 self.tx(|tx| {
+                    if may_use_jev && !req_stepped_recorded(tx, &row.run_id, row.step_seq)? {
+                        let mut extra = json!({
+                            "stepSeq": row.step_seq,
+                            "role": tamma_providers::roles::recorded_role(Some(stages::ROUTING_ROLE)),
+                        });
+                        if let Some(br) = brain_role.as_deref().filter(|r| !r.is_empty()) {
+                            extra["brainRole"] = json!(br);
+                        }
+                        event(tx, "REQUIREMENTS.RUN.STEPPED", row, extra)?;
+                    }
                     crate::inputs::record(
                         tx,
                         crate::inputs::TurnOf {
@@ -1135,6 +1493,7 @@ impl Workflows {
                             project_id: &row.project_id,
                             run_id: Some(&row.run_id),
                             turn_id: &op_id,
+                            live_turn_id: Some(&live_turn_id),
                         },
                         &set,
                     )
@@ -1175,13 +1534,21 @@ impl Workflows {
                     approval_policy,
                     stage: row.stage.clone(),
                     action: action.into(),
+                    brain_role,
+                    live_turn_id: Some(live_turn_id),
                     prompt: stages::prompt(&row.stage, role_prompt.as_deref(), &inp),
                 };
                 let reply = self.cfg.ports.requirements.turn(&turn);
                 if let Err(err) = &reply {
+                    // No account can run the step (every one out, refused or signed out): not a
+                    // failed stage to try again, the run waits or stops and the chat says why.
                     if matches!(
                         err.reason.as_deref(),
-                        Some(crate::ports::WAITING_FOR_LIMITS | crate::ports::DAEMON_STOPPING)
+                        Some(
+                            crate::ports::WAITING_FOR_LIMITS
+                                | crate::ports::DAEMON_STOPPING
+                                | crate::ports::NO_ACCOUNT
+                        )
                     ) {
                         let code = err
                             .reason
@@ -1313,6 +1680,18 @@ impl Workflows {
             r.updated_at_ms = now_ms;
             store::save(tx, &r)?;
             store::save_data(tx, &row.run_id, &d)?;
+            if decided_by_jev && !req_stepped_recorded(tx, &r.run_id, r.step_seq)? {
+                event(
+                    tx,
+                    "REQUIREMENTS.RUN.STEPPED",
+                    &r,
+                    json!({
+                        "stepSeq": r.step_seq,
+                        "executor": "tamma",
+                        "decidedBy": "jev",
+                    }),
+                )?;
+            }
             Ok(StageRun::Receipt(receipt))
         })
     }
@@ -1368,13 +1747,34 @@ impl Workflows {
             row.updated_at_ms = now_ms;
             let mut after = WorkAfter::Nothing;
             match advance.decision {
-                ReqDecision::Execute { stage_id, step_seq } => {
+                ReqDecision::Execute {
+                    stage_id,
+                    step_seq,
+                    brain_role,
+                } => {
+                    match brain_role.as_deref().filter(|r| !r.is_empty()) {
+                        Some(br) => {
+                            lock(&self.req_brain_roles).insert(row.run_id.clone(), br.to_owned());
+                        }
+                        None => {
+                            lock(&self.req_brain_roles).remove(&row.run_id);
+                        }
+                    }
                     if stage_id == WRITE && !row.assumed {
-                        let clarify = sent.as_ref().and_then(|s| s.verdict) == Some(Verdict::Clarify);
+                        let clarify_or_escalate = matches!(
+                            sent.as_ref().and_then(|s| s.verdict),
+                            Some(Verdict::Clarify | Verdict::Escalate)
+                        );
                         let reason = match (prev_phase.as_str(), prev_stage.as_str()) {
-                            (phase::RESPOND, ASK) if choice.as_deref() == Some(policy::CHOICE_PROCEED) => Some("user_skipped"),
-                            (phase::STEP, ASSESS) if clarify && row.round >= row.max_rounds => Some("round_cap"),
-                            (phase::STEP, ASSESS) if clarify => Some("no_new_questions"),
+                            (phase::RESPOND, ASK) if choice.as_deref() == Some(policy::CHOICE_PROCEED) => {
+                                if row.answered_by.as_deref() == Some("person") {
+                                    Some(policy::REASON_USER_SKIPPED)
+                                } else {
+                                    Some(policy::REASON_SKIPPED_NOT_BY_PERSON)
+                                }
+                            }
+                            (phase::STEP, ASSESS) if clarify_or_escalate && row.round >= row.max_rounds => Some("round_cap"),
+                            (phase::STEP, ASSESS) if clarify_or_escalate => Some("no_new_questions"),
                             (phase::STEP, ASK) => Some("no_new_questions"),
                             _ => None,
                         };
@@ -1389,7 +1789,11 @@ impl Workflows {
                     row.phase = phase::STEP.into();
                     row.waiting_for = "step".into();
                     row.wait = None;
-                    if moved {
+                    let may_use_jev = row.stage == ASSESS
+                        && row.round == 0
+                        && data.answers.is_empty()
+                        && data.change_request.is_none();
+                    if moved && !may_use_jev {
                         // A write sent back runs again: its step says why, as a closed code.
                         let sent_back = if row.stage == WRITE && prev_stage == WRITE {
                             crate::inputs::kept(tx, RETRY_SCOPE, &row.run_id)?
@@ -1397,7 +1801,13 @@ impl Workflows {
                         } else {
                             None
                         };
-                        let mut extra = json!({"stepSeq": step_seq});
+                        let mut extra = json!({
+                            "stepSeq": step_seq,
+                            "role": tamma_providers::roles::recorded_role(Some(stages::ROUTING_ROLE)),
+                        });
+                        if let Some(br) = brain_role.as_deref().filter(|r| !r.is_empty()) {
+                            extra["brainRole"] = json!(br);
+                        }
                         if let Some(code) = sent_back {
                             extra["sentBack"] = json!(code);
                         }
@@ -1410,27 +1820,26 @@ impl Workflows {
                         row.round += 1;
                     }
                     overlay_local_wording(&mut w.questions, &data.questions);
+                    if w.assumed {
+                        row.assumed = true;
+                        if let Some(reason) = w.assumption_reason.as_deref() {
+                            data.assumption_reason.get_or_insert_with(|| reason.into());
+                        }
+                    }
                     row.stage = w.stage_id.clone();
                     row.phase = phase::HUMAN.into();
                     row.waiting_for = "human".into();
                     let questions = w.questions.len();
                     let wait_id = w.wait_id.clone();
                     let kind = w.kind.clone();
-                    row.wait = Some(w);
-                    // A server run's wait is answered by the person only: automation approves
-                    // local runs, never a Tamma AI wait, and never a document that settles
-                    // anything by assumption, whether in place of an answer or on the writer's
-                    // own reading: the person sees those (unless they chose to skip questions).
-                    let assumes = row.assumed
-                        || data.document.as_deref().is_some_and(stages::states_assumptions);
-                    // A document that leaves points open is never approved by automation either:
-                    // the person sees it, and answers the points before any planning.
-                    let on_assumptions = (assumes
-                        && !stages::decides_open_points(data.assumption_reason.as_deref()))
-                        || data
-                            .document
-                            .as_deref()
-                            .is_some_and(|d| !stages::open_points(d).is_empty());
+                    // Both Local and Brain approval waits follow the automation level of the
+                    // action the wait names (e.g. `doc.accept.acceptance_criteria`); a wait
+                    // that names no action keeps asking the person. At or above the level, the
+                    // orchestrator approves on the person's behalf; below the level, it
+                    // escalates to the person. Never auto-approve a document that settles
+                    // anything by assumption, leaves points open, or has unwritten late
+                    // messages: the person sees those (unless they chose to skip questions).
+                    let on_assumptions = approval_on_assumptions(&row, &data, &w);
                     // A message the person routed as an answer after the document was written:
                     // the document is written again with it, never shown without it.
                     // At most MAX_LATE_CHANGES times per run; after that the person sees the
@@ -1446,16 +1855,31 @@ impl Workflows {
                         0
                     };
                     let late = unwritten && late_used < u64::from(MAX_LATE_CHANGES);
-                    let automated = !unwritten
-                        && row.engine == "local"
-                        && row.stage == APPROVE
-                        && !on_assumptions
-                        && crate::policy::decide(tx, &DocumentTypeKey::AcceptanceCriteria.action_key())?.automated;
+                    let ask_decision = if row.stage == ASK
+                        && questions > 0
+                        && w.options.iter().any(|o| o.id == policy::CHOICE_ANSWER)
+                    {
+                        Some(crate::policy::decide(
+                            tx,
+                            crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let approve_decision = if row.stage == APPROVE {
+                        evaluate_approval_policy(tx, &row, &data, &w)?.ok()
+                    } else {
+                        None
+                    };
+                    let automated = approve_decision
+                        .as_ref()
+                        .is_some_and(is_automated_threshold);
+                    row.wait = Some(w);
                     if fresh {
                         let note: String = if late {
-                            "Your message arrived after Tamma wrote the requirements; Tamma writes them again with it.".into()
+                            "Your message arrived after the requirements were written; they are being written again with it.".into()
                         } else if unwritten {
-                            "Tamma wrote the requirements, but a message you sent while it wrote them may be missing. Check them, then approve the requirements or ask for a change.".into()
+                            "The requirements have been written, but a message you sent while they were being written may be missing. Check them, then approve the requirements or ask for a change.".into()
                         } else if row.stage == ASK {
                             if questions == 1 {
                                 format!("Tamma has a question before planning (round {}).", row.round)
@@ -1463,55 +1887,88 @@ impl Workflows {
                                 format!("Tamma has {questions} questions before planning (round {}).", row.round)
                             }
                         } else if automated {
-                            "Tamma wrote the requirements; your automation level approves them.".into()
+                            "The requirements have been written; your automation level approves them.".into()
                         } else if on_assumptions {
-                            "Tamma wrote the requirements with assumptions for you to check. Check them, then approve the requirements or ask for a change.".into()
+                            "The requirements have been written with assumptions for you to check. Check them, then approve the requirements or ask for a change.".into()
                         } else {
-                            "Tamma wrote the requirements. Approve them or ask for a change.".into()
+                            "The requirements have been written. Approve them or ask for a change.".into()
                         };
                         // The Orchestrator's run asks the Orchestrator first: no card and no
                         // note reach the person unless it gives them the question.
-                        let held = !automated && !late && self.hold_requirements_wait(tx, &row, &note, &now)?;
+                        // Requirements ask-stage questions are gated by `orc.resolve.ambiguity`
+                        // (always asks unless overridden to 100 and dial is 100); when not
+                        // automated, go straight to the person without holding for the Orchestrator.
+                        let allow_hold = ask_decision.as_ref().is_none_or(|d| {
+                            !d.always_escalate
+                                && d.decision == crate::governance::Decision::Automated
+                        });
+                        let held = !automated
+                            && !late
+                            && allow_hold
+                            && self.hold_requirements_wait(tx, &row, &note, &now)?;
                         let mut payload = json!({"waitId": wait_id, "kind": kind, "questions": questions, "automated": automated || late});
+                        if let Some(d) = ask_decision.as_ref().or(approve_decision.as_ref()) {
+                            payload["actionKey"] = json!(d.action_key);
+                            payload["decision"] = json!(d.decision);
+                        }
                         if held {
                             payload["heldFor"] = json!(crate::orc::asks::BY);
                         }
                         event(tx, "REQUIREMENTS.RUN.WAITING", &row, payload)?;
                         if !held {
                             thread_note(tx, &row, &note, &now)?;
+                            if !automated && !late {
+                                crate::engine::set_stage_waiting_on_person(
+                                    tx,
+                                    row.work_workflow_id.as_deref(),
+                                    true,
+                                    "requirements",
+                                )?;
+                            }
                         }
                     }
-                    if unwritten {
-                        // The late messages, as the change the writer applies.
+                    if late {
+                        // The late messages, as the change the writer applies. When the late
+                        // rewrite budget is spent (`unwritten && !late`), keep `unwritten` set
+                        // so neither automation nor the orchestrator can approve without them.
                         let notes: Vec<String> = data
                             .answers
                             .iter_mut()
                             .filter_map(|r| std::mem::take(&mut r.unwritten).then(|| r.note.clone()).flatten())
                             .collect();
-                        if late {
-                            crate::inputs::keep(tx, LATE_SCOPE, run_id, &json!({"count": late_used + 1}))?;
-                            let change = match data.change_request.take() {
-                                Some(c) if !c.trim().is_empty() => format!("{c}\n{}", notes.join("\n")),
-                                _ => notes.join("\n"),
-                            };
-                            data.change_request = Some(clip(&change, MAX_ANSWER_CHARS));
-                            row.phase = phase::RESPOND.into();
-                            row.pending_choice = Some(policy::CHOICE_CHANGE.into());
-                            row.choice_at_ms = Some(now_ms);
-                            // Nobody clicked the approval card: no person's wait to count, and
-                            // no computer answered it.
-                            row.answered_on_device_id = None;
-                            event(tx, "REQUIREMENTS.RUN.ANSWERED", &row, json!({"waitId": wait_id, "choice": policy::CHOICE_CHANGE, "answeredBy": "late_answer", "answers": 0, "late": true}))?;
-                        }
+                        crate::inputs::keep(tx, LATE_SCOPE, run_id, &json!({"count": late_used + 1}))?;
+                        let change = match data.change_request.take() {
+                            Some(c) if !c.trim().is_empty() => format!("{c}\n{}", notes.join("\n")),
+                            _ => notes.join("\n"),
+                        };
+                        data.change_request = Some(clip(&change, MAX_ANSWER_CHARS));
+                        row.phase = phase::RESPOND.into();
+                        row.pending_choice = Some(policy::CHOICE_CHANGE.into());
+                        row.choice_at_ms = Some(now_ms);
+                        row.answered_by = Some("late_answer".into());
+                        // Nobody clicked the approval card: no person's wait to count, and
+                        // no computer answered it.
+                        row.answered_on_device_id = None;
+                        event(tx, "REQUIREMENTS.RUN.ANSWERED", &row, json!({"waitId": wait_id, "choice": policy::CHOICE_CHANGE, "answeredBy": "late_answer", "answers": 0, "late": true}))?;
                     }
                     if automated {
                         row.phase = phase::RESPOND.into();
                         row.pending_choice = Some(policy::CHOICE_APPROVE.into());
                         row.choice_at_ms = Some(now_ms);
-                        row.answered_by = Some("automation".into());
+                        row.answered_by = Some(crate::orc::asks::BY.into());
                         // No computer answered this round; an earlier person's device is stale.
                         row.answered_on_device_id = None;
-                        event(tx, "REQUIREMENTS.RUN.ANSWERED", &row, json!({"waitId": wait_id, "choice": policy::CHOICE_APPROVE, "answeredBy": "automation", "answers": 0}))?;
+                        event(
+                            tx,
+                            "REQUIREMENTS.RUN.ANSWERED",
+                            &row,
+                            json!({
+                                "waitId": wait_id,
+                                "choice": policy::CHOICE_APPROVE,
+                                "answeredBy": crate::orc::asks::BY,
+                                "answers": 0
+                            }),
+                        )?;
                     }
                 }
                 ReqDecision::Complete { document, assumed, next_workflow_id } => {
@@ -1613,6 +2070,12 @@ impl Workflows {
         match after {
             WorkAfter::Nothing => {}
             WorkAfter::Release(work) => {
+                // Cancellation stops the investigation in workflow_cancel. Approval also
+                // releases the brief immediately, even when the reading is still in flight.
+                self.cfg
+                    .ports
+                    .agent
+                    .cancel(&crate::fast_path::investigation::turn_key(&work));
                 if self.has_kicker() {
                     self.kick(&work);
                 } else if let Err(e) = self.drive(&work) {
@@ -1849,8 +2312,7 @@ impl Workflows {
         note: &str,
         now: &str,
     ) -> Result<bool> {
-        // A Tamma AI run's wait is answered by the person only.
-        let Some(wait) = row.wait.as_ref().filter(|_| row.engine == "local") else {
+        let Some(wait) = row.wait.as_ref() else {
             return Ok(false);
         };
         let Some(wf) =
@@ -1958,11 +2420,42 @@ impl Workflows {
             if !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
+            let mut data = store::data(tx, run_id)?;
+            if automated_only && choice == policy::CHOICE_PROCEED {
+                return Err(WorkflowError::invalid(
+                    "Only the person can skip the requirements questions.",
+                ));
+            }
             if automated_only && choice == policy::CHOICE_APPROVE {
-                crate::orc::asks::person_only(
-                    tx,
-                    &DocumentTypeKey::AcceptanceCriteria.action_key(),
-                )?;
+                match evaluate_approval_policy(tx, &row, &data, &wait)? {
+                    Ok(d) if is_automated_threshold(&d) => {}
+                    Ok(_) => {
+                        return Err(WorkflowError::invalid(
+                            "Only the person can decide this: their settings keep it for them. Give them the question with workflow.ask_person.",
+                        ));
+                    }
+                    Err(ApprovalBlock::Unwritten) => {
+                        return Err(WorkflowError::invalid(
+                            "A message arrived while the requirements were written, so only the person can approve them.",
+                        ));
+                    }
+                    Err(ApprovalBlock::AssumptionsOrOpenPoints) => {
+                        return Err(WorkflowError::invalid(
+                            "These requirements state assumptions or leave open points, so only the person can approve them.",
+                        ));
+                    }
+                    Err(ApprovalBlock::NoActionKey) => {
+                        return Err(WorkflowError::invalid(
+                            "This approval names no action key, so only the person can approve it.",
+                        ));
+                    }
+                }
+            }
+            if automated_only
+                && row.stage == ASK
+                && (choice == policy::CHOICE_ANSWER || choice == policy::CHOICE_PROCEED)
+            {
+                crate::orc::asks::person_only(tx, crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY)?;
             }
             if choice == policy::CHOICE_ANSWER && answers.is_empty() && note.is_none() {
                 return Err(WorkflowError::invalid("Answer at least one question."));
@@ -1978,7 +2471,6 @@ impl Workflows {
                     "An answer names an unknown question.",
                 ));
             }
-            let mut data = store::data(tx, run_id)?;
             let count = answers.len() + usize::from(note.is_some());
             if choice == policy::CHOICE_ANSWER
                 || (choice == "retry" && (!answers.is_empty() || note.is_some()))
@@ -2008,6 +2500,12 @@ impl Workflows {
             row.answered_by = Some(by.into());
             row.answered_on_device_id.clone_from(&on_device);
             row.updated_at_ms = now_ms;
+            let was_awaiting_person = crate::orc::asks::awaiting_person(
+                tx,
+                crate::orc::asks::REQUIREMENTS,
+                run_id,
+                wait_id,
+            )?;
             crate::orc::asks::settled(tx, crate::orc::asks::REQUIREMENTS, run_id)?;
             store::save(tx, &row)?;
             store::save_data(tx, run_id, &data)?;
@@ -2018,6 +2516,14 @@ impl Workflows {
                 json!({"waitId": wait_id, "choice": choice, "answeredBy": by,
                        "answeredOnDeviceId": on_device, "answers": count}),
             )?;
+            if was_awaiting_person {
+                crate::engine::set_stage_waiting_on_person(
+                    tx,
+                    row.work_workflow_id.as_deref(),
+                    false,
+                    "requirements",
+                )?;
+            }
             let response = view(tx, &row)?;
             if let Some((scope, cid, digest)) = receipt_entry {
                 receipt_store(tx, scope, cid, &digest, &response)?;
@@ -2224,10 +2730,144 @@ impl Workflows {
                 ("human", Some(w))
                     if r.phase == phase::HUMAN && held.as_deref() == Some(w.wait_id.as_str()) =>
                 {
-                    // The same wait: the copy kept from its directive is complete (choices,
-                    // expiry, this computer's wording); the server's summary may not be.
+                    // The same wait: keep the local directive copy (choices, expiry, this
+                    // computer's wording), while refreshing server-owned metadata (`action_key`,
+                    // `assumed`).
                     r.stage = a.stage_id.clone();
                     r.round = a.round;
+                    let mut data = store::data(tx, &row.run_id)?;
+                    let mut data_changed = false;
+                    let mut key_mismatch: Option<(String, String, String, String, u8, u8)> = None;
+                    if let Some(existing) = r.wait.as_mut() {
+                        let cached = existing
+                            .action_key
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|k| !k.is_empty())
+                            .map(str::to_owned);
+                        let refreshed = w
+                            .action_key
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|k| !k.is_empty())
+                            .map(str::to_owned);
+                        match (cached, refreshed) {
+                            (None, Some(rk)) => {
+                                existing.action_key = Some(rk);
+                            }
+                            (Some(ek), Some(rk)) if !same_action_key(&ek, &rk) => {
+                                let cached_t = crate::policy::decide(tx, &ek)?;
+                                let refreshed_t = crate::policy::decide(tx, &rk)?;
+                                let chosen = if threshold_strictness(&refreshed_t)
+                                    > threshold_strictness(&cached_t)
+                                {
+                                    existing.action_key = Some(rk.clone());
+                                    rk.clone()
+                                } else {
+                                    ek.clone()
+                                };
+                                key_mismatch = Some((
+                                    existing.wait_id.clone(),
+                                    ek,
+                                    rk,
+                                    chosen,
+                                    cached_t.min_autonomy,
+                                    refreshed_t.min_autonomy,
+                                ));
+                            }
+                            _ => {}
+                        }
+                        if w.assumed {
+                            existing.assumed = true;
+                            r.assumed = true;
+                            if let Some(reason) = w.assumption_reason.as_deref() {
+                                if existing.assumption_reason.is_none() {
+                                    existing.assumption_reason = Some(reason.to_owned());
+                                }
+                                if data.assumption_reason.is_none() {
+                                    data.assumption_reason = Some(reason.to_owned());
+                                    data_changed = true;
+                                }
+                            }
+                        }
+                    }
+                    let mut reconcile_warned = false;
+                    if let Some((wait_id, ek, rk, chosen, cached_min, refreshed_min)) = key_mismatch
+                    {
+                        if r.stage == APPROVE {
+                            let expected_t =
+                                crate::policy::decide(tx, policy::APPROVE_ACTION_KEY)?;
+                            tracing::warn!(
+                                run_id = %r.run_id,
+                                wait_id = %wait_id,
+                                cached_action_key = %ek,
+                                refreshed_action_key = %rk,
+                                chosen_action_key = %chosen,
+                                expected = policy::APPROVE_ACTION_KEY,
+                                cached_min_autonomy = cached_min,
+                                refreshed_min_autonomy = refreshed_min,
+                                expected_min_autonomy = expected_t.min_autonomy,
+                                "requirements approval wait action key changed on recovery; keeping the stricter level"
+                            );
+                            event(
+                                tx,
+                                "REQUIREMENTS.APPROVE.ACTION_KEY_MISMATCH",
+                                &r,
+                                json!({
+                                    "waitId": wait_id,
+                                    "actionKey": rk,
+                                    "cachedActionKey": ek,
+                                    "chosenActionKey": chosen,
+                                    "expectedActionKey": policy::APPROVE_ACTION_KEY,
+                                    "actionMinAutonomy": refreshed_min,
+                                    "cachedMinAutonomy": cached_min,
+                                    "expectedMinAutonomy": expected_t.min_autonomy,
+                                    "source": "reconcile",
+                                }),
+                            )?;
+                            reconcile_warned = true;
+                        }
+                    }
+                    if data_changed {
+                        store::save_data(tx, &row.run_id, &data)?;
+                    }
+                    let should_approve = if r.stage == APPROVE {
+                        match r.wait.as_ref() {
+                            Some(wait) => matches!(
+                                evaluate_approval_policy_with_warn(
+                                    tx,
+                                    &r,
+                                    &data,
+                                    wait,
+                                    !reconcile_warned,
+                                )?,
+                                Ok(d) if is_automated_threshold(&d)
+                            ),
+                            None => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if should_approve {
+                        let wait_id = w.wait_id.clone();
+                        r.phase = phase::RESPOND.into();
+                        r.pending_choice = Some(policy::CHOICE_APPROVE.into());
+                        r.choice_at_ms = Some(now_ms);
+                        r.answered_by = Some(crate::orc::asks::BY.into());
+                        r.answered_on_device_id = None;
+                        crate::orc::asks::settled(tx, crate::orc::asks::REQUIREMENTS, &r.run_id)?;
+                        event(
+                            tx,
+                            "REQUIREMENTS.RUN.ANSWERED",
+                            &r,
+                            json!({
+                                "waitId": wait_id,
+                                "choice": policy::CHOICE_APPROVE,
+                                "answeredBy": crate::orc::asks::BY,
+                                "answers": 0
+                            }),
+                        )?;
+                    }
                 }
                 ("step", _) if r.phase == phase::STEP && r.stage == a.stage_id => {
                     r.round = a.round;
@@ -2629,10 +3269,13 @@ impl Workflows {
                 if !take_held(&mut data, message_id) {
                     return Err(held_gone());
                 }
-                // The document is written and on its way to approval: it is written again
-                // with this message before the person is asked to approve it.
-                let unwritten =
-                    row.phase == phase::STEP && row.stage == WRITE && row.pending_receipt.is_some();
+                // The document is written (on its way to approval, or waiting at approval while
+                // held for the orchestrator): mark it unwritten so the document is rewritten or
+                // goes to the person rather than being approved without this message.
+                let unwritten = (row.phase == phase::STEP
+                    && row.stage == WRITE
+                    && row.pending_receipt.is_some())
+                    || (row.phase == phase::HUMAN && row.stage == APPROVE);
                 data.answers.push(AnswerRound {
                     round: row.round,
                     answers: Vec::new(),

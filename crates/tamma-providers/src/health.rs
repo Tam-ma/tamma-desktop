@@ -75,6 +75,53 @@ impl NamedAccount {
     }
 }
 
+/// What an account's entry in a stopped turn's per-account list (`accounts`) says, in English:
+/// "out until Dec 5 04:59", "payment past due", "needs sign-in".
+pub fn account_state_words(entry: &serde_json::Value) -> String {
+    let until = entry["resets_at_ms"]
+        .as_i64()
+        .map(crate::limits::local_time_label);
+    match (
+        entry["state"].as_str().unwrap_or_default(),
+        entry["code"].as_str(),
+    ) {
+        ("out", _) => until.map_or_else(|| "out of usage".to_owned(), |t| format!("out until {t}")),
+        ("cannot_run", Some("billing_past_due")) => "payment past due".to_owned(),
+        ("cannot_run", Some("subscription_unusable")) => "subscription can't be used".to_owned(),
+        ("cannot_run", _) => "can't run".to_owned(),
+        ("sign_in", _) => "needs sign-in".to_owned(),
+        ("unreachable", _) => "not responding".to_owned(),
+        ("model_unavailable", _) => "can't use this model".to_owned(),
+        ("budget", _) => "over its budget".to_owned(),
+        ("off", _) => "turned off".to_owned(),
+        ("near", _) => "nearly used up".to_owned(),
+        _ => "not available".to_owned(),
+    }
+}
+
+/// A stopped turn's per-account list, one line per provider in ranking order:
+/// "Claude: claude (payment past due), claude Max (out until Dec 5 04:59)".
+pub fn accounts_lines(accounts: &[serde_json::Value]) -> String {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for a in accounts {
+        let provider = a["provider"].as_str().unwrap_or_default().to_owned();
+        let name = a["name"]
+            .as_str()
+            .or_else(|| a["account_id"].as_str())
+            .unwrap_or_default();
+        let item = format!("{name} ({})", account_state_words(a));
+        match groups.iter_mut().find(|(p, _)| *p == provider) {
+            Some((_, items)) => items.push(item),
+            None => groups.push((provider, vec![item])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(p, items)| format!("{p}: {}", items.join(", ")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// [`crate::hub::ProviderHub::account_health`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +131,10 @@ pub struct AccountHealth {
     /// The person turned the account off: Tamma neither uses it nor talks about it.
     pub enabled: bool,
     pub issue: Option<HealthIssue>,
+    /// Why a [`HealthIssue::CannotRun`] account can't run, when known (e.g.
+    /// `billing_past_due`: its tool refused the turn because a payment is past due).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     /// When an `out` account comes back, when known.
     pub resets_at_ms: Option<i64>,
     /// The first ready account ranked after it, which takes its work meanwhile (only when

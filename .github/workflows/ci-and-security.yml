@@ -115,6 +115,17 @@ jobs:
       - name: Watch query tests
         run: python3 -I scripts/test-unread-shell.py
 
+  coverage-profile-pruning:
+    name: Coverage Profile Pruning Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      # The coverage job (main only) sets aside a profile that cannot be merged and fails past a
+      # few; this proves that on a pull request, without running the 40-minute coverage job.
+      - name: Profile pruning tests
+        run: python3 -I scripts/ci/test-prune-profraw.py
+
   docs-link-audit:
     name: Docs Relative Link Audit
     runs-on: ubuntu-latest
@@ -228,6 +239,13 @@ jobs:
             target/coverage/*.lcov
             target/coverage/typescript/lcov.info
           if-no-files-found: error
+      - name: Upload unusable coverage profiles
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: corrupt-profraw-macos
+          path: target/coverage/corrupt-profraw/
+          if-no-files-found: ignore
 
   rust-workspace:
     name: Rust Build, Clippy & Tests
@@ -302,6 +320,9 @@ jobs:
           # The agent's commands through the real launcher under bubblewrap, including local
           # servers and local connections across a turn's commands.
           TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tamma-providers --test agent_shell_commands
+          # TAM-110: the project checks Tamma runs itself, confined as the agent's commands.
+          cargo build -p tammad --bin tammad
+          TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tammad --lib -- brain_exec::tests::sec816_gap
 
   # tamma-shell-reader/1 ships as one static musl binary (release.yml): build it the same way and
   # run the contract tests against that binary, not the debug build.
@@ -450,6 +471,16 @@ jobs:
       - run: cargo test --locked -p tamma-providers --test agent_shell_commands
         env:
           TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
+      # TAM-110: Tamma's own runs of the project checks run agent-written code in the same
+      # sandbox as the agent's commands, and never unconfined when it fails. The tests use the
+      # tammad binary as the sandbox's probe, so build it first.
+      - run: cargo build --locked -p tammad --bin tammad
+      - run: cargo test --locked -p tammad --lib -- brain_exec::tests::sec816_gap
+        env:
+          TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
+      # macOS libproc ancestry checks (including the live Seatbelt sandbox test where setuid
+      # `/bin/ps` fails with EPERM).
+      - run: cargo test --locked -p tammad --lib -- ipc::macos_peer ipc::governance::tests::macos_ancestry_check_works_inside_seatbelt_sandbox ipc::governance::tests::classify_ppid_chain
 
   precommit-hook-windows:
     name: Pre-commit secret check (Windows)

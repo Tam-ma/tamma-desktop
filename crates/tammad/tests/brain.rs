@@ -1495,35 +1495,55 @@ async fn non_enforcing_ranked_account_surfaces_restrictions_unenforced() {
     d.shutdown().await;
 }
 
-/// The roles a Tamma AI run's steps run as on this computer are exactly the Brain protocol's.
+/// The roles a Tamma AI run's steps run as on this computer are exactly the canonical roles the
+/// Brain's v1 step roles route as (`planner` is `architect`, `implementer` and `repairer` are
+/// `developer`).
 #[test]
 fn tamma_ai_routing_roles_are_the_brain_protocols_roles() {
     use tamma_brain_client::protocol::Role;
-    // Exhaustive: a new protocol role does not compile here until it is listed.
-    let listed = |r: Role| match r {
+    // Exhaustive: a new protocol role does not compile here until it is placed.
+    let v1 = |r: Role| match r {
         Role::Planner
         | Role::Implementer
         | Role::Tester
         | Role::Repairer
         | Role::Reviewer
-        | Role::Orchestrator => r.as_str(),
+        | Role::Orchestrator => true,
+        Role::ProductOwner
+        | Role::Developer
+        | Role::Devops
+        | Role::Sre
+        | Role::Architect
+        | Role::Pentester
+        | Role::TechWriter
+        | Role::UxDesigner
+        | Role::Researcher
+        | Role::Dba
+        | Role::ScrumMaster
+        | Role::Support => false,
     };
-    let protocol = [
+    let mut routed: Vec<&str> = Vec::new();
+    for r in [
         Role::Planner,
         Role::Implementer,
         Role::Tester,
         Role::Repairer,
         Role::Reviewer,
         Role::Orchestrator,
-    ]
-    .map(listed);
+    ] {
+        assert!(v1(r));
+        let canonical = r.canonical().as_str();
+        if !routed.contains(&canonical) {
+            routed.push(canonical);
+        }
+    }
     assert_eq!(
-        protocol.as_slice(),
+        routed.as_slice(),
         tamma_providers::roles::TAMMA_AI_ROUTING_ROLES
     );
 }
 
-/// With only Chat ranked, neither a `tamma-ai.*` workflow nor `brain.run.start` reaches Tamma
+/// With only the orchestrator ranked, neither a `tamma-ai.*` workflow nor `brain.run.start` reaches Tamma
 /// AI: both need the roles its steps run as, and name the missing ones. Once those are ranked
 /// (and nothing else), both start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1543,7 +1563,9 @@ async fn tamma_ai_work_needs_the_roles_its_steps_run_as() {
             .collect();
         json!({"roles": roles})
     };
-    c.call("provider.roles.set", rank(&["chat"])).await.unwrap();
+    c.call("provider.roles.set", rank(&["orchestrator"]))
+        .await
+        .unwrap();
     let repo = init_git_repo(&home.dir.path().join("shop"));
     c.call(
         "thread.create",
@@ -1606,11 +1628,17 @@ async fn tamma_ai_work_needs_the_roles_its_steps_run_as() {
     assert_eq!(mock.request_count(), before, "nothing reached Tamma AI");
     assert_eq!(factory.account("ranked").counters().turns, 0);
 
-    // The roles its steps run as, and nothing else (writer, UX designer and lead stay
+    // The roles its steps run as, and nothing else (the other canonical roles stay
     // unranked): both start.
     c.call(
         "provider.roles.set",
-        rank(&["chat", "developer", "tester", "architect", "reviewer"]),
+        rank(&[
+            "orchestrator",
+            "developer",
+            "tester",
+            "architect",
+            "reviewer",
+        ]),
     )
     .await
     .unwrap();
@@ -1983,5 +2011,60 @@ async fn a_locked_keychain_fails_sign_in_closed_with_the_keychain_code() {
     assert_eq!(st["signed_in"], true);
     assert!(vault.contains(SESSION_ITEM));
     assert!(!brain_dir.join("session.dat").exists());
+    d.shutdown().await;
+}
+
+/// D15-1 (CT-2): Settings → Roles lists exactly the roles the active tier's implemented flows
+/// run AI turns as, and says which tier that is: local with Tamma AI off, Lite on a free seat
+/// (or signed out), Full on a paid seat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_roles_are_the_roles_of_the_active_tiers_flows() {
+    use tamma_providers::roles::Tier;
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
+    let fixture = ["h.", claims.as_str(), ".s"].concat();
+    let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    let home = Home::new();
+    let d = daemon(&home).await;
+    let mut c = client(&d).await;
+    let listed = |v: &Value| -> Vec<String> {
+        v["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let want = |tier: Tier| -> Vec<String> {
+        tammad::flow_roles::settings_roles(tier)
+            .iter()
+            .map(|r| r.as_str().to_owned())
+            .collect()
+    };
+
+    let v = c.call("provider.roles.get", json!({})).await.unwrap();
+    assert_eq!(v["tier"], "local", "{v}");
+    assert_eq!(listed(&v), want(Tier::Local));
+    assert!(!listed(&v).iter().any(|r| r == "triager" || r == "chat"));
+
+    c.call(
+        "brain.configure",
+        json!({"brain_url": mock.url(), "tamma_ai_enabled": true}),
+    )
+    .await
+    .unwrap();
+    let v = c.call("provider.roles.get", json!({})).await.unwrap();
+    assert_eq!(v["tier"], "lite", "{v}");
+    assert_eq!(listed(&v), want(Tier::Lite));
+
+    c.call("brain.workflow_consent", json!({})).await.unwrap();
+    c.call(
+        "brain.auth.set_session",
+        json!({"seat_jwt": fixture, "auto_register_device": true}),
+    )
+    .await
+    .unwrap();
+    let v = c.call("provider.roles.get", json!({})).await.unwrap();
+    assert_eq!(v["tier"], "full", "{v}");
+    assert_eq!(listed(&v), want(Tier::Full));
     d.shutdown().await;
 }

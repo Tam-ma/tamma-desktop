@@ -10,9 +10,8 @@ use std::sync::{Arc, Mutex};
 use common::{design_brief, git, pending_task, respond, Harness};
 use serde_json::{json, Value};
 use tamma_workflows::asked::{self, Source, SourceKind};
-use tamma_workflows::documents::{examples, DocumentTypeKey as K, ReferenceSets};
-use tamma_workflows::engine::StageDef;
-use tamma_workflows::lifecycle::{Settle, StageSpec};
+use tamma_workflows::documents::{examples, DocumentTypeKey as K};
+use tamma_workflows::fast_path::stage as brief_stage;
 use tamma_workflows::ports::{ChatReply, ImplementPhase, PortError, ToolCall};
 use tamma_workflows::requirements::stages::{RequirementsModel, RequirementsTurn};
 use tamma_workflows::{WorkflowEvent, Workflows};
@@ -60,24 +59,6 @@ impl RequirementsModel for ReqModel {
                 }),
             });
         Ok(reply.to_string())
-    }
-}
-
-fn brief_stage() -> StageDef {
-    StageDef::Lifecycle {
-        spec: Box::new(StageSpec {
-            stage_id: "brief".into(),
-            document_type: K::WorkBrief,
-            role: "planner".into(),
-            action: "plan-work".into(),
-            brief: "Produce the combined findings, clarity check, plan, test specification, and optional UX brief.".into(),
-            input_stages: vec![],
-            reviewers: 0,
-            subject: None,
-            refs: ReferenceSets::default(),
-            settle: Some(Settle::Team),
-        }),
-        review_of: None,
     }
 }
 
@@ -251,7 +232,86 @@ fn brief_rejects_acceptance_criterion_with_no_test() {
     );
 }
 
-/// Case 2: a changed exact string in `testSpec` is sent back with `ASKED.EXACT_CHANGED`
+/// The prompt calls for separate fields so an ordering instruction cannot apply
+/// to the comparison of the literal.
+#[test]
+fn brief_puts_sorting_in_behavior_and_accepts_the_exact_formula_in_one_call() {
+    check_gridcalc_brief(None);
+}
+
+#[test]
+fn brief_repairs_a_gridcalc_order_with_an_extra_sentence_without_case_words() {
+    // Without "case-only ties" or a trailing clause, the extra sentence alone
+    // disqualifies this otherwise strict ordering and formula assertion.
+    check_gridcalc_brief(Some(
+        "Ascending orders numbers (9 before 10), case-insensitive text, FALSE, TRUE. Descending reverses those groups and their values. Assert the moved row-3 formula at row 2 equals `=B2*C2` byte for byte."
+    ));
+}
+
+#[test]
+fn brief_repairs_the_recorded_mixed_gridcalc_expectation_once() {
+    // GRID-112, run 20261213T015802, PROVIDER_RUN.TURN.STREAMED event 676, T3.expected.
+    check_gridcalc_brief(Some(
+        "Pin the first row exactly when every nonblank value there is text and a number occurs anywhere below in the selection. Ascending orders numbers (9 before 10), case-insensitive text, FALSE, TRUE. Descending reverses those groups and their values. Errors then blanks trail both, and ties retain input order, including case-only ties. Assert the moved row-3 formula at row 2 equals `=B2*C2` byte for byte, outside raw cells match the original, the direct reference reads the new occupant, and the total keeps its range and sum."
+    ));
+}
+
+fn check_gridcalc_brief(mixed: Option<&str>) {
+    let h = Harness::new();
+    let (wf, model) = open_with_requirements(&h);
+    let mut brief = examples::valid_example(K::WorkBrief);
+    brief["plan"]["acceptanceTests"] = json!([
+        {"criterion": "AC-1", "test": "ac1_moved_formula"}
+    ]);
+    if let Some(expected) = mixed {
+        let mut recorded = brief.clone();
+        recorded["testSpec"]["cases"][0]["behavior"] = json!(
+            "Exercise both directions on tagged sparse rows with calculated keys, a non-leftmost active column, an external direct reference and a total below."
+        );
+        recorded["testSpec"]["cases"][0]["expected"] = json!(expected);
+        h.agent.push_body(K::WorkBrief, recorded);
+    }
+    brief["testSpec"]["cases"][0]["behavior"] = json!(
+        "Ascending orders numbers (9 before 10), case-insensitive text, FALSE, TRUE. Descending reverses those groups and their values. Errors then blanks trail both, and ties retain input order, including case-only ties."
+    );
+    brief["testSpec"]["cases"][0]["expected"] =
+        json!("Assert the moved row-3 formula at row 2 equals `=B2*C2` byte for byte.");
+    h.agent.push_body(K::WorkBrief, brief.clone());
+    let id = start_brief_with_requirements(
+        &h,
+        &wf,
+        &model,
+        "Keep the formula `=B2*C2` working after sorting.",
+        json!([{
+            "id": "AC-1",
+            "form": "checklist",
+            "statement": "The moved formula reads exactly `=B2*C2`.",
+            "asks": ["ASK-1"]
+        }]),
+    );
+
+    let calls = work_brief_calls(&h);
+    let repairs = h.events_of("WORKFLOW.LIFECYCLE.REPAIR_REQUESTED");
+    assert_eq!(repairs.len(), usize::from(mixed.is_some()), "{repairs:?}");
+    assert_eq!(calls.len(), 1 + repairs.len());
+    if mixed.is_some() {
+        assert!(calls[1]
+            .violations
+            .iter()
+            .any(|v| v.code == asked::EXACT_CHANGED));
+    }
+    let prompt = calls[0].render_prompt();
+    assert!(prompt.contains("<tamma-exact-strings untrusted=\"true\">\n- ASK-1: \"=B2*C2\""));
+    assert!(prompt.contains("Copy exact strings from the `tamma-exact-strings` list"));
+    assert!(prompt.contains("put the literal in `expected` and describe unrelated rules such as case-insensitive sorting in `behavior`"));
+    let status = common::status(&wf, &id);
+    let spec = wf
+        .document_get(json!({"document_id": status["accepted"]["test_spec"]}))
+        .unwrap();
+    assert_eq!(spec["envelope"]["body"], brief["testSpec"]);
+}
+
+/// Case 2: a changed exact string in `testSpec` is sent back with `ASKED.EXACT_STRING_CHANGED`
 /// prefixed under `/testSpec`.
 #[test]
 fn brief_rejects_changed_exact_string() {
@@ -297,7 +357,7 @@ fn brief_rejects_changed_exact_string() {
         repair_violations
             .iter()
             .any(|v| v.code == asked::EXACT_CHANGED && v.pointer.starts_with("/testSpec")),
-        "expected ASKED.EXACT_CHANGED under /testSpec, got {repair_violations:?}"
+        "expected ASKED.EXACT_STRING_CHANGED under /testSpec, got {repair_violations:?}"
     );
 }
 
@@ -697,7 +757,11 @@ fn brief_with_ux_splits_ux_design_artifact_and_feeds_implement() {
         r#"{"dependencies":{"svelte":"^5.0.0"}}"#,
     )
     .unwrap();
-    std::fs::write(repo.join("index.html"), "<main>Fixture</main>\n").unwrap();
+    std::fs::write(
+        repo.join("index.html"),
+        "<!doctype html><html lang=\"en\"><body><main><h1>Fixture</h1><button type=\"button\">Save</button></main></body></html>\n",
+    )
+    .unwrap();
     std::fs::write(
         repo.join("src/theme.css"),
         ":root { --fixture-accent: #315b7d; }\n",
@@ -1112,7 +1176,8 @@ fn brief_inputs_prompt_label_and_open_points_gate() {
         &[
             InputKind::Request,
             InputKind::Answers,
-            InputKind::Requirements
+            InputKind::Requirements,
+            InputKind::Investigation
         ]
     );
     assert_eq!(of_stage("brief"), Some(InputKind::Plan));
@@ -1352,7 +1417,11 @@ fn brief_with_ux_requires_acceptance_at_dial_50() {
         r#"{"dependencies":{"svelte":"^5.0.0"}}"#,
     )
     .unwrap();
-    std::fs::write(repo.join("index.html"), "<main>Fixture</main>\n").unwrap();
+    std::fs::write(
+        repo.join("index.html"),
+        "<!doctype html><html lang=\"en\"><body><main><h1>Fixture</h1><button type=\"button\">Save</button></main></body></html>\n",
+    )
+    .unwrap();
     std::fs::write(
         repo.join("src/theme.css"),
         ":root { --fixture-accent: #315b7d; }\n",

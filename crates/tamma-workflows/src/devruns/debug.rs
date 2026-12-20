@@ -50,6 +50,20 @@ pub const ROOT_CAUSE_REVIEW: &str = "root_cause_review";
 pub const FIX: &str = "fix";
 pub const VERIFY: &str = "verify";
 pub const REVIEW: &str = "review";
+/// Every stage of the flow, in order: each runs one AI turn ([`stage_prompt`]).
+pub const STAGE_IDS: [&str; 11] = [
+    INTAKE,
+    GATHER,
+    INSTRUMENT,
+    REPRODUCE,
+    HYPOTHESIZE,
+    EXPERIMENT,
+    ROOT_CAUSE,
+    ROOT_CAUSE_REVIEW,
+    FIX,
+    VERIFY,
+    REVIEW,
+];
 const COMPLETE: &str = "complete";
 const ESCALATE: &str = "escalate";
 const HALT: &str = "halt";
@@ -435,6 +449,9 @@ impl State {
                 question: w.question.clone(),
                 options: w.options.clone(),
                 questions: w.questions.clone(),
+                action_key: None,
+                assumed: false,
+                assumption_reason: None,
                 expires_at_ms: (w.expires_at_ms > 0).then_some(w.expires_at_ms),
             });
         }
@@ -465,6 +482,8 @@ impl State {
                 step_seq: self.steps + 1,
                 brief: self.brief(),
                 round: self.rounds,
+                brain_role: None,
+                file_issue: None,
             },
         }
     }
@@ -999,6 +1018,9 @@ impl State {
             question,
             options,
             questions,
+            action_key: None,
+            assumed: false,
+            assumption_reason: None,
             expires_at_ms,
         });
     }
@@ -1543,6 +1565,7 @@ mod tests {
         let backend = LocalBackend {
             kind: Kind::Debug,
             wait_secs: 0,
+            review_round_cap: crate::devruns::coding::DEFAULT_REVIEW_ROUND_CAP,
         };
         let blocked = StepReceipt::missing("wrangler", "offline");
         let s = State::initial(0).advance(Some(&blocked), 0);

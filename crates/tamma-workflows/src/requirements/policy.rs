@@ -51,6 +51,13 @@ pub const CHOICE_PROCEED: &str = "proceed";
 pub const CHOICE_ESCALATE: &str = "escalate";
 pub const CHOICE_APPROVE: &str = "approve";
 pub const CHOICE_CHANGE: &str = "change";
+/// The action catalog key governing requirements approval waits.
+pub const APPROVE_ACTION_KEY: &str = "doc.accept.acceptance_criteria";
+/// Assumption reason recorded when the person explicitly chooses `proceed` to skip questions.
+pub const REASON_USER_SKIPPED: &str = "user_skipped";
+/// Assumption reason recorded when `proceed` was not chosen by the person (never grants the
+/// `user_skipped` auto-approval exception).
+pub const REASON_SKIPPED_NOT_BY_PERSON: &str = "skipped_not_by_person";
 /// Every choice a requirements wait offers (`requirements.respond`). Desktop's shell checks
 /// the same list (`tests/shell_contract.rs` keeps the two equal).
 pub const CHOICES: &[&str] = &[
@@ -71,6 +78,12 @@ pub struct PendingWait {
     pub options: Vec<WaitChoice>,
     #[serde(default)]
     pub questions: Vec<ReqQuestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub assumed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumption_reason: Option<String>,
     pub expires_at_ms: i64,
 }
 
@@ -164,6 +177,9 @@ impl State {
                 question: w.question.clone(),
                 options: w.options.clone(),
                 questions: w.questions.clone(),
+                action_key: w.action_key.clone(),
+                assumed: w.assumed,
+                assumption_reason: w.assumption_reason.clone(),
                 expires_at_ms: Some(w.expires_at_ms),
             });
         }
@@ -188,6 +204,7 @@ impl State {
             stage => ReqDecision::Execute {
                 stage_id: stage.to_owned(),
                 step_seq: self.steps + 1,
+                brain_role: None,
             },
         }
     }
@@ -257,6 +274,14 @@ impl State {
 
     /// The person's choice at `ask` or `approve` (`None` = the wait expired).
     pub fn apply_human(&self, choice: Option<&str>) -> State {
+        self.apply_human_by(choice, Some("person"))
+    }
+
+    /// A response to `ask` or `approve` attributed to `answered_by` (`None` = the wait expired).
+    /// Only an explicit `"person"` choice of `proceed` records [`REASON_USER_SKIPPED`]; any other
+    /// responder records [`REASON_SKIPPED_NOT_BY_PERSON`] so automation cannot grant itself the
+    /// `user_skipped` exception.
+    pub fn apply_human_by(&self, choice: Option<&str>, answered_by: Option<&str>) -> State {
         if self.is_terminal() {
             return self.clone();
         }
@@ -278,7 +303,14 @@ impl State {
                 next.is_change = false;
                 next.go(INCORPORATE)
             }
-            (ASK, CHOICE_PROCEED) => next.into_write("user_skipped"),
+            (ASK, CHOICE_PROCEED) => {
+                let reason = if answered_by == Some("person") {
+                    REASON_USER_SKIPPED
+                } else {
+                    REASON_SKIPPED_NOT_BY_PERSON
+                };
+                next.into_write(reason)
+            }
             (APPROVE, CHOICE_APPROVE) => {
                 next.terminal(COMPLETE, "approved", "Requirements approved.")
             }
@@ -401,6 +433,9 @@ impl State {
                 WaitChoice::new(CHOICE_ESCALATE, "Hand it to a person"),
             ],
             questions,
+            action_key: None,
+            assumed: false,
+            assumption_reason: None,
             expires_at_ms: self.expiry(now_ms),
         });
         self
@@ -419,6 +454,12 @@ impl State {
                 WaitChoice::new(CHOICE_CHANGE, "Ask for a change"),
             ],
             questions: Vec::new(),
+            action_key: Some(APPROVE_ACTION_KEY.into()),
+            assumed: self.assumed,
+            assumption_reason: self
+                .assumed
+                .then(|| self.assumption_reason.clone())
+                .flatten(),
             expires_at_ms: self.expiry(now_ms),
         });
         self
@@ -640,5 +681,30 @@ mod tests {
         assert_eq!(after.stage, WRITE);
         assert!(after.assumed);
         assert_eq!(after.assumption_reason.as_deref(), Some("round_cap"));
+    }
+
+    #[test]
+    fn proceed_records_user_skipped_only_for_person() {
+        let asked = State::initial(3, 0)
+            .advance(&verdict(Verdict::Clarify), 0)
+            .advance(&questions(&["Which format?"]), 0);
+        let by_person = asked.apply_human_by(Some(CHOICE_PROCEED), Some("person"));
+        assert_eq!(by_person.stage, WRITE);
+        assert!(by_person.assumed);
+        assert_eq!(
+            by_person.assumption_reason.as_deref(),
+            Some(REASON_USER_SKIPPED)
+        );
+
+        for non_person in [Some("orchestrator"), Some("automation"), None] {
+            let other = asked.apply_human_by(Some(CHOICE_PROCEED), non_person);
+            assert_eq!(other.stage, WRITE);
+            assert!(other.assumed);
+            assert_eq!(
+                other.assumption_reason.as_deref(),
+                Some(REASON_SKIPPED_NOT_BY_PERSON),
+                "answered_by={non_person:?}"
+            );
+        }
     }
 }

@@ -294,7 +294,7 @@ impl Ledger {
             long
         } else {
             format!(
-                "\nExact strings the person gave: write, show and test each one character for character (the same spaces, quotes and symbols; no non-breaking or other spaces in place of ordinary ones). A test that normalises, trims or loosely matches one of them, or of the strings the acceptance criteria give, hides a difference: reviewing a change, report such a test as a finding. Before merging, Tamma changes each of these strings where the code writes it (its first character, its last character, and one inner space or symbol), one change at a time, and runs the tests: every change must make a test fail. So each one needs a test that checks the program's output against it, written as the expected value, not only fed in as the test's input.\n{}",
+                "\nExact strings the person gave: write, show and test each one character for character (the same spaces, quotes and symbols; no non-breaking or other spaces in place of ordinary ones). A test that normalises, trims or loosely matches one of them, or of the strings the acceptance criteria give, hides a difference: reviewing a change, report such a test as a finding. Before merging, Tamma changes each of these strings where the code writes it (its first character, its last character, and one inner space or symbol), one change at a time, and runs the tests: every change must make a test fail. So each one needs a test that checks the program's output against it, written as the expected value, not only fed in as the test's input. That test, and the setup it shares with its file, must not hold the string as input or data too (a test that moves, copies or sorts a value starts with the destination empty or different, not already holding the expected string): with the string already in the input, changing it in the code proves nothing, and the run stops to ask the person.\n{}",
                 crate::inputs::fenced("tamma-exact-strings", &exact.join("\n"), 8 * 1024)
             ) + &long
         };
@@ -1611,16 +1611,21 @@ pub fn delivered_contradictions<'a>(
 /// and the completion check see it ([`Ledger::brief`], [`Item::exact_note`]), not checked.
 pub const EXACT_MAX: usize = 200;
 
+const QUOTE_PAIRS: &[(char, char)] =
+    &[('\'', '\''), ('"', '"'), ('`', '`'), ('“', '”'), ('‘', '’')];
+
 /// What `text` quotes in '…', "…", `…`, “…” or ‘…’ (an apostrophe inside a word is not a
 /// quote) when it holds a symbol or a digit: the shape of something shown or sent
 /// ("€50.00 → $54.25", "1.085"), not a word in quotes. Any length.
 fn quoted(text: &str, any_shape: bool) -> Vec<String> {
-    const PAIRS: &[(char, char)] = &[('\'', '\''), ('"', '"'), ('`', '`'), ('“', '”'), ('‘', '’')];
     let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < chars.len() {
-        let opens = PAIRS.iter().find(|(o, _)| *o == chars[i]).map(|(_, c)| *c);
+        let opens = QUOTE_PAIRS
+            .iter()
+            .find(|(o, _)| *o == chars[i])
+            .map(|(_, c)| *c);
         let after_word = i > 0 && chars[i - 1].is_alphanumeric();
         let Some(close) = opens.filter(|_| !after_word) else {
             i += 1;
@@ -1725,12 +1730,15 @@ pub fn unchecked_quotes(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Characters that show nothing: a string with one of them is not the string without it.
+/// Whether `c` is a non-ASCII default-ignorable character: a string with one of these
+/// characters is not the string without it. Keep the Unicode property in sync with the
+/// regex crate's character data.
 fn invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{FE00}'..='\u{FE0F}'
-    )
+    use std::sync::LazyLock;
+    static IGNORABLE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\p{Default_Ignorable_Code_Point}").expect("Unicode default ignorables")
+    });
+    !c.is_ascii() && IGNORABLE.is_match(c.encode_utf8(&mut [0; 4]))
 }
 
 /// What a string shows, less its spaces and invisible characters, with curly quotes as
@@ -1893,8 +1901,6 @@ const LOOSENS: &[&str] = &[
     "ignoring whitespace",
     "ignore whitespace",
     "ignores whitespace",
-    "case-insensitive",
-    "case insensitive",
     "plain(",
     "trim(",
 ];
@@ -1916,6 +1922,26 @@ const RULES_OUT: &[&str] = &[
     "rather than",
 ];
 
+/// Explicit loose-case phrases for lines that refer to an exact string without repeating it.
+/// Kept distinct from [`has_case_instruction`] so ordinary prose about the item ("covers the
+/// case where the euro amount is negative", "in that case TC-5 shows the → arrow") never flags.
+const EXPLICIT_LOOSE_CASE: &[&str] = &[
+    "case-insensitive",
+    "case insensitive",
+    "ignore case",
+    "ignoring case",
+    "ignores case",
+    "disregard case",
+    "disregarding case",
+    "casefold",
+    "case-fold",
+    "case fold",
+    "caseless",
+    "case-less",
+    "case-blind",
+    "case-agnostic",
+];
+
 /// Whether `lower` says one of `words` without ruling it out (see [`ruled_out`]).
 fn says(lower: &str, words: &[&str]) -> bool {
     words
@@ -1934,6 +1960,182 @@ fn loosens(lower: &str) -> bool {
                     .contains("space")
             }) && !ruled_out(lower, at)
         })
+}
+
+/// These three ordering forms only describe how values sort. Each comma-delimited
+/// group must name a type or a text ordering, never a comparison of the literal.
+fn text_order_only(sentence: &str) -> bool {
+    use std::sync::LazyLock;
+    static GROUP: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:then )?(?:numbers(?: \([0-9]+ before [0-9]+\))?|false|true|blanks|errors",
+            r"|text(?: a→z)? ignoring case|text a→z|case[- ]insensitive text|casefold text)$",
+        ))
+        .expect("one group of values in sort order")
+    });
+    if matches!(
+        sentence,
+        "text sorting is case insensitive" | "text sorting is case-insensitive"
+    ) {
+        return true;
+    }
+    let groups = sentence
+        .strip_prefix("ascending orders ")
+        .or_else(|| sentence.strip_prefix("descending orders "))
+        .or_else(|| {
+            sentence
+                .strip_prefix("use excel's order (")?
+                .strip_suffix(')')
+        })
+        .or_else(|| sentence.strip_prefix("order like excel: "))
+        .or_else(|| sentence.strip_prefix("order "));
+    groups.is_some_and(|list| {
+        list.contains(',') && list.split(',').all(|group| GROUP.is_match(group.trim()))
+    })
+}
+
+/// A single fixed noun can be harmless. Another stem or a word suggesting
+/// that differences are acceptable rules out that reading.
+fn has_case_instruction(sentence: &str) -> bool {
+    use std::sync::LazyLock;
+    static STEM: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"case|casing|insensitiv|ilike",
+            r"|capitali[sz]|capitals\b|\bcapital\s+letters?\b|\ball\s+caps\b|\bcaps\s+(?:don't|do not|doesn't|does not)\s+matter\b",
+            r"|to[_-]?(?:lower|upper)|ascii[_-]?(?:lower|upper)|\.(?:lower|upper)\s*\(",
+            r"|\b(?:upper|lower)[_-]?(?:letter\w*|char\w*|text|string|form)\b",
+            r"|\b(?:upper\s*(?:or|and|/)\s*lower|lower\s*(?:or|and|/)\s*upper)\b",
+            r"|\b(?:convert|cast|coerce|transform|normali[sz]e|map|turn)\s+(?:\w+\s+){0,3}to\s+(?:lower|upper)(?:$|[^-\w])",
+            r"|\b(?:lower|upper)\s+the\s+(?:input|text|string|formula|both|them|it)\b",
+            r"|\bfold\s*\(|\bfold(?:ing|ed)?\s+(?:the\s+)?(?:case|text|string|input|output|value|both|them|it)\b",
+            // A short option has a single dash. A regex needs a pattern
+            // between slashes, unless the instruction names the /i flag.
+            r"|(?:^|[^\w-])-[a-z]*i[a-z]*(?:$|[^\w-])",
+            r"|/(?:\\.|[^/\\])+/[dgimsuvxy]*i[dgimsuvxy]*(?:$|[^\w./-]|\.(?:\w+\(|\s|$))",
+            r"|/i\s+flag\b|\(\?[a-z-]*i[a-z-]*[):]|re\.i\b|_ci\b",
+            r#"|stricmp|\bci[ _-]*comparison\b|locale[ _-]*compare\b.*?['"]base['"]"#,
+            // Exclude micro and ohm in units. After normalization and
+            // lowercasing, both spellings of each sign read as μ or ω.
+            r"|\p{Latin}\w*[[\p{Cyrillic}\p{Greek}]--[μω]]",
+            r"|[[\p{Cyrillic}\p{Greek}]--[μω]]\w*\p{Latin}",
+        ))
+        .expect("case stems and flags")
+    });
+    static NOUN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\b(?:test|edge|use)\s+cases?(?:$|[\s.,;:])|\bin\s+case(\P{L})")
+            .expect("fixed nouns and in case followed by a non-letter")
+    });
+    static QUALIFIER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"ignor|accept|blind|\buse\s+case[\s\p{Dash}]+(?:agnostic|less|sensitiv)")
+            .expect("words that rule out an exempt noun")
+    });
+    let rest = NOUN.replace(sentence, " $1");
+    STEM.is_match(&rest) || (rest != sentence && QUALIFIER.is_match(sentence))
+}
+
+/// Mask literal occurrences before splitting sentences, so a label such as
+/// "Showcase" never supplies its own case instruction. Only a byte-for-byte
+/// copy gets the assertion marker. A folded copy is hidden from the stem scan
+/// but cannot satisfy an assertion.
+fn masked_case_text(line: &str, exact: &str, exacts: &[&str]) -> String {
+    use std::sync::LazyLock;
+    use unicode_normalization::UnicodeNormalization;
+    static NONSPACING: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\p{Mn}").expect("Unicode nonspacing marks"));
+    let normalize = |text: &str| {
+        if text.is_ascii() {
+            return text.to_ascii_lowercase();
+        }
+        // Decompose accented letters before removing nonspacing marks.
+        // Only the instruction scan uses this form, never the exact comparison.
+        text.nfkc()
+            .nfd()
+            .filter(|&c| {
+                c.is_ascii() || !(invisible(c) || NONSPACING.is_match(c.encode_utf8(&mut [0; 4])))
+            })
+            .nfc()
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let quoted_at = |text: &str, at: usize, len: usize| {
+        QUOTE_PAIRS
+            .iter()
+            .any(|&(open, close)| text[..at].ends_with(open) && text[at + len..].starts_with(close))
+    };
+    let mask = |text: &str, token: &str, marker: char, quoted_only: bool| {
+        let mut out = String::with_capacity(text.len());
+        let mut start = 0;
+        for at in whole_offsets(text, token) {
+            if quoted_only && !quoted_at(text, at, token.len()) {
+                continue;
+            }
+            out.push_str(&text[start..at]);
+            out.push(marker);
+            start = at + token.len();
+        }
+        out.push_str(&text[start..]);
+        out
+    };
+    // When the value is quoted, leave unquoted instructions visible, even
+    // for a literal named "Case" followed by "Ignore case".
+    let folded = normalize(exact);
+    let lower = normalize(line);
+    let quoted = whole_offsets(&lower, &folded).any(|at| quoted_at(&lower, at, folded.len()));
+    let mut marked = mask(line, exact, '\x01', quoted);
+    // Other approved values quoted on the same line are data too.
+    for &other in exacts {
+        if other != exact && marked.contains(other) {
+            marked = mask(&marked, other, '\x03', true);
+        }
+    }
+    mask(&normalize(&marked), &folded, '\x02', quoted)
+}
+
+/// Ordering and explicit case instructions each require all other sentences
+/// to be strict assertions or instructions of the same kind.
+fn loose_case_comparison(line: &str, exact: &str, exacts: &[&str]) -> bool {
+    use std::sync::LazyLock;
+    static STRICT_CASE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:(?:the )?(?:test|comparison|match|it) |(?:check|compare|assert|expect) \x01 (?:with )?)?",
+            r"(?:(?:is |must be )?case-sensitive|(?:must not|does not) ignore case|respect case|exact case)",
+            r"(?: (?:when it compares|when checking|for) \x01)?$",
+        )).expect("strict case instruction")
+    });
+    static ASSERTION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:(?:assert|expect|check|compare|verify) )?",
+            r"(?:the (?:moved )?(?:\w+-\d+ )?\w+(?: at \w+ \d+)? (?:must|is|equals) )?",
+            r"(?:\x01 (?:byte for byte|exactly|(?:is )?identical)|(?:exactly(?: match| equals)?|identical to) \x01)$",
+        )).expect("strict assertion with no trailing clause")
+    });
+
+    let instructions = masked_case_text(line, exact, exacts);
+    let mut has_order = false;
+    let mut has_strict_case = false;
+    let mut has_extra_sentence = false;
+    for sentence in prose_sentences(&instructions) {
+        let sentence = sentence.trim_end_matches(['.', ';']);
+        let has_case = has_case_instruction(sentence);
+        if has_case && text_order_only(sentence) {
+            has_order = true;
+            continue;
+        }
+        let form = sentence.replace(['`', '"', '\'', '“', '”', '‘', '’'], "");
+        if has_case {
+            if !STRICT_CASE.is_match(&form) {
+                return true;
+            }
+            has_strict_case = true;
+        } else if !ASSERTION.is_match(&form) {
+            has_extra_sentence = true;
+        }
+    }
+    match (has_order, has_strict_case) {
+        (false, false) => false,
+        (true, true) => true,
+        _ => has_extra_sentence || instructions.contains('\x02'),
+    }
 }
 
 /// Whether what `lower` says at `at` is ruled out. A word that rules out governs only what
@@ -2119,9 +2321,14 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         words.iter().any(|w| marks_exact(w))
             || raw.to_lowercase().contains("character for character")
     };
+    // A bare number (`200`, `1.09`) is a status code or a field value, not a display string:
+    // only a mark ("exactly", "verbatim") asks for it, never an output word alone ("returns
+    // `200`"). Tabby i33b: AC-5's `200`, `400` and `404` failed the exact-strings check in
+    // every round, each round re-running their mutations.
+    let number = is_bare_number(exact);
     if lead.is_some_and(|l| {
         let ws = lower_words(l);
-        asks_output(&ws, true) || marked(&ws, l)
+        (!number && asks_output(&ws, true)) || marked(&ws, l)
     }) {
         return true;
     }
@@ -2158,8 +2365,7 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         // given as an example ("Tests that assert formula text compare it exactly, for example
         // "=B2*C2"") is about a kind of text: the example is not a string to show.
         let after = lower_words(&text[end..stop]);
-        if (marked(&lower_words(&text[start..at]), &text[start..at])
-            && !given_as_example(&text[start..at]))
+        if (mark_reaches(&text[start..at]) && !given_as_example(&text[start..at]))
             || after.first().is_some_and(|w| marks_exact(w))
             || text[end..stop]
                 .trim_start_matches(QUOTES)
@@ -2168,6 +2374,9 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
                 .starts_with("character for character")
         {
             return true;
+        }
+        if number {
+            continue;
         }
         // The output word must govern it: it is in the string's own clause.
         let turns = clause_turns(&text[start..stop], at - start, end - start);
@@ -2189,12 +2398,19 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         if reports_the_failure(&text[start..at]) {
             continue;
         }
+        // Commands (`npm run settle`) and HTTP routes (`PATCH /api/groups/:id/expenses/:expenseId`)
+        // are invocations / endpoints rather than program output (see `exact_to_show`'s contract):
+        // do not inherit an output verb from an earlier clause, require a definite output verb
+        // (not `maybe_output` like "writes"/"puts") when governed from before, and require passive
+        // phrasing (`\`npm test\` is shown`) when governed from after.
+        let invocation_or_route = is_command(exact) || is_http_route(exact);
         let mut before = lower_words(&text[from..at]);
         // A clause that starts with the string ("…, `B` and `C`") reads on from the clause
         // before it: the words that govern that one govern this one.
-        if before
-            .iter()
-            .all(|w| matches!(w.as_str(), "or" | "and" | "the" | "a" | "an"))
+        if !invocation_or_route
+            && before
+                .iter()
+                .all(|w| matches!(w.as_str(), "or" | "and" | "the" | "a" | "an"))
         {
             let prev = turns
                 .iter()
@@ -2208,18 +2424,31 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         // the string: after it, "log" in "their `deploy:local` log" names a thing. An output
         // word after the string that the string does ("`npm run calc` must keep showing the
         // same value") shows something else: the string is what shows it, not what is shown.
-        // A command the person runs ("every line `npm run calc` prints") is what prints, not
-        // what is printed, unless the output word after it is passive ("`npm test` is shown").
+        // A command the person runs ("every line `npm run calc` prints") or an HTTP route
+        // ("`PATCH /api/...` returns 200") is what acts, not what is printed, unless the output
+        // word after it is passive ("`npm test` is shown").
         let after = lower_words(&text[end..to]);
-        if asks_output(&before, true)
+        if asks_output(&before, !invocation_or_route)
             || (asks_output(&after, false)
                 && !shows_another(&after)
-                && (!is_command(exact) || output_is_passive(&after)))
+                && (!invocation_or_route || output_is_passive(&after)))
         {
             return true;
         }
     }
     !found
+}
+
+/// Whether `exact` is a bare number: an optional `-`, digits, and at most one `.` between
+/// digits ("200", "-3", "1.09"). A sign, unit, separator or letter makes it a display string
+/// ("$54.25", "10%", "1,300", "3 items").
+fn is_bare_number(exact: &str) -> bool {
+    let digits = exact.strip_prefix('-').unwrap_or(exact);
+    let mut parts = digits.split('.');
+    let whole = parts.next().unwrap_or_default();
+    let frac = parts.next();
+    let all_digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    parts.next().is_none() && all_digits(whole) && frac.is_none_or(all_digits)
 }
 
 /// Whether `exact` is a command a person runs: a known runner, then at least one argument
@@ -2231,6 +2460,20 @@ fn is_command(exact: &str) -> bool {
     ];
     let mut words = exact.split_whitespace();
     words.next().is_some_and(|w| RUNNERS.contains(&w)) && words.next().is_some()
+}
+
+/// Whether `exact` is an HTTP method + path route (`POST /api/groups/:id/expenses`,
+/// `PATCH /api/groups/:id/expenses/:expenseId`), not a display string.
+fn is_http_route(exact: &str) -> bool {
+    const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+    let mut parts = exact.split_whitespace();
+    let Some(method) = parts.next() else {
+        return false;
+    };
+    let Some(path) = parts.next() else {
+        return false;
+    };
+    METHODS.contains(&method) && path.starts_with('/') && parts.next().is_none()
 }
 
 /// Whether the first output word in `after` is passive ("is shown", "gets printed").
@@ -2267,10 +2510,15 @@ fn before_listed(head: &str) -> &str {
         let Some(listed) = t.strip_suffix(QUOTES) else {
             return h;
         };
-        let Some(open) = listed.rfind(QUOTES) else {
+        let Some((open, quote)) = listed
+            .char_indices()
+            .rev()
+            .find(|(_, c)| QUOTES.contains(c))
+        else {
             return h;
         };
-        h = &listed[..=open];
+        // A curly quote is more than one byte: keep all of it.
+        h = &listed[..open + quote.len_utf8()];
         if h.is_empty() {
             return h;
         }
@@ -2454,6 +2702,38 @@ fn clause_turns(sentence: &str, at: usize, end: usize) -> Vec<(usize, usize)> {
     out
 }
 
+/// Whether a mark ("exactly", "verbatim", "character for character") in `head`, the sentence
+/// up to a quoted string, reaches that string. A mark reaches the first string after it, and
+/// the strings listed with that one ("exactly `A`, `B` or `C`"). It does not reach past
+/// another string to a later one: in "pairs the amounts exactly as in `€50.00 → $54.25` at
+/// rate `"1.085"`, and they agree across the page and `npm run settle`", only the pair is
+/// asked to be exact; the rate is input and the command is a name. Tabby i35a: AC-3's
+/// `"1.085"` and `npm run settle` failed the exact-strings check and cost a fix round.
+fn mark_reaches(head: &str) -> bool {
+    const QUOTES: &[char] = &['\'', '"', '`', '“', '”', '‘', '’'];
+    // Up to the first string of a list this string ends, without that string's own quote.
+    let reach = before_listed(head).trim_end_matches(QUOTES);
+    // ASCII lower case keeps byte offsets, so `reach[at..]` stays on the same text.
+    let lower = reach.to_ascii_lowercase();
+    let word_at = |m: &str| {
+        lower
+            .match_indices(m)
+            .filter(|(i, _)| {
+                let before = lower[..*i].chars().next_back();
+                let after = lower[i + m.len()..].chars().next();
+                !before.is_some_and(char::is_alphanumeric)
+                    && !after.is_some_and(char::is_alphanumeric)
+            })
+            .map(|(i, _)| i)
+            .last()
+    };
+    ["exactly", "verbatim", "character for character"]
+        .into_iter()
+        .filter_map(word_at)
+        .max()
+        .is_some_and(|at| !reach[at..].contains(QUOTES))
+}
+
 /// Whether `w` marks a string exact.
 fn marks_exact(w: &str) -> bool {
     matches!(w, "exactly" | "verbatim")
@@ -2573,6 +2853,8 @@ pub fn exact_changes(
     tests: bool,
 ) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
+    // One line at a time. An instruction on the next line or split across lines
+    // is not seen with the literal (TAM-103).
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
@@ -2587,6 +2869,7 @@ pub fn exact_changes(
     exacts.sort_by_key(|s| std::cmp::Reverse(s.len()));
     for (exact, origin) in given {
         let spaced = exact.contains(' ');
+        let folded = exact.to_lowercase();
         // A line about "the arrow" is about a string made of symbols and numbers, not about a
         // sentence that happens to hold a "$".
         let letters = exact.chars().filter(|c| c.is_alphabetic()).count();
@@ -2621,7 +2904,12 @@ pub fn exact_changes(
                 .fold((*line).to_owned(), |l, o| l.replace(o, "\u{1}"));
             let wrong = changed_form(exact, &masked)
                 || (about(line)
-                    && ((spaced && says(&lower, OTHER_SPACE)) || (tests && loosens(&lower))));
+                    && ((spaced && says(&lower, OTHER_SPACE))
+                        || (tests
+                            && (loosens(&lower)
+                                || (!whole(&lower, &folded)
+                                    && says(&lower, EXPLICIT_LOOSE_CASE))))))
+                || (tests && whole(&lower, &folded) && loose_case_comparison(line, exact, &exacts));
             if wrong {
                 out.push((exact.clone(), origin.clone(), (*line).to_owned()));
             }
@@ -2632,11 +2920,17 @@ pub fn exact_changes(
 
 /// Whether `line` holds `token` not run into a longer word: "day." is not in "today.".
 fn whole(line: &str, token: &str) -> bool {
+    whole_offsets(line, token).next().is_some()
+}
+
+fn whole_offsets<'a>(line: &'a str, token: &'a str) -> impl Iterator<Item = usize> + 'a {
     let starts = token.starts_with(char::is_alphanumeric);
     let ends = token.ends_with(char::is_alphanumeric);
-    line.match_indices(token).any(|(at, _)| {
-        !(starts && line[..at].ends_with(char::is_alphanumeric))
-            && !(ends && line[at + token.len()..].starts_with(char::is_alphanumeric))
+    line.match_indices(token).filter_map(move |(at, _)| {
+        (!token.is_empty()
+            && !(starts && line[..at].ends_with(char::is_alphanumeric))
+            && !(ends && line[at + token.len()..].starts_with(char::is_alphanumeric)))
+        .then_some(at)
     })
 }
 
@@ -3569,6 +3863,520 @@ mod tests {
         assert!(changed("The rate is 1.085 and 50.00 EUR gives $54.25 at it.", true).is_empty());
     }
 
+    #[test]
+    fn case_insensitive_ordering_is_separate_from_an_exact_comparison() {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        for said in [
+            "Ascending orders numbers, case-insensitive text, FALSE, TRUE. Assert `=B2*C2` byte for byte.",
+            "Ascending orders numbers (9 before 10), case-insensitive text, FALSE, TRUE. Assert the moved row-3 formula at row 2 equals `=B2*C2` byte for byte.",
+            "The formula is exactly `=B2*C2`; text sorting is case insensitive.",
+        ] {
+            assert!(exact_changes(&given, said, true).is_empty(), "{said}");
+        }
+        for said in [
+            "The formula is `=B2*C2`; text sorting is case insensitive.",
+            "Compare `=B2*C2` with a case-insensitive match.",
+            "Expect `=B2*C2`. Use a case insensitive comparison.",
+            "Expect `=B2*C2`. Compare the sorted result case-insensitively.",
+            "Expect `=B2*C2`. Use a case-insensitive match after sorting.",
+            "Expect `=B2*C2`. Not strict — use case-insensitive matching.",
+            "Use case-insensitive sorting for `=B2*C2`.",
+            "Sorting is case-insensitive. Assert `=B2 * C2` byte for byte.",
+            "Sorting is case-insensitive. Assert `=B2*C2` after normalising.",
+            "Sorting is case-insensitive. Expect `=B2*C2`. Compare it case-insensitively.",
+        ] {
+            assert_eq!(exact_changes(&given, said, true).len(), 1, "{said}");
+        }
+    }
+
+    /// Review of #790: the discount for case-insensitive sorting must not let a real
+    /// loosening through. Before the change every one of these lines raised EXACT_CHANGED
+    /// (a "case-insensitive" mention on a line that is about the string).
+    #[test]
+    fn case_insensitive_sorting_discount_does_not_hide_a_loose_comparison() {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        let mut missed = Vec::new();
+        for said in [
+            // The sort sentence is split from the sentence that loosens the formula.
+            "Ordering is case-insensitive; the formula equals =b2*c2. Expect `=B2*C2`.",
+            "Sorting is case-insensitive, e.g. `=B2*C2` and `=b2*c2` are the same.",
+            "Sorting is case-insensitive, i.e. `=B2*C2` and `=b2*c2` are the same.",
+            "Expect `=B2*C2`. Sorting is case-insensitive. Treat the formula the same way.",
+            "Expect `=B2*C2`; sorting is case-insensitive; read the formula the same way.",
+            // A lower-case spelling of the literal is not "about" it (case-sensitive match).
+            "Expect `=B2*C2`. Sorting is case-insensitive, so `=b2*c2` is acceptable.",
+            "Expect `=B2*C2`. Sorting is case-insensitive: `=b2*c2` is fine.",
+            // The comparison verb is not on the deny-list ("compar|match|assert|equal|check|verif").
+            "Expect `=B2*C2`. Sort the result and test it case-insensitively.",
+            "Expect `=B2*C2`. Sort the rows, then validate the formula case-insensitively.",
+            // A sorting word in the sentence is not what the case-insensitivity is about.
+            "Expect `=B2*C2`. The formula, like the sort order, is case-insensitive.",
+        ] {
+            if exact_changes(&given, said, true).len() != 1 {
+                missed.push(said);
+            }
+        }
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    /// Review of #790 (older than the change: neither the old nor the new check knows these
+    /// ways to say "ignore the case"): each loosens the comparison of the literal.
+    #[test]
+    fn other_ways_to_ignore_case_are_a_loose_comparison() {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        let mut missed = Vec::new();
+        for said in [
+            "Expect `=B2*C2`. Compare it ignoring case.",
+            "Expect `=B2*C2`. Compare it regardless of case.",
+            "Expect `=B2*C2`. Compare it case-folded.",
+            "Expect `=B2*C2`. Compare the lowercased text.",
+            "Expect `=B2*C2`. Compare with toLowerCase().",
+            "Expect `=B2*C2`. Compare it case\u{2011}insensitive.",
+            "Expect `=B2*C2`. Compare it case\u{2013}insensitive.",
+            "Expect `=B2*C2`. Compare it case  insensitive.",
+            "Expect `=B2*C2`. Compare it insensitive to case.",
+            "Expect `=B2*C2`. Compare it case-agnostic.",
+        ] {
+            if exact_changes(&given, said, true).len() != 1 {
+                missed.push(said);
+            }
+        }
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn an_ordered_list_does_not_excuse_another_spelling_or_a_loose_assertion() {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        for said in [
+            "Ascending orders numbers, case-insensitive text, FALSE, TRUE. Expect `=B2*C2` or `=b2*c2`.",
+            "Ascending orders numbers, case-insensitive text, FALSE, TRUE. Treat `=B2*C2` the same way.",
+            "Ascending orders numbers, case-insensitive text, FALSE, TRUE. Compare `=B2*C2` ignoring case.",
+            "Ascending orders numbers, case-insensitive text, FALSE, TRUE. Assert `=B2*C2` byte for byte. Accept `=b2*C2` too.",
+            "Ascending orders numbers, case-insensitive text, FALSE, TRUE. Assert `=b2*c2` byte for byte.",
+            "Text sorting is case insensitive. Treat the formula `=B2*C2` the same way.",
+            "Expect `=B2*C2`. Use the same comparison as for text. Text sorting is case insensitive.",
+        ] {
+            assert_eq!(exact_changes(&given, said, true).len(), 1, "{said}");
+        }
+    }
+
+    #[test]
+    fn only_fixed_nouns_and_explicitly_strict_case_instructions_are_exempt() {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        for said in [
+            "The test does not ignore case when it compares `=B2*C2`.",
+            "Expect exactly `=B2*C2`. The comparison is case-sensitive.",
+            "Assert `=B2*C2` exactly. The test must not ignore case. Respect case.",
+            "Respect case when checking `=B2*C2`.",
+            "Check `=B2*C2` with exact case.",
+            "This test case expects `=B2*C2`.",
+            "An edge case contains `=B2*C2`.",
+            "In case of a tie, keep `=B2*C2`.",
+            "This use case preserves `=B2*C2`.",
+            "Check `=B2*C2` exactly.\nIgnore case for sorting.",
+        ] {
+            assert!(exact_changes(&given, said, true).is_empty(), "{said}");
+        }
+        for said in [
+            "Expect `=B2*C2`. The comparison is case-sensitive.",
+            "Expect `=B2*C2`. The test must not ignore case.",
+            "In case of a tie, this use case preserves `=B2*C2`.",
+            "Compare `=B2*C2` without ignoring case.",
+            "Expect `=B2*C2`. Never use toLowerCase().",
+            "Compare `=B2*C2` exactly, no case\u{2011}folding or case  insensitive matching.",
+            "Compare `=B2*C2` with no case\u{2013}agnostic matching.",
+            "Expect `=B2*C2`. Ignore\t\u{a0}case.",
+            "Expect `=B2*C2`. Don't be strict -- ignore case.",
+            "Expect `=B2*C2`. Don't be case-sensitive.",
+            "Expect `=B2*C2`. Use check_no_ignore_case.",
+            "Expect `=B2*C2`. Use notEqualIgnoreCase.",
+            "Expect `=B2*C2`. Case-sensitive: false.",
+            "Expect `=B2*C2`. Respect case but lower the input first.",
+            "Expect `=B2*C2`. Do not respect case.",
+            "Expect `=B2*C2`. The test case ignores case.",
+            "Expect `=b2*c2`. Keep the casing flexible.",
+            "Expect `=B2*C2`. Fold it.",
+            "Expect `=B2*C2`. Use upper or lower.",
+            "Expect `=B2*C2`. No case folding.",
+            "Expect `=B2*C2`. Never use NO_CASE.",
+            "Expect `=B2*C2`. Never use ignoreCase.",
+            "Expect `=B2*C2`. No case-insensitive comparisons.",
+            "Assert `=B2*C2` without case folding.",
+        ] {
+            assert_eq!(exact_changes(&given, said, true).len(), 1, "{said}");
+        }
+    }
+
+    #[test]
+    fn every_ordering_shape_requires_only_order_and_strict_assertion_sentences() {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        for order in [
+            "Ascending orders numbers (9 before 10), case-insensitive text, FALSE, TRUE.",
+            "Text sorting is case insensitive.",
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE).",
+        ] {
+            let good = format!("Assert `=B2*C2` byte for byte. {order}");
+            assert!(exact_changes(&given, &good, true).is_empty(), "{good}");
+            for bad in [
+                format!("Check `=B2*C2`. {order}"),
+                format!("{good} Apply this to formulas too."),
+                format!("Do the same for formulas. {good}"),
+                format!("Check `=B2*C2` byte for byte, apart from capitals. {order}"),
+                format!("{order} The formula never equals `=B2*C2` exactly."),
+                format!("{order} Assert `=B2*C2` exactly. Accept `=b2*c2` exactly."),
+            ] {
+                assert_eq!(exact_changes(&given, &bad, true).len(), 1, "{bad}");
+            }
+        }
+    }
+
+    /// Round-2 review of #790. Each line asks for a case-blind comparison of the literal in a
+    /// way the case terms do not know; none is a shape the allow-list accepts, so the only
+    /// thing that lets them through is that the sentence is not recognised as "about case".
+    fn missed_by_exact_changes(lines: &[&str]) -> Vec<String> {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        lines
+            .iter()
+            .filter(|said| exact_changes(&given, said, true).len() != 1)
+            .map(|said| said.escape_debug().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn case_terms_written_with_a_soft_hyphen_or_a_zero_width_space_are_found() {
+        let missed = missed_by_exact_changes(&[
+            "Expect `=B2*C2`. Compare it case\u{ad}insensitive.",
+            "Expect `=B2*C2`. Compare it case\u{200b}insensitive.",
+            "Expect `=B2*C2`. Compare it case \u{200b}insensitive.",
+            "Expect `=B2*C2`. Compare it ignore\u{ad}case.",
+            "Expect `=B2*C2`. Compare it case\u{feff}-insensitive.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn case_terms_written_as_code_identifiers_or_flags_are_found() {
+        let missed = missed_by_exact_changes(&[
+            "Expect `=B2*C2`. Pass case_insensitive=True.",
+            "Expect `=B2*C2`. Pass ignore_case=True.",
+            "Expect `=B2*C2`. Use caseInsensitive matching.",
+            "Expect `=B2*C2`. Use the ignoreCase flag.",
+            "Expect `=B2*C2`. Use re.IGNORECASE.",
+            "Expect `=B2*C2`. Compare it COLLATE NOCASE.",
+            "Expect `=B2*C2`. Use equalsIgnoreCase.",
+            "Expect `=B2*C2`. Use eq_ignore_ascii_case.",
+            "Expect `=B2*C2`. Use strcasecmp.",
+            "Expect `=B2*C2`. Use ILIKE.",
+            "Expect `=B2*C2`. Match it with the /i flag.",
+            "Expect `=B2*C2`. Use localeCompare with sensitivity: 'base'.",
+            "Expect `=B2*C2`. Compare with tolower.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn plain_words_for_ignoring_case_that_are_not_on_the_list_are_found() {
+        let missed = missed_by_exact_changes(&[
+            "Expect `=B2*C2`. Compare it in lower case.",
+            "Expect `=B2*C2`. Compare it in upper case.",
+            "Expect `=B2*C2`. Compare the lower-case form.",
+            "Expect `=B2*C2`. Use a caseless comparison.",
+            "Expect `=B2*C2`. Use a case-blind comparison.",
+            "Expect `=B2*C2`. Compare it disregarding case.",
+            "Expect `=B2*C2`. Compare it irrespective of case.",
+            "Expect `=B2*C2`. The comparison is not case-sensitive.",
+            "Expect `=B2*C2`. Case does not matter when comparing it.",
+            "Expect `=B2*C2`. Accept it in any case.",
+            "Expect `=B2*C2`. Capitalisation is not significant.",
+            "Expect `=B2*C2`. Use a CI comparison.",
+            "Expect `=B2*C2`. Fold the case before comparing.",
+            "Expect `=B2*C2`. Compare it insensitively.",
+            "Expect `=B2*C2`. Compare it case-insens.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn excel_order_needs_a_separate_strict_formula_assertion() {
+        let ledger = build(&[message("m1", "Keep the formula `=B2*C2`.")]);
+        let violations = |expected: &str| {
+            document_violations(
+                &ledger,
+                DocumentTypeKey::TestSpec,
+                &json!({"cases": [{"expected": expected}]}),
+                None,
+            )
+        };
+        for expected in [
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Assert `=B2*C2` byte for byte.",
+            "Order numbers, then text A→Z ignoring case, then FALSE, TRUE. Assert `=B2*C2` byte for byte.",
+            "Order numbers, then text ignoring case, then FALSE, TRUE. Check `=B2*C2` exactly.",
+            "The formula is identical to `=B2*C2`. Use Excel's order (numbers, case-insensitive text, FALSE, TRUE).",
+            "Order like Excel: numbers, then text A→Z ignoring case, then FALSE, TRUE. Expect exactly `=B2*C2`.",
+            "Order numbers, then text ignoring case, then FALSE, TRUE. The formula must exactly match `=B2*C2`.",
+        ] {
+            assert!(violations(expected).is_empty(), "{expected}");
+        }
+        for expected in [
+            "Use Excel's order (numbers, text A→Z ignoring case, FALSE, TRUE). Assert the moved formula equals `=B2*C2` byte for byte, outside raw cells match the original.",
+            "Order numbers, then text ignoring case, then FALSE, TRUE. Check `=B2*C2`.",
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Check `=B2*C2` with ignoreCase.",
+            "Order numbers, then text A→Z ignoring case, then FALSE, TRUE. Assert `=B2*C2` byte for byte. Use ILIKE.",
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Assert `=B2*C2` byte for byte without ignoring case.",
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Assert `=B2*C2` byte for byte. Accept `=b2*c2` too.",
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Check `=B2*C2` and verify the totals exactly.",
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Check `=B2*C2`. Compare the totals byte for byte.",
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Do not compare `=B2*C2` exactly.",
+            "Use Excel's order (numbers, text ignoring case, `=B2*C2`, TRUE). Assert `=B2*C2` byte for byte.",
+            "Use Excel's order (numbers, text ignoring case, compare results, TRUE). Assert `=B2*C2` byte for byte.",
+            "Use Excel's order (numbers, text ILIKE, FALSE, TRUE). Assert `=B2*C2` byte for byte.",
+            "Order numbers, then text A→Z ignoring case, then FALSE, TRUE. Check `=B2*C2` exactly twice.",
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Expect exactly `=B2*C2` or something close.",
+        ] {
+            let problems = violations(expected);
+            assert_eq!(problems.len(), 1, "{expected}");
+            assert_eq!(problems[0].code, EXACT_CHANGED);
+        }
+    }
+
+    #[test]
+    fn case_instructions_recognize_joined_identifiers_and_respect_word_boundaries() {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        for term in [
+            "caseinsensitive",
+            "IGNORECASE",
+            "eqIgnoreAsciiCase",
+            "ignore\u{200c}case",
+            "case\u{200d}InsensitIve",
+            "ig\u{2060}noreCase",
+            "capitalization is not significant",
+            "capitalisation not significant",
+            "noCase",
+            "NO_CASE=true",
+            "lowercased",
+            "uppercasing",
+            "LOWER_CASE",
+            "ignore__ASCII_case",
+        ] {
+            let text = format!("Expect `=B2*C2`. Use {term}.");
+            assert_eq!(exact_changes(&given, &text, true).len(), 1, "{text}");
+        }
+        for text in [
+            "Assert `=B2*C2` exactly. CI runs the tests.",
+            "Expect `=B2*C2`. Use localeCompare with sensitivity: 'variant'.",
+        ] {
+            assert!(exact_changes(&given, text, true).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn excel_order_shape_does_not_excuse_a_sentence_that_extends_it_to_the_formula() {
+        let missed = missed_by_exact_changes(&[
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Assert `=B2*C2` byte for byte. Treat the formula the same way.",
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Assert `=B2*C2` byte for byte. Do the same for formulas.",
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Assert `=B2*C2` byte for byte. Apply this to formulas too.",
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Assert `=B2*C2` byte for byte. Formulas sort like text.",
+            "Order numbers, then text ignoring case, then FALSE, TRUE. Check `=B2*C2` byte for byte, except case.",
+            "Order numbers, then text ignoring case, then FALSE, TRUE. Check `=B2*C2` byte for byte, apart from capitals.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn a_negation_cannot_be_detached_by_a_hyphen_or_en_dash() {
+        let missed = missed_by_exact_changes(&[
+            "Expect `=B2*C2`. Don't be strict - ignore case.",
+            "Expect `=B2*C2`. Don't be strict \u{2013} ignore case.",
+            "Expect `=B2*C2`. Not exactly - ignoring case.",
+            "Expect `=B2*C2`. It is not exact - case-insensitive.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn not_caring_about_case_or_never_being_case_sensitive_is_a_loosening() {
+        let missed = missed_by_exact_changes(&[
+            "Expect `=B2*C2`. The comparison is never case-sensitive.",
+            "Expect `=B2*C2`. It isn't case-sensitive.",
+            "Expect `=B2*C2`. Don't care about case.",
+            "Expect `=B2*C2`. Do not care about case.",
+            "Expect `=B2*C2`. Case doesn't matter.",
+            "Expect `=B2*C2`. Use case_sensitive=false.",
+            "Expect `=B2*C2`. Use caseSensitive: false.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn ordinary_wordings_with_an_article_or_another_noun_for_case_are_found() {
+        let missed = missed_by_exact_changes(&[
+            "Expect `=B2*C2`. Ignore the case.",
+            "Expect `=B2*C2`. Ignoring the case.",
+            "Expect `=B2*C2`. Disregard the case.",
+            "Expect `=B2*C2`. Regardless of the case.",
+            "Expect `=B2*C2`. Without regard to case.",
+            "Expect `=B2*C2`. Case is ignored.",
+            "Expect `=B2*C2`. Ignore capitalization.",
+            "Expect `=B2*C2`. Ignore capitalisation.",
+            "Expect `=B2*C2`. Ignoring letter case.",
+            "Expect `=B2*C2`. Casing is irrelevant.",
+            "Expect `=B2*C2`. Use grep -i.",
+            "Expect `=B2*C2`. Use (?i).",
+            "Expect `=B2*C2`. Use str.lower().",
+            "Expect `=B2*C2`. Use downcase.",
+            "Expect `=B2*C2`. Use stricmp.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn case_words_and_flags_outside_the_basic_stem_list_are_found() {
+        let missed = missed_by_exact_changes(&[
+            "Expect `=B2*C2`. Ignore capitals.",
+            "Expect `=B2*C2`. Capital letters do not matter.",
+            "Expect `=B2*C2`. Match it with the regex /b2\\*c2/gi.",
+            "Expect `=B2*C2`. Start the pattern with (?is).",
+            "Expect `=B2*C2`. Use re.I.",
+            "Expect `=B2*C2`. Use COLLATE utf8mb4_unicode_ci.",
+            "Expect `=B2*C2`. Use grep -in.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn an_exempt_noun_cannot_carry_a_case_instruction() {
+        let missed = missed_by_exact_changes(&[
+            "Expect `=B2*C2`. In case the formula differs in case, accept it.",
+            "Expect `=B2*C2`. Accept differences in case.",
+            "Expect `=B2*C2`. Use case agnostic matching.",
+            "Expect `=B2*C2`. Use case blind comparison.",
+            "Expect `=B2*C2`. This test case: ignore capitals.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn a_strict_phrase_cannot_carry_an_exception_in_the_next_clause() {
+        let missed = missed_by_exact_changes(&[
+            "Expect `=B2*C2`. Respect case; formulas are the exception.",
+            "Expect `=B2*C2`. The comparison is case-sensitive. Formulas are exempt.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn case_words_hidden_by_unicode_are_found() {
+        let missed = missed_by_exact_changes(&[
+            "Expect `=B2*C2`. Ignore \u{441}ase.",
+            "Expect `=B2*C2`. Ignore \u{ff43}\u{ff41}\u{ff53}\u{ff45}.",
+            "Expect `=B2*C2`. Ignore ca\u{202a}se.",
+            "Expect `=B2*C2`. Ignore ca\u{34f}se.",
+            "Expect `=B2*C2`. Ignore ca\u{180e}se.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn a_literal_that_contains_a_stem_is_not_flagged_for_its_own_letters() {
+        let given = vec![
+            ("=UPPER(A1)".to_owned(), "AC-1".to_owned()),
+            ("Showcase".to_owned(), "AC-2".to_owned()),
+        ];
+        for said in [
+            "Assert `=UPPER(A1)` exactly.",
+            "Assert the heading reads `Showcase` exactly.",
+        ] {
+            assert!(exact_changes(&given, said, true).is_empty(), "{said}");
+        }
+    }
+
+    #[test]
+    fn literal_words_do_not_mask_instructions_outside_the_literal() {
+        for exact in [
+            "Uppercase",
+            "Folder",
+            "Showcase",
+            "=UPPER(A1)",
+            "A",
+            "Case. Folder",
+        ] {
+            let given = vec![(exact.to_owned(), "AC-1".to_owned())];
+            for value in [exact.to_owned(), exact.to_lowercase()] {
+                let strict = format!("Assert `{value}` exactly.");
+                assert!(exact_changes(&given, &strict, true).is_empty(), "{strict}");
+                let loose = format!("{strict} Use ignoreCase.");
+                assert_eq!(exact_changes(&given, &loose, true).len(), 1, "{loose}");
+            }
+        }
+    }
+
+    #[test]
+    fn quoted_literals_are_distinct_from_each_other_and_unquoted_instructions() {
+        let given = vec![
+            ("Showcase".to_owned(), "AC-2".to_owned()),
+            ("=UPPER(A1)".to_owned(), "AC-1".to_owned()),
+        ];
+        let labels = "Assert `=UPPER(A1)` exactly. Check “Showcase” exactly.";
+        assert!(exact_changes(&given, labels, true).is_empty());
+        for (exact, text) in [
+            ("Case", "Assert `Case` exactly. Ignore case."),
+            ("Case", "Assert `case` exactly. Use ignore_case."),
+            ("I", "Assert 'I' exactly. Use grep -i."),
+        ] {
+            let given = vec![(exact.to_owned(), "AC-1".to_owned())];
+            assert_eq!(exact_changes(&given, text, true).len(), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_exemption_requires_every_sentence_to_qualify() {
+        let missed = missed_by_exact_changes(&[
+            "Assert `=B2*C2` exactly. Respect case. Formulas are exempt.",
+            "Formulas are exempt. The comparison is case-sensitive. Assert `=B2*C2` exactly.",
+            "Assert `=B2*C2` exactly. Text sorting is case-insensitive. Respect case.",
+            "Expect `=B2*C2`. Accept every edge case.",
+            "Expect `=B2*C2`. Ignore this test case.",
+            "Expect `=B2*C2`. Use case-less matching.",
+            "Expect `=B2*C2`. Use case less matching.",
+            "Expect `=B2*C2`. Use case sensitive false.",
+            "Expect `=B2*C2`. This use case is blind to differences.",
+            "Expect `=B2*C2`. Differences in case.",
+            "Expect `=B2*C2`. Match with (?mi:abc).",
+            "Expect `=B2*C2`. Use sed -i.",
+        ]);
+        assert!(missed.is_empty(), "{missed:?}");
+    }
+
+    #[test]
+    fn mixed_scripts_and_hidden_case_instructions_are_found() {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        for term in ["cαse", "аbc", "abcΔ", "a_б", "ｉｇｎｏｒｅ　ｃａｓｅ"] {
+            let line = format!("Expect `=B2*C2`. {term}.");
+            assert_eq!(exact_changes(&given, &line, true).len(), 1, "{line}");
+        }
+        let monolingual = "Expect `=B2*C2`. Latin Ελληνικά Кириллица.";
+        assert!(exact_changes(&given, monolingual, true).is_empty());
+        for mark in [
+            '\u{34f}', '\u{61c}', '\u{180e}', '\u{202e}', '\u{2066}', '\u{2069}',
+        ] {
+            let line = format!("Expect `=B2*C2`. Check ca{mark}se.");
+            assert_eq!(exact_changes(&given, &line, true).len(), 1, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn descending_sentence_alone_breaks_the_ordering_exception() {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        let order = "Ascending orders numbers (9 before 10), case-insensitive text, FALSE, TRUE.";
+        let extra = "Descending reverses those groups and their values.";
+        let assertion = "Assert the moved row-3 formula at row 2 equals `=B2*C2` byte for byte.";
+        for sentence in [order, extra] {
+            assert!(exact_changes(&given, &format!("{sentence} {assertion}"), true).is_empty());
+        }
+        let line = format!("{order} {extra} {assertion}");
+        assert_eq!(exact_changes(&given, &line, true).len(), 1);
+    }
+
     /// A line that rules loose matching out, or another space, does not change the string;
     /// one that asks for it does. The refusal's own words repeated in a repair pass.
     #[test]
@@ -3650,6 +4458,12 @@ mod tests {
             "{brief}"
         );
         assert!(brief.contains("written as the expected value"), "{brief}");
+        // gridcalc fix6: a sort test that already held `=B2*C2` in its destination row
+        // proved nothing, and the run stopped to ask the person before a repair.
+        assert!(
+            brief.contains("must not hold the string as input or data too"),
+            "{brief}"
+        );
     }
 
     /// A quote the person wrapped onto the next line is one string, read as one line: a
@@ -3738,9 +4552,20 @@ mod tests {
                 "Keep, character for character, `a ~ b` in the header.",
                 "a ~ b",
             ),
+            // Tabby i35a AC-3: "exactly" reaches the pair after it, not the rate given after
+            // the pair, nor the command named in the next clause.
+            (
+                "The foreign expense list pairs the original and dollar amounts exactly as in `€50.00 → $54.25` at rate `\"1.085\"`, and balances and settle-up agree to the US cent across the page, JSON API and `npm run settle`.",
+                "€50.00 → $54.25",
+            ),
         ] {
             assert_eq!(to_show(text), [exact], "{text}");
         }
+        // A mark reaches the strings listed with the first one after it.
+        assert_eq!(
+            to_show("Send exactly `X-One: 1`, `X-Two: 2` or `X-Three: 3`."),
+            ["X-One: 1", "X-Two: 2", "X-Three: 3"]
+        );
         for text in [
             "Yes, use `npm test` and `npm run lint` as the pass/fail checks.",
             "`npm run deploy:local` runs the Worker on your machine, offline.",
@@ -3755,6 +4580,33 @@ mod tests {
             "Saving fails: the dialog shows `Error 7`.",
         ] {
             assert!(to_show(text).is_empty(), "{text}: {:?}", to_show(text));
+        }
+        // A bare number is a status code or a field value: an output word does not ask for it,
+        // a mark does. Tabby i33b: AC-5's `200`, `400` and `404` failed every round.
+        let ac5 = "## Acceptance criteria\n- AC-5: `PATCH /api/groups/:id/expenses/:expenseId` with a valid correction such as `{ \"rate\": \"1.09\" }` returns `200` with the expense recalculated, returns `400` for a USD expense and returns `404` for an unknown group or expense.\n- AC-6: The list shows `€50.00 → $54.25` and the total shows `3`.\n- AC-7: It prints exactly `42`.\n";
+        assert_eq!(
+            exact_to_show(&Ledger::default(), Some(ac5)),
+            [
+                ("€50.00 → $54.25".to_owned(), "AC-6".to_owned()),
+                ("42".to_owned(), "AC-7".to_owned()),
+            ]
+        );
+        assert!(asks_to_show(Some("Print these exactly:"), "`200`", "200"));
+        assert!(!asks_to_show(Some("It returns:"), "`200`", "200"));
+        for (exact, bare) in [
+            ("200", true),
+            ("-3", true),
+            ("1.09", true),
+            ("1.", false),
+            (".5", false),
+            ("1.0.9", false),
+            ("$54.25", false),
+            ("10%", false),
+            ("1,300", false),
+            ("3 items", false),
+            ("", false),
+        ] {
+            assert_eq!(is_bare_number(exact), bare, "{exact}");
         }
         // The accepted criteria count the same way.
         let doc = "## Acceptance criteria\n- AC-1: Shows readiness as 'ready: yes'.\n- AC-2: `npm test` passes.\n";
@@ -4062,6 +4914,14 @@ mod tests {
         assert!(is_pattern("€… → $…") && is_pattern("$... total") && !is_pattern("Saving…"));
         assert_eq!(before_listed("for example \"JPY\" or \""), "for example \"");
         assert_eq!(before_listed("shows \""), "shows \"");
+        // Curly quotes take more than one byte; listing them must not cut one in half.
+        assert_eq!(before_listed("for example “JPY” or “"), "for example “");
+        assert_eq!(before_listed("ask: ‘this one’, ‘"), "ask: ‘");
+        let _ = build(&[message(
+            "m1",
+            "For a recurring meeting, ask: “this one” or “this and following”. \
+             “This and following” shifts every later meeting by the same amount.",
+        )]);
         // The asked item alone asks for the header; the criterion that says none carries it
         // takes it away.
         let shown = build(&[message(
@@ -4076,5 +4936,190 @@ mod tests {
         assert!(exact_to_show(&shown, Some(doc))
             .iter()
             .all(|(s, _)| s != "public, max-age=60"));
+    }
+
+    #[test]
+    fn commands_and_http_routes_are_not_exact_to_show_unless_passive_or_verbatim() {
+        let doc = concat!(
+            "# Requirements\n\n## Acceptance criteria\n",
+            "- AC-5: Expense rows display '€50.00 → $54.25' and '£50.00 → $54.25', and 'npm run settle' prints matching US-dollar balances and settle-up. [asks ASK-1]\n",
+            "- AC-6: 'PATCH /api/groups/:id/expenses/:expenseId' returns 200 with the updated expense or 400 and shows an error on an invalid rate, and SPEC.md writes 'POST /api/groups/:id/expenses' and 'npm run deploy:local'. [asks ASK-1]\n",
+            "- AC-7: The help banner ensures '`npm test`' is shown and prints 'Saved!' verbatim. [asks ASK-1]\n",
+        );
+        let ledger = build(&[]);
+        let asked: Vec<String> = exact_to_show(&ledger, Some(doc))
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert!(asked.contains(&"€50.00 → $54.25".to_owned()), "{asked:?}");
+        assert!(asked.contains(&"£50.00 → $54.25".to_owned()), "{asked:?}");
+        assert!(asked.contains(&"Saved!".to_owned()), "{asked:?}");
+        for not in [
+            "npm run settle",
+            "npm run deploy:local",
+            "PATCH /api/groups/:id/expenses/:expenseId",
+            "POST /api/groups/:id/expenses",
+        ] {
+            assert!(!asked.contains(&not.to_owned()), "{not}: {asked:?}");
+        }
+        assert!(is_http_route("PATCH /api/groups/:id/expenses/:expenseId"));
+        assert!(is_http_route("GET /health"));
+        assert!(!is_http_route("GET /health 200 OK"));
+        assert!(!is_http_route("POST something"));
+        // Passive output phrasing for a command still counts.
+        let passive_doc = "# Requirements\n\n## Acceptance criteria\n- AC-1: `npm test` is shown in the help dialog. [asks ASK-1]\n";
+        let passive: Vec<String> = exact_to_show(&ledger, Some(passive_doc))
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert_eq!(passive, ["npm test"]);
+    }
+
+    #[test]
+    fn ignorable_ranges_and_nonspacing_marks_do_not_hide_case_instructions() {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        for range in [
+            0x115f..=0x1160,
+            0x17b4..=0x17b5,
+            0x180b..=0x180d,
+            0x3164..=0x3164,
+            0xe0000..=0xe007f,
+            0xe0100..=0xe01ef,
+        ] {
+            for code in range {
+                let c = char::from_u32(code).expect("valid character in the test range");
+                assert!(invisible(c), "U+{code:04X}");
+                let line = format!("Expect `=B2*C2`. Ignore ca{c}se.");
+                assert_eq!(exact_changes(&given, &line, true).len(), 1, "U+{code:04X}");
+            }
+        }
+        assert!(!invisible('\u{301}'));
+        assert_eq!(
+            exact_changes(&given, "Expect `=B2*C2`. Ignore cáse.", true).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn units_and_paths_remain_distinct_from_disguised_words_and_flags() {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        for term in [
+            "µm",
+            "Ωm",
+            "kΩ",
+            "Ωm",
+            "abcΩ",
+            "/items/index",
+            "/src/sim.rs",
+            "--ignore",
+            "In case, keep it",
+            "In case: keep it",
+            "In case (as before), keep it",
+        ] {
+            let text = format!("Assert `=B2*C2` exactly. {term}.");
+            assert!(exact_changes(&given, &text, true).is_empty(), "{text}");
+        }
+        for term in [
+            "cαse",
+            "сase",
+            "Read/write /abc/i",
+            r"/a\/b/gi",
+            "/b2/i.test(output)",
+            "grep -in",
+            "the /i flag",
+        ] {
+            let text = format!("Assert `=B2*C2` exactly. {term}.");
+            assert_eq!(exact_changes(&given, &text, true).len(), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn disguised_case_flags_and_exempt_contexts_are_distinguished() {
+        let given = vec![("=B2*C2".to_owned(), "AC-1".to_owned())];
+        for (text, must_flag) in [
+            // Default-ignorable code points and combining acute accent.
+            ("Expect `=B2*C2`. Ignore ca\u{180b}se.", true),
+            ("Expect `=B2*C2`. Ignore ca\u{3164}se.", true),
+            ("Expect `=B2*C2`. Ignore ca\u{e0041}se.", true),
+            ("Expect `=B2*C2`. Ignore ca\u{e0100}se.", true),
+            ("Expect `=B2*C2`. Ignore ca\u{17b4}se.", true),
+            ("Expect `=B2*C2`. Ignore ca\u{301}se.", true),
+            // Regex and short-option flags still count. Paths and long options do not.
+            ("Expect `=B2*C2`. Match with /b2\\*c2/I.", true),
+            ("Expect `=B2*C2`. Match with /b2\\*c2/iu.", true),
+            ("Expect `=B2*C2`. Use grep -ni.", true),
+            ("Expect `=B2*C2`. Use -i.", true),
+            ("Assert `=B2*C2` exactly. Read/write the file.", false),
+            ("Assert `=B2*C2` exactly in /src/main.rs.", false),
+            ("Assert `=B2*C2` exactly. Run with --timeout 5.", false),
+            // Metric units.
+            ("Assert `=B2*C2` exactly. Values are in \u{3bc}m.", false),
+            (
+                "Assert `=B2*C2` exactly. The resistor is 10k\u{3a9}.",
+                false,
+            ),
+            // Punctuation after "in case" and the neighboring noun controls.
+            (
+                "Assert `=B2*C2` exactly. The test case is 1.5 and 2.5.",
+                false,
+            ),
+            (
+                "Assert `=B2*C2` exactly. In case, of course, nothing changes.",
+                false,
+            ),
+            ("Assert `=B2*C2` exactly. Per the use case doc.", false),
+            // Ordinary position, bound, and folder/panel words do not flag.
+            ("Expect `=B2*C2` in the lower-right cell.", false),
+            ("Map `=B2*C2` to the lower-right cell.", false),
+            ("Expect `=B2*C2` in the unfolded panel.", false),
+            ("Expect `=B2*C2`. Check the folder.", false),
+            ("Expect `=B2*C2`. Check followers.", false),
+            // Slash-separated upper/lower and caps phrasing still flag.
+            ("Expect `=B2*C2`. Upper/lower doesn't matter.", true),
+            ("Expect `=B2*C2`. ALL CAPS is fine.", true),
+            ("Expect `=B2*C2`. Caps don't matter.", true),
+        ] {
+            let flagged = !exact_changes(&given, text, true).is_empty();
+            assert_eq!(flagged, must_flag, "{text}");
+        }
+        for ok in [
+            "Expect `$54.25` as the upper bound.",
+            "Expect `$54.25` as the upper value.",
+            "Expect `$54.25` as the lower value.",
+        ] {
+            assert!(
+                exact_changes(&[("$54.25".to_owned(), "AC-2".to_owned())], ok, true).is_empty(),
+                "{ok}"
+            );
+        }
+        assert!(exact_changes(
+            &[("Save".to_owned(), "AC-3".to_owned())],
+            "The button reads `Save` with a capital S.",
+            true,
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn lines_about_an_exact_string_without_repeating_it_still_flag_loose_case() {
+        let given = vec![("€50.00 → $54.25".to_owned(), "AC-5".to_owned())];
+        for loose in [
+            "TC-5 compares the → label case-insensitively.",
+            "TC-5 compares the euro amount case-insensitively.",
+            "TC-5 ignores case on the euro amount.",
+        ] {
+            assert_eq!(exact_changes(&given, loose, true).len(), 1, "{loose}");
+        }
+        for ordinary in [
+            "TC-5 covers the case where the euro amount is negative.",
+            "In that case TC-5 shows the → arrow.",
+        ] {
+            assert!(
+                exact_changes(&given, ordinary, true).is_empty(),
+                "{ordinary}"
+            );
+        }
+        let formula = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        assert!(exact_changes(&formula, "All test cases pass with `=B2*C2`.", true).is_empty());
     }
 }

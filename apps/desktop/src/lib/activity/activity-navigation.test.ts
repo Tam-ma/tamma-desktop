@@ -22,12 +22,25 @@ describe("activity navigation", () => {
   it("opens the recorded checkpoint and the thread for the selected request", async () => {
     daemon.state.subThreads = [{ id: "thread", projectId: "project", workflowId: "run", agent: "agent", title: "Thread", status: "running", lines: [] }];
     vi.spyOn(daemon, "call").mockResolvedValue({ items: [{ ...event, link: { kind: "diff", checkpoint_id: "checkpoint" } }] });
+    ui.showDiffPrTab = true;
     render(ActivityView);
     await fireEvent.click(await screen.findByRole("button", { name: "Step one" }));
     await fireEvent.click(screen.getByRole("button", { name: "Open diff" }));
     expect(ui.focusCheckpoint).toBe("checkpoint");
     await fireEvent.click(screen.getByRole("button", { name: "Open request" }));
     expect([ui.dockPanel, ui.dockMode, ui.dockTab, ui.view]).toEqual(["threads", "open", "thread", "orc"]);
+    ui.showDiffPrTab = false;
+  });
+
+  it("with the Diff / PR tab hidden, says how to show it and remembers no checkpoint to jump to later", async () => {
+    ui.showDiffPrTab = false;
+    ui.focusCheckpoint = null;
+    vi.spyOn(daemon, "call").mockResolvedValue({ items: [{ ...event, link: { kind: "diff", checkpoint_id: "checkpoint" } }] });
+    render(ActivityView);
+    await fireEvent.click(await screen.findByRole("button", { name: "Step one" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Open diff" }));
+    expect(ui.focusCheckpoint).toBeNull();
+    expect(ui.notice?.action).toBeDefined();
   });
 
   it.each(["Open request", "Replay work"])("opens a historical replay via %s and returns to the timeline", async name => {

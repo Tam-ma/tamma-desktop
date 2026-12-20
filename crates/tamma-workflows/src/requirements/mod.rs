@@ -85,6 +85,12 @@ pub struct ReqWait {
     pub options: Vec<WaitChoice>,
     #[serde(default)]
     pub questions: Vec<ReqQuestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub assumed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumption_reason: Option<String>,
     #[serde(default)]
     pub expires_at_ms: Option<i64>,
 }
@@ -103,6 +109,9 @@ pub enum ReqDecision {
     Execute {
         stage_id: String,
         step_seq: u32,
+        /// The Brain step's original raw role (for debugging), when a Brain step drove this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brain_role: Option<String>,
     },
     Await(ReqWait),
     Complete {
@@ -245,7 +254,15 @@ pub trait RequirementsBackend: Send + Sync + std::fmt::Debug {
         receipt: &ReqReceipt,
         now_ms: i64,
     ) -> Result<Advance>;
-    fn respond(&self, token: &str, wait_id: &str, choice: &str, now_ms: i64) -> Result<Advance>;
+    fn respond(
+        &self,
+        run_id: &str,
+        token: &str,
+        wait_id: &str,
+        choice: &str,
+        answered_by: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Advance>;
     fn cancel(&self, token: &str) -> Result<Advance>;
     /// Whether new runs can start here now (the Brain backend: signed in with a seat).
     fn available(&self) -> bool {
@@ -308,10 +325,20 @@ impl RequirementsBackend for LocalBackend {
         Self::advance(state.advance(receipt, now_ms))
     }
 
-    fn respond(&self, token: &str, wait_id: &str, choice: &str, _now_ms: i64) -> Result<Advance> {
+    fn respond(
+        &self,
+        _run_id: &str,
+        token: &str,
+        wait_id: &str,
+        choice: &str,
+        answered_by: Option<&str>,
+        _now_ms: i64,
+    ) -> Result<Advance> {
         let state = Self::load(token)?;
         match &state.pending {
-            Some(w) if w.wait_id == wait_id => Self::advance(state.apply_human(Some(choice))),
+            Some(w) if w.wait_id == wait_id => {
+                Self::advance(state.apply_human_by(Some(choice), answered_by))
+            }
             _ => Self::advance(state),
         }
     }

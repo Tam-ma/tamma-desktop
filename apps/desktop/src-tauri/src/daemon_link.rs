@@ -344,6 +344,7 @@ fn err(code: &str, message: impl Into<String>) -> CommandError {
     CommandError {
         code: code.to_owned(),
         message: message.into(),
+        details: None,
     }
 }
 
@@ -727,6 +728,67 @@ fn keep_open_in_child(cmd: &mut std::process::Command, fd: std::os::fd::RawFd) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn darwin_user_temp_dir() -> Option<std::path::PathBuf> {
+    use std::ffi::{c_char, OsString};
+    use std::os::unix::ffi::OsStringExt;
+
+    const MAX_CONFSTR_BYTES: usize = 4096;
+    // SAFETY: `confstr` with a null pointer and length 0 queries the required buffer size.
+    let needed = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, std::ptr::null_mut(), 0) };
+    if needed <= 1 || needed > MAX_CONFSTR_BYTES {
+        return None;
+    }
+    let mut buf = vec![0u8; needed];
+    // SAFETY: `buf` is valid writable memory of length `buf.len()` bytes.
+    let written = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buf.as_mut_ptr().cast::<c_char>(),
+            buf.len(),
+        )
+    };
+    if written <= 1 || written > buf.len() {
+        return None;
+    }
+    let end = buf[..written]
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(written);
+    if end == 0 {
+        return None;
+    }
+    buf.truncate(end);
+    let path = std::path::PathBuf::from(OsString::from_vec(buf));
+    path.is_absolute().then_some(path)
+}
+
+#[cfg(target_os = "macos")]
+fn scrub_macos_tcc_tmpdir(
+    cmd: &mut tamma_core::process::Cmd,
+    current_tmpdir: Option<&std::ffi::OsStr>,
+    home: Option<&std::path::Path>,
+    keep_tmpdir: Option<&std::ffi::OsStr>,
+) -> Option<&'static str> {
+    cmd.env_remove(tamma_core::paths::TMPDIR_REPLACED_SOURCE_ENV);
+    if tamma_core::paths::keep_tmpdir_enabled(keep_tmpdir) {
+        return None;
+    }
+    let raw = current_tmpdir.filter(|v| !v.is_empty())?;
+    if !tamma_core::paths::is_macos_tcc_protected_tmpdir(std::path::Path::new(raw), home) {
+        return None;
+    }
+    let (source, replacement) = match darwin_user_temp_dir()
+        .filter(|p| !tamma_core::paths::is_macos_tcc_protected_tmpdir(p, home))
+    {
+        Some(dir) => ("darwin_user_temp_dir", dir),
+        None => ("system_tmp", std::path::PathBuf::from("/tmp")),
+    };
+    cmd.env("TMPDIR", replacement);
+    cmd.env(tamma_core::paths::TMPDIR_REPLACED_SOURCE_ENV, source);
+    Some(source)
+}
+
 fn spawn_tammad_bin(
     bin: &std::path::Path,
     root: &std::path::Path,
@@ -745,6 +807,27 @@ fn spawn_tammad_bin(
     }
     // "Normal sign-in" is each tool's default folder, however Tamma itself was launched.
     crate::account_env::scrub(&mut cmd);
+    // Keep the child service off macOS TCC-protected `TMPDIR` locations (e.g. `/Volumes/...`),
+    // where app-attributed syscalls block indefinitely inside `sandboxd` waiting for TCC approval.
+    // Users who have granted TCC access and want to keep an external `TMPDIR` can opt out with
+    // `TAMMA_KEEP_TMPDIR=1`.
+    #[cfg(target_os = "macos")]
+    {
+        let current_tmpdir = std::env::var_os("TMPDIR");
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let keep_tmpdir = std::env::var_os(tamma_core::paths::KEEP_TMPDIR_ENV);
+        if let Some(source) = scrub_macos_tcc_tmpdir(
+            &mut cmd,
+            current_tmpdir.as_deref(),
+            home.as_deref(),
+            keep_tmpdir.as_deref(),
+        ) {
+            eprintln!(
+                "Tamma: replaced TCC-protected TMPDIR for the background service ({source}; set {}=1 to keep it)",
+                tamma_core::paths::KEEP_TMPDIR_ENV
+            );
+        }
+    }
     // Lets the service tell that this app is gone even if it exits while the service starts
     // (`tammad::parent_watch`). An older `tammad` ignores it.
     cmd.env("TAMMA_DESKTOP_PID", std::process::id().to_string());
@@ -4018,6 +4101,88 @@ exit 0
                 .await
                 .expect("daemon closed after drain");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scrub_macos_tcc_tmpdir_replaces_volumes_and_preserves_local_dirs() {
+        let home = std::path::Path::new("/home/example");
+
+        let mut cmd = tamma_core::process::Cmd::new("true");
+        let source = scrub_macos_tcc_tmpdir(
+            &mut cmd,
+            Some(std::ffi::OsStr::new("/Volumes/Big/tmp-exact-numbers")),
+            Some(home),
+            None,
+        );
+        assert_eq!(source, Some("darwin_user_temp_dir"));
+        let tmpdir = cmd
+            .get_envs()
+            .find_map(|(k, v)| (k == "TMPDIR").then_some(v.map(std::path::PathBuf::from)))
+            .flatten()
+            .expect("TCC-protected TMPDIR must be overridden on spawned tammad");
+        assert!(
+            tmpdir.is_absolute(),
+            "replacement must be absolute: {tmpdir:?}"
+        );
+        assert!(
+            !tamma_core::paths::is_macos_tcc_protected_tmpdir(&tmpdir, Some(home)),
+            "replacement must not be TCC-protected: {tmpdir:?}"
+        );
+        let handoff = cmd
+            .get_envs()
+            .find_map(|(k, v)| {
+                (k == tamma_core::paths::TMPDIR_REPLACED_SOURCE_ENV)
+                    .then_some(v.and_then(|s| s.to_str()))
+            })
+            .flatten();
+        assert_eq!(
+            handoff,
+            Some("darwin_user_temp_dir"),
+            "Desktop must forward the replacement source so tammad logs it to tammad.jsonl"
+        );
+
+        let mut opted_out = tamma_core::process::Cmd::new("true");
+        assert_eq!(
+            scrub_macos_tcc_tmpdir(
+                &mut opted_out,
+                Some(std::ffi::OsStr::new("/Volumes/Big/tmp-exact-numbers")),
+                Some(home),
+                Some(std::ffi::OsStr::new("1")),
+            ),
+            None
+        );
+        assert!(
+            opted_out.get_envs().all(|(k, _)| k != "TMPDIR"),
+            "TAMMA_KEEP_TMPDIR=1 must preserve TMPDIR unchanged"
+        );
+        assert!(
+            opted_out
+                .get_envs()
+                .any(|(k, v)| k == tamma_core::paths::TMPDIR_REPLACED_SOURCE_ENV && v.is_none()),
+            "handoff env must be cleared when TMPDIR is not replaced"
+        );
+
+        let mut safe_cmd = tamma_core::process::Cmd::new("true");
+        assert_eq!(
+            scrub_macos_tcc_tmpdir(
+                &mut safe_cmd,
+                Some(std::ffi::OsStr::new("/var/folders/5q/abc/T/")),
+                Some(home),
+                None,
+            ),
+            None
+        );
+        assert!(
+            safe_cmd.get_envs().all(|(k, _)| k != "TMPDIR"),
+            "non-TCC TMPDIR should be preserved unchanged"
+        );
+        assert!(
+            safe_cmd
+                .get_envs()
+                .any(|(k, v)| k == tamma_core::paths::TMPDIR_REPLACED_SOURCE_ENV && v.is_none()),
+            "handoff env must be cleared when TMPDIR is already local"
+        );
     }
 }
 

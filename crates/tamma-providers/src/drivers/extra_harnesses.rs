@@ -38,7 +38,9 @@ use crate::driver::{
     TurnExecutionContext, TurnOutcome, TurnRequest,
 };
 use crate::drivers::claude::SessionLimits;
-use crate::drivers::harness::{classify_text, safe_token, HarnessDriver, HarnessSpec};
+use crate::drivers::harness::{
+    classify_stderr, classify_text, safe_token, HarnessDriver, HarnessSpec,
+};
 use crate::ids::DriverKind;
 use crate::mcp_config::{merge_servers, validate_servers, McpConfigFile};
 
@@ -278,6 +280,10 @@ struct Final {
     /// Used only when no text deltas streamed.
     output: Option<String>,
     native_thread_id: Option<String>,
+    model: Option<String>,
+    aux_models: Vec<String>,
+    model_usage: Vec<crate::driver::ModelTokenUsage>,
+    usage_reported: Option<crate::driver::UsageReported>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -309,6 +315,11 @@ trait Codec: Send {
     }
     /// The verdict when stdout ends without an explicit terminal frame.
     fn on_eof(&mut self) -> Option<Result<Final, ProviderError>> {
+        None
+    }
+    /// Accumulated spend/model outcome observed so far, attached as `partial_outcome` when the
+    /// turn fails (error frame, cancel, timeout, or early EOF).
+    fn partial_outcome(&self) -> Option<Final> {
         None
     }
 }
@@ -377,6 +388,16 @@ impl SessionNote {
 
 // --- OpenCode --------------------------------------------------------------------------------
 
+#[derive(Debug, Clone)]
+struct PendingOpenCodeStep {
+    /// Model carried directly on `step_finish` or consumed from a preceding unkeyed frame.
+    explicit_model: Option<String>,
+    message_id: Option<String>,
+    usage: TokenUsage,
+    reported: Option<crate::driver::UsageReported>,
+    cost_micros: Option<i64>,
+}
+
 #[derive(Debug, Default)]
 struct OpenCodeCodec {
     interactive: bool,
@@ -385,9 +406,20 @@ struct OpenCodeCodec {
     streamed: HashMap<String, usize>,
     tools_started: HashSet<String>,
     tools_done: HashSet<String>,
-    usage: TokenUsage,
-    cost: Option<i64>,
     saw_step_finish: bool,
+    models: crate::driver::TurnModelTracker,
+    /// Models reported on execution frames keyed by OpenCode `messageID`, so a later
+    /// model-less message never inherits an earlier message's model and model metadata arriving
+    /// *after* `step_finish` still resolves its step at finalization.
+    message_models: HashMap<String, String>,
+    /// Model reported on an execution frame without a `messageID`; consumed and cleared at the
+    /// next `step_finish` / `step_start` so it never leaks into a following message.
+    unkeyed_step_model: Option<String>,
+    /// Steps kept pending until finalization so out-of-order `message.updated` model metadata
+    /// attaches to the matching `messageID` and replayed `step-finish` parts deduplicate by ID.
+    pending_steps: Vec<PendingOpenCodeStep>,
+    /// Deduplication index from OpenCode `part.id` to its slot in `pending_steps`.
+    step_index_by_part_id: HashMap<String, usize>,
 }
 
 impl OpenCodeCodec {
@@ -449,33 +481,148 @@ impl OpenCodeCodec {
         }
     }
 
-    /// Adds a step's tokens and reports the turn's running total, so a turn that fails after a
-    /// step still has what it spent recorded.
-    fn step_finish(&mut self, part: &Value, out: &mut Vec<Inbound>) {
+    /// Computes aggregate tokens, reporting flags, and cost directly from the deduplicated
+    /// `pending_steps` so replayed `step-finish` parts can never double-count or drift.
+    fn totals(&self) -> (TokenUsage, crate::driver::UsageReported, Option<i64>, bool) {
+        let mut usage = TokenUsage::default();
+        let mut reported = crate::driver::UsageReported::default();
+        let mut cost: Option<i64> = None;
+        let mut cost_incomplete = false;
+        for step in &self.pending_steps {
+            usage = add_usage(usage, step.usage);
+            if let Some(r) = step.reported {
+                reported = reported.union(r);
+            }
+            if let Some(c) = step.cost_micros {
+                cost = Some(cost.unwrap_or(0).saturating_add(c));
+            } else if step.usage.total() > 0 {
+                cost_incomplete = true;
+            }
+        }
+        (usage, reported, cost, cost_incomplete)
+    }
+
+    /// Adds a step's tokens (deduplicated by OpenCode `part.id`) and reports the turn's running
+    /// total, so a turn that fails after a step still has what it spent recorded.
+    fn step_finish(
+        &mut self,
+        part: &Value,
+        frame_model: Option<&str>,
+        frame_msg_id: Option<&str>,
+        out: &mut Vec<Inbound>,
+    ) {
         self.saw_step_finish = true;
         let t = part.get("tokens").unwrap_or(&Value::Null);
-        self.usage = add_usage(
-            self.usage,
-            TokenUsage {
-                input_tokens: n_at(t, "/input"),
-                output_tokens: n_at(t, "/output"),
-                cached_input_tokens: n_at(t, "/cache/read"),
-                reasoning_tokens: n_at(t, "/reasoning"),
-                cache_write_input_tokens: n_at(t, "/cache/write"),
-            },
-        );
-        if let Some(c) = usd_micros(part.get("cost")) {
-            self.cost = Some(self.cost.unwrap_or(0).saturating_add(c));
+        let step_usage = TokenUsage {
+            input_tokens: n_at(t, "/input"),
+            output_tokens: n_at(t, "/output"),
+            cached_input_tokens: n_at(t, "/cache/read"),
+            reasoning_tokens: n_at(t, "/reasoning"),
+            cache_write_input_tokens: n_at(t, "/cache/write"),
+        };
+        let step_reported = crate::driver::UsageReported {
+            input: t.pointer("/input").and_then(Value::as_u64).is_some(),
+            output: t.pointer("/output").and_then(Value::as_u64).is_some(),
+            cache_read: t.pointer("/cache/read").and_then(Value::as_u64).is_some(),
+            cache_write: t.pointer("/cache/write").and_then(Value::as_u64).is_some(),
+        };
+        let step_cost = usd_micros(part.get("cost"));
+        // Keep per-step usage pending by `messageID` until finalization so model metadata
+        // arriving after `step_finish` still resolves to its real model (while never inheriting
+        // an earlier message's model). Deduplicate replayed `step-finish` updates by `part.id`.
+        let unkeyed = self.unkeyed_step_model.take();
+        let explicit_model = frame_model
+            .map(str::to_owned)
+            .or_else(|| frame_msg_id.is_none().then_some(unkeyed).flatten());
+        let part_id = s_at(part, "/id")
+            .or_else(|| s_at(part, "/partID"))
+            .map(str::to_owned);
+        let reported_opt = step_reported.any().then_some(step_reported);
+        if let Some(idx) = part_id
+            .as_deref()
+            .and_then(|pid| self.step_index_by_part_id.get(pid).copied())
+        {
+            let existing = &mut self.pending_steps[idx];
+            existing.usage.input_tokens = existing.usage.input_tokens.max(step_usage.input_tokens);
+            existing.usage.output_tokens =
+                existing.usage.output_tokens.max(step_usage.output_tokens);
+            existing.usage.cached_input_tokens = existing
+                .usage
+                .cached_input_tokens
+                .max(step_usage.cached_input_tokens);
+            existing.usage.reasoning_tokens = existing
+                .usage
+                .reasoning_tokens
+                .max(step_usage.reasoning_tokens);
+            existing.usage.cache_write_input_tokens = existing
+                .usage
+                .cache_write_input_tokens
+                .max(step_usage.cache_write_input_tokens);
+            existing.reported = match (existing.reported, reported_opt) {
+                (Some(a), Some(b)) => Some(a.union(b)),
+                (a, b) => a.or(b),
+            };
+            existing.cost_micros = match (existing.cost_micros, step_cost) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            if existing.explicit_model.is_none() {
+                existing.explicit_model = explicit_model;
+            }
+            if existing.message_id.is_none() {
+                existing.message_id = frame_msg_id.map(str::to_owned);
+            }
+        } else {
+            let idx = self.pending_steps.len();
+            self.pending_steps.push(PendingOpenCodeStep {
+                explicit_model,
+                message_id: frame_msg_id.map(str::to_owned),
+                usage: step_usage,
+                reported: reported_opt,
+                cost_micros: step_cost,
+            });
+            if let Some(pid) = part_id {
+                self.step_index_by_part_id.insert(pid, idx);
+            }
         }
-        out.push(Inbound::Event(TurnEvent::UsageUpdated(self.usage)));
+        let (usage, _, _, _) = self.totals();
+        out.push(Inbound::Event(TurnEvent::UsageUpdated(usage)));
     }
 
     fn final_outcome(&self) -> Final {
+        let (model, aux_models) = self.models.clone().finish();
+        let (usage, usage_reported, cost, cost_incomplete) = self.totals();
+        let mut model_usage: Vec<crate::driver::ModelTokenUsage> = Vec::new();
+        for step in &self.pending_steps {
+            let resolved = step
+                .explicit_model
+                .as_deref()
+                .or_else(|| {
+                    step.message_id
+                        .as_deref()
+                        .and_then(|mid| self.message_models.get(mid).map(String::as_str))
+                })
+                .or_else(|| step.cost_micros.is_some().then_some("unknown"));
+            if let Some(m) = resolved {
+                crate::driver::merge_model_usage_with_cost(
+                    &mut model_usage,
+                    m,
+                    step.usage,
+                    step.reported,
+                    step.cost_micros,
+                );
+            }
+        }
+        model_usage.sort_by(|a, b| a.model.cmp(&b.model));
         Final {
-            usage: Some(self.usage),
-            cost_micros: self.cost,
+            usage: Some(usage),
+            cost_micros: if cost_incomplete { None } else { cost },
             output: None,
             native_thread_id: self.session.0.clone(),
+            model,
+            aux_models,
+            model_usage,
+            usage_reported: usage_reported.any().then_some(usage_reported),
         }
     }
 
@@ -536,7 +683,68 @@ impl Codec for OpenCodeCodec {
             .or_else(|| props.get("part"))
             .cloned()
             .unwrap_or(Value::Null);
+        // Only assistant/execution frames count as provider-reported model evidence; user message
+        // echoes carrying a requested/selected model must never establish primary.
+        let frame_role = s_at(&v, "/role")
+            .or_else(|| s_at(&props, "/role"))
+            .or_else(|| s_at(&props, "/info/role"))
+            .or_else(|| s_at(&props, "/message/role"))
+            .or_else(|| s_at(&part, "/role"));
+        let is_user_frame =
+            frame_role.is_some_and(|r| r.eq_ignore_ascii_case("user")) || kind == "user";
+        let is_execution_frame = !is_user_frame
+            && (frame_role.is_some_and(|r| r.eq_ignore_ascii_case("assistant"))
+                || matches!(
+                    kind.as_str(),
+                    "text"
+                        | "reasoning"
+                        | "tool_use"
+                        | "step_finish"
+                        | "message.part.delta"
+                        | "message.part.updated"
+                ));
+        let is_message_envelope =
+            kind.starts_with("message.") && !kind.starts_with("message.part.");
+        let frame_msg_id = s_at(&part, "/messageID")
+            .or_else(|| s_at(&v, "/messageID"))
+            .or_else(|| s_at(&props, "/messageID"))
+            .or_else(|| s_at(&props, "/info/messageID"))
+            .or_else(|| {
+                is_message_envelope
+                    .then(|| s_at(&props, "/info/id"))
+                    .flatten()
+            })
+            .or_else(|| is_message_envelope.then(|| s_at(&v, "/info/id")).flatten())
+            .or_else(|| s_at(&props, "/message/id"))
+            .map(str::to_owned);
+        let mut frame_model: Option<String> = None;
+        if is_execution_frame {
+            for candidate in [
+                s_at(&v, "/model"),
+                s_at(&v, "/modelID"),
+                s_at(&props, "/model"),
+                s_at(&props, "/modelID"),
+                s_at(&props, "/info/modelID"),
+                s_at(&props, "/info/model/modelID"),
+                s_at(&part, "/model"),
+                s_at(&part, "/modelID"),
+            ] {
+                if let Some(m) = candidate.and_then(|s| safe_token("model", s).ok()) {
+                    self.models.observe(Some(m));
+                    if let Some(mid) = &frame_msg_id {
+                        self.message_models.insert(mid.clone(), m.to_owned());
+                        self.unkeyed_step_model = None;
+                    } else {
+                        self.unkeyed_step_model = Some(m.to_owned());
+                    }
+                    frame_model = Some(m.to_owned());
+                }
+            }
+        }
         match kind.as_str() {
+            "step_start" => {
+                self.unkeyed_step_model = None;
+            }
             "text" | "reasoning" => {
                 let id = s_at(&part, "/id").unwrap_or("part").to_owned();
                 let text = s_at(&part, "/text").unwrap_or_default().to_owned();
@@ -549,6 +757,9 @@ impl Codec for OpenCodeCodec {
                 self.part_delta(&id, &delta, field == "reasoning", &mut out);
             }
             "message.part.updated" => match s_at(&part, "/type") {
+                Some("step-start") => {
+                    self.unkeyed_step_model = None;
+                }
                 Some("text") | Some("reasoning") => {
                     let id = s_at(&part, "/id").unwrap_or("part").to_owned();
                     let thinking = s_at(&part, "/type") == Some("reasoning");
@@ -561,11 +772,21 @@ impl Codec for OpenCodeCodec {
                     }
                 }
                 Some("tool") => self.tool_part(&part, &mut out),
-                Some("step-finish") => self.step_finish(&part, &mut out),
+                Some("step-finish") => self.step_finish(
+                    &part,
+                    frame_model.as_deref(),
+                    frame_msg_id.as_deref(),
+                    &mut out,
+                ),
                 _ => {}
             },
             "tool_use" => self.tool_part(&part, &mut out),
-            "step_finish" => self.step_finish(&part, &mut out),
+            "step_finish" => self.step_finish(
+                &part,
+                frame_model.as_deref(),
+                frame_msg_id.as_deref(),
+                &mut out,
+            ),
             "permission.asked" | "permission.updated" => {
                 let p = if props.is_null() { &v } else { &props };
                 let id = s_at(p, "/id").unwrap_or_default().to_owned();
@@ -626,6 +847,10 @@ impl Codec for OpenCodeCodec {
     fn on_eof(&mut self) -> Option<Result<Final, ProviderError>> {
         (!self.interactive && self.saw_step_finish).then(|| Ok(self.final_outcome()))
     }
+
+    fn partial_outcome(&self) -> Option<Final> {
+        (!self.pending_steps.is_empty()).then(|| self.final_outcome())
+    }
 }
 
 /// OpenCode's permission names (`permission.asked`): its `write`, `patch` and `multiedit`
@@ -662,11 +887,15 @@ const PI_STATE_ID: &str = "tamma-state";
 #[derive(Debug, Default)]
 struct PiCodec {
     usage: TokenUsage,
+    usage_reported: crate::driver::UsageReported,
     cost: Option<i64>,
+    cost_incomplete: bool,
     failure: Option<ProviderError>,
     awaiting_state: bool,
     seq: u64,
     tools_started: HashSet<String>,
+    models: crate::driver::TurnModelTracker,
+    model_usage: Vec<crate::driver::ModelTokenUsage>,
 }
 
 impl PiCodec {
@@ -683,12 +912,25 @@ impl PiCodec {
         }
         out.push(Inbound::Done(match self.failure.take() {
             Some(e) => Err(e),
-            None => Ok(Final {
-                usage: Some(self.usage),
-                cost_micros: self.cost,
-                output: None,
-                native_thread_id: session_file,
-            }),
+            None => {
+                let (model, aux_models) = self.models.clone().finish();
+                let mut model_usage = self.model_usage.clone();
+                model_usage.sort_by(|a, b| a.model.cmp(&b.model));
+                Ok(Final {
+                    usage: Some(self.usage),
+                    cost_micros: if self.cost_incomplete {
+                        None
+                    } else {
+                        self.cost
+                    },
+                    output: None,
+                    native_thread_id: session_file,
+                    model,
+                    aux_models,
+                    model_usage,
+                    usage_reported: self.usage_reported.any().then_some(self.usage_reported),
+                })
+            }
         }));
     }
 }
@@ -724,6 +966,12 @@ impl Codec for PiCodec {
                 if s_at(m, "/role") != Some("assistant") {
                     return out;
                 }
+                let msg_model = s_at(m, "/model")
+                    .and_then(|s| safe_token("model", s).ok())
+                    .map(str::to_owned);
+                if let Some(model) = msg_model.as_deref() {
+                    self.models.observe(Some(model));
+                }
                 let u = m.get("usage").unwrap_or(&Value::Null);
                 let step = TokenUsage {
                     input_tokens: n_at(u, "/input"),
@@ -732,10 +980,33 @@ impl Codec for PiCodec {
                     reasoning_tokens: 0,
                     cache_write_input_tokens: n_at(u, "/cacheWrite"),
                 };
+                let step_reported = crate::driver::UsageReported::from_keys(
+                    u,
+                    "input",
+                    "output",
+                    Some("cacheRead"),
+                    Some("cacheWrite"),
+                );
+                let step_cost = usd_micros(u.pointer("/cost/total"));
                 self.usage = add_usage(self.usage, step);
+                self.usage_reported = self.usage_reported.union(step_reported);
                 out.push(Inbound::Event(TurnEvent::UsageUpdated(self.usage)));
-                if let Some(c) = usd_micros(u.pointer("/cost/total")) {
+                if let Some(c) = step_cost {
                     self.cost = Some(self.cost.unwrap_or(0).saturating_add(c));
+                } else if step.total() > 0 {
+                    self.cost_incomplete = true;
+                }
+                let entry_model = msg_model
+                    .as_deref()
+                    .or_else(|| step_cost.is_some().then_some("unknown"));
+                if let Some(model) = entry_model {
+                    crate::driver::merge_model_usage_with_cost(
+                        &mut self.model_usage,
+                        model,
+                        step,
+                        step_reported.any().then_some(step_reported),
+                        step_cost,
+                    );
                 }
                 if s_at(m, "/stopReason") == Some("error") {
                     self.failure = Some(classify_text(
@@ -800,6 +1071,12 @@ impl Codec for PiCodec {
                 let id = s_at(&v, "/id").unwrap_or_default();
                 let ok = v.get("success").and_then(Value::as_bool).unwrap_or(false);
                 if id == PI_STATE_ID {
+                    if let Some(model) = s_at(&v, "/data/model/id")
+                        .or_else(|| s_at(&v, "/data/model"))
+                        .and_then(|s| safe_token("model", s).ok())
+                    {
+                        self.models.observe(Some(model));
+                    }
                     let file = s_at(&v, "/data/sessionFile").map(str::to_owned);
                     self.finish(file, &mut out);
                 } else if id == PI_PROMPT_ID && !ok {
@@ -830,6 +1107,29 @@ impl Codec for PiCodec {
         let id = self.next_id("tamma-steer");
         Some(json!({"type": "steer", "id": id, "message": text}))
     }
+
+    fn partial_outcome(&self) -> Option<Final> {
+        if self.usage.total() == 0 && self.cost.is_none() && self.model_usage.is_empty() {
+            return None;
+        }
+        let (model, aux_models) = self.models.clone().finish();
+        let mut model_usage = self.model_usage.clone();
+        model_usage.sort_by(|a, b| a.model.cmp(&b.model));
+        Some(Final {
+            usage: Some(self.usage),
+            cost_micros: if self.cost_incomplete {
+                None
+            } else {
+                self.cost
+            },
+            output: None,
+            native_thread_id: None,
+            model,
+            aux_models,
+            model_usage,
+            usage_reported: self.usage_reported.any().then_some(self.usage_reported),
+        })
+    }
 }
 
 // --- Cursor CLI ------------------------------------------------------------------------------
@@ -838,6 +1138,8 @@ impl Codec for PiCodec {
 struct CursorCodec {
     session: SessionNote,
     tools_started: HashSet<String>,
+    models: crate::driver::TurnModelTracker,
+    usage: Option<TokenUsage>,
 }
 
 /// `{"readToolCall": {"args": …, "result": …}}` → (`read`, inner object).
@@ -859,6 +1161,11 @@ impl Codec for CursorCodec {
     fn decode(&mut self, v: Value) -> Vec<Inbound> {
         let mut out = Vec::new();
         self.session.note(s_at(&v, "/session_id"), &mut out);
+        for candidate in [s_at(&v, "/model"), s_at(&v, "/message/model")] {
+            if let Some(m) = candidate.and_then(|s| safe_token("model", s).ok()) {
+                self.models.observe(Some(m));
+            }
+        }
         match s_at(&v, "/type").unwrap_or_default() {
             "assistant" => {
                 let blocks = v
@@ -910,6 +1217,17 @@ impl Codec for CursorCodec {
             }
             "result" => {
                 let text = s_at(&v, "/result").unwrap_or_default();
+                let u = v.get("usage").unwrap_or(&Value::Null);
+                let usage = u.is_object().then(|| TokenUsage {
+                    input_tokens: n_at(u, "/inputTokens"),
+                    output_tokens: n_at(u, "/outputTokens"),
+                    cached_input_tokens: n_at(u, "/cacheReadTokens"),
+                    reasoning_tokens: 0,
+                    cache_write_input_tokens: n_at(u, "/cacheWriteTokens"),
+                });
+                if let Some(u_val) = usage.filter(|u| u.total() > 0) {
+                    self.usage = Some(u_val);
+                }
                 if v.get("is_error").and_then(Value::as_bool).unwrap_or(false)
                     || s_at(&v, "/subtype").is_some_and(|s| s != "success")
                 {
@@ -920,19 +1238,16 @@ impl Codec for CursorCodec {
                     };
                     out.push(Inbound::Done(Err(classify_text(msg))));
                 } else {
-                    let u = v.get("usage").unwrap_or(&Value::Null);
-                    let usage = u.is_object().then(|| TokenUsage {
-                        input_tokens: n_at(u, "/inputTokens"),
-                        output_tokens: n_at(u, "/outputTokens"),
-                        cached_input_tokens: n_at(u, "/cacheReadTokens"),
-                        reasoning_tokens: 0,
-                        cache_write_input_tokens: n_at(u, "/cacheWriteTokens"),
-                    });
+                    let (model, aux_models) = self.models.clone().finish();
                     out.push(Inbound::Done(Ok(Final {
                         usage,
                         cost_micros: None,
                         output: Some(text.to_owned()),
                         native_thread_id: self.session.0.clone(),
+                        model,
+                        aux_models,
+                        model_usage: Vec::new(),
+                        usage_reported: None,
                     })));
                 }
             }
@@ -945,6 +1260,21 @@ impl Codec for CursorCodec {
         }
         out
     }
+
+    fn partial_outcome(&self) -> Option<Final> {
+        let usage = self.usage.filter(|u| u.total() > 0)?;
+        let (model, aux_models) = self.models.clone().finish();
+        Some(Final {
+            usage: Some(usage),
+            cost_micros: None,
+            output: None,
+            native_thread_id: self.session.0.clone(),
+            model,
+            aux_models,
+            model_usage: Vec::new(),
+            usage_reported: None,
+        })
+    }
 }
 
 // --- Gemini CLI ------------------------------------------------------------------------------
@@ -953,6 +1283,9 @@ impl Codec for CursorCodec {
 struct GeminiCodec {
     session: SessionNote,
     last_error: Option<String>,
+    models: crate::driver::TurnModelTracker,
+    usage: Option<TokenUsage>,
+    model_usage: Vec<crate::driver::ModelTokenUsage>,
 }
 
 impl Codec for GeminiCodec {
@@ -963,6 +1296,24 @@ impl Codec for GeminiCodec {
     fn decode(&mut self, v: Value) -> Vec<Inbound> {
         let mut out = Vec::new();
         self.session.note(s_at(&v, "/session_id"), &mut out);
+        for candidate in [s_at(&v, "/model"), s_at(&v, "/stats/model")] {
+            if let Some(m) = candidate.and_then(|s| safe_token("model", s).ok()) {
+                self.models.observe(Some(m));
+            }
+        }
+        if let Some(map) = v.pointer("/stats/models").and_then(Value::as_object) {
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            for key in keys {
+                if let Ok(m) = safe_token("model", key) {
+                    if self.models.primary.is_none() && map.len() == 1 {
+                        self.models.observe(Some(m));
+                    } else {
+                        self.models.observe_aux(Some(m));
+                    }
+                }
+            }
+        }
         match s_at(&v, "/type").unwrap_or_default() {
             "message" if s_at(&v, "/role") == Some("assistant") => {
                 if let Some(t) = s_at(&v, "/content").filter(|t| !t.is_empty()) {
@@ -999,25 +1350,84 @@ impl Codec for GeminiCodec {
                 self.last_error = s_at(&v, "/message").map(str::to_owned);
             }
             "result" => {
+                let s = v.get("stats").unwrap_or(&Value::Null);
+                let cached = n_at(s, "/cached");
+                let input = s
+                    .get("input")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_else(|| n_at(s, "/input_tokens").saturating_sub(cached));
+                let mut usage = s.is_object().then(|| TokenUsage {
+                    input_tokens: input,
+                    output_tokens: n_at(s, "/output_tokens"),
+                    cached_input_tokens: cached,
+                    reasoning_tokens: 0,
+                    cache_write_input_tokens: 0,
+                });
+                let mut model_usage = Vec::new();
+                if let Some(map) = s.get("models").and_then(Value::as_object) {
+                    for (k, mv) in map {
+                        let Ok(m) = safe_token("model", k) else {
+                            continue;
+                        };
+                        let tok = mv.get("tokens").unwrap_or(mv);
+                        let cached_m = n_at(tok, "/cached");
+                        let input_m = tok
+                            .get("input")
+                            .and_then(Value::as_u64)
+                            .or_else(|| tok.get("prompt").and_then(Value::as_u64))
+                            .unwrap_or_else(|| n_at(tok, "/input_tokens").saturating_sub(cached_m));
+                        let output_m = tok
+                            .get("candidates")
+                            .and_then(Value::as_u64)
+                            .unwrap_or_else(|| n_at(tok, "/output_tokens"));
+                        let mu = TokenUsage {
+                            input_tokens: input_m,
+                            output_tokens: output_m,
+                            cached_input_tokens: cached_m,
+                            reasoning_tokens: n_at(tok, "/thoughts"),
+                            cache_write_input_tokens: 0,
+                        };
+                        if mu.total() > 0 {
+                            crate::driver::merge_model_usage(&mut model_usage, m, mu, None);
+                        }
+                    }
+                    model_usage.sort_by(|a, b| a.model.cmp(&b.model));
+                }
+                // Derive missing aggregate totals from `stats.models` so error or success results
+                // carrying only per-model stats never report 0 aggregate tokens.
+                if !model_usage.is_empty() {
+                    let mut sum = TokenUsage::default();
+                    for entry in &model_usage {
+                        sum = add_usage(sum, entry.usage);
+                    }
+                    let mut combined = usage.unwrap_or_default();
+                    combined.input_tokens = combined.input_tokens.max(sum.input_tokens);
+                    combined.output_tokens = combined.output_tokens.max(sum.output_tokens);
+                    combined.cached_input_tokens =
+                        combined.cached_input_tokens.max(sum.cached_input_tokens);
+                    combined.reasoning_tokens = combined.reasoning_tokens.max(sum.reasoning_tokens);
+                    combined.cache_write_input_tokens = combined
+                        .cache_write_input_tokens
+                        .max(sum.cache_write_input_tokens);
+                    usage = Some(combined);
+                }
+                if let Some(u_val) = usage.filter(|u| u.total() > 0) {
+                    self.usage = Some(u_val);
+                }
+                if !model_usage.is_empty() {
+                    self.model_usage = model_usage.clone();
+                }
                 if s_at(&v, "/status") == Some("success") {
-                    let s = v.get("stats").unwrap_or(&Value::Null);
-                    let cached = n_at(s, "/cached");
-                    let input = s
-                        .get("input")
-                        .and_then(Value::as_u64)
-                        .unwrap_or_else(|| n_at(s, "/input_tokens").saturating_sub(cached));
-                    let usage = s.is_object().then(|| TokenUsage {
-                        input_tokens: input,
-                        output_tokens: n_at(s, "/output_tokens"),
-                        cached_input_tokens: cached,
-                        reasoning_tokens: 0,
-                        cache_write_input_tokens: 0,
-                    });
+                    let (model, aux_models) = self.models.clone().finish();
                     out.push(Inbound::Done(Ok(Final {
                         usage,
                         cost_micros: None,
                         output: None,
                         native_thread_id: self.session.0.clone(),
+                        model,
+                        aux_models,
+                        model_usage,
+                        usage_reported: None,
                     })));
                 } else {
                     let msg = s_at(&v, "/error/message")
@@ -1030,6 +1440,23 @@ impl Codec for GeminiCodec {
             _ => {}
         }
         out
+    }
+
+    fn partial_outcome(&self) -> Option<Final> {
+        if self.usage.is_none_or(|u| u.total() == 0) && self.model_usage.is_empty() {
+            return None;
+        }
+        let (model, aux_models) = self.models.clone().finish();
+        Some(Final {
+            usage: self.usage,
+            cost_micros: None,
+            output: None,
+            native_thread_id: self.session.0.clone(),
+            model,
+            aux_models,
+            model_usage: self.model_usage.clone(),
+            usage_reported: None,
+        })
     }
 }
 
@@ -1056,7 +1483,7 @@ fn drive(
             let mut e = if stderr.trim().is_empty() {
                 ProviderError::new(ErrorKind::Unavailable, "the harness exited at startup")
             } else {
-                classify_text(&stderr)
+                classify_stderr(&stderr)
             };
             if e.kind == ErrorKind::Unknown {
                 e.kind = ErrorKind::Unavailable;
@@ -1073,6 +1500,46 @@ fn drive(
     let mut done: Option<Result<Final, ProviderError>> = None;
     let mut interrupted_at: Option<Instant> = None;
 
+    let attach_partial = |mut e: ProviderError,
+                          codec: &dyn Codec,
+                          last_usage: Option<TokenUsage>,
+                          native: Option<&str>|
+     -> ProviderError {
+        if e.partial_outcome.is_some() {
+            return e;
+        }
+        if let Some(fin) = codec.partial_outcome() {
+            let usage = fin.usage.or(last_usage).unwrap_or_default();
+            if usage.total() > 0 || fin.cost_micros.is_some() || !fin.model_usage.is_empty() {
+                e = e.with_partial_outcome(TurnOutcome {
+                    output: String::new(),
+                    native_thread_id: fin.native_thread_id.or_else(|| native.map(str::to_owned)),
+                    usage,
+                    reported_cost_micros: fin.cost_micros,
+                    reported_cost_is_incremental: fin.cost_micros.is_some(),
+                    headers: Vec::new(),
+                    usage_id: None,
+                    model: fin.model,
+                    launched_model: None,
+                    aux_models: fin.aux_models,
+                    model_usage: fin.model_usage,
+                    usage_reported: fin.usage_reported,
+                    usage_from_session_log: false,
+                    single_request: false,
+                    tool_activity: false,
+                });
+            }
+        } else if let Some(usage) = last_usage.filter(|u| u.total() > 0) {
+            e = e.with_partial_outcome(TurnOutcome {
+                output: String::new(),
+                native_thread_id: native.map(str::to_owned),
+                usage,
+                ..TurnOutcome::default()
+            });
+        }
+        e
+    };
+
     loop {
         let now = Instant::now();
         if exec.cancel.is_cancelled() && interrupted_at.is_none() {
@@ -1081,19 +1548,34 @@ fn drive(
                 Some(f) if peer.send(&f) => {}
                 _ => {
                     peer.control.kill();
-                    return Err(cancelled());
+                    return Err(attach_partial(
+                        cancelled(),
+                        codec,
+                        last_usage,
+                        native.as_deref(),
+                    ));
                 }
             }
         }
         if let Some(at) = interrupted_at {
             if now.duration_since(at) >= limits.cancel_grace {
                 peer.control.kill();
-                return Err(cancelled());
+                return Err(attach_partial(
+                    cancelled(),
+                    codec,
+                    last_usage,
+                    native.as_deref(),
+                ));
             }
         }
         if exec.working_time(now, started) >= limits.turn_timeout {
             peer.control.kill();
-            return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+            return Err(attach_partial(
+                ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
+                codec,
+                last_usage,
+                native.as_deref(),
+            ));
         }
         if done.is_none() && interrupted_at.is_none() && peer.stdin.is_some() {
             while let Some(steer) = exec.try_steer() {
@@ -1165,7 +1647,12 @@ fn drive(
     }
     let stderr = peer.take_stderr();
     if interrupted_at.is_some() {
-        return Err(cancelled());
+        return Err(attach_partial(
+            cancelled(),
+            codec,
+            last_usage,
+            native.as_deref(),
+        ));
     }
     if done.is_none() {
         done = codec.on_eof();
@@ -1184,26 +1671,35 @@ fn drive(
                 native_thread_id: fin.native_thread_id.or(native),
                 usage,
                 reported_cost_micros: fin.cost_micros,
+                reported_cost_is_incremental: fin.cost_micros.is_some(),
                 headers: Vec::new(),
                 usage_id: None,
-                model: None,
-                usage_reported: None,
+                model: fin.model,
+                launched_model: None,
+                aux_models: fin.aux_models,
+                model_usage: fin.model_usage,
+                usage_reported: fin.usage_reported,
                 usage_from_session_log: false,
                 single_request: false,
                 tool_activity: false,
             })
         }
-        Some(Err(e)) => Err(e),
+        Some(Err(e)) => Err(attach_partial(e, codec, last_usage, native.as_deref())),
         None if !stderr.trim().is_empty() => {
-            let mut e = classify_text(&stderr);
+            let mut e = classify_stderr(&stderr);
             e.outcome_uncertain = e.kind == ErrorKind::Unknown;
-            Err(e)
+            Err(attach_partial(e, codec, last_usage, native.as_deref()))
         }
-        None => Err(ProviderError::new(
-            ErrorKind::Unknown,
-            "the harness session ended without a result",
-        )
-        .uncertain()),
+        None => Err(attach_partial(
+            ProviderError::new(
+                ErrorKind::Unknown,
+                "the harness session ended without a result",
+            )
+            .uncertain(),
+            codec,
+            last_usage,
+            native.as_deref(),
+        )),
     }
 }
 
@@ -1763,7 +2259,22 @@ impl ProviderDriver for ExtraHarnessDriver {
                 exec.record_agent_pid(pid);
             }
             let mut codec = prepared.codec.build();
-            let r = drive(peer, codec.as_mut(), &prepared.opening, exec, self.limits);
+            let launched = super::harness::optional_model(&req.model)?.map(str::to_owned);
+            let mut r = drive(peer, codec.as_mut(), &prepared.opening, exec, self.limits);
+            match &mut r {
+                Ok(o) => {
+                    if o.launched_model.is_none() {
+                        o.launched_model = launched;
+                    }
+                }
+                Err(e) => {
+                    if let Some(p) = e.partial_outcome.as_deref_mut() {
+                        if p.launched_model.is_none() {
+                            p.launched_model = launched;
+                        }
+                    }
+                }
+            }
             // The per-session MCP config lives exactly as long as the session.
             drop(prepared.mcp_file);
             r
@@ -1904,5 +2415,87 @@ mod tests {
         assert!(safe_session_path("t", "-rf").is_err());
         let abs = std::env::temp_dir().join("s.jsonl");
         assert!(safe_session_path("t", &abs.to_string_lossy()).is_ok());
+    }
+
+    #[test]
+    fn extra_harnesses_keep_primary_model_collect_aux_and_handle_missing() {
+        let finish_of = |frames: Vec<Inbound>| -> Final {
+            frames
+                .into_iter()
+                .find_map(|i| match i {
+                    Inbound::Done(Ok(f)) => Some(f),
+                    _ => None,
+                })
+                .expect("done outcome")
+        };
+
+        // Cursor: init carries primary model, secondary assistant message goes to aux_models.
+        let mut cursor = CursorCodec::default();
+        cursor.decode(json!({"type": "system", "subtype": "init", "session_id": "cs-1", "model": "claude-4.5-opus"}));
+        cursor.decode(json!({"type": "assistant", "message": {"model": "claude-4.5-sonnet", "content": [{"type": "text", "text": "ok"}]}}));
+        let fin = finish_of(
+            cursor.decode(json!({"type": "result", "subtype": "success", "result": "ok"})),
+        );
+        assert_eq!(fin.model.as_deref(), Some("claude-4.5-opus"));
+        assert_eq!(fin.aux_models, vec!["claude-4.5-sonnet".to_owned()]);
+        let mut cursor_none = CursorCodec::default();
+        let fin = finish_of(
+            cursor_none.decode(json!({"type": "result", "subtype": "success", "result": "ok"})),
+        );
+        assert_eq!(fin.model, None);
+        assert!(fin.aux_models.is_empty());
+
+        // Gemini: init carries primary model, stats.models secondary entries go to aux_models.
+        let mut gemini = GeminiCodec::default();
+        gemini.decode(json!({"type": "init", "session_id": "gm-1", "model": "gemini-2.5-pro"}));
+        let fin = finish_of(gemini.decode(json!({
+            "type": "result",
+            "status": "success",
+            "stats": {
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "models": {
+                    "gemini-2.5-pro": {},
+                    "gemini-2.5-flash": {}
+                }
+            }
+        })));
+        assert_eq!(fin.model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(fin.aux_models, vec!["gemini-2.5-flash".to_owned()]);
+        let mut gemini_none = GeminiCodec::default();
+        let fin = finish_of(
+            gemini_none.decode(json!({"type": "result", "status": "success", "stats": {}})),
+        );
+        assert_eq!(fin.model, None);
+        assert!(fin.aux_models.is_empty());
+
+        // Pi: assistant message_end carries primary model, second assistant model goes to aux_models.
+        let mut pi = PiCodec::default();
+        pi.decode(json!({"type": "message_end", "message": {"role": "assistant", "model": "claude-opus-4-6", "usage": {"input": 10, "output": 5}}}));
+        pi.decode(json!({"type": "message_end", "message": {"role": "assistant", "model": "claude-haiku-4-5", "usage": {"input": 500, "output": 200}}}));
+        pi.decode(json!({"type": "agent_end"}));
+        let fin = finish_of(pi.decode(json!({"type": "response", "id": PI_STATE_ID, "success": true, "data": {"sessionFile": "/tmp/pi.jsonl"}})));
+        assert_eq!(fin.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(fin.aux_models, vec!["claude-haiku-4-5".to_owned()]);
+        let mut pi_none = PiCodec::default();
+        pi_none.decode(json!({"type": "message_end", "message": {"role": "assistant", "usage": {"input": 1, "output": 1}}}));
+        pi_none.decode(json!({"type": "agent_end"}));
+        let fin =
+            finish_of(pi_none.decode(
+                json!({"type": "response", "id": PI_STATE_ID, "success": true, "data": {}}),
+            ));
+        assert_eq!(fin.model, None);
+        assert!(fin.aux_models.is_empty());
+
+        // OpenCode: keeps first model primary and collects distinct secondary model in aux_models.
+        let mut oc = OpenCodeCodec::default();
+        oc.decode(json!({"type": "step_finish", "sessionID": "oc-1", "part": {"modelID": "anthropic/claude-opus-4-6", "tokens": {"input": 10, "output": 5}}}));
+        oc.decode(json!({"type": "step_finish", "sessionID": "oc-1", "part": {"modelID": "anthropic/claude-sonnet-4-6", "tokens": {"input": 500, "output": 200}}}));
+        let fin = finish_of(oc.decode(json!({"type": "session.idle"})));
+        assert_eq!(fin.model.as_deref(), Some("anthropic/claude-opus-4-6"));
+        assert_eq!(
+            fin.aux_models,
+            vec!["anthropic/claude-sonnet-4-6".to_owned()]
+        );
     }
 }

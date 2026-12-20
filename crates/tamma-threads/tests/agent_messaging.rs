@@ -31,6 +31,8 @@ impl ProviderPort for Provider {
             output: "turn output".into(),
             instance_id: None,
             model: None,
+            requested_model: None,
+            reported_model: None,
             handoff: None,
             attempts: vec![],
             output_tokens: 0,

@@ -35,9 +35,9 @@ pub async fn register_pair(
 /// The person ranked `entries` for every kind of work in `project` (one chain per routing
 /// role, scoped to the project, saved in one change).
 pub async fn rank_project(client: &mut Client, project: &str, entries: Value) {
-    let mut chains: Vec<Value> = tamma_providers::roles::WORK_ROLES
+    let mut chains: Vec<Value> = tamma_providers::roles::CanonicalRole::ALL
         .iter()
-        .flat_map(|w| w.routing_roles.iter())
+        .map(|r| r.as_str())
         .map(|role| {
             json!({"id": format!("fixture-{project}-{role}"), "scope": {"project": project, "role": role},
                    "entries": entries})

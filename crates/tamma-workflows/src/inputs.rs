@@ -37,6 +37,8 @@ pub enum InputKind {
     Answers,
     /// The requirements and acceptance criteria (approved, or the draft being changed).
     Requirements,
+    /// Provisional code findings gathered before requirements approval.
+    Investigation,
     /// Research findings, a bug report or a root cause.
     Findings,
     /// The clarity check.
@@ -59,6 +61,10 @@ pub enum InputKind {
     StageResult,
     /// Caller-provided reference material, separate from workflow evidence.
     SuppliedContext,
+    /// The spec flow's epic (goal, scope, success measures).
+    Epic,
+    /// The spec flow's stories, each with its acceptance criteria.
+    Stories,
 }
 
 impl InputKind {
@@ -67,6 +73,7 @@ impl InputKind {
             InputKind::Request => "request",
             InputKind::Answers => "answers",
             InputKind::Requirements => "requirements",
+            InputKind::Investigation => "investigation",
             InputKind::Findings => "findings",
             InputKind::Ambiguity => "ambiguity",
             InputKind::Plan => "plan",
@@ -79,6 +86,8 @@ impl InputKind {
             InputKind::Evidence => "evidence",
             InputKind::StageResult => "stage_result",
             InputKind::SuppliedContext => "supplied_context",
+            InputKind::Epic => "epic",
+            InputKind::Stories => "stories",
         }
     }
 }
@@ -98,6 +107,8 @@ pub fn of_document(key: crate::documents::DocumentTypeKey) -> InputKind {
         K::Review => InputKind::ReviewHistory,
         K::AcceptanceCriteria => InputKind::Requirements,
         K::Diagnosis | K::TriageDecision | K::ThreatModel | K::Prose => InputKind::StageResult,
+        K::Epic => InputKind::Epic,
+        K::Stories => InputKind::Stories,
     }
 }
 
@@ -109,6 +120,8 @@ pub fn of_stage(stage: &str) -> Option<InputKind> {
         "plan" | "brief" => InputKind::Plan,
         "test_spec" => InputKind::TestSpec,
         "ux_design" => InputKind::Design,
+        "epic" => InputKind::Epic,
+        "stories" => InputKind::Stories,
         _ => return None,
     })
 }
@@ -154,8 +167,8 @@ pub fn needs(workflow: &str, stage: &str) -> &'static [InputKind] {
     let key = stage_key(stage);
     match (family(workflow), key.as_str()) {
         // --- adl.issue-to-pr, adl.plan, adl.triage -------------------------------------
-        ("adl", "triage") => &[Request],
-        ("adl", "brief") => &[Request, Answers, Requirements],
+        ("adl", "triage" | "investigation") => &[Request],
+        ("adl", "brief") => &[Request, Answers, Requirements, Investigation],
         ("adl", "research") => &[Request, Answers, Requirements],
         ("adl", "ambiguity") => &[Request, Answers, Requirements, Findings],
         ("adl", "plan") => &[
@@ -173,6 +186,33 @@ pub fn needs(workflow: &str, stage: &str) -> &'static [InputKind] {
             Findings,
             Ambiguity,
             Plan,
+            ReviewHistory,
+        ],
+        // --- adl.spec: research → epic → stories -----------------------------------------
+        ("adl", "epic") => &[Request, Answers, Requirements, Findings, ReviewHistory],
+        ("adl", "epic:review") => &[
+            Request,
+            Answers,
+            Requirements,
+            Findings,
+            Epic,
+            ReviewHistory,
+        ],
+        ("adl", "stories") => &[
+            Request,
+            Answers,
+            Requirements,
+            Findings,
+            Epic,
+            ReviewHistory,
+        ],
+        ("adl", "stories:review") => &[
+            Request,
+            Answers,
+            Requirements,
+            Findings,
+            Epic,
+            Stories,
             ReviewHistory,
         ],
         ("adl", "test_spec") => &[Request, Answers, Requirements, Plan, Design],
@@ -378,7 +418,12 @@ pub struct InputRef {
 pub struct InputSet {
     pub workflow: String,
     pub stage: String,
+    /// Optional separate policy lookup key when the recorded `stage_id` (e.g. `"plan"`,
+    /// `"review"`) differs from the row key in [`needs`] (e.g. `"planner"`, `"reviewer"`).
+    pub policy_stage: Option<String>,
     pub role: String,
+    /// The Brain step's raw original role (for debugging), when a Brain step drove the turn.
+    pub brain_role: Option<String>,
     items: Vec<InputRef>,
 }
 
@@ -405,9 +450,34 @@ impl InputSet {
         InputSet {
             workflow: workflow.to_owned(),
             stage: stage.to_owned(),
-            role: role.to_owned(),
+            policy_stage: None,
+            role: tamma_providers::roles::recorded_role(Some(role)),
+            brain_role: None,
             items: Vec::new(),
         }
+    }
+
+    /// Sets a separate policy lookup key for [`needs`] while preserving `stage` as the recorded
+    /// `stage_id` on `WORKFLOW.INPUTS.RECORDED`.
+    pub fn with_policy_stage(mut self, policy_stage: &str) -> Self {
+        let trimmed = policy_stage.trim();
+        if !trimmed.is_empty() {
+            self.policy_stage = Some(trimmed.to_owned());
+        }
+        self
+    }
+
+    fn policy_stage_name(&self) -> &str {
+        self.policy_stage.as_deref().unwrap_or(&self.stage)
+    }
+
+    /// Preserves the Brain step's raw original role for debugging (`brainRole`).
+    pub fn with_brain_role(mut self, brain_role: Option<&str>) -> Self {
+        self.brain_role = brain_role
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned);
+        self
     }
 
     /// Records one input (an id already used for the same kind is kept once).
@@ -439,7 +509,7 @@ impl InputSet {
 
     /// The needed inputs the run has (`available`) that this turn was not given.
     pub fn missing(&self, available: &BTreeSet<InputKind>) -> Vec<InputKind> {
-        needs(&self.workflow, &self.stage)
+        needs(&self.workflow, self.policy_stage_name())
             .iter()
             .copied()
             .filter(|k| available.contains(k) && !self.has(*k))
@@ -471,14 +541,18 @@ impl InputSet {
         for i in &self.items {
             *counts.entry(i.kind.as_str()).or_default() += 1;
         }
-        json!({
+        let mut payload = json!({
             "stage_id": safe_id(&self.stage),
-            "stage_key": safe_id(&stage_key(&self.stage)),
+            "stage_key": safe_id(&stage_key(self.policy_stage_name())),
             "role": safe_id(&self.role),
             "inputs": self.items.iter().map(|i| json!({"id": i.id, "kind": i.kind.as_str()})).collect::<Vec<_>>(),
             "counts": counts,
             "total": self.items.len(),
-        })
+        });
+        if let Some(brain_role) = self.brain_role.as_deref() {
+            payload["brainRole"] = json!(safe_id(brain_role));
+        }
+        payload
     }
 }
 
@@ -492,6 +566,9 @@ pub struct TurnOf<'a> {
     pub run_id: Option<&'a str>,
     /// Stable per logical turn (a retry reuses it).
     pub turn_id: &'a str,
+    /// Live turn id shared with `COST.TURN.RECORDED` (`live_turn_id`) and `ACT.SESSION.STARTED`
+    /// (`turnId`) so `run_timing` joins inputs to their exact turn even across retries.
+    pub live_turn_id: Option<&'a str>,
 }
 
 /// Emits `WORKFLOW.INPUTS.RECORDED` for one turn inside the caller's transaction.
@@ -501,6 +578,9 @@ pub fn record(conn: &Connection, turn: TurnOf<'_>, set: &InputSet) -> Result<()>
     payload["status"] = json!("recorded");
     payload["definition_id"] = json!(set.workflow);
     payload["turn_id"] = json!(safe_id(turn.turn_id));
+    if let Some(ltid) = turn.live_turn_id.filter(|s| !s.is_empty()) {
+        payload["live_turn_id"] = json!(safe_id(ltid));
+    }
     if let Some(run) = turn.run_id {
         payload["run_id"] = json!(run);
     }
@@ -1056,6 +1136,21 @@ mod tests {
         assert!(needs("adl.plan", "plan:review").contains(&Plan));
     }
 
+    /// The spec flow's documents are their own inputs: the stories read the epic, and each
+    /// review reads what it reviews.
+    #[test]
+    fn the_stories_read_the_epic_and_their_reviews_read_them() {
+        use crate::documents::DocumentTypeKey as K;
+        assert_eq!(of_document(K::Epic), Epic);
+        assert_eq!(of_document(K::Stories), Stories);
+        assert_eq!(of_stage("epic"), Some(Epic));
+        assert_eq!(of_stage("stories"), Some(Stories));
+        assert!(needs("adl.spec", "stories").contains(&Epic));
+        assert!(needs("adl.spec", "epic:review").contains(&Epic));
+        assert!(needs("adl.spec", "stories:review").contains(&Stories));
+        assert!(needs("adl.spec", "epic").contains(&Findings));
+    }
+
     /// For one stage: with every needed input available, leaving any one of them out of the
     /// turn stops it, and naming them all lets it run.
     fn each_needed_input_is_enforced(workflow: &str, stage: &str) {
@@ -1093,10 +1188,16 @@ mod tests {
 
     stage_tests! {
         adl_triage: "adl.triage", "triage";
+        adl_investigation: "adl.issue-to-pr", "investigation";
+        adl_brief: "adl.issue-to-pr", "brief";
         adl_research: "adl.issue-to-pr", "research";
         adl_ambiguity: "adl.issue-to-pr", "ambiguity";
         adl_plan: "adl.plan", "plan";
         adl_plan_review: "adl.issue-to-pr", "plan:review";
+        spec_epic: "adl.spec", "epic";
+        spec_epic_review: "adl.spec", "epic:review";
+        spec_stories: "adl.spec", "stories-r2";
+        spec_stories_review: "adl.spec", "stories:review";
         adl_test_spec: "adl.issue-to-pr", "test_spec";
         adl_ux_design: "adl.issue-to-pr", "ux_design";
         adl_implement_red: "adl.issue-to-pr", "implement:red";

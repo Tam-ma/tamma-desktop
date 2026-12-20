@@ -113,8 +113,26 @@ fn setup_commands_distinguish_a_missing_account_from_the_wrong_driver() {
 }
 
 #[test]
-fn every_work_role_ranking_controls_all_of_its_start_checks() {
-    use tamma_providers::roles::WORK_ROLES;
+fn every_role_ranking_controls_all_of_its_start_checks() {
+    use tamma_providers::roles::{routing_role, CanonicalRole};
+    // Older names a stage or run may still route by; each is checked with its canonical role.
+    const OLDER: &[&str] = &[
+        "implementer",
+        "debugger",
+        "repairer",
+        "coder",
+        "planner",
+        "security",
+        "analyst",
+        "triager",
+        "lead",
+        "chat",
+        "orc",
+        "writer",
+        "tech-writer",
+        "ux-designer",
+        "qa",
+    ];
     let (_dir, hub) = setup();
     let project = Some("project");
     assert!(hub.require_ready(project, None).is_err());
@@ -125,22 +143,32 @@ fn every_work_role_ranking_controls_all_of_its_start_checks() {
         .unwrap(),
     )
     .unwrap();
-    for work in WORK_ROLES {
-        let only = Some(std::slice::from_ref(&work.id));
-        assert_eq!(hub.missing_rankings(project, only), [work.id]);
+    for role in CanonicalRole::ALL {
+        let id = role.as_str();
+        let names: Vec<&str> = std::iter::once(id)
+            .chain(
+                OLDER
+                    .iter()
+                    .copied()
+                    .filter(|n| routing_role(n) == Some(role)),
+            )
+            .collect();
+        let only = Some(std::slice::from_ref(&id));
+        assert_eq!(hub.missing_rankings(project, only), [id]);
         for ranked in [false, true] {
             if ranked {
-                hub.set_roles(serde_json::from_value(json!({"roles":[{"role":work.id, "entries":[{"instance_id":"work","model":"test-model"}]}]})).unwrap()).unwrap();
+                hub.set_roles(serde_json::from_value(json!({"roles":[{"role":id, "entries":[{"instance_id":"work","model":"test-model"}]}]})).unwrap()).unwrap();
             }
             assert_eq!(hub.require_ready(project, only).is_ok(), ranked);
-            assert_eq!(
-                hub.require_ready_for(project, work.routing_roles).is_ok(),
-                ranked
-            );
-            for role in work.routing_roles {
-                let turn=serde_json::from_value(json!({"workflow_id":"workflow","project_id":"project","role":role,"input":"fixture"})).unwrap();
-                assert_eq!(hub.require_role_ranked("project", role).is_ok(), ranked);
-                assert_eq!(hub.require_turn_ranked(&turn).is_ok(), ranked);
+            assert_eq!(hub.require_ready_for(project, &names).is_ok(), ranked);
+            for name in &names {
+                let turn=serde_json::from_value(json!({"workflow_id":"workflow","project_id":"project","role":name,"input":"fixture"})).unwrap();
+                assert_eq!(
+                    hub.require_role_ranked("project", name).is_ok(),
+                    ranked,
+                    "{name}"
+                );
+                assert_eq!(hub.require_turn_ranked(&turn).is_ok(), ranked, "{name}");
             }
         }
     }

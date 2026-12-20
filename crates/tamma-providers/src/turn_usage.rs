@@ -121,7 +121,7 @@ pub enum CostBasis {
 }
 
 /// How the recorded model was determined.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelSource {
     /// The tool reported the model it ran.
@@ -133,6 +133,7 @@ pub enum ModelSource {
     /// The first model in the account's discovered list.
     Catalog,
     /// Nothing better was known; a stable placeholder naming the tool.
+    #[default]
     Unresolved,
 }
 
@@ -148,6 +149,44 @@ pub enum UsageSource {
     None,
 }
 
+/// Whether the harness reported tokens split per model or as one combined total.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenBreakdown {
+    /// The harness reported token counts per model (stored in `modelUsage`).
+    PerModel,
+    /// The harness reported only a single total with no per-model split.
+    SingleTotal,
+}
+
+/// How a turn's or per-model record's cost was determined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostSource {
+    /// Cost reported directly by the provider harness.
+    ProviderReported,
+    /// Priced from the harness-reported token counts × that model's published/override rates.
+    ModelPriced,
+    /// Neither a provider-reported cost nor a model rate was available (shown as unknown, never $0).
+    Unpriced,
+}
+
+/// One model's harness-reported token counts and per-model cost inside a turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PricedModelUsage {
+    pub model: String,
+    #[serde(default)]
+    pub usage: TokenUsage,
+    /// Which token channels the harness actually reported on this model entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<crate::driver::UsageReported>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micros: Option<Micros>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<String>,
+    pub cost_source: CostSource,
+}
+
 /// One turn's usage and equivalent cost, as stored.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnUsageRecord {
@@ -160,8 +199,10 @@ pub struct TurnUsageRecord {
     /// The run (workflow) this turn belongs to, when any.
     #[serde(default)]
     pub run_id: Option<String>,
-    /// The role that did the turn: a step's own role (`product_owner`, `developer`, `tester`,
-    /// `senior_developer`, ...), or the caller's (`orchestrator`, `reviewer`, `decisions`, ...).
+    /// The canonical role whose model list ran the turn ([`crate::roles::recorded_role`]:
+    /// `orchestrator`, `developer`, `product_owner`, ..., or a name that is no role such as
+    /// `decisions`). Records written before D15-1 hold the former page ids (`chat`, `lead`,
+    /// `writer`).
     pub role: String,
     /// The agent (thread, Tamma AI role or service) that took the turn.
     pub agent_id: String,
@@ -171,6 +212,7 @@ pub struct TurnUsageRecord {
     pub billing: String,
     /// Never empty (see [`ModelSource`]).
     pub model: String,
+    #[serde(default)]
     pub model_source: ModelSource,
     pub tokens: TurnTokens,
     pub usage_source: UsageSource,
@@ -222,16 +264,84 @@ pub struct TurnTrace {
     /// (`produce:r0:a1`, `review:r0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_id: Option<String>,
-    /// The ranking role that chose the account, when it is not `role` (a requirements step
-    /// is done by the `product_owner` but routed by the `planner` ranking).
+    /// The coding or requirements stage label when it differs from `stage_id` (e.g. `design`,
+    /// `red`, `green`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routing_role: Option<String>,
-    /// The kind of work whose ranking chose the account (`architect`, `developer`, ...).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub work_role: Option<String>,
+    pub stage: Option<String>,
+    /// The Brain step's original raw role (e.g. `planner`, `implementer`), for debugging only.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "brainRole",
+        alias = "brain_role"
+    )]
+    pub brain_role: Option<String>,
+    /// Legacy `work_role` / `workRole` read from older stored records so totals, filters, and
+    /// activity projection recover the real owner role; never serialized on new turns.
+    #[serde(default, skip_serializing, rename = "work_role", alias = "workRole")]
+    pub legacy_work_role: Option<String>,
+    /// Legacy `routing_role` / `routingRole` read from older stored records; never serialized on
+    /// new turns.
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "routing_role",
+        alias = "routingRole"
+    )]
+    pub legacy_routing_role: Option<String>,
     /// The model routing asked for, when the turn ran another (`model`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_model: Option<String>,
+    /// The model Tamma launched the provider turn with, kept separate from `reported_model`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "launchedModel",
+        alias = "launched_model"
+    )]
+    pub launched_model: Option<String>,
+    /// The primary model authoritatively reported by the provider (`None` when unreported or
+    /// ambiguous). Kept separate from `launched_model`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "reportedModel",
+        alias = "reported_model"
+    )]
+    pub reported_model: Option<String>,
+    /// Helper or subagent models billed alongside the primary `model` during this turn.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        rename = "auxModels",
+        alias = "aux_models"
+    )]
+    pub aux_models: Vec<String>,
+    /// Per-model token breakdown reported by the provider harness, priced per model.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        rename = "modelUsage",
+        alias = "model_usage"
+    )]
+    pub model_usage: Vec<PricedModelUsage>,
+    /// Whether the harness reported tokens per model (`"per_model"`) or as a single total with
+    /// no per-model split (`"single_total"`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "tokenBreakdown",
+        alias = "token_breakdown"
+    )]
+    pub token_breakdown: Option<TokenBreakdown>,
+    /// How this turn's cost was obtained (`"provider_reported"`, `"model_priced"`, or `"unpriced"`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "costSource",
+        alias = "cost_source"
+    )]
+    pub cost_source: Option<CostSource>,
     /// The turn resumed the provider's earlier session instead of starting a new one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resumed: bool,
@@ -262,6 +372,14 @@ pub struct TurnFacts {
     pub billing: String,
     pub model: String,
     pub model_source: ModelSource,
+    /// Separate pricing hint (e.g. launched or selected model) used when `model` is unresolved.
+    /// Pricing via this hint always records [`cost_note::ESTIMATED_MODEL`] and [`CostBasis::Estimated`].
+    pub pricing_model: Option<String>,
+    /// Per-model token breakdowns reported by the provider, when available.
+    pub model_usage: Vec<crate::driver::ModelTokenUsage>,
+    /// Multiple models ran in this turn, but the harness reported only a single token total
+    /// without a per-model split.
+    pub multi_model_single_total: bool,
     pub tokens: TurnTokens,
     pub usage_source: UsageSource,
     pub duration_ms: Option<u64>,
@@ -269,6 +387,108 @@ pub struct TurnFacts {
     /// The turn was one model request, so its prompt size is that request's prompt size (and a
     /// context tier can be applied exactly).
     pub single_request: bool,
+}
+
+impl TurnUsageRecord {
+    /// The canonical owner role whose model list actually ran this turn.
+    ///
+    /// For legacy records where a prompt cell overrode `role` (e.g. `role = "developer"`,
+    /// `work_role = "architect"`, `routing_role = "planner"`) or where `role` used a legacy
+    /// alias (`planner`, `implementer`, `orchestrator`), prefers `legacy_work_role`, then
+    /// `legacy_routing_role`, then `role`, normalized through [`crate::roles::recorded_role`].
+    pub fn effective_role(&self) -> String {
+        let source = self
+            .trace
+            .legacy_work_role
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.trace
+                    .legacy_routing_role
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or(self.role.as_str());
+        crate::roles::recorded_role(Some(source))
+    }
+
+    /// Rewrites `self.role` in-place to [`Self::effective_role`] when reading stored records.
+    pub fn normalize_role(&mut self) {
+        self.role = self.effective_role();
+    }
+
+    /// The authoritative model identity for totals and UI grouping: only a provider-reported
+    /// model names a model; legacy `selected`, `account_default`, `catalog`, and `unresolved`
+    /// records all normalize to `"unknown"`.
+    pub fn effective_model(&self) -> &str {
+        if self.model_source == ModelSource::Reported {
+            let trimmed = self.model.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+        "unknown"
+    }
+
+    /// The effective cost of this turn in micro-USD: provider-reported cost first, else the
+    /// stored per-model/table equivalent cost, else `None` (unpriced, never `$0`).
+    pub fn effective_cost_micros(&self) -> Option<Micros> {
+        self.provider_reported_cost_usd
+            .as_deref()
+            .and_then(parse_usd_micros)
+            .or(self.equivalent_cost_micros)
+    }
+
+    /// Whether this turn has incomplete pricing (at least one contributing model or token bucket
+    /// lacked both a provider-reported cost and a published/override rate).
+    pub fn has_incomplete_pricing(&self) -> bool {
+        if self.provider_reported_cost_usd.is_some()
+            && self.trace.cost_source == Some(CostSource::ProviderReported)
+        {
+            return false;
+        }
+        self.cost_notes
+            .iter()
+            .any(|n| n == cost_note::INCOMPLETE_PRICING || n == cost_note::PRICE_UNKNOWN)
+    }
+
+    /// Populates the authoritative cost, breakdown, and reported-model fields on a
+    /// `PROVIDER_RUN.FINISH.SUCCEEDED` / `PROVIDER_RUN.FINISH.FAILED` payload from this
+    /// turn's single computed usage record.
+    pub fn apply_to_finish_payload(&self, payload: &mut serde_json::Value) {
+        payload["costMicros"] = serde_json::json!(self.equivalent_cost_micros);
+        if let Some(usd) = &self.equivalent_cost_usd {
+            payload["costUsd"] = serde_json::json!(usd);
+        }
+        if let Some(cs) = self.trace.cost_source {
+            payload["costSource"] = serde_json::json!(cs);
+        }
+        payload["costBasis"] = serde_json::json!(self.cost_basis);
+        if !self.cost_notes.is_empty() {
+            payload["costNotes"] = serde_json::json!(&self.cost_notes);
+        }
+        if let Some(tb) = self.trace.token_breakdown {
+            payload["tokenBreakdown"] = serde_json::json!(tb);
+        }
+        if !self.trace.model_usage.is_empty() {
+            payload["modelUsage"] = serde_json::json!(&self.trace.model_usage);
+        }
+        if let Some(m) = &self.trace.launched_model {
+            payload["launchedModel"] = serde_json::json!(m);
+        }
+        if self.model_source == ModelSource::Reported {
+            payload["actualModel"] = serde_json::json!(&self.model);
+        }
+        if !self.trace.aux_models.is_empty() {
+            payload["auxModels"] = serde_json::json!(&self.trace.aux_models);
+        }
+        payload["modelSource"] = serde_json::json!(self.model_source);
+    }
+}
+
+fn parse_usd_micros(s: &str) -> Option<Micros> {
+    let v: f64 = s.trim().parse().ok()?;
+    (v.is_finite() && v >= 0.0).then(|| (v * 1_000_000.0).round() as Micros)
 }
 
 /// Canonical role id for records: legacy `orc` is `orchestrator`; empty is `agent`.
@@ -298,6 +518,12 @@ fn resolve_alias(model: &str, discovered: &[String]) -> String {
         [one] => (*one).clone(),
         _ => model.to_owned(),
     }
+}
+
+/// Resolves a non-authoritative pricing hint (e.g. launched model) against the account's
+/// discovered catalog only when the alias matches unambiguously.
+pub fn resolve_pricing_hint(model: &str, discovered: &[String]) -> String {
+    resolve_alias(model, discovered)
 }
 
 /// The model a turn is recorded and priced by: the reported model, else the resolved one (see
@@ -358,102 +584,369 @@ pub mod cost_note {
     /// The turn's prompt total crossed a context price tier, but the turn spanned several
     /// requests whose individual prompt sizes are not known, so the standard price was used.
     pub const LONG_CONTEXT_POSSIBLE: &str = "long_context_possible";
+    /// The actual model that ran was not authoritatively reported; the cost was estimated from
+    /// the launched/configured model hint instead.
+    pub const ESTIMATED_MODEL: &str = "estimated_model";
+    /// Multiple models were observed during the turn, but the harness reported only a single
+    /// combined token total without a per-model split.
+    pub const SINGLE_TOTAL_MULTI_MODEL: &str = "single_total_multi_model";
+    /// Some contributing model(s) in this turn were priced while another contributing model or
+    /// unattributed token remainder lacked a rate, so the stored cost is only a partial total.
+    pub const INCOMPLETE_PRICING: &str = "incomplete_pricing";
+    /// Per-model reported entries disagreed with the provider-reported turn total; the turn's
+    /// authoritative cost is the provider-reported total and entries are shown as reported.
+    pub const SPLIT_MISMATCH: &str = "split_mismatch";
+}
+
+fn push_unique(notes: &mut Vec<String>, note: &str) {
+    if !notes.iter().any(|n| n == note) {
+        notes.push(note.to_owned());
+    }
+}
+
+fn price_tokens_for_model(
+    r: &crate::pricing::ResolvedPrice,
+    tokens: TurnTokens,
+    single_request: bool,
+    notes: &mut Vec<String>,
+    tier: &mut Option<u64>,
+) -> (i128, bool, bool, UnitPrices) {
+    let prompt = [tokens.input, tokens.cache_read, tokens.cache_write]
+        .iter()
+        .filter_map(|t| t.0)
+        .fold(0u64, u64::saturating_add);
+    // The highest context tier the prompt crosses.
+    let crossed = r
+        .tiers
+        .iter()
+        .filter(|t| prompt > t.above_prompt_tokens)
+        .max_by_key(|t| t.above_prompt_tokens);
+    let p = match crossed {
+        Some(t) if single_request => {
+            *tier = Some(t.above_prompt_tokens);
+            UnitPrices {
+                input: t.prices.input.or(r.prices.input),
+                output: t.prices.output.or(r.prices.output),
+                cache_read: t.prices.cache_read.or(r.prices.cache_read),
+                cache_write: t.prices.cache_write.or(r.prices.cache_write),
+            }
+        }
+        Some(_) => {
+            push_unique(notes, cost_note::LONG_CONTEXT_POSSIBLE);
+            r.prices
+        }
+        None => r.prices,
+    };
+    let output = match (tokens.output.0, tokens.reasoning.0) {
+        (Some(o), Some(x)) => Some(o.saturating_add(x)),
+        (o, x) => o.or(x),
+    };
+    let kinds = [
+        ("input", tokens.input.0, p.input),
+        ("output", output, p.output),
+        ("cache_read", tokens.cache_read.0, p.cache_read),
+        ("cache_write", tokens.cache_write.0, p.cache_write),
+    ];
+    let mut total: i128 = 0;
+    let mut counted = false;
+    let mut missing = false;
+    let mut overflow = false;
+    let mut derived_used = false;
+    for (kind, tok, price) in kinds {
+        let Some(price) = price else { continue };
+        match tok {
+            Some(n) => {
+                counted = true;
+                derived_used |= n > 0 && r.derived.iter().any(|d| d == kind);
+                match part(n, price).and_then(|v| total.checked_add(v)) {
+                    Some(t) => total = t,
+                    None => overflow = true,
+                }
+            }
+            None => missing = true,
+        }
+    }
+    if !r.exact {
+        push_unique(notes, cost_note::FAMILY_PRICE);
+    }
+    if missing {
+        push_unique(notes, cost_note::TOKENS_MISSING);
+    }
+    if derived_used {
+        push_unique(notes, cost_note::DERIVED_PRICE);
+    }
+    (total, counted, overflow, p)
 }
 
 /// Prices one turn with `pricing` (see [`CostBasis`] and [`cost_note`] for the rules).
 pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
-    let resolved = pricing.resolve(&f.model);
     let mut notes: Vec<String> = Vec::new();
     let mut tier: Option<u64> = None;
-    let (cost, basis, prices) = match &resolved {
-        None => {
-            notes.push(cost_note::PRICE_UNKNOWN.into());
-            let basis = if f.tokens.any_reported() {
-                CostBasis::Estimated
+    let mut priced_entries: Vec<PricedModelUsage> = Vec::new();
+    let mut all_entries_provider_reported = false;
+
+    let (resolved, mut cost, mut basis, prices) = if !f.model_usage.is_empty() {
+        let mut sum_input = 0u64;
+        let mut sum_output = 0u64;
+        let mut sum_cache_read = 0u64;
+        let mut sum_cache_write = 0u64;
+        let mut sum_reasoning = 0u64;
+        for entry in &f.model_usage {
+            sum_input = sum_input.saturating_add(entry.usage.input_tokens);
+            sum_output = sum_output.saturating_add(entry.usage.output_tokens);
+            sum_cache_read = sum_cache_read.saturating_add(entry.usage.cached_input_tokens);
+            sum_cache_write = sum_cache_write.saturating_add(entry.usage.cache_write_input_tokens);
+            sum_reasoning = sum_reasoning.saturating_add(entry.usage.reasoning_tokens);
+        }
+        let mut total: i128 = 0;
+        let mut counted = false;
+        let mut overflow = false;
+        let mut any_unpriced = false;
+        let mut any_provider_reported_entry = false;
+        let mut all_nonzero_provider_reported = true;
+        let mut chosen_resolved: Option<crate::pricing::ResolvedPrice> = None;
+        let mut chosen_prices = UnitPrices::default();
+        let single_entry_req = f.single_request && f.model_usage.len() == 1;
+
+        for entry in &f.model_usage {
+            // Keep channel availability strictly per message/model entry; never mark a channel
+            // reported on one model just because another model or top-level field reported it.
+            let entry_tokens = TurnTokens::from_usage(&entry.usage, entry.reported);
+            let res = pricing.resolve(&entry.model);
+            let mut model_priced_cost: Option<Micros> = None;
+            if let Some(ref res) = res {
+                let mut entry_notes = Vec::new();
+                let (sub_total, sub_counted, sub_overflow, sub_prices) = price_tokens_for_model(
+                    res,
+                    entry_tokens,
+                    single_entry_req,
+                    &mut entry_notes,
+                    &mut tier,
+                );
+                if entry.reported_cost_micros.is_none() {
+                    for n in entry_notes {
+                        push_unique(&mut notes, &n);
+                    }
+                }
+                if !sub_overflow && sub_counted {
+                    model_priced_cost = Micros::try_from(sub_total).ok();
+                } else if sub_overflow {
+                    overflow = true;
+                }
+                let is_primary = f.model_source == ModelSource::Reported
+                    && entry.model.eq_ignore_ascii_case(&f.model);
+                if chosen_resolved.is_none() || is_primary {
+                    chosen_resolved = Some(res.clone());
+                    chosen_prices = sub_prices;
+                }
+            }
+
+            let (entry_cost, entry_source) = if let Some(rep) = entry.reported_cost_micros {
+                any_provider_reported_entry = true;
+                (Some(rep), CostSource::ProviderReported)
+            } else if let Some(mc) = model_priced_cost {
+                if entry.usage.total() > 0 {
+                    all_nonzero_provider_reported = false;
+                }
+                (Some(mc), CostSource::ModelPriced)
             } else {
-                notes.push(cost_note::TOKENS_NOT_REPORTED.into());
-                CostBasis::NotReported
+                if entry.usage.total() > 0 || f.model_usage.len() == 1 {
+                    all_nonzero_provider_reported = false;
+                    if f.provider_reported_cost_micros.is_none() {
+                        push_unique(&mut notes, cost_note::PRICE_UNKNOWN);
+                        any_unpriced = true;
+                    }
+                }
+                (None, CostSource::Unpriced)
             };
-            (None, basis, UnitPrices::default())
+
+            if let Some(c) = entry_cost {
+                counted = true;
+                match total.checked_add(i128::from(c)) {
+                    Some(t) => total = t,
+                    None => overflow = true,
+                }
+            }
+            priced_entries.push(PricedModelUsage {
+                model: entry.model.clone(),
+                usage: entry.usage,
+                reported: entry.reported,
+                cost_micros: entry_cost,
+                cost_usd: entry_cost.map(format_usd),
+                cost_source: entry_source,
+            });
         }
-        Some(r) => {
-            let prompt = [f.tokens.input, f.tokens.cache_read, f.tokens.cache_write]
-                .iter()
-                .filter_map(|t| t.0)
-                .fold(0u64, u64::saturating_add);
-            // The highest context tier the prompt crosses.
-            let crossed = r
-                .tiers
-                .iter()
-                .filter(|t| prompt > t.above_prompt_tokens)
-                .max_by_key(|t| t.above_prompt_tokens);
-            let p = match crossed {
-                Some(t) if f.single_request => {
-                    tier = Some(t.above_prompt_tokens);
-                    UnitPrices {
-                        input: t.prices.input.or(r.prices.input),
-                        output: t.prices.output.or(r.prices.output),
-                        cache_read: t.prices.cache_read.or(r.prices.cache_read),
-                        cache_write: t.prices.cache_write.or(r.prices.cache_write),
-                    }
-                }
-                Some(_) => {
-                    notes.push(cost_note::LONG_CONTEXT_POSSIBLE.into());
-                    r.prices
-                }
-                None => r.prices,
+        all_entries_provider_reported =
+            any_provider_reported_entry && all_nonzero_provider_reported;
+
+        // Residual top-level tokens that exceed the per-model sum mean the harness omitted model
+        // attribution for those tokens: keep them as their own `"unknown"` unpriced entry instead
+        // of inventing a model rate or silently dropping them from per-model consumers.
+        let has_remainder = [
+            (f.tokens.input.0, sum_input),
+            (f.tokens.output.0, sum_output),
+            (f.tokens.cache_read.0, sum_cache_read),
+            (f.tokens.cache_write.0, sum_cache_write),
+            (f.tokens.reasoning.0, sum_reasoning),
+        ]
+        .into_iter()
+        .any(|(top, sum)| top.is_some_and(|t| t > sum));
+        if has_remainder {
+            all_entries_provider_reported = false;
+            let rem_val = |top: TokenCount, sum: u64| top.0.map_or(0, |t| t.saturating_sub(sum));
+            let rem_usage = TokenUsage {
+                input_tokens: rem_val(f.tokens.input, sum_input),
+                output_tokens: rem_val(f.tokens.output, sum_output),
+                cached_input_tokens: rem_val(f.tokens.cache_read, sum_cache_read),
+                cache_write_input_tokens: rem_val(f.tokens.cache_write, sum_cache_write),
+                reasoning_tokens: rem_val(f.tokens.reasoning, sum_reasoning),
             };
-            let output = match (f.tokens.output.0, f.tokens.reasoning.0) {
-                (Some(o), Some(x)) => Some(o.saturating_add(x)),
-                (o, x) => o.or(x),
+            let rem_reported = crate::driver::UsageReported {
+                input: f.tokens.input.0.is_some(),
+                output: f.tokens.output.0.is_some(),
+                cache_read: f.tokens.cache_read.0.is_some(),
+                cache_write: f.tokens.cache_write.0.is_some(),
             };
-            let kinds = [
-                ("input", f.tokens.input.0, p.input),
-                ("output", output, p.output),
-                ("cache_read", f.tokens.cache_read.0, p.cache_read),
-                ("cache_write", f.tokens.cache_write.0, p.cache_write),
-            ];
-            let mut total: i128 = 0;
-            let mut counted = false;
-            let mut missing = false;
-            let mut overflow = false;
-            let mut derived_used = false;
-            for (kind, tokens, price) in kinds {
-                let Some(price) = price else { continue };
-                match tokens {
-                    Some(n) => {
-                        counted = true;
-                        derived_used |= n > 0 && r.derived.iter().any(|d| d == kind);
-                        match part(n, price).and_then(|v| total.checked_add(v)) {
-                            Some(t) => total = t,
-                            None => overflow = true,
-                        }
-                    }
-                    None => missing = true,
-                }
+            priced_entries.push(PricedModelUsage {
+                model: "unknown".to_owned(),
+                usage: rem_usage,
+                reported: rem_reported.any().then_some(rem_reported),
+                cost_micros: None,
+                cost_usd: None,
+                cost_source: CostSource::Unpriced,
+            });
+            if f.provider_reported_cost_micros.is_none() {
+                push_unique(&mut notes, cost_note::PRICE_UNKNOWN);
+                any_unpriced = true;
             }
-            if !r.exact {
-                notes.push(cost_note::FAMILY_PRICE.into());
-            }
-            if missing {
-                notes.push(cost_note::TOKENS_MISSING.into());
-            }
-            if derived_used {
-                notes.push(cost_note::DERIVED_PRICE.into());
-            }
-            let cost = (counted && !overflow)
-                .then(|| Micros::try_from(total).ok())
-                .flatten();
-            let basis = match cost {
-                None => {
-                    notes.push(cost_note::TOKENS_NOT_REPORTED.into());
+        }
+
+        let cost = (counted && !overflow)
+            .then(|| Micros::try_from(total).ok())
+            .flatten();
+        if any_unpriced && cost.is_some() {
+            push_unique(&mut notes, cost_note::INCOMPLETE_PRICING);
+        }
+        let basis = match cost {
+            None => {
+                if !f.tokens.any_reported() {
+                    push_unique(&mut notes, cost_note::TOKENS_NOT_REPORTED);
                     CostBasis::NotReported
+                } else {
+                    CostBasis::Estimated
                 }
-                Some(_) if notes.is_empty() => CostBasis::ListPrice,
-                Some(_) => CostBasis::Estimated,
-            };
-            (cost, basis, p)
+            }
+            Some(_) if notes.is_empty() => CostBasis::ListPrice,
+            Some(_) => CostBasis::Estimated,
+        };
+        (chosen_resolved, cost, basis, chosen_prices)
+    } else {
+        let pricing_key = f.pricing_model.as_deref().unwrap_or(&f.model);
+        let resolved = pricing.resolve(pricing_key);
+        let (cost, basis, prices) = match &resolved {
+            None => {
+                if f.provider_reported_cost_micros.is_none() {
+                    push_unique(&mut notes, cost_note::PRICE_UNKNOWN);
+                }
+                let basis = if f.tokens.any_reported() {
+                    CostBasis::Estimated
+                } else {
+                    push_unique(&mut notes, cost_note::TOKENS_NOT_REPORTED);
+                    CostBasis::NotReported
+                };
+                (None, basis, UnitPrices::default())
+            }
+            Some(r) => {
+                let (total, counted, overflow, p) =
+                    price_tokens_for_model(r, f.tokens, f.single_request, &mut notes, &mut tier);
+                let cost = (counted && !overflow)
+                    .then(|| Micros::try_from(total).ok())
+                    .flatten();
+                if cost.is_some() && f.model_source != ModelSource::Reported {
+                    push_unique(&mut notes, cost_note::ESTIMATED_MODEL);
+                }
+                if cost.is_some() && f.multi_model_single_total {
+                    push_unique(&mut notes, cost_note::SINGLE_TOTAL_MULTI_MODEL);
+                }
+                let basis = match cost {
+                    None => {
+                        push_unique(&mut notes, cost_note::TOKENS_NOT_REPORTED);
+                        CostBasis::NotReported
+                    }
+                    Some(_) if notes.is_empty() => CostBasis::ListPrice,
+                    Some(_) => CostBasis::Estimated,
+                };
+                (cost, basis, p)
+            }
+        };
+        (resolved, cost, basis, prices)
+    };
+
+    // Provider-reported cost is authoritative over table pricing (provider -> model price -> unknown).
+    // Never rewrite any entry's reported cost and never allocate/distribute a turn-level cost
+    // across model entries:
+    // - If a single named model ran the whole turn, tie the reported total to that entry.
+    // - If entries have their own reported costs that disagree with the turn total (e.g. $0.30 +
+    //   $0.20 vs $0.42, or $0.30 + unpriced helper vs $0.42), show entries as reported and flag
+    //   `split_mismatch` — never add both, never compute a share.
+    // - If no entry has a reported cost (a completely untied turn-level total), keep that reported
+    //   total as its own `"unknown"` entry and leave uncovered model entries unpriced.
+    if let Some(rep_cost) = f.provider_reported_cost_micros {
+        if !priced_entries.is_empty() {
+            if priced_entries.len() == 1
+                && priced_entries[0].cost_source != CostSource::ProviderReported
+                && priced_entries[0].model != "unknown"
+            {
+                priced_entries[0].cost_micros = Some(rep_cost);
+                priced_entries[0].cost_usd = Some(format_usd(rep_cost));
+                priced_entries[0].cost_source = CostSource::ProviderReported;
+            } else {
+                // Keep each entry's own cost (whether provider-reported or priced from its own
+                // tokens); never erase an entry's priced cost and never compute shares. When no
+                // entry has a cost at all, attach the untied turn total under `"unknown"`;
+                // otherwise keep the authoritative turn total and flag `split_mismatch` whenever
+                // entries disagree with it or leave any entry unpriced.
+                let any_entry_cost = priced_entries.iter().any(|e| e.cost_micros.is_some());
+                let any_entry_unpriced = priced_entries.iter().any(|e| e.cost_micros.is_none());
+                let entry_cost_sum: i64 = priced_entries
+                    .iter()
+                    .filter_map(|e| e.cost_micros)
+                    .fold(0i64, |acc, v| acc.saturating_add(v));
+                if !any_entry_cost {
+                    priced_entries.push(PricedModelUsage {
+                        model: "unknown".to_owned(),
+                        usage: TokenUsage::default(),
+                        reported: Some(crate::driver::UsageReported::all()),
+                        cost_micros: Some(rep_cost),
+                        cost_usd: Some(format_usd(rep_cost)),
+                        cost_source: CostSource::ProviderReported,
+                    });
+                } else if entry_cost_sum != rep_cost || any_entry_unpriced {
+                    push_unique(&mut notes, cost_note::SPLIT_MISMATCH);
+                }
+            }
         }
+        notes.retain(|n| n != cost_note::PRICE_UNKNOWN && n != cost_note::INCOMPLETE_PRICING);
+        cost = Some(rep_cost);
+        if basis != CostBasis::NotReported && notes.is_empty() {
+            basis = CostBasis::ListPrice;
+        }
+    }
+
+    let token_breakdown = if !priced_entries.is_empty() {
+        Some(TokenBreakdown::PerModel)
+    } else if f.tokens.any_reported() {
+        Some(TokenBreakdown::SingleTotal)
+    } else {
+        None
+    };
+    let cost_source = if f.provider_reported_cost_micros.is_some() || all_entries_provider_reported
+    {
+        Some(CostSource::ProviderReported)
+    } else if cost.is_some() {
+        Some(CostSource::ModelPriced)
+    } else {
+        Some(CostSource::Unpriced)
     };
     TurnUsageRecord {
         record_version: RECORD_VERSION,
@@ -481,7 +974,12 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
         price_tier_above_tokens: tier,
         unit_prices_per_mtok: prices,
         provider_reported_cost_usd: f.provider_reported_cost_micros.map(format_usd),
-        trace: TurnTrace::default(),
+        trace: TurnTrace {
+            model_usage: priced_entries,
+            token_breakdown,
+            cost_source,
+            ..TurnTrace::default()
+        },
     }
 }
 
@@ -521,11 +1019,11 @@ impl GroupBy {
         let or_none = |v: &Option<String>| v.clone().unwrap_or_else(|| "none".into());
         match self {
             GroupBy::Run => or_none(&r.run_id),
-            GroupBy::Role => r.role.clone(),
+            GroupBy::Role => r.effective_role(),
             GroupBy::Agent => r.agent_id.clone(),
             GroupBy::Account => r.account_id.clone(),
             GroupBy::Project => or_none(&r.project_id),
-            GroupBy::Model => r.model.clone(),
+            GroupBy::Model => r.effective_model().to_owned(),
             GroupBy::Day => crate::clock::period_keys(r.at_ms).0,
             GroupBy::Week => iso_week(r.at_ms),
         }
@@ -569,6 +1067,14 @@ pub struct Totals {
     /// Turns whose model had no price in the table in force (no cost was added for them).
     #[serde(default)]
     pub price_unknown_turns: u64,
+    /// Turns whose pricing is incomplete (at least one contributing model or token bucket lacked
+    /// both a provider-reported cost and a rate).
+    #[serde(default)]
+    pub incomplete_pricing_turns: u64,
+    /// Turns that carried a known cost (reported or priced, even if $0.00). Distinguishes a true
+    /// $0.00 total from a bucket where no turn had a known cost (`0` -> render `"unknown"`).
+    #[serde(default)]
+    pub cost_known_turns: u64,
     /// Those models' ids (sorted, at most 32), so the table can be filled in.
     #[serde(default)]
     pub unpriced_models: Vec<String>,
@@ -600,22 +1106,132 @@ impl Totals {
             t.reasoning = t.reasoning.saturating_add(n);
         }
         self.turns += 1;
+        let effective = r.effective_cost_micros();
+        if effective.is_some() {
+            self.cost_known_turns += 1;
+        }
         self.equivalent_cost_micros = self
             .equivalent_cost_micros
-            .saturating_add(r.equivalent_cost_micros.unwrap_or(0));
+            .saturating_add(effective.unwrap_or(0));
         match r.cost_basis {
             CostBasis::ListPrice => self.list_price_turns += 1,
             CostBasis::Estimated => self.estimated_turns += 1,
             CostBasis::NotReported => self.not_reported_turns += 1,
         }
+        if r.has_incomplete_pricing() {
+            self.incomplete_pricing_turns += 1;
+        }
         if r.cost_notes.iter().any(|n| n == cost_note::PRICE_UNKNOWN) {
             self.price_unknown_turns += 1;
-            if self.unpriced_models.len() < 32 && !self.unpriced_models.contains(&r.model) {
-                self.unpriced_models.push(r.model.clone());
-                self.unpriced_models.sort();
+            let unpriced_from_splits: Vec<&str> = r
+                .trace
+                .model_usage
+                .iter()
+                .filter(|e| {
+                    e.cost_source == CostSource::Unpriced
+                        && (e.usage.total() > 0 || r.trace.model_usage.len() == 1)
+                })
+                .map(|e| e.model.as_str())
+                .collect();
+            if unpriced_from_splits.is_empty() {
+                let model = r.effective_model().to_owned();
+                if self.unpriced_models.len() < 32 && !self.unpriced_models.contains(&model) {
+                    self.unpriced_models.push(model);
+                    self.unpriced_models.sort();
+                }
+            } else {
+                for m in unpriced_from_splits {
+                    if self.unpriced_models.len() < 32
+                        && !self.unpriced_models.iter().any(|x| x == m)
+                    {
+                        self.unpriced_models.push(m.to_owned());
+                        self.unpriced_models.sort();
+                    }
+                }
             }
         }
         self.duration_ms = self.duration_ms.saturating_add(r.duration_ms.unwrap_or(0));
+        if !self.price_table_versions.contains(&r.price_table_version) {
+            self.price_table_versions
+                .push(r.price_table_version.clone());
+            self.price_table_versions.sort();
+        }
+    }
+
+    fn add_model_split(
+        &mut self,
+        r: &TurnUsageRecord,
+        entry: &PricedModelUsage,
+        first_for_model_in_turn: bool,
+        first_known_cost_for_model_in_turn: bool,
+    ) {
+        let entry_tokens = TurnTokens::from_usage(&entry.usage, entry.reported);
+        let t = &mut self.tokens;
+        let sum = |count: TokenCount, total: &mut u64, missing: &mut u64| match count.0 {
+            Some(n) => *total = total.saturating_add(n),
+            None => *missing += 1,
+        };
+        sum(entry_tokens.input, &mut t.input, &mut t.input_not_reported);
+        sum(
+            entry_tokens.output,
+            &mut t.output,
+            &mut t.output_not_reported,
+        );
+        sum(
+            entry_tokens.cache_read,
+            &mut t.cache_read,
+            &mut t.cache_read_not_reported,
+        );
+        sum(
+            entry_tokens.cache_write,
+            &mut t.cache_write,
+            &mut t.cache_write_not_reported,
+        );
+        if let Some(n) = entry_tokens.reasoning.0 {
+            t.reasoning = t.reasoning.saturating_add(n);
+        }
+        if first_for_model_in_turn {
+            self.turns += 1;
+        }
+        if first_known_cost_for_model_in_turn {
+            self.cost_known_turns += 1;
+        }
+        self.equivalent_cost_micros = self
+            .equivalent_cost_micros
+            .saturating_add(entry.cost_micros.unwrap_or(0));
+        match entry.cost_source {
+            CostSource::ProviderReported => {
+                if first_for_model_in_turn {
+                    self.list_price_turns += 1;
+                }
+            }
+            CostSource::ModelPriced => {
+                if first_for_model_in_turn {
+                    match r.cost_basis {
+                        CostBasis::ListPrice => self.list_price_turns += 1,
+                        CostBasis::Estimated => self.estimated_turns += 1,
+                        CostBasis::NotReported => self.not_reported_turns += 1,
+                    }
+                }
+            }
+            CostSource::Unpriced => {
+                if entry.usage.total() > 0 {
+                    if first_for_model_in_turn {
+                        self.estimated_turns += 1;
+                    }
+                    self.price_unknown_turns += 1;
+                    self.incomplete_pricing_turns += 1;
+                    if self.unpriced_models.len() < 32
+                        && !self.unpriced_models.contains(&entry.model)
+                    {
+                        self.unpriced_models.push(entry.model.clone());
+                        self.unpriced_models.sort();
+                    }
+                } else if first_for_model_in_turn {
+                    self.not_reported_turns += 1;
+                }
+            }
+        }
         if !self.price_table_versions.contains(&r.price_table_version) {
             self.price_table_versions
                 .push(r.price_table_version.clone());
@@ -653,10 +1269,14 @@ impl TotalsFilter {
         let eq = |want: &Option<String>, have: Option<&str>| {
             want.as_deref().is_none_or(|w| Some(w) == have)
         };
+        let role_matches = self
+            .role
+            .as_deref()
+            .is_none_or(|w| crate::roles::recorded_role(Some(w)) == r.effective_role());
         eq(&self.project_id, r.project_id.as_deref())
             && eq(&self.run_id, r.run_id.as_deref())
             && eq(&self.account_id, Some(&r.account_id))
-            && eq(&self.role, Some(&r.role))
+            && role_matches
             && self.since_ms.is_none_or(|s| r.at_ms >= s)
             && self.until_ms.is_none_or(|u| r.at_ms < u)
     }
@@ -687,6 +1307,26 @@ pub fn summarize<'a>(
         }
         total.add(r);
         for g in group_by {
+            if *g == GroupBy::Model && !r.trace.model_usage.is_empty() {
+                let mut seen_models = std::collections::HashSet::new();
+                let mut seen_known_cost = std::collections::HashSet::new();
+                for entry in &r.trace.model_usage {
+                    let key = entry.model.clone();
+                    let first = seen_models.insert(entry.model.as_str());
+                    let first_known =
+                        entry.cost_micros.is_some() && seen_known_cost.insert(entry.model.as_str());
+                    groups
+                        .entry(*g)
+                        .or_default()
+                        .entry(key.clone())
+                        .or_insert_with(|| Totals {
+                            key,
+                            ..Totals::default()
+                        })
+                        .add_model_split(r, entry, first, first_known);
+                }
+                continue;
+            }
             let key = g.key(r);
             groups
                 .entry(*g)
@@ -734,6 +1374,9 @@ mod tests {
             billing: "subscription".into(),
             model: model.into(),
             model_source: ModelSource::Reported,
+            pricing_model: None,
+            model_usage: Vec::new(),
+            multi_model_single_total: false,
             tokens,
             usage_source: UsageSource::Turn,
             duration_ms: Some(1_000),
@@ -1096,6 +1739,88 @@ mod tests {
         );
         assert_eq!(canonical_role(Some("orc")), "orchestrator");
         assert_eq!(canonical_role(None), "agent");
+    }
+
+    #[test]
+    fn legacy_design_record_merges_with_new_architect_record_in_totals_and_filter() {
+        let legacy_json = serde_json::json!({
+            "record_version": 1,
+            "turn_id": "t-old-design",
+            "at_ms": 1_700_000_000_000i64,
+            "project_id": "roombook",
+            "run_id": "wf-1",
+            "role": "developer",
+            "work_role": "architect",
+            "routing_role": "planner",
+            "agent_id": "wf-1",
+            "account_id": "acct-architect",
+            "provider": "claude",
+            "billing": "subscription",
+            "model": "claude-opus-4-6",
+            "model_source": "reported",
+            "tokens": {"input": 1000, "output": 200, "cache_read": 0, "cache_write": 0, "reasoning": "not_reported"},
+            "usage_source": "turn",
+            "cost_basis": "list_price",
+            "price_table_version": "test",
+            "unit_prices_per_mtok": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+        });
+        let new_json = serde_json::json!({
+            "record_version": 1,
+            "turn_id": "t-new-design",
+            "at_ms": 1_700_000_010_000i64,
+            "project_id": "roombook",
+            "run_id": "wf-2",
+            "role": "architect",
+            "brainRole": "planner",
+            "stage": "design",
+            "agent_id": "wf-2",
+            "account_id": "acct-architect",
+            "provider": "claude",
+            "billing": "subscription",
+            "model": "claude-opus-4-6",
+            "model_source": "reported",
+            "tokens": {"input": 500, "output": 100, "cache_read": 0, "cache_write": 0, "reasoning": "not_reported"},
+            "usage_source": "turn",
+            "cost_basis": "list_price",
+            "price_table_version": "test",
+            "unit_prices_per_mtok": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+        });
+        let legacy: TurnUsageRecord = serde_json::from_value(legacy_json).unwrap();
+        let fresh: TurnUsageRecord = serde_json::from_value(new_json).unwrap();
+        assert_eq!(legacy.effective_role(), "architect");
+        assert_eq!(fresh.effective_role(), "architect");
+
+        // Never re-serialize legacy fields.
+        let serialized = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized.get("work_role").is_none(), "{serialized}");
+        assert!(serialized.get("routing_role").is_none(), "{serialized}");
+
+        let s = summarize(
+            [&legacy, &fresh],
+            &TotalsFilter::default(),
+            &[GroupBy::Role],
+        );
+        let roles = &s.groups[&GroupBy::Role];
+        assert_eq!(
+            roles.len(),
+            1,
+            "merged into single architect row: {roles:?}"
+        );
+        assert_eq!(roles[0].key, "architect");
+        assert_eq!(roles[0].turns, 2);
+        assert_eq!(roles[0].tokens.input, 1_500);
+
+        let by_arch = TotalsFilter {
+            role: Some("architect".into()),
+            ..Default::default()
+        };
+        assert!(by_arch.matches(&legacy));
+        assert!(by_arch.matches(&fresh));
+        let by_dev = TotalsFilter {
+            role: Some("developer".into()),
+            ..Default::default()
+        };
+        assert!(!by_dev.matches(&legacy));
     }
 
     #[test]

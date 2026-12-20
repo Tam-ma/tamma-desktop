@@ -155,7 +155,633 @@ pub struct DocumentInfo {
     pub document_id: String,
     /// `scheme://host[:port]`, or `null` for opaque origins.
     pub origin: String,
+    /// CDP top-level document loader identity (`frame.loaderId`), when provided by the backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loader_id: Option<String>,
 }
+
+/// Snapshot of `<link rel~="icon">` URLs declared in the current document, tied to its loader id.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DeclaredIconsSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loader_id: Option<String>,
+    pub urls: Vec<String>,
+}
+
+/// Isolated CDP world name used for declared `<link rel~="icon">` observation and readback.
+pub const DECLARED_ICONS_WORLD_NAME: &str = "tamma-icon-check";
+
+/// Maximum distinct `http(s)` declared icon URLs retained per document loader before failing closed.
+pub const MAX_DECLARED_ICONS_PER_LOADER: usize = 128;
+
+/// Maximum cumulative UTF-8 bytes of declared icon URLs retained per document loader before failing closed.
+pub const MAX_DECLARED_ICONS_BYTES_PER_LOADER: usize = 16 * 1024;
+
+/// JavaScript expression reading `<link rel~="icon">` hrefs using native DOM prototype methods
+/// only (evaluated in an isolated world so page scripts or `<form><input name="matches">`
+/// DOM clobbering cannot interfere with or hide declared icons).
+pub const DECLARED_ICONS_JS: &str = r#"(() => {
+    const out = [];
+    const seen = new Set();
+    const HTML_NS = 'http://www.w3.org/1999/xhtml';
+    const links = Document.prototype.querySelectorAll.call(document, 'link[rel~="icon" i]');
+    for (let i = 0; i < links.length; i++) {
+        const el = links[i];
+        if (el.namespaceURI !== HTML_NS || el.localName !== 'link') continue;
+        if (!Element.prototype.matches.call(el, 'link[rel~="icon" i]')) continue;
+        const raw = Element.prototype.getAttribute.call(el, 'href');
+        if (!raw) continue;
+        const trimmed = String.prototype.trim.call(raw);
+        if (!trimmed) continue;
+        try {
+            const parsed = new URL(trimmed, document.baseURI);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+            const resolved = parsed.href;
+            if (!seen.has(resolved)) {
+                seen.add(resolved);
+                out.push(resolved);
+            }
+        } catch (_) {}
+    }
+    return out;
+})()"#;
+
+/// Pre-document isolated-world observer installed via `Page.addScriptToEvaluateOnNewDocument`
+/// in [`DECLARED_ICONS_WORLD_NAME`]. Reconstructs per-element `(rel, href)` and `<base href>`
+/// states in exact mutation order via reverse playback across each `MutationObserver` batch
+/// (plus `DOMContentLoaded` and `load`), using only isolated-world native prototypes so
+/// main-world scripts and DOM clobbering cannot interfere. Any internal error, ambiguous
+/// multi-`<base>` history, or count/byte cap overflow marks the observer `failed` so readback
+/// fails closed.
+pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
+    try {
+        if (window !== window.top) return;
+        const MAX_URLS = 128;
+        const MAX_BYTES = 16384;
+        const qsa = Document.prototype.querySelectorAll;
+        const elQsa = Element.prototype.querySelectorAll;
+        const getAttr = Element.prototype.getAttribute;
+        const trim = String.prototype.trim;
+        const toLower = String.prototype.toLowerCase;
+        const split = String.prototype.split;
+        const docUrlDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'URL');
+        const docUrlGet = docUrlDesc && docUrlDesc.get;
+        const baseUriDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'baseURI');
+        const baseUriGet = baseUriDesc && baseUriDesc.get;
+        const localNameDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'localName');
+        const localNameGet = localNameDesc && localNameDesc.get;
+        const nsUriDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'namespaceURI');
+        const nsUriGet = nsUriDesc && nsUriDesc.get;
+        const HTML_NS = 'http://www.w3.org/1999/xhtml';
+        const nodeTypeDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType');
+        const nodeTypeGet = nodeTypeDesc && nodeTypeDesc.get;
+        const isConnDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected');
+        const isConnGet = isConnDesc && isConnDesc.get;
+        const parentNodeDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode');
+        const parentNodeGet = parentNodeDesc && parentNodeDesc.get;
+        const cmpPos = Node.prototype.compareDocumentPosition;
+        const URLCtor = URL;
+        const SetCtor = Set;
+        const MapCtor = Map;
+        const setHas = Set.prototype.has;
+        const setAdd = Set.prototype.add;
+        const strIndexOf = String.prototype.indexOf;
+        const strSlice = String.prototype.slice;
+        const mapHas = Map.prototype.has;
+        const mapGet = Map.prototype.get;
+        const mapSet = Map.prototype.set;
+        const arrayFrom = Array.from;
+        const MO = MutationObserver;
+        const moObserve = MutationObserver.prototype.observe;
+        const moTakeRecords = MutationObserver.prototype.takeRecords;
+        const addEv = EventTarget.prototype.addEventListener;
+        const navObj = typeof navigation !== 'undefined' && navigation ? navigation : null;
+        const encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+        const encode = encoder ? TextEncoder.prototype.encode : null;
+
+        const seen = new SetCtor();
+        let seenBytes = 0;
+        let failed = false;
+        let overflowed = false;
+
+        const utf8Len = (s) => {
+            if (encoder && encode) {
+                return encode.call(encoder, s).length;
+            }
+            return s.length * 3;
+        };
+
+        const stripFragment = (u) => {
+            if (!u) return '';
+            const hash = strIndexOf.call(u, '#');
+            return hash >= 0 ? strSlice.call(u, 0, hash) : u;
+        };
+
+        const isHttpUrl = (u) => {
+            if (!u) return false;
+            try {
+                const parsed = new URLCtor(u);
+                return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+            } catch (_) {
+                return false;
+            }
+        };
+
+        const getDocUrl = () => (docUrlGet ? docUrlGet.call(document) : document.URL);
+        let lastDocUrl = getDocUrl();
+        const getBase = () => (baseUriGet ? baseUriGet.call(document) : document.baseURI);
+        const isElem = (n) => !!n && (nodeTypeGet ? nodeTypeGet.call(n) : n.nodeType) === 1;
+        const isHtmlElem = (n) => isElem(n) && (nsUriGet ? nsUriGet.call(n) : n.namespaceURI) === HTML_NS;
+        // Exact case-sensitive `localName`: HTML parser lowercases tag names, and prefixed
+        // `createElementNS(HTML_NS, 'p:link')` has `localName === 'link'`, whereas
+        // `createElementNS(HTML_NS, 'LINK')` has `localName === 'LINK'` and is ignored by Chrome.
+        const localOf = (n) => (localNameGet ? localNameGet.call(n) : n.localName);
+        const isHtmlLink = (n) => isHtmlElem(n) && localOf(n) === 'link';
+        const isHtmlBase = (n) => isHtmlElem(n) && localOf(n) === 'base';
+        const obsOpts = {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['rel', 'href', 'target'],
+            attributeOldValue: true,
+        };
+        const findLiveWinningBase = () => {
+            const bases = qsa.call(document, 'base[href]');
+            for (let i = 0; i < bases.length; i++) {
+                if (isHtmlBase(bases[i])) return bases[i];
+            }
+            return null;
+        };
+        let lastKnownBase = getBase();
+        let lastWinningBase = findLiveWinningBase();
+
+        const hasIconToken = (rel) => {
+            if (!rel) return false;
+            const parts = split.call(toLower.call(rel), /\s+/);
+            for (let i = 0; i < parts.length; i++) {
+                if (parts[i] === 'icon') return true;
+            }
+            return false;
+        };
+
+        // Set once an icon link with a non-http(s) URL (such as `data:`) is seen. Such icons
+        // are not listed, but Chrome does not probe `/favicon.ico` while one is declared.
+        let sawNonHttpIcon = false;
+        const recordHref = (raw, base) => {
+            if (failed || !raw) return;
+            const trimmed = trim.call(raw);
+            if (!trimmed) return;
+            let parsed;
+            try {
+                parsed = new URLCtor(trimmed, base);
+            } catch (_) {
+                return;
+            }
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+                sawNonHttpIcon = true;
+                return;
+            }
+            const resolved = parsed.href;
+            if (setHas.call(seen, resolved)) return;
+            const bytes = utf8Len(resolved);
+            if (seen.size >= MAX_URLS || seenBytes + bytes > MAX_BYTES) {
+                overflowed = true;
+                failed = true;
+                return;
+            }
+            setAdd.call(seen, resolved);
+            seenBytes += bytes;
+        };
+
+        const collectElements = (node, linksOut, basesOut) => {
+            if (!isElem(node)) return;
+            if (isHtmlLink(node)) linksOut.push(node);
+            else if (isHtmlBase(node)) basesOut.push(node);
+            const subLinks = elQsa.call(node, 'link');
+            for (let i = 0; i < subLinks.length; i++) {
+                if (isHtmlLink(subLinks[i])) linksOut.push(subLinks[i]);
+            }
+            const subBases = elQsa.call(node, 'base');
+            for (let i = 0; i < subBases.length; i++) {
+                if (isHtmlBase(subBases[i])) basesOut.push(subBases[i]);
+            }
+        };
+
+        const scan = () => {
+            if (failed) return;
+            try {
+                const base = getBase();
+                const links = qsa.call(document, 'link[rel~="icon" i]');
+                for (let i = 0; i < links.length && !failed; i++) {
+                    const el = links[i];
+                    if (!isHtmlLink(el)) continue;
+                    if (!hasIconToken(getAttr.call(el, 'rel'))) continue;
+                    recordHref(getAttr.call(el, 'href'), base);
+                }
+                lastDocUrl = getDocUrl();
+                lastKnownBase = base;
+                lastWinningBase = findLiveWinningBase();
+            } catch (_) {
+                failed = true;
+            }
+        };
+
+        const processRecords = (records, forcedDocUrl) => {
+            if (failed || !records || records.length === 0) return;
+            try {
+                const hasForcedDocUrl =
+                    typeof forcedDocUrl === 'string' && forcedDocUrl.length > 0;
+                const docUrl = hasForcedDocUrl ? forcedDocUrl : getDocUrl();
+                const prevDocUrl = lastDocUrl;
+                const prevKnownBase = lastKnownBase;
+                const prevWinningBase = lastWinningBase;
+                const liveBase = getBase();
+                const docUrlChanged =
+                    !hasForcedDocUrl &&
+                    isHttpUrl(prevDocUrl) &&
+                    stripFragment(docUrl) !== stripFragment(prevDocUrl);
+                const linkState = new MapCtor();
+                const baseAttr = new MapCtor();
+                const trackedLinks = new SetCtor();
+                const trackedBases = new SetCtor();
+                // Virtual parent map for exact reverse-playback of DOM tree connectivity.
+                // Lazily seeded from live `node.parentNode` (which never mutates during the
+                // callback) and updated as each `childList` record is undone in reverse order.
+                // This accurately handles transient observer records on detached subtrees as
+                // well as descendants removed from newly-inserted clones before delivery.
+                const parentOf = new MapCtor();
+
+                const ensureLink = (el) => {
+                    setAdd.call(trackedLinks, el);
+                    if (!mapHas.call(linkState, el)) {
+                        mapSet.call(linkState, el, {
+                            rel: getAttr.call(el, 'rel'),
+                            href: getAttr.call(el, 'href'),
+                        });
+                    }
+                    return mapGet.call(linkState, el);
+                };
+
+                const ensureBase = (el) => {
+                    setAdd.call(trackedBases, el);
+                    if (!mapHas.call(baseAttr, el)) {
+                        mapSet.call(baseAttr, el, getAttr.call(el, 'href'));
+                    }
+                };
+
+                const getParentIn = (pMap, n) => {
+                    if (!mapHas.call(pMap, n)) {
+                        mapSet.call(
+                            pMap,
+                            n,
+                            parentNodeGet ? parentNodeGet.call(n) : n.parentNode
+                        );
+                    }
+                    return mapGet.call(pMap, n);
+                };
+
+                // Light-DOM connectivity (strictly in `document`, never crossing a ShadowRoot):
+                // used for winning `<base href>` selection and document `<link rel~="icon">`.
+                const isInDocIn = (pMap, n) => {
+                    let cur = n;
+                    let steps = 0;
+                    while (cur) {
+                        if (cur === document) return true;
+                        if (++steps > 4096) {
+                            failed = true;
+                            return false;
+                        }
+                        cur = getParentIn(pMap, cur);
+                    }
+                    return false;
+                };
+
+                const getParent = (n) => getParentIn(parentOf, n);
+                const isInDoc = (n) => isInDocIn(parentOf, n);
+
+                // Seed live end-of-batch HTML `<link>` and `<base>` elements.
+                const liveLinks = qsa.call(document, 'link');
+                for (let i = 0; i < liveLinks.length; i++) {
+                    if (isHtmlLink(liveLinks[i])) ensureLink(liveLinks[i]);
+                }
+                const liveBases = qsa.call(document, 'base');
+                for (let i = 0; i < liveBases.length; i++) {
+                    if (isHtmlBase(liveBases[i])) ensureBase(liveBases[i]);
+                }
+
+                // Pass 1 over records: collect every HTML `<link>` and `<base>` touched in this
+                // batch (including detached/transient targets and removed subtrees) and seed attrs.
+                for (let r = 0; r < records.length; r++) {
+                    const rec = records[r];
+                    if (rec.type === 'childList') {
+                        const tmpLinks = [];
+                        const tmpBases = [];
+                        for (let i = 0; i < rec.addedNodes.length; i++) {
+                            collectElements(rec.addedNodes[i], tmpLinks, tmpBases);
+                        }
+                        for (let i = 0; i < rec.removedNodes.length; i++) {
+                            collectElements(rec.removedNodes[i], tmpLinks, tmpBases);
+                        }
+                        for (let i = 0; i < tmpLinks.length; i++) ensureLink(tmpLinks[i]);
+                        for (let i = 0; i < tmpBases.length; i++) ensureBase(tmpBases[i]);
+                    } else if (rec.type === 'attributes') {
+                        if (isHtmlLink(rec.target)) ensureLink(rec.target);
+                        else if (isHtmlBase(rec.target)) ensureBase(rec.target);
+                    }
+                }
+
+                // Pass 2 (dry-run connectivity replay): find the earliest record index where any
+                // light-DOM HTML `<base>` had an insertion, removal, `href`, or `target` change,
+                // triggering Chromium's `Document::ProcessBaseElement()`. Mutations on detached
+                // subtrees or non-HTML (e.g. SVG) `<base>` elements are ignored.
+                let firstConnectedBaseRecomputeIdx = records.length;
+                let anyConnectedBaseMovedInBatch = false;
+                if (trackedBases.size > 0) {
+                    const dryParentOf = new MapCtor();
+                    const baseList = arrayFrom(trackedBases);
+                    for (let r = records.length - 1; r >= 0 && !failed; r--) {
+                        const rec = records[r];
+                        if (rec.type === 'attributes') {
+                            if (
+                                isHtmlBase(rec.target) &&
+                                (rec.attributeName === 'href' || rec.attributeName === 'target') &&
+                                isInDocIn(dryParentOf, rec.target)
+                            ) {
+                                firstConnectedBaseRecomputeIdx = r;
+                            }
+                        } else if (rec.type === 'childList') {
+                            const beforeLight = [];
+                            for (let i = 0; i < baseList.length; i++) {
+                                beforeLight.push(isInDocIn(dryParentOf, baseList[i]));
+                            }
+                            for (let i = 0; i < rec.addedNodes.length; i++) {
+                                const n = rec.addedNodes[i];
+                                if (getParentIn(dryParentOf, n) === rec.target) {
+                                    mapSet.call(dryParentOf, n, null);
+                                }
+                            }
+                            for (let i = 0; i < rec.removedNodes.length; i++) {
+                                mapSet.call(dryParentOf, rec.removedNodes[i], rec.target);
+                            }
+                            for (let i = 0; i < baseList.length; i++) {
+                                const afterLight = isInDocIn(dryParentOf, baseList[i]);
+                                if (beforeLight[i] !== afterLight) {
+                                    firstConnectedBaseRecomputeIdx = r;
+                                    anyConnectedBaseMovedInBatch = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                const resolveActiveBases = (isHistoricalStep, stepIdx) => {
+                    const withHref = [];
+                    trackedBases.forEach((b) => {
+                        if (failed) return;
+                        if (!isInDoc(b)) return;
+                        const h = mapGet.call(baseAttr, b);
+                        if (h !== null && h !== undefined) {
+                            withHref.push(b);
+                        }
+                    });
+                    if (failed) return [];
+                    if (withHref.length === 0) {
+                        return docUrlChanged ? [docUrl, prevDocUrl] : [docUrl];
+                    }
+                    let winner = withHref[0];
+                    if (withHref.length > 1) {
+                        if (isHistoricalStep && anyConnectedBaseMovedInBatch) {
+                            // Historical tree order among multiple light-DOM `<base>` elements
+                            // when any connected light-DOM `<base>` was added, removed, or
+                            // reordered in this batch cannot be reconstructed; fail closed.
+                            failed = true;
+                            return [];
+                        }
+                        for (let i = 0; i < withHref.length; i++) {
+                            const conn = isConnGet ? isConnGet.call(withHref[i]) : withHref[i].isConnected;
+                            if (!conn) {
+                                failed = true;
+                                return [];
+                            }
+                        }
+                        for (let i = 1; i < withHref.length; i++) {
+                            const pos = cmpPos.call(winner, withHref[i]);
+                            if ((pos & 2) !== 0) {
+                                winner = withHref[i];
+                            }
+                        }
+                    }
+                    if (!isHistoricalStep && !hasForcedDocUrl) {
+                        // Exact live end-of-batch state: preserve Chromium's frozen `document.baseURI`
+                        // verbatim instead of re-resolving relative `<base href>` against `docUrl`.
+                        return [liveBase];
+                    }
+                    if (stepIdx <= firstConnectedBaseRecomputeIdx && winner === prevWinningBase) {
+                        // No light-DOM `<base>` recomputation happened yet at `stepIdx`.
+                        // Fail-closed design tradeoff: an isolated-world observer cannot see
+                        // shadow-root `<base>` insertions (open or closed) that cause Chromium's
+                        // `Document::ProcessBaseElement()` to recompute a frozen relative `<base>`
+                        // without emitting a light-DOM MutationRecord. Therefore, whenever a
+                        // relative `<base>` is frozen and resolves differently against `docUrl`
+                        // than `prevKnownBase` in a historical batch, resolve against both
+                        // `prevKnownBase` and `docUrl` (plus `liveBase` if distinct). This
+                        // accepts a narrow false positive when a page with `<base href="./">`
+                        // calls `history.replaceState` and adds+removes a transient relative icon
+                        // without recomputing `<base>`, in exchange for closing all shadow-root
+                        // `<base>` fail-open paths without `DOM.enable` or shadow-root traversal.
+                        const outBases = [prevKnownBase];
+                        const rawH = mapGet.call(baseAttr, winner);
+                        if (rawH !== null && rawH !== undefined) {
+                            try {
+                                const recomp = new URLCtor(trim.call(rawH), docUrl).href;
+                                if (recomp !== prevKnownBase) {
+                                    outBases.push(recomp);
+                                    if (
+                                        !hasForcedDocUrl &&
+                                        liveBase !== prevKnownBase &&
+                                        liveBase !== recomp
+                                    ) {
+                                        outBases.push(liveBase);
+                                    }
+                                }
+                            } catch (_) {}
+                        }
+                        return outBases;
+                    }
+                    const raw = mapGet.call(baseAttr, winner);
+                    if (raw === null || raw === undefined) {
+                        return docUrlChanged ? [docUrl, prevDocUrl] : [docUrl];
+                    }
+                    const bases = [];
+                    const trimmed = trim.call(raw);
+                    try {
+                        bases.push(new URLCtor(trimmed, docUrl).href);
+                    } catch (_) {
+                        bases.push(docUrl);
+                    }
+                    if (docUrlChanged) {
+                        try {
+                            const alt = new URLCtor(trimmed, prevDocUrl).href;
+                            if (alt !== bases[0]) bases.push(alt);
+                        } catch (_) {
+                            if (prevDocUrl !== bases[0]) bases.push(prevDocUrl);
+                        }
+                    }
+                    return bases;
+                };
+
+                const recordLinkWithBases = (el, bases) => {
+                    const st = mapGet.call(linkState, el);
+                    if (!st || !hasIconToken(st.rel)) return;
+                    for (let i = 0; i < bases.length && !failed; i++) {
+                        recordHref(st.href, bases[i]);
+                    }
+                };
+
+                const recordActiveLinks = (isHistoricalStep, stepIdx) => {
+                    if (failed) return;
+                    const activeIconLinks = [];
+                    trackedLinks.forEach((el) => {
+                        if (failed) return;
+                        const st = mapGet.call(linkState, el);
+                        if (st && hasIconToken(st.rel) && isInDoc(el)) {
+                            activeIconLinks.push(el);
+                        }
+                    });
+                    if (failed || activeIconLinks.length === 0) return;
+                    const bases = resolveActiveBases(isHistoricalStep, stepIdx);
+                    if (failed) return;
+                    for (let i = 0; i < activeIconLinks.length && !failed; i++) {
+                        recordLinkWithBases(activeIconLinks[i], bases);
+                    }
+                };
+
+                // Record the live end-of-batch state.
+                recordActiveLinks(false, records.length);
+
+                // Walk records in reverse to reconstruct exact pre-record DOM connectivity and
+                // attribute states at every step.
+                for (let r = records.length - 1; r >= 0 && !failed; r--) {
+                    const rec = records[r];
+                    if (rec.type === 'attributes') {
+                        if (isHtmlLink(rec.target)) {
+                            const st = ensureLink(rec.target);
+                            if (rec.attributeName === 'rel') st.rel = rec.oldValue;
+                            else if (rec.attributeName === 'href') st.href = rec.oldValue;
+                            if (hasIconToken(st.rel) && isInDoc(rec.target)) {
+                                const bases = resolveActiveBases(true, r);
+                                if (!failed) recordLinkWithBases(rec.target, bases);
+                            }
+                        } else if (
+                            isHtmlBase(rec.target) &&
+                            (rec.attributeName === 'href' || rec.attributeName === 'target')
+                        ) {
+                            if (rec.attributeName === 'href') {
+                                mapSet.call(baseAttr, rec.target, rec.oldValue);
+                            }
+                            if (isInDoc(rec.target)) {
+                                recordActiveLinks(true, r);
+                            }
+                        }
+                    } else if (rec.type === 'childList') {
+                        for (let i = 0; i < rec.addedNodes.length; i++) {
+                            const n = rec.addedNodes[i];
+                            if (getParent(n) === rec.target) {
+                                mapSet.call(parentOf, n, null);
+                            }
+                        }
+                        for (let i = 0; i < rec.removedNodes.length; i++) {
+                            mapSet.call(parentOf, rec.removedNodes[i], rec.target);
+                        }
+                        if (
+                            (rec.removedNodes.length > 0 ||
+                                anyConnectedBaseMovedInBatch ||
+                                r === firstConnectedBaseRecomputeIdx) &&
+                            isInDoc(rec.target)
+                        ) {
+                            recordActiveLinks(true, r);
+                        }
+                    }
+                }
+                if (!hasForcedDocUrl) {
+                    lastDocUrl = docUrl;
+                    lastKnownBase = liveBase;
+                    lastWinningBase = findLiveWinningBase();
+                }
+            } catch (_) {
+                failed = true;
+            }
+        };
+
+        const observer = new MO(processRecords);
+
+        const flushPending = () => {
+            if (failed) return;
+            try {
+                const taken = moTakeRecords.call(observer);
+                if (taken.length > 0) processRecords(taken);
+            } catch (_) {
+                failed = true;
+            }
+        };
+
+        const flushAndScan = () => {
+            flushPending();
+            scan();
+        };
+
+        const flushCurrentEntryChange = () => {
+            if (failed) return;
+            try {
+                // Any pending mutations between our `navigate` capture listener and our
+                // `currententrychange` capture listener happened inside page `navigate`
+                // listeners — strictly BEFORE `document.URL` changed — so resolve them
+                // exclusively against `lastDocUrl`, then `scan()` advances to the new URL.
+                const taken = moTakeRecords.call(observer);
+                if (taken.length > 0) processRecords(taken, lastDocUrl);
+                scan();
+            } catch (_) {
+                failed = true;
+            }
+        };
+
+        moObserve.call(observer, document, obsOpts);
+        addEv.call(document, 'DOMContentLoaded', flushAndScan, true);
+        addEv.call(window, 'load', flushAndScan, true);
+        addEv.call(window, 'popstate', flushAndScan, true);
+        if (navObj) {
+            // `window.navigation` fires `navigate` synchronously BEFORE `history.replaceState`
+            // / `pushState` updates `document.URL`, and `currententrychange` synchronously right
+            // AFTER. Flushing pending DOM records on `navigate` preserves exact pre-navigation
+            // URL resolution even across multiple same-turn history changes, while
+            // `flushCurrentEntryChange` resolves `navigate`-listener mutations against the old
+            // URL and advances `lastDocUrl` before any subsequent mutations.
+            addEv.call(navObj, 'navigate', flushPending, true);
+            addEv.call(navObj, 'currententrychange', flushCurrentEntryChange, true);
+        }
+        scan();
+
+        globalThis.__tammaReadDeclaredIcons = () => {
+            flushAndScan();
+            if (failed) {
+                return { ok: false, overflowed, urls: [] };
+            }
+            return { ok: true, urls: arrayFrom(seen), non_http: sawNonHttpIcon };
+        };
+    } catch (_) {
+        globalThis.__tammaReadDeclaredIcons = () => ({ ok: false, urls: [] });
+    }
+})();"#;
+
+/// JavaScript expression evaluated in [`DECLARED_ICONS_WORLD_NAME`] to read the accumulated
+/// declared `<link rel~="icon">` URLs from [`DECLARED_ICONS_OBSERVER_JS`]. Fails closed
+/// (`ok: false`) if the pre-document observer is missing or encountered an error.
+pub const DECLARED_ICONS_READ_JS: &str = r#"(() => {
+    if (typeof globalThis.__tammaReadDeclaredIcons === 'function') {
+        return globalThis.__tammaReadDeclaredIcons();
+    }
+    return { ok: false, missing_observer: true, urls: [] };
+})()"#;
 
 /// One accessibility node from a page snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -173,6 +799,187 @@ pub struct DomNode {
 pub struct ConsoleEntry {
     pub level: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// True ONLY when `url` targets the exact lowercase root `/favicon.ico` path (case-sensitive!)
+/// with NO query string and NO fragment — matching the browser's own automatic icon probe
+/// (never app fetches such as `/favicon.ico?app=1` or `/FAVICON.ICO`).
+pub fn is_auto_favicon_ico_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.contains('?') || trimmed.contains('#') {
+        return false;
+    }
+    let path = match trimmed.find("://") {
+        Some(i) => {
+            let scheme = &trimmed[..i];
+            if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+                return false;
+            }
+            let after_scheme = &trimmed[i + 3..];
+            match after_scheme.find('/') {
+                Some(slash) => &after_scheme[slash..],
+                None => "",
+            }
+        }
+        None => trimmed,
+    };
+    path == "/favicon.ico"
+}
+
+fn trim_token_punctuation(token: &str) -> &str {
+    token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\''
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '`'
+                | ','
+                | '.'
+                | ';'
+                | ':'
+        )
+    })
+}
+
+/// Extracts all standalone HTTP 4xx/5xx status codes from a console message,
+/// ignoring digits embedded inside URLs or path tokens (e.g. `/favicon.ico?v=4041`
+/// or `http://localhost/favicon.ico?v=404`).
+pub fn extract_http_error_statuses(text: &str) -> Vec<u16> {
+    let mut codes = Vec::new();
+    for token in text.split_whitespace() {
+        let stripped = trim_token_punctuation(token);
+        if stripped.contains("://") || stripped.starts_with('/') {
+            continue;
+        }
+        let bytes = stripped.as_bytes();
+        let mut i = 0;
+        while i + 3 <= bytes.len() {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let next_ok = i + 3 == bytes.len() || !bytes[i + 3].is_ascii_alphanumeric();
+            if prev_ok
+                && next_ok
+                && bytes[i].is_ascii_digit()
+                && bytes[i + 1].is_ascii_digit()
+                && bytes[i + 2].is_ascii_digit()
+            {
+                if let Ok(code) = stripped[i..i + 3].parse::<u16>() {
+                    if (400..=599).contains(&code) {
+                        codes.push(code);
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    codes
+}
+
+/// Extracts the first standalone HTTP 4xx/5xx status code from a console message,
+/// ignoring digits embedded inside URLs or path tokens.
+pub fn extract_http_error_status(text: &str) -> Option<u16> {
+    extract_http_error_statuses(text).into_iter().next()
+}
+
+/// True ONLY when a network response is positively identified as the browser's own automatic
+/// `/favicon.ico` 404 probe: exact `/favicon.ico` (no query or fragment), `GET`, HTTP 404,
+/// `resource_type == "other"`, and browser-initiated (`initiator_type == Some("other")`),
+/// never a page script, `fetch`, `xhr`, or `POST`.
+pub fn is_browser_favicon_probe_network(
+    method: &str,
+    url: &str,
+    status: u16,
+    resource_type: &str,
+    initiator_type: Option<&str>,
+) -> bool {
+    method.eq_ignore_ascii_case("GET")
+        && status == 404
+        && is_auto_favicon_ico_url(url)
+        && resource_type.eq_ignore_ascii_case("other")
+        && initiator_type.is_some_and(|t| t.eq_ignore_ascii_case("other"))
+}
+
+/// Network metadata for a candidate automatic browser `/favicon.ico` 404 probe.
+#[derive(Debug, Clone, Copy)]
+pub struct FaviconProbeMeta<'a> {
+    pub method: &'a str,
+    pub url: &'a str,
+    pub status: u16,
+    pub status_text: Option<&'a str>,
+    pub resource_type: &'a str,
+    pub initiator_type: Option<&'a str>,
+}
+
+/// True ONLY when the whole console error message matches Chromium's single network-load 404
+/// message structure for the recorded HTTP `status_text` (allowing any valid reason phrase such
+/// as `Not Found (ENOENT)`, `Missing; no icon`, or phrases over 128 characters, while rejecting
+/// mixed/compound messages or mismatched reason text).
+pub fn is_exact_browser_favicon_404_message(text: &str, status_text: Option<&str>) -> bool {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("failed to load resource: 404") {
+        return true;
+    }
+    if trimmed
+        .eq_ignore_ascii_case("failed to load resource: the server responded with a status of 404")
+    {
+        return status_text.is_none_or(|s| s.trim().is_empty());
+    }
+    const PREFIX: &str = "failed to load resource: the server responded with a status of 404 (";
+    if trimmed.len() > PREFIX.len()
+        && trimmed.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX.as_bytes())
+        && trimmed.ends_with(')')
+    {
+        let reason = &trimmed[PREFIX.len()..trimmed.len() - 1];
+        return match status_text {
+            Some(recorded) => reason == recorded || reason == recorded.trim(),
+            None => reason.is_empty() || reason.eq_ignore_ascii_case("not found"),
+        };
+    }
+    false
+}
+
+/// True when `text` has Chromium's network-load 404 message prefix (before `status_text` is
+/// known from the matching `Network.responseReceived` event, used only to hold an explicit
+/// `/favicon.ico` 404 pending until its response metadata arrives for exact verification).
+pub fn is_potential_browser_favicon_404_message(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("failed to load resource: 404")
+        || trimmed.eq_ignore_ascii_case(
+            "failed to load resource: the server responded with a status of 404",
+        )
+    {
+        return true;
+    }
+    const PREFIX: &str = "failed to load resource: the server responded with a status of 404 (";
+    trimmed.len() > PREFIX.len()
+        && trimmed.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX.as_bytes())
+        && trimmed.ends_with(')')
+}
+
+/// Returns `true` ONLY when BOTH the network metadata positively identifies the browser's own
+/// automatic `GET /favicon.ico` 404 icon probe AND the entire console message matches Chromium's
+/// single network error format for that recorded response `status_text`.
+pub fn is_sole_favicon_get_404_message(text: &str, probe: Option<FaviconProbeMeta<'_>>) -> bool {
+    let Some(meta) = probe else {
+        return false;
+    };
+    is_browser_favicon_probe_network(
+        meta.method,
+        meta.url,
+        meta.status,
+        meta.resource_type,
+        meta.initiator_type,
+    ) && is_exact_browser_favicon_404_message(text, meta.status_text)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -180,8 +987,16 @@ pub struct NetworkEntry {
     pub method: String,
     pub url: String,
     pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_text: Option<String>,
     pub resource_type: String,
     pub request_headers: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiator_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loader_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,6 +1127,25 @@ pub trait BrowserBackend: Send + Sync + Debug {
     /// Evaluates a JavaScript expression in the page and returns its JSON value (headless audits).
     fn evaluate_json(&self, _tab: &str, _script: &str) -> Result<serde_json::Value> {
         unsupported(self.kind(), PreviewOp::Snapshot)
+    }
+    /// Reads `<link rel~="icon">` URLs declared in the current document along with the document's
+    /// loader identity so visual verification can distinguish declared icons from the browser's
+    /// automatic `/favicon.ico` probe.
+    fn declared_icon_urls(&self, tab: &str) -> Result<DeclaredIconsSnapshot> {
+        let loader_id = self.document(tab)?.loader_id;
+        let val = self.evaluate_json(tab, DECLARED_ICONS_JS)?;
+        let Some(arr) = val.as_array() else {
+            return Err(CuError::internal(
+                "declared icon inspection did not return a JSON array",
+            ));
+        };
+        let urls = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Ok(DeclaredIconsSnapshot { loader_id, urls })
     }
     fn console(&self, _tab: &str) -> Result<Vec<ConsoleEntry>> {
         unsupported(self.kind(), PreviewOp::Console)
@@ -505,5 +1339,202 @@ mod tests {
         assert_eq!(origin_of("http://[::1]:9222/json"), "http://[::1]:9222");
         assert_eq!(origin_of("data:text/html,hi"), "null");
         assert_eq!(origin_of("file:///etc"), "null");
+    }
+
+    #[test]
+    fn favicon_url_and_http_status_helpers_ignore_query_strings() {
+        assert!(is_auto_favicon_ico_url("http://localhost:3000/favicon.ico"));
+        assert!(is_auto_favicon_ico_url("https://example.org/favicon.ico"));
+        assert!(is_auto_favicon_ico_url("/favicon.ico"));
+        // Case-sensitive path matching: `/FAVICON.ICO` is NOT the browser's automatic probe.
+        assert!(!is_auto_favicon_ico_url(
+            "http://localhost:3000/FAVICON.ICO"
+        ));
+        assert!(!is_auto_favicon_ico_url("/FAVICON.ICO"));
+        assert!(!is_auto_favicon_ico_url(
+            "https://example.org/favicon.ico?v=1"
+        ));
+        assert!(!is_auto_favicon_ico_url(
+            "http://localhost:3000/favicon.ico?app=1"
+        ));
+        assert!(!is_auto_favicon_ico_url("/favicon.ico#frag"));
+        assert!(!is_auto_favicon_ico_url(
+            "/api?next=https://example.org/favicon.ico"
+        ));
+        assert!(!is_auto_favicon_ico_url(
+            "http://localhost/api?next=https://example.org/favicon.ico"
+        ));
+        assert!(!is_auto_favicon_ico_url("http://localhost/sub/favicon.ico"));
+        assert!(!is_auto_favicon_ico_url("file:///favicon.ico"));
+
+        assert_eq!(
+            extract_http_error_status("GET http://localhost/favicon.ico?v=4041 returned HTTP 500"),
+            Some(500)
+        );
+        assert_eq!(
+            extract_http_error_status("GET http://localhost/favicon.ico?v=404 returned HTTP 500"),
+            Some(500)
+        );
+        assert_eq!(
+            extract_http_error_status("GET /favicon.ico?v=404 returned HTTP 502"),
+            Some(502)
+        );
+        assert_eq!(
+            extract_http_error_status(
+                "Failed to load resource: the server responded with a status of 404 (Not Found)"
+            ),
+            Some(404)
+        );
+        assert_eq!(
+            extract_http_error_status("Failed loading http://localhost/favicon.ico?v=404"),
+            None
+        );
+
+        let probe_with_status = |status_text: Option<&'static str>| {
+            Some(FaviconProbeMeta {
+                method: "GET",
+                url: "http://localhost:3000/favicon.ico",
+                status: 404,
+                status_text,
+                resource_type: "other",
+                initiator_type: Some("other"),
+            })
+        };
+        let auto_probe = probe_with_status(Some("Not Found"));
+        // Only exact known harmless browser 404 formats matching the recorded HTTP status text
+        // with verified browser-initiated GET `/favicon.ico` metadata are suppressed.
+        assert!(is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Not Found)",
+            auto_probe,
+        ));
+        assert!(is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Missing)",
+            probe_with_status(Some("Missing")),
+        ));
+        // Valid HTTP reason phrases with parens, semicolons, or >128 chars match recorded statusText.
+        assert!(is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Not Found (ENOENT))",
+            probe_with_status(Some("Not Found (ENOENT)")),
+        ));
+        assert!(is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Missing; no icon)",
+            probe_with_status(Some("Missing; no icon")),
+        ));
+        let long_reason = "Resource not found on server ".repeat(8);
+        assert!(long_reason.len() > 128);
+        let long_msg = format!(
+            "Failed to load resource: the server responded with a status of 404 ({long_reason})"
+        );
+        assert!(is_sole_favicon_get_404_message(
+            &long_msg,
+            Some(FaviconProbeMeta {
+                method: "GET",
+                url: "http://localhost:3000/favicon.ico",
+                status: 404,
+                status_text: Some(&long_reason),
+                resource_type: "other",
+                initiator_type: Some("other"),
+            }),
+        ));
+        assert!(is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 ()",
+            probe_with_status(Some("")),
+        ));
+        assert!(is_sole_favicon_get_404_message(
+            "Failed to load resource: 404",
+            auto_probe,
+        ));
+        // Mismatched reason phrase or trailing text/second error -> never dropped.
+        assert!(!is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Missing)",
+            auto_probe,
+        ));
+        assert!(!is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Missing) and TypeError: boom",
+            probe_with_status(Some("Missing")),
+        ));
+        assert!(!is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Not Found); GET /app.js returned HTTP 404",
+            auto_probe,
+        ));
+        // Uppercase `/FAVICON.ICO` -> never dropped.
+        assert!(!is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Not Found)",
+            Some(FaviconProbeMeta {
+                method: "GET",
+                url: "http://localhost:3000/FAVICON.ICO",
+                status: 404,
+                status_text: Some("Not Found"),
+                resource_type: "other",
+                initiator_type: Some("other"),
+            }),
+        ));
+        // Missing metadata -> never dropped.
+        assert!(!is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Not Found)",
+            None,
+        ));
+        assert!(!is_sole_favicon_get_404_message(
+            "GET /favicon.ico returned HTTP 404",
+            None,
+        ));
+        // App fetch / script initiator / query string / POST / non-404 -> never dropped.
+        assert!(!is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Not Found)",
+            Some(FaviconProbeMeta {
+                method: "GET",
+                url: "http://localhost:3000/favicon.ico?app=1",
+                status: 404,
+                status_text: Some("Not Found"),
+                resource_type: "fetch",
+                initiator_type: Some("script"),
+            }),
+        ));
+        assert!(!is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Not Found)",
+            Some(FaviconProbeMeta {
+                method: "GET",
+                url: "http://localhost:3000/favicon.ico",
+                status: 404,
+                status_text: Some("Not Found"),
+                resource_type: "fetch",
+                initiator_type: Some("script"),
+            }),
+        ));
+        assert!(!is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Not Found)",
+            Some(FaviconProbeMeta {
+                method: "POST",
+                url: "http://localhost:3000/favicon.ico",
+                status: 404,
+                status_text: Some("Not Found"),
+                resource_type: "other",
+                initiator_type: Some("other"),
+            }),
+        ));
+        assert!(!is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Not Found)",
+            Some(FaviconProbeMeta {
+                method: "GET",
+                url: "http://localhost:3000/favicon.ico",
+                status: 500,
+                status_text: Some("Internal Server Error"),
+                resource_type: "other",
+                initiator_type: Some("other"),
+            }),
+        ));
+        // Mixed messages -> never dropped even if probe metadata is present.
+        assert!(!is_sole_favicon_get_404_message(
+            "GET /favicon.ico returned HTTP 404 and TypeError: Cannot read properties of undefined",
+            auto_probe,
+        ));
+        assert!(!is_sole_favicon_get_404_message(
+            "GET /favicon.ico returned HTTP 404, app.js failed to load",
+            auto_probe,
+        ));
+        assert!(!is_sole_favicon_get_404_message(
+            "GET /favicon.ico returned HTTP 404; GET /app.js returned HTTP 404",
+            auto_probe,
+        ));
     }
 }

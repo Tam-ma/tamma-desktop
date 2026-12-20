@@ -18,7 +18,12 @@ export interface HealthRow {
   resetsAt: number | null;
   /** The account the work runs on now. */
   inUse: boolean;
+  /** Why a `cannot_run` account can't run, when known (`billing_past_due`, …). */
+  code?: string | null;
 }
+
+/** Codes of an account refused by its own tool for billing: named, not just "can't run". */
+export const BILLING_CODES: ReadonlySet<string> = new Set(["billing_past_due", "subscription_unusable"]);
 
 /** Kinds that need the person's attention: what the status bar counts. */
 export const ISSUE_KINDS: ReadonlySet<HealthKind> = new Set(["out", "sign_in", "unreachable", "cannot_run", "tools_hidden"]);
@@ -54,6 +59,7 @@ export function healthRows(accounts: readonly LimitAccount[]): HealthRow[] {
         kind,
         resetsAt: kind === "out" || kind === "near" ? (a.limit?.resetsAt ?? null) : null,
         inUse: a.status === "active",
+        ...(kind === "cannot_run" && a.code ? { code: a.code } : {}),
       };
     })
     .sort((x, y) => ORDER[x.kind] - ORDER[y.kind] || x.name.localeCompare(y.name));

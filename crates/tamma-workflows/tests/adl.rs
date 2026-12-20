@@ -227,7 +227,7 @@ fn full_adl_cycle_in_an_isolated_worktree() {
         .any(|e| e["action_key"] == "effect:git.push" && e["reconciled"] == true));
     // Sub-thread lifecycle events for the desktop.
     let spawns = h.events_of("SUBTHREAD.SPAWN.RECORDED");
-    assert!(spawns.iter().any(|s| s["agent"] == "implementer"));
+    assert!(spawns.iter().any(|s| s["agent"] == "developer"));
 }
 
 #[derive(Debug)]

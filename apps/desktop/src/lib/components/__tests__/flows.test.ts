@@ -280,6 +280,7 @@ describe("Global views & interactive panes", () => {
   it("Open Externally ↗ routes each tab's target through the native broker", async () => {
     await renderShell(["browser"]);
     const spy = vi.spyOn(daemon, "request");
+    ui.setShowDiffPrTab(true);
     ui.openRight("diff");
     const pane = await screen.findByTestId("right-pane");
     expect(within(pane).getByTestId("pr-card")).toHaveTextContent("PR #2");

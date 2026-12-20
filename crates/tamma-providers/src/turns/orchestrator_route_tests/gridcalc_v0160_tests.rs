@@ -5,7 +5,7 @@
 //! In v0.1.60 each reached a person as a "Bash wants to run" card. The card's text is the
 //! command as the card showed it; where the card cut a line short, the rest is the line's
 //! evident continuation (the same programs on the same files).
-use super::gridcalc_v0154_tests::{ask_on, Gridcalc, DENY, FIXED_PORTS};
+use super::gridcalc_v0154_tests::{ask_on, Gridcalc, DENY};
 use super::judged_tests::FakeJudge;
 use super::*;
 
@@ -148,9 +148,6 @@ fn ask_card(
 /// local run, a read or a scratch write the step may make in a verified sandbox.
 #[test]
 fn the_fifteen_v0160_cards_run_with_no_card_and_no_model_call() {
-    let _ports = FIXED_PORTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // The recorded run was confined by the macOS sandbox, which the rules rely on here.
     if !cfg!(any(target_os = "macos", target_os = "linux")) {
         return;
@@ -178,9 +175,6 @@ fn the_fifteen_v0160_cards_run_with_no_card_and_no_model_call() {
 /// from a step that may not change the project.
 #[test]
 fn what_the_step_may_not_do_is_refused_by_the_orchestrator_with_no_card() {
-    let _ports = FIXED_PORTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let g = gridcalc();
     for (n, role, edits, command, says) in [
         // Held asks are the Orchestrator's model's to decide (Tabby i13t): its judge here

@@ -6,7 +6,7 @@
 import { i18n } from "../i18n/i18n.svelte";
 import type { DaemonOp } from "../ipc/daemon-ops";
 import { toTransportError } from "../ipc/transport";
-import { parseRolesView, suggestedRankings, type RolesView } from "./roles";
+import { parseRolesView, roleNameKey, suggestedRankings, type RolesView } from "./roles";
 
 /** The refusal Tamma gives when some work it would start has no ranked accounts. */
 export const NEEDS_RANKING = "ROLES.NEEDS_RANKING";
@@ -72,11 +72,11 @@ export class RolesPrompt {
       return;
     }
     const appended = this.appendedNotice(view);
-    if (view.setupNotice.length === 0 && view.unusedProjectOrders.length === 0) {
+    if (view.setupNotice.length === 0 && view.unusedProjectOrders.length === 0 && view.merged.length === 0) {
       if (appended) this.ui.notice = appended;
       return;
     }
-    const signature = `${view.setupNotice.join(",")}|${view.unusedProjectOrders.join(",")}`;
+    const signature = `${view.setupNotice.join(",")}|${view.unusedProjectOrders.join(",")}|${view.merged.map((m) => `${m.role}@${m.project ?? ""}`).join(",")}`;
     try {
       if (this.seen?.getItem(SETUP_NOTICE_KEY) === signature) {
         if (appended) this.ui.notice = appended;
@@ -90,6 +90,7 @@ export class RolesPrompt {
       ...(appended ? [appended.message] : []),
       ...(view.setupNotice.length ? [i18n.t("roles.setupNotice")] : []),
       ...(view.unusedProjectOrders.length ? [i18n.t("roles.unusedProjectsNotice")] : []),
+      ...(view.merged.length ? [i18n.t("roles.mergedNotice", { roles: [...new Set(view.merged.map((m) => i18n.t(roleNameKey(m.role))))].join(" · ") })] : []),
     ];
     this.ui.notice = { level: "info", message: parts.join(" "), ...(appended?.action ? { action: appended.action } : {}) };
   }

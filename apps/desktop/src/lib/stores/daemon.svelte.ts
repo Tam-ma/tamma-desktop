@@ -40,11 +40,12 @@ import {
 } from "../decisions/fast-decisions";
 import { appendChatTurnEvents, settleCommittedTurn, type ChatStream } from "./chat-stream";
 import { approvalRecords } from "./approval-records.svelte";
-import { asStudioConfig, decisionOptions, plainDecisionSummary, plainDecisionTitle, pushThread, subThreadWaitsOnApproval } from "./projection";
+import { asStudioConfig, attachOpenAskAnswer, decisionOptions, detachOpenAskAnswer, plainDecisionSummary, plainDecisionTitle, pushThread, subThreadWaitsOnApproval, syncProjectDecisions } from "./projection";
 import { readEscalation } from "../lawh/escalation";
-import { readNotDoneOpenWork } from "../workflows/not-done";
+import { readFailedChecks, readNotDoneOpenWork } from "../workflows/not-done";
 import { i18n } from "../i18n/i18n.svelte";
 import { builtInLevels } from "../policy/custom-levels";
+import { parseActionOverrides, type ActionOverrideEntry } from "../policy/action-overrides";
 import { normalizeValidation } from "../config/layers";
 import { modelChoices, type ModelChoice } from "../config/settings-routing";
 import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
@@ -52,6 +53,8 @@ import { arr, b, n, nOrNull, obj, s, sOrNull, type ChatModelPick, type DaemonOp,
 import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisions";
 import { providerLabel } from "../usage/model";
 import { accountLabel, catalogFromAccounts, type CatalogAccount } from "../chat/model-picker";
+import type { DraftAttachment } from "../chat/pasted-attachments";
+import type { ChatAttachmentInput, MessageAttachment } from "../ipc/types";
 import {
   AUTONOMY_MAX,
   AUTONOMY_MIN,
@@ -65,6 +68,7 @@ import {
   type LawhDecision,
   type PolicySurface,
   type Receipt,
+  type ReviewKind,
   type SubThread,
 } from "../ipc/types";
 import { EventBatcher, type BatcherOptions } from "./batcher";
@@ -140,10 +144,14 @@ export class DaemonStore {
   customLevelsRemovedAt = $state<string | null>(null);
   /** Every action's built-in level (`built_in_levels` on `governance.dial.get`). */
   builtInLevels = $state<ActionClassThreshold[]>([]);
+  /** Active per-account action level settings (`action_overrides` on `governance.dial.get`). */
+  actionOverrides = $state<Record<string, ActionOverrideEntry>>({});
   /** Private "Needs you" secret cards (metadata only; values never come back). */
   secretRequests = $state<SecretRequestItem[]>([]);
   /** Cards whose save failed, kept with the message until the person dismisses them. */
   failedSecretRequests = $state<SecretRequestItem[]>([]);
+  /** `seenAt`: when this Desktop first saw the ask, for a daemon that does not say when it was asked. */
+  approvals = $state<(PendingApproval & { projectId: string; subThreadId: string | null; seenAt?: number })[]>([]);
   chatProvider = $state<string | null>(null);
   /** The account and model the project's chat resolves to when no turn picks one. */
   chatModel = $state<ChatModelPick | null>(null);
@@ -182,6 +190,12 @@ export class DaemonStore {
   completedProjects = $derived(this.state.projects.filter((p) => !p.scratch && p.completed));
   scratch = $derived(this.state.projects.find((p) => p.scratch) ?? null);
   pendingDecisions = $derived(this.state.decisions.filter((d) => d.status === "pending"));
+  pendingQuestions = $derived(
+    this.state.projects
+      .flatMap((p) => p.pendingQuestion ? [{ ...p.pendingQuestion, projectId: p.id, projectName: p.name }] : [])
+      .sort((a, b) => a.at - b.at),
+  );
+  pendingCount = $derived(this.pendingDecisions.length + this.approvals.length + this.pendingQuestions.length);
   activeAccount = $derived(this.state.accounts.find((a) => a.status === "active") ?? null);
   pendingProposals = $derived(this.state.proposals.filter((p) => p.status === "pending"));
   /** Latest turn-scoped diff for the active project. */
@@ -205,6 +219,14 @@ export class DaemonStore {
   pendingPairingCount = $derived(this.state.pendingPairings.length);
 
   chatProjectId = $derived(this.state.activeProjectId ?? (this.isLive ? "default" : null));
+
+  /** Preview the same history revision as the corresponding review in the conversation. */
+  reviewVersion(projectId: string, workflowId: string, kind: ReviewKind): string {
+    const row = this.state.threads[projectId]?.find((item) =>
+      item.kind === "review" && item.workflowId === workflowId && item.reviewKind === kind,
+    );
+    return row?.kind === "review" ? row.version : "";
+  }
 
   private transport: Transport | null = null;
   private unsubscribe: Unsubscribe | null = null;
@@ -1055,10 +1077,46 @@ export class DaemonStore {
    * Sends one chat message. `pick` is the account, model and options chosen in the message box
    * for this turn; without it the project's own default model answers.
    */
-  async sendOrc(text: string, commandId?: string, pick?: ChatModelPick | null): Promise<string | null> {
+  async sendOrc(
+    text: string,
+    commandId?: string,
+    pick?: ChatModelPick | null,
+    attachments?: readonly DraftAttachment[] | null,
+    targetAskId?: string | null,
+  ): Promise<string | null> {
     const project_id = this.chatProjectId;
     if (!project_id) throw new Error(i18n.t("chat.select"));
-    if (commandId) pushThread(this.state, project_id, { kind: "message", id: commandId, at: Date.now(), role: "user", author: "you", streaming: false, text });
+    const now = Date.now();
+    const replyToAskId = commandId
+      ? attachOpenAskAnswer(this.state, project_id, commandId, text, now, targetAskId)
+      : null;
+    const staged = attachments && attachments.length > 0 ? attachments : null;
+    const echoAttachments: MessageAttachment[] | undefined = staged?.map((a) => ({
+      id: a.id,
+      name: a.name,
+      sizeBytes: a.sizeBytes,
+      lineCount: a.lineCount,
+      preview: a.preview,
+      content: a.content,
+    }));
+    const payloadAttachments: ChatAttachmentInput[] | undefined = staged?.map((a) => ({
+      name: a.name,
+      content: a.content,
+      mime_type: a.mimeType,
+    }));
+    if (commandId) {
+      pushThread(this.state, project_id, {
+        kind: "message",
+        id: commandId,
+        at: now,
+        role: "user",
+        author: "you",
+        streaming: false,
+        text,
+        ...(replyToAskId ? { replyToAskId } : {}),
+        ...(echoAttachments ? { attachments: echoAttachments } : {}),
+      });
+    }
     const echo = commandId ? this.state.threads[project_id]?.find(item => item.id === commandId) : undefined;
     this.chatInFlight[project_id] = (this.chatInFlight[project_id] ?? 0) + 1;
     this.wakeWatch?.();
@@ -1070,12 +1128,14 @@ export class DaemonStore {
           op: "orc_chat",
           project_id,
           text,
+          ...(payloadAttachments ? { attachments: payloadAttachments } : {}),
           ...(commandId ? { command_id: commandId } : {}),
           ...(pick ? { model: { instance_id: pick.instance_id, model: pick.model }, ...(options ? { options } : {}) } : {}),
         },
       }));
     } catch (error) {
       if (echo) this.state.threads[project_id] = this.state.threads[project_id]?.filter(item => item !== echo) ?? [];
+      if (replyToAskId) detachOpenAskAnswer(this.state, project_id, replyToAskId);
       throw error;
     } finally {
       const remaining = (this.chatInFlight[project_id] ?? 1) - 1;
@@ -1119,8 +1179,6 @@ export class DaemonStore {
     }
   }
 
-  /** `seenAt`: when this Desktop first saw the ask, for a daemon that does not say when it was asked. */
-  approvals = $state<(PendingApproval & { projectId: string; subThreadId: string | null; seenAt?: number })[]>([]);
   /** H6: sites that asked for caller info in a live chat turn; a card shows each one until dismissed. */
   callerInfo = $state<CallerInfoNotice[]>([]);
 
@@ -1282,6 +1340,9 @@ export class DaemonStore {
     // short `dial_summary` list above).
     const builtIn = builtInLevels(raw["built_in_levels"]);
     if (builtIn.length > 0) this.builtInLevels = builtIn;
+    if ("action_overrides" in raw) {
+      this.actionOverrides = parseActionOverrides(raw["action_overrides"]);
+    }
     const removedAt = raw["custom_levels_removed_at"];
     this.customLevelsRemovedAt = typeof removedAt === "string" && removedAt ? removedAt : null;
     return value;
@@ -1292,6 +1353,16 @@ export class DaemonStore {
     return this.readAutonomy();
   }
 
+  async setActionOverride(actionId: string, level: number | null, acknowledged?: string): Promise<void> {
+    await this.call({
+      op: "governance_action_override_set",
+      action_id: actionId,
+      level,
+      ...(acknowledged ? { acknowledged } : {}),
+    });
+    await this.readAutonomy();
+  }
+
   setProjectCompleted(projectId: string, completed: boolean): Promise<Receipt> {
     return this.request("set_project_completed", { projectId, completed });
   }
@@ -1300,10 +1371,7 @@ export class DaemonStore {
     const idx = this.state.decisions.findIndex((d) => d.id === next.id);
     if (idx >= 0) this.state.decisions[idx] = next;
     else this.state.decisions.push(next);
-    const project = this.state.projects.find((p) => p.id === next.projectId);
-    if (project) {
-      project.pendingDecisions = this.state.decisions.filter((d) => d.projectId === project.id && d.status === "pending").length;
-    }
+    syncProjectDecisions(this.state, next.projectId);
   }
 
   /** Loads confirmed Lawh decisions from `tammad` (`lawh.decisions`). */
@@ -1398,7 +1466,15 @@ export class DaemonStore {
       state !== "pending" && response["system_note"] !== true ? (sOrNull(response["feedback"]) ?? sOrNull(response["reason"])) : null;
     const subject = obj(o["subject"]);
     const subjectKind = sOrNull(subject["kind"]) ?? existing?.subjectKind;
-    const notDone = subjectKind === "not_done" || existing?.notDone === true;
+    const notDone = subjectKind === "not_done" || (!subjectKind && existing?.notDone === true);
+    const checks = notDone
+      ? { notDoneChecks: Array.isArray(subject["failed_checks"]) ? readFailedChecks(subject) : existing?.notDoneChecks ?? [] }
+      : {};
+    const display = {
+      documentType: existing?.documentType ?? null,
+      documentBody: existing?.documentBody ?? null,
+      ...checks,
+    };
     const notDoneAcceptAsIs =
       (subjectKind === "not_done" && subject["accept_as_is"] === true) || existing?.notDoneAcceptAsIs === true;
     const docId = subject["kind"] === "document" ? sOrNull(subject["id"]) : sOrNull(subject["document_id"]);
@@ -1494,11 +1570,35 @@ export class DaemonStore {
     const hookOpaque = hookFound && Array.isArray(hookFound["opaque"]) ? hookFound["opaque"].length : undefined;
     const hookLevel = commitPush && typeof subject["hook_level"] === "number" ? subject["hook_level"] : undefined;
     const lawhStatus = state === "cancelled" ? ("withdrawn" as const) : existing?.lawhStatus;
+    const localCommand = sOrNull(subject["local_command"]);
+    const sharedCommand = sOrNull(subject["command"]);
+    const command = localCommand ?? sharedCommand ?? existing?.command;
+    const localTruncated =
+      typeof subject["local_command_truncated"] === "number" && subject["local_command_truncated"] > 0
+        ? subject["local_command_truncated"]
+        : undefined;
+    const sharedTruncated =
+      typeof subject["command_truncated"] === "number" && subject["command_truncated"] > 0
+        ? subject["command_truncated"]
+        : undefined;
+    const commandTruncated = localCommand
+      ? localTruncated
+      : sharedCommand
+        ? sharedTruncated
+        : existing?.commandTruncated;
     return {
       id,
       projectId: sOrNull(o["project_id"]) ?? existing?.projectId ?? "default",
-      title: plainDecisionTitle(rawTitle, existing),
-      summary: plainDecisionSummary(sOrNull(o["summary"]) ?? existing?.summary ?? "", existing),
+      title: plainDecisionTitle(rawTitle, display),
+      ...checks,
+      // A command card's local text (its paths shown) is only in Desktop's own inbox read; the
+      // task's `summary` is the copy that may leave this computer.
+      summary: plainDecisionSummary(
+        sOrNull(subject["local_summary"]) ?? sOrNull(o["summary"]) ?? existing?.summary ?? "",
+        display,
+      ),
+      ...(command ? { command } : {}),
+      ...(commandTruncated ? { commandTruncated } : {}),
       url: existing?.url ?? "",
       status: state === "pending" ? "pending" : "decided",
       at: Number.isNaN(createdAt) ? (existing?.at ?? Date.now()) : createdAt,

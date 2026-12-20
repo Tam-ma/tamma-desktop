@@ -5,12 +5,15 @@ mod brain;
 mod cli_install;
 pub mod codec;
 mod connectors;
+pub(crate) mod context;
 mod environments;
 pub(crate) mod gateway;
 pub mod governance;
 mod health;
 mod lawh;
 pub mod lawh_hosted;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_peer;
 mod mcp;
 mod native;
 pub(crate) mod providers;
