@@ -252,8 +252,11 @@ impl FlowStore {
 
     /// Forgets the ETag, so the next question has no condition.
     pub fn drop_etag(&self) {
-        if let Err(e) = remove(&self.dir.join("index.etag.json")) {
-            tracing::warn!(error = %e.kind(), "the flow index's ETag was not deleted");
+        match remove(&self.dir.join("index.etag.json")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(error = %e.kind(), "the flow index's ETag was not deleted");
+            }
+            _ => {}
         }
     }
 
@@ -653,10 +656,16 @@ fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
-/// Removes one saved file, recorded as Tamma's own act, also when it fails.
+/// Removes one saved file, recorded as Tamma's own act, also when it fails. A file that is not
+/// there is no act: nothing was removed, and nothing failed to be.
 fn remove(path: &Path) -> std::io::Result<()> {
     let removed = std::fs::remove_file(path);
-    act_own::record(OwnAct::state_removed(path, removed.is_ok()));
+    if !removed
+        .as_ref()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        act_own::record(OwnAct::state_removed(path, removed.is_ok()));
+    }
     removed
 }
 

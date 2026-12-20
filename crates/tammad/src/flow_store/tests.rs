@@ -33,6 +33,9 @@ fn next_engine() -> String {
 
 /// The body of a reply that goes on, one byte at a time, until the client hangs up.
 const ENDLESS: &[u8] = b"endless";
+/// The body of a reply that is 64 bytes at once, and then nothing, with the connection held open
+/// until the client hangs up.
+const HELD: &[u8] = b"held";
 
 /// A web server of fixed files that keeps every request it got.
 struct Server {
@@ -47,7 +50,12 @@ struct Server {
 
 impl Server {
     fn start() -> Server {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        Server::start_on("127.0.0.1:0")
+    }
+
+    /// A server on `at`, such as `[::1]:0`.
+    fn start_on(at: &str) -> Server {
+        let listener = std::net::TcpListener::bind(at).unwrap();
         let server = Server {
             address: format!("http://{}/production/", listener.local_addr().unwrap()),
             files: Arc::default(),
@@ -100,6 +108,13 @@ impl Server {
                     while stream.write_all(b" ").is_ok() {
                         std::thread::sleep(Duration::from_millis(20));
                     }
+                    continue;
+                }
+                if reply.body == HELD {
+                    let _ = stream.write_all(b"HTTP/1.1 200 X\r\nConnection: close\r\n\r\n");
+                    let _ = stream.write_all(&[b' '; 64]);
+                    // Until the client hangs up: a read gives 0 bytes or an error then.
+                    while stream.read(&mut byte).is_ok_and(|n| n > 0) {}
                     continue;
                 }
                 let _ = stream.write_all(answer.as_bytes());
@@ -486,6 +501,28 @@ async fn a_file_over_its_size_limit_is_not_read_to_its_end() {
     }
 }
 
+/// The limit counts while the body comes: more than it at once is refused right away, with the
+/// connection still open and the app's own timeout. A reader that took the whole body first would
+/// wait for that timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_over_its_size_limit_is_refused_as_soon_as_the_limit_is_passed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, p) = (Server::start(), Publisher::new());
+    server.put("index.json", 200, None, HELD);
+    let config = p.config(&server.address);
+    assert_eq!(config.request_timeout, REQUEST_TIMEOUT);
+    let flows = Flows::open(&config, dir.path().join("flows"), workflows(dir.path()));
+    let flows = flows.await.unwrap();
+    let started = std::time::Instant::now();
+    let got = flows.source.get(&flows.http, "index.json", 16).await;
+    assert_eq!(got, Err(Failed::Lost(Lost::TooLarge(16))));
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_person_with_no_flows_is_told_why_and_only_then() {
     let dir = tempfile::tempdir().unwrap();
@@ -646,11 +683,17 @@ fn an_address_is_https_or_a_full_path_and_names_its_channel() {
     assert_eq!(ok("https://flows.tamma.dev/production").0, DEFAULT_ADDRESS);
     assert_eq!(ok("https://flows.tamma.dev/staging/").1, "staging");
     assert_eq!(ok("http://127.0.0.1:9/staging/").1, "staging");
+    assert_eq!(ok("http://[::1]:9/production/").1, "production");
     let folder = std::env::temp_dir().join("store").join("staging");
     assert_eq!(ok(&folder.to_string_lossy()).1, "staging");
     let no_channel = std::env::temp_dir().join("store");
     for bad in [
         "http://flows.tamma.dev/production/",
+        // Plain http goes only to this computer's address, never to a name for it.
+        "http://localhost:9/production/",
+        "http://LOCALHOST:9/production/",
+        "http://127.0.0.2:9/production/",
+        "http://[::2]:9/production/",
         "ftp://flows.tamma.dev/production/",
         "https://me@flows.tamma.dev/production/",
         "https://flows.tamma.dev/production/?a=b",
@@ -674,6 +717,8 @@ fn an_address_is_https_or_a_full_path_and_names_its_channel() {
         assert_eq!(config.keys, built_in_keys());
         assert_eq!(config.request_timeout, REQUEST_TIMEOUT);
     }
+    // The limit the documents name.
+    assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(30));
 }
 
 #[test]
@@ -803,8 +848,9 @@ async fn a_daemon_checks_the_store_by_itself() {
     let hour = Duration::from_secs(3600);
     let (daemon, mut client) = start_daemon(root, config, Some(hour)).await;
     let started = std::time::Instant::now();
+    // The store is a folder: the first check is done within moments of the start.
     while !lists_the_flow(&mut client).await {
-        assert!(started.elapsed() < Duration::from_secs(60), "no check ran");
+        assert!(started.elapsed() < Duration::from_secs(10), "no check ran");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     daemon.shutdown().await;
@@ -894,14 +940,15 @@ async fn a_shutdown_stops_the_checks_and_waits_for_the_work_that_is_running() {
     assert!(server.asked().is_empty(), "the check went on");
 }
 
-/// The store's host in this test only: the sink of acts is shared by the whole test process.
-const RECORDED: &str = "localhost";
+/// The store's host in this test only: the sink of acts is shared by the whole test process,
+/// and the other tests' servers are on 127.0.0.1.
+const RECORDED: &str = "[::1]";
 
 #[test]
 fn every_request_and_every_saved_file_is_recorded() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let (server, p) = (Server::start(), Publisher::new());
+    let (server, p) = (Server::start_on("[::1]:0"), Publisher::new());
     // Versions as long as no other test's, so the files' sizes are this test's own.
     let versions = ["70000.0.1", "70000.0.2"];
     let (first, files) = p.publish(1, &versions[..1]);
@@ -909,7 +956,7 @@ fn every_request_and_every_saved_file_is_recorded() {
     for (path, bytes) in files.iter().chain(&more) {
         server.put(path, 200, None, bytes);
     }
-    let mut config = p.config(&server.address.replace("127.0.0.1", RECORDED));
+    let mut config = p.config(&server.address);
     config.request_timeout = Duration::from_secs(5);
     let wf = workflows(dir.path());
     let _lock = act_own::test_lock();

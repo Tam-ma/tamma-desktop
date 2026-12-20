@@ -136,8 +136,9 @@ impl Lost {
             let io = c.downcast_ref::<std::io::Error>();
             match io.map(std::io::Error::kind) {
                 Some(std::io::ErrorKind::ConnectionRefused) => return Lost::Refused,
-                // What rustls did not accept, a certificate included.
-                Some(std::io::ErrorKind::InvalidData) if e.is_connect() => return Lost::Tls,
+                // What rustls did not accept, a certificate included, also once the body has
+                // begun: this client has no decompression, so nothing else gives InvalidData.
+                Some(std::io::ErrorKind::InvalidData) => return Lost::Tls,
                 _ => {}
             }
             // An I/O error's `source` passes over the error it holds.
@@ -193,7 +194,9 @@ impl Source {
         let address = address.trim();
         let (source, last) = if address.contains("://") {
             let mut url = url::Url::parse(address).map_err(|_| "it is not an address")?;
-            let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+            // Plain http only to this computer, named by its address: a name such as
+            // `localhost` is looked up, and can be made to point elsewhere.
+            let loopback = matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
             if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
                 return Err("it is not https");
             }

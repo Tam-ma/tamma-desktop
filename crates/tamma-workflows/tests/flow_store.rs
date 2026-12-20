@@ -14,6 +14,7 @@ use common::Harness;
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tamma_core::act_own;
 use tamma_workflows::flow_store::{built_in_keys, Chosen, FlowStore, Notice, Refused, TrustedKey};
 use tamma_workflows::flow_tooling::{MAX_INDEX_BYTES, MAX_VERSION_BYTES};
 use tamma_workflows::ports::ChatReply;
@@ -448,6 +449,7 @@ fn only_a_well_formed_etag_is_kept_and_sent() {
         ("e1\"", false),
         ("w/\"e1\"", false),
         ("\"e1\", \"e2\"", false),
+        ("\"e1\"\"e2\"", false),
         ("\"e 1\"", false),
         ("\"e\u{e9}\"", false),
         ("\"e\u{7f}\"", false),
@@ -482,10 +484,33 @@ fn an_etag_that_cannot_be_saved_or_dropped_does_not_fail_the_index() {
     std::fs::create_dir_all(&in_the_way).unwrap();
     let mut next = Publisher::with(&[(ONE, "1.0.1")]).seq(6);
     next.keys.clone_from(&p.keys);
+    let _lock = act_own::test_lock();
+    let (sink, seen) = act_own::collect();
     store.take_index(&next.index(), Some("\"e2\"")).unwrap();
     store.drop_etag();
+    // An ETag that was never saved: nothing to remove, so no act.
+    let nothing = tempfile::tempdir().unwrap();
+    open(nothing.path(), &p).drop_etag();
+    assert!(act_own::flush());
+    drop(sink);
     assert!(in_the_way.exists());
     assert_eq!(store.etag(), None);
+    // Both failures are recorded as failed: the save of the ETag, and its removal.
+    let acts = seen.lock().unwrap().clone();
+    let etag_file =
+        serde_json::to_vec_pretty(&json!({"etag": "\"e2\"", "index_sha256": sha(&next.index())}));
+    let failed = |ty: &str| {
+        acts.iter()
+            .filter(|a| a.event_type == ty && a.payload["status"] == "failed")
+            .map(|a| a.payload["bytes"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        failed("ACT.STATE.WRITTEN"),
+        [json!(etag_file.unwrap().len())],
+        "{acts:?}"
+    );
+    assert_eq!(failed("ACT.STATE.REMOVED"), [Value::Null], "{acts:?}");
     let saved = open(root.path(), &p);
     assert_eq!(
         saved.choose().wanted[0].path(),

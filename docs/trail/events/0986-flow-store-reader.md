@@ -46,8 +46,21 @@ Dropping a task does not stop the blocking work it started. The checks' writes a
 drain waits for them before the state folder is released.
 
 Every network request in the app was a listed gap in the act log, so there was no event to reuse.
-The store's requests are the first to record one; the request's record is written when it is
-dropped, so one cut off by a shutdown is not lost.
+The store's requests are the first to record one (`ACT.WEB.REQUESTED`); the request's record is
+written when it is dropped, so one cut off by a shutdown is not lost. Saved and deleted files
+record `ACT.STATE.WRITTEN` and the new `ACT.STATE.REMOVED`; the state-write event's builder moved
+from `persist.rs` into `tamma_core::act_own`, with a test that pins the stored payload against the
+old code. A flow that can run again after the person was told none could is `ORC.FLOWS.RECOVERED`.
+
+A new event type must also be produced in the event-contract run, or that test fails with "never
+produced". Regenerating the act-site baseline picks up every change on the base branch too, so its
+counts move by more than this change's own sites.
+
+A size-limit test that sends one byte too many passes a reader that buffers the whole body first.
+Only a reply that passes the limit and then holds the connection open tells the two apart.
+
+Plain http to a name such as `localhost` trusts the name lookup; only the loopback addresses are
+taken.
 
 ## Open
 - The privacy text and at least one published flow must be live before the first release with this.

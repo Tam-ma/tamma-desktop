@@ -8,12 +8,17 @@ what Desktop does with it. Code: `tamma_workflows::flow_store` (trust, choice, f
 ## Where it reads
 
 `https://flows.tamma.dev/production/`. `TAMMA_FLOWS_URL` names another store for development: an
-https address, or the full path of a folder, whose last part is `production` or `staging`. The
+https address, or the full path of a folder, whose last part is `production` or `staging`. Plain
+http is taken only for this computer's own address, `127.0.0.1` or `[::1]`, never for a name such
+as `localhost`, which is looked up. The
 built-in keys (`crates/tamma-workflows/flows/keys.json`, a copy of the flows repository's) must
 have signed it, wherever it is.
 
-A request carries no account and no identifier. It has a `User-Agent` with the app's name and
-version, and for the index the ETag it last got. Redirects are not followed.
+A request carries no account and no identifier. Its headers are `Host`, `Accept: */*`, a
+`User-Agent` with the app's name and version, and for the index `If-None-Match` with the ETag it
+last got. Redirects are not followed. The computer's proxy settings (`HTTPS_PROXY` and the like)
+apply: the connection then goes to the proxy, and the secure connection still ends at the store's
+host.
 
 Only one well-formed ETag (`"…"` or `W/"…"`, at most 256 bytes) is kept or sent, also when it is
 read back from disk: a `*` would match every index, so no new one would ever come. A 4xx answer
@@ -31,11 +36,14 @@ At shutdown the checks stop, and a write that is running is waited for like the 
 daemon's work, before another daemon may use the folder.
 
 One request takes 30 seconds at most, its body included. A failed check is logged with its kind
-(not found by DNS, refused, no TLS, timed out, or the HTTP status), never with an address.
+(not found by DNS, refused, no TLS, timed out, or the HTTP status), never with an address. A file
+larger than its limit (1 MiB for the index, 4 MiB for a version) is refused as soon as more than
+that has come, without reading the rest.
 
 Each request is recorded as `ACT.WEB.REQUESTED` (host, purpose and how it ended; no path), each
 file written or deleted as `ACT.STATE.WRITTEN` or `ACT.STATE.REMOVED`
-([ACT-EVENTS.md](ACT-EVENTS.md)). An hourly check that finds nothing new is one such event.
+([ACT-EVENTS.md](ACT-EVENTS.md)). An hourly check that finds nothing new is one such event. A
+file to delete that is not there is no act.
 `ORC.FLOWS.RECOVERED` says that a flow can run again after the person was told that none could.
 
 ## What it keeps
