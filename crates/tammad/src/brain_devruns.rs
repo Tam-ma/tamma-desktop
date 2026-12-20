@@ -114,7 +114,7 @@ pub(crate) fn decision(d: Decision) -> DevDecision {
     match d {
         Decision::Execute(step) if crate::brain_exec::runtime_cannot_run(&step) => {
             DevDecision::Halt {
-                code: "unsupported_step".into(),
+                code: tamma_core::error::UNSUPPORTED_STEP_HALT.into(),
                 message: "Tamma AI asked for a step this version of Tamma Desktop can't run yet."
                     .into(),
             }
@@ -635,7 +635,7 @@ mod tests {
         for step in refused {
             assert_eq!(
                 named(&decision(Decision::Execute(step))),
-                "halt:unsupported_step"
+                format!("halt:{}", tamma_core::error::UNSUPPORTED_STEP_HALT)
             );
         }
         assert!(matches!(
@@ -1037,7 +1037,10 @@ mod tests {
                 0,
             )
             .unwrap();
-        assert_eq!(named(&next.decision), "halt:unsupported_step");
+        assert_eq!(
+            named(&next.decision),
+            format!("halt:{}", tamma_core::error::UNSUPPORTED_STEP_HALT)
+        );
     }
 
     /// A coding cell whose start opens on a question instead of a step.

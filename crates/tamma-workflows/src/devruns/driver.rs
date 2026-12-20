@@ -1394,10 +1394,12 @@ impl Workflows {
         }
         // Halted here on a step this computer cannot run as asked (the backend's
         // `unsupported_step`): the issue cycle must not read it as an ordinary halt and go on.
-        if row.status == status::HALTED && row.outcome_code.as_deref() == Some("unsupported_step") {
+        if row.status == status::HALTED
+            && row.outcome_code.as_deref() == Some(tamma_core::error::UNSUPPORTED_STEP_HALT)
+        {
             return Err(WorkflowError::coded(
                 tamma_core::ErrorCode::InvalidRequest,
-                "DEVRUN.CHILD.UNSUPPORTED_STEP",
+                tamma_core::error::CHILD_UNSUPPORTED_STEP,
                 "Tamma AI sent a coding step this version of Tamma Desktop can't run yet.",
             ));
         }

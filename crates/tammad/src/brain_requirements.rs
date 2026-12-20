@@ -267,13 +267,15 @@ fn active_wait(a: &ActiveWait) -> ReqWait {
 }
 
 /// The server's decision in the runtime's terms. Like a dev run's, the requirements runtime
-/// takes only a step's stage and role, so a step it cannot run as asked halts the run here as
-/// `unsupported_step` (see `brain_exec::runtime_cannot_run`).
+/// takes only a step's stage and role, so a step it cannot run as asked halts the remote run
+/// here as `unsupported_step` (see `brain_exec::runtime_cannot_run`). The requirements runtime
+/// then falls back to the local engine, as it does for any remote halt: nothing unsupported
+/// runs, and the requirements are still gathered on this computer.
 pub(crate) fn decision(d: Decision) -> ReqDecision {
     match d {
         Decision::Execute(step) if crate::brain_exec::runtime_cannot_run(&step) => {
             ReqDecision::Halt {
-                code: "unsupported_step".into(),
+                code: tamma_core::error::UNSUPPORTED_STEP_HALT.into(),
                 message: "Tamma AI asked for a step this version of Tamma Desktop can't run yet."
                     .into(),
             }
@@ -542,7 +544,7 @@ mod tests {
     fn a_requirements_step_the_runtime_cannot_run_halts_as_unsupported() {
         use crate::brain_exec::test_step;
         use tamma_brain_client::protocol::ExactCall;
-        let unsupported = |d: ReqDecision| matches!(d, ReqDecision::Halt { ref code, .. } if code == "unsupported_step");
+        let unsupported = |d: ReqDecision| matches!(d, ReqDecision::Halt { ref code, .. } if code == tamma_core::error::UNSUPPORTED_STEP_HALT);
         let mut limited = test_step("assess", vec![]);
         limited.v3.poll_interval_ms = Some(1_000);
         let probe: ExactCall =

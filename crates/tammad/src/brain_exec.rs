@@ -1300,7 +1300,6 @@ impl DaemonExecutor {
             .filter(|argv| confirmed.contains(argv))
     }
 
-    /// Drives an issue cycle's `desktop-coding` child through the coding driver here.
     /// What a coding child that did not finish here tells its parent. A child halted on a
     /// later step it could not run as asked (`DEVRUN.CHILD.UNSUPPORTED_STEP`) fails the parent
     /// as `UnsupportedStep` and withdraws the change's approval; anything else is a protocol
@@ -1311,7 +1310,7 @@ impl DaemonExecutor {
     ) -> tamma_brain_client::BrainClientError {
         use tamma_brain_client::BrainClientError;
         match e.stable_code() {
-            Some("DEVRUN.CHILD.UNSUPPORTED_STEP") => {
+            Some(tamma_core::error::CHILD_UNSUPPORTED_STEP) => {
                 self.step_refused();
                 BrainClientError::UnsupportedStep
             }
@@ -1322,6 +1321,7 @@ impl DaemonExecutor {
         }
     }
 
+    /// Drives an issue cycle's `desktop-coding` child through the coding driver here.
     fn run_coding_child(
         &self,
         child: tamma_brain_client::protocol::SubWorkflowSpawn,

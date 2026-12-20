@@ -1067,17 +1067,23 @@ impl RemoteRunDriver {
                 limits::MAX_CHILD_SUMMARIES
             )));
         }
+        // Which children the executor runs itself, asked once per child.
+        let taken: Vec<bool> = spawn
+            .children
+            .iter()
+            .map(|c| self.exec.takes_child(&c.workflow_id))
+            .collect();
         // A child the executor runs itself never passes through `execute_step`, so its first
         // step's v3 limits, and any call the executor would drop, are refused here, before any
-        // child starts.
-        if spawn.children.iter().any(|c| {
-            self.exec.takes_child(&c.workflow_id)
-                && (step_has_unhonoured_v3_fields(&c.directive.v3) || self.exec.refuses_child(c))
+        // child starts. As for a step refused whole, the executor withdraws its approval.
+        if spawn.children.iter().zip(&taken).any(|(c, &own)| {
+            own && (step_has_unhonoured_v3_fields(&c.directive.v3) || self.exec.refuses_child(c))
         }) {
+            self.exec.step_refused();
             return Err(BrainClientError::UnsupportedStep);
         }
         let mut summaries = Vec::with_capacity(spawn.children.len());
-        for child in spawn.children {
+        for (child, taken) in spawn.children.into_iter().zip(taken) {
             if child.depth > limits::MAX_WORKFLOW_DEPTH || child.depth != depth.saturating_add(1) {
                 return Err(BrainClientError::Protocol(format!(
                     "child depth {} is not allowed under depth {depth} (max {})",
@@ -1097,7 +1103,7 @@ impl RemoteRunDriver {
                 run_token: &child.child_run_token,
             })?;
             let child_id = child.child_run_id.clone();
-            if self.exec.takes_child(&child.workflow_id) {
+            if taken {
                 let exec = self.exec.clone();
                 let cancel = self.cancel.clone();
                 let parent = parent_id.to_owned();

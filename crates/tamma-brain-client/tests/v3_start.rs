@@ -575,11 +575,16 @@ async fn an_unsupported_push_is_not_delivered_by_any_later_step_and_the_run_ends
 #[derive(Default)]
 struct RefusesSecondChild {
     ran: Mutex<Vec<String>>,
+    refused: Mutex<u32>,
 }
 
 impl ExactCallExecutor for RefusesSecondChild {
     fn execute(&self, _ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
         CallOutcome::default()
+    }
+
+    fn step_refused(&self) {
+        *self.refused.lock().unwrap() += 1;
     }
 
     fn takes_child(&self, workflow_id: &str) -> bool {
@@ -604,7 +609,8 @@ impl ExactCallExecutor for RefusesSecondChild {
 }
 
 /// Every child of a fan-out is checked before any starts: with the second child refused, the
-/// first never runs either, and the parent fails as unsupported.
+/// first never runs either, the executor withdraws its approval once, and the parent fails as
+/// unsupported.
 #[tokio::test]
 async fn a_refused_second_child_stops_the_fan_out_before_the_first_runs() {
     let s = seat(false).await;
@@ -618,4 +624,5 @@ async fn a_refused_second_child_stops_the_fan_out_before_the_first_runs() {
     assert_eq!(done["status"], "failed", "{done}");
     assert_eq!(done["last_error_code"], "BRAIN.UNSUPPORTED_STEP", "{done}");
     assert!(exec.ran.lock().unwrap().is_empty());
+    assert_eq!(*exec.refused.lock().unwrap(), 1);
 }

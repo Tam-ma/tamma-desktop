@@ -2662,15 +2662,18 @@ fn a_coding_child_halted_on_an_unsupported_later_step_fails_its_cycle() {
         &brains[1],
         "run-1-coding-2",
         Inject::decide(DevDecision::Halt {
-            code: "unsupported_step".into(),
+            code: tamma_core::error::UNSUPPORTED_STEP_HALT.into(),
             message: "m".into(),
         }),
     )
     .unwrap_err();
-    assert_eq!(err.stable_code(), Some("DEVRUN.CHILD.UNSUPPORTED_STEP"));
+    assert_eq!(
+        err.stable_code(),
+        Some(tamma_core::error::CHILD_UNSUPPORTED_STEP)
+    );
     assert_eq!(
         child_run(&wf, "run-1-coding-2")["outcome_code"],
-        "unsupported_step"
+        tamma_core::error::UNSUPPORTED_STEP_HALT
     );
 }
 

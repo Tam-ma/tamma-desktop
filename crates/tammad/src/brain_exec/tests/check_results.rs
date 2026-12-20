@@ -168,19 +168,30 @@ fn coding_children_the_runtime_cannot_run_are_refused_and_the_stop_is_explained(
         None,
         tamma_core::agent_pids::AgentPidRegistry::new(),
     );
-    let mut child = coding_child("implement");
-    assert!(!exec.refuses_child(&child));
-    child.directive.exact_calls = vec![ExactCall::GitAction {
+    let plain = coding_child("implement");
+    assert!(!exec.refuses_child(&plain));
+    // A v3 call field, a v3-only call kind, or a v3 step limit: each alone refuses the child.
+    let mut based = plain.clone();
+    based.directive.exact_calls = vec![ExactCall::GitAction {
         action_key: "push".into(),
         allow_detached: None,
         base_ref: Some("origin/release".into()),
     }];
-    assert!(exec.refuses_child(&child));
+    let mut probing = plain.clone();
+    probing.directive.exact_calls = vec![serde_json::from_value(
+        serde_json::json!({"type": "project_probe", "probes": ["git_status"]}),
+    )
+    .unwrap()];
+    let mut limited = plain;
+    limited.directive.v3.timeout_ms = Some(60_000);
+    for child in [&based, &probing, &limited] {
+        assert!(exec.refuses_child(child), "{:?}", child.directive);
+    }
 
     exec.delivery.lock().unwrap().approved = true;
     let later = tamma_workflows::WorkflowError::coded(
         tamma_core::ErrorCode::InvalidRequest,
-        "DEVRUN.CHILD.UNSUPPORTED_STEP",
+        tamma_core::error::CHILD_UNSUPPORTED_STEP,
         "m",
     );
     assert!(matches!(

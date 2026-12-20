@@ -79,6 +79,9 @@ keeps both main's local-only `executed_role` and #912's flattened `v3` facts.
   requirements) shares one `runtime_cannot_run` check, and v3-only call kinds are covered too.
 - A compile-only `cargo check` / `clippy` before pushing costs little CPU and saves a CI round
   trip.
+- A code that crosses crates belongs in one place. `unsupported_step` and
+  `DEVRUN.CHILD.UNSUPPORTED_STEP` now live in `tamma_core::error`, so the writer and the
+  reader can't drift apart.
 
 ## Keep doing
 Run coverage on the added lines and a mutation pass on the key behaviours before calling

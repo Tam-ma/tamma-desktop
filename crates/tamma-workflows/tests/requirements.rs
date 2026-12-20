@@ -3818,6 +3818,76 @@ fn expired_remote_requirements_persists_local_engine_on_reopen() {
     assert_eq!(saved["status"], "active");
 }
 
+/// A remote requirements run whose step Desktop cannot run as asked comes back halted as
+/// `unsupported_step` (Desktop's Brain backend halts it before anything runs). Like any remote
+/// halt, the run falls back to the local engine: nothing unsupported runs, and the
+/// requirements are still gathered here. Pinned so a change to this fallback is a choice.
+#[test]
+fn a_remote_requirements_run_halted_as_unsupported_falls_back_to_local() {
+    #[derive(Debug)]
+    struct HaltsUnsupported(Arc<FakeBrain>);
+    impl RequirementsBackend for HaltsUnsupported {
+        fn workflow_id(&self) -> &'static str {
+            "desktop-requirements"
+        }
+        fn engine(&self) -> &'static str {
+            "brain"
+        }
+        fn start(&self, id: &str, ctx: &RunContext, max: u32, now: i64) -> Result<Advance> {
+            let started = self.0.start(id, ctx, max, now)?;
+            Ok(Advance {
+                decision: ReqDecision::Halt {
+                    code: tamma_core::error::UNSUPPORTED_STEP_HALT.into(),
+                    message: "m".into(),
+                },
+                ..started
+            })
+        }
+        fn next_step(&self, t: &str, seq: u32, s: &str, r: &ReqReceipt, n: i64) -> Result<Advance> {
+            self.0.next_step(t, seq, s, r, n)
+        }
+        fn cancel(&self, t: &str) -> Result<Advance> {
+            self.0.cancel(t)
+        }
+        fn respond(
+            &self,
+            run_id: &str,
+            t: &str,
+            w: &str,
+            c: &str,
+            by: Option<&str>,
+            n: i64,
+        ) -> Result<Advance> {
+            self.0.respond(run_id, t, w, c, by, n)
+        }
+        fn active(&self, thread: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
+            self.0.active(thread)
+        }
+    }
+
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    wf.set_requirements_brain(Arc::new(HaltsUnsupported(FakeBrain::new())));
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [
+            {"text": "Who can export invoices?", "options": ["Admins", "Everyone"]},
+        ]}),
+    );
+    let (_work, run) = start(&wf, "Let people export invoices");
+    let r = get(&wf, &run);
+    assert_eq!(r["engine"], "local", "{r}");
+    assert_eq!(r["status"], "active", "{r}");
+    assert_ne!(
+        r["outcome_code"],
+        tamma_core::error::UNSUPPORTED_STEP_HALT,
+        "{r}"
+    );
+}
+
 #[test]
 fn requirements_list_filters_thread_before_applying_limit() {
     let h = Harness::new();
