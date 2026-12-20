@@ -184,7 +184,20 @@ fn start(h: &Harness, wf: &Workflows, repo: &Path, s: Start<'_>) -> Value {
         if task["subject"]["kind"] == "not_done" {
             break;
         }
-        common::respond(wf, &task, "accept", json!({}));
+        let answer = json!({
+            "task_id": task["task_id"],
+            "expected_revision": task["revision"],
+            "command_id": format!("cmd-{}-accept", task["task_id"].as_str().unwrap()),
+            "response": "accept",
+        });
+        // A shutdown that stops the run on the way says so to the answer: the run is left for
+        // the restart, and its status says how it stands.
+        match wf.task_respond(answer, "local:test") {
+            Err(e) if e.stable_code() == Some(tamma_workflows::ports::DAEMON_STOPPING) => break,
+            other => {
+                other.unwrap();
+            }
+        }
     }
     status(wf, &id)
 }
