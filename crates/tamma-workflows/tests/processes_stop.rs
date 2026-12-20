@@ -7,7 +7,7 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use common::{sample_stop as sample, Harness};
@@ -35,6 +35,11 @@ struct Os {
     no_boot: std::sync::atomic::AtomicBool,
     /// Processes go on after a `TERM`.
     ignores_term: std::sync::atomic::AtomicBool,
+    /// Told when a wait starts.
+    wait_entered: Mutex<Option<mpsc::Sender<()>>>,
+    /// A wait goes on until this says so (or a minute has passed: then `wait_timed_out`).
+    wait_release: Mutex<Option<mpsc::Receiver<()>>>,
+    wait_timed_out: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Os {
@@ -84,10 +89,40 @@ impl ProcessControl for Os {
         Ok(())
     }
     fn wait_gone(&self, pid: u32, start: u64, _within: Duration) -> bool {
+        if let Some(entered) = self.wait_entered.lock().unwrap().take() {
+            entered.send(()).unwrap();
+        }
+        let release = self.wait_release.lock().unwrap().take();
+        if let Some(release) = release {
+            if release.recv_timeout(Duration::from_secs(60)).is_err() {
+                self.wait_timed_out
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         self.seen(pid).gone_for(start)
     }
     fn boot_id(&self) -> Option<String> {
         (!self.no_boot.load(std::sync::atomic::Ordering::SeqCst)).then(|| "boot-1".into())
+    }
+    /// Every scripted process leads a group of its own, with no other member.
+    fn group_alive(&self, group: u32) -> Option<bool> {
+        Some(matches!(self.seen(group), Seen::Alive(_)))
+    }
+    fn signal_group(&self, group: u32, signal: Signal) -> std::io::Result<()> {
+        match self.seen(group) {
+            Seen::Alive(start) => self.signal(
+                Target {
+                    pid: group,
+                    group: true,
+                },
+                start,
+                signal,
+            ),
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        }
+    }
+    fn wait_group_gone(&self, group: u32, _within: Duration) -> bool {
+        self.group_alive(group) == Some(false)
     }
 }
 
@@ -154,6 +189,21 @@ fn stop(wf: &Workflows, trigger: &str) -> Value {
         "local:test",
     )
     .unwrap()
+}
+
+/// Waits for every stop run to settle: a stop that a run's end or a start began runs on a
+/// thread of its own, and a drive of a run another thread drives waits for that one.
+fn settle_stops(h: &Harness, wf: &Workflows) {
+    let ids: Vec<String> = db(h)
+        .prepare("SELECT workflow_id FROM workflows WHERE definition_id = ?1")
+        .unwrap()
+        .query_map([STOP_FLOW], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    for id in ids {
+        wf.drive(&id).unwrap();
+    }
 }
 
 fn db(h: &Harness) -> rusqlite::Connection {
@@ -442,10 +492,126 @@ fn a_live_runs_process_is_kept_and_stopped_once_that_run_ends() {
     // The run ends (cancelled) with the process still recorded open: the flow starts by itself.
     wf.workflow_cancel(json!({"workflow_id": run}), "local:test")
         .unwrap();
+    settle_stops(&h, &wf);
     let stopped = h.events_of(STOPPED_EVENT);
     assert_eq!(stopped.len(), 1, "{stopped:?}");
     assert_eq!(stopped[0]["trigger"], "run-ended");
     assert_eq!(stopped[0]["ownerWorkflowId"], run.as_str());
+    assert_eq!(row_end(&h, id).as_deref(), Some("stopped"));
+}
+
+/// A live run's process recorded for it, then the run ended (its row says so).
+fn ended_run_with_process(h: &Harness, wf: &Workflows, pid: u32) -> (String, i64) {
+    let run = live_run(wf);
+    std::mem::forget(recording(wf.run_recorder(&run), || {
+        started(ProcessKind::Preview, pid, true)
+    }));
+    let id = last_record_id(h);
+    set_status(h, &run, "cancelled");
+    (run, id)
+}
+
+fn set_status(h: &Harness, run: &str, status: &str) {
+    db(h)
+        .execute(
+            "UPDATE workflows SET status = ?2 WHERE workflow_id = ?1",
+            [run, status],
+        )
+        .unwrap();
+}
+
+/// #965 review: the list picked a record of an ended run; the run comes back (a retry, a
+/// resume) before the stop step runs, here while the stop waits on the person. Read again with
+/// the record, its run is live: its process is kept, nothing is sent.
+#[test]
+fn a_run_that_comes_back_between_the_list_and_the_stop_keeps_its_process() {
+    let (h, _repo) = Harness::new().with_git();
+    let wf = open(&h);
+    let os = Os::with(&[(4242, Seen::Alive(111))]);
+    wf.set_process_control(os.clone());
+    let (run, id) = ended_run_with_process(&h, &wf, 4242);
+    wf.ask_person_for_tests("effect:process.stop.recorded");
+    let out = stop(&wf, "person-request");
+    let stop_run = out["workflow_id"].as_str().unwrap().to_owned();
+    assert_ne!(out["status"], "completed", "{out}");
+
+    set_status(&h, &run, "running");
+    let task = common::pending_task(&wf, &stop_run);
+    common::respond(&wf, &task, "accept", json!({}));
+    settle_stops(&h, &wf);
+
+    assert!(os.sent().is_empty(), "{:?}", os.sent());
+    assert_eq!(row_end(&h, id), None);
+    let stopped = h.events_of(STOPPED_EVENT);
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert_eq!(stopped[0]["outcome"], "kept_live");
+    let report = &h.events_of(REPORT_EVENT)[0];
+    assert_eq!(report["counts"]["kept_live"], 1, "{report}");
+    assert_eq!(report["keptLive"], 1, "{report}");
+    assert_eq!(report["outcome"], "nothing", "{report}");
+}
+
+/// #965 review: the run comes back while the flow waits after the `TERM`: no kill follows.
+#[test]
+fn a_run_that_comes_back_during_the_wait_is_not_killed() {
+    let (h, _repo) = Harness::new().with_git();
+    let wf = open(&h);
+    let os = Os::with(&[(4242, Seen::Alive(111))]);
+    os.ignores_term
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    wf.set_process_control(os.clone());
+    let (run, id) = ended_run_with_process(&h, &wf, 4242);
+    let path = h.config().dir.join("workflows.sqlite");
+    *os.on_term.lock().unwrap() = Some(Box::new(move |_| {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE workflows SET status = 'running' WHERE workflow_id = ?1",
+                [&run],
+            )
+            .unwrap();
+    }));
+
+    stop(&wf, "person-request");
+    assert_eq!(
+        os.sent(),
+        [(
+            Target {
+                pid: 4242,
+                group: true
+            },
+            Signal::Term
+        )]
+    );
+    assert_eq!(row_end(&h, id), None);
+    assert_eq!(h.events_of(STOPPED_EVENT)[0]["outcome"], "kept_live");
+    assert_eq!(h.events_of(STOPPING_EVENT).len(), 1, "no kill intent");
+}
+
+/// #965 review: with no host driver, the stop a run's end starts runs on a thread of its own.
+/// The call that ended the run returns while the stop still waits for its process.
+#[test]
+fn a_call_that_ends_a_run_returns_before_the_stop_has_waited() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let os = Os::with(&[(4242, Seen::Alive(111))]);
+    let (entered, waiting) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    *os.wait_entered.lock().unwrap() = Some(entered);
+    *os.wait_release.lock().unwrap() = Some(held);
+    wf.set_process_control(os.clone());
+    let id = left_behind(&h, &wf, "proj", 4242);
+
+    // `run-gone` has no run row: the drive fails, the run counts as ended, the stop starts.
+    assert!(wf.drive("run-gone").is_err());
+    // Back while the stop has not finished its wait: the stop waits elsewhere.
+    release.send(()).unwrap();
+    waiting.recv_timeout(Duration::from_secs(60)).unwrap();
+    settle_stops(&h, &wf);
+    assert!(
+        !os.wait_timed_out.load(std::sync::atomic::Ordering::SeqCst),
+        "the call waited for the stop"
+    );
     assert_eq!(row_end(&h, id).as_deref(), Some("stopped"));
 }
 
@@ -552,6 +718,7 @@ fn a_drive_that_fails_still_stops_what_its_ended_run_left() {
     let id = left_behind(&h, &wf, "proj", 4242);
     // `run-gone` has no run row: the drive fails reading it.
     assert!(wf.drive("run-gone").is_err());
+    settle_stops(&h, &wf);
     let stopped = h.events_of(STOPPED_EVENT);
     assert_eq!(stopped.len(), 1, "{stopped:?}");
     assert_eq!(stopped[0]["trigger"], "run-ended");
@@ -591,12 +758,15 @@ fn a_kicked_debug_run_that_ended_has_its_leftovers_stopped() {
     ));
     let id = last_record_id(&h);
     wf.devrun_kick("ended-debug");
+    settle_stops(&h, &wf);
     assert_eq!(row_end(&h, id).as_deref(), Some("stopped"));
     assert_eq!(h.events_of(REPORT_EVENT).len(), 1);
 }
 
 /// A restart loses the follow-ups that waited, and no later run may end in the project: the
-/// next start stops what ended runs left, once per project. A live run's process stays.
+/// next start stops what ended runs left, once per project. What the earlier instance started
+/// for a run still waiting is a leftover too: no process of the old daemon belongs to a live
+/// turn after a restart.
 #[test]
 fn a_start_stops_what_ended_runs_left_before_it_once_per_project() {
     let (h, _repo) = Harness::new().with_git();
@@ -622,10 +792,11 @@ fn a_start_stops_what_ended_runs_left_before_it_once_per_project() {
     // The live run still waits on the person after the restart (the hook is not stored).
     after.ask_person_for_tests("effect:project.repos.record");
     after.recover().unwrap();
+    settle_stops(&h, &after);
     for id in left {
         assert_eq!(row_end(&h, id).as_deref(), Some("stopped"));
     }
-    assert_eq!(row_end(&h, kept), None, "its run goes on");
+    assert_eq!(row_end(&h, kept).as_deref(), Some("stopped"));
     let runs: Vec<(Value, Value)> = h
         .events_of(REPORT_EVENT)
         .iter()
@@ -635,6 +806,7 @@ fn a_start_stops_what_ended_runs_left_before_it_once_per_project() {
         runs,
         [
             (json!("one"), json!("run-ended")),
+            (json!("proj"), json!("run-ended")),
             (json!("two"), json!("run-ended"))
         ]
     );
@@ -643,7 +815,61 @@ fn a_start_stops_what_ended_runs_left_before_it_once_per_project() {
     again.set_process_control(os);
     again.ask_person_for_tests("effect:project.repos.record");
     again.recover().unwrap();
-    assert_eq!(h.events_of(REPORT_EVENT).len(), 2);
+    settle_stops(&h, &again);
+    assert_eq!(h.events_of(REPORT_EVENT).len(), 3);
+}
+
+/// #965 review, item 4: after a restart no process of the old daemon belongs to a live turn.
+/// At start, a record an earlier instance made is a leftover whatever its run's row says, and
+/// stopped under the same identity checks.
+#[test]
+fn a_start_stops_what_an_earlier_instance_left_even_for_a_run_that_says_running() {
+    let (h, _repo) = Harness::new().with_git();
+    let before = open(&h);
+    let os = Os::with(&[(4242, Seen::Alive(111))]);
+    before.set_process_control(os.clone());
+    let run = live_run(&before);
+    std::mem::forget(recording(before.run_recorder(&run), || {
+        started(ProcessKind::Preview, 4242, true)
+    }));
+    let id = last_record_id(&h);
+    drop(before);
+    set_status(&h, &run, "running");
+
+    let after = open(&h);
+    after.set_process_control(os.clone());
+    after.ask_person_for_tests("effect:project.repos.record");
+    after.recover().unwrap();
+    settle_stops(&h, &after);
+    assert_eq!(row_end(&h, id).as_deref(), Some("stopped"));
+    assert_eq!(os.sent().len(), 1, "{:?}", os.sent());
+}
+
+/// Records this instance made for a live run are kept at its start, and a second `Workflows`
+/// on the same file (a CLI, the tray, a test) never takes them for leftovers when it lists or
+/// stops.
+#[test]
+fn this_instances_records_of_a_live_run_are_kept_at_start_and_by_a_second_opener() {
+    let (h, _repo) = Harness::new().with_git();
+    let wf = open(&h);
+    let os = Os::with(&[(4242, Seen::Alive(111))]);
+    wf.set_process_control(os.clone());
+    let run = live_run(&wf);
+    std::mem::forget(recording(wf.run_recorder(&run), || {
+        started(ProcessKind::Preview, 4242, true)
+    }));
+    let id = last_record_id(&h);
+    wf.recover().unwrap();
+    settle_stops(&h, &wf);
+    assert_eq!(row_end(&h, id), None);
+
+    let second = open(&h);
+    second.set_process_control(os.clone());
+    stop(&second, "person-request");
+    assert!(os.sent().is_empty(), "{:?}", os.sent());
+    assert_eq!(row_end(&h, id), None);
+    let report = h.events_of(REPORT_EVENT);
+    assert_eq!(report.last().unwrap()["keptLive"], 1, "{report:?}");
 }
 
 /// The first start has no definitions yet: nothing is stopped and that is said. When the host
@@ -670,6 +896,7 @@ fn flows_that_come_after_the_start_stop_what_was_left_once() {
 
     let provide = || wf.set_shared_flows(common::sample_flows(&[(STOP_FLOW, &sample())]));
     provide();
+    settle_stops(&h, &wf);
     assert_eq!(row_end(&h, at_start).as_deref(), Some("stopped"));
     assert_eq!(row_end(&h, after_start).as_deref(), Some("stopped"));
     assert_eq!(h.events_of(REPORT_EVENT).len(), 2);
@@ -677,6 +904,7 @@ fn flows_that_come_after_the_start_stop_what_was_left_once() {
     // An update of the definitions later is not a start.
     let later = left_behind(&h, &wf, "one", 5353);
     provide();
+    settle_stops(&h, &wf);
     assert_eq!(row_end(&h, later), None);
     assert_eq!(h.events_of(REPORT_EVENT).len(), 2);
 }
@@ -782,6 +1010,15 @@ mod os {
         fn boot_id(&self) -> Option<String> {
             OsProcesses.boot_id()
         }
+        fn group_alive(&self, group: u32) -> Option<bool> {
+            OsProcesses.group_alive(group)
+        }
+        fn signal_group(&self, group: u32, signal: Signal) -> std::io::Result<()> {
+            OsProcesses.signal_group(group, signal)
+        }
+        fn wait_group_gone(&self, group: u32, within: Duration) -> bool {
+            OsProcesses.wait_group_gone(group, within)
+        }
     }
 
     #[test]
@@ -832,6 +1069,77 @@ mod os {
         assert!(child.try_wait().unwrap().is_none());
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    /// A group's leader that ends on a `TERM`, with a member that ignores it. The member says
+    /// `ready` once it ignores the `TERM`, and holds the pipe until it ends.
+    fn leader_and_a_member_that_ignores_term(
+    ) -> (Child, std::io::BufReader<std::process::ChildStdout>) {
+        use std::io::BufRead;
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "(trap '' TERM; echo ready; exec sleep 600) & wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "ready");
+        (child, out)
+    }
+
+    /// #965 review: the leader ends on the `TERM`; the member goes on. It is killed through
+    /// the group, and the stop says `killed`, not `stopped` while it ran.
+    #[test]
+    fn a_group_member_that_ignores_term_is_killed_on_this_computer() {
+        use std::io::Read;
+        let h = Harness::new();
+        let wf = open(&h);
+        let (mut leader, mut member_pipe) = leader_and_a_member_that_ignores_term();
+        let held = record(&wf, "proj", "run-gone", ProcessKind::Preview, leader.id());
+        assert!(held.is_recorded());
+        std::mem::forget(held);
+        let id = last_record_id(&h);
+
+        stop(&wf, "person-request");
+        assert_eq!(h.events_of(STOPPED_EVENT)[0]["outcome"], "killed");
+        assert_eq!(row_end(&h, id).as_deref(), Some("killed"));
+        // The member has ended: its end of the pipe is closed.
+        let mut rest = Vec::new();
+        member_pipe.read_to_end(&mut rest).unwrap();
+        leader.wait().unwrap();
+        assert_eq!(OsProcesses.group_alive(leader.id()), Some(false));
+    }
+
+    /// Without the kill, the group with its member left is still running: its record stays open.
+    #[test]
+    fn a_group_with_a_member_left_is_still_running_on_this_computer() {
+        use std::io::Read;
+        let h = Harness::new();
+        let wf = open(&h);
+        let mut no_kill = sample();
+        no_kill["stages"][1]["params"]["kill_after_grace"] = json!(false);
+        let (mut leader, mut member_pipe) = leader_and_a_member_that_ignores_term();
+        std::mem::forget(record(
+            &wf,
+            "proj",
+            "run-gone",
+            ProcessKind::Preview,
+            leader.id(),
+        ));
+        let id = last_record_id(&h);
+
+        run_with(&wf, &no_kill);
+        assert_eq!(h.events_of(STOPPED_EVENT)[0]["outcome"], "still_running");
+        assert_eq!(row_end(&h, id), None);
+        assert_eq!(OsProcesses.group_alive(leader.id()), Some(true));
+        // The test started the group: it ends it.
+        OsProcesses.signal_group(leader.id(), Signal::Kill).unwrap();
+        let mut rest = Vec::new();
+        member_pipe.read_to_end(&mut rest).unwrap();
+        leader.wait().unwrap();
     }
 
     #[cfg(target_os = "linux")]

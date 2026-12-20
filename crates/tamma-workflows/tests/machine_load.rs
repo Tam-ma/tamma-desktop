@@ -210,6 +210,19 @@ impl ProcessControl for Os {
         };
         Some(boot.into())
     }
+    /// Every scripted process leads a group of its own, with no other member.
+    fn group_alive(&self, group: u32) -> Option<bool> {
+        Some(matches!(self.seen(group), Seen::Alive(_)))
+    }
+    fn signal_group(&self, group: u32, _signal: Signal) -> std::io::Result<()> {
+        match self.alive.lock().unwrap().remove(&group) {
+            Some(_) => Ok(()),
+            None => Err(std::io::ErrorKind::NotFound.into()),
+        }
+    }
+    fn wait_group_gone(&self, group: u32, _within: Duration) -> bool {
+        self.group_alive(group) == Some(false)
+    }
 }
 
 /// Installs `os` as the OS and as how agent registrations read start times.

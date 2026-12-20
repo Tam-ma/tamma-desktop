@@ -125,6 +125,39 @@ pub(super) fn is_zombie(pid: u32) -> Option<bool> {
     parse_proc_stat_zombie(&text)
 }
 
+/// The process group (field 5) of a `/proc/<pid>/stat` line, and whether the process is a
+/// zombie. `None` when the line does not parse.
+pub fn parse_proc_stat_group(text: &str) -> Option<(u32, bool)> {
+    let rparen = text.rfind(')')?;
+    let mut fields = text.get(rparen + 1..)?.split_whitespace();
+    let state = fields.next()?;
+    let group = fields.nth(1)?.parse::<u32>().ok()?;
+    Some((group, state == "Z"))
+}
+
+/// Whether process group `group` has a member that is not a zombie, from every
+/// `/proc/<pid>/stat`. A process that ends while the list is read is not counted. `None` when
+/// `/proc` cannot be listed.
+#[cfg(target_os = "linux")]
+pub(super) fn group_has_live_member(group: u32) -> Option<bool> {
+    for entry in std::fs::read_dir("/proc").ok().flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        if parse_proc_stat_group(&text) == Some((group, false)) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// This boot's id (`/proc/sys/kernel/random/boot_id`); `None` when it cannot be read.
 #[cfg(target_os = "linux")]
 pub(super) fn boot_id() -> Option<String> {

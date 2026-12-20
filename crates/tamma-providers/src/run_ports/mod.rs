@@ -238,6 +238,25 @@ pub fn process_is_zombie(pid: u32) -> Option<bool> {
     }
 }
 
+/// Whether process group `group` still has a process that runs: a member that is not a zombie.
+/// A zombie runs no code, so a group of zombies only waits to be collected. `None` when the OS
+/// cannot say (Windows, or the process list could not be read).
+pub fn process_group_has_live_member(group: u32) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_libproc::group_has_live_member(group)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_procfs::group_has_live_member(group)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = group;
+        None
+    }
+}
+
 /// An id of this boot of the machine: a process id and start time recorded under another boot
 /// never name a process now. Linux: `/proc/sys/kernel/random/boot_id`; macOS: the kernel's
 /// boot time. `None` when it cannot be read (Windows).
@@ -1095,6 +1114,16 @@ mod tests {
         let zombie = "4243 (Z (Z) Z) Z 1010 4243 1010 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 987655";
         assert_eq!(linux_procfs::parse_proc_stat_zombie(zombie), Some(true));
         assert_eq!(linux_procfs::parse_proc_stat_zombie("no paren"), None);
+        // The process group (field 5) and whether the process is a zombie.
+        assert_eq!(
+            linux_procfs::parse_proc_stat_group(stat),
+            Some((4242, false))
+        );
+        assert_eq!(
+            linux_procfs::parse_proc_stat_group(zombie),
+            Some((4243, true))
+        );
+        assert_eq!(linux_procfs::parse_proc_stat_group("no paren"), None);
 
         let status = "Name:\tnode\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n";
         assert_eq!(linux_procfs::parse_proc_status_uid(status), Some(1000));
