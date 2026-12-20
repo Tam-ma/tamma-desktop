@@ -842,15 +842,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         // A program a thread still shows (its preview) is the thread's while the thread goes on.
         wf.set_thread_states(threads.clone());
         // A busy agent process is tied to the project its turn is for.
-        let turns = server_state.turns.clone();
-        wf.set_turn_owners(Arc::new(move |turn| {
-            turns
-                .running_identity(turn)
-                .map(|t| tamma_workflows::machine::TurnOwner {
-                    workflow_id: t.workflow_id,
-                    project_id: t.project_id,
-                })
-        }));
+        wf.set_turn_owners(turn_owners(server_state.turns.clone()));
         // The Orchestrator's gate before heavy steps, with machine.load.check's limits.
         if config.load_gate {
             wf.set_load_gate(tamma_workflows::machine::OsLoad::shared());
@@ -1609,6 +1601,20 @@ async fn open_workflows(
     }
 }
 
+/// A busy agent process is tied to the workflow and project of the running turn it is for.
+fn turn_owners(
+    turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
+) -> tamma_workflows::machine::TurnOwners {
+    Arc::new(move |turn| {
+        turns
+            .running_identity(turn)
+            .map(|t| tamma_workflows::machine::TurnOwner {
+                workflow_id: t.workflow_id,
+                project_id: t.project_id,
+            })
+    })
+}
+
 fn delayed_kicker(wf: &Arc<tamma_workflows::Workflows>) -> tamma_workflows::service::DelayedKicker {
     let delay_handle = tokio::runtime::Handle::current();
     let delay_weak = Arc::downgrade(wf);
@@ -2325,5 +2331,20 @@ mod tests {
                 .map(String::as_str),
             Some("1")
         );
+    }
+
+    #[test]
+    fn a_running_turn_is_owned_by_its_workflow_and_project() {
+        let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(
+            tamma_providers::events::null_sink(),
+        ));
+        let turn = turns
+            .register_running_for_tests("wf-owner", Some("proj-owner"))
+            .unwrap();
+        let owners = turn_owners(turns);
+        let owner = owners(&turn).unwrap();
+        assert_eq!(owner.workflow_id, "wf-owner");
+        assert_eq!(owner.project_id.as_deref(), Some("proj-owner"));
+        assert!(owners("no-such-turn").is_none());
     }
 }

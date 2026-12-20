@@ -3178,6 +3178,31 @@ impl ActiveTurnRegistry {
         result
     }
 
+    /// Registers a running turn of `workflow_id` for `project_id`, as a started turn does, for
+    /// tests of what reads the registry. Test harnesses only.
+    #[cfg(feature = "test-fixtures")]
+    pub fn register_running_for_tests(
+        &self,
+        workflow_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<String, HubError> {
+        let spec: TurnSpec = serde_json::from_value(json!({
+            "workflow_id": workflow_id, "project_id": project_id,
+            "role": "developer", "input": "fixture",
+        }))?;
+        let (turn, _) = self.register_with_ask(
+            Arc::new(tamma_decide::RulesEngine),
+            &spec,
+            None,
+            false,
+            Duration::from_secs(1),
+            None,
+            None,
+            false,
+        )?;
+        Ok(turn.turn_id.clone())
+    }
+
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn register(
