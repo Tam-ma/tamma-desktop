@@ -362,8 +362,9 @@ fn schema_validator() -> &'static jsonschema::Validator {
     })
 }
 
-fn inputs_validator(action: &str) -> Option<&'static jsonschema::Validator> {
-    static V: OnceLock<BTreeMap<&'static str, jsonschema::Validator>> = OnceLock::new();
+/// The inputs schema of the primitive `action`, with its validator.
+fn inputs_validator(action: &str) -> Option<&'static (Value, jsonschema::Validator)> {
+    static V: OnceLock<BTreeMap<&'static str, (Value, jsonschema::Validator)>> = OnceLock::new();
     V.get_or_init(|| {
         PRIMITIVES
             .iter()
@@ -371,7 +372,7 @@ fn inputs_validator(action: &str) -> Option<&'static jsonschema::Validator> {
                 let schema = inputs(p.id)?;
                 let v =
                     jsonschema::validator_for(&schema).expect("a built-in inputs schema is valid");
-                Some((p.id, v))
+                Some((p.id, (schema, v)))
             })
             .collect()
     })
@@ -448,6 +449,15 @@ fn read_capped(path: &Path, cap: usize) -> Result<Option<Vec<u8>>, CheckError> {
 
 /// Checks the definitions in `folders` (merged) against what `against` says was published.
 pub fn check(folders: &[&Path], against: &[Against]) -> Result<Report, CheckError> {
+    check_with_features(folders, against, &features())
+}
+
+/// [`check`] with the engine version that introduced each feature (see [`features`]).
+pub fn check_with_features(
+    folders: &[&Path],
+    against: &[Against],
+    features: &BTreeMap<String, u32>,
+) -> Result<Report, CheckError> {
     let mut report = Report::default();
     let mut files: Vec<File> = Vec::new();
     for (index, dir) in folders.iter().enumerate() {
@@ -478,7 +488,7 @@ pub fn check(folders: &[&Path], against: &[Against]) -> Result<Report, CheckErro
                 sha256: hex_sha256(&bytes),
                 doc: None,
             };
-            let (doc, findings) = check_file(&file, &bytes);
+            let (doc, findings) = check_file(&file, &bytes, features);
             file.doc = doc;
             report.findings.extend(findings);
             files.push(file);
@@ -503,7 +513,11 @@ pub fn check(folders: &[&Path], against: &[Against]) -> Result<Report, CheckErro
 }
 
 /// The checks on one file. Returns the definition when every check ran.
-fn check_file(file: &File, bytes: &[u8]) -> (Option<Value>, Vec<Finding>) {
+fn check_file(
+    file: &File,
+    bytes: &[u8],
+    features: &BTreeMap<String, u32>,
+) -> (Option<Value>, Vec<Finding>) {
     let finding = |code: &'static str, at: Option<String>, needs: Option<String>| Finding {
         code,
         flow: Some(file.id.clone()),
@@ -550,7 +564,7 @@ fn check_file(file: &File, bytes: &[u8]) -> (Option<Value>, Vec<Finding>) {
         if let Some(flow) = params["flow"].as_str() {
             started.push((flow.to_owned(), format!("{base}/flow")));
         }
-        let Some(validator) = inputs_validator(action) else {
+        let Some((schema, validator)) = inputs_validator(action) else {
             out.push(finding("action", Some(format!("/stages/{i}/action")), None));
             continue;
         };
@@ -565,8 +579,8 @@ fn check_file(file: &File, bytes: &[u8]) -> (Option<Value>, Vec<Finding>) {
         let inputs: BTreeSet<String> = validator
             .iter_errors(params)
             .map(|e| {
-                let at = inputs(action).map(|s| declared_pointer(&s, e.instance_path.as_str()));
-                format!("{base}{}", at.unwrap_or_default())
+                let at = declared_pointer(schema, e.instance_path.as_str());
+                format!("{base}{at}")
             })
             .filter(|at| !floored.contains(at))
             .collect();
@@ -576,7 +590,7 @@ fn check_file(file: &File, bytes: &[u8]) -> (Option<Value>, Vec<Finding>) {
                 .map(|at| finding("inputs", Some(at), None)),
         );
     }
-    let need = min_engine_with(&features(), &doc);
+    let need = min_engine_with(features, &doc);
     if declared.is_some_and(|d| d.0 < need) {
         out.push(finding("engine_too_low", None, Some(format!(">={need}"))));
     }
@@ -722,7 +736,9 @@ fn across(files: &[File], published: &BTreeMap<(String, FlowVersion), String>) -
                 });
                 continue;
             }
-            let Some(old) = i.checked_sub(1).map(|p| versions[p]) else {
+            // The same version twice is already a `duplicate`.
+            let old = i.checked_sub(1).map(|p| versions[p]);
+            let Some(old) = old.filter(|o| o.version != new.version) else {
                 continue;
             };
             let parse = |f: &File| {

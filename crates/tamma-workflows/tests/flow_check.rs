@@ -532,6 +532,15 @@ fn an_id_in_two_folders_is_a_finding() {
     );
     let report = run(&[a.path(), b.path()], &[]);
     assert_eq!(codes(&report), ["duplicate"]);
+    // The same version in both is the same single finding.
+    write(
+        b.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    std::fs::remove_file(b.path().join("sample.one/1.1.0.json")).unwrap();
+    assert_eq!(codes(&run(&[a.path(), b.path()], &[])), ["duplicate"]);
 }
 
 fn flow(doc: &Value) -> SharedFlow {
@@ -815,4 +824,119 @@ fn what_only_the_app_loader_refuses_is_a_loader_finding() {
     assert!(f.at.is_none() && f.needs.is_none());
     // It was read and every check ran on it.
     assert_eq!(report.checked.len(), 1);
+}
+
+#[test]
+fn a_feature_newer_than_the_declared_engine_is_a_finding() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    let mut features = flow_tooling::features();
+    features.insert("action:repos.report".to_owned(), 2);
+    let report = flow_tooling::check_with_features(&[dir.path()], &[], &features).unwrap();
+    let f = only(&report);
+    assert_eq!(f.code, "engine_too_low");
+    assert_eq!(f.needs.as_deref(), Some(">=2"));
+}
+
+#[test]
+fn numbers_too_large_to_read_are_findings() {
+    // The schema's patterns allow any number of digits; the app reads 32 bits.
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = sample("sample.one", "1.0.0");
+    engine["requires"]["engine"] = json!(">=99999999999");
+    write(dir.path(), "sample.one", "1.0.0", &engine);
+    assert_eq!(codes(&run(&[dir.path()], &[])), ["loader"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = starter(json!({"sample.one": "^99999999999.0"}));
+    write(dir.path(), "sample.starter", "1.0.0", &d);
+    write(
+        dir.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    assert!(codes(&run(&[dir.path()], &[])).contains(&"flow_range"));
+}
+
+#[test]
+fn hidden_files_and_folders_are_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    std::fs::write(dir.path().join(".gitkeep"), b"").unwrap();
+    std::fs::write(dir.path().join("sample.one/.note"), b"").unwrap();
+    let report = run(&[dir.path()], &[]);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn against_sources_that_disagree_are_an_error() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write(
+        a.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    write(
+        b.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    let both = [
+        Against::Folder(a.path().to_owned()),
+        Against::Folder(b.path().to_owned()),
+    ];
+    assert!(check(&[a.path()], &both).is_ok());
+    let mut other = sample("sample.one", "1.0.0");
+    other["title"] = json!("Another");
+    write(b.path(), "sample.one", "1.0.0", &other);
+    let err = check(&[a.path()], &both).unwrap_err().to_string();
+    assert!(
+        err.contains("sample.one@1.0.0") && !err.contains("Another"),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_index_that_does_not_read_is_an_error_that_quotes_nothing() {
+    use base64::Engine as _;
+    let secret = format!("sk-{}", "Zq9".repeat(12));
+    let dir = tempfile::tempdir().unwrap();
+    let index = dir.path().join("index.json");
+    let empty = tempfile::tempdir().unwrap();
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&secret);
+    let version = |v: &str, body: Value| json!({"flows": {"sample.one": {"versions": {v: body}}}});
+    for (doc, why) in [
+        (json!({ "payload": payload }), "the payload is not JSON"),
+        (json!({ "flows": secret }), "no flows"),
+        (json!({"flows": {"sample.one": secret}}), "no versions"),
+        (
+            version(&secret, json!({"sha256": "0"})),
+            "not major.minor.patch",
+        ),
+        (version("1.0.0", json!({ "sha": secret })), "no sha256"),
+        (
+            json!({ "flows": {}, "pad": "x".repeat(flow_tooling::MAX_INDEX_BYTES) }),
+            "too large",
+        ),
+    ] {
+        std::fs::write(&index, doc.to_string()).unwrap();
+        let err = check(&[empty.path()], &[Against::Index(index.clone())])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(why), "{why}: {err}");
+        assert!(!err.contains("Zq9Zq9"), "{err}");
+    }
 }
