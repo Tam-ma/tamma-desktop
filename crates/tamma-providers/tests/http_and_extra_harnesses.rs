@@ -1847,8 +1847,8 @@ fn http_enforces_no_tools_and_one_turn_and_fails_closed_on_named_tools() {
     let caps = http_driver(HttpApi::Ollama).capabilities(&ctx);
     assert!(caps.enforces_tool_allowlist && caps.tool_allowlist_empty_only);
     assert!(caps.enforces_max_turns);
-    assert!(caps.satisfies(Some(&[]), Some(1)));
-    assert!(!caps.satisfies(Some(&["read".to_owned()]), Some(3)));
+    assert!(caps.satisfies(Some(&[])));
+    assert!(!caps.satisfies(Some(&["read".to_owned()])));
 
     // `Some([])` + `max_turns`: one completion, no tools payload.
     let (_s, exec) = collecting();
@@ -1914,7 +1914,6 @@ fn extra_harnesses_fail_closed_on_restricted_turns_before_connecting() {
         for r in [
             restricted("m", Some(&["read"]), Some(3)),
             restricted("m", Some(&[]), None),
-            restricted("m", None, Some(1)),
         ] {
             let (sink, exec) = collecting();
             let e = d.run_turn_streaming(&ctx, &r, &exec).unwrap_err();
