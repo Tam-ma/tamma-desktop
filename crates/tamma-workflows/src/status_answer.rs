@@ -1998,15 +1998,25 @@ pub fn render_answer(
     if !reconciled.stale_items.is_empty() {
         out.push_str("\n**Stale docs / PR bodies flagged**\n");
         // Every item `status.fix_stale` edits or asks about is named, whatever the limit; the
-        // ones it only flags fill the room left, and the rest are counted.
-        let (edits, flags): (Vec<_>, Vec<_>) = reconciled.stale_items.iter().partition(|s| {
+        // ones it only flags fill the room left, and the rest are counted. Items stay in the
+        // order they were gathered.
+        let edits = |s: &StaleSourceFinding| {
             matches!(
                 crate::status_fix_stale::plan_fix(s),
                 crate::status_fix_stale::StaleFix::Edit { .. }
             )
-        });
-        let room = listed.saturating_sub(edits.len());
-        for s in edits.iter().chain(flags.iter().take(room)) {
+        };
+        let mut room =
+            listed.saturating_sub(reconciled.stale_items.iter().filter(|s| edits(s)).count());
+        let mut unlisted = 0usize;
+        for s in &reconciled.stale_items {
+            if !edits(s) {
+                if room == 0 {
+                    unlisted += 1;
+                    continue;
+                }
+                room -= 1;
+            }
             out.push_str(&format!(
                 "- {} — live source {} shows `{}` (stale: {})\n",
                 link(&s.stale_link),
@@ -2015,11 +2025,8 @@ pub fn render_answer(
                 clean(&s.stale_claim)
             ));
         }
-        if flags.len() > room {
-            out.push_str(&format!(
-                "- …and {} more only flagged\n",
-                flags.len() - room
-            ));
+        if unlisted > 0 {
+            out.push_str(&format!("- …and {unlisted} more only flagged\n"));
         }
     }
     out.push_str(&footer);

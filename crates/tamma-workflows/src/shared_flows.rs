@@ -1116,7 +1116,7 @@ impl Workflows {
                 input.insert(PINNED_VERSION.into(), json!(flow.version.to_string()));
                 input.insert(OWN_RUN.into(), json!(rule.each_start_runs));
                 // Every flow runs only for a project the person has; the registry answers
-                // `None` for one that is unknown or removed.
+                // `None` for one that is unknown, removed or without a folder.
                 let Some(folder) = self.hygiene_folder(project_id)? else {
                     return Ok(json!({
                         "flow_id": flow.id,
