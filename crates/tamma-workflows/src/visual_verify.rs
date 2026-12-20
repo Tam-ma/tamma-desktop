@@ -78,7 +78,8 @@ pub const ACTION_BROWSER_SCREENSHOT: &str = "tool:browser.screenshot";
 pub const EVENT_VISUAL_VERIFY_COMPLETED: &str = "WORKFLOW.VISUAL_VERIFY.COMPLETED";
 
 const MAX_FINDINGS: usize = 40;
-const PREVIEW_START_TIMEOUT: Duration = Duration::from_secs(15);
+/// Default for [`crate::service::Limits::preview_start_timeout`].
+pub(crate) const PREVIEW_START_TIMEOUT: Duration = Duration::from_secs(15);
 /// Hard ceiling on total escaped `preview_command` length accepted for human approval and shown
 /// verbatim in approval prompts. Commands beyond this limit are refused outright in plain words
 /// so no middle or trailing payload can ever be hidden.
@@ -6415,11 +6416,12 @@ impl Workflows {
         )?;
 
         // Start or locate the app under test in `preview_root` (the exact checkout governed above).
-        let (target_url, app_guard) = match resolve_app_under_test(
+        let (target_url, app_guard) = match resolve_app_under_test_with_timeout(
             preview_url,
             preview_commands,
             preview_root,
             static_dir,
+            self.cfg.limits.preview_start_timeout,
             &self.cfg.ports.agent_pids,
         ) {
             Ok(pair) => pair,
@@ -9573,23 +9575,6 @@ enum PreviewCommands {
     Explicit(Vec<String>),
     AutoDetected(Vec<Vec<String>>),
     None,
-}
-
-fn resolve_app_under_test(
-    preview_url: Option<String>,
-    preview_commands: PreviewCommands,
-    inspect_root: Option<&Path>,
-    static_dir: Option<PathBuf>,
-    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
-) -> std::result::Result<(String, AppUnderTest), AppResolveError> {
-    resolve_app_under_test_with_timeout(
-        preview_url,
-        preview_commands,
-        inspect_root,
-        static_dir,
-        PREVIEW_START_TIMEOUT,
-        agent_pids,
-    )
 }
 
 fn resolve_app_under_test_with_timeout(
@@ -19769,6 +19754,21 @@ mod probes_r6 {
         ws: Option<Arc<tamma_git::Workspace>>,
         chat: Option<Arc<dyn crate::ports::ChatModel>>,
     ) -> Workflows {
+        svc_with_preview_budget(tmp, level, ws, chat, PREVIEW_START_TIMEOUT)
+    }
+
+    /// A preview start budget that outlasts any runner: a test whose approved preview command
+    /// must run waits for that command to exit, never for the clock. `npm.cmd run start` on a
+    /// loaded Windows runner has taken more than the default 15 s to reach the script.
+    const PREVIEW_BUDGET_FOR_A_SCRIPT_THAT_MUST_RUN: Duration = Duration::from_secs(120);
+
+    fn svc_with_preview_budget(
+        tmp: &Path,
+        level: u8,
+        ws: Option<Arc<tamma_git::Workspace>>,
+        chat: Option<Arc<dyn crate::ports::ChatModel>>,
+        preview_start_timeout: Duration,
+    ) -> Workflows {
         let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
         fake.set_console(vec![]);
         fake.set_network(vec![]);
@@ -19784,6 +19784,7 @@ mod probes_r6 {
         );
         wf_cfg.ports.native = Some(rt);
         wf_cfg.ports.workspace = ws;
+        wf_cfg.limits.preview_start_timeout = preview_start_timeout;
         if let Some(c) = chat {
             wf_cfg.ports.chat = c;
         }
@@ -20141,6 +20142,66 @@ mod probes_r6 {
         );
     }
 
+    /// Screen checks wait for a preview command as long as `Limits::preview_start_timeout` says,
+    /// not a fixed 15 s. The approved script here writes its marker only after the default budget
+    /// has run out, so it runs to the end only when the configured budget is the one used.
+    #[test]
+    fn a_preview_command_runs_for_the_configured_start_budget_not_the_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let marker = tmp.path().join("slow-script-ran.txt");
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        std::fs::write(
+            repo.join("index.html"),
+            "<html><body><button>Add</button></body></html>",
+        )
+        .unwrap();
+        let after_default_budget_ms = (PREVIEW_START_TIMEOUT + Duration::from_secs(1)).as_millis();
+        std::fs::write(
+            repo.join("slow.js"),
+            format!(
+                "setTimeout(() => {{ require('fs').writeFileSync({:?}, 'ok'); process.exit(1); }}, {after_default_budget_ms});",
+                marker.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"start":"node slow.js"}}"#,
+        )
+        .unwrap();
+        let head = commit_all(&g);
+
+        let ws = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                .unwrap(),
+        );
+        // At dial 100 a clean working copy's auto-detected script runs without asking.
+        let s = svc_with_preview_budget(
+            tmp.path(),
+            100,
+            Some(ws),
+            None,
+            PREVIEW_BUDGET_FOR_A_SCRIPT_THAT_MUST_RUN,
+        );
+        let row = insert(
+            &s,
+            "wf-budget",
+            json!({"brief": "Add a todo", "repo_path": repo}),
+            json!({"implement": {"head": head}}),
+        );
+        let step = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        assert!(matches!(step, crate::engine::Step::Done { .. }));
+        assert!(
+            marker.exists(),
+            "the preview command was stopped at the default start budget, not the configured one"
+        );
+    }
+
     /// Approving the exact `preview_root` task lets the preview command gate pass; changing `head`
     /// to a commit with a different script body/fingerprint forces a fresh approval prompt.
     #[test]
@@ -20196,7 +20257,13 @@ mod probes_r6 {
             tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
                 .unwrap(),
         );
-        let s = svc(tmp.path(), 100, Some(ws), None);
+        let s = svc_with_preview_budget(
+            tmp.path(),
+            100,
+            Some(ws),
+            None,
+            PREVIEW_BUDGET_FOR_A_SCRIPT_THAT_MUST_RUN,
+        );
         let mut row = insert(
             &s,
             "wf-f",
