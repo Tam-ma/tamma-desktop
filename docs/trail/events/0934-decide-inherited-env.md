@@ -148,6 +148,10 @@ Shepherd rulings on the re-review at `e1b77291a`:
   there: Tamma can't place it, so the rule fails closed, stricter than Git for Windows, which
   reads it as `NUL`. A test that means "an empty config" makes an empty file.
 
+- The mutation run at `9061d9d30` (25 mutations, one per rule this PR adds) turned a test red
+  every time, after the rounds that were checked by compiling only: baseline 858/858 in
+  tamma-decide and 30/30 in the providers tests this PR touches.
+
 ## Keep doing
 - Classify with the command map in a rule's test, and check the two sides differ before
   trusting either level.
