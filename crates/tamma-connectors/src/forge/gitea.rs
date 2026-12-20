@@ -45,6 +45,8 @@ fn map_pull(v: &Value) -> PullRequest {
         .to_owned(),
         url: s(v, "html_url"),
         updated_at: s(v, "updated_at"),
+        // Not read: only GitHub pull requests are edited (`forge.pr.edit`).
+        author: None,
     }
 }
 

@@ -15,8 +15,14 @@
 //!    Done / Waiting (and on whom) / What's next with full source links, run the deterministic
 //!    computed claim-source check (NOT model-judged), and loop back to `gather` if any state
 //!    claim lacks a source read in this run.
-//! 5. `fix-stale` (`orchestrator` bookkeeping): flag every stale PR body/doc/label via
-//!    `STATUS.STALE.FLAGGED` and persist structured follow-up items in run outputs.
+//! 5. `fix-stale` (`orchestrator` bookkeeping): update each stale PR description line or PR
+//!    label at its action's own level (`forge.pr.edit`, `forge.pr.label`), through the normal
+//!    action gate: under the dial it runs at once, above it the person is asked in the inbox,
+//!    and a denied or declined edit is flagged instead. A stale doc, or an item with no safe
+//!    edit, is flagged. Each edit records `STATUS.STALE.UPDATED`, each flag
+//!    `STATUS.STALE.FLAGGED` (see [`crate::status_fix_stale`]). Today's `gather` sets no edit
+//!    target (it never reads PR descriptions or labels live), so every stale item is still
+//!    flagged until a live PR reader feeds this path.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -68,10 +74,16 @@ fn desktop_link(workflow_id: Option<&str>, cursor: Option<i64>) -> String {
 pub const DEFINITION_ID: &str = "status-answer";
 pub const DEFINITION_ALIAS: &str = "adl.status-answer";
 pub const STALE_FLAGGED_EVENT: &str = "STATUS.STALE.FLAGGED";
+pub const STALE_UPDATED_EVENT: &str = "STATUS.STALE.UPDATED";
 /// Event types follow `AGGREGATE.ACTION.STATUS`, which the event store enforces.
 pub const ANSWERED_EVENT: &str = "STATUS.ANSWER.COMPLETED";
 /// Maximum gather retries when the deterministic claim-source check finds unsourced claims.
 pub const MAX_GATHER_LOOPS: u32 = 3;
+/// The broad question Tamma Desktop's Overview asks: every part of the answer, no subject.
+pub const OVERVIEW_QUESTION: &str = "What's the status?";
+/// `workflow.status_answer` when its run did not finish: the answer would be empty, not "nothing
+/// recorded", so the caller keeps its last good answer and offers to check again.
+pub const STATUS_INCOMPLETE_CODE: &str = "STATUS_ANSWER.INCOMPLETE";
 
 /// Live source families that `gather` can read in a turn (read-only, level 0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -141,6 +153,34 @@ pub struct GatheredSource {
     pub waiting_on: Option<String>,
     /// Full link or canonical reference (`https://...`, `event:#42`, `run:wf-1`, `task:t-1`).
     pub link: String,
+    /// For a doc, PR description or label: where the stale text is, so `fix-stale` can
+    /// update it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<StaleTarget>,
+}
+
+/// Where a doc, PR description or label read in `gather` lives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StaleTarget {
+    /// One line of a pull request's description.
+    PrBody {
+        repo: String,
+        number: u64,
+        /// The line as read, exactly.
+        line: String,
+    },
+    /// A label on a pull request.
+    PrLabel {
+        repo: String,
+        number: u64,
+        label: String,
+        /// The label the live state calls for, when the project has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live_label: Option<String>,
+    },
+    /// A document in the repository.
+    Doc { path: String },
 }
 
 /// Classification output from step 1 (`classify`).
@@ -194,6 +234,11 @@ pub struct StaleSourceFinding {
     pub live_link: String,
     pub live_state: String,
     pub suggested_action: String,
+    /// What the stale source says (its state, as read).
+    #[serde(default)]
+    pub stale_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<StaleTarget>,
 }
 
 /// Reconciled truth produced by step 3 (`reconcile`).
@@ -1446,6 +1491,8 @@ pub fn reconcile_sources(
                             "Update or flag {} (currently says '{}'; live source {} reports '{}')",
                             candidate.link, candidate.state, winner.link, winner.state
                         ),
+                        stale_state: candidate.state.clone(),
+                        target: candidate.target.clone(),
                     });
                 }
             }
@@ -1821,6 +1868,7 @@ fn gather_tasks(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceR
             // own truth, not a guess.
             waiting_on: (norm_state == "pending").then(|| "You".into()),
             link: desktop_link(Some(&task_wf_id), None),
+            target: None,
         });
     }
     Ok(SourceRead {
@@ -1974,6 +2022,7 @@ fn gather_runs(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRe
             summary,
             waiting_on,
             link: desktop_link(Some(&wf_id), None),
+            target: None,
         });
     }
     Ok(SourceRead {
@@ -2066,6 +2115,7 @@ fn gather_events(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<Source
             title,
             summary,
             link: desktop_link(workflow_id, Some(id)),
+            target: None,
         });
     }
     Ok(SourceRead {
@@ -2137,6 +2187,7 @@ fn gather_thread_notes(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<
             summary: text,
             waiting_on: None,
             link: desktop_link(workflow_id, None),
+            target: None,
         });
     }
     Ok(SourceRead {
@@ -2215,6 +2266,7 @@ fn gather_issue_links(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<S
             // the link's own state names them, so "You" is recorded, not guessed.
             waiting_on: matches!(norm_state, "waiting" | "failed").then(|| "You".into()),
             link,
+            target: None,
         });
     }
     Ok(SourceRead {
@@ -2538,57 +2590,90 @@ impl Workflows {
                 "reply": reply,
                 "claims": reconciled.claims,
                 "stale_items": reconciled.stale_items,
+                "sources_checked": reconciled.sources_checked,
+                "sources_unread": reconciled.sources_unread,
+                "notes": reconciled.notes,
                 "computed_check": final_check,
                 "gather_loops": loop_num,
             })),
         })
     }
 
-    fn status_fix_stale(&self, wf: &WorkflowRow) -> Result<Step> {
-        let stale_items: Vec<StaleSourceFinding> = wf
-            .outputs
-            .get("answer")
-            .and_then(|v| v.get("stale_items"))
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-
-        if !stale_items.is_empty() {
-            self.tx(|tx| {
-                for item in &stale_items {
-                    ev(
-                        STALE_FLAGGED_EVENT,
-                        json!({
-                            "projectId": wf.project_id,
-                            "workflowId": wf.workflow_id,
-                            "entityKey": item.entity_key,
-                            "staleSourceId": item.stale_source_id,
-                            "staleLink": item.stale_link,
-                            "liveSourceId": item.live_source_id,
-                            "liveLink": item.live_link,
-                            "liveState": item.live_state,
-                            "suggestedAction": item.suggested_action,
-                        }),
+    /// `workflow.status_answer {project_id}`: Tamma Desktop's Overview status. Runs the same
+    /// `status-answer` flow a chat status question runs, for a broad question ("what's the
+    /// status?"), and returns its reconciled, sourced claims and stale items. Nothing is posted
+    /// to the chat and no model is asked; every claim names the source read in this run.
+    pub fn workflow_status_answer(&self, raw: Value, principal: &str) -> Result<Value> {
+        let project_id = raw["project_id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+            .ok_or_else(|| crate::error::WorkflowError::invalid("project_id is required"))?
+            .to_owned();
+        // Starting drives the run to its end. Its issue id is ours, so a run that started but
+        // failed on the way is still found and reported as unfinished (with its id).
+        let issue_id = format!("status-overview-{}", uuid::Uuid::now_v7());
+        let started = self.workflow_start(
+            json!({
+                "definition_id": DEFINITION_ID,
+                "project_id": project_id,
+                "issue_id": issue_id,
+                "input": { "question": OVERVIEW_QUESTION },
+            }),
+            principal,
+        );
+        let workflow_id = match started {
+            Ok(started) => started["workflow_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            Err(e) => {
+                let found: Option<String> = self.read(|c| {
+                    Ok(c.query_row(
+                        "SELECT workflow_id FROM workflows WHERE issue_id = ?1 AND definition_id = ?2",
+                        params![issue_id, DEFINITION_ID],
+                        |r| r.get(0),
                     )
-                    .tag("projectId", &wf.project_id)
-                    .tag("workflowId", &wf.workflow_id)
-                    .emit(tx)?;
-                }
-                Ok(())
-            })?;
+                    .ok())
+                })?;
+                let Some(id) = found else { return Err(e) };
+                tracing::warn!(error = %e, workflow_id = id, "overview status-answer run failed");
+                id
+            }
+        };
+        let wf = self.read(|c| crate::engine::load_workflow(c, &workflow_id))?;
+        if wf.status != "completed" {
+            return Err(crate::error::WorkflowError::new(
+                tamma_core::ErrorCode::Internal,
+                format!(
+                    "The status check did not finish (the run is {}).",
+                    wf.status
+                ),
+            )
+            .with_data(json!({
+                "code": STATUS_INCOMPLETE_CODE,
+                "workflow_id": workflow_id,
+                "status": wf.status,
+            })));
         }
-
-        Ok(Step::Done {
-            capture: Some(json!({
-                "owner_role": "orchestrator",
-                "bookkeeping": true,
-                "flagged": stale_items.len(),
-            })),
-            document_id: None,
-            output: Some(json!({
-                "flagged_count": stale_items.len(),
-                "follow_ups": stale_items,
-            })),
-        })
+        let answer = wf.outputs.get("answer").cloned().unwrap_or(Value::Null);
+        let list = |key: &str| match &answer[key] {
+            Value::Array(items) => Value::Array(items.clone()),
+            _ => json!([]),
+        };
+        Ok(json!({
+            "project_id": project_id,
+            "workflow_id": workflow_id,
+            "status": wf.status,
+            "answered_at": self.now(),
+            "question": OVERVIEW_QUESTION,
+            "claims": list("claims"),
+            "stale_items": list("stale_items"),
+            "sources_checked": list("sources_checked"),
+            "sources_unread": list("sources_unread"),
+            "notes": list("notes"),
+            "computed_check_ok": answer["computed_check"]["ok"].as_bool().unwrap_or(false),
+            "link": desktop_link(Some(&workflow_id), None),
+        }))
     }
 
     /// Orchestrator chat entrypoint for status-shaped questions: starts and drives a real
@@ -2763,6 +2848,7 @@ mod tests {
                 summary: "Awaiting owner approval on Lawh".into(),
                 waiting_on: Some("owner".into()),
                 link: "https://github.com/Tam-ma/tamma-desktop/pull/855".into(),
+                target: None,
             },
             GatheredSource {
                 source_id: "lawh:pag_01MA1B76F6VXEEPRXDKGZ3ZY4R".into(),
@@ -2777,6 +2863,7 @@ mod tests {
                 summary: "Owner selected confirm-first & paid-after-subs".into(),
                 waiting_on: None,
                 link: "https://lawh.tamma.dev/tamma/model-routing".into(),
+                target: None,
             },
             GatheredSource {
                 source_id: "event:100".into(),
@@ -2791,6 +2878,7 @@ mod tests {
                 summary: "started".into(),
                 waiting_on: None,
                 link: "event:#100".into(),
+                target: None,
             },
             GatheredSource {
                 source_id: "event:105".into(),
@@ -2805,6 +2893,7 @@ mod tests {
                 summary: "all checks green".into(),
                 waiting_on: None,
                 link: "event:#105".into(),
+                target: None,
             },
         ];
 
@@ -2849,6 +2938,7 @@ mod tests {
                 summary: "ok".into(),
                 waiting_on: None,
                 link: "event:#1".into(),
+                target: None,
             },
             GatheredSource {
                 source_id: "s-old-run".into(),
@@ -2863,6 +2953,7 @@ mod tests {
                 summary: "old".into(),
                 waiting_on: None,
                 link: "event:#0".into(),
+                target: None,
             },
         ];
 
@@ -3041,6 +3132,114 @@ mod tests {
             })
             .unwrap();
         assert_eq!(retried, 1);
+    }
+
+    #[test]
+    fn the_overview_status_check_returns_sourced_claims_without_posting_to_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut cfg = WorkflowsConfig::new(
+            dir.path().to_path_buf(),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        cfg.ports.chat = Arc::new(CountingChat(calls.clone()));
+        let wfs = Workflows::open(cfg, null_sink()).unwrap();
+        wfs.tx(|tx| {
+            ev(
+                "WORKFLOW.STAGE.COMPLETED",
+                json!({"projectId": "proj-1", "workflowId": "wf-real", "state": "completed"}),
+            )
+            .tag("projectId", "proj-1")
+            .tag("workflowId", "wf-real")
+            .emit(tx)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let out = wfs
+            .workflow_status_answer(json!({"project_id": "proj-1"}), "local:desktop")
+            .unwrap();
+
+        assert_eq!(out["status"].as_str(), Some("completed"), "{out}");
+        assert_eq!(out["project_id"].as_str(), Some("proj-1"));
+        assert_eq!(out["computed_check_ok"].as_bool(), Some(true), "{out}");
+        let claims = out["claims"].as_array().expect("claims");
+        let run = claims
+            .iter()
+            .find(|c| c["entity_key"] == "run:wf-real")
+            .unwrap_or_else(|| panic!("run claim missing: {out}"));
+        // Every line carries the source it was read from in this run.
+        assert_eq!(
+            run["source_link"].as_str(),
+            Some("tamma://workflow/wf-real?cursor=1"),
+            "{run}"
+        );
+        assert!(!run["source_id"].as_str().unwrap_or_default().is_empty());
+        assert!(out["sources_checked"]
+            .as_array()
+            .is_some_and(|s| !s.is_empty()));
+        assert!(out["stale_items"].is_array());
+        assert!(out["answered_at"].as_str().is_some());
+
+        // It is a real status-answer run, it never asks the model, and the chat is untouched.
+        let wf_id = out["workflow_id"].as_str().unwrap().to_owned();
+        let row = wfs
+            .read(|c| crate::engine::load_workflow(c, &wf_id))
+            .unwrap();
+        assert_eq!(row.definition_id, DEFINITION_ID);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let chat: i64 = wfs
+            .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM orc_messages", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(chat, 0);
+    }
+
+    #[test]
+    fn an_unfinished_overview_status_check_is_an_error_not_an_empty_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = WorkflowsConfig::new(
+            dir.path().to_path_buf(),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let faults = cfg.faults.clone();
+        let wfs = Workflows::open(cfg, null_sink()).unwrap();
+        faults.arm("workflow.stage.after_commit", 1);
+        let err = wfs
+            .workflow_status_answer(json!({"project_id": "proj-1"}), "local:desktop")
+            .unwrap_err();
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some(STATUS_INCOMPLETE_CODE)
+        );
+        // The run it started is named, so the person can open it.
+        assert!(err
+            .data
+            .as_ref()
+            .and_then(|d| d["workflow_id"].as_str())
+            .is_some_and(|id| !id.is_empty()));
+    }
+
+    #[test]
+    fn the_overview_status_check_needs_a_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let wfs = Workflows::open(
+            WorkflowsConfig::new(
+                dir.path().to_path_buf(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
+            null_sink(),
+        )
+        .unwrap();
+        for raw in [
+            json!({}),
+            json!({"project_id": ""}),
+            json!({"project_id": "a\nb"}),
+        ] {
+            let err = wfs
+                .workflow_status_answer(raw.clone(), "local:desktop")
+                .unwrap_err();
+            assert!(err.message.contains("project_id"), "{raw}: {}", err.message);
+        }
     }
 
     #[test]
@@ -3312,6 +3511,7 @@ mod tests {
             summary: String::new(),
             waiting_on: None,
             link: format!("tamma://workflow/{id}"),
+            target: None,
         };
         let sources = vec![
             src("a", "completed"),
@@ -3419,6 +3619,7 @@ mod tests {
             summary: String::new(),
             waiting_on: None,
             link: format!("tamma://workflow/{id}"),
+            target: None,
         }
     }
 

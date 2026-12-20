@@ -221,6 +221,42 @@ impl FakeProviders {
         self.lock().gh.set_pr_merge_sha(repo, number, sha);
     }
 
+    /// Adds a label to a repository.
+    pub fn gh_add_repo_label(&self, repo: &str, name: &str) {
+        self.lock().gh.add_repo_label(repo, name);
+    }
+
+    /// A repository's labels.
+    pub fn gh_repo_labels(&self, repo: &str) -> Vec<String> {
+        self.lock().gh.repo_labels(repo)
+    }
+
+    /// Sets a pull request's description and labels, as another author would (adds an open
+    /// pull request when there is none).
+    pub fn gh_set_pr_text(&self, repo: &str, number: u64, body: &str, labels: &[&str]) {
+        self.lock().gh.set_pr_text(repo, number, body, labels);
+    }
+
+    /// Someone else edits the pull request's description once `reads` more reads of it have
+    /// been served (the next read after those sees the edit).
+    pub fn gh_edit_pr_after_reads(&self, repo: &str, number: u64, reads: u32) {
+        self.lock().gh.edit_pr_after_reads(repo, number, reads);
+    }
+
+    /// Gives pull request `number` (added when missing, with an empty description) other
+    /// branches and another author: someone's pull request on Tamma's branch, or one with the
+    /// same number in a recreated repository.
+    pub fn gh_replace_pr(&self, repo: &str, number: u64, head: &str, base: &str, author: &str) {
+        self.lock().gh.replace_pr(repo, number, head, base, author);
+    }
+
+    /// The next `times` removals of `label` from pull request `number` are refused (`422`).
+    pub fn gh_refuse_label_removal(&self, repo: &str, number: u64, label: &str, times: u32) {
+        self.lock()
+            .gh
+            .refuse_label_removal(repo, number, label, times);
+    }
+
     /// A snapshot of one pull request.
     pub fn gh_pr(&self, repo: &str, number: u64) -> Option<GhPr> {
         self.lock().gh.pr(repo, number)

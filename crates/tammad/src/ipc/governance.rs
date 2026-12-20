@@ -394,6 +394,9 @@ pub(crate) fn request_only_action(method: &str) -> Option<&'static str> {
         // the person or post into another project's chat.
         "orc.chat" => Some("send chat messages as the person"),
         "workflow.start" => Some("start work directly"),
+        // The Overview's status check starts a (read-only) `status-answer` run: the person's
+        // Desktop asks for it, an agent asks its Orchestrator instead.
+        "workflow.status_answer" => Some("start a status check"),
         "schedule.create" => Some("schedule work"),
         // Clearing what Tamma keeps is the person's choice (Desktop) or the autonomy policy's
         // (`tamma storage clear`), never an agent's.
@@ -1862,8 +1865,14 @@ while True:
         };
         let start = json!({"definition_id": "adl.issue-to-pr", "test_command": ["sh", "-c", "x"]});
         let schedule = json!({"definition_id": "adl.triage", "cron": "0 9 * * *"});
-        // A person's own client (`tamma run`, `tamma schedule`) needs no Desktop session.
-        for (method, raw) in [("workflow.start", &start), ("schedule.create", &schedule)] {
+        let status = json!({"project_id": "p1"});
+        // A person's own client (`tamma run`, `tamma schedule`, Desktop's Overview) needs no
+        // Desktop session.
+        for (method, raw) in [
+            ("workflow.start", &start),
+            ("schedule.create", &schedule),
+            ("workflow.status_answer", &status),
+        ] {
             assert!(enforce_if_required(&state, &peer, method, Some(raw))
                 .await
                 .is_ok());
@@ -1875,7 +1884,11 @@ while True:
                 user_session,
                 ..peer.clone()
             };
-            for (method, raw) in [("workflow.start", &start), ("schedule.create", &schedule)] {
+            for (method, raw) in [
+                ("workflow.start", &start),
+                ("schedule.create", &schedule),
+                ("workflow.status_answer", &status),
+            ] {
                 let err = enforce_if_required(&state, &agent, method, Some(raw))
                     .await
                     .expect_err("an agent must not start or schedule work directly");
