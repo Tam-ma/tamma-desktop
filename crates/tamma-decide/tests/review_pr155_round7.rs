@@ -1,6 +1,9 @@
 //! Round-7 positive simple-subset gate (A'), fail-closed option allowlists (B1–B5),
 //! sed bracket/backup and awk in-place fixes (C1–C3), and over-raise baselines (D).
 #![allow(clippy::disallowed_types)]
+#[path = "support/foreign_env.rs"]
+mod foreign_env;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -684,4 +687,11 @@ fn d_over_raise_fixes_and_benign_baselines() {
             "benign baseline `{cmd}` over-raised to {gid} ({glv})"
         );
     }
+}
+
+/// Every other test here reads the same with every single-letter name set in this process's
+/// environment, as a CI job's `env:` may set `T`.
+#[test]
+fn the_tests_read_the_same_with_short_names_set() {
+    foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");
 }

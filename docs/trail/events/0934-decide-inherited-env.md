@@ -25,6 +25,12 @@ The #932 thread-local is gone.
   `ReadPolicy::shell_env()`): a name in either still counts as inherited, so a script's own
   `T=1` stays fail-closed.
 - The SaaS shell reader gives none; it read none before either, because it runs offline.
+- #932's test guard (`host_disk::hermetic_env`) stays for what still reads the process:
+  `env_floor`, `MatchContext::default`'s home and config folders, and
+  `InheritedEnv::of_this_process`. The classifier's fixtures no longer need it, so their guards
+  are gone, including the 5 targets #932 added (`dial75_corpus`, `issue_591`,
+  `review_pr155_round7`, `roombook_v0151_classify`, `sure_cd`); their reruns with every single
+  letter set still pass. `host_disk::var` had no caller left and is removed.
 - Code that has no turn reads tammad's environment explicitly, as before (TAM-127 lists it).
 - `InheritedEnv`'s `Debug` prints names only: the launch environment holds API keys.
 
@@ -36,6 +42,9 @@ The #932 thread-local is gone.
 - `tabby_reader_inside_project` re-ran itself with each `GIT_…` variable in the real
   environment. With the env an input, it passes each one to the context instead, without a child
   process.
+
+- With `assignment_is_local` reading the process again, 12 of the 15 reruns fail: every target
+  that failed before #932, now held only by the context's environment.
 
 ## Keep doing
 - Mutation-check each new test against the old code: the first version of the map test passed

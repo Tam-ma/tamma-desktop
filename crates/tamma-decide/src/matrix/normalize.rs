@@ -6717,28 +6717,48 @@ mod tests {
     }
 
     /// The suite's own commands read the same with every single-letter name set in this
-    /// process's environment, as a CI job's `env:` set `T`, `t` and `D` (on Windows `T` and `t`
-    /// name one variable): every other test here runs again in a child with them set. The reader
-    /// reads only the environment its caller gives.
+    /// process's environment, as a CI job's `env:` may set `T` (on Windows `T` and `t` name one
+    /// variable): every other test here runs again in a child with them set. The
+    /// reader reads only the environment its caller gives.
     #[test]
     #[allow(clippy::disallowed_types)]
     fn the_tests_read_the_same_with_short_names_set() {
         const NAME: &str = "matrix::normalize::tests::the_tests_read_the_same_with_short_names_set";
+        let names = ('a'..='z')
+            .chain('A'..='Z')
+            .map(|c| (c.to_string(), format!("/tmp/{c}")));
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["matrix::normalize::tests::", "--skip", NAME])
-            .envs(
-                ('a'..='z')
-                    .chain('A'..='Z')
-                    .map(|c| (c.to_string(), format!("/tmp/{c}"))),
-            )
+            .envs(names)
             .output()
             .unwrap();
         assert!(
             out.status.success(),
-            "the tests failed with single-letter names set in the environment:\n{}\n{}",
+            "the tests failed with every single-letter name set in the environment:\n{}\n{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// A function or startup file the shell imports from its environment may change what a
+    /// program name runs. A name that is not UTF-8 cannot be read, so it counts as one.
+    #[test]
+    fn an_inherited_function_startup_file_or_unreadable_name_may_change_programs() {
+        let env = |name: std::ffi::OsString| InheritedEnv::from_vars([(name, "x")]);
+        assert!(!inherited_programs_changed(&InheritedEnv::from_vars([
+            ("FUNCTION_NAME", "x"),
+            ("ENVIRONMENT", "x"),
+        ])));
+        for name in ["BASH_FUNC_ls%%", "BASH_ENV", "ENV"] {
+            assert!(inherited_programs_changed(&env(name.into())), "{name}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            assert!(inherited_programs_changed(&env(
+                std::ffi::OsString::from_vec(vec![b'B', 0xff])
+            )));
+        }
     }
 
     /// A script's own short name is not local when the agent's shell inherits it: a program the

@@ -10,6 +10,9 @@
 //! seq/class table and the same lines through the live approval policy.
 #![allow(clippy::disallowed_types, clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/foreign_env.rs"]
+mod foreign_env;
+
 use std::path::PathBuf;
 
 use tamma_decide::matrix::{
@@ -484,4 +487,11 @@ fn a_seq_that_is_long_redefined_or_split_otherwise_is_not_known() {
 fn ask_11_a_process_list_is_a_read_outside() {
     let l = layout(0);
     assert_eq!(classify(&l, ASK11), ("fs.read.outside".to_owned(), 90));
+}
+
+/// Every other test here reads the same with every single-letter name set in this process's
+/// environment, as a CI job's `env:` may set `T`.
+#[test]
+fn the_tests_read_the_same_with_short_names_set() {
+    foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");
 }

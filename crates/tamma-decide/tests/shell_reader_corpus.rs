@@ -879,8 +879,8 @@ fn a_line_break_in_a_sed_program_is_read_as_a_command_end() {
 }
 
 /// Every other test here reads the same with every single-letter name set in this process's
-/// environment (a CI job's `env:` set `T`, `t` and `D`): the classifier reads only the
-/// environment a test gives it.
+/// environment, as a CI job's `env:` may set `T`: the classifier reads only the environment
+/// a test gives it.
 #[test]
 fn the_tests_read_the_same_with_short_names_set() {
     foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");
