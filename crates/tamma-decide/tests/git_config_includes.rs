@@ -435,6 +435,40 @@ fn an_include_the_agent_may_write_first_fails_closed() {
     }
 }
 
+/// An include named through a link in the run is still a file the agent can change first: the
+/// link itself is in the run, so the command can replace it (`rm shared && mkdir shared && echo
+/// … > shared/x.gitconfig && git fetch`). Where the link points today says nothing.
+#[cfg(unix)]
+#[test]
+fn an_include_through_a_link_in_the_run_fails_closed() {
+    for (tag, folder_link) in [("run-link-dir", true), ("run-link-file", false)] {
+        let f = Fixture::new(tag);
+        std::fs::write(
+            f.outside.join("shared.gitconfig"),
+            "[user]\n\tname = Someone\n",
+        )
+        .unwrap();
+        let include = if folder_link {
+            std::os::unix::fs::symlink(&f.outside, f.repo.join("shared")).unwrap();
+            "../shared/shared.gitconfig"
+        } else {
+            std::os::unix::fs::symlink(
+                f.outside.join("shared.gitconfig"),
+                f.repo.join("shared.gitconfig"),
+            )
+            .unwrap();
+            "../shared.gitconfig"
+        };
+        let cfg = f.repo.join(".git/config");
+        let mut text = std::fs::read_to_string(&cfg).unwrap();
+        text.push_str(&format!("[include]\n\tpath = {include}\n"));
+        std::fs::write(&cfg, text).unwrap();
+        assert_fails_closed(&f, tag);
+        let (id, lv) = level(&f.ctx(), "git checkout -b feature");
+        assert!(lv >= 85, "{tag}: a possible hook, got {id} ({lv})");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn include_if_gitdir_matches_through_links_as_git_does() {

@@ -41,6 +41,9 @@ still fails closed, and the hook check then keeps its old text test.
   change (`git checkout -b x && …` before an `onbranch:` include). Following a config is only
   as safe as the files it names are fixed for that command. An include inside the run or
   project now fails closed, and `onbranch:` applies whatever the branch.
+- Where a path resolves is not where it can be changed from. A path through a link in the run
+  resolves outside, yet the link is in the run and the command can replace it. The writable
+  check judges the path as written too, not only `infer_path_scope`'s resolved answer.
 - `canonicalize` is not git's realpath. On a case-insensitive disk it also takes each name's
   case from the disk, which made a case-sensitive `gitdir:` pattern match the wrong case.
   Resolving links only, keeping names as written, matches git.

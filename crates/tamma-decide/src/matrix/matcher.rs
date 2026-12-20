@@ -17708,10 +17708,29 @@ impl<'a> GitConfigIncludes<'a> {
 /// such a file and then run git (`echo … > x.inc && git fetch`), so what it holds now says
 /// nothing; the config fails closed. Files elsewhere (home, system) are writes that ask on
 /// their own.
+///
+/// A target is judged twice: by where its path lies as written, and by where it resolves. As
+/// written matters because a link inside the run that points outside is itself in the run, so
+/// the command can replace it; `infer_path_scope` alone would call such a path outside.
 fn git_config_includes_writable(includes: &GitConfigIncludes<'_>, ctx: &MatchContext) -> bool {
+    let roots: Vec<PathBuf> = [
+        ctx.run_root.as_deref(),
+        ctx.raw_run_root.as_deref(),
+        ctx.project_root.as_deref(),
+        ctx.scratch_root.as_deref(),
+        ctx.raw_scratch_root.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(normalize_path)
+    .collect();
     includes.targets.iter().any(|t| {
+        let path = normalize_path(t);
+        if roots.iter().any(|root| path.starts_with(root)) {
+            return true;
+        }
         let resolved = ResolvedPath {
-            path: normalize_path(t),
+            path,
             raw_joined: t.clone(),
             unplaceable: false,
             expanded_raw: t.to_string_lossy().into_owned(),
