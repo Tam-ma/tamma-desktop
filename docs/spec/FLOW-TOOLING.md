@@ -42,8 +42,19 @@ callable, because catalogs from before it listed steps only. Naming any other ac
 | `matrix_action` | Steps only: the matrix action whose level the step runs at. That action has no entry of its own. Two steps can share one. |
 | `inputs`, `outcomes`, `floors`, `roles` | Steps only. Each property of `inputs` has a `description`. |
 
-`levels` explains, as `{level, title, description}`, the levels that mean something to a person:
-0, the one Tamma suggests (75), 100, and 101, which always asks.
+Tamma does it on its own if your automation level is at least the action's level; otherwise it
+asks you first.
+
+`levels` says that in words, as `{level, title, description}`, sorted from 0 to 101. Each entry
+covers a range: every level from just after the previous entry's up to its own. To explain an
+action, take the first entry whose `level` is at or above the action's.
+
+| Entry | Covers | Title |
+|---|---|---|
+| 0 | 0 | Never asks |
+| 75, the level Tamma suggests | 1 to 75 | Runs on its own at the suggested level |
+| 100 | 76 to 100 | Asks first, unless you raise the level |
+| 101 | 101 | Always asks |
 
 ## `tamma flow check`
 

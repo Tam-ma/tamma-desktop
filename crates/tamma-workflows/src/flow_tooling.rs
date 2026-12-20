@@ -176,27 +176,28 @@ pub fn min_engine_with(features: &BTreeMap<String, u32>, doc: &Value) -> u32 {
         .fold(1, u32::max)
 }
 
-/// The levels that mean something to a person, in the words Settings uses.
+/// What an action's level means to a person, by range: each entry covers the levels from just
+/// after the one before it up to its own. Sorted, from the lowest level to the highest.
 const LEVELS: &[(u8, &str, &str)] = &[
     (
         DIAL_MIN,
-        "Runs on its own",
+        "Never asks",
         "Runs on its own at every automation level.",
     ),
     (
         DIAL_DEFAULT,
-        "The level Tamma suggests",
-        "Actions up to your level run on their own. Until you finish the automation tutorial, only level 0 does.",
+        "Runs on its own at the suggested level",
+        "Tamma asks first only if your automation level is lower than the action's, or until you finish the automation tutorial.",
     ),
     (
         DIAL_MAX,
-        "Runs on its own only at the highest setting",
-        "Tamma asks you first unless your level is 100.",
+        "Asks first, unless you raise the level",
+        "Above the level Tamma suggests. Runs on its own only if you raise your automation level to at least the action's.",
     ),
     (
         ALWAYS_HUMAN,
-        "Always asks you",
-        "Above every automation level, so Tamma always asks you, unless Settings allows lowering it.",
+        "Always asks",
+        "Above every automation level, unless Settings allows lowering it.",
     ),
 ];
 

@@ -1537,7 +1537,7 @@ fn the_catalog_lists_every_matrix_action_once() {
 }
 
 #[test]
-fn the_catalog_explains_the_levels_a_person_meets() {
+fn every_action_has_one_explanation_of_its_level() {
     let catalog = flow_tooling::catalog();
     let levels = catalog["levels"].as_array().unwrap();
     let numbers: Vec<_> = levels
@@ -1546,6 +1546,18 @@ fn the_catalog_explains_the_levels_a_person_meets() {
         .collect();
     let suggested = u64::from(tamma_workflows::governance::DIAL_DEFAULT);
     assert_eq!(numbers, [0, suggested, 100, 101]);
+    assert!(numbers.is_sorted_by(|a, b| a < b));
+    // An entry covers the levels after the one before it, up to its own.
+    let covers = |i: usize, level: u64| {
+        level <= numbers[i]
+            && i.checked_sub(1)
+                .is_none_or(|before| level > numbers[before])
+    };
+    for a in catalog["actions"].as_array().unwrap() {
+        let level = a["level"].as_u64().unwrap();
+        let ranges = (0..numbers.len()).filter(|i| covers(*i, level)).count();
+        assert_eq!(ranges, 1, "{} at {level}", a["id"]);
+    }
     for l in levels {
         for text in [&l["title"], &l["description"]] {
             assert!(text.as_str().is_some_and(|t| !t.is_empty()), "{l}");

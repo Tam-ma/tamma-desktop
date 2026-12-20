@@ -12,7 +12,7 @@ agent: claude-code
 `flow-catalog.v1.json` listed only the actions a flow step can call. It now also lists every other
 action of the action matrix, with `callable: false`, so the flow editor can show what Tamma can do
 and what no step does yet. Each action has a description and a group, a step names the matrix
-action its level comes from (`matrix_action`), and `levels` explains 0, 75, 100 and 101. Titles and
+action its level comes from (`matrix_action`), and `levels` explains every level in four ranges. Titles and
 levels come from the labels and the matrix that Settings uses. 19 matrix descriptions were rewritten in
 plain words (matrix version 4); no level changed.
 
