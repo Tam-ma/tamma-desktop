@@ -93,6 +93,18 @@ with in its input; its row keeps only the major, which is the contract. A versio
 load turns the flow off rather than falling back to another version. Several versions loaded side
 by side, the CI bump check, range resolution and the older-app guard are #962.
 
+The store folds every `PROJECT.*` event into that project's read model, keyed by `project_id`
+(snake case), and every `WORKFLOW.*` event into its run's, keyed by `workflow_id`. An event
+without that key is refused and the daemon's sink drops it with a warning, so the discovery
+events were never stored; the unit tests' in-memory sink never noticed. Only the event-contract
+tests append to a real store: an event family that is new must be produced there. An event
+about a definition (no run, no project) belongs in a family the store keeps no read model of
+(`SHARED_FLOW.DEFINITION.DISABLED`).
+
+A test that pins a list (the level-0 actions, the plain labels) fails only once the earlier
+failures in the same job are fixed: run the whole crate's tests before calling a job's
+failures known.
+
 ## Open
 - The SaaS port of shared local flows and of `project_repos` (Tam-ma/tamma).
 - Chat: the model cannot yet start the flow or list repos (`chat-request` is declared, not wired).
