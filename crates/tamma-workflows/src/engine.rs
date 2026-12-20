@@ -7580,6 +7580,26 @@ pub struct HeldToolCall<'a> {
     pub out_of_time: Option<&'static str>,
 }
 
+/// A step's tool call Tamma refused before any decision, as
+/// [`Workflows::record_tool_call_refusal`] records it.
+#[derive(Debug, Clone, Copy)]
+pub struct ToolCallRefusal<'a> {
+    /// Step name / stage id.
+    pub step: &'a str,
+    /// Canonical tool call name (never raw untrusted arguments).
+    pub tool_call: &'a str,
+    /// What the rules say the call is.
+    pub action_key: &'a str,
+    /// Its classified level, when narrower than the catalog default.
+    pub level: Option<u8>,
+    /// Why it was refused: the text the harness is answered with.
+    pub reason: &'a str,
+    /// When the harness asked, so `decisionMs` is end to end.
+    pub started_at: Option<std::time::Instant>,
+    /// The check that ran out of time, if that is why (#1008): recorded as `outOfTime`.
+    pub out_of_time: Option<&'static str>,
+}
+
 /// How a held tool call was denied without a decision of the rules or the person, for its
 /// terminal row ([`Workflows::record_held_denial`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7699,6 +7719,35 @@ impl Workflows {
         cancelled: impl Fn() -> bool,
     ) -> Result<HeldToolDecision> {
         self.authorize_held_tool_call_with_commit(workflow, call, cancelled, || true)
+    }
+
+    /// Records a step's tool call refused before any decision (a terminal `refuse` row, written
+    /// before it is answered) and returns the reason to answer with. A refusal never claims a
+    /// commit: the claim is an allow's. A refusal whose row could not be written is refused
+    /// all the same, with its own reason.
+    pub fn record_tool_call_refusal(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        refusal: &ToolCallRefusal<'_>,
+    ) -> String {
+        let call = HeldToolCall {
+            step: refusal.step,
+            tool_call: refusal.tool_call,
+            action_key: refusal.action_key,
+            level: refusal.level,
+            hard_refusal: Some(refusal.reason),
+            role_denied: None,
+            title: "",
+            card: None,
+            started_at: refusal.started_at,
+            deadline: None,
+            decision_key: None,
+            out_of_time: refusal.out_of_time,
+        };
+        match self.authorize_held_tool_call_with_commit(workflow, &call, || false, || false) {
+            Ok(HeldToolDecision::Deny { reason, .. }) => reason,
+            _ => refusal.reason.to_owned(),
+        }
     }
 
     /// Same as [`Self::authorize_held_tool_call`], with an atomic `try_claim_commit` callback:

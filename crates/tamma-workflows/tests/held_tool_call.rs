@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Instant;
 use tamma_workflows::decision::DECISION_MADE_EVENT;
-use tamma_workflows::engine::{HeldToolCall, HeldToolDecision, WorkflowRow};
+use tamma_workflows::engine::{HeldToolCall, HeldToolDecision, ToolCallRefusal, WorkflowRow};
 
 fn start_running_workflow(h: &Harness, wf: &tamma_workflows::service::Workflows) -> WorkflowRow {
     let started = wf
@@ -171,6 +171,49 @@ fn held_tool_call_denies_hard_refusal_and_disabled_policy_immediately() {
         assert_eq!(a["choice"], "deny");
         assert!(a["decisionMs"].as_u64().is_some());
     }
+}
+
+/// #1008: a refusal is recorded as one (`refuse`, naming the check that ran out of time) before
+/// it is answered, and never claims a commit, even for a call the dial would allow.
+#[test]
+fn a_recorded_tool_call_refusal_is_written_as_refused_and_never_claims() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    let row = start_running_workflow(&h, &wf);
+    let commits_before = wf.durable_commits_for_tests();
+
+    let reason = wf.record_tool_call_refusal(
+        Some(&row),
+        &ToolCallRefusal {
+            step: "implement",
+            tool_call: "Bash",
+            action_key: "shell.run.local",
+            level: Some(10),
+            reason: "Refused: Tamma could not check this call in time.",
+            started_at: Some(Instant::now()),
+            out_of_time: Some("git index check"),
+        },
+    );
+
+    assert_eq!(reason, "Refused: Tamma could not check this call in time.");
+    assert_eq!(
+        wf.durable_commits_for_tests() - commits_before,
+        1,
+        "the refusal is committed once, before it is answered"
+    );
+    wf.flush();
+    let audits: Vec<_> = h
+        .events_of(DECISION_MADE_EVENT)
+        .into_iter()
+        .filter(|e| e["step"] == "implement")
+        .collect();
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    assert_eq!(audits[0]["outcome"], "refuse");
+    assert_eq!(audits[0]["toolCall"], "Bash");
+    assert_eq!(audits[0]["outOfTime"], "git index check");
+    assert!(audits[0]["decisionMs"].is_u64());
 }
 
 #[test]

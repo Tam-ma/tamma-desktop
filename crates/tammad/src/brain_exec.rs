@@ -3041,7 +3041,7 @@ fn decide_tool_call_with_preclassified(
         if classified.out_of_time.is_some() {
             if let Some(w) = workflows.upgrade() {
                 return record_out_of_time_refusal(
-                    &w, workflow, step, policy, request, classified, &reason, started, cancel,
+                    &w, workflow, step, policy, request, classified, &reason, started,
                 );
             }
         }
@@ -3876,7 +3876,7 @@ fn with_full_walk_budget(
 }
 
 /// Refuses a step's call whose check ran out of time, recording the refusal (`DECISION.MADE`,
-/// outcome refuse, `reason` naming the check) before it is answered, as a held call's is.
+/// outcome refuse, naming the check) before it is answered.
 #[allow(clippy::too_many_arguments)]
 fn record_out_of_time_refusal(
     w: &Workflows,
@@ -3887,42 +3887,28 @@ fn record_out_of_time_refusal(
     classified: &tamma_providers::approvals::Classified,
     reason: &str,
     started: std::time::Instant,
-    cancel: &tokio_util::sync::CancellationToken,
 ) -> ApprovalDecision {
     let winning = tamma_decide::decision::DecisionModule::with_rules(policy.dial)
         .preview(&classified.request);
     let tool = tamma_providers::tool_actions::canonical(request)
         .tool_name
         .clone();
-    let held = tamma_workflows::engine::HeldToolCall {
-        step,
-        tool_call: &tool,
-        action_key: &winning.action_id,
-        level: Some(winning.level),
-        hard_refusal: Some(reason),
-        role_denied: None,
-        title: "Allow this step's tool call?",
-        card: None,
-        started_at: Some(started),
-        deadline: None,
-        decision_key: None,
-        out_of_time: classified
-            .out_of_time
-            .map(tamma_decide::matrix::OutOfTime::name),
-    };
-    // A refusal is never claimed as a commit: the claim is the allow's. A refusal whose row
-    // could not be written is refused all the same.
-    match w.authorize_held_tool_call_with_commit(
-        workflow,
-        &held,
-        || cancel.is_cancelled(),
-        || false,
-    ) {
-        Ok(tamma_workflows::engine::HeldToolDecision::Deny {
-            reason: written, ..
-        }) => ApprovalDecision::deny(written),
-        _ => ApprovalDecision::deny(reason),
-    }
+    ApprovalDecision::deny(
+        w.record_tool_call_refusal(
+            workflow,
+            &tamma_workflows::engine::ToolCallRefusal {
+                step,
+                tool_call: &tool,
+                action_key: &winning.action_id,
+                level: Some(winning.level),
+                reason,
+                started_at: Some(started),
+                out_of_time: classified
+                    .out_of_time
+                    .map(tamma_decide::matrix::OutOfTime::name),
+            },
+        ),
+    )
 }
 
 /// Whether `request` is a harness's shell tool whose command Tamma cannot read: the harness
