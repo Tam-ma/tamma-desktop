@@ -3152,6 +3152,12 @@ pub trait ChatModel: Send + Sync + Debug {
         req.model.clone()
     }
 
+    /// Whether an account can answer `req` now: what a chat queue that paused for an outage of
+    /// the accounts waits for.
+    fn can_answer(&self, _req: &ChatRequest) -> bool {
+        true
+    }
+
     /// Runs a reply turn that can also be aborted early via a per-call cancel flag (used by
     /// bounded-timeout callers so a cancel before registration only affects that one call).
     fn reply_cancellable(

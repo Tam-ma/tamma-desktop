@@ -12,6 +12,16 @@ it("keeps one id for the same content until it is acknowledged, per slot", () =>
   expect(ids.idFor("shop", "hello!")).not.toBe(second);
 });
 
+it("keeps an unacknowledged id across an app restart, and never the words", () => {
+  localStorage.clear();
+  const id = new SendIds(localStorage).idFor("shop", "deploy to production");
+  expect(JSON.stringify({ ...localStorage })).not.toContain("deploy");
+  const restarted = new SendIds(localStorage);
+  expect(restarted.idFor("shop", "deploy to production")).toBe(id);
+  restarted.acknowledged("shop");
+  expect(new SendIds(localStorage).idFor("shop", "deploy to production")).not.toBe(id);
+});
+
 it.each([
   ["nothing added", "Ship it", "Ship it", ""],
   ["typed on", "Ship it", "Ship it\nand tell the team", "and tell the team"],

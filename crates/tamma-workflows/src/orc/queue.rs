@@ -135,6 +135,8 @@ struct ItemParams {
     queue_id: String,
     #[serde(default)]
     text: Option<String>,
+    #[serde(default, rename = "seen")]
+    _seen: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -544,6 +546,15 @@ impl Workflows {
                 .collect::<Vec<_>>();
             Ok(json!({"project_id": p.project_id, "items": items}))
         })
+    }
+
+    /// `orc.queue.resume {project_id}`.
+    pub fn orc_queue_resume(&self, _raw: Value, _person_verified: bool) -> Result<Value> {
+        Err(WorkflowError::internal("not built yet"))
+    }
+
+    pub fn chat_queue_tick(&self) -> Result<usize> {
+        Ok(0)
     }
 
     /// Reads `project`'s queue until it is empty, one message and one turn at a time. A second

@@ -741,6 +741,10 @@ async fn only_the_person_changes_the_persons_waiting_messages() {
             "{method}: {e:?}"
         );
     }
+    let resume = json!({"project_id": "proj"});
+    let e = call_err(&mut other, "orc.queue.resume", resume.clone()).await;
+    assert_eq!(stable(&e), Some("CHAT.QUEUE.PERSON_ONLY"), "{e:?}");
+    call(&mut desktop, "orc.queue.resume", resume).await;
     // A message of its own is its own to take back.
     let own = enqueue(&mut other, "from a script").await;
     call(&mut other, "orc.queue.remove", id(&own)).await;

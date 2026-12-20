@@ -8,7 +8,7 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread::JoinHandle;
@@ -446,12 +446,12 @@ fn a_restart_mid_reply_never_runs_the_turn_again_and_shows_it_for_the_person() {
     let listed = items(&wf);
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert_eq!(listed[0]["state"], "interrupted");
-    assert!(listed[0]["reason"]
-        .as_str()
-        .unwrap()
-        .contains("Send it again"));
 
-    // Sending it again is the person's choice: a new turn of its own.
+    // Sending it again is the person's choice: a new turn of its own, which may start the work
+    // again once the first run is over.
+    db(&h)
+        .execute("UPDATE workflows SET status = 'completed'", [])
+        .unwrap();
     wf.orc_queue_send_again(
         json!({"project_id": "proj", "queue_id": listed[0]["queue_id"]}),
         true,
@@ -577,7 +577,7 @@ fn a_message_tamma_could_not_read_shows_why_and_can_be_sent_again() {
     wf.orc_queue_drain("proj").unwrap();
     let listed = items(&wf);
     assert_eq!(listed[0]["state"], "failed", "{listed:?}");
-    assert!(listed[0]["reason"].as_str().unwrap().contains("attachment"));
+    assert_eq!(listed[0]["failure"], "other", "{listed:?}");
     assert_eq!(listed[0]["attachments"], json!(["pasted-1.txt"]));
     assert!(chat.texts().is_empty());
 
@@ -659,11 +659,17 @@ struct Scripted {
     replies: Mutex<Vec<Turn>>,
     read: Mutex<Vec<(String, Option<String>)>>,
     prompts: Mutex<Vec<String>>,
+    /// No account can answer ([`ChatModel::can_answer`]).
+    out: AtomicBool,
+    /// What the host says when asked whether it is stopping.
+    stopping: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
 enum Turn {
     Fails(PortError),
+    /// The daemon begins to stop while the turn is live, which ends it.
+    CutOff(PortError),
     Panics,
 }
 
@@ -674,6 +680,8 @@ impl Scripted {
             replies: Mutex::new(replies),
             read: Mutex::default(),
             prompts: Mutex::default(),
+            out: AtomicBool::default(),
+            stopping: Arc::default(),
         })
     }
 
@@ -684,6 +692,10 @@ impl Scripted {
 }
 
 impl ChatModel for Scripted {
+    fn can_answer(&self, _req: &ChatRequest) -> bool {
+        !self.out.load(Ordering::SeqCst)
+    }
+
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         let model = req.model.as_ref().map(|m| m.model.clone());
         self.read.lock().unwrap().push((req.text.clone(), model));
@@ -691,6 +703,10 @@ impl ChatModel for Scripted {
         let next = self.replies.lock().unwrap().pop();
         match next {
             Some(Turn::Fails(e)) => return Err(e),
+            Some(Turn::CutOff(e)) => {
+                self.stopping.store(true, Ordering::SeqCst);
+                return Err(e);
+            }
             Some(Turn::Panics) => panic!("the reply broke"),
             None => {}
         }
@@ -710,6 +726,23 @@ fn stopping() -> Turn {
     let mut e = PortError::retryable("Tamma is stopping.");
     e.reason = Some(tamma_providers::turns::DAEMON_STOPPING.to_owned());
     Turn::Fails(e)
+}
+
+/// A turn that fails with `code`.
+fn fails(code: &str) -> Turn {
+    let mut e = PortError::retryable("The daemon's own words.");
+    e.reason = Some(code.to_owned());
+    Turn::Fails(e)
+}
+
+fn id_of(queued: &Value) -> Value {
+    json!({"project_id": "proj", "queue_id": queued["queue_id"]})
+}
+
+/// Why the queue is paused, and whether it goes on by itself.
+fn paused(wf: &Workflows) -> (Value, Value) {
+    let list = wf.orc_queue_list(json!({"project_id": "proj"})).unwrap();
+    (list["paused"].clone(), list["resumes_itself"].clone())
 }
 
 fn pair(text: &str, state: &str) -> (String, String) {
@@ -743,15 +776,7 @@ fn a_graceful_stop_keeps_every_waiting_message_and_shows_the_cut_off_one() {
     let wf = open_with(&h, chat.clone());
     wf.recover().unwrap();
     assert_eq!(chat.texts(), ["Waits first", "Waits second"]);
-    let left = items(&wf);
     assert_eq!(states(&wf), [pair("Being read", "interrupted")]);
-    assert!(
-        left[0]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("Send it again"),
-        "{left:?}"
-    );
 }
 
 #[test]
@@ -779,8 +804,7 @@ fn a_message_whose_reply_failed_keeps_its_text_and_files_and_says_why() {
     let left = items(&wf);
     assert_eq!(states(&wf), [pair("See the log", "failed")]);
     assert_eq!(left[0]["attachments"], json!(["pasted-1.txt"]));
-    let reason = left[0]["reason"].as_str().unwrap();
-    assert!(reason.contains("did not answer"), "{reason}");
+    assert_eq!(left[0]["failure"], "unavailable", "{left:?}");
 
     wf.orc_queue_send_again(
         json!({"project_id": "proj", "queue_id": failed["queue_id"]}),
@@ -1026,4 +1050,301 @@ fn a_request_tamma_could_not_carry_out_keeps_its_text() {
     );
     assert!(chat.texts().is_empty(), "{chat:?}");
     runner.release();
+}
+
+/// #980 second review: an outage of the accounts belongs to no message. The one being read says
+/// so; the rest keep waiting, across a restart too, and are read once an account is back.
+#[test]
+fn an_account_outage_fails_one_message_and_the_rest_wait_for_an_account() {
+    use tamma_workflows::ports::{
+        NO_ACCOUNT, PROVIDERS_UNAVAILABLE, QUOTA_EXHAUSTED, WAITING_FOR_LIMITS,
+    };
+    for code in [
+        QUOTA_EXHAUSTED,
+        PROVIDERS_UNAVAILABLE,
+        NO_ACCOUNT,
+        WAITING_FOR_LIMITS,
+    ] {
+        let h = Harness::new();
+        let chat = Scripted::new(vec![fails(code), fails(code), fails(code)]);
+        chat.out.store(true, Ordering::SeqCst);
+        let wf = open_with(&h, chat.clone());
+        let runner = Runner::default();
+        runner.install(&wf, false);
+        for text in ["one", "two", "three"] {
+            enqueue(&wf, text);
+        }
+        wf.orc_queue_drain("proj").unwrap();
+        let one_failed = [
+            pair("one", "failed"),
+            pair("two", "waiting"),
+            pair("three", "waiting"),
+        ];
+        assert_eq!(states(&wf), one_failed, "{code}");
+        assert_eq!(items(&wf)[0]["failure"], code);
+        assert_eq!(paused(&wf), (json!(code), json!(true)));
+        // Nothing that asks for the queue to be read spends another message meanwhile.
+        wf.orc_queue_drain("proj").unwrap();
+        wf.chat_queue_tick().unwrap();
+        wf.orc_queue_drain("proj").unwrap();
+        assert_eq!(states(&wf), one_failed, "{code}");
+        runner.release();
+        drop(wf);
+
+        let wf = open_with(&h, chat.clone());
+        wf.recover().unwrap();
+        assert_eq!(states(&wf), one_failed, "{code}: after a restart");
+        // An account is back: the tick reads on by itself.
+        chat.replies.lock().unwrap().clear();
+        chat.out.store(false, Ordering::SeqCst);
+        wf.chat_queue_tick().unwrap();
+        assert_eq!(chat.texts(), ["one", "two", "three"], "{code}");
+        assert_eq!(states(&wf), [pair("one", "failed")], "{code}");
+        assert_eq!(paused(&wf).0, Value::Null);
+    }
+}
+
+/// When Tamma cannot tell that the cause is over (a full disk, or an account that looks ready
+/// and is not), it does not spend one message a minute finding out: the person says when.
+#[test]
+fn a_queue_paused_with_no_sign_of_recovery_waits_for_the_person() {
+    use tamma_workflows::ports::QUOTA_EXHAUSTED;
+    for code in ["disk_full", QUOTA_EXHAUSTED] {
+        let h = Harness::new();
+        let chat = Scripted::new(vec![fails(code)]);
+        let wf = open_with(&h, chat.clone());
+        let runner = Runner::default();
+        runner.install(&wf, false);
+        let first = enqueue(&wf, "one");
+        enqueue(&wf, "two");
+        wf.orc_queue_drain("proj").unwrap();
+        runner.install(&wf, true);
+        enqueue(&wf, "three");
+        wf.chat_queue_tick().unwrap();
+        runner.join();
+        assert_eq!(chat.texts(), ["one"], "{code}");
+        assert_eq!(paused(&wf), (json!(code), json!(false)));
+        // Only the person goes on, as for their other queued words.
+        let e = wf
+            .orc_queue_resume(json!({"project_id": "proj"}), false)
+            .unwrap_err();
+        assert_eq!(e.stable_code(), Some("CHAT.QUEUE.PERSON_ONLY"), "{e}");
+        wf.orc_queue_resume(json!({"project_id": "proj"}), true)
+            .unwrap();
+        runner.join();
+        assert_eq!(chat.texts(), ["one", "two", "three"], "{code}");
+        assert_eq!(paused(&wf).0, Value::Null);
+        wf.orc_queue_send_again(id_of(&first), true).unwrap();
+        runner.join();
+        assert!(items(&wf).is_empty(), "{:?}", items(&wf));
+        runner.release();
+    }
+}
+
+/// Send again on the failed message is a way to go on too, and keeps the order.
+#[test]
+fn sending_the_failed_message_again_resumes_a_paused_queue_in_order() {
+    let h = Harness::new();
+    let chat = Scripted::new(vec![fails(tamma_workflows::ports::QUOTA_EXHAUSTED)]);
+    chat.out.store(true, Ordering::SeqCst);
+    let wf = open_with(&h, chat.clone());
+    let runner = Runner::default();
+    runner.install(&wf, false);
+    let first = enqueue(&wf, "one");
+    enqueue(&wf, "two");
+    wf.orc_queue_drain("proj").unwrap();
+    wf.orc_queue_send_again(id_of(&first), true).unwrap();
+    wf.orc_queue_drain("proj").unwrap();
+    assert_eq!(chat.texts(), ["one", "one", "two"]);
+    assert!(items(&wf).is_empty(), "{:?}", items(&wf));
+    runner.release();
+}
+
+/// #980 second review: the acknowledgement was lost, the person took the stored copy back and
+/// presses Send on the draft. Answering "already stored" would drop their words.
+#[test]
+fn a_send_after_its_stored_copy_was_removed_is_never_called_sent() {
+    let h = Harness::new();
+    let chat = Scripted::new(vec![]);
+    let wf = open_with(&h, chat.clone());
+    let runner = Runner::default();
+    runner.install(&wf, false);
+    let send = |id: &str| {
+        wf.orc_queue_enqueue(
+            json!({"project_id": "proj", "text": "Rename the button", "command_id": id}),
+            "local:test",
+            None,
+            true,
+        )
+    };
+    let stored = send("cmd-1").unwrap();
+    wf.orc_queue_remove(id_of(&stored), true).unwrap();
+    let e = send("cmd-1").unwrap_err();
+    assert_eq!(e.stable_code(), Some("CHAT.QUEUE.REMOVED"), "{e}");
+    // The message box sends it under a new id.
+    assert_eq!(send("cmd-2").unwrap()["replayed"], false);
+    wf.orc_queue_drain("proj").unwrap();
+    assert_eq!(chat.texts(), ["Rename the button"]);
+    runner.release();
+}
+
+/// A command id stands for the whole message: the same words to another model are another one.
+#[test]
+fn one_command_id_never_stands_for_two_model_picks() {
+    let h = Harness::new();
+    let wf = open_with(&h, Scripted::new(vec![]));
+    let runner = Runner::default();
+    runner.install(&wf, false);
+    let send = |more: Value| {
+        let mut raw = json!({"project_id": "proj", "text": "Plan it", "command_id": "cmd-1"});
+        for (k, v) in more.as_object().unwrap() {
+            raw[k] = v.clone();
+        }
+        wf.orc_queue_enqueue(raw, "local:test", None, true)
+    };
+    let large = json!({"instance_id": "acct", "model": "large"});
+    let first = json!({"model": large, "options": {"reasoning_effort": "high"}});
+    send(first.clone()).unwrap();
+    assert_eq!(send(first).unwrap()["replayed"], true);
+    for other in [
+        json!({}),
+        json!({"model": {"instance_id": "acct", "model": "small"}, "options": {"reasoning_effort": "high"}}),
+        json!({"model": large, "options": {"reasoning_effort": "low"}}),
+    ] {
+        let e = send(other.clone()).unwrap_err();
+        assert_eq!(
+            e.stable_code(),
+            Some("CHAT.QUEUE.COMMAND_REUSED"),
+            "{other}"
+        );
+    }
+    runner.release();
+}
+
+/// Stop reply ends that reply only, and the queue knows it was stopped, not refused.
+#[test]
+fn a_stopped_reply_is_told_apart_from_one_the_provider_failed() {
+    let h = Harness::new();
+    let chat = Scripted::new(vec![fails(tamma_workflows::ports::TURN_CANCELLED)]);
+    let wf = open_with(&h, chat.clone());
+    let runner = Runner::default();
+    runner.install(&wf, false);
+    enqueue(&wf, "stop me");
+    enqueue(&wf, "and this");
+    wf.orc_queue_drain("proj").unwrap();
+    assert_eq!(states(&wf), [pair("stop me", "failed")]);
+    assert_eq!(items(&wf)[0]["failure"], "cancelled");
+    assert_eq!(chat.texts(), ["stop me", "and this"]);
+    runner.release();
+}
+
+/// The live turn the stopping daemon ends answers `cancelled`, like a person's Stop: only the
+/// daemon's own word that it is stopping tells them apart.
+#[test]
+fn a_live_turn_the_stopping_daemon_ends_is_cut_off_and_nothing_more_is_read() {
+    let h = Harness::new();
+    let mut cancelled = PortError::retryable("The provider did not complete the reply.");
+    cancelled.reason = Some(tamma_workflows::ports::TURN_CANCELLED.to_owned());
+    let chat = Scripted::new(vec![Turn::CutOff(cancelled)]);
+    let wf = open_with(&h, chat.clone());
+    let stopping = chat.stopping.clone();
+    wf.set_chat_queue_stopping(Arc::new(move || stopping.load(Ordering::SeqCst)));
+    let runner = Runner::default();
+    runner.install(&wf, false);
+    enqueue(&wf, "being read");
+    enqueue(&wf, "waits");
+    wf.orc_queue_drain("proj").unwrap();
+    assert_eq!(chat.texts(), ["being read"]);
+    assert_eq!(
+        states(&wf),
+        [pair("being read", "interrupted"), pair("waits", "waiting")]
+    );
+    runner.release();
+}
+
+/// A database error that outlasts the tries leaves the message "being read" with no reader: the
+/// tick settles it, without a new message and without a second turn.
+#[test]
+fn the_tick_settles_a_message_a_database_error_left_being_read() {
+    let h = Harness::new();
+    let chat = Scripted::new(vec![]);
+    let wf = open_with(&h, chat.clone());
+    let runner = Runner::default();
+    runner.install(&wf, false);
+    enqueue(&wf, "hello");
+    h.faults.arm(
+        "orc.queue.settle",
+        tamma_workflows::orc::queue::SETTLE_TRIES,
+    );
+    wf.orc_queue_drain("proj").unwrap_err();
+    assert_eq!(states(&wf), [pair("hello", "picked")]);
+    runner.install(&wf, true);
+    wf.chat_queue_tick().unwrap();
+    runner.join();
+    assert!(items(&wf).is_empty(), "{:?}", items(&wf));
+    assert_eq!(chat.texts(), ["hello"]);
+    runner.release();
+}
+
+/// A reply that fails after it started a run: the row says so, and sending the message again
+/// does not start the same work beside it while that run is open.
+#[test]
+fn sending_again_never_starts_the_work_of_a_failed_reply_twice() {
+    let h = Harness::new();
+    let chat = StartsThenFails::new();
+    let wf = open_with(&h, chat);
+    let runner = Runner::default();
+    runner.install(&wf, false);
+    let started = || h.events_of("WORKFLOW.RUN.STARTED").len();
+    let run_is = |status: &str| {
+        db(&h)
+            .execute("UPDATE workflows SET status = ?1", [status])
+            .unwrap();
+    };
+    let queued = enqueue(&wf, TRIAGE);
+    wf.orc_queue_drain("proj").unwrap();
+    assert_eq!(states(&wf), [pair(TRIAGE, "failed")]);
+    assert_eq!(started(), 1);
+    run_is("waiting");
+    assert_eq!(items(&wf)[0]["started"], true);
+    let again = || {
+        wf.orc_queue_send_again(id_of(&queued), true).unwrap();
+        wf.orc_queue_drain("proj").unwrap();
+        started()
+    };
+    assert_eq!(again(), 1, "the run it started is still open");
+    // It failed again, having started nothing itself: what the first reply started still counts.
+    assert_eq!(items(&wf)[0]["started"], true);
+    run_is("cancelled");
+    assert_eq!(items(&wf)[0]["started"], false);
+    assert_eq!(again(), 2, "the person may have it done again");
+    runner.release();
+}
+
+/// Starts a triage run on every message, then fails to finish the reply.
+#[derive(Debug)]
+struct StartsThenFails(AtomicUsize);
+
+impl StartsThenFails {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(AtomicUsize::new(0)))
+    }
+}
+
+impl ChatModel for StartsThenFails {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        if req.text != TRIAGE || self.0.fetch_add(1, Ordering::SeqCst) % 2 == 1 {
+            return Err(PortError::retryable("No answer."));
+        }
+        Ok(ChatReply {
+            models: Default::default(),
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                tool: "workflow.start".into(),
+                args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-7"}),
+            }],
+            provider_instance_id: None,
+            output_tokens: 1,
+        })
+    }
 }

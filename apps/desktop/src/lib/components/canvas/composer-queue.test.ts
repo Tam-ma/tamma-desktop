@@ -116,22 +116,146 @@ it("says why a message was not read and sends it again only when the person asks
   await waitFor(() => expect(call).toHaveBeenCalledWith({ op: "orc_queue_send_again", project_id: "repo", queue_id: "q-9" }));
 });
 
-it("says why a message failed in the daemon's words, and a cut-off one in the person's language", async () => {
+const FAILURES = [
+  "quota_exhausted",
+  "providers_unavailable",
+  "provider_turn.no_ready_provider",
+  "provider_turn.waiting_for_limits",
+  "weaker_model_only",
+  "context_too_small",
+  "disk_full",
+  "cancelled",
+  "some.code_this_build_does_not_know",
+];
+
+it("says why a message was not answered in the person's language, whatever the cause", async () => {
+  const items = FAILURES.map((failure, n) => ({ queue_id: `q-${n}`, text: "أ", state: "failed", failure, reason: "The daemon's English words.", attachments: [] }));
+  items.push({ queue_id: "q-cut", text: "ب", state: "interrupted", failure: "", reason: "Tamma stopped.", attachments: [] });
+  mockQueue({ repo: items });
   i18n.setExperimental(["arabic"]);
   i18n.setLocale("ar");
   try {
-    mockQueue({ repo: [
-      { queue_id: "q-1", text: "a", state: "interrupted", reason: "Tamma stopped.", attachments: [] },
-      { queue_id: "q-2", text: "b", state: "failed", reason: "attachment could not be saved", attachments: [] },
-    ] });
     render(Composer);
-    const reasons = await screen.findAllByTestId("chat-queue-reason");
-    expect(reasons.map((r) => r.textContent)).toEqual([i18n.t("chat.queue.interruptedReason"), "attachment could not be saved"]);
-    expect(reasons[0]).not.toHaveTextContent("stopped");
+    const rows = await screen.findAllByTestId("chat-queue-item");
+    const reasons = rows.map((row) => within(row).getByTestId("chat-queue-reason").textContent ?? "");
+    for (const [n, row] of rows.entries()) {
+      const said = `${within(row).getByTestId("chat-queue-state").textContent} ${reasons[n]}`;
+      expect(said).toMatch(/[\u0600-\u06FF]/);
+      expect(said.replace(/Tamma/g, "")).not.toMatch(/[A-Za-z]/);
+    }
+    // Each known cause has words of its own.
+    expect(new Set(reasons).size).toBeGreaterThanOrEqual(6);
   } finally {
     i18n.setLocale("en");
     i18n.setExperimental([]);
   }
+});
+
+it("says a reply was stopped, not that Tamma could not answer", async () => {
+  mockQueue({ repo: [{ queue_id: "q-1", text: "Deploy", state: "failed", failure: "cancelled", attachments: [] }] });
+  render(Composer);
+  const item = await screen.findByTestId("chat-queue-item");
+  expect(within(item).getByTestId("chat-queue-state")).toHaveTextContent("Stopped");
+  expect(item).not.toHaveTextContent("Not answered");
+  expect(within(item).getByTestId("chat-queue-reason")).toHaveTextContent("stopped before it was finished");
+});
+
+it("says when waiting messages wait for an account, and goes on when the person says so", async () => {
+  const { call } = pausedQueue("quota_exhausted");
+  render(Composer);
+  const notice = await screen.findByTestId("chat-queue-paused");
+  expect(notice).toHaveTextContent("out of usage");
+  expect(notice).toHaveTextContent("goes on by itself");
+  await fireEvent.click(within(notice).getByTestId("chat-queue-resume"));
+  await waitFor(() => expect(call).toHaveBeenCalledWith({ op: "orc_queue_resume", project_id: "repo" }));
+  cleanup();
+  // Nothing tells Tamma that a disk has room again.
+  pausedQueue("disk_full");
+  daemon.chatQueues = {};
+  render(Composer);
+  await waitFor(() => expect(screen.getByTestId("chat-queue-paused")).toHaveTextContent("disk is full"));
+  expect(screen.getByTestId("chat-queue-paused")).not.toHaveTextContent("goes on by itself");
+});
+
+function pausedQueue(code: string) {
+  const items = [{ queue_id: "q-2", text: "Next", state: "waiting", attachments: [] }];
+  const call = vi.spyOn(daemon, "call").mockImplementation(async (op: DaemonOp) =>
+    op.op === "orc_queue_list" ? { items, paused: code, resumes_itself: code !== "disk_full" } : {});
+  return { call };
+}
+
+it("says when a message Tamma did not finish answering already started work", async () => {
+  mockQueue({ repo: [{ queue_id: "q-1", text: "Triage ISSUE-7", state: "failed", failure: "unavailable", started: true, attachments: [] }] });
+  render(Composer);
+  const item = await screen.findByTestId("chat-queue-item");
+  expect(within(item).getByTestId("chat-queue-started")).toHaveTextContent("already started work");
+  expect(within(item).getByTestId("chat-queue-started")).toHaveTextContent("will not start it twice");
+});
+
+it("an edit says what was on screen when its box opened, whatever arrives while it is typed", async () => {
+  let seen = "before the question";
+  const sent: DaemonOp[] = [];
+  vi.spyOn(daemon, "call").mockImplementation(async (op: DaemonOp) => {
+    if (op.op === "orc_queue_list") return { seen, items: [{ queue_id: "q-2", text: "hm", state: "waiting", attachments: [] }] };
+    sent.push(op);
+    return {};
+  });
+  render(Composer);
+  const item = await edit("Looks good");
+  seen = "after the question";
+  await daemon.loadQueue("repo");
+  await fireEvent.click(within(item).getByTestId("chat-queue-save"));
+  await waitFor(() => expect(sent).toEqual([{ op: "orc_queue_edit", project_id: "repo", queue_id: "q-2", text: "Looks good", seen: "before the question" }]));
+});
+
+it("a message whose stored copy was removed is sent again, not called sent", async () => {
+  const stored = new Set<string>();
+  let answers = false;
+  const call = mockQueue({}, async (op) => {
+    const id = (op as { command_id: string }).command_id;
+    if (!answers) {
+      stored.add(id);
+      throw new TransportError("DAEMON.TIMEOUT", "no answer");
+    }
+    if (stored.has(id)) throw new TransportError("CHAT.QUEUE.REMOVED", "daemon words");
+    stored.add(id);
+    return { state: "waiting" };
+  });
+  render(Composer);
+  const box = screen.getByTestId("composer-input");
+  const send = screen.getByTestId("composer-send");
+  await fireEvent.input(box, { target: { value: "Rename the button" } });
+  await fireEvent.click(send);
+  await screen.findByRole("alert");
+  answers = true;
+  await waitFor(() => expect(send).toBeEnabled());
+  await fireEvent.click(send);
+  await waitFor(() => expect(box).toHaveValue(""));
+  expect(screen.queryByRole("alert")).toBeNull();
+  const ids = call.mock.calls.flatMap(([op]) => (op.op === "orc_queue_enqueue" ? [op.command_id] : []));
+  expect(ids).toHaveLength(3);
+  expect(ids[1]).toBe(ids[0]);
+  expect(ids[2]).not.toBe(ids[0]);
+});
+
+it("says that the files of the original are not sent with a late edit", async () => {
+  const lists: Record<string, Items> = { repo: [{ queue_id: "q-2", text: "See the log", state: "waiting", attachments: ["pasted-1.txt"] }] };
+  mockQueue(lists);
+  render(Composer);
+  await edit("See the second log");
+  lists["repo"] = [];
+  await daemon.loadQueue("repo");
+  const late = await screen.findByTestId("chat-queue-late-edit");
+  expect(late).toHaveTextContent("pasted-1.txt");
+  expect(late).toHaveTextContent("not sent again");
+});
+
+it("a late edit of a message without files says nothing about files", async () => {
+  const { becomes } = oneWaiting();
+  render(Composer);
+  await edit("Use version 3");
+  await becomes([]);
+  expect(await screen.findByTestId("chat-queue-late-edit")).not.toHaveTextContent("not sent again");
 });
 
 it("says when a change could not be made because Tamma picked the message up", async () => {

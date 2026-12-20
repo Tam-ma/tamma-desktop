@@ -1090,6 +1090,46 @@ mod tests {
         }
     }
 
+    /// A database exactly as the build before the chat queue left it (schema 20, with the held
+    /// tool decisions that schema added) opens, keeps its rows and gains the queue.
+    #[test]
+    fn schema_20_keeps_its_held_decisions_and_gains_the_chat_queue() {
+        let now = "2026-12-01T00:00:00Z";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        let mut conn = Connection::open(&path).unwrap();
+        let tx = conn.transaction().unwrap();
+        for (version, migrate) in MIGRATIONS.iter().filter(|(v, _)| *v <= 20) {
+            migrate(&tx, now).unwrap();
+            set_version(&tx, *version).unwrap();
+        }
+        tx.execute_batch(
+            "INSERT INTO held_tool_decisions (decision_key, state, decider, decision_ms, updated_at)
+             VALUES ('k', 'refuse', 'person', 1, '2026-12-01');",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let has = |conn: &Connection, name: &str| -> bool {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1)",
+                [name],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(!has(&conn, "chat_queue"), "that build had no chat queue");
+        drop(conn);
+        let conn = open(&path, now).unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+        for name in ["chat_queue", "chat_queue_paused"] {
+            assert!(has(&conn, name), "{name}");
+        }
+        let state: String = conn
+            .query_row("SELECT state FROM held_tool_decisions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "refuse");
+    }
+
     #[test]
     fn schema_15_gains_side_quest_outbox_indexes() {
         let dir = tempfile::tempdir().unwrap();

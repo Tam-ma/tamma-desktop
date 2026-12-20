@@ -2472,6 +2472,48 @@ fn landed_review_failure_resumes_with_the_original_unanswered_comment() {
     }
 }
 
+/// #980 second review: "Address …" written before the run stopped for the review is not the
+/// person's answer to it; the run waits on.
+#[test]
+fn address_review_written_before_the_run_stopped_does_not_release_it() {
+    let (_h, wf, stalled) =
+        escalated_nit_fixture(Some("n-1 - Tidied the helper as suggested."), true);
+    let id = stalled["workflow_id"].as_str().unwrap();
+    wf.set_chat_queue_runner(Arc::new(|_| {}));
+    let queued = wf
+        .orc_queue_enqueue(
+            json!({"text": stalled["completion_check"]["next_step"]["label"], "project_id": "shop"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap();
+    // As if it had been sent before the run stopped: an edit box that opened then.
+    let opened = json!({"seq": 0, "waits": []}).to_string();
+    let label = stalled["completion_check"]["next_step"]["label"].clone();
+    wf.orc_queue_edit(
+        json!({"project_id": "shop", "queue_id": queued["queue_id"], "text": label, "seen": opened}),
+        true,
+    )
+    .unwrap();
+    wf.orc_queue_drain("shop").unwrap();
+    assert_eq!(common::status(&wf, id)["status"], "escalated");
+
+    // Written with the stop in view, it releases the run.
+    wf.orc_queue_enqueue(
+        json!({"text": label, "project_id": "shop"}),
+        "local:test",
+        None,
+        true,
+    )
+    .unwrap();
+    wf.orc_queue_drain("shop").unwrap();
+    assert_eq!(
+        common::status(&wf, id)["completion_check"]["verdict"],
+        "all_done"
+    );
+}
+
 /// Wraps another completion chat's JSON the way models often answer: in a fenced block,
 /// optionally after a sentence of prose.
 #[derive(Debug)]

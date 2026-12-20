@@ -2092,9 +2092,9 @@ fn a_waiting_ok_never_approves_a_document_posted_after_it_was_written() {
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "approve", "{r}");
     assert_eq!(r["waiting_for_you"], true, "{r}");
-    // Changed after the document was posted: the person's words about it.
+    // Opened for editing after the document was posted: the person's words about it.
     wf.orc_queue_edit(
-        json!({"project_id": "proj", "queue_id": edited, "text": "Looks good"}),
+        json!({"project_id": "proj", "queue_id": edited, "text": "Looks good", "seen": seen_now(&wf)}),
         true,
     )
     .unwrap();
@@ -2106,6 +2106,141 @@ fn a_waiting_ok_never_approves_a_document_posted_after_it_was_written() {
     assert_eq!(events(&h, "REQUIREMENTS.ROUTE.ASKED").len(), 1);
     // The one written with the document in view did approve it.
     assert_eq!(get(&wf, &run)["status"], "completed");
+}
+
+/// What the person could see now, as the queue tells it to an edit box that opens.
+fn seen_now(wf: &Workflows) -> Value {
+    wf.orc_queue_list(json!({"project_id": "proj"})).unwrap()["seen"].clone()
+}
+
+/// A run whose questions are answered: it posts its document and waits for approval.
+fn document_posted(wf: &Workflows, model: &Arc<Model>, h: &Harness) -> String {
+    set_dial(wf, 100);
+    model.push("assess", vague());
+    let run = start_from_chat(h, wf, "Starting.", vec![]);
+    set_dial(wf, 50);
+    answer_all(wf, &run, "Only that meeting moves");
+    let r = get(wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    run
+}
+
+/// Reads the queue: the document stays unapproved, and `text` is held for the person.
+fn held_not_approved(wf: &Workflows, run: &str, text: &str) {
+    wf.orc_queue_drain("proj").unwrap();
+    let held = held_of(wf, run);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0]["text"], text);
+    let r = get(wf, run);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["stage"], "approve", "{r}");
+}
+
+/// #980 second review: Send again repeats old words. It approves nothing posted since.
+#[test]
+fn sending_again_never_approves_what_was_posted_after_the_message() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    h.chat.push_failure();
+    let failed = queue_message(&wf, "ok");
+    wf.orc_queue_drain("proj").unwrap();
+    let run = document_posted(&wf, &model, &h);
+    wf.orc_queue_send_again(json!({"project_id": "proj", "queue_id": failed}), true)
+        .unwrap();
+    held_not_approved(&wf, &run, "ok");
+}
+
+/// An edit answers what was on screen when its box opened, not what came while the person typed;
+/// one that does not say what that was is as old as the message.
+#[test]
+fn an_edit_never_approves_what_was_posted_while_it_was_typed() {
+    for says_what_it_saw in [true, false] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        let queued = queue_message(&wf, "hm");
+        let opened = seen_now(&wf);
+        let run = document_posted(&wf, &model, &h);
+        let mut edit = json!({"project_id": "proj", "queue_id": queued, "text": "Looks good"});
+        if says_what_it_saw {
+            edit["seen"] = opened;
+        }
+        wf.orc_queue_edit(edit, true).unwrap();
+        held_not_approved(&wf, &run, "Looks good");
+    }
+}
+
+/// The Orchestrator asks the person about a held approval in chat, and its model tries to
+/// approve with the "yes" it reads next. Only one written with the question in view may; one
+/// that was already waiting leaves the card to the person.
+#[test]
+fn a_waiting_yes_never_approves_through_the_orchestrator_what_it_was_asked_later() {
+    for written_before_the_question in [true, false] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        set_dial(&wf, 50);
+        if written_before_the_question {
+            queue_message(&wf, "yes");
+        }
+        let (work, run) = held_approval(&h, &model, &wf);
+        set_dial(&wf, 100);
+        tamma_says(&h, "", vec![ask("Approve these requirements?")]);
+        let (wake, _) = ask_wakes(&h).remove(0);
+        wf.orc_wake("proj", &wake).unwrap();
+        if !written_before_the_question {
+            queue_message(&wf, "yes");
+        }
+
+        tamma_says(
+            &h,
+            "Approving.",
+            vec![ToolCall {
+                tool: "workflow.answer".into(),
+                args: json!({"workflow_id": work, "choice": "approve"}),
+            }],
+        );
+        tamma_says(&h, "Done.", vec![]);
+        wf.orc_queue_drain("proj").unwrap();
+        let prompts: Vec<String> = h.chat.calls().into_iter().map(|c| c.prompt).collect();
+        let refused = prompts.iter().any(|p| p.contains("before that question"));
+        let r = get(&wf, &run);
+        assert_eq!(refused, written_before_the_question, "{r}");
+        if written_before_the_question {
+            assert_eq!(r["status"], "active", "{r}");
+            assert_eq!(r["stage"], "approve", "{r}");
+            assert_eq!(r["waiting_for_you"], true, "the card is the person's: {r}");
+        } else {
+            assert_eq!(r["status"], "completed", "{r}");
+        }
+    }
+}
+
+/// What the Orchestrator may answer by itself it still may, whatever message its turn reads:
+/// nobody has asked the person about it.
+#[test]
+fn the_orchestrator_still_answers_by_itself_on_a_turn_for_an_older_message() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 50);
+    queue_message(&wf, "How is it going?");
+    let (work, run) = held_approval(&h, &model, &wf);
+    set_dial(&wf, 100);
+    tamma_says(
+        &h,
+        "Approving.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "approve"}),
+        }],
+    );
+    tamma_says(&h, "It goes on.", vec![]);
+    wf.orc_queue_drain("proj").unwrap();
+    let r = get(&wf, &run);
+    assert_eq!(r["status"], "completed", "{r}");
 }
 
 /// The same for the run's questions: only a message written while they were open answers them.

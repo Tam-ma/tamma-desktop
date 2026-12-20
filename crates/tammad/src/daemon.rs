@@ -2256,7 +2256,21 @@ mod tests {
                 .await
                 .unwrap()
         };
+        // The person's own waiting messages are not unprompted work: every tick looks at them.
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let workflows = daemon.state.workflows.clone().unwrap();
+        let count = reads.clone();
+        workflows.set_chat_queue_runner(Arc::new(move |_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let hello = serde_json::json!({"project_id": "proj", "text": "hello"});
+        workflows
+            .orc_queue_enqueue(hello, "local:test", None, true)
+            .unwrap();
+        let reads = || reads.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(reads(), 1);
         assert_eq!(tick(daemon.state.clone()).await, LimitsTick::ReadsOnly);
+        assert_eq!(reads(), 2);
         let ticks: Vec<serde_json::Value> = tamma_workflows::tutorial::STATEMENTS
             .iter()
             .map(|(screen, statement)| {
@@ -2274,6 +2288,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tick(daemon.state.clone()).await, LimitsTick::Full);
+        assert_eq!(reads(), 3);
         daemon.shutdown().await;
     }
 
