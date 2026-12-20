@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use tamma_workflows::flow_store::{built_in_keys, Chosen, FlowStore, Notice, Refused, TrustedKey};
 use tamma_workflows::flow_tooling::{MAX_INDEX_BYTES, MAX_VERSION_BYTES};
 use tamma_workflows::ports::ChatReply;
+use tamma_workflows::shared_flows::ENGINE_API_VERSION;
 
 const ADDRESS: &str = "https://flows.example/production/";
 const ONE: &str = "sample.one";
@@ -40,6 +41,11 @@ fn flow(id: &str, version: &str) -> Value {
         "triggers": {"person-request": {}},
         "stages": [{"kind": "action", "stage_id": "report", "action": "repos.report", "params": {}}],
     })
+}
+
+/// What a version for the next engine requires.
+fn next_engine() -> Value {
+    json!({"engine": format!(">={}", ENGINE_API_VERSION + 1)})
 }
 
 /// A change to a JSON document.
@@ -512,7 +518,7 @@ fn the_notice_tells_flows_that_have_not_come_from_flows_this_app_cannot_run() {
     assert_eq!(store.choose().notice(), Some(Notice::Missing));
     store.take_index(&p.index(), None).unwrap();
     assert_eq!(store.choose().notice(), None, "the store has no flows");
-    p.add(TWO, "1.0.0", &flow(TWO, "1.0.0"), json!({"engine": ">=2"}));
+    p.add(TWO, "1.0.0", &flow(TWO, "1.0.0"), next_engine());
     p.payload["seq"] = json!(6);
     store.take_index(&p.index(), None).unwrap();
     assert_eq!(store.choose().notice(), Some(Notice::Unusable));
@@ -564,7 +570,8 @@ fn bytes_other_than_the_index_lists_hold_back_only_their_flow_and_never_an_older
 
 #[test]
 fn a_version_this_app_cannot_run_gives_way_to_the_next_older_one() {
-    let newer_engine = json!({"engine": ">=2"});
+    let newer = format!("it needs a newer engine than {ENGINE_API_VERSION}");
+    let newer = newer.as_str();
     let one = json!({"engine": ">=1"});
     let good = flow(ONE, "1.1.0");
     let edited = |edit: &dyn Fn(&mut Value)| {
@@ -575,22 +582,14 @@ fn a_version_this_app_cannot_run_gives_way_to_the_next_older_one() {
     let starts = edited(&|d| d["requires"]["flows"] = json!({"sample.two": "^1.0"}));
     let misspelled = edited(&|d| d["triggers"] = json!({"project-opend": {}}));
     for (doc, requires, why) in [
-        (&good, newer_engine, "it needs a newer engine than 1"),
+        (&good, next_engine(), newer),
         (
             &good,
-            json!({"engine": ">=1.1"}),
-            "it needs a newer engine than 1",
+            json!({"engine": format!(">={ENGINE_API_VERSION}.1")}),
+            newer,
         ),
-        (
-            &good,
-            json!({"engine": "1"}),
-            "it needs a newer engine than 1",
-        ),
-        (
-            &good,
-            json!({"engine": 1}),
-            "it needs a newer engine than 1",
-        ),
+        (&good, json!({"engine": "1"}), newer),
+        (&good, json!({"engine": 1}), newer),
         (
             &good,
             json!({"engine": ">=1", "gateway": ">=1"}),
@@ -627,7 +626,7 @@ fn a_version_this_app_cannot_run_gives_way_to_the_next_older_one() {
     }
     // A requirement with more numbers that says no more is met, and so is none at all.
     for requires in [
-        json!({"engine": ">=1.0.0"}),
+        json!({"engine": format!(">={ENGINE_API_VERSION}.0.0")}),
         json!({"engine": ">=0.9"}),
         json!({}),
     ] {
@@ -645,7 +644,7 @@ fn nothing_newer_than_active_runs_and_a_flow_with_no_version_left_is_off() {
     let root = tempfile::tempdir().unwrap();
     let mut p = Publisher::with(&[(ONE, "1.0.0"), (ONE, "1.1.0")]);
     p.payload["flows"][ONE]["active"] = json!("1.0.0");
-    p.add(TWO, "1.0.0", &flow(TWO, "1.0.0"), json!({"engine": ">=2"}));
+    p.add(TWO, "1.0.0", &flow(TWO, "1.0.0"), next_engine());
     let mut store = open(root.path(), &p);
     store.take_index(&p.index(), None).unwrap();
     let chosen = fetch(&store, &p);

@@ -25,6 +25,12 @@ struct Reply {
     body: Vec<u8>,
 }
 
+/// What a version for the next engine requires.
+fn next_engine() -> String {
+    let next = tamma_workflows::shared_flows::ENGINE_API_VERSION + 1;
+    format!(">={next}")
+}
+
 /// The body of a reply that goes on, one byte at a time, until the client hangs up.
 const ENDLESS: &[u8] = b"endless";
 
@@ -145,7 +151,7 @@ impl Publisher {
         self.publish_for(seq, versions, ">=1")
     }
 
-    /// The same for apps with `engine`; no versions is an index of no flows.
+    /// The same for apps that meet `engine`; no versions is an index of no flows.
     fn publish_for(
         &self,
         seq: u64,
@@ -402,7 +408,7 @@ async fn a_network_failure_is_named_without_its_address() {
 async fn a_flow_that_is_off_is_logged_once() {
     let dir = tempfile::tempdir().unwrap();
     let (server, p) = (Server::start(), Publisher::new());
-    let (index, _) = p.publish_for(1, &["1.0.0"], ">=2");
+    let (index, _) = p.publish_for(1, &["1.0.0"], &next_engine());
     server.put("index.json", 200, None, &index);
     let wf = workflows(dir.path());
     let config = p.config(&server.address);
@@ -525,7 +531,7 @@ async fn a_person_with_no_flows_is_told_why_and_only_then() {
     assert!(!flows.check().await);
     assert!(told().is_empty());
     // Here, but for a newer app: the connection is not the reason, also when it fails.
-    let (index, _) = p.publish_for(2, &["1.0.0"], ">=2");
+    let (index, _) = p.publish_for(2, &["1.0.0"], &next_engine());
     server.put("index.json", 200, None, &index);
     assert!(flows.check().await);
     assert_eq!(told(), ["flows.unusable"]);
@@ -533,11 +539,12 @@ async fn a_person_with_no_flows_is_told_why_and_only_then() {
     assert!(!flows.check().await);
     assert_eq!(told(), ["flows.unusable"]);
     // A store with no flows does not end it; a flow that can run does, and it is told anew.
+    let next = next_engine();
     for (seq, versions, engine, count) in [
         (3, &[][..], ">=1", 1),
-        (4, &["1.0.0"][..], ">=2", 1),
+        (4, &["1.0.0"][..], next.as_str(), 1),
         (5, &["1.0.0"][..], ">=1", 1),
-        (6, &["1.0.0"][..], ">=2", 2),
+        (6, &["1.0.0"][..], next.as_str(), 2),
     ] {
         let (index, _) = p.publish_for(seq, versions, engine);
         server.put("index.json", 200, None, &index);
