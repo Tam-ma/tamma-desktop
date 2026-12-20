@@ -284,7 +284,7 @@ jobs:
       fail-fast: false
       matrix:
         # The one place the shard count is set: the name and --partition use strategy.job-total.
-        shard: [1, 2]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
