@@ -12,9 +12,9 @@
 //! The limits (load per CPU, free memory, free disk, heavy steps at once and per kind, how long
 //! a step queues, how often it looks again, what an unreadable value and a timed-out wait do)
 //! are the flow's `judge` parameters. The code holds only the ceilings and floors
-//! ([`CEILINGS`]): a flow may tighten them, never loosen them. When the flow is off or broken
-//! the gate applies the ceilings themselves as its limits and says so
-//! ([`crate::shared_flows::DISABLED_EVENT`]).
+//! ([`CEILINGS`]): a flow may tighten them, never loosen them. With no definition provided, or
+//! one that did not load, the gate applies only those, so work goes on, and says so
+//! ([`crate::shared_flows::UNAVAILABLE_EVENT`], [`crate::shared_flows::DISABLED_EVENT`]).
 //!
 //! The gate is a first-in, first-out queue: only the oldest waiting step reads and may take a
 //! place. A cancelled run or a shutting-down daemon leaves the queue at once. Every hold, a
@@ -37,7 +37,7 @@ use crate::engine::{StageDef, Step, WorkflowRow};
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::processes::{RecordedRow, Seen};
-use crate::shared_flows::{FlowStamp, Loaded, DISABLED_EVENT};
+use crate::shared_flows::{FlowRange, FlowStamp, Loaded, SharedFlow, DISABLED_EVENT, UNAVAILABLE};
 use crate::Workflows;
 
 pub const CHECK_FLOW: &str = "machine.load.check";
@@ -50,6 +50,8 @@ pub const LEFTOVERS_TRIGGER: &str = "load-leftovers";
 /// In `load.leftovers`'s `stop_on`: the gate, holding a heavy step, starts the stop flow for
 /// the asking project's leftovers (once per hold).
 pub const HEAVY_HOLD: &str = "heavy-hold";
+/// What asked for the check, in the event that says the gate has none.
+const HEAVY_STEP: &str = "heavy-step";
 
 /// Every `outcome` the `load.*` steps give.
 pub mod outcome {
@@ -521,14 +523,19 @@ pub struct LeftoverParams {
     pub stop_on: Vec<String>,
 }
 
-/// Refuses a definition whose `load.leftovers` stops on a trigger the flow never starts on (a
-/// typo would silently never stop).
-pub(crate) fn check_stop_on(
-    flow: &crate::shared_flows::SharedFlow,
-) -> std::result::Result<(), String> {
+/// Refuses a definition whose `load.leftovers` starts a flow it does not declare
+/// (`requires.flows`), or stops on a trigger the flow never starts on (a typo would silently
+/// never stop).
+pub(crate) fn check_leftovers(flow: &SharedFlow) -> std::result::Result<(), String> {
     let Some(ask) = stage_params::<LeftoverParams>(&flow.stages, LEFTOVERS.id) else {
         return Ok(());
     };
+    if !flow.requires.flows.contains_key(&ask.flow) {
+        return Err(format!(
+            "load.leftovers starts {}, which requires.flows does not name",
+            ask.flow
+        ));
+    }
     match ask
         .stop_on
         .iter()
@@ -909,12 +916,11 @@ pub enum Owner {
 /// The engine's gate before heavy steps (on once the host installs a source).
 pub struct LoadGate {
     source: Arc<dyn LoadSource>,
-    flows: Loaded,
     state: Mutex<GateState>,
     changed: Condvar,
     reader: Reader,
-    /// `DISABLED` was said for this gate.
-    said_disabled: AtomicBool,
+    /// That the gate applies only the code's limits was said; unset once the flow is there.
+    said_off: AtomicBool,
 }
 
 impl std::fmt::Debug for LoadGate {
@@ -954,27 +960,79 @@ struct Policy {
     read: ReadParams,
     judge: JudgeParams,
     /// The flow a hold starts for the asking project's leftovers, when the check says so.
-    stop_on_hold: Option<String>,
+    stop_on_hold: Option<StopFlow>,
     /// The flow's version; `None` when the gate applies the ceilings.
     version: Option<String>,
     /// Why the flow's own limits are not used.
-    off: Option<String>,
+    off: Option<Off>,
+}
+
+/// Why the gate has no flow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Off {
+    /// No definition is provided.
+    Missing,
+    /// The definition did not load, for this reason.
+    Broken(String),
+}
+
+/// The flow that stops leftovers, as the check declares it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StopFlow {
+    id: String,
+    /// The versions the check takes.
+    range: FlowRange,
+}
+
+/// A stop flow of no version in the check's range is as good as none.
+const OUT_OF_RANGE: &str = "flow_version_out_of_range";
+/// A stop flow whose definition did not load, or that lists nothing.
+const DISABLED: &str = "flow_disabled";
+
+impl StopFlow {
+    /// What `check`'s `load.leftovers` step starts; `None` without one.
+    fn of(check: &SharedFlow) -> Option<(Self, LeftoverParams)> {
+        let ask = stage_params::<LeftoverParams>(&check.stages, LEFTOVERS.id)?;
+        let range = *check.requires.flows.get(&ask.flow)?;
+        Some((
+            Self {
+                id: ask.flow.clone(),
+                range,
+            },
+            ask,
+        ))
+    }
+
+    /// What the flow a start would use lists, or why it cannot be used.
+    fn lists(
+        &self,
+        flows: &Loaded,
+    ) -> std::result::Result<crate::processes::ListParams, &'static str> {
+        if flows.broken(&self.id).is_some() {
+            return Err(DISABLED);
+        }
+        let flow = flows.flow(&self.id).ok_or(UNAVAILABLE)?;
+        if !self.range.matches(flow.version) {
+            return Err(OUT_OF_RANGE);
+        }
+        stage_params(&flow.stages, crate::processes::LIST.id).ok_or(DISABLED)
+    }
 }
 
 impl LoadGate {
-    pub fn new(source: Arc<dyn LoadSource>, flows: Loaded) -> Self {
+    pub fn new(source: Arc<dyn LoadSource>) -> Self {
         Self {
             source,
-            flows,
             state: Mutex::default(),
             changed: Condvar::new(),
             reader: Reader::default(),
-            said_disabled: AtomicBool::new(false),
+            said_off: AtomicBool::new(false),
         }
     }
 
-    fn policy(&self) -> Policy {
-        let ceilings = |off: String| Policy {
+    /// The limits of the check in `flows`; the code's own when it is not there.
+    fn policy(flows: &Loaded) -> Policy {
+        let ceilings = |off: Off| Policy {
             read: ReadParams::ceilings(),
             judge: JudgeParams::ceilings(),
             // With the flow off, the gate only waits: it stops nothing on its own.
@@ -982,26 +1040,26 @@ impl LoadGate {
             version: None,
             off: Some(off),
         };
-        if let Some(broken) = self.flows.broken(CHECK_FLOW) {
-            return ceilings(broken.reason.clone());
+        if let Some(broken) = flows.broken(CHECK_FLOW) {
+            return ceilings(Off::Broken(broken.reason.clone()));
         }
-        let Some(flow) = self.flows.flow(CHECK_FLOW) else {
-            return ceilings("not loaded".into());
+        let Some(flow) = flows.flow(CHECK_FLOW) else {
+            return ceilings(Off::Missing);
         };
         match (
-            stage_params::<ReadParams>(&flow.stages, "load.read"),
-            stage_params::<JudgeParams>(&flow.stages, "load.judge"),
+            stage_params::<ReadParams>(&flow.stages, READ.id),
+            stage_params::<JudgeParams>(&flow.stages, JUDGE.id),
         ) {
             (Some(read), Some(judge)) => Policy {
                 read: read.clamped(),
                 judge: judge.clamped(),
-                stop_on_hold: stage_params::<LeftoverParams>(&flow.stages, "load.leftovers")
-                    .filter(|l| l.stop_on.iter().any(|t| t == HEAVY_HOLD))
-                    .map(|l| l.flow),
+                stop_on_hold: StopFlow::of(flow)
+                    .filter(|(_, ask)| ask.stop_on.iter().any(|t| t == HEAVY_HOLD))
+                    .map(|(stop, _)| stop),
                 version: Some(flow.version.to_string()),
                 off: None,
             },
-            _ => ceilings("no load.read or load.judge step".into()),
+            _ => ceilings(Off::Broken("no load.read or load.judge step".into())),
         }
     }
 
@@ -1222,10 +1280,10 @@ struct Asking<'a> {
 }
 
 impl Workflows {
-    /// Turns the load gate on with `source` and the flows' limits (the shipped ones in the
-    /// daemon). `load.read` reads from the same source.
-    pub fn set_load_gate(&self, source: Arc<dyn LoadSource>, flows: Loaded) {
-        *crate::service::lock(&self.load_gate) = Some(Arc::new(LoadGate::new(source, flows)));
+    /// Turns the load gate on with `source`. Its limits are those of the check among the flows
+    /// the host provided, looked up for each step. `load.read` reads from the same source.
+    pub fn set_load_gate(&self, source: Arc<dyn LoadSource>) {
+        *crate::service::lock(&self.load_gate) = Some(Arc::new(LoadGate::new(source)));
     }
 
     /// Shutting down: every step queued at the gate leaves the queue now, and none is let in.
@@ -1321,23 +1379,26 @@ impl Workflows {
             // A step inside a heavy step of the same run: the outer place covers it.
             return Ok(HeavyPermit::free());
         }
-        let policy = gate.policy();
+        let policy = LoadGate::policy(&self.shared_flows());
         let kind = policy.judge.kind_of(step.into());
-        if let Some(off) = &policy.off {
-            if !gate.said_disabled.swap(true, Ordering::SeqCst) {
-                self.tx(|tx| {
-                    ev(
-                        DISABLED_EVENT,
-                        json!({
-                            "flowId": CHECK_FLOW,
-                            "flowVersion": null,
-                            "reason": off,
-                            "gate": "ceilings",
-                        }),
-                    )
-                    .emit(tx)
-                })?;
+        match &policy.off {
+            None => gate.said_off.store(false, Ordering::SeqCst),
+            Some(_) if gate.said_off.swap(true, Ordering::SeqCst) => {}
+            Some(Off::Missing) => {
+                self.say_flow_unavailable(CHECK_FLOW, None, HEAVY_STEP, UNAVAILABLE)?;
             }
+            Some(Off::Broken(reason)) => self.tx(|tx| {
+                ev(
+                    DISABLED_EVENT,
+                    json!({
+                        "flowId": CHECK_FLOW,
+                        "flowVersion": null,
+                        "reason": reason,
+                        "gate": "ceilings",
+                    }),
+                )
+                .emit(tx)
+            })?,
         }
         // A lookup that fails leaves the value it serves unknown (said, then judged by
         // `on_unknown`): it never fails the step.
@@ -1616,21 +1677,34 @@ impl Workflows {
         Ok(work())
     }
 
-    /// A held step's project has leftovers: starts `flow` for them, once per hold, and says so
+    /// A held step's project has leftovers: starts `stop` for them, once per hold, and says so
     /// when a new run started. The stop runs on its own; the step keeps waiting.
     fn stop_leftovers_on_hold(
         &self,
         asking: &Asking<'_>,
-        flow: &str,
+        stop: &StopFlow,
         project: &str,
         judged: &Judged,
         waited_ms: i64,
     ) {
-        let started = self.leftovers_of(flow, project).and_then(|n| {
+        let list = match stop.lists(&self.shared_flows()) {
+            Ok(list) => list,
+            Err(why) => {
+                if let Err(e) = self.say_flow_unavailable(&stop.id, Some(project), HEAVY_HOLD, why)
+                {
+                    tracing::warn!(
+                        code = e.stable_code().unwrap_or("internal"),
+                        "that no flow stops leftovers was not recorded"
+                    );
+                }
+                return;
+            }
+        };
+        let started = self.stoppable(project, &list).and_then(|n| {
             if n == 0 {
                 return Ok(false);
             }
-            let reply = self.start_stop_flow(flow, project, false)?;
+            let reply = self.start_stop_flow(&stop.id, project, false)?;
             if not_started(&reply).is_some() {
                 return Ok(false);
             }
@@ -1742,21 +1816,6 @@ impl Workflows {
                 workflow_id: run.map(|(id, _)| id),
             },
         })
-    }
-
-    /// How many of `project_id`'s open records the stop flow `flow` can act on now: what its
-    /// own `processes.list` step would pick, and can be verified. An error when `flow` is not
-    /// installed or is off, or lists nothing.
-    fn leftovers_of(&self, flow: &str, project_id: &str) -> Result<usize> {
-        let ask = crate::shared_flows::loaded()
-            .flow(flow)
-            .and_then(|f| {
-                stage_params::<crate::processes::ListParams>(&f.stages, crate::processes::LIST.id)
-            })
-            .ok_or_else(|| {
-                WorkflowError::invalid(format!("the stop flow {flow} is not available"))
-            })?;
-        self.stoppable(project_id, &ask)
     }
 
     /// `load.read`: the machine now, each busy process tied to what started it. A read.
@@ -1884,16 +1943,26 @@ impl Workflows {
         stamp: &FlowStamp,
         ask: &LeftoverParams,
     ) -> Result<Step> {
-        let leftovers = match self.leftovers_of(&ask.flow, &wf.project_id) {
-            Ok(n) => n,
-            Err(e) => {
+        let flows = self.shared_flows();
+        // The definition this run pinned says which versions of the stop flow it takes.
+        let list = flows
+            .flows
+            .iter()
+            .find(|f| f.id == stamp.flow_id && Some(f.version.to_string()) == stamp.flow_version)
+            .and_then(StopFlow::of)
+            .ok_or(UNAVAILABLE)
+            .and_then(|(stop, _)| stop.lists(&flows));
+        let list = match list {
+            Ok(list) => list,
+            Err(why) => {
                 return Ok(done(json!({
                     "outcome": outcome::UNAVAILABLE,
                     "leftovers": null,
-                    "reason": e.message,
+                    "reason": why,
                 })))
             }
         };
+        let leftovers = self.stoppable(&wf.project_id, &list)?;
         if leftovers == 0 {
             return Ok(done(json!({"outcome": outcome::NONE, "leftovers": 0})));
         }

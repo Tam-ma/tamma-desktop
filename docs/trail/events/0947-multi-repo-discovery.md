@@ -15,15 +15,15 @@ first PR of the multi-repo stack. It finds and records a project's repositories;
 repo and delivery per repo follow in later PRs.
 
 Finding repos is a flow, not code. `project.repos.discover` is the first shared local flow: a
-JSON definition shipped with the app (`crates/tamma-workflows/flows/`), the same in Local, Lite
-and Full, with an id and a version that every event records. Its three steps call primitives:
+JSON definition the host provides (owner ruling: definitions live only in the internal flows
+repository, never in this one, not even as a fallback), the same in Local, Lite and Full, with an id and a version that every event records. Its three steps call primitives:
 `repos.find` walks the folder, `repos.record` stores what it found, and `repos.report` tells the
-person. The flow holds every default: depth 3, the skip list, 20 000 entries, 2 seconds, and
+person. The flow holds every setting: the depth, the skip list, the entry and time limits, and
 what happens to a repo that is gone. The code holds only the floors a flow can tighten but never
 loosen: depth 6, 50 000 entries, 10 seconds, never follow a link, never leave the project folder,
 never go inside a repo already found. A request above a floor gets the floor, and the output says
 which limit stopped the scan. The flow runs after a project is added, when a project is opened
-(skipped within 10 minutes of a finished run), and when the person asks.
+(skipped for a while after a finished run, as the definition says), and when the person asks.
 
 Repos live in a new `project_repos` table (threads schema 7) with name, path, default branch and
 remote URL. Paths and remote URLs stay in local tables and local replies: events and run outputs

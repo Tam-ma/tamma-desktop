@@ -877,8 +877,10 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     common::git(&root.join("web"), &["init", "-q", "-b", "main"]);
     wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
     wf.set_repo_registry(Arc::new(KeepsAll));
+    // A made-up flow, provided by the test (the app ships no definition).
+    wf.set_shared_flows(common::sample_flows(&[]));
     wf.shared_flow_run(
-        json!({"flow_id": tamma_workflows::shared_flows::REPOS_DISCOVER, "project_id": "proj", "trigger": "project-added", "wait": true}),
+        json!({"flow_id": "sample.repos.scan", "project_id": "proj", "trigger": "project-added", "wait": true}),
         "local:test",
     )
     .unwrap();
@@ -911,6 +913,12 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     std::mem::forget(record(4_191_903));
     std::mem::forget(record(4_191_904));
     os.seen.lock().unwrap().insert(4_191_904, Seen::Unknown);
+    // The run ends with no stop flow provided (SHARED_FLOW.DEFINITION.UNAVAILABLE), then one is.
+    wf.drive("run-gone").unwrap_err();
+    wf.set_shared_flows(common::sample_flows(&[(
+        tamma_workflows::processes::STOP_FLOW,
+        &common::sample_stop(),
+    )]));
     let stop = || {
         wf.shared_flow_run(
             json!({"flow_id": tamma_workflows::processes::STOP_FLOW, "project_id": "proj", "trigger": "person-request", "wait": true}),
@@ -924,10 +932,11 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
 
     // The machine's load (#959): a heavy step at the gate (MACHINE.LOAD.HELD, here going on
     // with an unknown reading) and a check run (MACHINE.LOAD.CHECKED).
-    wf.set_load_gate(
-        Arc::new(NoLoad),
-        tamma_workflows::shared_flows::loaded().clone(),
-    );
+    wf.set_shared_flows(common::sample_flows(&[(
+        tamma_workflows::machine::CHECK_FLOW,
+        &common::sample_check(),
+    )]));
+    wf.set_load_gate(Arc::new(NoLoad));
     wf.heavy_step(None, tamma_workflows::machine::HeavyKind::TestRun, || ())
         .unwrap();
     wf.shared_flow_run(
@@ -1254,6 +1263,8 @@ fn every_emitted_event_appends_to_a_real_store() {
     }
     let off = first("SHARED_FLOW.DEFINITION.DISABLED");
     assert_eq!(off["flowId"], "broken.flow", "{off}");
+    let absent = first("SHARED_FLOW.DEFINITION.UNAVAILABLE");
+    assert_eq!(absent["trigger"], "run-ended", "{absent}");
 
     // Coverage: every event literal in the runtime source was produced by the scenario.
     let re = regex::Regex::new(r#""([A-Z][A-Z0-9_]*\.[A-Z][A-Z0-9_]*\.[A-Z][A-Z0-9_]*)""#).unwrap();

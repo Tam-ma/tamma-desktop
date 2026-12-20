@@ -5469,14 +5469,13 @@ pub async fn daemon_call<R: tauri::Runtime>(
 mod tests {
     use super::*;
 
-    /// Desktop names the discovery flow by the id the daemon ships it under.
+    /// Desktop names the discovery flow by the id the daemon starts it under.
     #[test]
-    fn the_discovery_flow_id_is_the_shipped_one() {
+    fn the_discovery_flow_id_is_the_daemons() {
         assert_eq!(
             REPOS_DISCOVER_FLOW,
             tamma_workflows::shared_flows::REPOS_DISCOVER
         );
-        assert!(tamma_workflows::shared_flows::shared_flow(REPOS_DISCOVER_FLOW).is_some());
     }
 
     fn op(v: Value) -> Result<DaemonOp, serde_json::Error> {

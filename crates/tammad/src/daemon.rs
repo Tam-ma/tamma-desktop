@@ -843,10 +843,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         wf.set_thread_states(threads.clone());
         // The Orchestrator's gate before heavy steps, with machine.load.check's limits.
         if config.load_gate {
-            wf.set_load_gate(
-                tamma_workflows::machine::OsLoad::shared(),
-                tamma_workflows::shared_flows::loaded().clone(),
-            );
+            wf.set_load_gate(tamma_workflows::machine::OsLoad::shared());
         }
         wf.set_thread_switch_source(threads.clone());
         wf.set_project_host(Arc::new(crate::handoff_host::ThreadsHost {

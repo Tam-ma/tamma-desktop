@@ -50,7 +50,23 @@ read, tickets leave the line through a guard, a CPU share needs a 200 ms window,
 are read newest first and capped per project, and the brain's project checks are heavy steps
 too. The engine API stays at 2: #965, #966 and #967 ship in the same release.
 
+Re-check: the gate reused its last reading for any step, so one project's free disk could stand
+in for another's full one; a reading is now kept for the volumes it was taken of. Leftovers are
+counted with the stop flow's own list, so the check never promises a stop that flow would not
+make, and `leftovers_stop_started` is said only for a new run. The stop flow's id is a
+parameter, declared in `requires.flows` with a version range. A full disk always fails the step,
+whatever the flow says. The kinds a thread keeps and the kind each family of checks counts as
+moved into the definitions. Limits are an enum, so an unknown name has nothing to fall back to.
+
+No definition ships in this repository (owner ruling). The gate looks the check up for each
+step; with none provided, heavy steps go on under the code's floors and an event says so once.
+
 ## What we learned
+A cached reading needs its key: what was read belongs with when it was read.
+
+Two flows that must agree on a set (what is left over) should share one definition of it: ask
+the flow that acts, never keep a second copy of its rule.
+
 A gate that reads the real machine must not reach the test suites by default. Make it the
 host's choice, and give the tests a scripted source.
 

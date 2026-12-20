@@ -217,11 +217,12 @@ impl tamma_workflows::machine::LoadSource for Memory {
     }
 }
 
-/// A sample load check written for this test: under 1 GiB free the step fails at once.
+/// A sample load check written for this test: under 1 GiB free the step fails
+/// after the shortest wait the code allows.
 const SAMPLE_CHECK: &str = r#"{
   "id": "machine.load.check",
   "version": "1.0.0",
-  "requires": {"engine": ">=2"},
+  "requires": {"engine": ">=2", "flows": {"project.processes.stop": "^1.0"}},
   "title": "Sample load check",
   "description": "A test sample.",
   "triggers": {"person-request": {}},
@@ -233,12 +234,13 @@ const SAMPLE_CHECK: &str = r#"{
                 "max_heavy_steps": 4,
                 "heavy": {"test_run": {"max": 4}, "build": {"max": 4},
                           "mutation_run": {"max": 4}, "browser": {"max": 4}},
-                "queue_wait_ms": 0, "recheck_ms": 1000,
+                "checks": {"tests": "test_run"},
+                "queue_wait_ms": 1000, "recheck_ms": 250,
                 "on_unknown": {"cpu": "proceed", "memory": "proceed", "disk": "proceed"},
                 "on_timeout": {"cpu": "proceed", "memory": "fail", "disk": "proceed",
                                "heavy_steps": "proceed"}}},
     {"kind": "action", "stage_id": "leftovers", "action": "load.leftovers",
-     "params": {"stop_on": []}},
+     "params": {"flow": "project.processes.stop", "stop_on": []}},
     {"kind": "action", "stage_id": "report", "action": "load.report", "params": {}}
   ]
 }"#;
@@ -247,7 +249,8 @@ fn gated(available_mb: u64) -> impl FnOnce(&tamma_workflows::Workflows) {
     move |wf| {
         let flows = tamma_workflows::shared_flows::load(&[("machine.load.check", SAMPLE_CHECK)]);
         assert!(flows.broken.is_empty(), "{:?}", flows.broken);
-        wf.set_load_gate(Arc::new(Memory(available_mb)), flows);
+        wf.set_shared_flows(flows);
+        wf.set_load_gate(Arc::new(Memory(available_mb)));
     }
 }
 

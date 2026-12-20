@@ -84,6 +84,22 @@ it("Scan again runs the shared flow as a person request and reports a scan that 
   expect(screen.getByTestId("project-repos-limited")).toHaveTextContent(en["repos.limited"]);
 });
 
+it("Scan again when the search flow is not on this computer says so in a plain line, with no alert", async () => {
+  host({
+    project_repos_list: () => ({ repos: [WEB] }),
+    project_repos_discover: () => ({ flow_id: "project.repos.discover", skipped: true, reason: "flow_unavailable", workflow_id: null }),
+  });
+  render(ProjectRepos, { projectId: "p" });
+  await screen.findAllByTestId("project-repo");
+  expect(screen.queryByTestId("project-repos-scan-off")).toBeNull();
+  await fireEvent.click(screen.getByTestId("project-repos-scan"));
+  expect(await screen.findByTestId("project-repos-scan-off")).toHaveTextContent(en["repos.scanOff"]);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByTestId("project-repos-pending")).toBeNull();
+  // The list is still shown, and Add by path still works.
+  expect(screen.getAllByTestId("project-repo")).toHaveLength(1);
+});
+
 it.each([
   ["waiting", en["repos.waiting"]],
   ["running", en["repos.running"]],

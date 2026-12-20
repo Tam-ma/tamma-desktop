@@ -19,14 +19,15 @@ use common::Harness;
 use serde_json::{json, Value};
 use tamma_core::long_lived::{recording, started, RecordSink, Spawned};
 use tamma_workflows::machine::{
-    BusyProcess, HeavyKind, LoadReading, LoadSource, Memory, Unreadable, VolumeFree, VolumeRole,
-    CEILINGS, CHECKED_EVENT, CHECK_FLOW, HELD_EVENT,
+    BusyProcess, HeavyKind, HeavyStep, LoadReading, LoadSource, Memory, Unreadable, VolumeFree,
+    VolumeRole, CEILINGS, CHECKED_EVENT, CHECK_FLOW, HELD_EVENT,
 };
 use tamma_workflows::processes::{
     ProcessControl, ProcessKind, ProcessOwner, Seen, Signal, Target, ThreadStates, STOPPED_EVENT,
+    STOP_FLOW,
 };
 use tamma_workflows::shared_flows::{
-    load, loaded, primitive, Loaded, DISABLED_EVENT, ENGINE_API_VERSION,
+    load, load_for_engine, primitive, Loaded, DISABLED_EVENT, UNAVAILABLE_EVENT,
 };
 use tamma_workflows::Workflows;
 
@@ -37,6 +38,10 @@ const AGENT: u32 = 4_191_919;
 const STRANGER: u32 = 4_191_923;
 const OTHERS: u32 = 4_191_929;
 const OTHERS_AGENT: u32 = 4_191_931;
+/// The sample check's longest wait, its look-again time and its read timeout.
+const WAIT: i64 = 90_000;
+const LOOK: i64 = 3_000;
+const READ_TIMEOUT: i64 = 1_500;
 
 /// A scripted machine: what the next read says. A read can be made to hang until let go.
 #[derive(Debug)]
@@ -158,18 +163,26 @@ fn full_disk() -> LoadReading {
 #[derive(Debug, Default)]
 struct Os {
     alive: Mutex<std::collections::HashMap<u32, u64>>,
+    /// Ids the OS can say nothing about.
+    unknown: Mutex<std::collections::HashSet<u32>>,
+    /// Whether this is a later boot.
+    rebooted: Mutex<bool>,
 }
 
 impl Os {
     fn with(entries: &[(u32, u64)]) -> Arc<Self> {
         Arc::new(Self {
             alive: Mutex::new(entries.iter().copied().collect()),
+            ..Self::default()
         })
     }
 }
 
 impl ProcessControl for Os {
     fn seen(&self, pid: u32) -> Seen {
+        if self.unknown.lock().unwrap().contains(&pid) {
+            return Seen::Unknown;
+        }
         self.alive
             .lock()
             .unwrap()
@@ -190,7 +203,12 @@ impl ProcessControl for Os {
         self.seen(pid).gone_for(start)
     }
     fn boot_id(&self) -> Option<String> {
-        Some("boot-1".into())
+        let boot = if *self.rebooted.lock().unwrap() {
+            "boot-2"
+        } else {
+            "boot-1"
+        };
+        Some(boot.into())
     }
 }
 
@@ -211,23 +229,34 @@ fn open(h: &Harness) -> Workflows {
     let wf = h.open();
     let root = h.base.join("shop");
     std::fs::create_dir_all(&root).unwrap();
+    wf.set_shared_flows(flows());
     wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
     wf
 }
 
-fn check_in(wf: &Workflows, flows: &Loaded, trigger: &str) -> Value {
+/// The made-up check and stop flow, as the host provides them.
+fn flows() -> Loaded {
+    flows_of(&common::sample_check(), &common::sample_stop())
+}
+
+fn flows_of(check: &Value, stop: &Value) -> Loaded {
+    common::sample_flows(&[(CHECK_FLOW, check), (STOP_FLOW, stop)])
+}
+
+/// Turns the gate on over `source`, with `flows` provided.
+fn gate(wf: &Workflows, source: Arc<Machine>, flows: Loaded) {
+    wf.set_shared_flows(flows);
+    wf.set_load_gate(source);
+}
+
+fn check(wf: &Workflows, trigger: &str) -> Value {
     let out = wf
-        .shared_flow_run_in(
-            flows,
+        .shared_flow_run(
             json!({"flow_id": CHECK_FLOW, "project_id": "proj", "trigger": trigger, "wait": true}),
             "local:test",
         )
         .unwrap();
     common::status(wf, out["workflow_id"].as_str().unwrap())
-}
-
-fn check(wf: &Workflows, trigger: &str) -> Value {
-    check_in(wf, loaded(), trigger)
 }
 
 struct ForRun {
@@ -276,7 +305,7 @@ fn live_run(wf: &Workflows, project: &str) -> String {
     wf.ask_person_for_tests("effect:project.repos.record");
     let out = wf
         .shared_flow_run(
-            json!({"flow_id": "project.repos.discover", "project_id": project, "trigger": "person-request", "wait": true}),
+            json!({"flow_id": common::SAMPLE_SCAN, "project_id": project, "trigger": "person-request", "wait": true}),
             "local:test",
         )
         .unwrap();
@@ -307,7 +336,8 @@ fn each_busy_process_is_tied_to_what_started_it_as_this_project_may_see_it() {
     use_os(&wf, &os);
     let mine = live_run(&wf, "proj");
     let theirs = live_run(&wf, "other");
-    wf.set_load_gate(
+    gate(
+        &wf,
         Machine::new(LoadReading {
             busiest: Ok(vec![
                 busy(RECORDED),
@@ -319,7 +349,7 @@ fn each_busy_process_is_tied_to_what_started_it_as_this_project_may_see_it() {
             ]),
             ..calm()
         }),
-        loaded().clone(),
+        flows(),
     );
     recorded(&wf, "proj", &mine, RECORDED);
     recorded(&wf, "other", &theirs, OTHERS);
@@ -352,7 +382,7 @@ fn each_busy_process_is_tied_to_what_started_it_as_this_project_may_see_it() {
     })));
     assert!(owners.contains(&&json!({"by": "agent_turn", "workflow_id": mine})));
     // Both runs are live: nothing is left over, nothing stopped.
-    assert_eq!(read["leftovers"], 0);
+    assert_eq!(run["outputs"]["leftovers"]["leftovers"], 0);
     assert_eq!(run["outputs"]["judge"]["outcome"], "ok");
     assert_eq!(run["outputs"]["leftovers"]["outcome"], "none");
     // No process id, and nothing of the other project, leaves the step or its event.
@@ -373,12 +403,13 @@ fn a_reused_id_is_tied_to_neither_the_run_nor_the_turn_that_had_it() {
     let os = Os::with(&[(RECORDED, 111), (AGENT, 222)]);
     use_os(&wf, &os);
     let mine = live_run(&wf, "proj");
-    wf.set_load_gate(
+    gate(
+        &wf,
         Machine::new(LoadReading {
             busiest: Ok(vec![busy(RECORDED), busy(AGENT)]),
             ..calm()
         }),
-        loaded().clone(),
+        flows(),
     );
     recorded(&wf, "proj", &mine, RECORDED);
     let _agent = {
@@ -403,11 +434,11 @@ fn a_person_request_stops_leftovers() {
     let wf = open(&h);
     let os = Os::with(&[(RECORDED, 111)]);
     use_os(&wf, &os);
-    wf.set_load_gate(Machine::new(calm()), loaded().clone());
+    gate(&wf, Machine::new(calm()), flows());
     recorded(&wf, "proj", "run-gone", RECORDED);
 
     let run = check(&wf, "person-request");
-    assert_eq!(run["outputs"]["read"]["leftovers"], 1);
+    assert_eq!(run["outputs"]["leftovers"]["leftovers"], 1);
     assert_eq!(run["outputs"]["leftovers"]["outcome"], "stop_started");
     let stopped = h.events_of(STOPPED_EVENT);
     assert_eq!(stopped.len(), 1);
@@ -427,12 +458,12 @@ fn a_status_or_chat_request_only_reports_leftovers() {
     let wf = open(&h);
     let os = Os::with(&[(RECORDED, 111)]);
     use_os(&wf, &os);
-    wf.set_load_gate(Machine::new(calm()), loaded().clone());
+    gate(&wf, Machine::new(calm()), flows());
     recorded(&wf, "proj", "run-gone", RECORDED);
 
     for trigger in ["status-request", "chat-request"] {
         let run = check(&wf, trigger);
-        assert_eq!(run["outputs"]["read"]["leftovers"], 1);
+        assert_eq!(run["outputs"]["leftovers"]["leftovers"], 1);
         assert_eq!(
             run["outputs"]["leftovers"]["outcome"], "reported",
             "{trigger}"
@@ -479,14 +510,14 @@ fn a_threads_preview_is_a_leftover_only_once_its_thread_is_closed() {
         .insert("thread-2".into(), false);
     *threads.failing.lock().unwrap() = Some("thread-2".into());
     wf.set_thread_states(threads.clone());
-    wf.set_load_gate(Machine::new(calm()), loaded().clone());
+    gate(&wf, Machine::new(calm()), flows());
     recorded_for(&wf, "proj", "run-gone", Some("thread-1"), RECORDED);
     recorded_for(&wf, "proj", "run-gone", Some("thread-2"), AGENT);
 
     let run = check(&wf, "status-request");
-    assert_eq!(run["outputs"]["read"]["leftovers"], 0);
+    assert_eq!(run["outputs"]["leftovers"]["leftovers"], 0);
     let run = check(&wf, "person-request");
-    assert_eq!(run["outputs"]["read"]["leftovers"], 0);
+    assert_eq!(run["outputs"]["leftovers"]["leftovers"], 0);
     assert!(h.events_of(STOPPED_EVENT).is_empty());
     assert_eq!(os.seen(RECORDED), Seen::Alive(111));
 
@@ -496,7 +527,7 @@ fn a_threads_preview_is_a_leftover_only_once_its_thread_is_closed() {
         .unwrap()
         .insert("thread-1".into(), false);
     let run = check(&wf, "status-request");
-    assert_eq!(run["outputs"]["read"]["leftovers"], 1);
+    assert_eq!(run["outputs"]["leftovers"]["leftovers"], 1);
     assert_eq!(run["outputs"]["leftovers"]["outcome"], "reported");
     let run = check(&wf, "person-request");
     assert_eq!(run["outputs"]["leftovers"]["outcome"], "stop_started");
@@ -508,18 +539,14 @@ fn a_threads_preview_is_a_leftover_only_once_its_thread_is_closed() {
     *threads.failing.lock().unwrap() = None;
     threads.open.lock().unwrap().remove("thread-2");
     let run = check(&wf, "status-request");
-    assert_eq!(run["outputs"]["read"]["leftovers"], 1);
+    assert_eq!(run["outputs"]["leftovers"]["leftovers"], 1);
 }
 
-/// The shipped check with the `read` and `judge` parameters changed.
+/// The sample check with its steps changed.
 fn flows_with(edit: impl FnOnce(&mut Value)) -> Loaded {
-    let mut def: Value =
-        serde_json::from_str(include_str!("../flows/machine.load.check/1.0.0.json")).unwrap();
+    let mut def = common::sample_check();
     edit(&mut def["stages"]);
-    let text = def.to_string();
-    let flows = load(&[(CHECK_FLOW, text.as_str())]);
-    assert!(flows.broken.is_empty(), "{:?}", flows.broken);
-    flows
+    flows_of(&def, &common::sample_stop())
 }
 
 fn judge_with(edit: impl FnOnce(&mut Value)) -> Loaded {
@@ -532,10 +559,10 @@ fn a_flow_that_lists_no_stop_trigger_never_stops() {
     let wf = open(&h);
     let os = Os::with(&[(RECORDED, 111)]);
     use_os(&wf, &os);
-    wf.set_load_gate(Machine::new(calm()), loaded().clone());
+    gate(&wf, Machine::new(calm()), flows());
     recorded(&wf, "proj", "run-gone", RECORDED);
-    let flows = flows_with(|s| s[2]["params"]["stop_on"] = json!([]));
-    let run = check_in(&wf, &flows, "person-request");
+    wf.set_shared_flows(flows_with(|s| s[2]["params"]["stop_on"] = json!([])));
+    let run = check(&wf, "person-request");
     assert_eq!(run["outputs"]["leftovers"]["outcome"], "reported");
     assert_eq!(os.seen(RECORDED), Seen::Alive(111));
 }
@@ -584,7 +611,8 @@ fn hold_a_place(
 fn steps_take_places_first_in_first_out_up_to_the_flows_count() {
     let h = Harness::new();
     let wf = open(&h);
-    wf.set_load_gate(
+    gate(
+        &wf,
         Machine::new(calm()),
         judge_with(|p| p["max_heavy_steps"] = json!(1)),
     );
@@ -618,7 +646,8 @@ fn each_kind_has_its_own_count() {
         let wf = open(&h);
         let name = serde_json::to_value(kind).unwrap();
         let name = name.as_str().unwrap().to_owned();
-        wf.set_load_gate(
+        gate(
+            &wf,
             Machine::new(calm()),
             judge_with(|p| {
                 p["max_heavy_steps"] = json!(16);
@@ -644,7 +673,8 @@ fn each_kind_has_its_own_count() {
 fn a_step_inside_a_heavy_step_of_the_same_run_uses_its_place() {
     let h = Harness::new();
     let wf = open(&h);
-    wf.set_load_gate(
+    gate(
+        &wf,
         Machine::new(calm()),
         judge_with(|p| p["max_heavy_steps"] = json!(1)),
     );
@@ -662,7 +692,7 @@ fn a_held_step_goes_on_once_the_machine_meets_the_flows_limits() {
     let h = Harness::new();
     let wf = open(&h);
     let machine = Machine::new(low_memory());
-    wf.set_load_gate(machine.clone(), loaded().clone());
+    gate(&wf, machine.clone(), flows());
     let step = {
         let wf = wf.clone();
         std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 1))
@@ -673,10 +703,10 @@ fn a_held_step_goes_on_once_the_machine_meets_the_flows_limits() {
     assert_eq!(held["flowVersion"], "1.0.0");
     // Memory frees up; the next look (the flow's recheck_ms) lets it in.
     machine.set(calm());
-    later(&h, &wf, 5_000);
+    later(&h, &wf, LOOK);
     assert_eq!(step.join().unwrap().unwrap(), 1);
     let released = wait_for(&h, "released");
-    assert_eq!(released["waitedMs"], 5_000);
+    assert_eq!(released["waitedMs"], LOOK);
     assert_eq!(released["over"], json!(["memory"]));
 }
 
@@ -684,7 +714,8 @@ fn a_held_step_goes_on_once_the_machine_meets_the_flows_limits() {
 fn a_held_step_waits_out_the_flows_wait_and_names_every_crossed_limit() {
     let h = Harness::new();
     let wf = open(&h);
-    wf.set_load_gate(
+    gate(
+        &wf,
         Machine::new(low_memory()),
         judge_with(|p| {
             p["max_heavy_steps"] = json!(1);
@@ -732,7 +763,8 @@ fn a_held_step_waits_out_the_flows_wait_and_names_every_crossed_limit() {
 fn after_one_step_waited_a_limit_out_the_next_waits_one_look() {
     let h = Harness::new();
     let wf = open(&h);
-    wf.set_load_gate(
+    gate(
+        &wf,
         Machine::new(low_memory()),
         judge_with(|p| {
             p["queue_wait_ms"] = json!(120_000);
@@ -761,13 +793,13 @@ fn after_one_step_waited_a_limit_out_the_next_waits_one_look() {
 fn a_full_disk_the_flow_waited_out_fails_the_step() {
     let h = Harness::new();
     let wf = open(&h);
-    wf.set_load_gate(Machine::new(full_disk()), loaded().clone());
+    gate(&wf, Machine::new(full_disk()), flows());
     let step = {
         let wf = wf.clone();
         std::thread::spawn(move || wf.heavy_step(None, HeavyKind::Build, || 1))
     };
     wait_for(&h, "held");
-    later(&h, &wf, 600_000);
+    later(&h, &wf, WAIT);
     let err = step.join().unwrap().unwrap_err();
     assert_eq!(err.stable_code(), Some("MACHINE.LOAD.BUSY"));
     assert_eq!(wait_for(&h, "failed")["over"], json!(["disk"]));
@@ -782,7 +814,7 @@ fn an_unreadable_value_goes_on_with_an_event_or_holds_as_the_flow_says() {
         ..calm()
     };
     let machine = Machine::new(no_load);
-    wf.set_load_gate(machine.clone(), loaded().clone());
+    gate(&wf, machine.clone(), flows());
     wf.heavy_step(None, HeavyKind::TestRun, || ()).unwrap();
     let went = wait_for(&h, "proceeded_unknown");
     assert_eq!(went["unknown"], json!(["cpu"]));
@@ -790,7 +822,8 @@ fn an_unreadable_value_goes_on_with_an_event_or_holds_as_the_flow_says() {
 
     let h = Harness::new();
     let wf = open(&h);
-    wf.set_load_gate(
+    gate(
+        &wf,
         machine,
         judge_with(|p| p["on_unknown"]["cpu"] = json!("hold")),
     );
@@ -799,7 +832,7 @@ fn an_unreadable_value_goes_on_with_an_event_or_holds_as_the_flow_says() {
         std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 3))
     };
     assert_eq!(wait_for(&h, "held")["over"], json!(["cpu"]));
-    later(&h, &wf, 600_000);
+    later(&h, &wf, WAIT);
     assert_eq!(step.join().unwrap().unwrap(), 3);
     assert_eq!(wait_for(&h, "waited_out")["over"], json!(["cpu"]));
 }
@@ -811,21 +844,21 @@ fn a_read_that_hangs_times_out_unreadable_off_the_gates_lock_on_one_thread() {
     let machine = Machine::new(calm());
     let started = machine.on_read();
     let hold = machine.hang();
-    wf.set_load_gate(machine.clone(), loaded().clone());
+    gate(&wf, machine.clone(), flows());
     let step = {
         let wf = wf.clone();
         std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 1))
     };
     started.recv().unwrap();
     // The flow's read_timeout_ms passes with the read still hanging.
-    later(&h, &wf, 2_000);
+    later(&h, &wf, READ_TIMEOUT);
     assert_eq!(step.join().unwrap().unwrap(), 1);
     let went = wait_for(&h, "proceeded_unknown");
     assert_eq!(went["unknown"], json!(["cpu", "memory", "disk"]));
-    assert_eq!(went["waitedMs"], 2_000);
+    assert_eq!(went["waitedMs"], READ_TIMEOUT);
     // The next look (past the flow's recheck_ms) joins the read still in flight instead of
     // starting a second one; it times out on its own deadline.
-    h.clock.advance(5_000);
+    h.clock.advance(LOOK);
     let (done, through) = channel();
     let again = {
         let wf = wf.clone();
@@ -838,7 +871,7 @@ fn a_read_that_hangs_times_out_unreadable_off_the_gates_lock_on_one_thread() {
     // The step takes its deadline when it reads, which this thread cannot see: move the clock
     // past it until the step says it is through (each move wakes the gate).
     loop {
-        later(&h, &wf, 2_000);
+        later(&h, &wf, READ_TIMEOUT);
         if through.recv_timeout(Duration::from_millis(20)).is_ok() {
             break;
         }
@@ -855,16 +888,20 @@ fn the_queues_wait_holds_while_a_read_hangs() {
     let machine = Machine::new(calm());
     let started = machine.on_read();
     let hold = machine.hang();
-    wf.set_load_gate(machine, judge_with(|p| p["queue_wait_ms"] = json!(500)));
+    gate(
+        &wf,
+        machine,
+        judge_with(|p| p["queue_wait_ms"] = json!(1_000)),
+    );
     let step = {
         let wf = wf.clone();
         std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 1))
     };
     started.recv().unwrap();
-    // Not the read's 2 s: the step decides when the queue's 500 ms are up.
-    later(&h, &wf, 500);
+    // Not the read's own timeout: the step decides when the queue's 1 s is up.
+    later(&h, &wf, 1_000);
     assert_eq!(step.join().unwrap().unwrap(), 1);
-    assert_eq!(wait_for(&h, "proceeded_unknown")["waitedMs"], 500);
+    assert_eq!(wait_for(&h, "proceeded_unknown")["waitedMs"], 1_000);
     drop(hold);
 }
 
@@ -874,7 +911,8 @@ fn the_gate_reads_the_volumes_the_flow_names() {
     let wf = open(&h);
     let machine = Machine::new(calm());
     let reads = machine.on_read();
-    wf.set_load_gate(
+    gate(
+        &wf,
         machine,
         flows_with(|s| s[0]["params"]["volumes"] = json!(["tamma_home"])),
     );
@@ -887,7 +925,7 @@ fn a_cancelled_run_and_a_shutdown_leave_the_queue_at_once() {
     let (h, _repo) = Harness::new().with_git();
     let wf = open(&h);
     let run = live_run(&wf, "proj");
-    wf.set_load_gate(Machine::new(low_memory()), loaded().clone());
+    gate(&wf, Machine::new(low_memory()), flows());
     let step = {
         let (wf, run) = (wf.clone(), run.clone());
         std::thread::spawn(move || wf.heavy_step(Some(&run), HeavyKind::Browser, || 1))
@@ -924,7 +962,7 @@ fn a_flow_asking_past_the_ceilings_gets_them_at_the_gate() {
         p["max_heavy_steps"] = json!(0);
         p["recheck_ms"] = json!(1);
     });
-    wf.set_load_gate(machine.clone(), flows.clone());
+    gate(&wf, machine.clone(), flows);
     // Zero places would hold every step forever: the floor is one.
     let (inside, go, first) = hold_a_place(&wf, None, HeavyKind::TestRun);
     inside.recv().unwrap();
@@ -941,20 +979,20 @@ fn a_flow_asking_past_the_ceilings_gets_them_at_the_gate() {
     first.join().unwrap();
     assert_eq!(second.join().unwrap().unwrap(), 2);
     assert_eq!(machine.reads(), reads, "no new read inside 250 ms");
-    let run = check_in(&wf, &flows, "person-request");
+    let run = check(&wf, "person-request");
     let applied = &run["outputs"]["judge"]["applied"];
     assert_eq!(applied["max_heavy_steps"], 1);
     assert_eq!(applied["recheck_ms"], CEILINGS.min_recheck_ms);
 }
 
 #[test]
-fn a_broken_or_missing_flow_gates_with_the_codes_ceilings_and_says_so() {
+fn a_broken_flow_gates_with_the_codes_ceilings_and_says_so() {
     let h = Harness::new();
     let wf = open(&h);
     // Off the host's choice: no gate, nothing held.
     assert_eq!(wf.heavy_step(None, HeavyKind::TestRun, || 1).unwrap(), 1);
     let below_floor = Machine::new(low_memory());
-    wf.set_load_gate(below_floor.clone(), load(&[(CHECK_FLOW, "{\"id\": ")]));
+    gate(&wf, below_floor.clone(), load(&[(CHECK_FLOW, "{\"id\": ")]));
     let step = {
         let wf = wf.clone();
         std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 2))
@@ -987,7 +1025,7 @@ fn a_held_step_whose_project_has_leftovers_starts_their_stop_once() {
     let mine = live_run(&wf, "proj");
     recorded(&wf, "proj", "run-gone", RECORDED);
     let machine = Machine::new(low_memory());
-    wf.set_load_gate(machine.clone(), loaded().clone());
+    gate(&wf, machine.clone(), flows());
     let step = {
         let wf = wf.clone();
         std::thread::spawn(move || wf.heavy_step(Some(&mine), HeavyKind::TestRun, || 1))
@@ -1004,10 +1042,10 @@ fn a_held_step_whose_project_has_leftovers_starts_their_stop_once() {
     assert_eq!(stopped["outcome"], "stopped");
     assert_eq!(os.seen(RECORDED), Seen::Gone);
     // Further looks of the same hold start nothing more.
-    later(&h, &wf, 5_000);
-    later(&h, &wf, 5_000);
+    later(&h, &wf, LOOK);
+    later(&h, &wf, LOOK);
     machine.set(calm());
-    later(&h, &wf, 5_000);
+    later(&h, &wf, LOOK);
     assert_eq!(step.join().unwrap().unwrap(), 1);
     wait_for(&h, "released");
     let starts = h
@@ -1028,7 +1066,8 @@ fn a_hold_starts_no_stop_unless_the_flow_lists_it() {
     let mine = live_run(&wf, "proj");
     recorded(&wf, "proj", "run-gone", RECORDED);
     let machine = Machine::new(low_memory());
-    wf.set_load_gate(
+    gate(
+        &wf,
         machine.clone(),
         flows_with(|s| s[2]["params"]["stop_on"] = json!(["person-request"])),
     );
@@ -1038,7 +1077,7 @@ fn a_hold_starts_no_stop_unless_the_flow_lists_it() {
     };
     wait_for(&h, "held");
     machine.set(calm());
-    later(&h, &wf, 5_000);
+    later(&h, &wf, LOOK);
     assert_eq!(step.join().unwrap().unwrap(), 1);
     assert!(h
         .events_of(HELD_EVENT)
@@ -1054,7 +1093,8 @@ fn a_flow_naming_no_volume_still_reads_tammas_own() {
     let wf = open(&h);
     let machine = Machine::new(calm());
     let reads = machine.on_read();
-    wf.set_load_gate(
+    gate(
+        &wf,
         machine,
         flows_with(|s| s[0]["params"]["volumes"] = json!([])),
     );
@@ -1067,7 +1107,7 @@ fn a_flow_naming_no_volume_still_reads_tammas_own() {
 #[test]
 fn a_failed_lookup_leaves_the_value_unknown_and_never_fails_the_step() {
     for (flows, held) in [
-        (loaded().clone(), false),
+        (flows(), false),
         (
             judge_with(|p| p["on_unknown"]["disk"] = json!("hold")),
             true,
@@ -1082,7 +1122,7 @@ fn a_failed_lookup_leaves_the_value_unknown_and_never_fails_the_step() {
                 "the project store is busy",
             ))
         }));
-        wf.set_load_gate(Machine::new(calm()), flows);
+        gate(&wf, Machine::new(calm()), flows);
         let step = {
             let wf = wf.clone();
             std::thread::spawn(move || wf.heavy_step(Some(&mine), HeavyKind::Build, || 7))
@@ -1091,8 +1131,8 @@ fn a_failed_lookup_leaves_the_value_unknown_and_never_fails_the_step() {
         assert_eq!(failed["projectId"], "proj");
         if held {
             assert_eq!(wait_for(&h, "held")["over"], json!(["disk"]));
-            // The shipped check fails a step whose disk it waited out.
-            later(&h, &wf, 600_000);
+            // The sample check fails a step whose disk it waited out.
+            later(&h, &wf, WAIT);
             let err = step.join().unwrap().unwrap_err();
             assert_eq!(err.stable_code(), Some("MACHINE.LOAD.BUSY"));
         } else {
@@ -1114,7 +1154,7 @@ fn a_read_that_panics_is_unreadable() {
     machine
         .panics
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    wf.set_load_gate(machine.clone(), loaded().clone());
+    gate(&wf, machine.clone(), flows());
     wf.heavy_step(None, HeavyKind::TestRun, || ()).unwrap();
     let went = wait_for(&h, "proceeded_unknown");
     assert_eq!(went["unknown"], json!(["cpu", "memory", "disk"]));
@@ -1122,7 +1162,7 @@ fn a_read_that_panics_is_unreadable() {
     machine
         .panics
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    h.clock.advance(5_000);
+    h.clock.advance(LOOK);
     wf.heavy_step(None, HeavyKind::TestRun, || ()).unwrap();
     assert_eq!(machine.reads(), 2);
 }
@@ -1133,7 +1173,8 @@ fn a_read_that_panics_is_unreadable() {
 fn memory_and_disk_follow_the_flows_timeout_and_unknown_rules() {
     let h = Harness::new();
     let wf = open(&h);
-    wf.set_load_gate(
+    gate(
+        &wf,
         Machine::new(low_memory()),
         judge_with(|p| p["on_timeout"]["memory"] = json!("fail")),
     );
@@ -1142,7 +1183,7 @@ fn memory_and_disk_follow_the_flows_timeout_and_unknown_rules() {
         std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 1))
     };
     wait_for(&h, "held");
-    later(&h, &wf, 600_000);
+    later(&h, &wf, WAIT);
     let err = step.join().unwrap().unwrap_err();
     assert_eq!(err.stable_code(), Some("MACHINE.LOAD.BUSY"));
     assert_eq!(wait_for(&h, "failed")["over"], json!(["memory"]));
@@ -1165,7 +1206,8 @@ fn memory_and_disk_follow_the_flows_timeout_and_unknown_rules() {
     ] {
         let h = Harness::new();
         let wf = open(&h);
-        wf.set_load_gate(
+        gate(
+            &wf,
             Machine::new(reading),
             judge_with(|p| p["on_unknown"][limit] = json!("hold")),
         );
@@ -1174,8 +1216,8 @@ fn memory_and_disk_follow_the_flows_timeout_and_unknown_rules() {
             std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 2))
         };
         assert_eq!(wait_for(&h, "held")["over"], json!([limit]), "{limit}");
-        later(&h, &wf, 600_000);
-        // Waited out, as the shipped check says: memory goes on, disk fails.
+        later(&h, &wf, WAIT);
+        // Waited out, as the sample check says: memory goes on, disk fails.
         let out = step.join().unwrap();
         match limit {
             "memory" => assert_eq!(out.unwrap(), 2),
@@ -1184,45 +1226,404 @@ fn memory_and_disk_follow_the_flows_timeout_and_unknown_rules() {
     }
 }
 
-/// The check is written for this engine: a definition needing a newer one is refused at
-/// load, and one needing an older one would not use what this engine gives it.
+/// A check needs the engine that has its primitives: an engine-1 build refuses it by name.
 #[test]
-fn the_check_requires_this_engine() {
-    let def: Value =
-        serde_json::from_str(include_str!("../flows/machine.load.check/1.0.0.json")).unwrap();
-    assert_eq!(def["requires"]["engine"], format!(">={ENGINE_API_VERSION}"));
+fn an_engine_one_build_refuses_a_load_check_by_name() {
+    let text = common::sample_check().to_string();
+    let flows = load_for_engine(&[(CHECK_FLOW, text.as_str())], 1);
+    assert!(flows.flow(CHECK_FLOW).is_none());
+    assert_eq!(
+        flows.broken[0].reason,
+        format!("{CHECK_FLOW} 1.0.0 needs engine >=2; this engine is 1")
+    );
+}
+
+/// Why the loader refuses the sample check once `edit` changed it.
+fn refused(edit: impl FnOnce(&mut Value)) -> String {
+    let mut def = common::sample_check();
+    edit(&mut def);
+    let text = def.to_string();
+    let flows = load(&[(CHECK_FLOW, text.as_str())]);
+    assert!(flows.flow(CHECK_FLOW).is_none(), "{text}");
+    flows.broken[0].reason.clone()
+}
+
+/// Each step needs the one whose output it reads to come before it.
+#[test]
+fn a_check_missing_a_step_or_out_of_order_is_refused() {
+    let drop_step = |i: usize| {
+        refused(move |d| {
+            d["stages"].as_array_mut().unwrap().remove(i);
+        })
+    };
+    let no_read = drop_step(0);
+    assert!(
+        no_read.contains("load.judge") && no_read.contains("load.read"),
+        "{no_read}"
+    );
+    let no_judge = drop_step(1);
+    assert!(
+        no_judge.contains("load.report") && no_judge.contains("load.judge"),
+        "{no_judge}"
+    );
+    let leftovers_first = refused(|d| d["stages"].as_array_mut().unwrap().swap(0, 2));
+    assert!(
+        leftovers_first.contains("load.leftovers"),
+        "{leftovers_first}"
+    );
+    let report_before_judge = refused(|d| d["stages"].as_array_mut().unwrap().swap(1, 3));
+    assert!(
+        report_before_judge.contains("load.report"),
+        "{report_before_judge}"
+    );
+}
+
+/// Names are checked when the definition loads: a typo never becomes a silent default.
+#[test]
+fn a_name_the_code_does_not_know_is_refused_at_load() {
+    let stop_on = refused(|d| d["stages"][2]["params"]["stop_on"] = json!(["person-requst"]));
+    assert!(stop_on.contains("person-requst"), "{stop_on}");
+    let unknown = refused(|d| d["stages"][1]["params"]["on_unknown"]["dsk"] = json!("hold"));
+    assert!(unknown.contains("dsk"), "{unknown}");
+    let family = refused(|d| d["stages"][1]["params"]["checks"]["lnt"] = json!("build"));
+    assert!(family.contains("lnt"), "{family}");
+    // The flow a step starts is one the definition declares.
+    let undeclared = refused(|d| d["requires"]["flows"] = json!({"sample.other": "^1.0"}));
+    assert!(undeclared.contains(STOP_FLOW), "{undeclared}");
+    let range = refused(|d| d["requires"]["flows"] = json!({STOP_FLOW: ">=1"}));
+    assert!(range.contains("range"), "{range}");
+}
+
+/// With no check provided, heavy steps go on under the code's own floors: a calm machine runs
+/// them all, a full disk still fails one, and an event says once that the flow is missing.
+#[test]
+fn without_a_check_heavy_steps_go_on_under_the_codes_floors_only() {
+    let h = Harness::new();
+    let wf = open(&h);
+    // Over the sample's limits (and any a flow would set), within the code's.
+    let busy_machine = Machine::new(LoadReading {
+        load_1m: Ok(8.0 * CEILINGS.max_load_per_cpu),
+        memory: Ok(Memory {
+            total_bytes: 16_384 * MB,
+            available_bytes: CEILINGS.min_free_memory_mb * MB,
+        }),
+        ..calm()
+    });
+    gate(&wf, busy_machine.clone(), Loaded::default());
+    for n in 0..3 {
+        assert_eq!(wf.heavy_step(None, HeavyKind::TestRun, || n).unwrap(), n);
+    }
+    assert!(h.events_of(HELD_EVENT).is_empty());
+    let said = h.events_of(UNAVAILABLE_EVENT);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0]["flowId"], CHECK_FLOW);
+    assert_eq!(said[0]["reason"], "flow_unavailable");
+    let out = wf
+        .shared_flow_run(
+            json!({"flow_id": CHECK_FLOW, "project_id": "proj", "trigger": "person-request"}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(out["reason"], "flow_unavailable");
+
+    busy_machine.set(full_disk());
+    h.clock.advance(i64::try_from(CEILINGS.recheck_ms).unwrap());
+    let step = {
+        let wf = wf.clone();
+        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::Build, || 1))
+    };
+    assert_eq!(wait_for(&h, "held")["over"], json!(["disk"]));
+    later(&h, &wf, i64::try_from(CEILINGS.queue_wait_ms).unwrap());
+    let err = step.join().unwrap().unwrap_err();
+    assert_eq!(err.stable_code(), Some("MACHINE.LOAD.BUSY"));
+
+    // Provided later, the check's own limits hold the next step.
+    busy_machine.set(low_memory());
+    h.clock.advance(i64::try_from(CEILINGS.recheck_ms).unwrap());
+    wf.set_shared_flows(flows());
+    let step = {
+        let wf = wf.clone();
+        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::Build, || 1))
+    };
+    assert_eq!(wait_for_nth(&h, "held", 2)["flowVersion"], "1.0.0");
+    later(&h, &wf, WAIT);
+    step.join().unwrap().unwrap();
+}
+
+/// No flow can let a step go on over a disk that stayed full.
+#[test]
+fn a_flow_asking_to_go_on_over_a_full_disk_still_fails_the_step() {
+    let h = Harness::new();
+    let wf = open(&h);
+    gate(
+        &wf,
+        Machine::new(full_disk()),
+        judge_with(|p| p["on_timeout"]["disk"] = json!("proceed")),
+    );
+    let step = {
+        let wf = wf.clone();
+        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::Build, || 1))
+    };
+    wait_for(&h, "held");
+    later(&h, &wf, WAIT);
+    let err = step.join().unwrap().unwrap_err();
+    assert_eq!(err.stable_code(), Some("MACHINE.LOAD.BUSY"));
+}
+
+/// A reading of one project's disk never stands in for another's: the second project's step is
+/// held by its own full disk though the first's reading is still fresh.
+#[test]
+fn a_reading_is_reused_for_the_same_volumes_only() {
+    let (h, _repo) = Harness::new().with_git();
+    let wf = open(&h);
+    let base = h.base.clone();
+    for project in ["proj", "other"] {
+        std::fs::create_dir_all(base.join(project)).unwrap();
+    }
+    wf.set_registered_project_folder(Arc::new(move |p: &str| Ok(Some(base.join(p)))));
+    let (mine, theirs) = (live_run(&wf, "proj"), live_run(&wf, "other"));
+    let machine = Machine::new(calm());
+    gate(&wf, machine.clone(), flows());
+    for _ in 0..2 {
+        wf.heavy_step(Some(&mine), HeavyKind::TestRun, || ())
+            .unwrap();
+    }
+    assert_eq!(
+        machine.reads(),
+        1,
+        "the same volumes, inside the look-again time"
+    );
+    machine.set(LoadReading {
+        volumes: vec![(
+            VolumeRole::Project,
+            Ok(VolumeFree {
+                free_bytes: 10 * MB,
+                total_bytes: 500_000 * MB,
+            }),
+        )],
+        ..calm()
+    });
+    let step = {
+        let wf = wf.clone();
+        std::thread::spawn(move || wf.heavy_step(Some(&theirs), HeavyKind::TestRun, || ()))
+    };
+    let held = wait_for(&h, "held");
+    assert_eq!(held["projectId"], "other");
+    assert_eq!(held["over"], json!(["disk"]));
+    machine.set(calm());
+    later(&h, &wf, LOOK);
+    step.join().unwrap().unwrap();
+}
+
+/// A check counts as the kind the flow gives its family; one it gives none, as the kind with
+/// the fewest places.
+#[test]
+fn a_project_check_counts_as_the_kind_the_flow_gives_it() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let no_load = LoadReading {
+        load_1m: Err(Unreadable::NotOnThisOs),
+        ..calm()
+    };
+    gate(&wf, Machine::new(no_load), flows());
+    for family in ["lint", "build"] {
+        wf.heavy_step(None, HeavyStep::Check(family), || ())
+            .unwrap();
+    }
+    let steps: Vec<Value> = h
+        .events_of(HELD_EVENT)
+        .iter()
+        .map(|e| e["step"].clone())
+        .collect();
+    assert_eq!(steps, ["test_run", "mutation_run"]);
+}
+
+/// After a restart another process can have a record's id and start time: it is not that
+/// record's.
+#[test]
+fn a_record_of_another_boot_owns_no_process() {
+    let (h, _repo) = Harness::new().with_git();
+    let wf = open(&h);
+    let os = Os::with(&[(RECORDED, 111)]);
+    use_os(&wf, &os);
+    let mine = live_run(&wf, "proj");
+    gate(
+        &wf,
+        Machine::new(LoadReading {
+            busiest: Ok(vec![busy(RECORDED)]),
+            ..calm()
+        }),
+        flows(),
+    );
+    recorded(&wf, "proj", &mine, RECORDED);
+    let owners = |run: Value| run["outputs"]["read"]["owners"].clone();
+    assert_eq!(owners(check(&wf, "status-request")), json!({"recorded": 1}));
+    *os.rebooted.lock().unwrap() = true;
+    assert_eq!(
+        owners(check(&wf, "status-request")),
+        json!({"not_tammas": 1})
+    );
+}
+
+/// Leftovers are what the stop flow can act on: its kinds, up to its count, and only processes
+/// that can be verified.
+#[test]
+fn leftovers_are_what_the_stop_flow_can_act_on() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let os = Os::with(&[(RECORDED, 111), (AGENT, 222), (STRANGER, 333)]);
+    use_os(&wf, &os);
+    wf.set_load_gate(Machine::new(calm()));
+    for pid in [RECORDED, AGENT, STRANGER] {
+        recorded(&wf, "proj", "run-gone", pid);
+    }
+    let count = |edit: &dyn Fn(&mut Value)| {
+        let mut stop = common::sample_stop();
+        edit(&mut stop["stages"][0]["params"]);
+        wf.set_shared_flows(flows_of(&common::sample_check(), &stop));
+        check(&wf, "status-request")["outputs"]["leftovers"]["leftovers"].clone()
+    };
+    assert_eq!(count(&|_| ()), 3);
+    os.unknown.lock().unwrap().insert(AGENT);
+    assert_eq!(count(&|_| ()), 2, "one cannot be verified");
+    assert_eq!(count(&|p| p["kinds"] = json!(["browser"])), 0);
+    assert_eq!(count(&|p| p["max_processes"] = json!(1)), 1);
+}
+
+/// Which kinds a thread keeps is the stop flow's to say.
+#[test]
+fn a_thread_keeps_only_the_kinds_the_stop_flow_names() {
+    let h = Harness::new();
+    let wf = open(&h);
+    use_os(&wf, &Os::with(&[(RECORDED, 111)]));
+    let threads = Arc::new(Threads::default());
+    threads.open.lock().unwrap().insert("thread-1".into(), true);
+    wf.set_thread_states(threads);
+    wf.set_load_gate(Machine::new(calm()));
+    recorded_for(&wf, "proj", "run-gone", Some("thread-1"), RECORDED);
+    for (kept, left) in [(json!(["preview"]), 0), (json!(["browser"]), 1)] {
+        let mut stop = common::sample_stop();
+        stop["stages"][0]["params"]["kept_by_thread"] = kept;
+        wf.set_shared_flows(flows_of(&common::sample_check(), &stop));
+        let run = check(&wf, "status-request");
+        assert_eq!(run["outputs"]["leftovers"]["leftovers"], left);
+    }
+}
+
+/// With no stop flow it can use, the check counts and stops nothing and says why, and a hold
+/// says it as an event.
+#[test]
+fn without_a_usable_stop_flow_leftovers_stay_and_that_is_said() {
+    let newer = {
+        let mut stop = common::sample_stop();
+        stop["version"] = json!("2.0.0");
+        stop
+    };
+    let check_flow = common::sample_check();
+    for (provided, reason) in [
+        (
+            common::sample_flows(&[(CHECK_FLOW, &check_flow)]),
+            "flow_unavailable",
+        ),
+        (flows_of(&check_flow, &newer), "flow_version_out_of_range"),
+        (
+            {
+                let mut flows = flows();
+                flows.broken = load(&[(STOP_FLOW, "{")]).broken;
+                flows
+            },
+            "flow_disabled",
+        ),
+    ] {
+        let (h, _repo) = Harness::new().with_git();
+        let wf = open(&h);
+        let os = Os::with(&[(RECORDED, 111)]);
+        use_os(&wf, &os);
+        let mine = live_run(&wf, "proj");
+        let machine = Machine::new(low_memory());
+        gate(&wf, machine.clone(), provided);
+        recorded(&wf, "proj", "run-gone", RECORDED);
+        let run = check(&wf, "person-request");
+        assert_eq!(run["outputs"]["leftovers"]["outcome"], "unavailable");
+        assert_eq!(run["outputs"]["leftovers"]["reason"], reason);
+        let checked = &h.events_of(CHECKED_EVENT)[0];
+        assert_eq!(checked["stop"], "unavailable");
+        assert_eq!(checked["stopReason"], reason);
+        let step = {
+            let wf = wf.clone();
+            std::thread::spawn(move || wf.heavy_step(Some(&mine), HeavyKind::TestRun, || ()))
+        };
+        let said = h.wait_for_events(|events| {
+            events
+                .iter()
+                .find(|e| e.event_type == UNAVAILABLE_EVENT)
+                .map(|e| e.payload.clone())
+        });
+        assert_eq!(
+            said,
+            json!({"flowId": STOP_FLOW, "projectId": "proj", "trigger": "heavy-hold",
+                   "reason": reason})
+        );
+        machine.set(calm());
+        later(&h, &wf, LOOK);
+        step.join().unwrap().unwrap();
+        assert_eq!(os.seen(RECORDED), Seen::Alive(111));
+    }
+}
+
+/// A stop run already going answers the start: nothing new started, so nothing says it did.
+#[test]
+fn a_hold_or_a_check_that_joins_a_running_stop_does_not_say_it_started_one() {
+    let (h, _repo) = Harness::new().with_git();
+    let wf = open(&h);
+    let os = Os::with(&[(RECORDED, 111)]);
+    use_os(&wf, &os);
+    let mine = live_run(&wf, "proj");
+    recorded(&wf, "proj", "run-gone", RECORDED);
+    // A stop run created and not driven yet: the next start joins it.
+    let started = wf
+        .shared_flow_run(
+            json!({"flow_id": STOP_FLOW, "project_id": "proj", "trigger": "person-request", "wait": false}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(started["status"], "running", "{started}");
+    let machine = Machine::new(low_memory());
+    gate(&wf, machine.clone(), flows());
+    let step = {
+        let wf = wf.clone();
+        std::thread::spawn(move || wf.heavy_step(Some(&mine), HeavyKind::TestRun, || ()))
+    };
+    wait_for(&h, "held");
+    machine.set(calm());
+    later(&h, &wf, LOOK);
+    step.join().unwrap().unwrap();
+    assert!(h
+        .events_of(HELD_EVENT)
+        .iter()
+        .all(|e| e["outcome"] != "leftovers_stop_started"));
+    // A check waits for that run, and says it started none.
+    let run = check(&wf, "person-request");
+    assert_eq!(run["outputs"]["leftovers"]["outcome"], "stop_not_started");
+    assert_eq!(run["outputs"]["leftovers"]["reason"], "already_running");
+    assert_eq!(os.seen(RECORDED), Seen::Gone);
 }
 
 /// Each step's `outcome` is one its primitive declares, and the report gives each of its own:
-/// within limits, over one, unknown, and `failed` for a flow with no judging step.
+/// within limits, over one, and unknown.
 #[test]
 fn every_step_gives_an_outcome_its_primitive_declares() {
     let no_load = LoadReading {
         load_1m: Err(Unreadable::NotOnThisOs),
         ..calm()
     };
-    let no_judge = {
-        let mut def: Value =
-            serde_json::from_str(include_str!("../flows/machine.load.check/1.0.0.json")).unwrap();
-        def["stages"].as_array_mut().unwrap().remove(1);
-        let text = def.to_string();
-        let flows = load(&[(CHECK_FLOW, text.as_str())]);
-        assert!(flows.broken.is_empty(), "{:?}", flows.broken);
-        flows
-    };
     let mut seen = std::collections::BTreeSet::new();
-    for (reading, flows) in [
-        (calm(), loaded().clone()),
-        (low_memory(), loaded().clone()),
-        (no_load, loaded().clone()),
-        (calm(), no_judge),
-    ] {
+    for reading in [calm(), low_memory(), no_load] {
         let h = Harness::new();
         let wf = open(&h);
-        wf.set_load_gate(Machine::new(reading), loaded().clone());
-        let stages = serde_json::to_value(&flows.flow(CHECK_FLOW).unwrap().stages).unwrap();
-        let run = check_in(&wf, &flows, "status-request");
-        for stage in stages.as_array().unwrap() {
+        gate(&wf, Machine::new(reading), flows());
+        let run = check(&wf, "status-request");
+        for stage in common::sample_check()["stages"].as_array().unwrap() {
             let (id, action) = (
                 stage["stage_id"].as_str().unwrap(),
                 stage["action"].as_str().unwrap(),
