@@ -48,6 +48,9 @@ Nine of twelve UI and draft tests failed with main's `Composer.svelte` and `ui.s
   log of a run that was expected to fail before counting it.
 - The screenshots showed what tests did not: an English reason in the Arabic window, and a list of
   up to 50 messages with no height limit.
+- `chrome-headless-shell --screenshot --virtual-time-budget` can save a half-painted frame: no side
+  padding, black text on dark, Send greyed out, while the live DOM was right. Drive the page over
+  the debug port and capture after it settles; read computed styles before blaming the code.
 
 ## Open
 - Stop acting at once, and asking which run: #976 B. Steering a run, and removing the
