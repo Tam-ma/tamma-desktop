@@ -1001,18 +1001,15 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     if let Some(host) = &state.saqr {
         let _ = host.state.set(Arc::downgrade(&state));
     }
-    // The saved flows are in place before the workflows recover: a recovery may start one.
-    let flows = match (&config.flow_store, &state.workflows) {
-        (Some(store), Some(wf)) => {
+    let workflow_background = match state.workflows.clone() {
+        Some(wf) => {
             let saved = config.state_root.path().join("flows");
-            crate::flow_store::Flows::open(store, saved, wf.clone()).await
+            let store = config.flow_store.as_ref().map(|store| (store, saved));
+            let stop = shutdown.clone();
+            Some(start_workflow_background(wf, store, config.schedule_tick, stop).await)
         }
-        _ => None,
+        None => None,
     };
-    let workflow_background = state
-        .workflows
-        .clone()
-        .map(|wf| start_workflow_background(wf, config.schedule_tick, shutdown.clone()));
     // GitHub App updates run with the other background work (bindings and the event poll; no
     // network at all until the person connects GitHub).
     if let (Some(github), Some(_)) = (&state.github, config.schedule_tick) {
@@ -1027,9 +1024,6 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     // out or without a configured hosted origin).
     if let (Some(hosted), Some(_)) = (&state.lawh_hosted, config.schedule_tick) {
         hosted.start(shutdown.clone());
-    }
-    if let (Some(flows), Some(_)) = (flows, config.schedule_tick) {
-        flows.start(shutdown.clone());
     }
     start_watchdog(
         state.clone(),
@@ -1782,16 +1776,25 @@ async fn open_threads(
     }
 }
 
-/// Restart recovery (outbox redelivery, resident orc boot, unknown schedule claims, acceptance
+/// The saved flows and the checks of their `store` (with the folder they are saved in), then
+/// restart recovery (outbox redelivery, resident orc boot, unknown schedule claims, acceptance
 /// redelivery, resuming interrupted workflows) and the schedule ticker, both off the request
 /// path. The returned task ends once recovery is done and, after shutdown, the ticker has
 /// stopped: the drain waits for it, so nothing of this daemon still works on the state root
 /// (or sends a run's cancel again) after the lock is released.
-fn start_workflow_background(
+pub(crate) async fn start_workflow_background(
     wf: Arc<tamma_workflows::Workflows>,
+    store: Option<(&crate::flow_store::FlowStoreConfig, PathBuf)>,
     tick: Option<Duration>,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
+    // The saved flows are in place before the workflows recover: a recovery may start one.
+    if let Some((store, saved)) = store {
+        let flows = crate::flow_store::Flows::open(store, saved, wf.clone()).await;
+        if let (Some(flows), Some(_)) = (flows, tick) {
+            flows.start(shutdown.clone());
+        }
+    }
     let recovering = wf.clone();
     let recovery = tokio::task::spawn_blocking(move || match recovering.recover() {
         Ok(report) => tracing::info!(%report, "workflow runtime recovered"),

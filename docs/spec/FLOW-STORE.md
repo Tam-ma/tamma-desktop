@@ -15,12 +15,20 @@ have signed it, wherever it is.
 A request carries no account and no identifier. It has a `User-Agent` with the app's name and
 version, and for the index the ETag it last got. Redirects are not followed.
 
+Only one well-formed ETag (`"…"` or `W/"…"`, at most 256 bytes) is kept or sent, also when it is
+read back from disk: a `*` would match every index, so no new one would ever come. A 4xx answer
+to a request with an ETag drops it, and the next check asks without one.
+
 ## When it reads
 
 The saved flows are set before the workflows recover, so neither an app start nor a run ever
 waits for the network. The daemon checks the index when it starts, then every 60 to 70 minutes.
 After a failed check it tries again in a minute, then in twice the time, up to an hour. The
-versions new runs need are fetched right after the index, not when a run first needs one.
+versions new runs need are fetched right after the index, not when a run first needs one. These
+times count only while the computer is awake: after a sleep the rest of the wait still runs.
+
+One request takes 30 seconds at most, its body included. A failed check is logged with its kind
+(not found by DNS, refused, no TLS, timed out, or the HTTP status), never with an address.
 
 ## What it keeps
 
@@ -42,14 +50,16 @@ started with it.
 | The store cannot be reached, or answers anything but 200 or 304 (a 404 too) | The same |
 | `index.json` has a lower `seq` than `trusted.json` (a crash between the two writes) | It loads: it was trusted before |
 | `trusted.json` is missing or damaged | The saved index's own `seq` and sha256 count |
-| `index.json` is damaged | No flows until the next good check; the `seq` floor holds |
+| `index.json` is damaged | After a start, no flows until the next good check; while the daemon runs, the flows it loaded stay. The `seq` floor holds |
+| More than eight signatures | Only the first eight are looked at |
+| The ETag cannot be saved | The index is taken; the next check asks without one |
 | One flow's entry in the index is not usable | That flow is off |
 
 ## Which version runs
 
 The newest one not above `active` whose every `requires` in the index is met and that loads (the
-checks of [FLOW-TOOLING.md](FLOW-TOOLING.md)). One that fails either is passed over for the next
-older one, and logged once. If none is left, the flow is off.
+checks of [FLOW-TOOLING.md](FLOW-TOOLING.md)). A file that is not UTF-8 does not load. One that fails either is passed over for the next
+older one, and logged once. If none is left, the flow is off; that is logged once too.
 
 A version that is not here yet, or whose bytes are not the ones the index lists, is not passed
 over: its flow waits for the next download, and the other flows are not affected.
@@ -71,5 +81,12 @@ A run keeps its steps, and the version and sha256 it started with. A version tha
 | `flow_downloading` | The version to run is not here yet |
 | `flow_unavailable` | The store has no such flow |
 
-A failed check goes to the log only. The exception is a computer with no flow at all: the
-Orchestrator says once, in the chat the person last used, that it could not download them.
+A failed check goes to the log only. With no flow to run at all, the Orchestrator also says why,
+once each, in the chat the person last used:
+
+| Message | When |
+|---|---|
+| `flows.missing` | There is no index, or a flow is still to be downloaded |
+| `flows.unusable` | The flows are here and this version of Tamma can run none: it asks for an update |
+
+A store that lists no flows is neither.

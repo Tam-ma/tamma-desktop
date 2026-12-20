@@ -14,7 +14,7 @@ use common::Harness;
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tamma_workflows::flow_store::{built_in_keys, Chosen, FlowStore, Refused, TrustedKey};
+use tamma_workflows::flow_store::{built_in_keys, Chosen, FlowStore, Notice, Refused, TrustedKey};
 use tamma_workflows::flow_tooling::{MAX_INDEX_BYTES, MAX_VERSION_BYTES};
 use tamma_workflows::ports::ChatReply;
 
@@ -64,7 +64,10 @@ impl Publisher {
 
     /// Lists `doc` with `requires` and makes it the active version.
     fn add(&mut self, id: &str, version: &str, doc: &Value, requires: Value) {
-        let bytes = serde_json::to_vec(doc).unwrap();
+        self.add_bytes(id, version, serde_json::to_vec(doc).unwrap(), requires);
+    }
+
+    fn add_bytes(&mut self, id: &str, version: &str, bytes: Vec<u8>, requires: Value) {
         let path = format!("flows/{id}/{version}.json");
         let flows = &mut self.payload["flows"];
         flows[id]["source"] = json!("shared");
@@ -268,6 +271,17 @@ fn either_built_in_key_is_enough_and_the_app_trusts_two() {
         let mut store = open(root.path(), &p);
         store.take_index(&signed(&p.payload, &keys), None).unwrap();
     }
+    // Only the first eight signatures are looked at.
+    let strangers = |n: usize| {
+        let mut keys = vec![("test-z".to_owned(), new_key()); n];
+        keys.push(p.keys[0].clone());
+        signed(&p.payload, &keys)
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut store = open(root.path(), &p);
+    let ninth = store.take_index(&strangers(8), None);
+    assert_eq!(ninth, Err(Refused::Signature));
+    store.take_index(&strangers(7), None).unwrap();
     let built_in = built_in_keys();
     assert_eq!(built_in.len(), 2);
     assert_ne!(built_in[0].public_key, built_in[1].public_key);
@@ -373,7 +387,10 @@ fn a_damaged_index_gives_no_flows_and_the_floor_still_holds() {
     fetch(&store, &p);
     assert_eq!(store.etag().as_deref(), Some("\"e1\""));
     std::fs::write(saved(root.path()).join("index.json"), b"{").unwrap();
+    // What was loaded stays; only a new start has none.
     assert!(!store.reload());
+    assert_eq!(versions(&store.choose()), ["sample.one@1.0.0"]);
+    assert_eq!(store.etag(), None);
     let mut store = open(root.path(), &p);
     let chosen = store.choose();
     assert!(chosen.loaded.no_index && chosen.loaded.flows.is_empty());
@@ -404,6 +421,107 @@ fn an_etag_is_used_only_with_the_index_it_came_with() {
     next.keys.clone_from(&p.keys);
     store.take_index(&next.index(), None).unwrap();
     assert_eq!(store.etag(), None);
+}
+
+#[test]
+fn only_a_well_formed_etag_is_kept_and_sent() {
+    let longest = format!("\"{}\"", "a".repeat(254));
+    let too_long = format!("\"{}\"", "a".repeat(255));
+    for (etag, usable) in [
+        ("\"e1\"", true),
+        ("W/\"e1\"", true),
+        ("\"\"", true),
+        ("\"!#~\"", true),
+        (longest.as_str(), true),
+        (too_long.as_str(), false),
+        ("*", false),
+        ("", false),
+        ("\"", false),
+        ("e1", false),
+        ("\"e1", false),
+        ("e1\"", false),
+        ("w/\"e1\"", false),
+        ("\"e1\", \"e2\"", false),
+        ("\"e 1\"", false),
+        ("\"e\u{e9}\"", false),
+        ("\"e\u{7f}\"", false),
+        ("\"e\r\nx: y\"", false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let p = Publisher::with(&[(ONE, "1.0.0")]);
+        let mut store = open(root.path(), &p);
+        store.take_index(&p.index(), Some(etag)).unwrap();
+        let file = saved(root.path()).join("index.etag.json");
+        assert_eq!(file.exists(), usable, "{etag:?} is saved");
+        let expected = usable.then_some(etag);
+        assert_eq!(store.etag().as_deref(), expected, "{etag:?}");
+        // One that is on disk all the same, beside the right index.
+        let index = sha(&p.index());
+        let on_disk = json!({"etag": etag, "index_sha256": index}).to_string();
+        std::fs::write(&file, on_disk).unwrap();
+        assert_eq!(store.etag().as_deref(), expected, "{etag:?} from disk");
+        store.drop_etag();
+        assert_eq!(open(root.path(), &p).etag(), None);
+    }
+}
+
+#[test]
+fn an_etag_that_cannot_be_saved_or_dropped_does_not_fail_the_index() {
+    let root = tempfile::tempdir().unwrap();
+    let p = Publisher::with(&[(ONE, "1.0.0")]);
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    // A folder where the file goes: neither written nor removed.
+    let in_the_way = saved(root.path()).join("index.etag.json/x");
+    std::fs::create_dir_all(&in_the_way).unwrap();
+    let mut next = Publisher::with(&[(ONE, "1.0.1")]).seq(6);
+    next.keys.clone_from(&p.keys);
+    store.take_index(&next.index(), Some("\"e2\"")).unwrap();
+    store.drop_etag();
+    assert!(in_the_way.exists());
+    assert_eq!(store.etag(), None);
+    let saved = open(root.path(), &p);
+    assert_eq!(
+        saved.choose().wanted[0].path(),
+        "flows/sample.one/1.0.1.json"
+    );
+}
+
+#[test]
+fn a_version_that_is_not_text_gives_way_to_the_next_older_one() {
+    let root = tempfile::tempdir().unwrap();
+    let mut p = Publisher::with(&[(ONE, "1.0.0")]);
+    // One wrong byte inside the title: replaced by another character it would load.
+    let mut bytes = serde_json::to_vec(&flow(ONE, "1.1.0")).unwrap();
+    let title = bytes.windows(6).position(|w| w == b"Sample").unwrap();
+    bytes[title] = 0xff;
+    p.add_bytes(ONE, "1.1.0", bytes, json!({"engine": ">=1"}));
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = fetch(&store, &p);
+    assert_eq!(versions(&chosen), ["sample.one@1.0.0"]);
+    assert_eq!(chosen.skipped.len(), 1);
+    assert_eq!(chosen.skipped[0].reason, "its file is not text");
+}
+
+#[test]
+fn the_notice_tells_flows_that_have_not_come_from_flows_this_app_cannot_run() {
+    let root = tempfile::tempdir().unwrap();
+    let mut p = Publisher::new();
+    let mut store = open(root.path(), &p);
+    assert_eq!(store.choose().notice(), Some(Notice::Missing));
+    store.take_index(&p.index(), None).unwrap();
+    assert_eq!(store.choose().notice(), None, "the store has no flows");
+    p.add(TWO, "1.0.0", &flow(TWO, "1.0.0"), json!({"engine": ">=2"}));
+    p.payload["seq"] = json!(6);
+    store.take_index(&p.index(), None).unwrap();
+    assert_eq!(store.choose().notice(), Some(Notice::Unusable));
+    // One of them may still work once it is here.
+    p.add(ONE, "1.0.0", &flow(ONE, "1.0.0"), json!({"engine": ">=1"}));
+    p.payload["seq"] = json!(7);
+    store.take_index(&p.index(), None).unwrap();
+    assert_eq!(store.choose().notice(), Some(Notice::Missing));
+    assert_eq!(fetch(&store, &p).notice(), None, "one flow runs");
 }
 
 #[test]
@@ -715,10 +833,13 @@ fn a_start_says_why_there_is_no_flow_and_a_run_keeps_its_version_and_hash() {
 }
 
 #[test]
-fn missing_flows_are_said_once_in_the_chat_the_person_uses() {
+fn each_notice_is_said_once_in_the_chat_the_person_uses() {
     let h = Harness::new();
     let wf = h.open();
-    assert!(!wf.say_flows_missing().unwrap(), "nobody has chatted yet");
+    let both = [Notice::Missing, Notice::Unusable];
+    for notice in both {
+        assert!(!wf.say_flows(notice).unwrap(), "nobody has chatted yet");
+    }
     h.chat.push(ChatReply {
         models: Default::default(),
         text: "Sure.".into(),
@@ -728,18 +849,23 @@ fn missing_flows_are_said_once_in_the_chat_the_person_uses() {
     });
     let hello = json!({"text": "hello", "project_id": "proj"});
     wf.orc_chat(hello, "local:test").unwrap();
-    assert!(wf.say_flows_missing().unwrap());
-    assert!(!wf.say_flows_missing().unwrap());
+    for notice in both {
+        assert!(wf.say_flows(notice).unwrap());
+        assert!(!wf.say_flows(notice).unwrap());
+    }
     drop(wf);
-    assert!(
-        !h.open().say_flows_missing().unwrap(),
-        "also after a restart"
-    );
-    let said: Vec<Value> = h
-        .events_of("ORC.MESSAGE.APPENDED")
-        .into_iter()
-        .filter(|m| m["kind"] == "flows.missing")
-        .collect();
-    assert_eq!(said.len(), 1);
-    assert_eq!(said[0]["projectId"], "proj");
+    let again = h.open();
+    for notice in both {
+        assert!(!again.say_flows(notice).unwrap(), "also after a restart");
+    }
+    let said = h.events_of("ORC.MESSAGE.APPENDED");
+    for (kind, part) in [
+        ("flows.missing", "I couldn't download"),
+        ("flows.unusable", "Update Tamma"),
+    ] {
+        let said: Vec<_> = said.iter().filter(|m| m["kind"] == kind).collect();
+        assert_eq!(said.len(), 1, "{kind}");
+        assert_eq!(said[0]["projectId"], "proj");
+        assert!(said[0]["text"].as_str().unwrap().contains(part), "{kind}");
+    }
 }

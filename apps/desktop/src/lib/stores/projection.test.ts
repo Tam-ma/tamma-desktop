@@ -707,21 +707,21 @@ describe("live projection", () => {
     expect(providerHealthText({ event: "tools_back", account: kimi })).toBe("Tamma's tools reach kimi-code again.");
   });
 
-  it("says in the person's language that no flows were downloaded yet", () => {
-    const missing = (messageId: string) => ev("ORC.MESSAGE.APPENDED", { projectId: "shop", author: "orc", kind: "flows.missing", messageId, text: "From the daemon." });
+  it.each(["flows.missing", "flows.unusable"] as const)("says %s in the person's language", (kind) => {
+    const said = (messageId: string) => ev("ORC.MESSAGE.APPENDED", { projectId: "shop", author: "orc", kind, messageId, text: "From the daemon." });
     const s = live();
     try {
       i18n.setLocale("en");
-      applyStoredEvents(s, [missing("m1")], false, []);
+      applyStoredEvents(s, [said("m1")], false, []);
       i18n.setExperimental(["arabic"]);
       i18n.setLocale("ar");
-      applyStoredEvents(s, [missing("m2")], false, []);
+      applyStoredEvents(s, [said("m2")], false, []);
     } finally {
       i18n.setLocale("en");
       i18n.setExperimental([]);
     }
     const texts = (s.threads["shop"] ?? []).flatMap((row) => (row.kind === "message" ? [row.text] : []));
-    expect(texts.slice(-2)).toEqual([en["flows.missing"], ar["flows.missing"]]);
+    expect(texts.slice(-2)).toEqual([en[kind], ar[kind]]);
   });
 
   it("fails over on QUOTA.EXHAUSTED and switches back on QUOTA.RECOVERED", () => {

@@ -14,8 +14,8 @@ flows before the workflows recover, checks the index at start and about every ho
 the versions new runs need right after it. An index counts only when a built-in key signed it and
 its `seq` is not below the highest one trusted. A version that is missing or has the wrong bytes
 holds back only its own flow; an older version runs only in place of one this app cannot run. A
-run keeps its version and sha256. A failed check is logged, and said once in the chat when there
-are no flows at all.
+run keeps its version and sha256. A failed check is logged. With no flow to run at all, the chat
+says once whether they are still to be downloaded or this version of Tamma cannot use them.
 
 ## What we learned
 Two writes that belong together need an order in which a crash between them is harmless. The
@@ -34,6 +34,13 @@ A test that damages a file before the request does not cover damage between the 
 
 Arabic is behind an experimental flag. A front-end test must switch it on, or `setLocale("ar")` is
 ignored and the test sees English.
+
+A value a server sends and we send back needs its own check: `ETag: *`, saved as it came, would
+have made every later answer "unchanged" and frozen the flows for good.
+
+Deleting the line that starts the checks, or swapping two start-up steps, passed every test: each
+part was tested alone. The order is now in one function that a test runs with one blocking thread
+and a clock that notes what is set when the recovery reads the time.
 
 ## Open
 - The privacy text and at least one published flow must be live before the first release with this.

@@ -10,6 +10,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use tamma_providers::clock::Clock as _;
+
 use super::*;
 
 const ONE: &str = "sample.one";
@@ -25,6 +27,9 @@ struct Reply {
     body: Vec<u8>,
 }
 
+/// The body of a reply that goes on, one byte at a time, until the client hangs up.
+const ENDLESS: &[u8] = b"endless";
+
 /// A web server of fixed files that keeps every request it got.
 struct Server {
     address: String,
@@ -32,6 +37,8 @@ struct Server {
     requests: Arc<Mutex<Vec<String>>>,
     /// A file to damage as the next request comes.
     damage: Arc<Mutex<Option<PathBuf>>>,
+    /// Answers 500 to every request without a condition.
+    fail_unasked: Arc<Mutex<bool>>,
 }
 
 impl Server {
@@ -42,9 +49,10 @@ impl Server {
             files: Arc::default(),
             requests: Arc::default(),
             damage: Arc::default(),
+            fail_unasked: Arc::default(),
         };
         let (files, requests) = (server.files.clone(), server.requests.clone());
-        let damage = server.damage.clone();
+        let (damage, fail_unasked) = (server.damage.clone(), server.fail_unasked.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -70,6 +78,9 @@ impl Server {
                 if same {
                     (reply.status, reply.body) = (304, Vec::new());
                 }
+                if *lock(&fail_unasked) && !head.to_lowercase().contains("if-none-match") {
+                    (reply.status, reply.body) = (500, Vec::new());
+                }
                 lock(&requests).push(head);
                 let etag = reply
                     .etag
@@ -80,6 +91,13 @@ impl Server {
                     reply.status,
                     reply.body.len()
                 );
+                if reply.body == ENDLESS {
+                    let _ = stream.write_all(b"HTTP/1.1 200 X\r\nConnection: close\r\n\r\n");
+                    while stream.write_all(b" ").is_ok() {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    continue;
+                }
                 let _ = stream.write_all(answer.as_bytes());
                 let _ = stream.write_all(&reply.body);
             }
@@ -120,11 +138,22 @@ impl Publisher {
                 key_id: "test-a".into(),
                 public_key: self.key.verifying_key().to_bytes(),
             }],
+            request_timeout: REQUEST_TIMEOUT,
         }
     }
 
     /// An index of `versions` of one flow, the last one active, with their files.
     fn publish(&self, seq: u64, versions: &[&str]) -> (Vec<u8>, BTreeMap<String, Vec<u8>>) {
+        self.publish_for(seq, versions, ">=1")
+    }
+
+    /// The same for apps with `engine`; no versions is an index of no flows.
+    fn publish_for(
+        &self,
+        seq: u64,
+        versions: &[&str],
+        engine: &str,
+    ) -> (Vec<u8>, BTreeMap<String, Vec<u8>>) {
         let mut files = BTreeMap::new();
         let mut listed = json!({});
         for version in versions {
@@ -137,12 +166,17 @@ impl Publisher {
             let bytes = serde_json::to_vec(&doc).unwrap();
             let path = format!("flows/{ONE}/{version}.json");
             listed[*version] = json!({"path": path, "sha256": sha(&bytes), "size": bytes.len(),
-                                      "requires": {"engine": ">=1"}});
+                                      "requires": {"engine": engine}});
             files.insert(path, bytes);
         }
+        let flows = match versions.last() {
+            Some(active) => {
+                json!({ONE: {"source": "shared", "active": active, "versions": listed}})
+            }
+            None => json!({}),
+        };
         let payload = json!({"schema": "tamma.flow-index.v1", "target": "desktop",
-            "channel": "production", "seq": seq, "commit": "0",
-            "flows": {ONE: {"source": "shared", "active": versions.last(), "versions": listed}}});
+            "channel": "production", "seq": seq, "commit": "0", "flows": flows});
         let payload = serde_json::to_vec(&payload).unwrap();
         let covered = [b"tamma-flow-index.v1\n".as_slice(), &payload].concat();
         let sig = URL_SAFE_NO_PAD.encode(self.key.sign(&covered).to_bytes());
@@ -154,12 +188,20 @@ impl Publisher {
 }
 
 fn workflows(dir: &std::path::Path) -> Arc<Workflows> {
+    workflows_at(dir, Arc::new(tamma_providers::clock::SystemClock))
+}
+
+fn workflows_at(
+    dir: &std::path::Path,
+    clock: Arc<dyn tamma_providers::clock::Clock>,
+) -> Arc<Workflows> {
     let root = tamma_core::StateRoot::open(&dir.join("state")).unwrap();
     let store = tamma_store::Store::open(&root, Default::default()).unwrap();
-    let config = tamma_workflows::WorkflowsConfig::for_state_root(
+    let mut config = tamma_workflows::WorkflowsConfig::for_state_root(
         &root,
         tamma_core::agent_pids::AgentPidRegistry::new(),
     );
+    config.clock = clock;
     Arc::new(Workflows::open(config, tamma_workflows::store_sink(store)).unwrap())
 }
 
@@ -233,12 +275,167 @@ async fn a_check_sends_only_what_it_must_and_an_unchanged_index_costs_one_reques
     server.asked();
 
     // Damaged between the question and "unchanged": the index is fetched whole.
-    *lock(&server.damage) = Some(saved);
+    *lock(&server.damage) = Some(saved.clone());
     assert!(flows.check().await);
     let heads = lock(&server.requests).clone();
     let asks = |head: &String| head.to_lowercase().contains("if-none-match");
     assert_eq!(heads.iter().map(asks).collect::<Vec<_>>(), [true, false]);
     assert_eq!(running(&wf), ["1.0.0"]);
+    server.asked();
+
+    // The same, and the second request fails: the flows already loaded stay.
+    *lock(&server.damage) = Some(saved);
+    *lock(&server.fail_unasked) = true;
+    assert!(!flows.check().await);
+    let heads = lock(&server.requests).clone();
+    assert_eq!(heads.iter().map(asks).collect::<Vec<_>>(), [true, false]);
+    assert_eq!(running(&wf), ["1.0.0"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_etag_is_dropped_when_the_store_refuses_the_request_that_carried_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, p) = (Server::start(), Publisher::new());
+    let (index, _) = p.publish(1, &[]);
+    let wf = workflows(dir.path());
+    let config = p.config(&server.address);
+    let flows = Flows::open(&config, dir.path().join("flows"), wf);
+    let flows = flows.await.unwrap();
+    let conditional = || {
+        let heads = std::mem::take(&mut *lock(&server.requests));
+        let asks = |head: &String| head.to_lowercase().contains("if-none-match");
+        heads.iter().map(asks).collect::<Vec<_>>()
+    };
+    for (status, next) in [(400, false), (412, false), (499, false), (500, true)] {
+        server.put("index.json", 200, Some("\"e1\""), &index);
+        assert!(flows.check().await);
+        conditional();
+        server.put("index.json", status, None, b"");
+        assert!(!flows.check().await, "{status}");
+        assert_eq!(conditional(), [true], "{status}");
+        assert!(!flows.check().await, "{status}");
+        assert_eq!(conditional(), [next], "{status}");
+    }
+    // One that would match anything is never sent.
+    let (index, _) = p.publish(2, &[]);
+    server.put("index.json", 200, Some("*"), &index);
+    assert!(flows.check().await);
+    conditional();
+    for _ in 0..2 {
+        assert!(flows.check().await);
+        assert_eq!(conditional(), [false]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_that_never_ends_is_cut_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, p) = (Server::start(), Publisher::new());
+    server.put("index.json", 200, None, ENDLESS);
+    let mut config = p.config(&server.address);
+    config.request_timeout = Duration::from_millis(300);
+    let flows = Flows::open(&config, dir.path().join("flows"), workflows(dir.path()));
+    let flows = flows.await.unwrap();
+    let checked = tokio::time::timeout(Duration::from_secs(30), flows.check()).await;
+    assert_eq!(checked, Ok(false));
+    let got = flows.source.get(&flows.http, "index.json", 1 << 20).await;
+    assert_eq!(got, Err(Failed::Network("the request timed out")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_network_failure_is_named_without_its_address() {
+    /// Finds no host.
+    struct NoHost;
+    impl reqwest::dns::Resolve for NoHost {
+        fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let none: Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> =
+                Err("no such host".into());
+            Box::pin(async { none })
+        }
+    }
+    // Listens once, answers `reply` whatever it is asked, and hangs up.
+    let answering = |reply: &'static [u8]| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(reply);
+            // Read on, so that closing does not reset what was written.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            while stream.read(&mut [0; 4096]).is_ok_and(|n| n > 0) {}
+        });
+        port
+    };
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let not_tls = answering(b"HTTP/1.1 400 X\r\n\r\n");
+    let not_http = answering(b"hello hello hello hello\r\n\r\n");
+    for (address, why) in [
+        (
+            "https://store.invalid/production/".to_owned(),
+            "its host was not found (DNS)",
+        ),
+        (
+            format!("http://127.0.0.1:{closed}/production/"),
+            "the connection was refused",
+        ),
+        (
+            format!("https://127.0.0.1:{not_tls}/production/"),
+            "no secure connection (TLS)",
+        ),
+        (
+            format!("http://127.0.0.1:{not_http}/production/"),
+            "the request failed on the way",
+        ),
+    ] {
+        let http = reqwest::Client::builder().dns_resolver(Arc::new(NoHost));
+        let http = http.no_proxy().build().unwrap();
+        let source = Source::parse(&address).unwrap().0;
+        let got = source.get(&http, "index.json", 10).await;
+        assert_eq!(got, Err(Failed::Network(why)), "{address}");
+        assert_eq!(Failed::Network(why).to_string(), why);
+    }
+}
+
+#[tokio::test]
+async fn a_flow_that_is_off_is_logged_once() {
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (server, p) = (Server::start(), Publisher::new());
+    let wf = workflows(dir.path());
+    let config = p.config(&server.address);
+    let flows = Flows::open(&config, dir.path().join("flows"), wf);
+    let flows = flows.await.unwrap();
+    let buf = Buf::default();
+    let writer = buf.clone();
+    let log = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _log = tracing::subscriber::set_default(log);
+    let (index, _) = p.publish_for(1, &["1.0.0"], ">=2");
+    server.put("index.json", 200, None, &index);
+    assert!(flows.check().await);
+    assert!(flows.check().await);
+    let log = String::from_utf8(lock(&buf.0).clone()).unwrap();
+    for line in ["a flow version was passed over", "a flow is off"] {
+        assert_eq!(log.matches(line).count(), 1, "{log}");
+    }
+    assert!(log.contains("this app can run none of its published versions"));
+    assert!(!log.contains("127.0.0.1"), "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -294,15 +491,15 @@ async fn a_file_over_its_size_limit_is_not_read_to_its_end() {
     let web = Source::parse(&server.address).unwrap().0;
     for source in [web, Source::Folder(dir.path().to_owned())] {
         let bytes = b"12345".to_vec();
-        let whole = Answer::File { bytes, etag: None };
-        assert_eq!(source.get(&http, "index.json", 5, None).await, Ok(whole));
-        let over = source.get(&http, "index.json", 4, None).await;
-        assert_eq!(over, Err("it is larger than 4 bytes".to_owned()));
+        let whole = File { bytes, etag: None };
+        assert_eq!(source.get(&http, "index.json", 5).await, Ok(whole));
+        let over = source.get(&http, "index.json", 4).await;
+        assert_eq!(over, Err(Failed::TooLarge(4)));
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_check_is_told_only_when_there_are_no_flows() {
+async fn a_person_with_no_flows_is_told_why_and_only_then() {
     let dir = tempfile::tempdir().unwrap();
     let (server, p) = (Server::start(), Publisher::new());
     let wf = workflows(dir.path());
@@ -316,8 +513,10 @@ async fn a_failed_check_is_told_only_when_there_are_no_flows() {
     )
     .unwrap();
     let told = || {
-        let count = "SELECT COUNT(*) FROM orc_messages WHERE kind = 'flows.missing'";
-        db.query_row(count, [], |r| r.get::<_, u32>(0)).unwrap()
+        let kinds = "SELECT kind FROM orc_messages WHERE kind LIKE 'flows.%' ORDER BY rowid";
+        let mut kinds = db.prepare(kinds).unwrap();
+        let kinds = kinds.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        kinds.map(Result::unwrap).collect::<Vec<_>>()
     };
     let (index, files) = p.publish(1, &["1.0.0"]);
     server.put("index.json", 200, None, &index);
@@ -330,10 +529,26 @@ async fn a_failed_check_is_told_only_when_there_are_no_flows() {
     assert!(flows.check().await);
     server.put("index.json", 500, None, b"");
     assert!(!flows.check().await);
-    assert_eq!(told(), 0, "the saved flows still run");
+    assert!(told().is_empty(), "the saved flows still run");
+    // A store with no flows in it is nothing to tell, and nothing to wait for.
+    let flows = open("other").await.unwrap();
+    let (index, _) = p.publish(1, &[]);
+    server.put("index.json", 200, None, &index);
+    assert!(flows.check().await);
+    server.put("index.json", 500, None, b"");
+    assert!(!flows.check().await);
+    assert!(told().is_empty());
+    // Here, but for a newer app: the connection is not the reason, also when it fails.
+    let (index, _) = p.publish_for(2, &["1.0.0"], ">=2");
+    server.put("index.json", 200, None, &index);
+    assert!(flows.check().await);
+    assert_eq!(told(), ["flows.unusable"]);
+    server.put("index.json", 500, None, b"");
+    assert!(!flows.check().await);
+    assert_eq!(told(), ["flows.unusable"]);
     let flows = open("empty").await.unwrap();
     assert!(!flows.check().await);
-    assert_eq!(told(), 1);
+    assert_eq!(told(), ["flows.unusable", "flows.missing"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -448,6 +663,12 @@ fn an_address_is_https_or_a_full_path_and_names_its_channel() {
     assert_eq!(address(None), DEFAULT_ADDRESS);
     assert_eq!(address(Some(" ")), DEFAULT_ADDRESS);
     assert_eq!(address(Some("/x/staging")), "/x/staging");
+    // Another address does not bring other keys, nor more time.
+    for address in [None, Some("/x/staging".to_owned())] {
+        let config = FlowStoreConfig::from_env(address);
+        assert_eq!(config.keys, built_in_keys());
+        assert_eq!(config.request_timeout, REQUEST_TIMEOUT);
+    }
 }
 
 #[test]
@@ -462,6 +683,97 @@ fn checks_are_hourly_with_a_spread_and_sooner_after_a_failure() {
     }
 }
 
+/// Writes a published index and its files as the store folder `to`.
+fn put_folder(to: &std::path::Path, (index, files): (Vec<u8>, BTreeMap<String, Vec<u8>>)) {
+    std::fs::create_dir_all(to.join("flows").join(ONE)).unwrap();
+    for (path, bytes) in files {
+        std::fs::write(to.join(path), bytes).unwrap();
+    }
+    std::fs::write(to.join("index.json"), index).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_version_of_an_unfinished_run_is_kept_until_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = Publisher::new();
+    let store = dir.path().join("store/production");
+    let wf = workflows(dir.path());
+    let config = p.config(&store.to_string_lossy());
+    let flows = Flows::open(&config, dir.path().join("flows"), wf);
+    let flows = flows.await.unwrap();
+    put_folder(&store, p.publish(1, &["1.0.0"]));
+    assert!(flows.check().await);
+    let db = dir.path().join("state/workflows/workflows.sqlite");
+    let db = rusqlite::Connection::open(db).unwrap();
+    let params = json!({"input": {"flow_version": "1.0.0"}}).to_string();
+    db.execute(
+        "INSERT INTO workflows
+           (workflow_id, definition_id, definition_version, issue_id, project_id, correlation_id,
+            status, stage_index, generation, dry_run, params, graph, accepted, outputs,
+            created_at, updated_at)
+         VALUES ('w', ?1, 1, 'i', 'proj', 'c', 'waiting', 0, 1, 0, ?2, '[]', '{}', '{}',
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        [ONE, &params],
+    )
+    .unwrap();
+    let kept = || {
+        let saved = std::fs::read_dir(dir.path().join("flows")).unwrap().next();
+        let saved = saved.unwrap().unwrap().path().join("flows").join(ONE);
+        let files = std::fs::read_dir(saved).unwrap().flatten();
+        let mut names: Vec<_> = files
+            .map(|f| f.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    put_folder(&store, p.publish(2, &["1.0.0", "1.1.0"]));
+    assert!(flows.check().await);
+    assert_eq!(kept(), ["1.0.0.json", "1.1.0.json"]);
+    db.execute("UPDATE workflows SET status = 'completed'", [])
+        .unwrap();
+    assert!(flows.check().await);
+    assert_eq!(kept(), ["1.1.0.json"]);
+}
+
+/// Saves what `p` published under `root`, as an earlier daemon with `config` would have.
+fn save(root: &std::path::Path, p: &Publisher, config: &FlowStoreConfig) {
+    let (index, files) = p.publish(1, &["1.0.0"]);
+    let (address, keys) = (&config.address, config.keys.clone());
+    let mut store = FlowStore::open(root, address, "production", keys);
+    store.take_index(&index, None).unwrap();
+    for wanted in store.choose().wanted {
+        store.take_version(&wanted, &files[&wanted.path()]).unwrap();
+    }
+}
+
+/// A daemon whose flows come from `store`, and a client of it.
+async fn start_daemon(
+    root: tamma_core::StateRoot,
+    store: FlowStoreConfig,
+    tick: Option<Duration>,
+) -> (crate::daemon::RunningDaemon, crate::Client) {
+    let mut config = crate::daemon::DaemonConfig::new(root);
+    assert!(
+        config.flow_store.is_none(),
+        "a test never asks the live store"
+    );
+    config.flow_store = Some(store);
+    config.schedule_tick = tick;
+    config.workflow_ports_injected = true;
+    let daemon = crate::start(config).await.unwrap();
+    let secret = daemon.user_session_secret().to_owned();
+    let auth = tamma_core::UserSessionAuth::Capability { secret };
+    let client = crate::Client::connect_with_user_session(daemon.endpoint(), "test", auth);
+    let client = client.await.unwrap();
+    (daemon, client)
+}
+
+async fn lists_the_flow(client: &mut crate::Client) -> bool {
+    let list = client.call("workflow.list", json!({})).await.unwrap();
+    let definitions = list["definitions"].as_array().unwrap();
+    definitions.iter().any(|d: &Value| d["id"] == ONE)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_daemon_starts_with_the_saved_flows_and_no_network() {
     let dir = tempfile::tempdir().unwrap();
@@ -469,39 +781,70 @@ async fn a_daemon_starts_with_the_saved_flows_and_no_network() {
     let address = dir.path().join("gone/production");
     let config = p.config(&address.to_string_lossy());
     let root = tamma_core::StateRoot::open(&dir.path().join("state")).unwrap();
-    let (index, files) = p.publish(1, &["1.0.0"]);
-    let mut store = FlowStore::open(
-        &root.path().join("flows"),
-        &config.address,
-        "production",
-        config.keys.clone(),
-    );
-    store.take_index(&index, None).unwrap();
-    for wanted in store.choose().wanted {
-        store.take_version(&wanted, &files[&wanted.path()]).unwrap();
-    }
-    let mut daemon = crate::daemon::DaemonConfig::new(root);
-    assert!(
-        daemon.flow_store.is_none(),
-        "a test never asks the live store"
-    );
-    daemon.flow_store = Some(config);
-    daemon.schedule_tick = None;
-    daemon.workflow_ports_injected = true;
-    let daemon = crate::start(daemon).await.unwrap();
-    let secret = daemon.user_session_secret().to_owned();
-    let auth = tamma_core::UserSessionAuth::Capability { secret };
-    let client = crate::Client::connect_with_user_session(daemon.endpoint(), "test", auth);
-    let list = client
-        .await
-        .unwrap()
-        .call("workflow.list", json!({}))
-        .await
-        .unwrap();
-    let definitions = list["definitions"].as_array().unwrap();
-    assert!(
-        definitions.iter().any(|d: &Value| d["id"] == ONE),
-        "{definitions:?}"
-    );
+    save(&root.path().join("flows"), &p, &config);
+    let (daemon, mut client) = start_daemon(root, config, None).await;
+    assert!(lists_the_flow(&mut client).await);
     daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daemon_checks_the_store_by_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = Publisher::new();
+    let store = dir.path().join("store/production");
+    put_folder(&store, p.publish(1, &["1.0.0"]));
+    let config = p.config(&store.to_string_lossy());
+    let root = tamma_core::StateRoot::open(&dir.path().join("state")).unwrap();
+    let hour = Duration::from_secs(3600);
+    let (daemon, mut client) = start_daemon(root, config, Some(hour)).await;
+    let started = std::time::Instant::now();
+    while !lists_the_flow(&mut client).await {
+        assert!(started.elapsed() < Duration::from_secs(60), "no check ran");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    daemon.shutdown().await;
+}
+
+/// Notes how many flows are set each time the workflows read the time, as recovery does first.
+#[derive(Debug, Default)]
+struct FlowsSeen {
+    workflows: std::sync::OnceLock<std::sync::Weak<Workflows>>,
+    counts: Mutex<Vec<usize>>,
+}
+
+impl tamma_providers::clock::Clock for FlowsSeen {
+    fn now_ms(&self) -> i64 {
+        if let Some(wf) = self.workflows.get().and_then(std::sync::Weak::upgrade) {
+            lock(&self.counts).push(wf.shared_flows().flows.len());
+        }
+        tamma_providers::clock::SystemClock.now_ms()
+    }
+}
+
+#[test]
+fn the_saved_flows_are_set_before_the_workflows_recover() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = Publisher::new();
+    let address = dir.path().join("gone/production");
+    let config = p.config(&address.to_string_lossy());
+    let saved = dir.path().join("flows");
+    save(&saved, &p, &config);
+    let clock = Arc::new(FlowsSeen::default());
+    let wf = workflows_at(dir.path(), clock.clone());
+    clock.workflows.set(Arc::downgrade(&wf)).unwrap();
+    // With one thread for blocking work, what is started first is done first.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let shutdown = CancellationToken::new();
+        let store = Some((&config, saved));
+        let recovery = crate::daemon::start_workflow_background(wf, store, None, shutdown);
+        recovery.await.await.unwrap();
+    });
+    let counts = lock(&clock.counts).clone();
+    assert!(!counts.is_empty(), "recovery reads the time");
+    assert!(counts.iter().all(|n| *n == 1), "{counts:?}");
 }

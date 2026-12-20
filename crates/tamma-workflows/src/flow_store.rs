@@ -38,7 +38,7 @@ use crate::flow_tooling::{
 use crate::orc::{ensure_orc, record_message, OrcMessage};
 use crate::provider_health::chat_project;
 use crate::service::Workflows;
-use crate::shared_flows::{self, Broken, FlowVersion, Loaded, ENGINE_API_VERSION};
+use crate::shared_flows::{self, Broken, FlowVersion, Loaded, SharedFlow, ENGINE_API_VERSION};
 
 /// The store this app reads.
 pub const TARGET: &str = "desktop";
@@ -46,6 +46,11 @@ pub const TARGET: &str = "desktop";
 const SIGNED_PREFIX: &[u8] = b"tamma-flow-index.v1\n";
 /// The channels a store has; the last part of its address names one.
 pub const CHANNELS: [&str; 2] = ["production", "staging"];
+
+/// How many signatures of an index are looked at: more than there are ever keys.
+const MAX_SIGNATURES: usize = 8;
+/// The longest ETag kept.
+const MAX_ETAG_BYTES: usize = 256;
 
 /// A public key whose signature makes an index trusted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,10 +216,13 @@ impl FlowStore {
         store
     }
 
-    /// Reads and verifies the saved index again; whether there is a usable one.
+    /// Reads and verifies the saved index again; whether it is usable. One that is not leaves
+    /// the index read before in use.
     pub fn reload(&mut self) -> bool {
-        self.index = read_capped(&self.dir.join("index.json"), MAX_INDEX_BYTES)
+        let saved = read_capped(&self.dir.join("index.json"), MAX_INDEX_BYTES)
             .and_then(|bytes| self.verify(&bytes).ok());
+        let usable = saved.is_some();
+        self.index = saved.or(self.index.take());
         let saved: Option<Trusted> = read_capped(&self.dir.join("trusted.json"), MAX_INDEX_BYTES)
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         let of_index = self.index.as_ref().map(|i| Trusted {
@@ -226,7 +234,7 @@ impl FlowStore {
             .into_iter()
             .flatten()
             .max_by_key(|t| t.seq);
-        self.index.is_some()
+        usable
     }
 
     /// The ETag to ask with: only beside the usable index it came with.
@@ -238,7 +246,14 @@ impl FlowStore {
         )?)
         .ok()?;
         let index = read_capped(&self.dir.join("index.json"), MAX_INDEX_BYTES)?;
-        (saved.index_sha256 == hex_sha256(&index)).then_some(saved.etag)
+        (saved.index_sha256 == hex_sha256(&index) && is_etag(&saved.etag)).then_some(saved.etag)
+    }
+
+    /// Forgets the ETag, so the next question has no condition.
+    pub fn drop_etag(&self) {
+        if let Err(e) = std::fs::remove_file(self.dir.join("index.etag.json")) {
+            tracing::warn!(error = %e.kind(), "the flow index's ETag was not deleted");
+        }
     }
 
     /// The most recent seq trusted.
@@ -247,7 +262,8 @@ impl FlowStore {
     }
 
     /// Takes a fetched index: verifies it, refuses one older than any trusted before, and saves
-    /// it. A refused one changes nothing.
+    /// it. A refused one changes nothing. An `etag` that is not well-formed, or cannot be saved,
+    /// is only not kept.
     pub fn take_index(&mut self, bytes: &[u8], etag: Option<&str>) -> Result<(), Refused> {
         let index = self.verify(bytes)?;
         if let Some(t) = &self.trusted {
@@ -269,12 +285,16 @@ impl FlowStore {
         self.trusted = Some(trusted);
         write(&self.dir.join("index.json"), bytes)?;
         self.index = Some(index);
-        if let Some(etag) = etag {
+        if let Some(etag) = etag.filter(|e| is_etag(e)) {
             let saved = SavedEtag {
                 etag: etag.to_owned(),
                 index_sha256: hex_sha256(bytes),
             };
-            write(&self.dir.join("index.etag.json"), &json_bytes(&saved)?)?;
+            let saved = json_bytes(&saved)
+                .and_then(|b| write(&self.dir.join("index.etag.json"), &b).map_err(Refused::from));
+            if let Err(reason) = saved {
+                tracing::warn!(%reason, "the flow index was taken without its ETag");
+            }
         }
         Ok(())
     }
@@ -325,16 +345,12 @@ impl FlowStore {
                         return;
                     };
                     out.used.insert((id.to_owned(), version.to_string()));
-                    // Bytes that are not text do not parse either.
-                    let text = String::from_utf8_lossy(&bytes);
-                    let mut one = shared_flows::load(&[(id, &text)]);
-                    match one.flows.pop() {
-                        Some(flow) if flow.version == *version => {
+                    match load_version(id, *version, &bytes) {
+                        Ok(flow) => {
                             out.loaded.flows.push(flow);
                             return;
                         }
-                        Some(_) => "its file holds another version".to_owned(),
-                        None => one.broken.pop().map(|b| b.reason).unwrap_or_default(),
+                        Err(reason) => reason,
                     }
                 }
             };
@@ -402,7 +418,11 @@ impl FlowStore {
             key.verify_strict(&signed, &sig).ok()
         };
         let signatures = envelope["signatures"].as_array();
-        if !signatures.is_some_and(|all| all.iter().any(|s| by_a_key(s).is_some())) {
+        if !signatures.is_some_and(|all| {
+            all.iter()
+                .take(MAX_SIGNATURES)
+                .any(|s| by_a_key(s).is_some())
+        }) {
             return Err(Refused::Signature);
         }
         let doc = parse_json(&payload).map_err(|_| Refused::NotAnIndex)?;
@@ -426,25 +446,63 @@ impl FlowStore {
     }
 }
 
-/// The mailbox kind of the message that there are no flows yet.
-pub const MISSING_KIND: &str = "flows.missing";
+/// What the person is told when no flow is here to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    /// None was downloaded yet.
+    Missing,
+    /// They are here, and this app can run none of them.
+    Unusable,
+}
+
+impl Notice {
+    /// The mailbox kind of the message.
+    fn kind(self) -> &'static str {
+        match self {
+            Notice::Missing => "flows.missing",
+            Notice::Unusable => "flows.unusable",
+        }
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Notice::Missing => "I couldn't download Tamma's flows yet, so anything that needs one can't start. I'll keep trying. If this computer is offline, connect it to the internet once.",
+            Notice::Unusable => "Tamma's flows are here, but this version of Tamma can't use them, so anything that needs one can't start. Update Tamma to use them.",
+        }
+    }
+}
+
+impl Chosen {
+    /// What to tell the person after a check: nothing while one flow runs, nor when the store
+    /// has none.
+    pub fn notice(&self) -> Option<Notice> {
+        let loaded = &self.loaded;
+        if !loaded.flows.is_empty() {
+            None
+        } else if loaded.no_index || !loaded.downloading.is_empty() {
+            Some(Notice::Missing)
+        } else {
+            (!loaded.broken.is_empty()).then_some(Notice::Unusable)
+        }
+    }
+}
 
 impl Workflows {
-    /// Tells the person once, in the chat they last wrote in, that the flows have not been
-    /// downloaded yet. Returns whether it was said now: not when it was before, also before a
-    /// restart, nor while nobody has chatted (the next failed check tries again).
-    pub fn say_flows_missing(&self) -> Result<bool, WorkflowError> {
+    /// Tells the person `notice` once, in the chat they last wrote in. Returns whether it was
+    /// said now: not when it was before, also before a restart, nor while nobody has chatted
+    /// (the next check tries again).
+    pub fn say_flows(&self, notice: Notice) -> Result<bool, WorkflowError> {
+        let (kind, text) = (notice.kind(), notice.text());
         let now = self.now();
         self.tx(|tx| {
             let said: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM orc_messages WHERE kind = ?1)",
-                [MISSING_KIND],
+                [kind],
                 |r| r.get(0),
             )?;
             let Some(project) = chat_project(tx)?.filter(|_| !said) else {
                 return Ok(false);
             };
-            let text = "I couldn't download Tamma's flows yet, so anything that needs one can't start. I'll keep trying. If this computer is offline, connect it to the internet once.";
             let orc_id = ensure_orc(tx, &project, &now)?;
             let id = record_message(
                 tx,
@@ -452,7 +510,7 @@ impl Workflows {
                     channel: "chat",
                     direction: "outbound",
                     project_id: &project,
-                    kind: MISSING_KIND,
+                    kind,
                     body: json!({"text": text}),
                     correlation_id: None,
                     causation_id: None,
@@ -462,13 +520,34 @@ impl Workflows {
             ev(
                 "ORC.MESSAGE.APPENDED",
                 json!({"projectId": project, "text": text, "author": "orc", "messageId": id,
-                    "kind": MISSING_KIND}),
+                    "kind": kind}),
             )
             .tag("projectId", &project)
             .tag("orcId", &orc_id)
             .emit(tx)?;
             Ok(true)
         })
+    }
+}
+
+/// Whether `etag` is one entity tag, `"…"` or `W/"…"`, of a length worth keeping. Never `*`,
+/// which would match any index.
+fn is_etag(etag: &str) -> bool {
+    let opaque = etag.strip_prefix("W/").unwrap_or(etag);
+    let opaque = opaque.strip_prefix('"').and_then(|e| e.strip_suffix('"'));
+    etag.len() <= MAX_ETAG_BYTES
+        && opaque.is_some_and(|e| e.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
+}
+
+/// The flow in `bytes`, or why this app cannot run it. The bytes are never changed: what runs is
+/// what was hashed.
+fn load_version(id: &str, version: FlowVersion, bytes: &[u8]) -> Result<SharedFlow, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "its file is not text")?;
+    let mut one = shared_flows::load(&[(id, text)]);
+    match one.flows.pop() {
+        Some(flow) if flow.version == version => Ok(flow),
+        Some(_) => Err("its file holds another version".to_owned()),
+        None => Err(one.broken.pop().map(|b| b.reason).unwrap_or_default()),
     }
 }
 

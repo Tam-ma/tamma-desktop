@@ -4,18 +4,22 @@
 //!
 //! The saved flows are set before the workflows recover, and nothing here is ever waited for: a
 //! start and a run use what is saved. The index is asked for at start and then hourly, with its
-//! ETag; the versions it needs are fetched right after it. A failed check is one log line, unless
-//! there are no flows at all: then the Orchestrator says once that it needs a connection.
+//! ETag; the versions it needs are fetched right after it. A failed check is one log line. With
+//! no flow to run at all, the Orchestrator says once whether they are still to be downloaded or
+//! Tamma needs an update.
 //!
 //! The request says nothing about the person or the computer: no account, no identifier, and a
 //! `User-Agent` of the app's name and version only.
 
 use std::collections::BTreeSet;
+use std::error::Error as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tamma_workflows::flow_store::{built_in_keys, Chosen, FlowStore, TrustedKey, CHANNELS};
+use tamma_workflows::flow_store::{
+    built_in_keys, Chosen, FlowStore, Notice, Refused, TrustedKey, CHANNELS,
+};
 use tamma_workflows::flow_tooling::{MAX_INDEX_BYTES, MAX_VERSION_BYTES};
 use tamma_workflows::Workflows;
 use tokio_util::sync::CancellationToken;
@@ -29,14 +33,18 @@ const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 const CHECK_SPREAD: Duration = Duration::from_secs(10 * 60);
 /// After a failed check the next one comes sooner, each wait twice the last, up to the normal one.
 const FIRST_RETRY: Duration = Duration::from_secs(60);
-/// The longest one request may take.
+/// The longest one request may take, its body included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+const INDEX: &str = "index.json";
 
 /// Where the flows come from and who may sign them.
 #[derive(Debug, Clone)]
 pub struct FlowStoreConfig {
     pub address: String,
     pub keys: Vec<TrustedKey>,
+    /// The longest one request may take, its body included.
+    pub request_timeout: Duration,
 }
 
 impl FlowStoreConfig {
@@ -47,6 +55,7 @@ impl FlowStoreConfig {
                 .filter(|a| !a.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_ADDRESS.to_owned()),
             keys: built_in_keys(),
+            request_timeout: REQUEST_TIMEOUT,
         }
     }
 }
@@ -57,14 +66,59 @@ enum Source {
     Folder(PathBuf),
 }
 
-/// What a fetch gave.
+/// A fetched file.
 #[derive(Debug, PartialEq, Eq)]
-enum Answer {
-    Unchanged,
-    File {
-        bytes: Vec<u8>,
-        etag: Option<String>,
-    },
+struct File {
+    bytes: Vec<u8>,
+    etag: Option<String>,
+}
+
+/// Why a file was not taken. Safe to log: no address, no path and nothing of what was read.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+enum Failed {
+    #[error("HTTP {0}")]
+    Http(u16),
+    #[error("{0}")]
+    Network(&'static str),
+    #[error("it is larger than {0} bytes")]
+    TooLarge(usize),
+    #[error("{0}")]
+    Read(std::io::ErrorKind),
+    #[error(transparent)]
+    Refused(#[from] Refused),
+}
+
+impl From<reqwest::Error> for Failed {
+    /// Names the kind only: the error's own text holds the address.
+    fn from(e: reqwest::Error) -> Failed {
+        if e.is_timeout() {
+            return Failed::Network("the request timed out");
+        }
+        let mut cause = e.source();
+        while let Some(c) = cause {
+            // hyper-util's connect error is private; its text is this fixed word.
+            if c.to_string() == "dns error" {
+                return Failed::Network("its host was not found (DNS)");
+            }
+            let io = c.downcast_ref::<std::io::Error>();
+            match io.map(std::io::Error::kind) {
+                Some(std::io::ErrorKind::ConnectionRefused) => {
+                    return Failed::Network("the connection was refused");
+                }
+                // What rustls did not accept, a certificate included.
+                Some(std::io::ErrorKind::InvalidData) if e.is_connect() => {
+                    return Failed::Network("no secure connection (TLS)");
+                }
+                _ => {}
+            }
+            // An I/O error's `source` passes over the error it holds.
+            cause = match io.and_then(std::io::Error::get_ref) {
+                Some(held) => Some(held),
+                None => c.source(),
+            };
+        }
+        Failed::Network("the request failed on the way")
+    }
 }
 
 impl Source {
@@ -113,62 +167,60 @@ impl Source {
         }
     }
 
-    /// The file at `path`, of at most `cap` bytes; `etag` asks for it only if it changed.
-    async fn get(
-        &self,
-        http: &reqwest::Client,
-        path: &str,
-        cap: usize,
-        etag: Option<String>,
-    ) -> Result<Answer, String> {
+    /// The file at `path`, of at most `cap` bytes.
+    async fn get(&self, http: &reqwest::Client, path: &str, cap: usize) -> Result<File, Failed> {
         match self {
             Source::Folder(dir) => {
                 let file = dir.join(path);
                 let bytes = blocking(move || read_capped(&file, cap)).await?;
-                Ok(Answer::File { bytes, etag: None })
+                Ok(File { bytes, etag: None })
             }
-            Source::Web(base) => {
-                let url = base.join(path).map_err(|_| "not an address".to_owned())?;
-                let mut request = http.get(url);
-                if let Some(etag) = &etag {
-                    request = request.header(reqwest::header::IF_NONE_MATCH, etag);
-                }
-                // `without_url`: the reason is logged, and the address may be a local one.
-                let failed = |e: reqwest::Error| e.without_url().to_string();
-                let mut answer = request.send().await.map_err(failed)?;
-                if etag.is_some() && answer.status() == reqwest::StatusCode::NOT_MODIFIED {
-                    return Ok(Answer::Unchanged);
-                }
-                if answer.status() != reqwest::StatusCode::OK {
-                    return Err(format!("HTTP {}", answer.status().as_u16()));
-                }
-                let etag = answer.headers().get(reqwest::header::ETAG);
-                let etag = etag.and_then(|v| v.to_str().ok()).map(str::to_owned);
-                let mut bytes = Vec::new();
-                while let Some(chunk) = answer.chunk().await.map_err(failed)? {
-                    if bytes.len() + chunk.len() > cap {
-                        return Err(too_large(cap));
-                    }
-                    bytes.extend_from_slice(&chunk);
-                }
-                Ok(Answer::File { bytes, etag })
-            }
+            Source::Web(base) => file_of(ask(http, base, path, None).await?, cap).await,
         }
     }
 }
 
-fn too_large(cap: usize) -> String {
-    format!("it is larger than {cap} bytes")
+/// The answer to the question for `path` under `base`; with `etag`, only if it changed.
+async fn ask(
+    http: &reqwest::Client,
+    base: &url::Url,
+    path: &str,
+    etag: Option<&str>,
+) -> Result<reqwest::Response, Failed> {
+    let mut url = base.clone();
+    url.set_path(&format!("{}{path}", base.path()));
+    let mut request = http.get(url);
+    if let Some(etag) = etag {
+        request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    Ok(request.send().await?)
 }
 
-fn read_capped(file: &std::path::Path, cap: usize) -> Result<Vec<u8>, String> {
+/// The file in an answer, read no further than `cap` bytes.
+async fn file_of(mut answer: reqwest::Response, cap: usize) -> Result<File, Failed> {
+    if answer.status() != reqwest::StatusCode::OK {
+        return Err(Failed::Http(answer.status().as_u16()));
+    }
+    let etag = answer.headers().get(reqwest::header::ETAG);
+    let etag = etag.and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let mut bytes = Vec::new();
+    while let Some(chunk) = answer.chunk().await? {
+        if bytes.len() + chunk.len() > cap {
+            return Err(Failed::TooLarge(cap));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(File { bytes, etag })
+}
+
+fn read_capped(file: &std::path::Path, cap: usize) -> Result<Vec<u8>, Failed> {
     use std::io::Read as _;
     let mut bytes = Vec::new();
     std::fs::File::open(file)
         .and_then(|f| f.take(cap as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|e| e.kind().to_string())?;
+        .map_err(|e| Failed::Read(e.kind()))?;
     if bytes.len() > cap {
-        return Err(too_large(cap));
+        return Err(Failed::TooLarge(cap));
     }
     Ok(bytes)
 }
@@ -178,8 +230,9 @@ pub struct Flows {
     source: Source,
     http: reqwest::Client,
     store: Arc<Mutex<FlowStore>>,
-    /// The passed-over versions already logged, by id and sha256: once each per daemon.
-    skips_logged: Mutex<BTreeSet<(String, String)>>,
+    /// What was logged of each flow: the sha256 of a version passed over, or why the flow is
+    /// off. Once each per daemon.
+    logged: Mutex<BTreeSet<(String, String)>>,
     workflows: Arc<Workflows>,
 }
 
@@ -206,7 +259,7 @@ impl Flows {
         let http = reqwest::Client::builder()
             .user_agent(concat!("Tamma Desktop/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(config.request_timeout)
             .build();
         let http = match http {
             Ok(http) => http,
@@ -221,7 +274,7 @@ impl Flows {
             source,
             http,
             store: Arc::new(Mutex::new(store)),
-            skips_logged: Mutex::default(),
+            logged: Mutex::default(),
             workflows,
         });
         flows.publish().await;
@@ -261,28 +314,25 @@ impl Flows {
             let mut chosen = self.publish().await;
             let next = chosen.wanted.iter().position(|w| !tried.contains(w));
             let Some(next) = next else {
+                if let Some(notice) = chosen.notice() {
+                    self.say(notice).await;
+                }
                 if good {
                     self.prune(chosen).await;
-                } else if chosen.loaded.flows.is_empty() {
-                    self.say_missing().await;
                 }
                 return good;
             };
             let wanted = chosen.wanted.swap_remove(next);
             tried.insert(wanted.clone());
-            let got = self
-                .source
-                .get(&self.http, &wanted.path(), MAX_VERSION_BYTES, None)
-                .await;
-            let taken = match got {
-                Ok(Answer::File { bytes, .. }) => {
+            let path = wanted.path();
+            let got = self.source.get(&self.http, &path, MAX_VERSION_BYTES);
+            let taken = match got.await {
+                Ok(file) => {
                     let wanted = wanted.clone();
-                    self.with_store(move |s| {
-                        s.take_version(&wanted, &bytes).map_err(|e| e.to_string())
-                    })
-                    .await
+                    self.with_store(move |s| s.take_version(&wanted, &file.bytes))
+                        .await
+                        .map_err(Failed::from)
                 }
-                Ok(Answer::Unchanged) => Err("no file came".to_owned()),
                 Err(reason) => Err(reason),
             };
             if let Err(reason) = taken {
@@ -292,40 +342,47 @@ impl Flows {
         }
     }
 
-    async fn check_index(&self) -> Result<(), String> {
+    async fn check_index(&self) -> Result<(), Failed> {
+        let mut changed = None;
         let etag = self.with_store(|s| s.etag()).await;
-        let mut answer = self.ask_index(etag).await?;
-        if answer == Answer::Unchanged {
-            // The saved index is read and verified again; a damaged one is fetched whole.
-            if self.with_store(FlowStore::reload).await {
+        if let (Source::Web(base), Some(etag)) = (&self.source, etag) {
+            let answer = ask(&self.http, base, INDEX, Some(&etag)).await?;
+            if answer.status() != reqwest::StatusCode::NOT_MODIFIED {
+                if answer.status().is_client_error() {
+                    // The condition itself may be what it refuses.
+                    self.with_store(|s| s.drop_etag()).await;
+                }
+                changed = Some(file_of(answer, MAX_INDEX_BYTES).await?);
+            } else if self.with_store(FlowStore::reload).await {
                 return Ok(());
             }
-            answer = self.ask_index(None).await?;
+            // Unchanged, but the saved one is damaged: it is fetched whole.
         }
-        let Answer::File { bytes, etag } = answer else {
-            return Err("no file came".into());
+        let File { bytes, etag } = match changed {
+            Some(file) => file,
+            None => self.source.get(&self.http, INDEX, MAX_INDEX_BYTES).await?,
         };
         self.with_store(move |s| s.take_index(&bytes, etag.as_deref()))
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    async fn ask_index(&self, etag: Option<String>) -> Result<Answer, String> {
-        self.source
-            .get(&self.http, "index.json", MAX_INDEX_BYTES, etag)
-            .await
+            .await?;
+        Ok(())
     }
 
     /// Gives the workflows what the saved set holds now.
     async fn publish(&self) -> Chosen {
         let chosen = self.with_store(|s| s.choose()).await;
         for s in &chosen.skipped {
-            let first = lock(&self.skips_logged).insert((s.id.clone(), s.sha256.clone()));
+            let first = lock(&self.logged).insert((s.id.clone(), s.sha256.clone()));
             if first {
                 tracing::info!(flow = %s.id, version = %s.version, sha256 = %s.sha256, reason = %s.reason, "a flow version was passed over");
             }
         }
-        // Setting flows may start a run: no lock is held here, and it is off the async threads.
+        for b in &chosen.loaded.broken {
+            if lock(&self.logged).insert((b.id.clone(), b.reason.clone())) {
+                tracing::warn!(flow = %b.id, reason = %b.reason, "a flow is off");
+            }
+        }
+        // No lock is held here, and it is off the async threads: setting the flows may take as
+        // long as whatever they let start.
         let (workflows, loaded) = (self.workflows.clone(), chosen.loaded.clone());
         blocking(move || workflows.set_shared_flows(loaded)).await;
         chosen
@@ -340,10 +397,10 @@ impl Flows {
         }
     }
 
-    async fn say_missing(&self) {
+    async fn say(&self, notice: Notice) {
         let workflows = self.workflows.clone();
-        if let Err(e) = blocking(move || workflows.say_flows_missing()).await {
-            tracing::warn!(error = %e, "the missing flows were not reported");
+        if let Err(e) = blocking(move || workflows.say_flows(notice)).await {
+            tracing::warn!(error = %e, "the person was not told that no flow can run");
         }
     }
 
