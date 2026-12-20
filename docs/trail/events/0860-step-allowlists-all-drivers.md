@@ -61,6 +61,12 @@ now print each decision against the 100 ms target and assert only a 2 s regressi
   checks its deadline every 64 entries and stops at a 15 ms cap (`GATE_WALK_CAP`), so such a
   mutant ends as `OverBudget`: the call fails closed (asked or refused), not slow. The 2 s bound
   catches only work outside that cap, or a mutant that also removes the deadline check.
+- Review round (shepherd rulings on the Sonnet review): "written before answered" holds for every
+  denial, including cancels, expiries and inactive runs, not only rules refusals. A record that can
+  never be written is parked after 20 attempts (about 5 s), named to the Orchestrator, and never
+  re-queued; after a park, only a separate probe write ends the trouble. Claude allowlists match
+  exact tool names: category widening let `Edit` allow `Write`. Pruning `held_tool_decisions` is
+  follow-up #930.
 
 ## Keep doing
 
@@ -68,6 +74,9 @@ now print each decision against the 100 ms target and assert only a 2 s regressi
   test for "asked instead" was written against the refusal and failed for that reason.
 
 ## Stop doing
+
+- `let _ =` on a denial's write. A best-effort write that fails silently loses the record the
+  approval design promises; log it and stop automatic approvals.
 
 - Picking ask or refuse for a fail-closed path without a recorded ruling. Check the
   approval design, and name its point in the test.
