@@ -1,7 +1,8 @@
 //! Shared local flows: small, mostly mechanical flows that behave the same on every tier.
 //!
-//! Each one is a declarative definition shipped with the app (`flows/<id>.json`): its id and
-//! version, the triggers that start it (with their rules), and its steps. A step names one
+//! Each one is a declarative definition shipped with the app, one file per version
+//! (`flows/<id>/<major.minor.patch>.json`): its id and version, the engine it needs, the
+//! triggers that start it (with their rules), and its steps. A step names one
 //! primitive action and the parameters the flow gives it. Code provides only the primitives
 //! ([`PRIMITIVES`]); every primitive enforces its own floors (caps, deadlines, path safety,
 //! locks), and a flow can ask for less than a floor, never more. On Lite and Full, Tamma AI and
@@ -43,11 +44,103 @@ pub const FOUND_EVENT: &str = "PROJECT.REPOS.FOUND";
 /// Recorded when a start asks for a shipped flow whose definition did not load.
 pub const DISABLED_EVENT: &str = "WORKFLOW.SHARED_FLOW.DISABLED";
 
-/// Every shared flow the app ships, as `(id, definition)`.
+/// Where a run's input keeps the flow version it started with.
+pub const PINNED_VERSION: &str = "flow_version";
+
+/// The engine API version: it rises whenever the engine adds or changes an action, a node
+/// kind, an event shape or the definition schema. A definition names the lowest it needs
+/// (`requires.engine`), and a newer one than this engine is refused.
+pub const ENGINE_API_VERSION: u32 = 1;
+
+/// Every shared flow the app ships, as `(id, definition)`: each version is its own file,
+/// `flows/<id>/<major.minor.patch>.json`, never changed once shipped.
 const SHIPPED: &[(&str, &str)] = &[(
     REPOS_DISCOVER,
-    include_str!("../flows/project.repos.discover.json"),
+    include_str!("../flows/project.repos.discover/1.0.0.json"),
 )];
+
+/// A flow's version, `major.minor.patch`: patch a fix, minor a compatible addition, major a
+/// change to its contract (inputs, outputs, outcomes or step ids).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct FlowVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+impl TryFrom<String> for FlowVersion {
+    type Error = String;
+
+    /// Strict: three numbers, no sign, no leading zero, nothing else.
+    fn try_from(text: String) -> std::result::Result<Self, String> {
+        let bad = || format!("version must be major.minor.patch, like 1.0.0 (got {text:?})");
+        let number = |part: &str| -> Option<u32> {
+            let digits = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+            let leading_zero = part.len() > 1 && part.starts_with('0');
+            (digits && !leading_zero)
+                .then(|| part.parse().ok())
+                .flatten()
+        };
+        let parts: Vec<&str> = text.split('.').collect();
+        match parts.as_slice() {
+            [major, minor, patch] => match (number(major), number(minor), number(patch)) {
+                (Some(major), Some(minor), Some(patch)) => Ok(FlowVersion {
+                    major,
+                    minor,
+                    patch,
+                }),
+                _ => Err(bad()),
+            },
+            _ => Err(bad()),
+        }
+    }
+}
+
+impl From<FlowVersion> for String {
+    fn from(v: FlowVersion) -> String {
+        v.to_string()
+    }
+}
+
+impl std::fmt::Display for FlowVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// What a definition needs to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Requires {
+    /// The lowest engine API version, written `>=N`.
+    pub engine: EngineAtLeast,
+}
+
+/// `>=N`: the engine API version a definition needs at least.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct EngineAtLeast(pub u32);
+
+impl TryFrom<String> for EngineAtLeast {
+    type Error = String;
+
+    fn try_from(text: String) -> std::result::Result<Self, String> {
+        text.strip_prefix(">=")
+            .filter(|n| {
+                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && !n.starts_with('0')
+            })
+            .and_then(|n| n.parse().ok())
+            .map(EngineAtLeast)
+            .ok_or_else(|| format!("requires.engine must be >=N, like >=1 (got {text:?})"))
+    }
+}
+
+impl From<EngineAtLeast> for String {
+    fn from(e: EngineAtLeast) -> String {
+        format!(">={}", e.0)
+    }
+}
 
 /// What may start a shared flow, and the rule for each trigger.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,7 +161,8 @@ pub struct TriggerRule {
 #[serde(deny_unknown_fields)]
 pub struct SharedFlow {
     pub id: String,
-    pub version: u32,
+    pub version: FlowVersion,
+    pub requires: Requires,
     pub title: String,
     pub description: String,
     pub triggers: BTreeMap<String, TriggerRule>,
@@ -79,7 +173,9 @@ impl SharedFlow {
     pub fn definition(&self) -> WorkflowDefinition {
         WorkflowDefinition {
             id: self.id.clone(),
-            version: self.version,
+            // A run's row keeps the major (the contract); the full version is pinned in the
+            // run's input when it starts.
+            version: self.version.major,
             title: self.title.clone(),
             description: self.description.clone(),
             stages: self.stages.clone(),
@@ -130,8 +226,8 @@ pub fn primitive(id: &str) -> Option<&'static Primitive> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Broken {
     pub id: String,
-    /// The version the definition names, when it can be read.
-    pub version: Option<u64>,
+    /// The version the definition names, as written, when it can be read.
+    pub version: Option<String>,
     pub reason: String,
 }
 
@@ -143,8 +239,12 @@ pub struct Loaded {
 }
 
 impl Loaded {
+    /// The flow `id` new runs use: its highest version that loaded.
     pub fn flow(&self, id: &str) -> Option<&SharedFlow> {
-        self.flows.iter().find(|f| f.id == id)
+        self.flows
+            .iter()
+            .filter(|f| f.id == id)
+            .max_by_key(|f| f.version)
     }
 
     pub fn broken(&self, id: &str) -> Option<&Broken> {
@@ -163,7 +263,7 @@ pub fn load(files: &[(&str, &str)]) -> Loaded {
                 id: (*id).to_owned(),
                 version: serde_json::from_str::<Value>(text)
                     .ok()
-                    .and_then(|v| v["version"].as_u64()),
+                    .and_then(|v| v["version"].as_str().map(str::to_owned)),
                 reason,
             }),
         }
@@ -172,13 +272,43 @@ pub fn load(files: &[(&str, &str)]) -> Loaded {
 }
 
 fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
-    let flow: SharedFlow =
+    let raw: Value =
         serde_json::from_str(text).map_err(|e| format!("the definition does not parse: {e}"))?;
+    // The version and the engine it needs come first: a definition for a newer engine may use
+    // what this one cannot read, and is refused for that, by name.
+    let version = match raw["version"].as_str() {
+        Some(v) => FlowVersion::try_from(v.to_owned())?,
+        None => {
+            return Err(format!(
+                "version must be major.minor.patch, like 1.0.0 (got {})",
+                raw["version"]
+            ))
+        }
+    };
+    if !raw["requires"].is_object() {
+        return Err(
+            "requires must name the engine the definition needs, like {\"engine\": \">=1\"}".into(),
+        );
+    }
+    let engine = match raw["requires"]["engine"].as_str() {
+        Some(e) => EngineAtLeast::try_from(e.to_owned())?,
+        None => {
+            return Err(format!(
+                "requires.engine must be >=N, like >=1 (got {})",
+                raw["requires"]["engine"]
+            ))
+        }
+    };
+    if engine.0 > ENGINE_API_VERSION {
+        return Err(format!(
+            "{id} {version} needs engine >={}; this engine is {ENGINE_API_VERSION}",
+            engine.0
+        ));
+    }
+    let flow: SharedFlow =
+        serde_json::from_value(raw).map_err(|e| format!("the definition does not parse: {e}"))?;
     if flow.id != id {
         return Err(format!("the definition names another id, {}", flow.id));
-    }
-    if flow.version < 1 {
-        return Err("the version must be 1 or more".into());
     }
     if flow.triggers.is_empty() {
         return Err("the flow has no trigger".into());
@@ -264,11 +394,14 @@ pub struct RecordParams {
 #[serde(deny_unknown_fields)]
 pub struct ReportParams {}
 
-/// The flow and version a step ran in, carried by every event it records.
+/// The flow and version a step ran in, carried by every event it records (`flowId`,
+/// `flowVersion`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlowStamp {
-    pub flow: String,
-    pub flow_version: u32,
+    pub flow_id: String,
+    /// The full version the run pinned when it started (`None` only for a run whose row
+    /// lost it).
+    pub flow_version: Option<String>,
     pub workflow_id: String,
     /// The trigger `workflow.shared.run` checked against the flow's list.
     pub trigger: Option<String>,
@@ -367,8 +500,10 @@ fn find_error(e: &tamma_git::GitError) -> &'static str {
 
 fn stamp(wf: &WorkflowRow) -> FlowStamp {
     FlowStamp {
-        flow: wf.definition_id.clone(),
-        flow_version: wf.definition_version,
+        flow_id: wf.definition_id.clone(),
+        flow_version: wf.params["input"][PINNED_VERSION]
+            .as_str()
+            .map(str::to_owned),
         workflow_id: wf.workflow_id.clone(),
         trigger: wf.params["input"]["trigger"].as_str().map(str::to_owned),
     }
@@ -462,7 +597,7 @@ impl Workflows {
             let mut payload = facts.clone();
             payload["projectId"] = json!(wf.project_id);
             payload["workflowId"] = json!(wf.workflow_id);
-            payload["flow"] = json!(s.flow);
+            payload["flowId"] = json!(s.flow_id);
             payload["flowVersion"] = json!(s.flow_version);
             payload["trigger"] = json!(s.trigger);
             ev(FOUND_EVENT, payload)
@@ -543,7 +678,7 @@ impl Workflows {
                     "projectId": wf.project_id,
                     "workflowId": wf.workflow_id,
                     "stepId": stage_id,
-                    "flow": s.flow,
+                    "flowId": s.flow_id,
                     "flowVersion": s.flow_version,
                     "trigger": s.trigger,
                     "outcome": outcome,
@@ -581,12 +716,12 @@ impl Workflows {
         if let Some(off) = flows.broken(flow_id) {
             // Said once per flow and version while this process runs; every start is refused.
             let first = crate::service::lock(&self.shared_flows_reported_off)
-                .insert((off.id.clone(), off.version));
+                .insert((off.id.clone(), off.version.clone()));
             if first {
                 self.tx(|tx| {
                     ev(
                         DISABLED_EVENT,
-                        json!({"flow": off.id, "flowVersion": off.version, "reason": off.reason}),
+                        json!({"flowId": off.id, "flowVersion": off.version, "reason": off.reason}),
                     )
                     .emit(tx)
                 })?;
@@ -675,7 +810,8 @@ impl Workflows {
                         "definition_id": flow.id,
                         "project_id": project_id,
                         "repo_path": folder.to_string_lossy(),
-                        "input": {"trigger": trigger},
+                        // The run pins the version it starts with.
+                        "input": {"trigger": trigger, PINNED_VERSION: flow.version.to_string()},
                         // Driven below, outside the lock, so a trigger arriving meanwhile sees it.
                         "wait": false,
                     }),
@@ -741,10 +877,116 @@ mod tests {
         }
     }
 
+    fn reason(text: &str) -> String {
+        let loaded = load(&[(REPOS_DISCOVER, text)]);
+        assert!(loaded.flow(REPOS_DISCOVER).is_none(), "{text}");
+        loaded.broken(REPOS_DISCOVER).unwrap().reason.clone()
+    }
+
+    #[test]
+    fn a_version_that_is_not_major_minor_patch_is_refused_by_name() {
+        let bad = [
+            json!(1),
+            json!("1"),
+            json!("1.0"),
+            json!("1.0.0.0"),
+            json!("01.0.0"),
+            json!("1.00.0"),
+            json!("1.0.0-beta"),
+            json!("v1.0.0"),
+            json!(" 1.0.0"),
+            json!("+1.0.0"),
+            json!("1..0"),
+            json!("99999999999.0.0"),
+            json!(null),
+        ];
+        for version in bad {
+            let why = reason(&discover_with(|f| f["version"] = version.clone()));
+            assert!(
+                why.contains("version must be major.minor.patch"),
+                "{version}: {why}"
+            );
+        }
+        for good in ["0.1.0", "1.0.0", "10.20.30"] {
+            let text = discover_with(|f| f["version"] = json!(good));
+            let loaded = load(&[(REPOS_DISCOVER, &text)]);
+            assert_eq!(
+                loaded.flow(REPOS_DISCOVER).unwrap().version.to_string(),
+                good
+            );
+        }
+    }
+
+    #[test]
+    fn a_definition_names_the_engine_it_needs_and_a_newer_one_is_refused() {
+        assert_eq!(ENGINE_API_VERSION, 1);
+        let missing = reason(&discover_with(|f| {
+            f.as_object_mut().unwrap().remove("requires");
+        }));
+        assert!(
+            missing.contains("requires must name the engine"),
+            "{missing}"
+        );
+        let not_a_table = reason(&discover_with(|f| f["requires"] = json!(">=1")));
+        assert!(
+            not_a_table.contains("requires must name the engine"),
+            "{not_a_table}"
+        );
+        let malformed = [
+            json!(null),
+            json!(1),
+            json!("1"),
+            json!(">1"),
+            json!(">= 1"),
+            json!(">=0"),
+            json!(">=01"),
+            json!(">=1.0"),
+            json!(">=99999999999"),
+        ];
+        for engine in malformed {
+            let why = reason(&discover_with(|f| f["requires"]["engine"] = engine.clone()));
+            assert!(
+                why.contains("requires.engine must be >=N"),
+                "{engine}: {why}"
+            );
+        }
+        let newer = reason(&discover_with(|f| f["requires"]["engine"] = json!(">=2")));
+        assert_eq!(
+            newer,
+            "project.repos.discover 1.0.0 needs engine >=2; this engine is 1"
+        );
+        // Said for that reason even when it uses what this engine cannot read.
+        let unknown = reason(&discover_with(|f| {
+            f["requires"]["engine"] = json!(">=3");
+            f["stages"][0]["kind"] = json!("a-kind-from-later");
+            f["since"] = json!("later");
+        }));
+        assert_eq!(
+            unknown,
+            "project.repos.discover 1.0.0 needs engine >=3; this engine is 1"
+        );
+    }
+
+    #[test]
+    fn new_runs_use_the_highest_version_that_loaded() {
+        let version = |v: &str| discover_with(|f| f["version"] = json!(v));
+        let (a, b, c) = (version("1.2.0"), version("1.10.0"), version("1.9.3"));
+        let loaded = load(&[
+            (REPOS_DISCOVER, &a),
+            (REPOS_DISCOVER, &b),
+            (REPOS_DISCOVER, &c),
+        ]);
+        assert!(loaded.broken.is_empty());
+        assert_eq!(
+            loaded.flow(REPOS_DISCOVER).unwrap().version.to_string(),
+            "1.10.0"
+        );
+    }
+
     #[test]
     fn discovery_carries_the_flows_defaults_not_the_codes_caps() {
         let flow = shared_flow(REPOS_DISCOVER).unwrap();
-        assert_eq!(flow.version, 1);
+        assert_eq!(flow.version.to_string(), "1.0.0");
         let StageDef::Action { params, .. } = &flow.stages[0] else {
             unreachable!()
         };

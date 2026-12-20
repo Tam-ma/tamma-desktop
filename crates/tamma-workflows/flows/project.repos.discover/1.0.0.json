@@ -1,6 +1,9 @@
 {
   "id": "project.repos.discover",
-  "version": 1,
+  "version": "1.0.0",
+  "requires": {
+    "engine": ">=1"
+  },
   "title": "Find the project's repositories",
   "description": "Look for Git repositories in the project folder and its subfolders, record them as the project's repositories, and report what changed. Names, default branch and remote only; no file is opened.",
   "triggers": {

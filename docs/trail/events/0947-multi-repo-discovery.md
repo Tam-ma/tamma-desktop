@@ -85,6 +85,14 @@ Two worktree layouts are planned, and the reason belongs here. A single-repo run
 needs its worktrees side by side under one folder, `runs/<workflow>/<name>/`, so an agent sees
 the project's shape and relative paths between repos keep working.
 
+Flow definitions are versioned `id@major.minor.patch` (owner rule) and name the engine they
+need (`requires.engine`, `>=N` against `ENGINE_API_VERSION`). The loader reads the version and
+the engine before anything else, so a definition for a newer engine is refused for that reason,
+by name, even when it uses node kinds this engine cannot parse. A run pins the version it started
+with in its input; its row keeps only the major, which is the contract. A version that does not
+load turns the flow off rather than falling back to another version. Several versions loaded side
+by side, the CI bump check, range resolution and the older-app guard are #962.
+
 ## Open
 - The SaaS port of shared local flows and of `project_repos` (Tam-ma/tamma).
 - Chat: the model cannot yet start the flow or list repos (`chat-request` is declared, not wired).

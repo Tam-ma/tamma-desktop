@@ -19,8 +19,8 @@ fn repo(dir: &Path) {
 
 fn stamp() -> FlowStamp {
     FlowStamp {
-        flow: "project.repos.discover".into(),
-        flow_version: 1,
+        flow_id: "project.repos.discover".into(),
+        flow_version: Some("1.0.0".into()),
         workflow_id: "wf-1".into(),
         trigger: Some("project-added".into()),
     }
@@ -112,8 +112,8 @@ fn found_repositories_are_recorded_once_with_names_and_facts() {
     assert_eq!(fx.events_of(EVENT).len(), 1);
 
     let e = &events[0];
-    assert_eq!(e["flow"], "project.repos.discover");
-    assert_eq!(e["flowVersion"], 1);
+    assert_eq!(e["flowId"], "project.repos.discover");
+    assert_eq!(e["flowVersion"], "1.0.0");
     assert_eq!(e["projectId"], id.as_str());
     assert!(e.get("project_id").is_none(), "{e}");
     assert_eq!(e["repoIds"], json!(summary.repo_ids));
