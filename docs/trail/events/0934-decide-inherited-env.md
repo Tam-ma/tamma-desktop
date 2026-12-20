@@ -34,9 +34,13 @@ rules and git hooks. The #932 thread-local is gone from the classifier's fixture
   commands with no group, subshell, pipe, `||`, background or condition. An unconditional
   `unset` (first, or after `;`) covers every later part; one reached through `&&` covers only
   the parts chained after it by `&&`, up to the next `;`. A `readonly`, `declare`, `typeset`,
-  `local`, `enable`, `builtin` or `command` anywhere in the line drops every removal (the variable may be
-  read-only, or `unset` turned off). A `NAME=val` or `export NAME=…` after the clearing is read
-  again.
+  `local`, `enable`, `builtin` or `command` as any word of any part drops every removal (the
+  variable may be read-only, or `unset` turned off). A `NAME=val` or `export NAME=…` after the
+  clearing is read again, and a later part that may set a variable by a name the line doesn't
+  spell (the normalizer's `FOLDER_OPAQUE` commands, `export` of a name that isn't literal,
+  `printf -v`) ends every removal. A line with a `bash -c '…'` the normalizer flattened in place
+  (`Flat::nested_shell`) removes nothing: the `unset` ran in a shell of its own. `eval` runs in
+  this shell, so its `unset` still counts.
 - On Windows a name matches in any case: `InheritedEnv`, the inherited programs check,
   `GIT_*` and the test guard fold names with the same per-character Unicode uppercase. Names
   that fold to the same key keep every spelling and value, and a rule weighs them all. A line's
@@ -94,6 +98,9 @@ Shepherd rulings on the re-review at `e1b77291a`:
    `GIT_TRACE_…`/`GIT_TRACE2_…` families, `GIT_CURL_VERBOSE`, `GIT_SSL_CAINFO`,
    `GIT_SSL_CAPATH` and `GIT_LFS_…`. `GIT_SSL_NO_VERIFY`, `GIT_SSL_CERT` and `GIT_SSL_KEY` stay
    fail-closed. A family matches only with its trailing `_`, so `GIT_TRACEX_DIR` still blocks.
+   `GIT_LFS_…` is four named variables, not a family: git-lfs runs as a filter program.
+10. On the re-check at `75d8fde28`: a nested shell's `unset` removes nothing; the drop list is
+    read on every word; an indirect setter after an `unset` ends every removal.
 
 ## What we learned
 - The map's own examples were checked against tammad's environment. With `line` set, the
@@ -122,6 +129,11 @@ Shepherd rulings on the re-review at `e1b77291a`:
   so `false && unset X; git …` lost `X` although the `unset` never ran. Running in one shell is
   not enough: each separator between the `unset` and the command must guarantee it ran.
 
+- The normalizer flattens `bash -c 'unset X'; git …` into `unset X ; git …`, which passed
+  every check made on the flat text. A pass that reads the flat parts needs to know which of
+  them ran in another shell; the original text alone doesn't say where a part came from.
+- `GIT_SSH`, `GIT_EDITOR` and `GIT_SEQUENCE_EDITOR` are not `FORBIDDEN_EXACT`: an account may
+  set them. Only `GIT_ASKPASS` and `GIT_SSH_COMMAND` (and `GIT_EXEC_PATH`) are.
 - Read a list's role before reasoning from it: `FORBIDDEN_EXACT` in `launch_env.rs` names
   what an account override may not set, which looked like a pass-through list in review.
 

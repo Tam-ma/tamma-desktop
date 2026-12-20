@@ -21,8 +21,8 @@ const MAX_CONFIG_BYTES: u64 = 1 << 20;
 const MAX_NAMES: usize = 2048;
 const MAX_LISTING_BYTES: usize = 16 * 1024;
 
-/// The `GIT_…` environment variables git reads only to ask for a password, name an author,
-/// open an editor or a pager, or take a lock: none changes what `git ls-files` prints. Any
+/// The `GIT_…` environment variables that can't change which repository, index, work tree,
+/// config or git programs a command uses, so none changes what `git ls-files` prints. Any
 /// other one the agent's shell may inherit may name another repository, index, work tree,
 /// config or set of git programs (`GIT_DIR`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_KEY_0`,
 /// `GIT_EXEC_PATH`, …), so the listing isn't known. The one list for both readers of it: the
@@ -30,12 +30,26 @@ const MAX_LISTING_BYTES: usize = 16 * 1024;
 /// `GIT_PAGER` itself and passes no other `GIT_…` name through; a name here can come only from
 /// tammad's own environment, such as a developer's terminal.
 ///
+/// - Author and committer names and dates, `GIT_MERGE_AUTOEDIT`, `GIT_TERMINAL_PROMPT` and
+///   `GIT_OPTIONAL_LOCKS` change what a commit says or whether git asks or locks, not where it
+///   reads or writes.
+/// - `GIT_PAGER`, `GIT_ASKPASS`, `GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_EDITOR` and
+///   `GIT_SEQUENCE_EDITOR` name programs git runs. They are here because the launcher never
+///   passes one through from tammad's environment: it sets `GIT_PAGER` to `cat` itself, and
+///   `GIT_ASKPASS` and `GIT_SSH_COMMAND` are names an account may not set either
+///   (`launch_env::FORBIDDEN_EXACT`). `GIT_SSH`, `GIT_EDITOR` and `GIT_SEQUENCE_EDITOR` are not
+///   forbidden: a person may set them on an account, and then the agent runs that program.
+///   None of them chooses the repository, index, work tree or config a command reads.
+///
 /// Added by shepherd ruling, so a terminal with tracing or a company CA can still commit:
 /// - `GIT_CURL_VERBOSE` only prints the HTTP exchange.
 /// - `GIT_SSL_CAINFO` and `GIT_SSL_CAPATH` add certificates to trust when talking to the
 ///   remote a command already names; they choose no repository, index, config or program.
 ///   `GIT_SSL_NO_VERIFY` (turns the check off) and `GIT_SSL_CERT`/`GIT_SSL_KEY` (client
 ///   identity) are not here: they stay fail-closed.
+/// - `GIT_LFS_SKIP_SMUDGE`, `GIT_LFS_SKIP_PUSH`, `GIT_LFS_PROGRESS` and `GIT_LFS_FORCE_PROGRESS`
+///   are read by git-lfs, not git: they skip fetching or uploading large file content, or show
+///   progress. git-lfs runs as a filter program, so any other `GIT_LFS_…` stays fail-closed.
 /// - The trace families ([`GIT_ENV_HARMLESS_PREFIXES`]).
 const GIT_ENV_HARMLESS: &[&str] = &[
     "GIT_EDITOR",
@@ -58,15 +72,17 @@ const GIT_ENV_HARMLESS: &[&str] = &[
     "GIT_CURL_VERBOSE",
     "GIT_SSL_CAINFO",
     "GIT_SSL_CAPATH",
+    "GIT_LFS_SKIP_SMUDGE",
+    "GIT_LFS_SKIP_PUSH",
+    "GIT_LFS_PROGRESS",
+    "GIT_LFS_FORCE_PROGRESS",
 ];
 
 /// Families of harmless names, matched by prefix (each ends in `_`, so `GIT_TRACEX_DIR` is not
 /// one of them):
 /// - `GIT_TRACE_…` and `GIT_TRACE2_…` say where git writes diagnostics and what goes into them.
 ///   They change no repository, index, work tree, config or program git uses.
-/// - `GIT_LFS_…` is read by git-lfs, not by git: it changes how large files are fetched or
-///   shown, not what git lists or records.
-const GIT_ENV_HARMLESS_PREFIXES: &[&str] = &["GIT_TRACE_", "GIT_TRACE2_", "GIT_LFS_"];
+const GIT_ENV_HARMLESS_PREFIXES: &[&str] = &["GIT_TRACE_", "GIT_TRACE2_"];
 
 /// Whether a `GIT_…` variable not in [`GIT_ENV_HARMLESS`] is set in `env`, the environment the
 /// agent's shell inherits.
@@ -377,7 +393,9 @@ mod tests {
         "GIT_SSL_CAINFO",
         "GIT_SSL_CAPATH",
         "GIT_LFS_SKIP_SMUDGE",
+        "GIT_LFS_SKIP_PUSH",
         "GIT_LFS_PROGRESS",
+        "GIT_LFS_FORCE_PROGRESS",
     ];
 
     /// Names that stay fail-closed: transport security and client identity, and near misses of
@@ -393,6 +411,8 @@ mod tests {
         "GIT_SSL_CAINFO_DIR",
         "GIT_LFS",
         "GIT_LFSX_DIR",
+        "GIT_LFS_X",
+        "GIT_LFS_URL",
         "GIT_DIR",
     ];
 

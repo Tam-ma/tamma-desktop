@@ -3917,28 +3917,48 @@ fn classify_edit(
 ///   `&&`, up to the next `;`;
 /// - a later part that names the variable again (`export X=…`, `X=…`, `read X`) may set it: the
 ///   removal ends there;
-/// - any `||` or pipe on the line, or a part that may make `unset` fail or not be the builtin
-///   (`readonly`, `declare`/`typeset`/`local` with their options, `enable`), and nothing is
-///   removed.
+/// - a later part that may set a variable by a name the line doesn't spell (one of the
+///   normalizer's [`FOLDER_OPAQUE`](super::normalize::FOLDER_OPAQUE) commands, such as `eval`,
+///   `source`, `.`, `read` or `mapfile`; `export` of a name that isn't literal; `printf -v`)
+///   ends every removal there;
+/// - any `||` or pipe on the line, or a word anywhere on it that may make `unset` fail or not be
+///   the builtin (`readonly`, `declare`/`typeset`/`local` with their options, `enable`,
+///   `builtin`, `command`), and nothing is removed.
 fn names_surely_unset_before(parts: &[(String, SegmentSep)]) -> Vec<Vec<String>> {
     let mut out = vec![Vec::new(); parts.len()];
-    let first_word = |p: &str| {
-        shlex::split(p)
-            .and_then(|w| w.into_iter().next())
-            .unwrap_or_default()
-    };
+    let words = |p: &str| shlex::split(p).unwrap_or_default();
+    // As the normalizer names a command: the last path element (`/usr/bin/env` is `env`).
+    let base = |w: &str| w.rsplit(['/', '\\']).next().unwrap_or(w).to_owned();
     if parts
         .iter()
         .any(|(_, sep)| matches!(sep, SegmentSep::Or | SegmentSep::Pipe))
         || parts.iter().any(|(p, _)| {
-            matches!(
-                first_word(p).as_str(),
-                "readonly" | "declare" | "typeset" | "local" | "enable" | "builtin" | "command"
-            )
+            words(p).iter().any(|w| {
+                matches!(
+                    base(w).as_str(),
+                    "readonly" | "declare" | "typeset" | "local" | "enable" | "builtin" | "command"
+                )
+            })
         })
     {
         return out;
     }
+    // Whether a part may set a variable whose name the line doesn't spell.
+    let sets_unspelled = |p: &str| {
+        let ws = words(p);
+        ws.iter().enumerate().any(|(i, w)| match base(w).as_str() {
+            "export" => ws[i + 1..].iter().any(|a| {
+                let name = a.split_once('=').map_or(a.as_str(), |(n, _)| n);
+                !(name.starts_with('-') && !a.contains('$'))
+                    && !(!name.is_empty()
+                        && !name.starts_with(|c: char| c.is_ascii_digit())
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            }),
+            "printf" => ws[i + 1..].iter().any(|a| a.starts_with("-v")),
+            "unset" => false,
+            b => super::normalize::FOLDER_OPAQUE.contains(&b),
+        })
+    };
     let mut sure: Vec<String> = Vec::new();
     let mut chain: Vec<String> = Vec::new();
     for i in 1..parts.len() {
@@ -3950,6 +3970,10 @@ fn names_surely_unset_before(parts: &[(String, SegmentSep)]) -> Vec<Vec<String>>
             }
             Some(names) if sep == SegmentSep::And => chain.extend(names),
             Some(_) => {}
+            None if sets_unspelled(prev) => {
+                sure.clear();
+                chain.clear();
+            }
             None => {
                 sure.retain(|n| !prev.contains(n.as_str()));
                 chain.retain(|n| !prev.contains(n.as_str()));
@@ -6463,8 +6487,11 @@ fn classify_bash(
     let joined = flat.as_ref().map(|f| f.joined());
     let mut whole_ctx = ctx.clone();
     whole_ctx.pipe_name_spelled |= super::normalize::spells_process_pipe(command);
-    whole_ctx.line_runs_in_one_shell =
-        is_in_simple_subset(command) && !split_shell_segments(command).1;
+    // A `bash -c '…'` the normalizer flattened in place runs in a shell of its own: an `unset`
+    // there would look like this shell's.
+    whole_ctx.line_runs_in_one_shell = is_in_simple_subset(command)
+        && !split_shell_segments(command).1
+        && !flat.as_ref().is_some_and(|f| f.nested_shell);
     whole_ctx.sure_first_cd = flat
         .as_ref()
         .and_then(|f| f.sure_cd.as_deref())

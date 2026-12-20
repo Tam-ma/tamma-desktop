@@ -122,6 +122,10 @@ fn a_variable_the_line_unsets_is_not_read_for_the_command() {
         "true; unset GIT_CONFIG_GLOBAL; true && git fetch gl",
         // After `&&` the unset ran if the part chained after it runs.
         "true && unset GIT_CONFIG_GLOBAL && git fetch gl",
+        // `eval` runs its words in this shell.
+        "eval 'unset GIT_CONFIG_GLOBAL'; git fetch gl",
+        // A later `export` of literal names that aren't this one sets nothing it reads.
+        "unset GIT_CONFIG_GLOBAL; export OTHER=1; git fetch gl",
     ] {
         assert_eq!(known(command), 85, "{command}");
         assert_eq!(
@@ -142,6 +146,11 @@ fn a_variable_the_line_unsets_is_not_read_for_the_command() {
         ),
         format!(
             "unset GIT_CONFIG_GLOBAL && export GIT_CONFIG_GLOBAL={} && git fetch gl",
+            l.config
+        ),
+        // Through `&&`: the re-export ends the chained removal.
+        format!(
+            "true && unset GIT_CONFIG_GLOBAL && export GIT_CONFIG_GLOBAL={} && git fetch gl",
             l.config
         ),
     ] {
@@ -176,6 +185,32 @@ fn an_unset_that_may_not_reach_the_command_removes_nothing() {
         "declare -r GIT_CONFIG_GLOBAL; unset GIT_CONFIG_GLOBAL; git fetch gl",
         "typeset -r GIT_CONFIG_GLOBAL; unset GIT_CONFIG_GLOBAL; git fetch gl",
         "enable -n unset; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        "local -r GIT_CONFIG_GLOBAL; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        "builtin true; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        "command true; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        // The same, not as the part's first word.
+        "A=1 readonly GIT_CONFIG_GLOBAL; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        "2>/dev/null declare -r GIT_CONFIG_GLOBAL; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        "time readonly GIT_CONFIG_GLOBAL; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        "A=1 local -r GIT_CONFIG_GLOBAL; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        "2>/dev/null builtin true; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        "A=1 command true; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        "A=1 enable -n unset; unset GIT_CONFIG_GLOBAL; git fetch gl",
+        // In a shell of its own (`bash -c`), the unset leaves this shell's variable.
+        "bash -c 'unset GIT_CONFIG_GLOBAL'; git fetch gl",
+        "sh -c 'unset GIT_CONFIG_GLOBAL' && git fetch gl",
+        "zsh -lc 'unset GIT_CONFIG_GLOBAL'; git fetch gl",
+        "dash -c 'unset GIT_CONFIG_GLOBAL'; git fetch gl",
+        "eval \"bash -c 'unset GIT_CONFIG_GLOBAL'\"; git fetch gl",
+        // A later part that may set a variable by a name the line doesn't spell.
+        "unset GIT_CONFIG_GLOBAL; eval \"$s\"; git fetch gl",
+        "unset GIT_CONFIG_GLOBAL; . ./env.sh; git fetch gl",
+        "unset GIT_CONFIG_GLOBAL; source ./env.sh; git fetch gl",
+        "unset GIT_CONFIG_GLOBAL; export \"$n=/x\"; git fetch gl",
+        "unset GIT_CONFIG_GLOBAL; printf -v \"$n\" x; git fetch gl",
+        "unset GIT_CONFIG_GLOBAL; read -r \"$n\" < f; git fetch gl",
+        "unset GIT_CONFIG_GLOBAL; mapfile -t \"$n\" < f; git fetch gl",
+        "true && unset GIT_CONFIG_GLOBAL && . ./env.sh && git fetch gl",
     ] {
         assert_eq!(level(&l, inherited(), command), 101, "{command}");
     }

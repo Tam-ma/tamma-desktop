@@ -1553,6 +1553,7 @@ fn an_inherited_cdpath_leaves_dot_folders_where_they_are() {
         "cd . && rm -f x",
         "cd ./sub && rm -f x",
         "cd ../project/sub && rm -f x",
+        "cd .. && rm -f x",
     ] {
         assert_eq!(
             decide(without(), command),
@@ -1560,11 +1561,16 @@ fn an_inherited_cdpath_leaves_dot_folders_where_they_are() {
             "{command}"
         );
     }
-    // A bare folder is looked up in `CDPATH` first: it may be `away/sub`.
-    assert_ne!(
-        decide(without(), "cd sub && rm -f x"),
-        decide(with(), "cd sub && rm -f x")
-    );
+    // A bare folder is looked up in `CDPATH` first: it may be `away/sub`. A name that only
+    // starts with dots (`..x`) is a bare folder too.
+    std::fs::create_dir_all(l.project.join("..x")).unwrap();
+    for command in ["cd sub && rm -f x", "cd ..x && rm -f x"] {
+        assert_ne!(
+            decide(without(), command),
+            decide(with(), command),
+            "{command}"
+        );
+    }
 }
 
 /// The desktop's case (a shepherd ruling): the desktop has `GIT_CONFIG_GLOBAL=/dev/null`, the

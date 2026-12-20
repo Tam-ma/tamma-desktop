@@ -739,6 +739,9 @@ fn trace_and_ca_variables_do_not_block_but_their_near_misses_do() {
         "GIT_SSL_CAINFO",
         "GIT_SSL_CAPATH",
         "GIT_LFS_SKIP_SMUDGE",
+        "GIT_LFS_SKIP_PUSH",
+        "GIT_LFS_PROGRESS",
+        "GIT_LFS_FORCE_PROGRESS",
     ] {
         let env = InheritedEnv::from_vars([(name, "1")]);
         assert!(
@@ -757,6 +760,7 @@ fn trace_and_ca_variables_do_not_block_but_their_near_misses_do() {
         "GIT_TRACEX_DIR",
         "GIT_TRACE2X",
         "GIT_LFS",
+        "GIT_LFS_X",
     ] {
         let env = InheritedEnv::from_vars([(name, "1")]);
         for command in ["git commit -m x", "git push origin feature"] {

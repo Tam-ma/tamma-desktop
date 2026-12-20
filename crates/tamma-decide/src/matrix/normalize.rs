@@ -109,6 +109,9 @@ pub(crate) struct Flat {
     /// any branch, loop or function, into a folder that is there and can be entered. Every
     /// later part then runs there or where a later `cd` takes it, never where the line started.
     pub sure_cd: Option<String>,
+    /// Some parts came from a shell of their own (`bash -c '…'`, flattened in place): what
+    /// they do to their shell's variables (`unset`, `export`) never reaches the line's.
+    pub nested_shell: bool,
 }
 
 impl Flat {
@@ -273,7 +276,7 @@ fn part_words(text: &str) -> Option<Vec<String>> {
 /// The commands that may change the shell's folder or its variables in ways a line's own text
 /// does not show (`eval "cd /"`, a sourced file, `exec`), or set `OLDPWD`/`PWD` by name
 /// (`printf -v`, `read`, `declare`, `export`, …).
-const FOLDER_OPAQUE: &[&str] = &[
+pub(crate) const FOLDER_OPAQUE: &[&str] = &[
     "eval",
     "source",
     ".",
@@ -613,6 +616,7 @@ fn new_state(
         cwd: cwd.map(shell_spelling),
         oldpwd: None,
         first_sure_cd: None,
+        nested_shell: false,
         cdpath: env.may_be_set("CDPATH"),
         temp_seq: 0,
         out_len: 0,
@@ -674,6 +678,7 @@ impl State {
         Ok(Flat {
             parts,
             sure_cd: st.first_sure_cd.take(),
+            nested_shell: st.nested_shell,
         })
     }
 }
@@ -3526,6 +3531,8 @@ struct State {
     oldpwd: Option<String>,
     /// The folder a sure `cd` as the line's first part entered ([`Flat::sure_cd`]).
     first_sure_cd: Option<String>,
+    /// Set once a shell's `-c` script was flattened in place ([`Flat::nested_shell`]).
+    nested_shell: bool,
     /// Set once `CDPATH` may hold folders: inherited from this process's environment (which the
     /// agent's shell inherits) or set by the script. Then a `cd` to a relative name may enter a
     /// folder found on it, not the one under `$PWD`.
@@ -5264,6 +5271,7 @@ impl State {
         let bare = assigns.is_empty() && redirs.is_empty() && here_strings.is_empty();
         if is_shell && bare && heredocs.is_empty() {
             if let Some(script) = literal_c_script(&words[1..]) {
+                self.nested_shell = true;
                 return self.inner(&script, depth, parts);
             }
         }

@@ -44,12 +44,18 @@ fn imported_reads(text: &str) -> Imports {
     let use_stmt = Regex::new(r"\buse\s+(?:::)?std\s*::[^;]*;").unwrap();
     let env_items = Regex::new(r"\benv\s*::\s*(\{[^}]*\}|\*)").unwrap();
     let alias = Regex::new(r"\benv\s+as\s+(\w+)").unwrap();
+    let self_alias = Regex::new(r"\bself\s+as\s+(\w+)").unwrap();
     let line_of = |at: usize| text[..at].matches('\n').count();
     let mut lines = Vec::new();
     let mut names: Vec<String> = Vec::new();
     for stmt in use_stmt.find_iter(text) {
         for cap in env_items.captures_iter(stmt.as_str()) {
             let items = &cap[1];
+            // `use std::env::{self as e}`: the module under another name.
+            for a in self_alias.captures_iter(items) {
+                let module = regex::escape(&a[1]);
+                names.extend(READ_NAMES.iter().map(|n| format!("{module}::{n}")));
+            }
             let imported: Vec<&str> = if items == "*" {
                 READ_NAMES.to_vec()
             } else {
@@ -126,7 +132,7 @@ fn production_text(text: &str) -> (String, Vec<String>) {
 }
 
 /// The length of the braced item at the start of `text` (which starts with `{`), up to its
-/// closing brace: braces inside strings, raw strings and chars don't count.
+/// closing brace: braces inside strings, raw strings, chars and `/* … */` comments don't count.
 fn item_len(text: &str) -> usize {
     let t: Vec<(usize, char)> = text.char_indices().collect();
     let at = |i: usize| t.get(i).map(|&(_, c)| c);
@@ -139,6 +145,23 @@ fn item_len(text: &str) -> usize {
                 depth -= 1;
                 if depth == 0 {
                     return t[i].0 + 1;
+                }
+            }
+            '/' if at(i + 1) == Some('*') => {
+                // A block comment, which may hold others: up to its own `*/`.
+                let mut comments = 0usize;
+                while let Some(c) = at(i) {
+                    if c == '/' && at(i + 1) == Some('*') {
+                        comments += 1;
+                        i += 1;
+                    } else if c == '*' && at(i + 1) == Some('/') {
+                        comments -= 1;
+                        i += 1;
+                        if comments == 0 {
+                            break;
+                        }
+                    }
+                    i += 1;
                 }
             }
             '"' => {
@@ -296,6 +319,14 @@ fn the_scan_finds_reads_imported_by_name() {
             "use std::env as e;\nfn a() { let _ = e::var_os(\"X\"); }\n",
             vec!["lib.rs:2:"],
         ),
+        (
+            "use std::env::{self as e};\nfn a() { let _ = e::var_os(\"X\"); }\n",
+            vec!["lib.rs:2:"],
+        ),
+        (
+            "use std::{env::{self as e, split_paths}, path::Path};\nfn a() { e::vars(); }\n",
+            vec!["lib.rs:2:"],
+        ),
         // Only `split_paths` imported: a method or another module's `var` is not a read.
         (
             "use std::env::split_paths;\nfn a(m: &M) { let _ = m.var(\"X\"); let _ = cfg::var(1); }\n",
@@ -321,6 +352,8 @@ fn a_brace_in_a_test_string_does_not_hide_production_code() {
         "#[cfg(test)]\nmod t {\n    fn x() { let _ = \"\\\"{\"; }\n}\n",
         "#[cfg(test)]\nmod t {\n    fn x() { let _ = '{'; }\n}\n",
         "#[cfg(test)]\nmod t {\n    fn x<'a>(s: &'a str) { let _ = r#\"{\"#; }\n}\n",
+        "#[cfg(test)]\nmod t {\n    /* { */\n    fn x() {}\n}\n",
+        "#[cfg(test)]\nmod t {\n    /* outer /* { */ still a comment { */\n    fn x() {}\n}\n",
     ] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
