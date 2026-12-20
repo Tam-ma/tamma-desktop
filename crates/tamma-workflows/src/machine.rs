@@ -1792,7 +1792,7 @@ mod tests {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        assert_eq!(mount_for("C:\\Users\\me\\shop", &mounts), Some(0));
+        assert_eq!(mount_for("C:\\Projects\\shop", &mounts), Some(0));
         assert_eq!(mount_for("d:\\work\\shop", &mounts), Some(2), "any case");
         assert_eq!(
             mount_for("D:\\Workshop", &mounts),
@@ -1802,7 +1802,7 @@ mod tests {
         assert_eq!(mount_for("\\\\?\\D:\\Work\\shop", &mounts), Some(2));
         assert_eq!(mount_for("D:", &mounts), Some(1));
         assert_eq!(mount_for("/Volumes/Big/wt", &mounts), Some(4));
-        assert_eq!(mount_for("/Users/me", &mounts), Some(3));
+        assert_eq!(mount_for("/opt/shop", &mounts), Some(3));
         assert_eq!(mount_for("E:\\x", &mounts[..2]), None);
     }
 
