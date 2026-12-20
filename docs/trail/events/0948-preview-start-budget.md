@@ -18,7 +18,8 @@ node wrote the marker. The static page fallback then served, and the step still 
 The budget is now the flow's `visual_verify.preview_start_timeout_secs` (the workflow
 params already reach `run_visual_verify`). It is 15 s when unset and is clamped in code to
 between 1 s and a 10 min ceiling. The r6 test asks for the ceiling, so it waits for its script
-to exit. A new 3 s test gives a 1 s budget to a script that writes its marker at 3 s. The old
+to exit. A value that is not a whole number of seconds is refused at workflow start (and by
+the step), naming the key and the value; only a missing key gets 15 s. A new 3 s test gives a 1 s budget to a script that writes its marker at 3 s. The old
 fixed 15 s would have let it run.
 
 ## What we learned
@@ -33,6 +34,8 @@ fixed 15 s would have let it run.
   reaches, not race the product's wall-clock default.
 - Owner rule: never hard-code what can be a flow. A time budget is policy, so it travels on
   the flow's own carrier. Code keeps a hard ceiling: a flow may set less, never more.
+- Never fall back silently on a bad setting. This failure was itself a silent fallback (the
+  static page reported `Done`). A set value that is wrong stops the run and names itself.
 - To prove a budget is honoured, give it a short value and a subject that outlives it. That
   takes seconds. A subject that outlives the default takes as long as the default.
 

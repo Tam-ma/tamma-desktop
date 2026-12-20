@@ -86,16 +86,25 @@ const PREVIEW_START_TIMEOUT_CEILING: Duration = Duration::from_secs(10 * 60);
 /// The shortest: a zero budget would stop every preview command before it starts.
 const PREVIEW_START_TIMEOUT_FLOOR: Duration = Duration::from_secs(1);
 
-/// The preview start budget for a run: the flow's `visual_verify.preview_start_timeout_secs`,
-/// kept within [`PREVIEW_START_TIMEOUT_FLOOR`] and [`PREVIEW_START_TIMEOUT_CEILING`], or
-/// [`PREVIEW_START_TIMEOUT`] when it sets none (or sets something that is not a whole number).
-fn preview_start_budget(params: &Value) -> Duration {
-    params["visual_verify"]["preview_start_timeout_secs"]
-        .as_u64()
-        .map_or(PREVIEW_START_TIMEOUT, |secs| {
-            Duration::from_secs(secs)
-                .clamp(PREVIEW_START_TIMEOUT_FLOOR, PREVIEW_START_TIMEOUT_CEILING)
-        })
+/// The preview start budget a flow's `visual_verify` params set: their
+/// `preview_start_timeout_secs`, kept within [`PREVIEW_START_TIMEOUT_FLOOR`] and
+/// [`PREVIEW_START_TIMEOUT_CEILING`], or [`PREVIEW_START_TIMEOUT`] when the key is missing. A value
+/// that is not a whole number of seconds is refused, naming the key and the value: a silent
+/// default would hide the mistake.
+pub(crate) fn preview_start_budget(visual_verify: &Value) -> std::result::Result<Duration, String> {
+    let Some(value) = visual_verify.get("preview_start_timeout_secs") else {
+        return Ok(PREVIEW_START_TIMEOUT);
+    };
+    match value.as_u64() {
+        Some(secs) => Ok(Duration::from_secs(secs)
+            .clamp(PREVIEW_START_TIMEOUT_FLOOR, PREVIEW_START_TIMEOUT_CEILING)),
+        None => {
+            let shown: String = value.to_string().chars().take(64).collect();
+            Err(format!(
+                "`visual_verify.preview_start_timeout_secs` must be a whole number of seconds, not {shown}"
+            ))
+        }
+    }
 }
 /// Hard ceiling on total escaped `preview_command` length accepted for human approval and shown
 /// verbatim in approval prompts. Commands beyond this limit are refused outright in plain words
@@ -5634,6 +5643,9 @@ impl Workflows {
         plan_stage: &str,
         test_spec_stage: &str,
     ) -> Result<crate::engine::Step> {
+        // Workflow start refuses a bad budget; a run row written any other way is refused here.
+        let preview_start_timeout =
+            preview_start_budget(&wf.params["visual_verify"]).map_err(WorkflowError::invalid)?;
         let mode = VisualVerifyMode::parse_value(&wf.params["visual_verify"]);
         if mode == VisualVerifyMode::Disabled {
             let skipped = VisualVerifyResult::skipped_result(
@@ -6438,7 +6450,7 @@ impl Workflows {
             preview_commands,
             preview_root,
             static_dir,
-            preview_start_budget(&wf.params),
+            preview_start_timeout,
             &self.cfg.ports.agent_pids,
         ) {
             Ok(pair) => pair,
@@ -20143,39 +20155,69 @@ mod probes_r6 {
         );
     }
 
-    /// A flow sets the preview start budget in whole seconds, within 1 s and 10 min; with none,
-    /// or with a value that is not a whole number of seconds, it is the default 15 s.
+    /// A flow sets the preview start budget in whole seconds, kept within 1 s and 10 min; with
+    /// no `preview_start_timeout_secs` it is the default 15 s.
     #[test]
     fn the_flows_preview_start_budget_is_kept_between_one_second_and_ten_minutes() {
-        let budget = |v: Value| preview_start_budget(&json!({"visual_verify": v}));
-        assert_eq!(preview_start_budget(&json!({})), Duration::from_secs(15));
-        assert_eq!(budget(json!("auto")), Duration::from_secs(15));
-        assert_eq!(budget(json!({"mode": "enabled"})), Duration::from_secs(15));
+        let secs = |n: Value| {
+            preview_start_budget(&json!({"preview_start_timeout_secs": n})).map(|d| d.as_secs())
+        };
+        assert_eq!(preview_start_budget(&json!({})), Ok(PREVIEW_START_TIMEOUT));
         assert_eq!(
-            budget(json!({"preview_start_timeout_secs": 90})),
-            Duration::from_secs(90)
+            preview_start_budget(&json!("auto")),
+            Ok(PREVIEW_START_TIMEOUT)
         );
         assert_eq!(
-            budget(json!({"preview_start_timeout_secs": 600})),
-            Duration::from_secs(600)
+            preview_start_budget(&Value::Null),
+            Ok(PREVIEW_START_TIMEOUT)
         );
         assert_eq!(
-            budget(json!({"preview_start_timeout_secs": 601})),
-            Duration::from_secs(600),
+            preview_start_budget(&json!({"mode": "enabled"})),
+            Ok(PREVIEW_START_TIMEOUT)
+        );
+        assert_eq!(secs(json!(90)), Ok(90));
+        assert_eq!(secs(json!(600)), Ok(600));
+        assert_eq!(
+            secs(json!(601)),
+            Ok(600),
             "a flow may set less than the ceiling, never more"
         );
-        assert_eq!(
-            budget(json!({"preview_start_timeout_secs": u64::MAX})),
-            Duration::from_secs(600)
-        );
-        assert_eq!(
-            budget(json!({"preview_start_timeout_secs": 0})),
-            Duration::from_secs(1)
-        );
-        for not_whole_seconds in [json!(-5), json!(2.5), json!("30"), json!(null)] {
-            assert_eq!(
-                budget(json!({"preview_start_timeout_secs": not_whole_seconds})),
-                Duration::from_secs(15)
+        assert_eq!(secs(json!(u64::MAX)), Ok(600));
+        assert_eq!(secs(json!(0)), Ok(1));
+    }
+
+    /// A run row whose budget is not a whole number of seconds ends the step with an error that
+    /// names the key and the value; it never falls back to the default.
+    #[test]
+    fn a_budget_that_is_not_whole_seconds_ends_the_step_with_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = svc(tmp.path(), 100, None, None);
+        for (i, (bad, shown)) in [
+            (json!(-5), "-5"),
+            (json!(2.5), "2.5"),
+            (json!("30"), "\"30\""),
+            (Value::Null, "null"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = insert(
+                &s,
+                &format!("wf-bad-budget-{i}"),
+                json!({"brief": "Add a todo", "visual_verify": {"preview_start_timeout_secs": bad}}),
+                json!({}),
+            );
+            let Err(err) =
+                s.run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            else {
+                panic!("a budget of {shown} must end the step with an error");
+            };
+            assert!(
+                err.message
+                    .contains("visual_verify.preview_start_timeout_secs")
+                    && err.message.contains(shown),
+                "the error must name the key and the value {shown}: {}",
+                err.message
             );
         }
     }
