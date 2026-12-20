@@ -147,7 +147,7 @@ impl Publisher {
 }
 
 fn workflows(dir: &std::path::Path) -> Arc<Workflows> {
-    let root = tamma_core::StateRoot::open(dir.join("state")).unwrap();
+    let root = tamma_core::StateRoot::open(&dir.join("state")).unwrap();
     let store = tamma_store::Store::open(&root, Default::default()).unwrap();
     let config = tamma_workflows::WorkflowsConfig::for_state_root(
         &root,
@@ -398,7 +398,7 @@ async fn a_daemon_starts_with_the_saved_flows_and_no_network() {
     let p = Publisher::new();
     let address = dir.path().join("gone/production");
     let config = p.config(&address.to_string_lossy());
-    let root = tamma_core::StateRoot::open(dir.path().join("state")).unwrap();
+    let root = tamma_core::StateRoot::open(&dir.path().join("state")).unwrap();
     let (index, files) = p.publish(1, &["1.0.0"]);
     let mut store = FlowStore::open(
         &root.path().join("flows"),

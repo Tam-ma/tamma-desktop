@@ -7,7 +7,7 @@ use tamma_workflows::shared_flows::{self, trigger, REPOS_DISCOVER};
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adding_a_project_fires_the_project_added_trigger() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = DaemonConfig::new(StateRoot::open(dir.path().join("state")).unwrap());
+    let mut config = DaemonConfig::new(StateRoot::open(&dir.path().join("state")).unwrap());
     config.schedule_tick = None;
     config.workflow_ports_injected = true;
     let daemon = crate::start(config).await.unwrap();
