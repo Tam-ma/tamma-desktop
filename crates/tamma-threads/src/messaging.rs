@@ -87,8 +87,10 @@ pub(crate) struct MessagingView {
     thread_id: String,
     /// What it depends on in the database ([`messaging_inputs`]) when it was worked out.
     seen: String,
-    enabled: Option<String>,
-    cross_project: Option<String>,
+    /// Each setting's answer, or the error working it out gave: returned only when that
+    /// setting is asked, as when it was worked out inside the transaction.
+    enabled: Result<Option<String>>,
+    cross_project: Result<Option<String>>,
 }
 
 /// Why a message is refused when the project's repositories or the messaging settings changed
@@ -625,8 +627,8 @@ impl Threads {
         let view = MessagingView {
             thread_id: row.thread_id.clone(),
             seen,
-            enabled: off("enabled")?,
-            cross_project: off("cross_project")?,
+            enabled: off("enabled"),
+            cross_project: off("cross_project"),
         };
         self.faults().pass("messaging.after_read");
         Ok(view)
@@ -664,10 +666,10 @@ impl Threads {
         if messaging_inputs(conn, row)?.0 != view.seen {
             return Ok(Some(MESSAGING_CHANGED.into()));
         }
-        Ok(match key {
+        match key {
             "enabled" => view.enabled.clone(),
             _ => view.cross_project.clone(),
-        })
+        }
     }
 
     pub(crate) fn message_sender(
