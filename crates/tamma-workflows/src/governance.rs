@@ -200,7 +200,7 @@ pub struct ActionLevelEntry {
 }
 
 /// Replaces internal terminology (`orchestrator`) with plain-English UI copy (`Tamma`).
-fn plain_english_about(about: &str) -> String {
+pub(crate) fn plain_english_about(about: &str) -> String {
     about
         .replace("The orchestrator", "Tamma")
         .replace("the orchestrator's", "Tamma's")

@@ -19,10 +19,31 @@ and a C compiler (`build-essential`); no other system package.
 |---|---|
 | `engineApiVersion` | The number `requires.engine` is compared with (`ENGINE_API_VERSION`). |
 | `definitionSchema` | `version` (the definition format), `file`, and `schema` (the JSON Schema). |
-| `catalog` | `flow-catalog.v1.json`: every action with its inputs schema, outcomes, level and floors, every trigger, and the engine version that introduced each feature. |
+| `catalog` | `flow-catalog.v1.json`: every action Tamma has, the levels, every trigger, and the engine version that introduced each feature. See [The catalog](#the-catalog). |
 
 Each release attaches both files as `shared-flow.schema.json` and `flow-catalog.v1.json`, next
 to the `tamma-cli-<platform>` archives. Readers ignore fields they do not know.
+
+## The catalog
+
+`actions` lists everything Tamma can do, not only what a definition can name. **Read `callable`:
+only an entry with `callable: true` can be a step's `action`.** An entry without the field is
+callable, because catalogs from before it listed steps only. Naming any other action is the
+`action` finding, and the app's loader refuses the definition.
+
+| Field of an action | Meaning |
+|---|---|
+| `id` | A step's action, or with `callable: false` an action in Tamma's action matrix. |
+| `callable` | Whether a step can name it. `false` means that no flow step does this yet. |
+| `title`, `description` | For someone building a flow. |
+| `group` | `{id, title}`: what kind of action it is. |
+| `level` | The automation level from which it runs on its own. This is the level Tamma ships with; Settings can change it for a few actions. |
+| `mutating` | Whether it changes something. For an action that is not a step, `false` only when the matrix marks it read-only. |
+| `matrix_action` | Steps only: the matrix action whose level the step runs at. That action has no entry of its own. Two steps can share one. |
+| `inputs`, `outcomes`, `floors`, `roles` | Steps only. Each property of `inputs` has a `description`. |
+
+`levels` explains, as `{level, title, description}`, the levels that mean something to a person:
+0, the one Tamma starts at, 100, and 101, which always asks.
 
 ## `tamma flow check`
 

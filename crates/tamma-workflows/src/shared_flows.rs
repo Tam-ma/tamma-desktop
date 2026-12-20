@@ -300,6 +300,8 @@ pub struct Primitive {
     pub mutating: bool,
     /// The question a gate shows.
     pub title: &'static str,
+    /// What the step does, for someone building a flow.
+    pub description: &'static str,
     /// Every `outcome` its step can give (a closed set).
     pub outcomes: &'static [&'static str],
 }
@@ -312,6 +314,7 @@ const FIND: Primitive = Primitive {
     action_key: "platform-task:project.repos.find",
     mutating: false,
     title: "Look for the project's repositories",
+    description: "Looks in the project's folder for Git repositories, within the limits given. It reads folder names, each repository's default branch and its remote, and opens no file.",
     outcomes: &[outcome::FOUND, outcome::FAILED],
 };
 
@@ -320,6 +323,7 @@ const RECORD: Primitive = Primitive {
     action_key: "effect:project.repos.record",
     mutating: true,
     title: "Record the project's repositories?",
+    description: "Updates Tamma's own list of the project's repositories with what the search found. No file or repository changes.",
     outcomes: &[outcome::RECORDED, outcome::SKIPPED, outcome::FAILED],
 };
 
@@ -328,6 +332,7 @@ const REPORT: Primitive = Primitive {
     action_key: "platform-task:project.repos.find",
     mutating: false,
     title: "Report the project's repositories",
+    description: "Says what the search found and what changed in Tamma's list. Changes nothing.",
     outcomes: &[
         outcome::CHANGED,
         outcome::UNCHANGED,

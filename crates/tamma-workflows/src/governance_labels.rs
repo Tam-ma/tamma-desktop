@@ -11,6 +11,30 @@ pub fn is_document_acceptance(key: &str) -> bool {
     id.starts_with("doc.accept.")
 }
 
+/// The name of a group of actions ([`crate::governance::ACTION_GROUPS`]), or `None` for an id
+/// that is not one (a test pins that every group has a name).
+pub fn group_title(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "planning-and-analysis" => "Planning and analysis",
+        "authoring" => "Design, code and tests",
+        "review-and-acceptance" => "Reviews and accepting documents",
+        "docs" => "Writing and publishing documents",
+        "code-read" => "Reading files, data and the web",
+        "code-write" => "Changing files and working copies",
+        "command-execution" => "Commands, packages and databases",
+        "ci-and-test" => "Tests and test runs",
+        "source-control-read" => "Reading Git and pull requests",
+        "source-control-write" => "Git, pull requests and releases",
+        "issue-tracking" => "Issues and planning boards",
+        "deploy-control" => "Deployments and environments",
+        "external-comms" => "Messages, comments and sharing",
+        "model-invocation" => "AI models and accounts",
+        "secrets" => "Secrets and credentials",
+        "platform-automation" => "Tamma's own work and settings",
+        _ => return None,
+    })
+}
+
 /// The label for one catalog action (by v2 ID or v1 alias), or `None` for a key that has none
 /// (a test pins that every shipped action has one).
 pub fn plain_label(key: &str) -> Option<&'static str> {
@@ -423,6 +447,20 @@ mod tests {
                 d.key
             );
         }
+    }
+
+    #[test]
+    fn every_group_has_its_own_title() {
+        let mut seen = HashSet::new();
+        for group in crate::governance::ACTION_GROUPS {
+            let title = group_title(group).unwrap_or_else(|| panic!("no title for {group}"));
+            assert!(seen.insert(title), "{group}: `{title}` is not unique");
+            let lower = title.to_lowercase();
+            for word in BANNED {
+                assert!(!lower.contains(word), "{group}: `{title}` has `{word}`");
+            }
+        }
+        assert_eq!(group_title("nope"), None);
     }
 
     #[test]

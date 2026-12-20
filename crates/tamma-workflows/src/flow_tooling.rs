@@ -12,9 +12,13 @@ use std::sync::OnceLock;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tamma_decide::matrix::{MatrixAction, MatrixFlag};
 
+use crate::governance::{plain_english_about, ALWAYS_HUMAN, DIAL_DEFAULT, DIAL_MAX, DIAL_MIN};
+use crate::governance_labels::{group_title, plain_label};
 use crate::shared_flows::{
-    self, EngineAtLeast, FlowVersion, SharedFlow, Trigger, ENGINE_API_VERSION, PRIMITIVES, TRIGGERS,
+    self, EngineAtLeast, FlowVersion, Primitive, SharedFlow, Trigger, ENGINE_API_VERSION,
+    PRIMITIVES, TRIGGERS,
 };
 
 /// The definition format the schema below describes.
@@ -99,14 +103,21 @@ fn find_inputs() -> Value {
                      "max_entries", "deadline_ms"],
         "properties": {
             "roots": {"type": "array", "minItems": 1,
+                      "description": "The folders to look in, inside the project's folder. \".\" is the project's folder itself.",
                       "items": {"type": "string", "pattern": tamma_git::repos::ROOT_PATTERN}},
-            "max_depth": {"type": "integer", "minimum": 0, "maximum": caps.depth},
+            "max_depth": {"type": "integer", "minimum": 0, "maximum": caps.depth,
+                          "description": "How many folder levels below a start folder to look in. 0 looks in the start folder only."},
             "skip": {"type": "array",
+                     "description": "Names of folders never searched. * stands for any characters, so .* skips hidden folders.",
                      "items": {"type": "string", "pattern": tamma_git::repos::SKIP_PATTERN}},
-            "skip_case": {"enum": ["platform", "sensitive", "insensitive"]},
-            "descend_into_repos": {"type": "boolean"},
-            "max_entries": {"type": "integer", "minimum": 0, "maximum": caps.entries},
-            "deadline_ms": {"type": "integer", "minimum": 0, "maximum": caps.deadline_ms},
+            "skip_case": {"enum": ["platform", "sensitive", "insensitive"],
+                          "description": "Whether capital letters matter in skip: as they do on this computer, always, or never."},
+            "descend_into_repos": {"type": "boolean",
+                                   "description": "Whether to look inside a found repository for repositories it holds but does not track."},
+            "max_entries": {"type": "integer", "minimum": 0, "maximum": caps.entries,
+                            "description": "The most files and folders to look at before stopping."},
+            "deadline_ms": {"type": "integer", "minimum": 0, "maximum": caps.deadline_ms,
+                            "description": "The longest to search before stopping, in milliseconds."},
         },
     })
 }
@@ -116,7 +127,8 @@ fn record_inputs() -> Value {
         "type": "object",
         "additionalProperties": false,
         "required": ["on_gone"],
-        "properties": {"on_gone": {"enum": ["mark_missing", "forget"]}},
+        "properties": {"on_gone": {"enum": ["mark_missing", "forget"],
+                                   "description": "What to do with a listed repository that is gone: keep it and mark it missing, or take it off the list."}},
     })
 }
 
@@ -164,37 +176,106 @@ pub fn min_engine_with(features: &BTreeMap<String, u32>, doc: &Value) -> u32 {
         .fold(1, u32::max)
 }
 
-/// The engine's catalog, `flow-catalog.v1.json`: what a definition can name, and the limits
-/// code keeps. Readers ignore fields they do not know.
+/// The levels that mean something to a person, in the words Settings uses.
+const LEVELS: &[(u8, &str, &str)] = &[
+    (
+        DIAL_MIN,
+        "Runs on its own",
+        "Runs on its own at every automation level.",
+    ),
+    (
+        DIAL_DEFAULT,
+        "The level Tamma starts at",
+        "Until you change the automation level, actions up to this level run on their own and Tamma asks you first for the rest.",
+    ),
+    (
+        DIAL_MAX,
+        "Asks you first",
+        "Runs on its own only at the highest automation level. Below it, Tamma asks you first.",
+    ),
+    (
+        ALWAYS_HUMAN,
+        "Always asks you",
+        "Above every automation level, so Tamma always asks you.",
+    ),
+];
+
+/// The matrix action whose level a step runs at.
+fn matrix_action(p: &Primitive) -> Option<&'static MatrixAction> {
+    let matrix = tamma_decide::matrix::shipped_matrix();
+    matrix.action_by_id(matrix.canonical_action_id(p.action_key)?)
+}
+
+fn group(action: &MatrixAction) -> Value {
+    let id = &action.traits.group;
+    json!({"id": id, "title": group_title(id)})
+}
+
+/// A step a definition can name.
+fn step_entry(p: &Primitive) -> Value {
+    let action = matrix_action(p);
+    json!({
+        "id": p.id,
+        "callable": true,
+        "title": p.title,
+        "description": p.description,
+        "group": action.map(group),
+        "matrix_action": action.map(|a| &a.id),
+        "level": action.map(|a| a.level),
+        "mutating": p.mutating,
+        "inputs": inputs_validator(p.id).map(|(schema, _)| schema),
+        // Primitives run under the engine, not an AI role.
+        "roles": [],
+        "outcomes": p.outcomes,
+        "floors": floors(p.id).iter()
+            .map(|f| json!({"param": f.param, "max": f.max}))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// An action Tamma has that no step does yet. It has no inputs, outcomes or floors to list.
+fn matrix_entry(a: &MatrixAction) -> Value {
+    json!({
+        "id": a.id,
+        "callable": false,
+        "title": plain_label(&a.id),
+        "description": plain_english_about(&a.about),
+        "group": group(a),
+        "level": a.level,
+        // Some actions list verbs that disagree with this flag; without it, one changes things.
+        "mutating": !a.traits.flags.contains(&MatrixFlag::ReadOnly),
+    })
+}
+
+/// The engine's catalog, `flow-catalog.v1.json`: every action Tamma has, which of them a
+/// definition can name (`callable`), and the limits code keeps. Readers ignore fields they do
+/// not know.
 pub fn catalog() -> Value {
     let matrix = tamma_decide::matrix::shipped_matrix();
+    let steps: BTreeSet<&str> = PRIMITIVES
+        .iter()
+        .filter_map(matrix_action)
+        .map(|a| a.id.as_str())
+        .collect();
+    let others = matrix
+        .actions
+        .iter()
+        .filter(|a| !steps.contains(a.id.as_str()));
     let actions: Vec<Value> = PRIMITIVES
         .iter()
-        .map(|p| {
-            let level = matrix
-                .canonical_action_id(p.action_key)
-                .and_then(|id| matrix.action_by_id(id))
-                .map(|a| a.level);
-            json!({
-                "id": p.id,
-                "title": p.title,
-                "level": level,
-                "mutating": p.mutating,
-                "inputs": inputs_validator(p.id).map(|(schema, _)| schema),
-                // Primitives run under the engine, not an AI role.
-                "roles": [],
-                "outcomes": p.outcomes,
-                "floors": floors(p.id).iter()
-                    .map(|f| json!({"param": f.param, "max": f.max}))
-                    .collect::<Vec<_>>(),
-            })
-        })
+        .map(step_entry)
+        .chain(others.map(matrix_entry))
         .collect();
     json!({
         "source": "tamma-desktop",
         "version": CATALOG_FORMAT,
         "definitionFormat": DEFINITION_FORMAT,
         "actions": actions,
+        "levels": LEVELS.iter()
+            .map(|(level, title, description)| {
+                json!({"level": level, "title": title, "description": description})
+            })
+            .collect::<Vec<_>>(),
         "triggers": TRIGGERS.iter()
             .map(|t| json!({"id": t.id, "title": t.title}))
             .collect::<Vec<_>>(),
