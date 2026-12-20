@@ -779,13 +779,12 @@ fn a_global_config_moved_by_the_command_is_not_trusted() {
 
 /// A command run from a folder in the run's scope (the sandbox's private `/tmp`, or the scratch
 /// folder) that names the run's repo uses the run's remotes. Nothing else raises it there, so an
-/// `origin` that is a folder outside the run and project must still make the fetch and the push
-/// writes outside:
+/// `origin` that is a folder outside the run and project must still make the fetch a write
+/// outside (every raw push asks at 101 whatever its remote: `shell_git_commit_push.rs`):
 /// - `--git-dir`/`GIT_DIR` name the repo even when the folder is a repo of its own, with a
 ///   network `origin` that would otherwise be checked instead;
 /// - `GIT_DIR` from a sourced file isn't in the command's own environment, and the folder holds
-///   no repo: the fetch check falls back to the run's repo. (A push there fails the same-repo
-///   guard and is already at the highest level.)
+///   no repo: the fetch check falls back to the run's repo.
 #[test]
 fn a_git_dir_from_another_folder_uses_that_repos_remotes() {
     let f = Fixture::new("git-dir-elsewhere");
@@ -828,15 +827,12 @@ fn a_git_dir_from_another_folder_uses_that_repos_remotes() {
         );
         let (p, o) = (plain.display(), own.display());
         for cmd in [
-            format!("cd '{o}' && git --git-dir='{g}' push origin"),
             format!("cd '{o}' && git --git-dir='{g}' fetch origin"),
-            format!("cd '{o}' && GIT_DIR='{g}' git push origin"),
             format!("cd '{o}' && GIT_DIR='{g}' git fetch origin"),
             format!("cd '{p}' && git --git-dir='{g}' fetch origin"),
             format!("source ./env.sh && cd '{p}' && git fetch origin"),
             format!("source ./env.sh && cd '{p}' && git pull origin"),
             format!("source ./env.sh && cd '{p}' && git ls-remote origin"),
-            format!("source ./env.sh && cd '{p}' && git push origin main"),
         ] {
             let (id, lv) = level(c, &cmd);
             assert!(lv >= 101, "{label}: `{cmd}`: got {id} ({lv})");
@@ -971,5 +967,211 @@ fn a_relative_git_dir_is_placed_after_every_dash_c() {
     ] {
         let (id, lv) = level(&c, &cmd);
         assert!(lv > inside, "`{cmd}`: got {id} ({lv}), in the run {inside}");
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let st = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    assert!(st.success(), "git {args:?} in {}", dir.display());
+}
+
+/// A repo at `dir` whose `origin` is `url`.
+fn repo_with_origin(dir: &Path, url: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q"]);
+    git(dir, &["remote", "add", "origin", url]);
+}
+
+/// A git dir named by `--git-dir` or `GIT_DIR` may be a gitfile (a `.git` file holding
+/// `gitdir: <path>`, as a linked worktree or a submodule has): git opens the repo it names, a
+/// relative path read from the file's folder. Here that repo's `origin` is a folder outside, so
+/// the fetch is a write outside, though the folder the command runs in is a repo of its own with
+/// a network `origin`.
+#[test]
+fn a_git_dir_that_is_a_gitfile_opens_the_repo_it_names() {
+    let f = Fixture::new("gitfile");
+    let scratch = f.home.parent().unwrap().join("scratch");
+    let own = scratch.join("own");
+    let real = scratch.join("real");
+    let main = scratch.join("main");
+    let remote = f.outside.join("up");
+    std::fs::create_dir_all(&remote).unwrap();
+    let remote_url = remote.to_str().unwrap();
+    repo_with_origin(&own, "https://example.com/own.git");
+    repo_with_origin(&real, remote_url);
+    for (dir, line) in [
+        ("abs", format!("gitdir: {}", slashed(&real.join(".git")))),
+        ("rel", "gitdir: ../../../real/.git".to_owned()),
+    ] {
+        let d = own.join("vendor").join(dir);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(".git"), format!("{line}\n")).unwrap();
+    }
+    // A linked worktree's `.git` names its git dir under the main repo's, and that one's
+    // `commondir` names the main repo's, where `config` (and so `origin`) is.
+    repo_with_origin(&main, remote_url);
+    std::fs::write(main.join("f"), "x").unwrap();
+    git(&main, &["add", "f"]);
+    git(
+        &main,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "x",
+        ],
+    );
+    git(&main, &["worktree", "add", "-q", "../linked"]);
+    let c = f.ctx().with_scratch_root(&scratch);
+    let o = own.display();
+    let linked = scratch.join("linked").join(".git");
+    let l = linked.display();
+    for cmd in [
+        format!("cd '{o}' && git --git-dir=vendor/abs/.git fetch origin"),
+        format!("cd '{o}' && git --git-dir=vendor/rel/.git fetch origin"),
+        format!("cd '{o}' && git --git-dir vendor/rel/.git fetch origin"),
+        format!("cd '{o}' && GIT_DIR=vendor/rel/.git git fetch origin"),
+        format!("cd '{o}' && git --git-dir='{l}' fetch origin"),
+        format!("cd '{o}' && GIT_DIR='{l}' git pull origin"),
+    ] {
+        let (id, lv) = level(&c, &cmd);
+        assert!(lv >= 101, "`{cmd}`: got {id} ({lv})");
+    }
+}
+
+/// `--work-tree` and `-c core.worktree` say where the checkout is, not where the repo is: git
+/// still finds the repo from the folder it runs in (after `cd` or `-C`). A nested repo whose
+/// `origin` is a folder outside makes the fetch a write outside, though the work tree named is
+/// the run's, whose `origin` is on the network.
+#[test]
+fn a_work_tree_does_not_move_where_git_finds_the_repo() {
+    let f = Fixture::new("work-tree");
+    let nested = f.repo.join("vendor/lib");
+    let remote = f.outside.join("up");
+    std::fs::create_dir_all(&remote).unwrap();
+    repo_with_origin(&nested, remote.to_str().unwrap());
+    let r = f.repo.display();
+    for cmd in [
+        format!("cd vendor/lib && git --work-tree='{r}' fetch origin"),
+        format!("cd vendor/lib && git --work-tree '{r}' fetch origin"),
+        format!("cd vendor/lib && git -c core.worktree='{r}' fetch origin"),
+        // `-C .` is the folder git runs in, not the work tree given before it.
+        format!("cd vendor/lib && git --work-tree='{r}' -C . fetch origin"),
+    ] {
+        let (id, lv) = level(&f.ctx(), &cmd);
+        assert!(lv >= 101, "`{cmd}`: got {id} ({lv})");
+    } // A relative work tree is placed from the folder git is in after every `-C`: `../repo`
+      // after `-C <scratch>` is a folder outside the run (from the run it would be the run).
+      // Control: the same `-C` with a work tree that lands in the run.
+    let scratch = f.home.parent().unwrap().join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let c = f.ctx().with_scratch_root(&scratch);
+    let s = scratch.display();
+    let (_, inside) = level(
+        &c,
+        &format!("git -C '{s}' --work-tree=../home/work/repo checkout -b x"),
+    );
+    for cmd in [
+        format!("git -C '{s}' --work-tree=../repo checkout -b x"),
+        format!("git --work-tree=../repo -C '{s}' checkout -b x"),
+        format!("git -C '{s}' --work-tree ../repo checkout -b x"),
+    ] {
+        let (id, lv) = level(&c, &cmd);
+        assert!(lv > inside, "`{cmd}`: got {id} ({lv}), in the run {inside}");
+    }
+    // A second `-C` is placed from the first, not from where the command started.
+    let (_, inside) = level(
+        &c,
+        &format!("git -C '{s}' -C ../home/work/repo checkout -b x"),
+    );
+    let cmd = format!("git -C '{s}' -C ../repo checkout -b x");
+    let (id, lv) = level(&c, &cmd);
+    assert!(lv > inside, "`{cmd}`: got {id} ({lv}), in the run {inside}");
+}
+
+/// `NAME+=value` appends to a variable, and it sets it all the same: an earlier part that
+/// appends to `GIT_DIR` or `GIT_COMMON_DIR` leaves the repo a later fetch uses unknown, so the
+/// remote check fails closed; one that appends to `HOME` leaves `~` unknown. The value appended
+/// to is not known either, so `+=` on the command itself is judged as an unknown value.
+#[test]
+fn an_append_assignment_sets_the_variable() {
+    let f = Fixture::new("append");
+    let scratch = f.home.parent().unwrap().join("scratch");
+    let other = scratch.join("other");
+    let remote = f.outside.join("up");
+    std::fs::create_dir_all(&remote).unwrap();
+    repo_with_origin(&other, remote.to_str().unwrap());
+    let c = f.ctx().with_scratch_root(&scratch);
+    let (id, lv) = level(&c, "git fetch origin");
+    assert!(lv < 101, "control: a fetch from the run: {id} ({lv})");
+    let (id, lv) = level(&c, "touch ~/work/repo/x");
+    assert!(
+        lv < 101,
+        "control: a write in the run through `~`: {id} ({lv})"
+    );
+    let o = other.join(".git");
+    let o = o.display();
+    for cmd in [
+        format!("export GIT_DIR+='{o}'; git fetch origin"),
+        format!("declare -x GIT_DIR+='{o}'; git fetch origin"),
+        format!("GIT_DIR+='{o}'; git fetch origin"),
+        format!("export GIT_COMMON_DIR+='{o}' && git pull origin"),
+        format!("GIT_DIR+='{o}' git fetch origin"),
+        "export HOME+=/x; touch ~/work/repo/x".to_owned(),
+        "HOME+=/x; touch ~/work/repo/x".to_owned(),
+        "declare -x HOME+=/x; touch ~/work/repo/x".to_owned(),
+    ] {
+        let (id, lv) = level(&c, &cmd);
+        assert!(lv >= 101, "`{cmd}`: got {id} ({lv})");
+    }
+}
+
+/// git matches `includeIf "gitdir:"` against the git dir named by `--git-dir` or `GIT_DIR` as
+/// written (made absolute from the folder git runs in), and then as the disk resolves it. A
+/// pattern that only the written path matches, through a link in the run, still gets the
+/// include, in the global config and in the repo's. The same repo named by its resolved path
+/// earlier in the line doesn't lend the second fetch its answer.
+#[cfg(unix)]
+#[test]
+fn include_if_gitdir_matches_a_git_dir_as_written() {
+    for global in [true, false] {
+        let f = Fixture::new("gitdir-spelling");
+        let real = f.repo.join("sub/real");
+        repo_with_origin(&real, "https://example.com/repo.git");
+        std::os::unix::fs::symlink("sub/real", f.repo.join("lnk")).unwrap();
+        f.write("outside.inc", &f.to_outside());
+        let include = "[includeIf \"gitdir:**/lnk/\"]\n\tpath = ~/outside.inc\n";
+        if global {
+            f.write(".gitconfig", include);
+        } else {
+            let config = real.join(".git/config");
+            let mut text = std::fs::read_to_string(&config).unwrap();
+            text.push_str(include);
+            std::fs::write(&config, text).unwrap();
+        }
+        let r = f.repo.display();
+        let (id, lv) = level(&f.ctx(), "git --git-dir=sub/real/.git fetch origin");
+        assert!(
+            lv < 101,
+            "global {global}: control: the resolved path doesn't match: {id} ({lv})"
+        );
+        for cmd in [
+            "git --git-dir=lnk/.git fetch origin".to_owned(),
+            format!("GIT_DIR='{r}/lnk/.git' git fetch origin"),
+            "git --git-dir=sub/real/.git fetch origin && git --git-dir=lnk/.git fetch origin"
+                .to_owned(),
+        ] {
+            let (id, lv) = level(&f.ctx(), &cmd);
+            assert!(lv >= 101, "global {global}: `{cmd}`: got {id} ({lv})");
+        }
     }
 }

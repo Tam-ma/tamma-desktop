@@ -1592,6 +1592,7 @@ fn test_repo() -> super::GitRepoInfo {
     super::GitRepoInfo {
         common_dir: git_dir.clone(),
         git_dir,
+        written_git_dir: None,
     }
 }
 

@@ -163,6 +163,13 @@ fn every_push_form_asks_at_101() {
         "git send-pack origin feature",
         "git commit -m x && git push",
         "bash -c 'git push'",
+        "git push --mirror",
+        "git push --all origin",
+        "git push --dry-run origin feature",
+        "git --git-dir=x push origin feature",
+        "GIT_DIR=x git push origin feature",
+        "git -C a -C b push",
+        "git --no-pager push origin feature",
     ] {
         for cls in both(&run, cmd) {
             assert_eq!(cls.level, 101, "{cmd}: {} {}", cls.action_id, cls.level);

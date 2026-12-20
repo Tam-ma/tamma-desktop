@@ -85,11 +85,32 @@ still fails closed, and the hook check then keeps its old text test.
   their case, and a lowercase letter also matches a range that holds its uppercase form.
 - An unknown `includeIf` condition fails closed, unlike git, which ignores it. A later git
   may apply the include, and an applied include can lower a score by shadowing a rewrite.
+- Each input to "which repo" has to be read the way git reads it. Round 7 found three that
+  weren't: a `--git-dir`/`GIT_DIR` naming a gitfile (git opens the repo it names; Tamma fell
+  back to the run's), a `--work-tree` that moved the folder walk (git still looks from the
+  `-C`/`cd` folder), and `NAME+=value`, which bash treats as setting `NAME` but the parser
+  didn't take for an assignment. The normalizer already turned most appends into
+  `$tamma_unread_value`; `export`/`declare` arguments reached the parser as written. An append
+  there now reads as that same unread value. A probe found the npm check took any unread
+  location for "not global", so `npm_config_location+=global npm i` fell from a global install
+  (90) to 85; an unread location now counts as global. Check what value a downstream check
+  actually receives before designing a representation for it: the first version of this fix
+  (`${NAME}value`) never reached the npm check, because the normalizer had already replaced it.
+- `includeIf "gitdir:"` matches the git dir as `--git-dir`/`GIT_DIR` wrote it, then resolved.
+  The written path is part of the repo's identity for the caches, as the common dir is.
+- The push-side raises (outside remote, and offline) were deleted, closing #940: every raw
+  push is 101 before them, so they could only change the action id.
 
 ## Open
 - #933: the hook check says "no hook" when the command's folder is unknown or has no repo.
 - #935: `HOME=` on a git command moves its global config, but the checks read the real home
   (`XDG_CONFIG_HOME=` and `GIT_CONFIG_GLOBAL=` are covered here).
+- #941: `GIT_DIR` or `GIT_COMMON_DIR` set by a sourced file, in a folder that is a repo of its
+  own: Tamma reads that folder's repo, git reads the sourced one.
+- `cd lnk && git fetch` through a link: git matches `includeIf "gitdir:"` against the folder as
+  `$PWD` spells it too; the folder walk keeps only the resolved git dir.
+- The host environment still reaches `GIT_DIR`/`GIT_COMMON_DIR` after `env -i`, `env -u` or
+  `unset`: #934 reads the context's environment instead.
 - Includes set through `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS` still fail closed.
 - `hasconfig:remote.*.url:` fails closed; following it needs every config's remotes first.
 - #923 merges this in and raises the fail-closed score to 101.
