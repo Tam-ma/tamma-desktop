@@ -32,7 +32,12 @@
       "kind": "action",
       "stage_id": "answer",
       "action": "status.answer",
-      "params": { "max_gather_loops": 2 }
+      "params": {
+        "max_gather_loops": 2,
+        "max_claims_per_section": 12,
+        "max_claim_chars": 300,
+        "max_question_words": 24
+      }
     },
     { "kind": "action", "stage_id": "fix-stale", "action": "status.fix_stale", "params": {} }
   ]

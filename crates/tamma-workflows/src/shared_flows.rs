@@ -620,7 +620,7 @@ pub trait RepoRegistry: Send + Sync + std::fmt::Debug {
     ) -> Result<RecordSummary>;
 }
 
-fn params_of<T: serde::de::DeserializeOwned>(action: &str, params: &Value) -> Result<T> {
+pub(crate) fn params_of<T: serde::de::DeserializeOwned>(action: &str, params: &Value) -> Result<T> {
     let params = if params.is_null() { &json!({}) } else { params };
     serde_json::from_value(params.clone()).map_err(|e| {
         WorkflowError::invalid(format!(

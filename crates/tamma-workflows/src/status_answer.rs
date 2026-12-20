@@ -337,19 +337,41 @@ impl GatherParams {
     }
 }
 
-/// `status.answer`'s parameters.
+/// `status.answer`'s parameters. The constants are the ceilings; a flow may ask for less,
+/// never more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnswerParams {
     /// How many times the answer may send the run back to gather when a claim has no source:
     /// `0` gathers once and never loops back (ceiling [`MAX_LOOP_BACKS`]).
     pub max_gather_loops: u32,
+    /// Most claims listed per section; the rest are counted, not dropped silently.
+    pub max_claims_per_section: usize,
+    /// Longest single claim line, after redaction. Source links are not shortened by it.
+    pub max_claim_chars: usize,
+    /// Longest message (in words) still read as a status question: a long message is a request
+    /// that may mention status, not a question about it.
+    pub max_question_words: usize,
 }
 
 impl AnswerParams {
+    /// The ceilings, which a run recorded before the shared flow (no parameters) answers with.
+    pub const CEILINGS: AnswerParams = AnswerParams {
+        max_gather_loops: MAX_LOOP_BACKS,
+        max_claims_per_section: MAX_CLAIMS_PER_SECTION,
+        max_claim_chars: MAX_CLAIM_CHARS,
+        max_question_words: MAX_STATUS_QUESTION_WORDS,
+    };
+
     pub fn clamped(&self) -> Self {
+        let c = Self::CEILINGS;
         Self {
-            max_gather_loops: self.max_gather_loops.min(MAX_LOOP_BACKS),
+            max_gather_loops: self.max_gather_loops.min(c.max_gather_loops),
+            max_claims_per_section: self
+                .max_claims_per_section
+                .clamp(1, c.max_claims_per_section),
+            max_claim_chars: self.max_claim_chars.clamp(1, c.max_claim_chars),
+            max_question_words: self.max_question_words.clamp(1, c.max_question_words),
         }
     }
 }
@@ -393,19 +415,22 @@ pub(crate) fn output_of<'a>(wf: &'a WorkflowRow, action: &str) -> Option<&'a Val
 #[serde(deny_unknown_fields)]
 pub struct NoParams {}
 
-/// The parameters the run's step `action` was given, or `None` (a run recorded before the
-/// shared flow, whose steps have none).
-fn step_params<T: serde::de::DeserializeOwned>(wf: &WorkflowRow, action: &str) -> Option<T> {
-    wf.graph.iter().find_map(|s| match s {
-        StageDef::Action {
-            action: a, params, ..
-        } if a == action => serde_json::from_value(params.clone()).ok(),
-        _ => None,
-    })
+/// The parameters the run's step `action` was given, or `None` for a step from before the
+/// shared flow (a local op, which has none). Parameters that do not parse fail the step: the
+/// ceilings never stand in for a limit the flow asked for and this code could not read.
+fn step_params<T: serde::de::DeserializeOwned>(
+    wf: &WorkflowRow,
+    action: &str,
+) -> Result<Option<T>> {
+    match step_of(wf, action).map(|(i, _)| &wf.graph[i]) {
+        Some(StageDef::Action { params, .. }) => {
+            crate::shared_flows::params_of(action, params).map(Some)
+        }
+        _ => Ok(None),
+    }
 }
 
-/// Longest message (in words) still read as a status question: a long message is a request
-/// that may mention status, not a question about it.
+/// The ceiling of `max_question_words`.
 const MAX_STATUS_QUESTION_WORDS: usize = 24;
 
 /// Orchestrator flow-selection rule: returns `true` for status-shaped questions asked by a
@@ -414,7 +439,7 @@ const MAX_STATUS_QUESTION_WORDS: usize = 24;
 /// A wrong route (a coding question answered from project records) costs more than a miss (a
 /// status question answered by the normal turn), so when in doubt this says no. A status
 /// question:
-/// - is short, makes no request ("make …", "… can you fix it", "please fix …"; a trailing
+/// - is at most `max_words` long, makes no request ("make …", "… can you fix it", "please fix …"; a trailing
 ///   "please" is fine), and is not about the product's status UI or about code;
 /// - has one of these shapes, matched word by word:
 ///   - an opening phrase ("what's waiting", "why did the run fail", "where are we", "what's
@@ -433,14 +458,14 @@ const MAX_STATUS_QUESTION_WORDS: usize = 24;
 ///
 /// The work is a work noun ("the PR", "the project", "the pull request"; not "the request")
 /// or an id (`D15`, `D15-26`, `#855`, `ISSUE-7`; not `s3`, `x86` or `i18n`).
-pub fn is_status_question(text: &str) -> bool {
+pub fn is_status_question_within(text: &str, max_words: usize) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return false;
     }
     let lower = trimmed.to_lowercase();
     let lower = lower.replace(['’', '‘'], "'");
-    if lower.split_whitespace().count() > MAX_STATUS_QUESTION_WORDS || lower.contains('\n') {
+    if lower.split_whitespace().count() > max_words || lower.contains('\n') {
         return false;
     }
 
@@ -1744,21 +1769,29 @@ pub fn verify_claims_backed_by_gather(
     }
 }
 
-/// Most claims listed per section; the rest are counted, not dropped silently.
+/// The ceiling of `max_claims_per_section`.
 const MAX_CLAIMS_PER_SECTION: usize = 12;
-/// Longest single claim line, after redaction.
+/// The ceiling of `max_claim_chars`, and the length of a source link whatever the flow says: a
+/// cut link opens nothing.
 const MAX_CLAIM_CHARS: usize = 300;
 
-fn clean(text: &str) -> String {
+fn clean(text: &str, max_chars: usize) -> String {
     tamma_core::redact::strip_control_and_bidi(&tamma_core::redact::sanitize(
         &text.replace('\n', " "),
-        MAX_CLAIM_CHARS,
+        max_chars,
     ))
 }
 
 /// Render the main-chat status answer with explicit Done / Waiting / What's next / Stale sections
 /// and full source links on every single claim. Never guesses when unknown.
-pub fn render_answer(reconciled: &ReconciledStatus, question: &str) -> String {
+pub fn render_answer(
+    reconciled: &ReconciledStatus,
+    question: &str,
+    limits: &AnswerParams,
+) -> String {
+    let clean = |text: &str| clean(text, limits.max_claim_chars);
+    let link = |text: &str| self::clean(text, MAX_CLAIM_CHARS);
+    let listed = limits.max_claims_per_section;
     let wanted = |b: ClaimBucket| reconciled.focus.is_none_or(|f| f == b);
     let pick = |b: ClaimBucket| -> Vec<&StatusClaim> {
         if !wanted(b) {
@@ -1822,27 +1855,27 @@ pub fn render_answer(reconciled: &ReconciledStatus, question: &str) -> String {
             return;
         }
         out.push_str(&format!("\n**{title}**\n"));
-        for c in claims.iter().take(MAX_CLAIMS_PER_SECTION) {
+        for c in claims.iter().take(listed) {
             if waiting {
                 let who = c.waiting_on.as_deref().unwrap_or("not recorded");
                 out.push_str(&format!(
                     "- {} [waiting on: {}] (source: {})\n",
                     clean(&c.statement),
                     clean(who),
-                    clean(&c.source_link)
+                    link(&c.source_link)
                 ));
             } else {
                 out.push_str(&format!(
                     "- {} (source: {})\n",
                     clean(&c.statement),
-                    clean(&c.source_link)
+                    link(&c.source_link)
                 ));
             }
         }
-        if claims.len() > MAX_CLAIMS_PER_SECTION {
+        if claims.len() > listed {
             out.push_str(&format!(
                 "- …and {} more\n",
-                claims.len() - MAX_CLAIMS_PER_SECTION
+                claims.len() - listed
             ));
         }
     };
@@ -1852,13 +1885,19 @@ pub fn render_answer(reconciled: &ReconciledStatus, question: &str) -> String {
     section("Other activity", &other, false);
     if !reconciled.stale_items.is_empty() {
         out.push_str("\n**Stale docs / PR bodies flagged**\n");
-        for s in reconciled.stale_items.iter().take(MAX_CLAIMS_PER_SECTION) {
+        for s in reconciled.stale_items.iter().take(listed) {
             out.push_str(&format!(
                 "- {} — live source {} shows `{}` (stale: {})\n",
-                clean(&s.stale_link),
-                clean(&s.live_link),
+                link(&s.stale_link),
+                link(&s.live_link),
                 clean(&s.live_state),
                 clean(&s.stale_claim)
+            ));
+        }
+        if reconciled.stale_items.len() > listed {
+            out.push_str(&format!(
+                "- …and {} more\n",
+                reconciled.stale_items.len() - listed
             ));
         }
     }
@@ -2031,10 +2070,10 @@ fn replaced_runs(
                 if notes.len() < MAX_NOTES {
                     notes.push(format!(
                         "Not shown: run {} ({}, {}) was replaced by {}.",
-                        clean(&wf_id),
-                        clean(&issue_id),
-                        clean(&def_id),
-                        clean(by)
+                        clean(&wf_id, MAX_CLAIM_CHARS),
+                        clean(&issue_id, MAX_CLAIM_CHARS),
+                        clean(&def_id, MAX_CLAIM_CHARS),
+                        clean(by, MAX_CLAIM_CHARS)
                     ));
                 } else {
                     unnoted += 1;
@@ -2444,7 +2483,7 @@ impl Workflows {
             run_id: &run_id,
             project_id: &wf.project_id,
             tokens: &classification.subject_tokens,
-            rows: step_params::<GatherParams>(wf, "status.gather")
+            rows: step_params::<GatherParams>(wf, "status.gather")?
                 .map_or(GatherParams::CEILINGS, |p| p.clamped()),
         };
 
@@ -2649,10 +2688,10 @@ impl Workflows {
 
         // Deterministic computed done check (NOT model-judged).
         let check = verify_claims_backed_by_gather(&wf.workflow_id, &reconciled.claims, &gathered);
-        // A run recorded before the shared flow has no parameters: the ceiling.
-        let loop_backs = step_params::<AnswerParams>(wf, "status.answer")
-            .map_or(MAX_LOOP_BACKS, |p| p.clamped().max_gather_loops);
-        if !check.ok && loop_num.saturating_sub(1) < loop_backs {
+        // A run recorded before the shared flow has no parameters: the ceilings.
+        let limits = step_params::<AnswerParams>(wf, "status.answer")?
+            .map_or(AnswerParams::CEILINGS, |p| p.clamped());
+        if !check.ok && loop_num.saturating_sub(1) < limits.max_gather_loops {
             // Loop back to the flow's gather step to re-read live sources.
             let (gather_index, _) = step_of(wf, "status.gather").ok_or_else(|| {
                 crate::error::WorkflowError::invalid("the status flow has no status.gather step")
@@ -2687,7 +2726,7 @@ impl Workflows {
             .as_str()
             .or_else(|| input_param(wf, "brief").as_str())
             .unwrap_or("");
-        let reply = render_answer(&reconciled, question);
+        let reply = render_answer(&reconciled, question, &limits);
         let final_check =
             verify_claims_backed_by_gather(&wf.workflow_id, &reconciled.claims, &gathered);
 
@@ -2827,6 +2866,23 @@ impl Workflows {
         Ok(status)
     }
 
+    /// Whether the chat sends `text` to the status flow: a status-shaped question no longer
+    /// than the provided `status.report` asks for (its `status.answer` step's
+    /// `max_question_words`), or than the code's ceiling when none is provided.
+    pub(crate) fn is_status_question(&self, text: &str) -> bool {
+        let flows = self.shared_flows();
+        let asked = flows.flow(SHARED_FLOW_ID).and_then(|flow| {
+            flow.stages.iter().find_map(|s| match s {
+                StageDef::Action { action, params, .. } if action == "status.answer" => {
+                    serde_json::from_value::<AnswerParams>(params.clone()).ok()
+                }
+                _ => None,
+            })
+        });
+        let limits = asked.map_or(AnswerParams::CEILINGS, |p| p.clamped());
+        is_status_question_within(text, limits.max_question_words)
+    }
+
     /// Orchestrator chat entrypoint for status-shaped questions: starts and drives a real
     /// `status-answer` workflow run against live sources, posts the reply to the main chat,
     /// and never invokes the LLM directly from memory or asks the person.
@@ -2933,6 +2989,11 @@ impl Workflows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The router's rule at the code's longest question.
+    fn is_status_question(text: &str) -> bool {
+        is_status_question_within(text, MAX_STATUS_QUESTION_WORDS)
+    }
     use crate::ports::{ChatModel, ChatReply, ChatRequest, PortError, TurnModels};
     use crate::{null_sink, WorkflowsConfig};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4155,14 +4216,14 @@ mod tests {
             r.claims.iter().all(|c| c.entity_key != "run:c"),
             "cancelled work is left out"
         );
-        let all = render_answer(&r, "status?");
+        let all = render_answer(&r, "status?", &AnswerParams::CEILINGS);
         assert!(
             all.contains("**Other activity**") && all.contains("title d"),
             "{all}"
         );
         assert!(all.contains("[waiting on: not recorded]"), "{all}");
         r.focus = Some(ClaimBucket::Waiting);
-        let waiting = render_answer(&r, "What's waiting on me?");
+        let waiting = render_answer(&r, "What's waiting on me?", &AnswerParams::CEILINGS);
         assert!(
             waiting.contains("title b") && !waiting.contains("title a"),
             "{waiting}"
@@ -4325,7 +4386,7 @@ mod tests {
         let mut r = reconcile_sources(&[], Vec::new());
         r.focus = Some(ClaimBucket::Waiting);
         r.sources_unread = vec!["workflow runs".into()];
-        let out = render_answer(&r, "What's waiting on me?");
+        let out = render_answer(&r, "What's waiting on me?", &AnswerParams::CEILINGS);
         assert!(
             out.starts_with("Could not read this project's records"),
             "{out}"
@@ -4362,7 +4423,7 @@ mod tests {
         let mut r = reconcile_sources(&sources, vec!["workflow runs".into()]);
         r.focus = Some(ClaimBucket::Waiting);
         r.failed_only = true;
-        let out = render_answer(&r, "Why did the run fail?");
+        let out = render_answer(&r, "Why did the run fail?", &AnswerParams::CEILINGS);
         assert!(out.contains("title a"), "{out}");
         assert!(
             !out.contains("title b") && !out.contains("title c"),
@@ -4520,7 +4581,7 @@ mod tests {
         rec.focus = class.focus;
         rec.failed_only = class.failed_only;
         rec.notes = read.notes;
-        let out = render_answer(&rec, "Why did the run fail?");
+        let out = render_answer(&rec, "Why did the run fail?", &AnswerParams::CEILINGS);
         assert!(out.contains("D9 (adl.feature) — failed"), "{out}");
         assert!(!out.contains("Nothing has failed"), "{out}");
         assert!(out.contains("replaced by wf-new"), "{out}");
@@ -4568,7 +4629,7 @@ mod tests {
         let mut rec = reconcile_sources(&read.sources, vec![LOCAL_LINKS_LABEL.into()]);
         rec.focus = Some(ClaimBucket::Waiting);
         rec.failed_only = true;
-        let out = render_answer(&rec, "Why did the run fail?");
+        let out = render_answer(&rec, "Why did the run fail?", &AnswerParams::CEILINGS);
         assert!(out.contains("ISSUE-8 — failed"), "{out}");
         // A state stored in another case is still read as failed.
         let upper = GatheredSource {
@@ -4578,7 +4639,7 @@ mod tests {
         let mut rec = reconcile_sources(&[upper], vec![LOCAL_LINKS_LABEL.into()]);
         rec.focus = Some(ClaimBucket::Waiting);
         rec.failed_only = true;
-        let out = render_answer(&rec, "Why did the run fail?");
+        let out = render_answer(&rec, "Why did the run fail?", &AnswerParams::CEILINGS);
         assert!(out.contains("— FAILED"), "{out}");
     }
 
