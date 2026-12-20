@@ -29,6 +29,12 @@ a reason already takes, and the question shows the changed lines. The review als
 the one-restore limit was a fixed cap. The rule is now progress-based: the Orchestrator may
 restore while each edit is new, and an edit already restored goes to approval or the person.
 
+The re-check found three more gaps. An approval that the review rejected could be given again
+for the same edit, looping review after review: a rejected edit is now remembered, and made
+again it goes to the person. The change summary went verbatim to the card and to the
+Orchestrator's model: it is now redacted, and a backtick in a line cannot end its quote. And
+a verify edit had no summary: the edit is now read from the worktree at every deciding step.
+
 ## What we learned
 A policy budget shared by several kinds of failure must not send them all to the same next
 step: here passing tests reached the debug hand-off only because both kinds spent the green
@@ -42,6 +48,11 @@ is printed inside assertion messages. Count only `test <name> ... FAILED` lines.
 A decision that settles a gate must not replace the gate: give the decider what it decides on
 (here the diff) and route the decision into the existing review, not around it. A "once per
 run" rule is a fixed round cap in disguise; tie the limit to progress (a new edit) instead.
+
+Anything an agent wrote that Tamma quotes back to a person or a model goes through the same
+redaction as the run's own data, and is quoted so it cannot read as Tamma's words. Every
+"progress" rule needs a memory of what failed, by hash, for each way it can fail (restored
+and rejected), or a different path loops.
 
 ## Keep doing
 Keep the shell contract test, which checks that every choice constant's value equals its name
