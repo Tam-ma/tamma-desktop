@@ -389,6 +389,8 @@ pub fn sanitize_desktop_triage_receipt(stage_id: &str, receipt: &StepReceipt) ->
         debug: None,
         coding: None,
         review_issues: None,
+        // Local only (never serialized): see `StepReceipt::executed_role`.
+        executed_role: receipt.executed_role,
         v3: Default::default(),
     }
 }
@@ -427,6 +429,7 @@ pub fn sanitize_desktop_triage_receipt_json(stage_id: &str, raw: &Value) -> Step
             debug: None,
             coding: None,
             review_issues: None,
+            executed_role: None,
             v3: Default::default(),
         },
     )
@@ -447,7 +450,9 @@ pub fn build_desktop_triage_receipt(stage_id: &str, outcomes: Vec<CallOutcome>) 
     };
     let mut review_approved: Option<bool> = None;
     let mut triage = TriageReceipt::default();
+    let mut executed_role = None;
     for o in outcomes {
+        executed_role = o.executed_role.or(executed_role);
         let s = match o.status {
             CallStatus::Succeeded => ReceiptStatus::Succeeded,
             CallStatus::NeedsRevision => ReceiptStatus::NeedsRevision,
@@ -483,6 +488,7 @@ pub fn build_desktop_triage_receipt(stage_id: &str, outcomes: Vec<CallOutcome>) 
         debug: None,
         coding: None,
         review_issues: None,
+        executed_role,
         v3: Default::default(),
     };
     sanitize_desktop_triage_receipt(stage_id, &candidate)
@@ -537,6 +543,7 @@ mod tests {
                 }),
                 changed: None,
                 action_outcome: None,
+                executed_role: None,
             }],
         );
 
@@ -652,6 +659,7 @@ mod tests {
             debug: None,
             coding: None,
             review_issues: None,
+            executed_role: None,
             v3: Default::default(),
         };
         let wire = serde_json::to_value(&receipt).unwrap();

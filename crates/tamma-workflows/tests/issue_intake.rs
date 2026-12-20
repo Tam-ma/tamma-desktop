@@ -242,7 +242,7 @@ fn work_on_an_issue_from_chat_end_to_end() {
     );
     let said = chat(&f);
     let verdict_message = said.iter().find(|t| t.contains(headline)).unwrap();
-    assert!(verdict_message.contains("Research (lead)"));
+    assert!(verdict_message.contains("Research (researcher)"));
     // Asking for the work is not an OK to post on the issue: at this level that waits.
     assert!(
         verdict_message.contains("Posting this on the issue needs your OK"),
@@ -376,7 +376,7 @@ fn the_automation_level_or_a_risky_label_can_require_the_person_first() {
     assert!(r["headline"]
         .as_str()
         .unwrap()
-        .contains("May Tamma go ahead with \"Research (lead)\""));
+        .contains("May Tamma go ahead with \"Research (researcher)\""));
     assert_eq!(workflows(&f), 0);
 
     // A security issue always goes to the person first, whatever the level.

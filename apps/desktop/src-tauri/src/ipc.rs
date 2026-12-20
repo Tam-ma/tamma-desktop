@@ -121,6 +121,10 @@ pub(crate) fn spawn_blocking<T: Send + 'static>(
 pub struct CommandError {
     pub code: String,
     pub message: String,
+    /// Allow-listed, non-secret facts about the failure the webview can act
+    /// on (for example the status-check run to open). Absent for most errors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
 }
 
 pub(crate) fn settings_directory(path: tauri::Result<PathBuf>) -> Result<PathBuf, CommandError> {
@@ -132,6 +136,7 @@ impl CommandError {
         Self {
             code: code.to_owned(),
             message: message.into(),
+            details: None,
         }
     }
 }

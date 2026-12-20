@@ -169,15 +169,10 @@ fn saving_a_role_keeps_the_switching_policy_and_rules_already_saved() {
         .find(|r| r["id"] == "developer")
         .unwrap()
         .clone();
-    // Only one of developer's steps has an order: not saved until the role is saved.
-    assert_eq!(developer["saved"], false);
+    // An order saved under an older name (`implementer`) is the developer's ranking.
+    assert_eq!(developer["saved"], true);
     assert_eq!(developer["entries"][0]["model"], "haiku");
     assert_eq!(developer["rules"]["allow"], json!(["claude"]));
-    // The other developer routing roles had no order of their own: shown as older orders.
-    assert_eq!(
-        developer["older_orders"],
-        json!(["debugger", "repairer", "devops"])
-    );
 
     developer_ranking(&hub, json!([{"instance_id": "claude-1", "model": "opus"}]));
     let chain = hub.effective_chain(spec(json!({"role": "implementer"})));
@@ -195,7 +190,7 @@ fn saving_a_role_keeps_the_switching_policy_and_rules_already_saved() {
         .find(|r| r["id"] == "developer")
         .unwrap()
         .clone();
-    assert_eq!(developer["older_orders"], json!([]), "combined once saved");
+    assert_eq!(developer["entries"][0]["model"], "opus");
     assert_eq!(developer["saved"], true);
 }
 
@@ -212,7 +207,10 @@ fn with_no_ranking_the_roles_view_asks_for_one_and_suggests_the_chat_account_fir
         .unwrap()
         .iter()
         .all(|r| r["saved"] == false));
-    assert_eq!(view["roles"][0]["id"], "chat", "Chat comes first");
+    assert_eq!(
+        view["roles"][0]["id"], "orchestrator",
+        "the orchestrator comes first"
+    );
     // #119 default: the main coding tools in a fixed order, never one account only.
     let suggested: Vec<&str> = view["suggested"]
         .as_array()
@@ -224,25 +222,17 @@ fn with_no_ranking_the_roles_view_asks_for_one_and_suggests_the_chat_account_fir
 
     // With a Chat account chosen, it leads the suggestion.
     hub.set_roles(spec(json!({"roles": [
-        {"role": "chat", "entries": [{"instance_id": "codex-1", "model": ""}]}
+        {"role": "orchestrator", "entries": [{"instance_id": "codex-1", "model": ""}]}
     ]})))
     .unwrap();
     let view = hub.roles(spec(json!({})));
     assert_eq!(view["suggested"][0]["instance_id"], "codex-1", "{view}");
     assert_eq!(view["needs_ranking"], true, "other roles still have none");
 
-    let all: Vec<Value> = [
-        "developer",
-        "tester",
-        "architect",
-        "reviewer",
-        "writer",
-        "ux_designer",
-        "lead",
-    ]
-    .iter()
-    .map(|r| json!({"role": r, "entries": view["suggested"]}))
-    .collect();
+    let all: Vec<Value> = tamma_providers::roles::CanonicalRole::ALL[1..]
+        .iter()
+        .map(|r| json!({"role": r.as_str(), "entries": view["suggested"]}))
+        .collect();
     hub.set_roles(spec(json!({"roles": all}))).unwrap();
     assert_eq!(hub.roles(spec(json!({})))["needs_ranking"], false);
 }
@@ -1023,20 +1013,14 @@ fn saving_a_threshold_leaves_every_ranking_untouched() {
             "{role}: the ranking never changes"
         );
         assert_eq!(a["rules"], b["rules"], "{role}: the rules never change");
-        assert_eq!(
-            a["older_orders"],
-            json!([]),
-            "{role}: every step keeps one ranking"
-        );
     }
-    // Every step of every ranked role got the new policy.
+    // Every ranked role got the new policy, whichever name a step routes it by.
     for routing in [
+        "developer",
         "implementer",
         "debugger",
         "repairer",
-        "devops",
         "reviewer",
-        "security",
     ] {
         let chain = hub.effective_chain(spec(json!({"role": routing})));
         assert_eq!(
@@ -1058,7 +1042,7 @@ fn saving_a_threshold_leaves_every_ranking_untouched() {
         {"role": "reviewer", "entries": reviewer, "rules": {"allow": [], "deny": ["codex"]}}
     ]})))
     .unwrap();
-    for routing in ["reviewer", "security"] {
+    for routing in ["reviewer", "reviewer-security"] {
         let chain = hub.effective_chain(spec(json!({"role": routing})));
         assert_eq!(
             chain["chain"]["policy"]["role_models"]["deny"],
@@ -1116,7 +1100,7 @@ fn switching_saved_before_any_ranking_applies_to_later_rankings() {
         {"role": "developer", "entries": [{"instance_id": "claude-1", "model": "opus"}]}
     ]})))
     .unwrap();
-    for routing in ["implementer", "debugger", "repairer", "devops"] {
+    for routing in ["developer", "implementer", "debugger", "repairer"] {
         let chain = hub.effective_chain(spec(json!({"role": routing})));
         assert_eq!(chain["automatic"], false, "{routing}");
         assert_eq!(
@@ -1158,7 +1142,10 @@ fn a_chain_without_a_role_is_never_a_ranking() {
     let view = hub.roles(spec(json!({"project_id": "shop"})));
     assert_eq!(view["needs_ranking"], true, "{view}");
     let missing = hub.missing_rankings(Some("shop"), None);
-    assert_eq!(missing.len(), tamma_providers::roles::WORK_ROLES.len());
+    assert_eq!(
+        missing.len(),
+        tamma_providers::roles::CanonicalRole::ALL.len()
+    );
     assert!(hub.require_rankings(Some("shop"), None).is_err());
     let err = hub
         .run_turn(spec(json!({
@@ -1279,7 +1266,7 @@ fn a_chain_without_a_role_never_outranks_a_ranking() {
     // accounts were offered; acct-b was left out of Chat on purpose.
     let _ = hub.roles(spec(json!({})));
     hub.set_roles(spec(json!({"roles": [
-        {"role": "chat", "entries": [{"instance_id": "acct-a", "model": "opus"}]}
+        {"role": "orchestrator", "entries": [{"instance_id": "acct-a", "model": "opus"}]}
     ]})))
     .unwrap();
     hub.set_chain(spec(json!({"chain": {
@@ -1312,6 +1299,47 @@ fn a_chain_without_a_role_never_outranks_a_ranking() {
     assert!(hub.select(spec(pick.clone())).is_err());
     pick["target_instance_id"] = json!("acct-a");
     hub.select(spec(pick)).unwrap();
+}
+
+/// D15-1: a completed turn reports the canonical role its dispatch was admitted as
+/// (`executed_role`), read at admission and again on every failover attempt, whatever older
+/// name the caller routed it by.
+#[test]
+fn a_turn_reports_the_role_its_dispatch_was_admitted_as_through_failover() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus"]);
+    add(&factory, &hub, "codex-1", "codex", &["gpt-5"]);
+    for role in ["developer", "product_owner", "orchestrator"] {
+        hub.set_roles(spec(json!({"roles": [{"role": role, "entries": [
+            {"instance_id": "codex-1", "model": "gpt-5"},
+            {"instance_id": "claude-1", "model": "opus"}
+        ]}]})))
+        .unwrap();
+    }
+    let out = turn(&hub, "wf-po", "product_owner");
+    assert_eq!(out["executed_role"], "product_owner", "{out}");
+    assert_eq!(out["selected"]["instance_id"], "codex-1");
+
+    // The first account runs out: the second one runs the turn, admitted as the same role.
+    factory
+        .account("codex-1")
+        .fail_next_turn(ProviderError::quota(
+            "weekly",
+            WindowKind::Weekly,
+            Some(4_102_444_800_000),
+        ));
+    let out = turn(&hub, "wf-failover", "implementer");
+    assert_eq!(out["selected"]["instance_id"], "claude-1", "{out}");
+    assert_eq!(out["executed_role"], "developer", "{out}");
+
+    // A turn without a role is the orchestrator's.
+    let plain = hub
+        .run_turn(spec(
+            json!({"workflow_id": "wf-plain", "task": "t", "input": "hi"}),
+        ))
+        .unwrap();
+    assert_eq!(plain["executed_role"], "orchestrator", "{plain}");
 }
 
 #[path = "roles_routing/remove_chain.rs"]

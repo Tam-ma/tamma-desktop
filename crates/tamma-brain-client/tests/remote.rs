@@ -1204,6 +1204,7 @@ async fn desktop_triage_run_strips_issue_text_and_unknown_labels_on_the_wire() {
             };
             CallOutcome {
                 filed_issue: None,
+                executed_role: None,
                 status: CallStatus::Succeeded,
                 artifacts: vec![Artifact {
                     kind: DocumentKind::Plan,

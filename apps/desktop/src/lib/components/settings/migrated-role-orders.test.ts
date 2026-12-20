@@ -7,14 +7,14 @@ import RolesPanel from "./RolesPanel.svelte";
 import RolesPrompt from "./RolesPrompt.svelte";
 
 afterEach(() => { cleanup(); rolesPrompt.dismiss(); vi.restoreAllMocks(); });
-it("keeps a saved model that is absent from today's catalog visible alongside its older-order notice", async () => {
+it("keeps a saved model that is absent from today's catalog visible", async () => {
   vi.spyOn(daemon, "call").mockImplementation(async op => {
-    if (op.op === "roles_get") return { revision: 2, roles: [{ id: "chat", saved: true, older_orders: ["old-order"], entries: [{ instance_id: "docs", model: "legacy-model" }] }] };
+    if (op.op === "roles_get") return { revision: 2, roles: [{ id: "orchestrator", saved: true, entries: [{ instance_id: "docs", model: "legacy-model" }] }] };
     if (op.op === "provider_account_list") return { accounts: [{ instance_id: "docs", account: "Docs", models: ["new-model"], billing: "subscription" }] };
     return {};
   });
   render(RolesPanel);
-  expect(await screen.findByTestId("role-chat-older")).toHaveTextContent(i18n.t("roles.older"));
+  await screen.findByTestId("role-orchestrator");
   expect(screen.getAllByRole("option", { name: /legacy-model/ }).length).toBeGreaterThan(0);
 });
 
@@ -31,17 +31,17 @@ it("offers manual role setup when the daemon requires a ranking but proposes no 
 it("shows an unknown price for a suggested model missing from a known subscription account in both role surfaces", async () => {
   const legacy = { instance_id: "docs", model: "archived" };
   vi.spyOn(daemon, "call").mockImplementation(async op => {
-    if (op.op === "roles_get") return { needs_ranking: true, roles: [{ id: "chat", saved: false, entries: [] }], suggested: [legacy] };
+    if (op.op === "roles_get") return { needs_ranking: true, roles: [{ id: "orchestrator", saved: false, entries: [] }], suggested: [legacy] };
     if (op.op === "provider_account_list") return { accounts: [{ instance_id: "docs", driver: "codex",
       account: "Docs", billing: "subscription", models: ["new"], model_prices: { new: { input: 1, output: 5 } } }] };
     throw new Error("Unexpected read");
   });
   render(RolesPanel);
-  const suggestion = await screen.findByTestId("role-chat-suggestion");
+  const suggestion = await screen.findByTestId("role-orchestrator-suggestion");
   expect(suggestion.querySelector("[title]")).toHaveAttribute("title", i18n.t("cost.unknown"));
   render(RolesPrompt);
   const starting = rolesPrompt.ensure("docs");
-  const prompt = await screen.findByTestId("roles-prompt-role-chat");
+  const prompt = await screen.findByTestId("roles-prompt-role-orchestrator");
   expect(prompt).toHaveTextContent("archived");
   expect(prompt.querySelector("[title]")).toHaveAttribute("title", i18n.t("cost.unknown"));
   await fireEvent.click(screen.getByTestId("roles-prompt-choose"));
