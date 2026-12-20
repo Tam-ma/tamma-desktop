@@ -1,0 +1,31 @@
+---
+schema: 1
+kind: pr
+pr: 985
+title: List every action in the flow catalog and say which ones a step can call
+date: 2026-12-20
+session: 461fc2d9-f28c-425e-b7b9-f47ac655f47e
+agent: claude-code
+---
+
+## What happened
+`flow-catalog.v1.json` listed only the actions a flow step can call. It now also lists every other
+action of the action matrix, with `callable: false`, so the flow editor can show what Tamma can do
+and what no step does yet. Each action has a description and a group, a step names the matrix
+action its level comes from (`matrix_action`), and `levels` explains 0, 75, 100 and 101. Titles and
+levels come from the labels and the matrix that Settings uses.
+
+## What we learned
+Adding entries to a published list breaks readers that took the list to mean "all of these can be
+used". The flow editor's release refused the new entries, so its reader had to ship first. A new
+kind of entry needs a flag whose absence keeps the old meaning, and the readers checked before the
+merge.
+
+15 matrix actions list verbs that disagree with their `read_only` flag. Whether an action changes
+something is read from the flag, never from the verbs.
+
+Two flow steps can share one matrix action, so the matrix's description is not a step's
+description.
+
+## Open
+- Actions and steps added by later pull requests: the file is regenerated when they merge.
