@@ -63,6 +63,42 @@ pub const STOPPED_EVENT: &str = "PROJECT.PROCESS.STOPPED";
 pub const REPORT_EVENT: &str = "PROJECT.PROCESSES.STOPPED";
 /// A record whose process stayed unverifiable past the flow's age, closed unsignalled.
 pub const AGED_OUT_EVENT: &str = "PROJECT.PROCESS.AGED_OUT";
+/// The outcomes the stop flow's steps give: each step and its primitive share them.
+pub mod outcome {
+    pub const LISTED: &str = "listed";
+    pub const DONE: &str = "done";
+    pub const STOPPED: &str = "stopped";
+    pub const PARTIAL: &str = "partial";
+    pub const NOTHING: &str = "nothing";
+}
+
+/// `processes.list`: a read of Tamma's own registry.
+pub const LIST: crate::shared_flows::Primitive = crate::shared_flows::Primitive {
+    id: "processes.list",
+    action_key: "platform-task:project.processes.list",
+    mutating: false,
+    title: "List the processes Tamma recorded for the project",
+    outcomes: &[outcome::LISTED],
+};
+
+/// `processes.stop`: stopping Tamma's own recorded processes (owner dial: never asks).
+pub const STOP: crate::shared_flows::Primitive = crate::shared_flows::Primitive {
+    id: "processes.stop",
+    action_key: "effect:process.stop.recorded",
+    mutating: true,
+    title: "Stop the processes Tamma's runs left behind?",
+    outcomes: &[outcome::DONE],
+};
+
+/// `processes.report`: the run's result in counts.
+pub const REPORT: crate::shared_flows::Primitive = crate::shared_flows::Primitive {
+    id: "processes.report",
+    action_key: "platform-task:project.processes.list",
+    mutating: false,
+    title: "Report the processes Tamma stopped",
+    outcomes: &[outcome::STOPPED, outcome::PARTIAL, outcome::NOTHING],
+};
+
 /// The trigger a run's end starts the flow with.
 pub const RUN_ENDED: &str = "run-ended";
 
@@ -994,7 +1030,7 @@ impl Workflows {
         let ask = ask.clamped();
         let picked = self.pick(&wf.project_id, &ask, &BTreeSet::new())?;
         Ok(done(json!({
-            "outcome": "listed",
+            "outcome": outcome::LISTED,
             "picked": picked.ids,
             "count": picked.ids.len(),
             "kept_live": picked.kept_live,
@@ -1046,7 +1082,7 @@ impl Workflows {
             }
         }
         Ok(done(json!({
-            "outcome": "done",
+            "outcome": outcome::DONE,
             "counts": counts,
             "passes": passes,
             "applied": {
@@ -1200,11 +1236,11 @@ impl Workflows {
         let left = n(Stopped::Unverifiable) + n(Stopped::SignalFailed) + n(Stopped::StillRunning);
         let ended = n(Stopped::Stopped) + n(Stopped::Killed);
         let outcome = if left > 0 {
-            "partial"
+            outcome::PARTIAL
         } else if ended > 0 {
-            "stopped"
+            outcome::STOPPED
         } else {
-            "nothing"
+            outcome::NOTHING
         };
         let mut counts = serde_json::Map::new();
         for how in Stopped::ALL {
