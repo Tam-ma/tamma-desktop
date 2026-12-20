@@ -30,9 +30,19 @@ rounds 1 to 6 hardened the gate. Then the approval design was settled:
 - A failed write stops automatic approvals. A later call the rules would allow is asked of
   the person, and the run's Orchestrator thread gets one `approvals.storage_failed` note.
 
-The branch first refused those calls instead of asking. It also lacked a test for the WARN log
+The branch first refused those calls instead of asking. Asking was kept, as a shepherd ruling
+that follows the supervisor-approved design ("a failed write stops auto-approvals"): asking
+stops them, and the design does not say refuse. The branch also lacked a test for the WARN log
 and for a target miss on the refusal path. Twelve mutations across the four design points were
 all killed.
+
+Three latency tests still asserted the 100 ms target as a limit:
+- `driver_to_decision_on_15k_file_repo…`
+- the realistic-repo p99 test
+- tamma-workflows' rules-decision p99 test
+
+The 15k test failed at 108 ms on a machine at load ~65. Following a shepherd ruling, all three
+now print each decision against the 100 ms target and assert only a 2 s regression bound.
 
 ## What we learned
 
@@ -47,6 +57,10 @@ all killed.
 - A textual merge of `act-sites.v1.json` went through cleanly but dropped a site main had
   added (`status_fix_stale.rs`). Regenerate it with `ACT_SITES_BLESS=1` after every merge,
   never trust the merged file.
+- A wall-clock bound cannot catch an O(n²) blowup inside the gate's file-tree walk. The walk
+  checks its deadline every 64 entries and stops at a 15 ms cap (`GATE_WALK_CAP`), so such a
+  mutant ends as `OverBudget`: the call fails closed (asked or refused), not slow. The 2 s bound
+  catches only work outside that cap, or a mutant that also removes the deadline check.
 
 ## Keep doing
 
