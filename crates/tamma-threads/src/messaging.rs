@@ -15,12 +15,14 @@ use crate::tree::{clip, is_terminal, load_thread, ThreadRow};
 /// the transaction that relies on it.
 #[derive(Debug, Clone, PartialEq)]
 enum FileSays {
-    /// No file (or no `.tamma` folder): the repository says nothing.
+    /// No file (or no `.tamma` folder, or no folder at all for the project's own): the
+    /// repository says nothing.
     Nothing,
     /// The file or its folder is there but cannot be read as a settings file: a link, a folder
     /// where the file should be, a folder that cannot be listed, a file that does not parse or
-    /// that the loader warns about, or an `agents` or `agents.messaging` that is not a table.
-    /// It may hold a no, so it counts as one.
+    /// that the loader warns about, or an `agents` or `agents.messaging` that is not a table;
+    /// also the folder of an active repository that is gone or now a link. It may hold a no, so
+    /// it counts as one. A file that changes after it was read is read at the next message.
     Unreadable,
     Doc(Value),
 }
@@ -50,7 +52,7 @@ fn read_repository_file(folder: &Path) -> FileSays {
         }
     }
     let file = crate::config::load_local(folder);
-    if !file.diagnostics.is_empty() || file.sources.is_empty() {
+    if !file.diagnostics.is_empty() {
         return FileSays::Unreadable;
     }
     let agents = file.doc.get("agents");
@@ -572,7 +574,19 @@ impl Threads {
         };
         let active = || repos.iter().filter(|r| r.state == "active");
         let mut folders: Vec<PathBuf> = project.map(Path::to_path_buf).into_iter().collect();
-        folders.extend(active().filter_map(|r| live(&r.path)));
+        // An active repository whose folder is gone, or is no longer a checkout inside the
+        // project (a link to elsewhere), may have said no: its file counts as unreadable. Only
+        // a repository taken off the project's list has no say.
+        let mut lost = std::collections::BTreeSet::new();
+        for r in active() {
+            match live(&r.path) {
+                Some(folder) => folders.push(folder),
+                None => {
+                    lost.insert(PathBuf::from(&r.path));
+                    folders.push(PathBuf::from(&r.path));
+                }
+            }
+        }
         let mut gone = false;
         for id in &ids {
             match active()
@@ -585,7 +599,16 @@ impl Threads {
         }
         let mut asked = std::collections::BTreeSet::new();
         folders.retain(|folder| asked.insert(folder.clone()));
-        let files: Vec<FileSays> = folders.iter().map(|f| read_repository_file(f)).collect();
+        let files: Vec<FileSays> = folders
+            .iter()
+            .map(|f| {
+                if lost.contains(f) {
+                    FileSays::Unreadable
+                } else {
+                    read_repository_file(f)
+                }
+            })
+            .collect();
         let (own, runtime) = self.read(|c| {
             let own = folders
                 .iter()

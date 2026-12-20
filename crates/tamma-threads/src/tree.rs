@@ -517,6 +517,9 @@ fn complete(tx: &Transaction<'_>, row: &mut ThreadRow) -> Result<()> {
     Ok(())
 }
 
+/// Stops `row` as failed with `error`: its queued and active messages fail with it. Messages an
+/// agent left `pending` for its next turn stay pending: nothing runs the thread again by itself,
+/// and they are delivered if a person runs it again.
 pub(crate) fn fail(
     tx: &Transaction<'_>,
     row: &mut ThreadRow,
@@ -1858,14 +1861,32 @@ impl Threads {
             // below, when it has a message to handle.
             let ids = crate::delegation::rules_repos_of(&row);
             let resolved = self.resolve_for(row.repo_path.as_deref())?;
+            // So does a project folder that is gone, or a project that is.
             let targets = match self.repo_rules(&row.project_id, &ids) {
                 Ok(targets) => Ok(targets),
-                Err(e) if e.stable_code() == Some(codes::SCOPE) => Err(e.message),
+                Err(e)
+                    if e.stable_code() == Some(codes::SCOPE)
+                        || matches!(
+                            e.code,
+                            tamma_core::ErrorCode::NotFound | tamma_core::ErrorCode::InvalidParams
+                        ) =>
+                {
+                    Err(e.message)
+                }
                 Err(e) => return Err(e),
             };
             // Agent messaging, worked out before the transaction; if it cannot be, the turn
             // gets no token.
-            let view = self.messaging_view(&row).ok();
+            let view = match self.messaging_view(&row) {
+                Ok(view) => Some(view),
+                Err(e) => {
+                    tracing::warn!(
+                        code = e.stable_code().unwrap_or("internal"),
+                        "agent messaging could not be worked out; the turn gets no messaging token"
+                    );
+                    None
+                }
+            };
             (resolved, targets, view)
         };
         // A turn started by another agent's message is work nobody asked for: it waits until

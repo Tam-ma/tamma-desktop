@@ -80,6 +80,12 @@ A repository a thread works in that was taken off the list, or whose folder went
 `begin_attempt` return an error before anything was written, so the thread hung with its
 message queued. It now fails the thread with the reason, like a blocked resume.
 
+The re-review widened both. A project folder or project that is gone stops the thread the same
+way. An active repository whose folder is gone or is now a link counts as a no (only one taken
+off the list has no say). The comparison inside the transaction got one test per input it
+covers: a person's setting, the computer's switch, the thread's repositories, the wait path and
+the turn's token.
+
 `setup_from: project_folder` silently meant the other repository's folder for a child working
 there. Now it refuses such a child, and a flow says `setup_from: repository` for it. The
 branch name prefix, generation suffix and folder layout stay in code as safety floors; the
