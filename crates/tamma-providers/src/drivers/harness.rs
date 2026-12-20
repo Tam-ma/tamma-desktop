@@ -686,7 +686,6 @@ pub fn account_refusal(text: &str) -> Option<ReasonCode> {
     let signed_out = SIGNED_OUT.get_or_init(|| {
         regex::Regex::new(concat!(
             r"\bnot (?:logged|signed) in\b",
-            r"|\b(?:login|sign-in|sign in|authentication) (?:is )?required\b",
             r"|\bplease (?:run /login|log ?in|sign ?in)\b|\brun /login\b",
             r"|\bno (?:auth(?:entication)? )?credentials (?:found|configured)\b",
             r"|\binvalid api key\b|\bproviderautherror\b",
@@ -701,11 +700,36 @@ pub fn account_refusal(text: &str) -> Option<ReasonCode> {
         Some(ReasonCode::SubscriptionUnusable)
     } else if expired.is_match(&t) {
         Some(ReasonCode::SignInExpired)
-    } else if signed_out.is_match(&t) {
+    } else if signed_out.is_match(&t) || sign_in_required(&t) {
         Some(ReasonCode::NotSignedIn)
     } else {
         None
     }
+}
+
+/// "Authentication required", "Login required", "Sign-in required": the account is not
+/// signed in. Not when the sign-in is required for one action on one thing or for one
+/// resource: to push, pull, clone, fetch, publish, view, access, download or install, or for a
+/// registry, a URL or a host ("authentication required to push", "Authentication required
+/// for registry ..."). Those are a tool's. Required to go on, to use the CLI, or for the CLI
+/// or its service ("Login required to continue", "Sign-in required for Claude") is the CLI's.
+fn sign_in_required(t: &str) -> bool {
+    static REQUIRED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static ONE_THING: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let one_thing = ONE_THING.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"^ (?:to (?:push|pull|clone|fetch|publish|view|access|download|install)\b",
+            r"|for (?:(?:the )?registry\b|https?://|[\w-]+(?:\.[\w-]+)+))",
+        ))
+        .expect("valid pattern")
+    });
+    REQUIRED
+        .get_or_init(|| {
+            regex::Regex::new(r"\b(?:login|sign-in|sign in|authentication) (?:is )?required\b")
+                .expect("valid pattern")
+        })
+        .find_iter(t)
+        .any(|m| !one_thing.is_match(&t[m.end()..]))
 }
 
 /// Normalizes vendor failure text at the integration boundary. Only this function looks at
@@ -937,6 +961,106 @@ pub fn classify_cli_stderr(cli: StderrCli, stderr: &str) -> ProviderError {
     e
 }
 
+/// A `429` or `529` as an HTTP status, in lowercase text:
+/// - after a status word: `http`, `http_status`, `status`, `status code`/`status_code`/
+///   `statuscode`, `status was`, `error`, `error_code`, `code`, `api`, `upstream`,
+///   `returned`, `received (a)`, `got (a)`, `responded with (a)`, `with (a)` ("HTTP 429.",
+///   `{"statusCode":429}`, "Error: 429: slow down", "Received a 429 error", "Server returned
+///   529", "Anthropic API 429");
+/// - in parentheses or brackets ("Rate limit exceeded (429)", "[429]");
+/// - at the end of a failed fetch or request's line ("Failed to fetch: 429", "Failed to
+///   fetch <resource> - 529", "request failed: 429");
+/// - before its kind or the providers' own rate-limit words ("429 Too Many Requests", "429
+///   rate limit reached", "429 Client Error", "429 status code (no body)");
+/// - at the start of its line before a JSON or HTML body (`429 {"error": ...}`, `529
+///   <html>`);
+/// - alone on its line.
+///
+/// Never a number that only holds those digits (a timing "0.429s", a port, an id, a line
+/// `file.rs:429:5`), a count after a status word ("Error: 429 tests passed", "status 529
+/// items", "429 KB", "api: 429 requests served"), any line that only ends in `: 429`
+/// ("Total: 429", "PID: 429"), a numbered listing (`429\t{`, `529 <div>`), an exit's code or
+/// status ("exit code 429", "exited with status 529"), or a name ("Error: 429
+/// ratelimiter.rs").
+fn rate_limit_status(t: &str) -> bool {
+    static AFTER_WORD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static OTHER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static COUNT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let after_word = AFTER_WORD.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r#"(?:^|[^a-z0-9_])(?P<word>http[_ ]?status(?:[_ ]?code)?|http(?:/[\d.]+)?"#,
+            r#"|status(?:[_ ]?code| was)?|error[_ ]?code|error|code|api|upstream|returned"#,
+            r#"|responded with(?: an?)?|received(?: an?)?|got(?: an?)?|with(?: an?)?)"#,
+            r#"["']?\s*[:=]?\s*["']?(?:429|529)"#,
+        ))
+        .expect("valid pattern")
+    });
+    let other = OTHER.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"[(\[](?:429|529)[)\]]",
+            r"|(?m:^\s*(?:429|529)\s*$)",
+            // A failed fetch or request with its status last: wrangler's `Failed to fetch
+            // repository catalog: ${status}`, workers-utils' `Failed to fetch ${resource} -
+            // ${status}`, miniflare's `request failed: ${status} ${statusText}`.
+            r"|(?m:(?:failed to fetch|request failed)\b[^\n]*?(?::|\s-)\s+(?:429|529)\s*$)",
+            // The Stainless SDKs' (openai-node, anthropic-sdk) `${status} ${body}`: a JSON
+            // object or an HTML page.
+            r#"|(?m:^[ \t]*(?:429|529) (?:\{\s*"|<(?:!doctype|html|\?xml|head|body|title|h1)\b))"#,
+            r"|(?:^|[^\w.:/-])(?:429|529)\s*[:,-]?\s*",
+            r"(?:too many requests|rate[ _-]?limit(?:s|ed|ing)?\b|overloaded|quota|resource_exhausted|throttl",
+            r"|status code\b|client error\b|server error\b)",
+        ))
+        .expect("valid pattern")
+    });
+    // A count right after the number: "429 tests passed", "529 files changed".
+    let count = COUNT.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"^\s+(?:tests?|files?|items?|rows?|lines?|records?|entries|bytes?|changes?",
+            r"|passed|failed|skipped|passing|failing|pending|warnings?|errors|events?|issues?",
+            r"|results?|users?|times?|ms|seconds?|[kmg]i?b|of|out of)\b",
+        ))
+        .expect("valid pattern")
+    });
+    // What follows the number: the end, or a separator that is not part of a name, a path
+    // or a decimal ("429.", "429: slow down", but not "429.rs" or ":429:5").
+    let status_tail = |after: &str| {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        match after.chars().next() {
+            None => true,
+            Some(c) if word(c) => false,
+            Some('.' | ':') => !after[1..].starts_with(word),
+            Some(_) => {
+                !count.is_match(after)
+                    && !after
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|w| w.contains("ratelimit") || w.contains('.') && w.len() > 1)
+            }
+        }
+    };
+    after_word.captures_iter(t).any(|c| {
+        let (Some(all), Some(word)) = (c.get(0), c.name("word")) else {
+            return false;
+        };
+        // An exit's code or status: "exit code 429", "exited with status 529".
+        let before = t[..word.start()].trim_end();
+        let exit = ["exit", "exited", "exited with"]
+            .iter()
+            .any(|e| before.ends_with(e));
+        // `api` and `upstream` also name what a count is about ("api: 429 requests served"),
+        // so after them the status ends its line or its clause ("Anthropic API 429",
+        // "Upstream 529: overloaded").
+        let after = &t[all.end()..];
+        let clause_end = || {
+            let rest = after.lines().next().unwrap_or("").trim_start();
+            rest.is_empty() || rest.starts_with([':', ',', '.', ';', '{'])
+        };
+        !exit
+            && status_tail(after)
+            && (!matches!(word.as_str(), "api" | "upstream") || clause_end())
+    }) || other.is_match(t)
+}
+
 /// [`classify_text`] without the account refusals.
 fn classify_plain(text: &str) -> ProviderError {
     let t = text.to_ascii_lowercase();
@@ -965,11 +1089,7 @@ fn classify_plain(text: &str) -> ProviderError {
     } else if hit_your_limit {
         // Claude Code: "You've hit your limit · resets 5am", "You've hit your weekly limit".
         ErrorKind::QuotaExhausted
-    } else if t.contains("429")
-        || t.contains("529")
-        || t.contains("overloaded")
-        || t.contains("too many requests")
-    {
+    } else if rate_limit_status(&t) || t.contains("overloaded") || t.contains("too many requests") {
         ErrorKind::RateLimited
     } else if t.contains("login")
         || t.contains("log in")
@@ -3394,6 +3514,236 @@ mod r9_account_refusals {
         }
         for text in NOT_LIMITS {
             assert_eq!(account_refusal(text), None, "{text}");
+        }
+    }
+}
+
+/// Review of #904: a `429` or `529` counts as a rate limit only as a status code (next to
+/// "HTTP", "status", "error" or "code", in parentheses, or before the providers' own
+/// rate-limit words), never as any number that happens to hold those digits.
+#[cfg(test)]
+mod r12_status_codes {
+    use super::*;
+
+    /// Timings, ports, ids and line numbers: no rate limit, on any CLI's stderr or in text.
+    const NOT_STATUS_CODES: &[&str] = &[
+        "elapsed 0.429s\nerror: test failed",
+        "Error: test timed out after 0.529s",
+        "Error: connect ECONNREFUSED 127.0.0.1:4290",
+        "Error: listen EADDRINUSE: address already in use :::5290",
+        "Error: request 529 of 1000 failed",
+        "Error: invalid request id 7f429a",
+        "Error: build 4429 failed",
+        "Error: assertion failed at src/billing.rs:429:5",
+        "Error: expected 429 rows, got 430",
+        "Error: Cannot find module './users'\n    at Object.<anonymous> (src/app.test.js:529:11)",
+        // Round 3 of #911: a count or id after a colon ends its line, and a numbered listing
+        // puts 429 or 529 before a brace or a tag.
+        "Processed items: 429",
+        "Total: 429",
+        "Lines changed: 529",
+        "PID: 429",
+        "   429\t{",
+        "429 {",
+        "529 <div class=\"row\">",
+        "429 { retries: 3 }",
+    ];
+
+    /// Real 429 and 529 messages from the providers and CLIs (each also in another test).
+    const STATUS_CODES: &[&str] = &[
+        "429 Too Many Requests: rate limit exceeded",
+        "HTTP 429 rate limit",
+        "Rate limit exceeded (429)",
+        "[API Error: 429 Too Many Requests]",
+        "API Error: 429 rate_limit_error",
+        "unexpected status 429 Too Many Requests: slow down",
+        "Error: 529 Overloaded",
+        "API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}",
+        "HTTP/1.1 529",
+        "{\"error\":{\"code\":429,\"message\":\"slow down\"}}",
+        "Error 429, Message: slow down",
+        "Request failed with status code 429",
+        // Review of #911: key names, a trailing `.` or `:`, other phrasings, a bare status.
+        "{\"statusCode\":429}",
+        "statusCode: 429",
+        "status_code=429",
+        "http_status: 429",
+        "error_code: 429",
+        "{\"statusCode\":529}",
+        "status_code=529",
+        "Request failed with status code 429.",
+        "API Error: 429.",
+        "HTTP 429.",
+        "Error: 429: slow down",
+        "API Error: 529.",
+        "Error: 529: overloaded, try again",
+        "Server returned 429",
+        "Received a 429 error",
+        "got 429 from upstream",
+        "StatusCode=429 (TooManyRequests)",
+        "[429]",
+        "Server returned 529",
+        "Received a 529 error",
+        "[529]",
+        "429",
+        "Error:\n529\n",
+        // Round 2 of #911: a line-leading status before its kind or body, and more wordings.
+        "429 status code (no body)",
+        "529 status code (no body)",
+        "429 Client Error",
+        "HTTPError: 429 Client Error: Unknown for url: https://api.example.com/v1",
+        "529 Server Error: Overloaded for url: https://api.example.com/v1",
+        "429 {\"error\":{\"message\":\"slow down\"}}",
+        "529 <html><body>Overloaded</body></html>",
+        "Failed to fetch: 429",
+        "response status was 429",
+        "Anthropic API 429",
+        "Upstream 529",
+        // Round 3 of #911: the real request-failure wordings that end in the status.
+        // wrangler: `Failed to fetch repository catalog: ${response.status}`.
+        "Failed to fetch repository catalog: 429",
+        // @modelcontextprotocol PDF server: `Failed to fetch ${url}: ${res.status}`.
+        "Failed to fetch https://example.com/a.pdf: 429",
+        // @cloudflare/workers-utils: `Failed to fetch ${resource} - ${response.status}`.
+        "Failed to fetch /accounts/abc/workers/scripts - 529",
+        // miniflare: `request failed: ${response.status} ${response.statusText}`, HTTP/2 has
+        // no status text.
+        "request failed: 429 ",
+        // Stainless SDKs (openai-node, anthropic-sdk-typescript): `${status} ${msg}`, the raw
+        // body when it is not JSON.
+        "529 <!DOCTYPE html><html><body>Overloaded</body></html>",
+        "429 { \"error\": \"slow down\" }",
+        "Upstream 529: overloaded",
+    ];
+
+    /// Review of #911: counts, an exit code and a file named like a limiter, after a status
+    /// word, are no status. "error code 429" stays one (see
+    /// `numbers_that_still_read_as_a_status`).
+    const COUNTS_AFTER_A_STATUS_WORD: &[&str] = &[
+        "Error: 429 tests passed",
+        "Error: 529 files changed",
+        "status 529 items",
+        "exit code 429",
+        "Process exited with exit code 529",
+        "Error: 429 ratelimiter.rs",
+        "got 429 rows from the fixture",
+        "API Error: 429.rs not found",
+        "Error: assertion at src/limits.rs:429:5",
+        // Round 2 of #911: more counts, and an exit with a code or status.
+        "Error: 429 errors found",
+        "Error: 529 events dropped",
+        "got 429 passing",
+        "Error: 429 KB written",
+        "Process exited with code 429",
+        "child exited with status 529",
+        "Error: see src/limits.rs:429",
+        // Round 3 of #911: `api` and `upstream` before a count or a measure.
+        "api 429 ms",
+        "upstream 529 bytes",
+        "api: 429 requests served",
+        "upstream 529 connections open",
+        "API 429 calls today",
+    ];
+
+    #[test]
+    fn numbers_that_hold_429_or_529_are_no_rate_limit() {
+        for text in NOT_STATUS_CODES {
+            assert_ne!(classify_plain(text).kind, ErrorKind::RateLimited, "{text}");
+            for cli in [StderrCli::Shared, StderrCli::Kimi, StderrCli::Antigravity] {
+                let e = classify_cli_stderr(cli, text);
+                assert_ne!(e.kind, ErrorKind::RateLimited, "{cli:?}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn counts_after_a_status_word_are_no_rate_limit() {
+        for text in COUNTS_AFTER_A_STATUS_WORD {
+            assert_ne!(classify_plain(text).kind, ErrorKind::RateLimited, "{text}");
+        }
+    }
+
+    /// The limit, pinned: a status word right before the number reads as a status, whatever
+    /// follows that is not a count ("in parser" is not).
+    #[test]
+    fn numbers_that_still_read_as_a_status() {
+        for text in [
+            "error code 429 in parser",
+            "Error: 429 in the parser module",
+        ] {
+            assert_eq!(classify_plain(text).kind, ErrorKind::RateLimited, "{text}");
+        }
+    }
+
+    #[test]
+    fn real_429_and_529_messages_are_still_rate_limits() {
+        for text in STATUS_CODES {
+            assert_eq!(classify_plain(text).kind, ErrorKind::RateLimited, "{text}");
+        }
+    }
+}
+
+/// Review of #904: the shared capital `Error:` shape is every CLI's, so a tool's line in it
+/// reads like the CLI's own. Narrowed where no real CLI sample is lost; the rest is pinned.
+#[cfg(test)]
+mod r12_shared_error_lead {
+    use super::*;
+
+    /// A sign-in "required" for one action or one resource is a tool's (git push, a
+    /// registry), never the account signed out. No CLI's own sign-in words take that shape.
+    #[test]
+    fn a_sign_in_required_for_one_thing_is_a_tools() {
+        for text in [
+            "Error: authentication required to push",
+            "Error: Authentication required for registry https://registry.npmjs.org/",
+            "Error: login required to view this repository",
+            "Error: sign-in required for https://ghcr.io",
+            "Error: authentication required to clone https://github.com/acme/shop.git",
+            "Error: login required to access this page",
+            "Error: Authentication required for registry.npmjs.org",
+        ] {
+            let e = classify_stderr(text);
+            assert_eq!(e.code, None, "{text}");
+            assert_eq!(e.kind, ErrorKind::Unknown, "{text}");
+        }
+        // The CLIs' own sign-in words, in the same shape, still sign the account out.
+        for text in [
+            "Error: Not logged in",
+            "Error: Authentication required",
+            "Error: authentication required. Please sign in.",
+            "Error: Login required. Please sign in to continue.",
+            // Review of #911: required to go on, or for the CLI or its service, is the
+            // sign-in Tamma's account lacks.
+            "Error: Login required to continue",
+            "Error: Authentication required to use Kimi Code",
+            "Error: Sign-in required for Claude",
+            "Error: authentication required for this request",
+        ] {
+            assert_eq!(
+                classify_stderr(text).code,
+                Some(ReasonCode::NotSignedIn),
+                "{text}"
+            );
+        }
+    }
+
+    /// The limit, pinned: a tool's `Error:` line that says an account's billing or sign-in
+    /// words the way a CLI would ("Your subscription has expired", "Not logged in") still
+    /// reads as the CLI's refusal. Its words and shape are a real CLI refusal's
+    /// (`r9_refusals_on_stderr_keep_their_class`, codex's `Error: Not logged in`).
+    #[test]
+    fn a_tools_error_line_in_a_clis_own_words_still_reads_as_a_refusal() {
+        for (text, code) in [
+            (
+                "Error: Your subscription has expired",
+                ReasonCode::SubscriptionUnusable,
+            ),
+            (
+                "Error: you are not logged in to any GitHub hosts",
+                ReasonCode::NotSignedIn,
+            ),
+        ] {
+            assert_eq!(classify_stderr(text).code, Some(code), "{text}");
         }
     }
 }
