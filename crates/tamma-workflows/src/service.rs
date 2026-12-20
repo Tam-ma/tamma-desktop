@@ -286,8 +286,38 @@ pub(crate) type WakeTargets = (Option<String>, Option<String>);
 /// The database and its ordered outbox share a lifetime, including for background writes.
 pub(crate) struct WorkflowStore {
     conn: Mutex<Connection>,
+    /// Dedicated read-only WAL connection so bounded durable recovery and read-only policy checks
+    /// never block on `conn` while a committing worker holds the write mutex.
+    read_conn: Mutex<Connection>,
+    /// The bounded reads' own read-only connection. A bounded read that runs out of time
+    /// interrupts this one only, never a read on `read_conn` (such as the live dial).
+    bounded_conn: Mutex<Connection>,
+    /// Interrupt handle for `bounded_conn` so a timed-out bounded read cancels its in-flight
+    /// SQLite query promptly after the caller's deadline expires.
+    bounded_interrupt: rusqlite::InterruptHandle,
     sink: EventSink,
     flush_lock: Mutex<()>,
+    /// Coalescing flags for off-path background outbox flushing (used on the approval commit path
+    /// so a slow/blocked event sink can never stall returning a committed decision to the caller).
+    flush_requested: std::sync::atomic::AtomicBool,
+    flush_active: std::sync::atomic::AtomicBool,
+    /// Test-only (`test-fixtures`): optional delay injected around `tx.commit()` while holding
+    /// `conn` to deterministically test slow SQLite commits and bounded recovery.
+    #[cfg(feature = "test-fixtures")]
+    commit_delay_for_tests: Mutex<std::collections::VecDeque<Duration>>,
+    /// Test-only (`test-fixtures`): how many commits through
+    /// [`WorkflowStore::tx_commit_or_rollback_no_flush`] waited for the disk (`durable`).
+    #[cfg(feature = "test-fixtures")]
+    durable_commits_for_tests: std::sync::atomic::AtomicU64,
+    /// Held tool calls the rules allowed: answered first, recorded after (`held_record`).
+    pub(crate) held: crate::held_record::HeldRecorder,
+}
+
+/// Outcome of a transaction body that can explicitly roll back without treating rollback as a
+/// database error (e.g. a held call claimed elsewhere while its rules transaction ran).
+pub(crate) enum TxOutcome<T, R> {
+    Commit(T),
+    Rollback(R),
 }
 
 /// A checkout removal that must wait for the last reader to exit.
@@ -450,14 +480,28 @@ impl Workflows {
         std::fs::create_dir_all(&cfg.dir)
             .map_err(|e| WorkflowError::internal(format!("creating workflow dir: {e}")))?;
         let now = rfc3339_ms(cfg.clock.now_ms());
-        let conn = crate::db::open(&cfg.dir.join("workflows.sqlite"), &now)?;
+        let db_path = cfg.dir.join("workflows.sqlite");
+        let conn = crate::db::open(&db_path, &now)?;
+        let read_conn = crate::db::open_readonly(&db_path)?;
+        let bounded_conn = crate::db::open_readonly(&db_path)?;
+        let bounded_interrupt = bounded_conn.get_interrupt_handle();
         crate::orc::begin_boot(&conn)?;
         crate::policy::drop_custom_levels(&conn, &now)?;
         let svc = Workflows(Arc::new(WorkflowState {
             store: Arc::new(WorkflowStore {
                 conn: Mutex::new(conn),
+                read_conn: Mutex::new(read_conn),
+                bounded_conn: Mutex::new(bounded_conn),
+                bounded_interrupt,
                 sink,
                 flush_lock: Mutex::new(()),
+                flush_requested: std::sync::atomic::AtomicBool::new(false),
+                flush_active: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "test-fixtures")]
+                commit_delay_for_tests: Mutex::new(std::collections::VecDeque::new()),
+                #[cfg(feature = "test-fixtures")]
+                durable_commits_for_tests: std::sync::atomic::AtomicU64::new(0),
+                held: crate::held_record::HeldRecorder::new(&cfg.dir),
             }),
             cfg,
             driving: Mutex::new(HashMap::new()),
@@ -522,6 +566,11 @@ impl Workflows {
             deferred_cleanups: Mutex::new(HashMap::new()),
         }));
         svc.reconcile_terminal_temp_dirs();
+        // Records of held calls the rules allowed that a stop cut off before the store held
+        // them: queued again, and written by the held-record writer (skipped when held).
+        if svc.store.held.load() > 0 {
+            crate::held_record::HeldRecorder::ensure_writer(&svc.store);
+        }
         Ok(svc)
     }
 
@@ -946,14 +995,161 @@ impl Workflows {
 
     /// A background investigation can publish its result while the runtime is alive, without
     /// holding the database open across a provider call or reopening it after shutdown.
+    pub(crate) fn store_arc(&self) -> Arc<WorkflowStore> {
+        Arc::clone(&self.store)
+    }
+
     pub(crate) fn weak_store(&self) -> std::sync::Weak<WorkflowStore> {
         Arc::downgrade(&self.store)
+    }
+
+    /// Runs an immediate SQLite transaction and schedules outbox delivery off the caller's thread
+    /// so committed approval decisions are handed to the caller immediately even when the event
+    /// sink is slow or blocked.
+    pub(crate) fn tx_commit_or_rollback_deferred_flush<T, R>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<TxOutcome<T, R>>,
+    ) -> Result<TxOutcome<T, R>> {
+        let outcome = self.store.tx_commit_or_rollback_no_flush(f)?;
+        if matches!(outcome, TxOutcome::Commit(_)) {
+            WorkflowStore::schedule_flush(&self.store);
+        }
+        Ok(outcome)
+    }
+
+    /// Runs a read-only query on the dedicated WAL `read_conn` (never contending with the writer
+    /// mutex `self.store.conn`).
+    pub(crate) fn read_readonly<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = lock(&self.store.read_conn);
+        f(&conn)
+    }
+
+    /// Runs a read-only query on the bounded reads' own WAL connection behind a worker hand-off
+    /// so BOTH lock acquisition AND SQLite query execution are strictly bounded by `deadline`.
+    /// On expiry, interrupts that connection (never `read_conn`), discards any late result, and
+    /// returns `Ok(None)`.
+    pub(crate) fn read_bounded<T: Send + 'static>(
+        &self,
+        deadline: std::time::Instant,
+        f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<Option<T>> {
+        WorkflowStore::read_bounded(&self.store, deadline, f)
+    }
+
+    /// Test-only: how many held-decision transactions committed durably (waiting for an fsync
+    /// under `synchronous = FULL`) so far.
+    #[cfg(feature = "test-fixtures")]
+    pub fn durable_commits_for_tests(&self) -> u64 {
+        self.store
+            .durable_commits_for_tests
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test-only: queues a synthetic delay applied during the next `tx_commit_or_rollback_no_flush`
+    /// commit (while holding the write connection mutex) to simulate slow SQLite commits.
+    #[cfg(feature = "test-fixtures")]
+    pub fn push_commit_delay_for_tests(&self, delay: Duration) {
+        lock(&self.store.commit_delay_for_tests).push_back(delay);
     }
 
     /// Delivers committed outbox events to the sink in commit order. Returns how many were
     /// delivered; stops at the first sink failure (retried on the next flush).
     pub fn flush(&self) -> usize {
+        // Records of held calls the rules allowed are written first (bounded), so their
+        // events go out with the rest.
+        self.store.held.drain(crate::held_record::DRAIN_DEADLINE);
         self.store.flush()
+    }
+
+    /// Test-only: holds the held-record writer (a stop before the record is written).
+    #[cfg(feature = "test-fixtures")]
+    pub fn pause_held_records_for_tests(&self, paused: bool) {
+        self.store.held.set_paused_for_tests(paused);
+    }
+
+    /// Test-only: makes held-record writes fail but lets probe writes through.
+    #[cfg(feature = "test-fixtures")]
+    pub fn fail_held_records_only_for_tests(&self, fail: bool) {
+        self.store.held.set_fail_records_only_for_tests(fail);
+    }
+
+    /// Test-only: the next held-decision journal appends write half a line, then fail.
+    #[cfg(feature = "test-fixtures")]
+    pub fn tear_held_journal_appends_for_tests(&self, tear: bool) {
+        self.store.held.set_tear_appends_for_tests(tear);
+    }
+
+    /// Test-only: makes held refusal, expiry and ask commits fail.
+    #[cfg(feature = "test-fixtures")]
+    pub fn fail_held_decision_commits_for_tests(&self, fail: bool) {
+        self.store.held.set_fail_commits_for_tests(fail);
+    }
+
+    /// Test-only: held-decision notes the injected note failure refused so far.
+    #[cfg(feature = "test-fixtures")]
+    pub fn held_note_failures_for_tests(&self) -> usize {
+        self.store.held.note_failures_for_tests()
+    }
+
+    /// Test-only: held-decision notes of `kind` stored so far (all runs).
+    #[cfg(feature = "test-fixtures")]
+    pub fn held_notes_stored_for_tests(&self, kind: &str) -> usize {
+        self.store.held.notes_stored_for_tests(kind)
+    }
+
+    /// Test-only: every held-decision note to the Orchestrator waits `delay` before it is
+    /// stored, as a slow store would make it.
+    #[cfg(feature = "test-fixtures")]
+    pub fn delay_held_notes_for_tests(&self, delay: Duration) {
+        self.store.held.set_note_delay_for_tests(delay);
+    }
+
+    /// Test-only: makes the held recorder's Orchestrator notes fail.
+    #[cfg(feature = "test-fixtures")]
+    pub fn fail_held_notes_for_tests(&self, fail: bool) {
+        self.store.held.set_fail_notes_for_tests(fail);
+    }
+
+    /// Test-only: failed writes before a held record is parked.
+    #[cfg(feature = "test-fixtures")]
+    pub fn set_held_record_attempts_for_tests(&self, n: u32) {
+        self.store.held.set_max_attempts_for_tests(n);
+    }
+
+    /// Test-only: the decision keys of parked held records.
+    #[cfg(feature = "test-fixtures")]
+    pub fn parked_held_records_for_tests(&self) -> std::collections::HashSet<String> {
+        self.store.held.parked_keys_for_tests()
+    }
+
+    /// Test-only: a live-dial read on the shared read connection that keeps a query running for
+    /// `hold` first, so a bounded read can time out while it runs.
+    #[cfg(feature = "test-fixtures")]
+    pub fn slow_dial_read_for_tests(&self, hold: Duration) -> Result<u8> {
+        self.read_readonly(|c| {
+            let started = std::time::Instant::now();
+            while started.elapsed() < hold {
+                c.query_row(
+                    "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n
+                     WHERE x < 20000) SELECT count(*) FROM n",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?;
+            }
+            Ok(crate::policy::load_policy(c)?.global_dial)
+        })
+    }
+
+    /// Test-only: makes every held-record write (and probe) fail, as a broken store would.
+    #[cfg(feature = "test-fixtures")]
+    pub fn fail_held_records_for_tests(&self, fail: bool) {
+        self.store.held.set_fail_writes_for_tests(fail);
+    }
+
+    /// Test-only: whether a failed held-record write has stopped automatic approvals.
+    #[cfg(feature = "test-fixtures")]
+    pub fn held_storage_trouble_for_tests(&self) -> bool {
+        self.store.held.in_trouble()
     }
 }
 
@@ -970,35 +1166,191 @@ impl WorkflowStore {
         Ok(out)
     }
 
+    /// Runs one IMMEDIATE transaction on the writer connection (a durable commit).
+    pub(crate) fn tx_commit_or_rollback_no_flush<T, R>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<TxOutcome<T, R>>,
+    ) -> Result<TxOutcome<T, R>> {
+        let mut conn = lock(&self.conn);
+        let out = Self::run_tx_commit_or_rollback(|| self.commit_hook(), &mut conn, f)?;
+        #[cfg(feature = "test-fixtures")]
+        if matches!(out, TxOutcome::Commit(_)) {
+            self.durable_commits_for_tests
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(out)
+    }
+
+    /// Test-only (`test-fixtures`): the next queued commit delay, taken only by a commit.
+    #[cfg(feature = "test-fixtures")]
+    fn commit_hook(&self) -> Option<Duration> {
+        lock(&self.commit_delay_for_tests).pop_front()
+    }
+
+    #[cfg(not(feature = "test-fixtures"))]
+    fn commit_hook(&self) -> Option<Duration> {
+        None
+    }
+
+    fn run_tx_commit_or_rollback<T, R>(
+        injected_delay: impl FnOnce() -> Option<Duration>,
+        conn: &mut Connection,
+        f: impl FnOnce(&Transaction<'_>) -> Result<TxOutcome<T, R>>,
+    ) -> Result<TxOutcome<T, R>> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match f(&tx)? {
+            TxOutcome::Commit(out) => {
+                let injected_delay = injected_delay();
+                tx.commit()?;
+                if let Some(d) = injected_delay {
+                    std::thread::sleep(d);
+                }
+                Ok(TxOutcome::Commit(out))
+            }
+            TxOutcome::Rollback(out) => {
+                tx.rollback()?;
+                Ok(TxOutcome::Rollback(out))
+            }
+        }
+    }
+
+    pub(crate) fn read_bounded<T: Send + 'static>(
+        store: &Arc<WorkflowStore>,
+        deadline: std::time::Instant,
+        f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<Option<T>> {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_store = Arc::clone(store);
+        let spawned = std::thread::Builder::new()
+            .name("tamma-wf-read-bounded".into())
+            .spawn(move || {
+                let conn = loop {
+                    match worker_store.bounded_conn.try_lock() {
+                        Ok(c) => break c,
+                        Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            if std::time::Instant::now() >= deadline {
+                                let _ = tx.send(Ok(None));
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                };
+                if std::time::Instant::now() >= deadline {
+                    let _ = tx.send(Ok(None));
+                    return;
+                }
+                let _ = tx.send(f(&conn).map(Some));
+            });
+        if spawned.is_err() {
+            return Ok(None);
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(res) => res,
+            Err(_) => {
+                // Deadline expired while acquiring lock or running SQLite query: interrupt the
+                // bounded reads' own connection and discard any late result immediately.
+                store.bounded_interrupt.interrupt();
+                Ok(None)
+            }
+        }
+    }
+
+    /// Coalesced, non-blocking background outbox drain: wakes or spawns at most one worker
+    /// thread holding a `Weak<WorkflowStore>` to drain `outbox` to `self.sink` in commit order
+    /// without blocking the caller.
+    pub(crate) fn schedule_flush(store: &Arc<WorkflowStore>) {
+        use std::sync::atomic::Ordering;
+        store.flush_requested.store(true, Ordering::Release);
+        if store
+            .flush_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let weak = Arc::downgrade(store);
+        let spawned = std::thread::Builder::new()
+            .name("tamma-outbox-flush".into())
+            .spawn(move || loop {
+                let Some(store) = weak.upgrade() else {
+                    return;
+                };
+                store.flush_requested.store(false, Ordering::Release);
+                store.flush();
+                if store.flush_requested.load(Ordering::Acquire) {
+                    continue;
+                }
+                store.flush_active.store(false, Ordering::Release);
+                // Re-check after clearing `flush_active` to close the lost-wakeup race.
+                if store.flush_requested.load(Ordering::Acquire)
+                    && store
+                        .flush_active
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    continue;
+                }
+                return;
+            });
+        if spawned.is_err() {
+            store.flush_active.store(false, Ordering::Release);
+        }
+    }
+
     fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let conn = lock(&self.conn);
         f(&conn)
     }
 
+    /// Delivers the outbox to the sink in commit order, 64 rows a batch, AT LEAST ONCE: rows
+    /// are marked delivered after the batch, so a stop, a failed mark or a sink error after some
+    /// rows redelivers them. Every receiver dedupes: `store_sink` appends each event under its
+    /// UUIDv7 `key` as the store's command id, and the store replays a repeated command instead of
+    /// appending it again (`tests/event_contract.rs`, "redelivery must replay").
     fn flush(&self) -> usize {
         let _guard = lock(&self.flush_lock);
         let mut delivered = 0;
         loop {
-            let batch = match self.read(|c| events::pending(c, 64)) {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::warn!(error = %e, "reading the workflow outbox failed");
-                    return delivered;
+            let batch = {
+                let conn = lock(&self.read_conn);
+                match events::pending(&conn, 64) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "reading the workflow outbox failed");
+                        return delivered;
+                    }
                 }
             };
             if batch.is_empty() {
                 return delivered;
             }
+            let mut delivered_ids = Vec::with_capacity(batch.len());
+            let mut sink_failed = false;
             for (id, event) in batch {
                 if let Err(e) = (self.sink)(&event) {
                     tracing::warn!(error = %e, event_type = %event.event_type, "event sink rejected an outbox event; will retry");
+                    sink_failed = true;
+                    break;
+                }
+                delivered_ids.push(id);
+            }
+            if !delivered_ids.is_empty() {
+                let mut conn = lock(&self.conn);
+                if let Err(e) = events::mark_delivered_batch(&mut conn, &delivered_ids) {
+                    tracing::warn!(error = %e, "marking outbox events delivered failed");
                     return delivered;
                 }
-                if let Err(e) = self.read(|c| events::mark_delivered(c, id)) {
-                    tracing::warn!(error = %e, "marking an outbox event delivered failed");
-                    return delivered;
-                }
-                delivered += 1;
+                delivered += delivered_ids.len();
+            }
+            if sink_failed {
+                return delivered;
             }
         }
     }

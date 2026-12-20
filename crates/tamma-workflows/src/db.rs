@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 21;
+pub const SCHEMA_VERSION: i64 = 22;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -739,10 +739,28 @@ fn migrate_19(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
-/// Schema 20: what a shared flow's `repos.find` step found, read by its `repos.record` step.
+/// Schema 20: indexed durable state table for held out-of-allowlist tool decisions so bounded
+/// recovery reads O(1) by `decision_key` on a separate read connection. A row is open
+/// (`escalated`: asked, not answered) or terminal; recovery answers only a terminal one.
+fn migrate_20(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS held_tool_decisions (
+             decision_key TEXT PRIMARY KEY,
+             state TEXT NOT NULL CHECK (state IN ('proceed', 'refuse', 'expired', 'escalated')),
+             decider TEXT NOT NULL,
+             reason TEXT,
+             decision_ms INTEGER NOT NULL,
+             deadline_exceeded INTEGER NOT NULL DEFAULT 0,
+             updated_at TEXT NOT NULL
+         );",
+    )?;
+    Ok(())
+}
+
+/// Schema 21: what a shared flow's `repos.find` step found, read by its `repos.record` step.
 /// Local only: paths and remote addresses never leave this table except into the host's
 /// project repository list.
-fn migrate_20(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+fn migrate_21(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS repos_found (
             workflow_id TEXT NOT NULL,
@@ -766,10 +784,10 @@ fn migrate_20(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
-/// Schema 21: the processes Tamma started for a project's runs (`processes.rs`), each with
+/// Schema 22: the processes Tamma started for a project's runs (`processes.rs`), each with
 /// its process id and the start time the OS gave it, so a later stop matches both and never
 /// a reused id. Local only: no process id leaves this table.
-fn migrate_21(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+fn migrate_22(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS recorded_processes (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -816,6 +834,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (19, migrate_19),
     (20, migrate_20),
     (21, migrate_21),
+    (22, migrate_22),
 ];
 
 /// Opens (creating if needed) and migrates the database.
@@ -854,6 +873,17 @@ pub fn open(path: &Path, now: &str) -> Result<Connection> {
         }
         tx.commit()?;
     }
+    Ok(conn)
+}
+
+/// Opens a separate read-only WAL connection for bounded O(1) recovery lookups that must never
+/// contend with the writer connection's mutex during a stalled commit.
+pub fn open_readonly(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(25))?;
     Ok(conn)
 }
 
@@ -975,21 +1005,24 @@ mod tests {
         assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
     }
 
+    /// A schema-21 file, made by the earlier steps themselves, gains the registry at 22.
     #[test]
-    fn schema_20_gains_the_recorded_process_registry() {
+    fn schema_21_gains_the_recorded_process_registry() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workflows.sqlite");
-        let conn = open(&path, "2026-12-01T00:00:00Z").unwrap();
-        // A schema-20 file: no registry yet, and a run that was going.
-        conn.execute_batch(
-            "DROP TABLE recorded_processes;
-             UPDATE meta SET value = '20' WHERE key = 'schema_version';",
-        )
-        .unwrap();
+        let mut conn = Connection::open(&path).unwrap();
+        for (target, migrate) in MIGRATIONS.iter().filter(|(v, _)| *v <= 21) {
+            let tx = conn.transaction().unwrap();
+            migrate(&tx, "2026-12-01T00:00:00Z").unwrap();
+            set_version(&tx, *target).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(stored_version(&conn).unwrap(), 21);
+        assert!(!has(&conn, "recorded_processes"));
         drop(conn);
         let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
         assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
-        assert!(backup_path(&path, 20).exists());
+        assert!(backup_path(&path, 21).exists());
         for column in [
             "workflow_id",
             "start_time",
@@ -1218,5 +1251,60 @@ mod tests {
                 "expected outbox_side_quests partial index with no table scan for {event_type}:\n{lookup_plan}"
             );
         }
+    }
+
+    /// Main's schema 20 (the held tool decisions) gains the found repositories at 21 and keeps
+    /// its rows. The file is made by main's own steps, not by taking 21 off a newer one.
+    #[test]
+    fn schema_20_gains_the_found_repositories_and_keeps_the_held_decisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        let mut conn = Connection::open(&path).unwrap();
+        for (target, migrate) in MIGRATIONS.iter().filter(|(v, _)| *v <= 20) {
+            let tx = conn.transaction().unwrap();
+            migrate(&tx, "2026-12-01T00:00:00Z").unwrap();
+            set_version(&tx, *target).unwrap();
+            tx.commit().unwrap();
+        }
+        conn.execute(
+            "INSERT INTO held_tool_decisions (decision_key, state, decider, decision_ms, updated_at)
+             VALUES ('k1', 'proceed', 'rules', 3, 'now')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), 20);
+        assert!(!has(&conn, "repos_found"));
+        drop(conn);
+        let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+        assert!(backup_path(&path, 20).exists());
+        assert!(has(&conn, "repos_found"));
+        assert!(has(&conn, "repos_found_ended"));
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM held_tool_decisions WHERE decision_key = 'k1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "proceed");
+    }
+
+    #[test]
+    fn workflows_database_opens_with_synchronous_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        let conn = open(&path, "2026-12-17T00:00:00Z").unwrap();
+        let sync_mode: i64 = conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            sync_mode, 2,
+            "workflows.sqlite must stay PRAGMA synchronous = FULL (2)"
+        );
+        let journal: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
     }
 }

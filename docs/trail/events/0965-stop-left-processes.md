@@ -15,7 +15,7 @@ and MCP servers are held only by in-memory guards. Those guards end the process 
 A daemon crash skips them, and nothing on disk says what was left running. What did exist was
 the identity primitive: a process id and the OS start time (`run_ports`).
 
-So the registry is new: `recorded_processes` (workflows schema 21), with the project, run and
+So the registry is new: `recorded_processes` (workflows schema 22), with the project, run and
 thread a process was started for, its id, start time and boot id. The first version recorded
 the preview from its own stage. Review asked for a choke point instead: `tamma_core::long_lived`.
 `Cmd::spawn_long_lived` (or `long_lived::started` for a sandboxed check or a Windows browser)

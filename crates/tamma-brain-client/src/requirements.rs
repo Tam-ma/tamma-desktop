@@ -33,8 +33,11 @@ pub fn start_request(context: RunContext, client_request_id: &str) -> StartRunRe
         client_request_id: Some(client_request_id.to_owned()),
         protocol_version: Some(PROTOCOL_VERSION_V2.to_owned()),
         run_context: Some(context),
-        // Requirements runs defer no review findings, so they file no issues.
-        capabilities: None,
+        // Requirements runs defer no review findings, so they file no issues, but still
+        // declare optional_max_turns so the gateway does not impose a legacy turn cap.
+        capabilities: Some(vec![
+            crate::protocol::CAPABILITY_OPTIONAL_MAX_TURNS.to_owned()
+        ]),
         follow_up_of: None,
     }
 }
@@ -179,6 +182,7 @@ mod tests {
                 "issue": {"title": "Desktop request", "summary": "", "labels": []},
                 "client_request_id": "req-1",
                 "protocol_version": "v2",
+                "capabilities": ["optional_max_turns"],
                 "run_context": {"device_id": "dev-1", "thread_id": "t-0123",
                     "project_id": "p-4567", "request_id": "r-89ab", "origin": "chat"},
             })
