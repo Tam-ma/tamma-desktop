@@ -19,6 +19,28 @@ use tamma_workflows::ports::{
     ToolCall,
 };
 
+/// The host's repository list: keeps every repository found.
+#[derive(Debug)]
+struct KeepsAll;
+
+impl tamma_workflows::shared_flows::RepoRegistry for KeepsAll {
+    fn record_found(
+        &self,
+        _project_id: &str,
+        found: &[tamma_git::repos::FoundRepo],
+        _on_gone: tamma_workflows::shared_flows::OnGone,
+        _stamp: &tamma_workflows::shared_flows::FlowStamp,
+    ) -> tamma_workflows::Result<tamma_workflows::shared_flows::RecordSummary> {
+        let n = u32::try_from(found.len()).unwrap();
+        Ok(tamma_workflows::shared_flows::RecordSummary {
+            active: n,
+            added: n,
+            repo_ids: found.iter().map(|f| f.repo_id.clone()).collect(),
+            ..Default::default()
+        })
+    }
+}
+
 #[derive(Debug)]
 struct Escaping;
 
@@ -768,10 +790,18 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
 
     // A shared local flow starts (WORKFLOW.SHARED_FLOW.START), and one whose definition did
     // not load is off and says so once (SHARED_FLOW.DEFINITION.DISABLED).
-    let _ = wf.shared_flow_run(
+    // The project's folder holds one repository, and the host keeps whatever is found, so
+    // the run reaches every step (PROJECT.REPOS.FOUND, then PROJECT.REPOS.DISCOVERED).
+    let root = h.base.join("contract-project");
+    std::fs::create_dir_all(root.join("web")).unwrap();
+    common::git(&root.join("web"), &["init", "-q", "-b", "main"]);
+    wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
+    wf.set_repo_registry(Arc::new(KeepsAll));
+    wf.shared_flow_run(
         json!({"flow_id": tamma_workflows::shared_flows::REPOS_DISCOVER, "project_id": "proj", "trigger": "project-added", "wait": true}),
         "local:test",
-    );
+    )
+    .unwrap();
     let broken = tamma_workflows::shared_flows::load(&[("broken.flow", "{")]);
     let off = wf
         .shared_flow_run_in(
@@ -1077,6 +1107,15 @@ fn every_emitted_event_appends_to_a_real_store() {
     );
     let l = first("LAWH.DECISION.LOCKED");
     assert!(l["decisionId"].is_string() && l["optionId"].is_string());
+    // Projected PROJECT.* events carry the store's key (`project_id`), or the store refuses
+    // them; a definition that did not load says so once.
+    for ty in ["PROJECT.REPOS.FOUND", "PROJECT.REPOS.DISCOVERED"] {
+        let p = first(ty);
+        assert_eq!(p["project_id"], "proj", "{ty}: {p}");
+    }
+    assert_eq!(first("PROJECT.REPOS.DISCOVERED")["outcome"], "changed");
+    let off = first("SHARED_FLOW.DEFINITION.DISABLED");
+    assert_eq!(off["flowId"], "broken.flow", "{off}");
 
     // Coverage: every event literal in the runtime source was produced by the scenario.
     let re = regex::Regex::new(r#""([A-Z][A-Z0-9_]*\.[A-Z][A-Z0-9_]*\.[A-Z][A-Z0-9_]*)""#).unwrap();
@@ -1101,6 +1140,8 @@ fn every_emitted_event_appends_to_a_real_store() {
                     "SCHEDULE.DEFINITION",
                     "REPO.",
                     "STATUS.",
+                    "PROJECT.",
+                    "SHARED_FLOW.",
                 ]
                 .iter()
                 .any(|p| ty.starts_with(p))
