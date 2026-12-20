@@ -2199,3 +2199,164 @@ fn session_fallback_to_red_drops_production_changes_and_keeps_tests() {
         "staged RED must succeed on its very first attempt once production code is dropped"
     );
 }
+
+/// Red's tests, loosened by the session without a reason.
+const RED_TEST_EDITED: &str = "#[test]\nfn greets() { assert!(!greet().is_empty()); }\n#[test]\nfn greets_twice() { assert_eq!(greet(), greet()); }\n";
+
+/// A session turn that implements greet() and edits the red tests without a reason (the first
+/// turn also writes and commits red's tests, as commit A), writing `also` too.
+fn session_that_edits(
+    agent: &ActionAgent,
+    first: bool,
+    also: Option<(&'static str, &'static str)>,
+) {
+    agent.push(move |turn| {
+        let root = turn.cwd.as_ref().unwrap();
+        if first {
+            std::fs::create_dir_all(root.join("tests")).unwrap();
+            std::fs::write(root.join("tests/greet_test.rs"), RED_TEST).unwrap();
+            git_commit(root, "test: add failing greet tests");
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(
+                root.join("src/greet.rs"),
+                "pub fn greet() -> &'static str { \"hi\" }\n",
+            )
+            .unwrap();
+            git_commit(root, "feat: implement greet");
+        }
+        std::fs::write(root.join("tests/greet_test.rs"), RED_TEST_EDITED).unwrap();
+        if let Some((path, content)) = also {
+            std::fs::write(root.join(path), content).unwrap();
+        }
+        Ok(json!({"status": "succeeded", "fail_reason": "assertion", "checks": ok_checks(coding::SESSION)}))
+    });
+}
+
+/// One session, the v0.1.66 case: every turn passes but edits the red tests without a reason.
+/// The edit is decided, never debugged; approved, the run is held to the edited tests, and a
+/// later turn that changes them is restored to them, not to red's.
+#[test]
+fn a_session_that_edits_the_red_tests_is_decided_and_held_to_an_approved_edit() {
+    let (h, repo, agent, runner, wf, base_oid) = setup(false);
+    session_that_edits(&agent, true, None);
+    session_that_edits(&agent, false, None);
+    session_that_edits(&agent, false, None);
+    let id = start_session(&wf, &repo, &base_oid, None);
+    wf.devrun_drive(&id).unwrap();
+    let run = wf.devruns_get(json!({"run_id": id})).unwrap();
+    assert_eq!(
+        run["wait"]["reason_code"],
+        coding::RED_TESTS_EDITED,
+        "{run}"
+    );
+    let ids: Vec<&str> = run["wait"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["restore_red_tests", "approve_red_edit", "abort"]);
+    // The decider sees what the session changed in the tests.
+    let question = run["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.contains("`tests/greet_test.rs`")
+            && question.contains("assert!(!greet().is_empty());"),
+        "{question}"
+    );
+    assert!(
+        !wf.devruns_list(json!({"open_only": false})).unwrap()["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "debug")
+    );
+
+    // Approved: the review of the test change accepts it. Tamma's verify then fails once, and
+    // the session that follows puts red's original back without a reason; Tamma restores the
+    // approved tests before the next turn.
+    agent.push(|turn| {
+        assert_eq!(turn.stage, coding::RED_REVIEW);
+        assert!(
+            turn.prompt.contains("AC-2 asks only for a non-empty greeting."),
+            "{}",
+            turn.prompt
+        );
+        Ok(json!({"status": "succeeded", "review_approved": true, "document": "Coverage kept.", "checks": ok_checks(coding::RED_REVIEW)}))
+    });
+    runner.push_test_override(CommandOutcome {
+        exit_code: Some(1),
+        timed_out: false,
+        output_tail: "failures:\n    greet_test::greets\n\ntest result: FAILED. 5 passed; 1 failed; 0 ignored".into(),
+        full_output: None,
+        report: None,
+    });
+    agent.push(|turn| {
+        let root = turn.cwd.as_ref().unwrap();
+        std::fs::write(root.join("tests/greet_test.rs"), RED_TEST).unwrap();
+        Ok(json!({"status": "succeeded", "fail_reason": "assertion", "checks": ok_checks(coding::SESSION)}))
+    });
+    agent.push(|turn| {
+        assert!(
+            turn.prompt.contains(coding::RED_TESTS_RESTORED),
+            "{}",
+            turn.prompt
+        );
+        Ok(json!({"status": "succeeded", "fail_reason": "assertion", "checks": ok_checks(coding::SESSION)}))
+    });
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": run["wait"]["wait_id"], "choice": "approve_red_edit",
+            "note": "AC-2 asks only for a non-empty greeting."}),
+        "local:test",
+    )
+    .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let run = wf.devruns_get(json!({"run_id": id})).unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tests/greet_test.rs")).unwrap(),
+        RED_TEST_EDITED
+    );
+    assert_eq!(agent.turns().len(), 6);
+    assert_eq!(
+        h.events_of("RED.EDIT.RESOLVED")[0]["decision"],
+        "approve_red_edit"
+    );
+}
+
+/// One session that also loosens a test the repository already tracks, citing nothing: Tamma's
+/// own guard refuses it, so the decision offers no approval.
+#[test]
+fn a_session_edit_tamma_s_guard_refused_cannot_be_approved() {
+    let (_h, repo, agent, _runner, wf, _) = setup(false);
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::write(
+        repo.join("tests/old_test.rs"),
+        "#[test]\nfn old() { assert_eq!(1, 1); }\n",
+    )
+    .unwrap();
+    git_commit(&repo, "an old test");
+    let base_oid = git_run(&repo, &["rev-parse", "HEAD"]);
+    // Every turn also empties the old test.
+    for first in [true, false, false] {
+        session_that_edits(
+            &agent,
+            first,
+            Some(("tests/old_test.rs", "#[test]\nfn old() {}\n")),
+        );
+    }
+    let id = start_session(&wf, &repo, &base_oid, None);
+    wf.devrun_drive(&id).unwrap();
+    let run = wf.devruns_get(json!({"run_id": id})).unwrap();
+    assert_eq!(
+        run["wait"]["reason_code"],
+        coding::RED_TESTS_EDITED,
+        "{run}"
+    );
+    let ids: Vec<&str> = run["wait"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["restore_red_tests", "abort"], "{run}");
+}
