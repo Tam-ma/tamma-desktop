@@ -774,11 +774,12 @@ fn migrate_21(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS recorded_processes (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             project_id TEXT NOT NULL,
-            workflow_id TEXT,
+            workflow_id TEXT NOT NULL,
             thread_id TEXT,
             kind TEXT NOT NULL,
             pid INTEGER NOT NULL,
             start_time INTEGER NOT NULL,
+            boot_id TEXT,
             process_group INTEGER NOT NULL DEFAULT 0,
             recorded_at TEXT NOT NULL,
             ended_at TEXT,
@@ -967,6 +968,42 @@ mod tests {
                 "{table}"
             );
         }
+        drop(conn);
+        // Opening again changes nothing.
+        let conn = open(&path, "2026-12-03T00:00:00Z").unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn schema_20_gains_the_recorded_process_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        let conn = open(&path, "2026-12-01T00:00:00Z").unwrap();
+        // A schema-20 file: no registry yet, and a run that was going.
+        conn.execute_batch(
+            "DROP TABLE recorded_processes;
+             UPDATE meta SET value = '20' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        drop(conn);
+        let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+        assert!(backup_path(&path, 20).exists());
+        for column in ["workflow_id", "start_time", "boot_id", "process_group"] {
+            assert!(
+                has_column(&conn, "recorded_processes", column).unwrap(),
+                "{column}"
+            );
+        }
+        // Every row names the run it was recorded for.
+        assert!(conn
+            .execute(
+                "INSERT INTO recorded_processes
+                   (project_id, kind, pid, start_time, recorded_at)
+                 VALUES ('p', 'preview', 4242, 1, 'now')",
+                [],
+            )
+            .is_err());
         drop(conn);
         // Opening again changes nothing.
         let conn = open(&path, "2026-12-03T00:00:00Z").unwrap();

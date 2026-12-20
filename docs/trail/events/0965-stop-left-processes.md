@@ -13,27 +13,25 @@ The owner ruled that Tamma ends the processes its runs leave behind (#958). The 
 looking for a registry to reuse. There was none: the preview server, headless Chrome, terminals
 and MCP servers are held only by in-memory guards. Those guards end the process when they drop.
 A daemon crash skips them, and nothing on disk says what was left running. What did exist was
-the identity primitive. `run_ports::ProcessAnchor` holds a process id and the OS start time, and
-the local-host check already uses it to catch reused ids.
+the identity primitive: a process id and the OS start time (`run_ports`).
 
-So the registry is new, and it stores exactly that anchor: `recorded_processes` (workflows
-schema 21), with the project, run and thread a process was started for. The preview server
-records itself, and its guard closes the row after ending the group. A row still open after its
-run ended is a leftover.
+So the registry is new: `recorded_processes` (workflows schema 21), with the project, run and
+thread a process was started for, its id, start time and boot id. The first version recorded
+the preview from its own stage. Review asked for a choke point instead: `tamma_core::long_lived`.
+`Cmd::spawn_long_lived` (or `long_lived::started` for a sandboxed check or a Windows browser)
+hands the new child to the recorder the engine installs while it drives a run, right after the
+spawn. The record type can only be built there, and a ratchet test fails on any place in the
+run's crates that starts a program without it. Previews, the headless browser and every check
+the runner starts are recorded; each record and its close are events.
 
-`project.processes.stop` is the second shared local flow: list → stop → report. Its steps are
-level 0 under the owner's dial: stopping Tamma's own recorded processes never asks. The flow
-owns the defaults: kinds, whether a live run keeps its own, 50 processes, a 5 s wait and a 2 s
-kill confirmation. The code holds the ceilings (200, 30 s, 5 s) and the floors:
-- the id and start time must match right before each signal;
-- only the run's own project's rows;
-- no start time means no record and no signal;
-- never process 0, 1 or the daemon;
-- the group only while the process leads it;
-- TERM before KILL.
-
-Each stop is an event that carries the row id and kind, never the process id. The engine starts
-the flow when a run ends with a recorded row still open.
+`project.processes.stop` is the second shared local flow: list → stop → report, level 0 under
+the owner's dial. It needs engine 2: this PR is the first after #947's release to add engine
+features. The flow owns the kinds, the count and the waits; the code holds the ceilings and the
+floors. A stop matches the id, the start time and the boot right before each signal (through a
+pidfd on Linux), asks the whole batch first, waits once, and kills only what is still the same
+process. A zombie is gone; a process the OS cannot see is never signalled and stays open. The
+intent is an event written before any signal. A run that ends while the flow stops joins it
+after its list, so the step lists again until nothing is new.
 
 The issue named the action `process.stop.own`. That id already exists at level 25 as the agent
 harness's KillShell. Re-levelling it would have made the agent's own stop tool never ask too, so
@@ -44,14 +42,18 @@ Look for the name in the matrix before adding an action an issue names. One id c
 a different actor, and changing its level changes that actor's behaviour as well.
 
 An RAII guard is a good stop, but it is no record. Anything that must survive a crash needs a
-row written while the process runs and closed by the guard after the process is gone. Then an
-open row means exactly "left behind".
+row written while the process runs and closed by the guard after the process is gone. Recording
+it from each caller misses the next caller; recording it where the program starts does not.
 
-A process Tamma does not parent sends no exit notice. A real-process test therefore reaps its
-own child on a thread and signals a channel: the test waits on that event, never on a sleep, and
-the code's own poll sees the process gone instead of a zombie.
+"The OS cannot say" must never read as "gone": a check that treats `Unknown` as ended kills
+nothing wrong today and closes a row for a process that may still run. Only "no such process",
+a zombie, or another start time is gone.
+
+Run liveness differs per engine (`workflows` statuses, `dev_runs` and `requirements_runs`
+`active`); a check that knows only one engine calls a live dev run ended.
 
 ## Open
-- Record headless Chrome and PTY terminals through the same `record_process` call.
+- Windows records nothing yet: no start time or boot id (#969).
+- PTY terminals and MCP servers are owned by their own registries, not by a run.
 - `load-leftovers` from `machine.load.check` (#959), and `chat-request` (TAM-128).
 - The SaaS port, through the supervisor.

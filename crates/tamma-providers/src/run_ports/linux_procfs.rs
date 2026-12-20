@@ -110,6 +110,29 @@ pub fn parse_proc_stat(text: &str) -> Option<(u32, ProcStartTime)> {
     Some((ppid, ProcStartTime(starttime)))
 }
 
+/// Whether a `/proc/<pid>/stat` line says the process is a zombie (state `Z`): it has ended and
+/// waits for its parent to collect it. `None` when the line does not parse.
+pub fn parse_proc_stat_zombie(text: &str) -> Option<bool> {
+    let rparen = text.rfind(')')?;
+    let state = text.get(rparen + 1..)?.split_whitespace().next()?;
+    Some(state == "Z")
+}
+
+/// Whether `pid` is a zombie, from `/proc/<pid>/stat`; `None` when it cannot be read.
+#[cfg(target_os = "linux")]
+pub(super) fn is_zombie(pid: u32) -> Option<bool> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat_zombie(&text)
+}
+
+/// This boot's id (`/proc/sys/kernel/random/boot_id`); `None` when it cannot be read.
+#[cfg(target_os = "linux")]
+pub(super) fn boot_id() -> Option<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
 /// Parses effective UID (second column of `Uid:`) from `/proc/<pid>/status`.
 pub fn parse_proc_status_uid(text: &str) -> Option<u32> {
     for line in text.lines() {

@@ -2,10 +2,10 @@
   "id": "project.processes.stop",
   "version": "1.0.0",
   "requires": {
-    "engine": ">=1"
+    "engine": ">=2"
   },
   "title": "Stop the processes Tamma's runs left behind",
-  "description": "End the processes Tamma started for a project and recorded (preview and dev servers, test runners, browsers, emulators, daemons) once the run that started them has ended. Each one is matched by its recorded process id and start time, asked to stop first and ended only after the wait. A process Tamma did not start is never touched.",
+  "description": "End the processes Tamma started for a project's runs and recorded (previews, browsers, test runners) once the run that started them has ended. Each one is matched by its recorded process id, start time and boot, asked to stop first and ended only after the wait. A process Tamma did not start is never touched.",
   "triggers": {
     "run-ended": {},
     "person-request": {},
@@ -20,13 +20,9 @@
       "params": {
         "kinds": [
           "preview",
-          "dev_server",
-          "test_runner",
           "browser",
-          "emulator",
-          "daemon"
+          "test_runner"
         ],
-        "owners": "ended",
         "max_processes": 50
       }
     },

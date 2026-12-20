@@ -50,7 +50,7 @@ pub const PINNED_VERSION: &str = "flow_version";
 /// The engine API version: it rises whenever the engine adds or changes an action, a node
 /// kind, an event shape or the definition schema. A definition names the lowest it needs
 /// (`requires.engine`), and a newer one than this engine is refused.
-pub const ENGINE_API_VERSION: u32 = 1;
+pub const ENGINE_API_VERSION: u32 = 2;
 
 /// Every shared flow the app ships, as `(id, definition)`: each version is its own file,
 /// `flows/<id>/<major.minor.patch>.json`, never changed once shipped.
@@ -482,7 +482,7 @@ fn done(output: Value) -> Step {
 }
 
 /// The output of the step that ran `action` (a flow names its own steps).
-pub(crate) fn output_of(wf: &WorkflowRow, action: &str) -> Value {
+fn output_of(wf: &WorkflowRow, action: &str) -> Value {
     wf.graph
         .iter()
         .find_map(|s| match s {
@@ -525,7 +525,7 @@ fn find_error(e: &tamma_git::GitError) -> &'static str {
     }
 }
 
-pub(crate) fn stamp(wf: &WorkflowRow) -> FlowStamp {
+fn stamp(wf: &WorkflowRow) -> FlowStamp {
     FlowStamp {
         flow_id: wf.definition_id.clone(),
         flow_version: wf.params["input"][PINNED_VERSION]
@@ -569,8 +569,20 @@ impl Workflows {
             "repos.find" => self.repos_find(wf, params_of(action, params)?),
             "repos.record" => self.repos_record(wf, &params_of::<RecordParams>(action, params)?),
             "processes.list" => self.processes_list(wf, &params_of(action, params)?),
-            "processes.stop" => self.processes_stop(wf, stage_id, &params_of(action, params)?),
-            "processes.report" => self.processes_report(wf, stage_id),
+            "processes.stop" => self.processes_stop(
+                wf,
+                stage_id,
+                &stamp(wf),
+                &output_of(wf, "processes.list"),
+                &params_of(action, params)?,
+            ),
+            "processes.report" => self.processes_report(
+                wf,
+                stage_id,
+                &stamp(wf),
+                &output_of(wf, "processes.list"),
+                &output_of(wf, "processes.stop"),
+            ),
             // `check_params` above knows every primitive: what is left is `repos.report`.
             _ => self.repos_report(wf, stage_id),
         }
@@ -950,7 +962,7 @@ mod tests {
 
     #[test]
     fn a_definition_names_the_engine_it_needs_and_a_newer_one_is_refused() {
-        assert_eq!(ENGINE_API_VERSION, 1);
+        assert_eq!(ENGINE_API_VERSION, 2);
         let missing = reason(&discover_with(|f| {
             f.as_object_mut().unwrap().remove("requires");
         }));
@@ -981,20 +993,20 @@ mod tests {
                 "{engine}: {why}"
             );
         }
-        let newer = reason(&discover_with(|f| f["requires"]["engine"] = json!(">=2")));
+        let newer = reason(&discover_with(|f| f["requires"]["engine"] = json!(">=3")));
         assert_eq!(
             newer,
-            "project.repos.discover 1.0.0 needs engine >=2; this engine is 1"
+            "project.repos.discover 1.0.0 needs engine >=3; this engine is 2"
         );
         // Said for that reason even when it uses what this engine cannot read.
         let unknown = reason(&discover_with(|f| {
-            f["requires"]["engine"] = json!(">=3");
+            f["requires"]["engine"] = json!(">=4");
             f["stages"][0]["kind"] = json!("a-kind-from-later");
             f["since"] = json!("later");
         }));
         assert_eq!(
             unknown,
-            "project.repos.discover 1.0.0 needs engine >=3; this engine is 1"
+            "project.repos.discover 1.0.0 needs engine >=4; this engine is 2"
         );
     }
 

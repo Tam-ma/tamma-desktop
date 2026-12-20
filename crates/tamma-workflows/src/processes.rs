@@ -1,40 +1,60 @@
 //! The recorded-process registry and the primitives of the shared flow
 //! `project.processes.stop` (`processes.list` → `processes.stop` → `processes.report`).
 //!
-//! Tamma records a process it starts for a project's run in `recorded_processes`: its kind, its
-//! owner (project, run, thread), its process id and the start time the OS gave it
-//! ([`tamma_providers::run_ports::ProcessAnchor`]). Without a start time nothing is recorded,
-//! so nothing can be stopped later. The process's own guard still ends it as before; the row
-//! is marked ended when the guard has done so. A row still open after its run ended is a
-//! leftover (a crash, a guard that never ran), and the flow stops it.
+//! A program Tamma starts for a run and that outlives the call that started it is recorded
+//! right after it starts ([`tamma_core::long_lived`]): the run's [`RunRecorder`] writes its
+//! kind, its owner (project, run, thread), its process id, the start time the OS gave it and
+//! this boot's id to `recorded_processes`, with `PROJECT.PROCESS.RECORDED`. Without a start time
+//! nothing is recorded, so nothing can be stopped later. The program's own guard still ends it
+//! as before; the record closes when the guard drops it (`PROJECT.PROCESS.CLOSED`). A record
+//! still open after its run ended is a leftover (a crash, a guard that never ran), and the flow
+//! stops it.
 //!
 //! Floors that hold whatever the flow asks:
-//! - a process is signalled only when its id **and** start time both match the row, checked
-//!   again right before each signal: a reused id never matches;
-//! - only a row of the run's own project, never one Tamma did not record (there is no way to
-//!   name a process except by its row);
+//! - a process is signalled only when its id, its start time **and** the boot both match the
+//!   record, checked again right before each signal: a reused id, or an id from another boot,
+//!   never matches; on Linux the signal goes through a pidfd opened before that check;
+//! - only a record of the run's own project, never a process Tamma did not record (there is no
+//!   way to name a process except by its record);
 //! - never process 0 or 1, and never the daemon itself;
-//! - a group is signalled only while the recorded process still leads it;
-//! - the stop is asked first (`TERM`); a kill comes only after the flow's wait, and both
-//!   waits are capped ([`CEILINGS`]);
-//! - where the start time cannot be read (Windows, a probe that failed), nothing is signalled.
+//! - a group is signalled only when Tamma created it at the start (the record says so) and the
+//!   recorded process, verified as above, still leads it. Processes the group's leader left
+//!   behind after it ended are not reached: their group has no leader to verify;
+//! - the stop is asked first (`TERM`) and the wait before a kill is at least [`MIN_GRACE_MS`];
+//!   every wait, and all of them together, are capped ([`CEILINGS`]);
+//! - a process the OS cannot see (no start time, a probe that failed, Windows today) is never
+//!   signalled and its record stays open; a zombie counts as gone;
+//! - `PROJECT.PROCESS.STOPPING` is written before any signal: when it cannot be, nothing is
+//!   signalled.
 //!
-//! Privacy: events and step outputs carry row ids, kinds and counts; never a process id, a
+//! Privacy: events and step outputs carry record ids, kinds and counts; never a process id, a
 //! command or a path.
 
-use std::time::Duration;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tamma_core::long_lived::{RecordSink, Spawned};
 
 use crate::engine::{Step, WorkflowRow};
-use crate::error::Result;
+use crate::error::{Result, WorkflowError};
 use crate::events::ev;
+use crate::shared_flows::FlowStamp;
 use crate::Workflows;
+
+pub use tamma_core::long_lived::LongLived as ProcessKind;
 
 /// The flow that stops leftover processes.
 pub const STOP_FLOW: &str = "project.processes.stop";
+/// Recorded when a program Tamma started for a run is recorded.
+pub const RECORDED_EVENT: &str = "PROJECT.PROCESS.RECORDED";
+/// Recorded when a record closes because its guard ended the program.
+pub const CLOSED_EVENT: &str = "PROJECT.PROCESS.CLOSED";
+/// Recorded before `processes.stop` signals a process: the intent, written first.
+pub const STOPPING_EVENT: &str = "PROJECT.PROCESS.STOPPING";
 /// Recorded once per process the `processes.stop` step acted on.
 pub const STOPPED_EVENT: &str = "PROJECT.PROCESS.STOPPED";
 /// Recorded by `processes.report`: what the run did, in counts.
@@ -42,66 +62,35 @@ pub const REPORT_EVENT: &str = "PROJECT.PROCESSES.STOPPED";
 /// The trigger a run's end starts the flow with.
 pub const RUN_ENDED: &str = "run-ended";
 
-/// What kind of process Tamma started.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProcessKind {
-    /// The app a screen check started from the project's preview command.
-    Preview,
-    DevServer,
-    TestRunner,
-    Browser,
-    Emulator,
-    Daemon,
-}
-
-impl ProcessKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Preview => "preview",
-            Self::DevServer => "dev_server",
-            Self::TestRunner => "test_runner",
-            Self::Browser => "browser",
-            Self::Emulator => "emulator",
-            Self::Daemon => "daemon",
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        serde_json::from_value(json!(s)).ok()
-    }
-}
-
-/// Whose processes `processes.list` takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Owners {
-    /// Only those whose run has ended (or that no run owns): a live run keeps its own.
-    Ended,
-    /// Every recorded process of the project, a live run's too.
-    Any,
-}
-
 /// The code's caps. A flow may ask for less, never more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ceilings {
     pub max_processes: u32,
     pub grace_ms: u64,
     pub kill_confirm_ms: u64,
+    /// Every wait of one `processes.stop` step together.
+    pub total_stop_ms: u64,
+    /// How many times one step lists again for records a run that ended meanwhile left open.
+    pub passes: u32,
 }
 
 pub const CEILINGS: Ceilings = Ceilings {
     max_processes: 200,
     grace_ms: 30_000,
     kill_confirm_ms: 5_000,
+    total_stop_ms: 40_000,
+    passes: 3,
 };
 
-/// `processes.list`'s parameters.
+/// The shortest wait between asking a process to end and ending it: a flow cannot skip it.
+pub const MIN_GRACE_MS: u64 = 100;
+
+/// `processes.list`'s parameters. Only records whose run has ended are listed: a live run
+/// keeps its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListParams {
     pub kinds: Vec<ProcessKind>,
-    pub owners: Owners,
     pub max_processes: u32,
 }
 
@@ -129,7 +118,7 @@ pub struct StopParams {
 impl StopParams {
     pub fn clamped(&self) -> Self {
         Self {
-            grace_ms: self.grace_ms.min(CEILINGS.grace_ms),
+            grace_ms: self.grace_ms.clamp(MIN_GRACE_MS, CEILINGS.grace_ms),
             kill_confirm_ms: self.kill_confirm_ms.min(CEILINGS.kill_confirm_ms),
             ..*self
         }
@@ -146,10 +135,22 @@ pub struct ReportParams {}
 pub enum Seen {
     /// A process with this id runs, started at this time (the probe's own units).
     Alive(u64),
-    /// No process has this id.
+    /// No process has this id, or it has ended and waits to be collected (a zombie).
     Gone,
     /// The OS could not say (no start time, a probe that failed): never signalled.
     Unknown,
+}
+
+impl Seen {
+    /// Whether the process started at `start` is known to be gone: no process has its id, or
+    /// another one does. [`Seen::Unknown`] is not gone.
+    pub fn gone_for(self, start: u64) -> bool {
+        match self {
+            Seen::Gone => true,
+            Seen::Alive(now) => now != start,
+            Seen::Unknown => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,10 +174,14 @@ pub trait ProcessControl: Send + Sync + std::fmt::Debug {
     fn seen(&self, pid: u32) -> Seen;
     /// The process group `pid` is in, when the OS says.
     fn group_of(&self, pid: u32) -> Option<u32>;
-    fn signal(&self, target: Target, signal: Signal) -> std::io::Result<()>;
-    /// Waits up to `within` until `pid` is no longer the process started at `start`; whether
-    /// it ended.
+    /// Sends `signal` to `target` while `target.pid` is still the process started at `start`;
+    /// an error, and nothing sent, otherwise.
+    fn signal(&self, target: Target, start: u64, signal: Signal) -> std::io::Result<()>;
+    /// Waits up to `within` until the process started at `start` is known to be gone
+    /// ([`Seen::gone_for`]); whether it is.
     fn wait_gone(&self, pid: u32, start: u64, within: Duration) -> bool;
+    /// This boot's id, when the OS says.
+    fn boot_id(&self) -> Option<String>;
 }
 
 /// The OS's own processes.
@@ -185,7 +190,13 @@ pub struct OsProcesses;
 
 impl ProcessControl for OsProcesses {
     fn seen(&self, pid: u32) -> Seen {
-        use tamma_providers::run_ports::{ListenerProbe, OsListenerProbe, NATIVE_PROBE_BUDGET};
+        use tamma_providers::run_ports::{
+            process_is_zombie, ListenerProbe, OsListenerProbe, NATIVE_PROBE_BUDGET,
+        };
+        // A zombie has ended: its id stays only until its parent collects it.
+        if process_is_zombie(pid) == Some(true) {
+            return Seen::Gone;
+        }
         match OsListenerProbe.process_info(pid, NATIVE_PROBE_BUDGET) {
             Some(info) => info.start_time.map_or(Seen::Unknown, |t| Seen::Alive(t.0)),
             None => os_gone(pid),
@@ -206,44 +217,125 @@ impl ProcessControl for OsProcesses {
         }
     }
 
-    fn signal(&self, target: Target, signal: Signal) -> std::io::Result<()> {
-        #[cfg(unix)]
-        {
-            use nix::sys::signal::{kill, killpg, Signal as S};
-            use nix::unistd::Pid;
-            let raw = i32::try_from(target.pid)
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-            let sig = match signal {
-                Signal::Term => S::SIGTERM,
-                Signal::Kill => S::SIGKILL,
-            };
-            let sent = if target.group {
-                killpg(Pid::from_raw(raw), sig)
-            } else {
-                kill(Pid::from_raw(raw), sig)
-            };
-            sent.map_err(std::io::Error::from)
+    fn signal(&self, target: Target, start: u64, signal: Signal) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if !target.group {
+            // The pidfd names this very process from here on: checked once it is open, the
+            // signal cannot reach a process that took the id meanwhile.
+            if let Some(fd) = pidfd::open(target.pid) {
+                if self.seen(target.pid) != Seen::Alive(start) {
+                    return Err(std::io::ErrorKind::NotFound.into());
+                }
+                return pidfd::send(&fd, signal);
+            }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (target, signal);
-            Err(std::io::ErrorKind::Unsupported.into())
+        if self.seen(target.pid) != Seen::Alive(start) {
+            return Err(std::io::ErrorKind::NotFound.into());
         }
+        os_signal(target, signal)
     }
 
     fn wait_gone(&self, pid: u32, start: u64, within: Duration) -> bool {
-        // A process Tamma does not parent sends no exit notice here: look again until it is
-        // gone or the wait (capped by the flow and the code) is over.
-        let deadline = std::time::Instant::now() + within;
-        loop {
-            if self.seen(pid) != Seen::Alive(start) {
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = pidfd::open(pid) {
+            if self.seen(pid).gone_for(start) {
                 return true;
             }
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            // Readable once the process has ended.
+            if let Some(ended) = pidfd::wait_exit(&fd, within) {
+                return ended || self.seen(pid).gone_for(start);
+            }
+        }
+        // A process Tamma does not parent sends no exit notice here: look again until it is
+        // gone or the wait (capped by the flow and the code) is over.
+        let deadline = Instant::now() + within;
+        loop {
+            if self.seen(pid).gone_for(start) {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return false;
             }
             std::thread::sleep(left.min(Duration::from_millis(25)));
+        }
+    }
+
+    fn boot_id(&self) -> Option<String> {
+        tamma_providers::run_ports::boot_id()
+    }
+}
+
+fn os_signal(target: Target, signal: Signal) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{kill, killpg, Signal as S};
+        use nix::unistd::Pid;
+        let raw = i32::try_from(target.pid)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        let sig = match signal {
+            Signal::Term => S::SIGTERM,
+            Signal::Kill => S::SIGKILL,
+        };
+        let sent = if target.group {
+            killpg(Pid::from_raw(raw), sig)
+        } else {
+            kill(Pid::from_raw(raw), sig)
+        };
+        sent.map_err(std::io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target, signal);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Whether this kernel gives pidfds (Linux 5.3 and later), which [`OsProcesses`] signals and
+/// waits through.
+pub fn pidfd_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        pidfd::open(std::process::id()).is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod pidfd {
+    use std::os::fd::OwnedFd;
+    use std::time::Duration;
+
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags};
+
+    /// A pidfd for `pid`; `None` when the kernel has none or the process is gone.
+    pub(super) fn open(pid: u32) -> Option<OwnedFd> {
+        let pid = Pid::from_raw(i32::try_from(pid).ok()?)?;
+        pidfd_open(pid, PidfdFlags::empty()).ok()
+    }
+
+    pub(super) fn send(fd: &OwnedFd, signal: super::Signal) -> std::io::Result<()> {
+        let sig = match signal {
+            super::Signal::Term => rustix::process::Signal::TERM,
+            super::Signal::Kill => rustix::process::Signal::KILL,
+        };
+        pidfd_send_signal(fd, sig).map_err(std::io::Error::from)
+    }
+
+    /// Whether the process ended within `within`; `None` when the wait itself failed.
+    pub(super) fn wait_exit(fd: &OwnedFd, within: Duration) -> Option<bool> {
+        let timeout = Timespec {
+            tv_sec: i64::try_from(within.as_secs()).ok()?,
+            tv_nsec: within.subsec_nanos().into(),
+        };
+        let mut fds = [PollFd::new(fd, PollFlags::IN)];
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(_) => Some(fds[0].revents().contains(PollFlags::IN)),
+            Err(_) => None,
         }
     }
 }
@@ -276,13 +368,14 @@ pub enum Stopped {
     Stopped,
     /// It was still running after the wait and was ended.
     Killed,
-    /// It had already ended.
+    /// It had already ended (or was recorded under another boot).
     AlreadyGone,
     /// Another process now has its id (a different start time): left alone.
     Reused,
-    /// Its start time could not be read: left alone.
+    /// The OS could not say whether it is the recorded process (no start time, no boot id):
+    /// left alone, its record open.
     Unverifiable,
-    /// The row names a process Tamma never signals (0, 1 or the daemon): left alone.
+    /// The record names a process Tamma never signals (0, 1 or the daemon): left alone.
     Refused,
     /// The OS refused the signal.
     SignalFailed,
@@ -291,7 +384,8 @@ pub enum Stopped {
 }
 
 impl Stopped {
-    /// The row's `end` once the process is known to be gone or not ours; `None` keeps it open.
+    /// The record's `end` once the process is known to be gone or not ours; `None` keeps it
+    /// open.
     fn end(self) -> Option<&'static str> {
         match self {
             Self::Stopped => Some("stopped"),
@@ -328,44 +422,40 @@ impl Stopped {
     }
 }
 
-/// Who a recorded process was started for.
+/// Who a recorded process was started for: always a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessOwner<'a> {
     pub project_id: &'a str,
-    /// The run that started it, if any: while that run is live the flow leaves it alone.
-    pub workflow_id: Option<&'a str>,
+    /// The run that started it: while that run is live the flow leaves it alone.
+    pub workflow_id: &'a str,
     pub thread_id: Option<&'a str>,
 }
 
-impl<'a> ProcessOwner<'a> {
-    /// The run `wf` (and its thread, when it names one).
-    pub fn of_run(wf: &'a WorkflowRow) -> Self {
-        Self {
-            project_id: &wf.project_id,
-            workflow_id: Some(&wf.workflow_id),
-            thread_id: wf.params["thread_id"].as_str(),
-        }
-    }
-}
-
-/// One row of `recorded_processes`.
+/// One open record of `recorded_processes`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedRow {
     pub id: i64,
     pub project_id: String,
-    pub workflow_id: Option<String>,
+    pub workflow_id: String,
+    pub thread_id: Option<String>,
     pub kind: ProcessKind,
     pub pid: u32,
     pub start_time: u64,
+    /// The boot it was recorded in; `None` when it could not be read then.
+    pub boot_id: Option<String>,
+    /// Tamma started it leading a process group of its own.
     pub group: bool,
 }
 
-/// An open row: dropping it marks the process ended (`exited`), so the guard that ends the
-/// process holds it and drops it after the process is gone.
+/// An open record: dropping it closes the record (`exited`, `PROJECT.PROCESS.CLOSED`), so the
+/// guard that ends the program holds it and drops it after the program is gone.
 #[derive(Debug)]
 pub struct RecordedProcess {
     wf: Workflows,
     id: i64,
+    project_id: String,
+    workflow_id: String,
+    kind: ProcessKind,
 }
 
 impl RecordedProcess {
@@ -377,20 +467,71 @@ impl RecordedProcess {
 impl Drop for RecordedProcess {
     fn drop(&mut self) {
         let now = self.wf.now();
-        let id = self.id;
         if let Err(e) = self.wf.tx(|tx| {
-            tx.execute(
+            let closed = tx.execute(
                 "UPDATE recorded_processes SET ended_at = ?2, end_reason = 'exited'
                  WHERE id = ?1 AND ended_at IS NULL",
-                params![id, now],
+                params![self.id, now],
             )?;
+            // A record the flow already closed has its own event.
+            if closed == 1 {
+                ev(
+                    CLOSED_EVENT,
+                    json!({
+                        "projectId": self.project_id,
+                        "workflowId": self.workflow_id,
+                        "recordId": self.id,
+                        "kind": self.kind,
+                        "end": "exited",
+                    }),
+                )
+                .tag("projectId", &self.project_id)
+                .tag("workflowId", &self.workflow_id)
+                .emit(tx)?;
+            }
             Ok(())
         }) {
-            // The row stays open: the flow finds the process gone and closes it then.
+            // The record stays open: the flow finds the process gone and closes it then.
             tracing::warn!(
                 code = e.stable_code().unwrap_or("internal"),
                 "recorded process not closed"
             );
+        }
+    }
+}
+
+/// Records what a run starts: the [`RecordSink`] the engine installs while it drives a run.
+#[derive(Debug, Clone)]
+pub struct RunRecorder {
+    wf: Workflows,
+    workflow_id: String,
+}
+
+impl RecordSink for RunRecorder {
+    fn record(&self, spawned: &Spawned) -> Option<Box<dyn std::any::Any + Send>> {
+        let recorded = self
+            .wf
+            .owner_of_run(&self.workflow_id)
+            .and_then(|owner| match owner {
+                Some((project_id, thread_id)) => self.wf.record_process(
+                    ProcessOwner {
+                        project_id: &project_id,
+                        workflow_id: &self.workflow_id,
+                        thread_id: thread_id.as_deref(),
+                    },
+                    spawned,
+                ),
+                None => Ok(None),
+            });
+        match recorded {
+            Ok(held) => held.map(|h| Box::new(h) as Box<dyn std::any::Any + Send>),
+            Err(e) => {
+                tracing::warn!(
+                    code = e.stable_code().unwrap_or("internal"),
+                    "started process not recorded"
+                );
+                None
+            }
         }
     }
 }
@@ -404,211 +545,419 @@ fn as_db(n: u64) -> Option<i64> {
     i64::try_from(n).ok()
 }
 
+/// Whether a run is going, whichever engine runs it: SQL over a row's `workflow_id` (`p`).
+const RUN_LIVE: &str = "(EXISTS (SELECT 1 FROM workflows w WHERE w.workflow_id = p.workflow_id
+       AND w.status IN ('running', 'waiting', 'escalated', 'pending'))
+   OR EXISTS (SELECT 1 FROM dev_runs d WHERE d.run_id = p.workflow_id AND d.status = 'active')
+   OR EXISTS (SELECT 1 FROM requirements_runs r WHERE r.run_id = p.workflow_id
+       AND r.status = 'active'))";
+
+const ROW_COLUMNS: &str = "p.id, p.project_id, p.workflow_id, p.thread_id, p.kind, p.pid,
+     p.start_time, p.boot_id, p.process_group";
+
+/// Reads a row selected with [`ROW_COLUMNS`] first; `None` for one this build cannot read.
+fn row_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<RecordedRow>> {
+    let kind: String = r.get(4)?;
+    let pid: i64 = r.get(5)?;
+    let start: i64 = r.get(6)?;
+    let (Some(kind), Ok(pid), Ok(start_time)) = (
+        ProcessKind::parse(&kind),
+        u32::try_from(pid),
+        u64::try_from(start),
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(RecordedRow {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        workflow_id: r.get(2)?,
+        thread_id: r.get(3)?,
+        kind,
+        pid,
+        start_time,
+        boot_id: r.get(7)?,
+        group: r.get(8)?,
+    }))
+}
+
+/// What `processes.list` picked.
+struct Picked {
+    ids: Vec<i64>,
+    kept_live: u32,
+    limited: bool,
+}
+
+/// What may happen to one record, decided before anything is signalled.
+enum Check {
+    Done(Stopped),
+    Signal(Target),
+}
+
+/// Checks one record under the floors: the id, the start time and the boot must match.
+fn check(control: &dyn ProcessControl, row: &RecordedRow, boot: Option<&str>) -> Check {
+    if never_signalled(row.pid) {
+        return Check::Done(Stopped::Refused);
+    }
+    match (row.boot_id.as_deref(), boot) {
+        // Recorded under another boot: that process ended with it.
+        (Some(then), Some(now)) if then != now => return Check::Done(Stopped::AlreadyGone),
+        (Some(_), Some(_)) => {}
+        _ => return Check::Done(Stopped::Unverifiable),
+    }
+    match control.seen(row.pid) {
+        Seen::Gone => Check::Done(Stopped::AlreadyGone),
+        Seen::Unknown => Check::Done(Stopped::Unverifiable),
+        Seen::Alive(start) if start != row.start_time => Check::Done(Stopped::Reused),
+        // The group only when Tamma created it and the recorded process still leads it.
+        Seen::Alive(_) => Check::Signal(Target {
+            pid: row.pid,
+            group: row.group && control.group_of(row.pid) == Some(row.pid),
+        }),
+    }
+}
+
+/// What one `processes.stop` step may still wait, all waits together ([`Ceilings::total_stop_ms`]).
+/// A wait is charged in full when it is granted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StopBudget {
+    left_ms: u64,
+}
+
+impl StopBudget {
+    pub fn new(total_ms: u64) -> Self {
+        Self {
+            left_ms: total_ms.min(CEILINGS.total_stop_ms),
+        }
+    }
+
+    fn take(&mut self, ms: u64) -> Duration {
+        let granted = ms.min(self.left_ms);
+        self.left_ms -= granted;
+        Duration::from_millis(granted)
+    }
+}
+
+/// Stops a batch of processes [`check`] cleared: asks each one (`TERM`), waits once for all of
+/// them, then ends those still running (`KILL`) when the flow says so, each verified again
+/// right before. The waits come out of `budget`.
+pub fn stop_batch(
+    control: &dyn ProcessControl,
+    batch: &[(&RecordedRow, Target)],
+    ask: &StopParams,
+    budget: &mut StopBudget,
+) -> Vec<Stopped> {
+    let ask = ask.clamped();
+    let mut out: Vec<Option<Stopped>> = vec![None; batch.len()];
+    for (i, (row, target)) in batch.iter().enumerate() {
+        if control
+            .signal(*target, row.start_time, Signal::Term)
+            .is_err()
+        {
+            out[i] = Some(Stopped::SignalFailed);
+        }
+    }
+    let deadline = Instant::now() + budget.take(ask.grace_ms);
+    for (i, (row, _)) in batch.iter().enumerate() {
+        if out[i].is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if control.wait_gone(row.pid, row.start_time, left) {
+                out[i] = Some(Stopped::Stopped);
+            }
+        }
+    }
+    let mut killed = vec![false; batch.len()];
+    for (i, (row, target)) in batch.iter().enumerate() {
+        if out[i].is_some() {
+            continue;
+        }
+        if !ask.kill_after_grace {
+            out[i] = Some(Stopped::StillRunning);
+            continue;
+        }
+        // Checked again right before the kill: it may have ended, or its id been reused.
+        out[i] = match control.seen(row.pid) {
+            Seen::Alive(start) if start == row.start_time => {
+                if control
+                    .signal(*target, row.start_time, Signal::Kill)
+                    .is_err()
+                {
+                    Some(Stopped::SignalFailed)
+                } else {
+                    killed[i] = true;
+                    None
+                }
+            }
+            Seen::Alive(_) | Seen::Gone => Some(Stopped::Stopped),
+            Seen::Unknown => Some(Stopped::Unverifiable),
+        };
+    }
+    let deadline = Instant::now() + budget.take(ask.kill_confirm_ms);
+    for (i, (row, _)) in batch.iter().enumerate() {
+        if !killed[i] {
+            continue;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        out[i] = Some(if control.wait_gone(row.pid, row.start_time, left) {
+            Stopped::Killed
+        } else if control.seen(row.pid) == Seen::Unknown {
+            Stopped::Unverifiable
+        } else {
+            Stopped::StillRunning
+        });
+    }
+    out.into_iter()
+        .map(|o| o.unwrap_or(Stopped::StillRunning))
+        .collect()
+}
+
 impl Workflows {
     /// Installs the OS calls the stop primitives make (tests give their own).
-    pub fn set_process_control(&self, control: std::sync::Arc<dyn ProcessControl>) {
+    pub fn set_process_control(&self, control: Arc<dyn ProcessControl>) {
         *crate::service::lock(&self.process_control) = Some(control);
     }
 
-    fn process_control(&self) -> std::sync::Arc<dyn ProcessControl> {
+    pub(crate) fn process_control(&self) -> Arc<dyn ProcessControl> {
         crate::service::lock(&self.process_control)
             .clone()
-            .unwrap_or_else(|| std::sync::Arc::new(OsProcesses))
+            .unwrap_or_else(|| Arc::new(OsProcesses))
     }
 
-    /// Records a process Tamma started for `owner`'s run. `group`: it was started leading its
-    /// own process group, so a stop reaches its children too. Nothing is recorded (and so
-    /// nothing can be stopped later) without a start time, or for a process Tamma never
-    /// signals.
+    /// What records the programs run `workflow_id` starts.
+    pub fn run_recorder(&self, workflow_id: &str) -> Arc<dyn RecordSink> {
+        Arc::new(RunRecorder {
+            wf: self.clone(),
+            workflow_id: workflow_id.to_owned(),
+        })
+    }
+
+    /// The project and thread of a run, whichever engine runs it; `None` for no such run.
+    fn owner_of_run(&self, workflow_id: &str) -> Result<Option<(String, Option<String>)>> {
+        self.read(|c| {
+            let workflow = c
+                .query_row(
+                    "SELECT project_id, params FROM workflows WHERE workflow_id = ?1",
+                    [workflow_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            if let Some((project, params)) = workflow {
+                let params: Value = serde_json::from_str(&params).unwrap_or_default();
+                return Ok(Some((
+                    project,
+                    params["thread_id"].as_str().map(str::to_owned),
+                )));
+            }
+            for table in ["dev_runs", "requirements_runs"] {
+                let run = c
+                    .query_row(
+                        &format!("SELECT project_id, thread_id FROM {table} WHERE run_id = ?1"),
+                        [workflow_id],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                    )
+                    .optional()?;
+                if run.is_some() {
+                    return Ok(run);
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    /// Whether run `workflow_id` is going, whichever engine runs it.
+    pub(crate) fn run_is_live(&self, workflow_id: &str) -> Result<bool> {
+        self.read(|c| {
+            Ok(c.query_row(
+                &format!("SELECT {RUN_LIVE} FROM (SELECT ?1 AS workflow_id) p"),
+                [workflow_id],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// Records a program Tamma started for `owner`'s run, with `PROJECT.PROCESS.RECORDED`.
+    /// Nothing is recorded (and so nothing can be stopped later) without a start time, or for a
+    /// process Tamma never signals.
     pub fn record_process(
         &self,
         owner: ProcessOwner<'_>,
-        kind: ProcessKind,
-        anchor: tamma_providers::run_ports::ProcessAnchor,
-        group: bool,
+        spawned: &Spawned,
     ) -> Result<Option<RecordedProcess>> {
-        let Some(start) = anchor.start_time.and_then(|t| as_db(t.0)) else {
-            return Ok(None);
-        };
-        if never_signalled(anchor.pid) || owner.project_id.is_empty() {
+        let pid = spawned.pid();
+        if never_signalled(pid) || owner.project_id.is_empty() || owner.workflow_id.is_empty() {
             return Ok(None);
         }
+        let control = self.process_control();
+        let Some(start) = (match control.seen(pid) {
+            Seen::Alive(start) => as_db(start),
+            Seen::Gone | Seen::Unknown => None,
+        }) else {
+            return Ok(None);
+        };
+        let boot = control.boot_id();
         let now = self.now();
+        let kind = spawned.kind();
         let id = self.tx(|tx| {
             tx.execute(
                 "INSERT INTO recorded_processes
-                   (project_id, workflow_id, thread_id, kind, pid, start_time, process_group,
-                    recorded_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                   (project_id, workflow_id, thread_id, kind, pid, start_time, boot_id,
+                    process_group, recorded_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     owner.project_id,
                     owner.workflow_id,
                     owner.thread_id,
                     kind.as_str(),
-                    anchor.pid,
+                    pid,
                     start,
-                    group,
+                    boot,
+                    spawned.group(),
                     now
                 ],
             )?;
-            Ok(tx.last_insert_rowid())
+            let id = tx.last_insert_rowid();
+            ev(
+                RECORDED_EVENT,
+                json!({
+                    "projectId": owner.project_id,
+                    "workflowId": owner.workflow_id,
+                    "threadId": owner.thread_id,
+                    "recordId": id,
+                    "kind": kind,
+                    "group": spawned.group(),
+                    "bootKnown": boot.is_some(),
+                }),
+            )
+            .tag("projectId", owner.project_id)
+            .tag("workflowId", owner.workflow_id)
+            .emit(tx)?;
+            Ok(id)
         })?;
         Ok(Some(RecordedProcess {
             wf: self.clone(),
             id,
+            project_id: owner.project_id.to_owned(),
+            workflow_id: owner.workflow_id.to_owned(),
+            kind,
         }))
     }
 
-    /// The open rows of `project_id`, oldest first.
-    fn open_processes(&self, project_id: &str) -> Result<Vec<(RecordedRow, Option<String>)>> {
+    /// The open records of `project_id`, oldest first, each with whether its run is live.
+    fn open_records(&self, project_id: &str) -> Result<Vec<(RecordedRow, bool)>> {
         self.read(|c| {
-            let mut stmt = c.prepare(
-                "SELECT p.id, p.project_id, p.workflow_id, p.kind, p.pid, p.start_time,
-                        p.process_group, w.status
-                 FROM recorded_processes p LEFT JOIN workflows w ON w.workflow_id = p.workflow_id
-                 WHERE p.project_id = ?1 AND p.ended_at IS NULL ORDER BY p.id",
-            )?;
+            let mut stmt = c.prepare(&format!(
+                "SELECT {ROW_COLUMNS}, {RUN_LIVE} FROM recorded_processes p
+                 WHERE p.project_id = ?1 AND p.ended_at IS NULL ORDER BY p.id"
+            ))?;
             let rows = stmt
-                .query_map([project_id], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, i64>(5)?,
-                        r.get::<_, bool>(6)?,
-                        r.get::<_, Option<String>>(7)?,
-                    ))
-                })?
+                .query_map([project_id], |r| Ok((row_of(r)?, r.get::<_, bool>(9)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows
                 .into_iter()
-                .filter_map(
-                    |(id, project_id, workflow_id, kind, pid, start, group, status)| {
-                        Some((
-                            RecordedRow {
-                                id,
-                                project_id,
-                                workflow_id,
-                                kind: ProcessKind::parse(&kind)?,
-                                pid: u32::try_from(pid).ok()?,
-                                start_time: u64::try_from(start).ok()?,
-                                group,
-                            },
-                            status,
-                        ))
-                    },
-                )
+                .filter_map(|(row, live)| Some((row?, live)))
                 .collect())
         })
     }
 
-    /// One open row of `project_id` by its id.
-    fn open_process(&self, project_id: &str, id: i64) -> Result<Option<RecordedRow>> {
-        Ok(self
-            .open_processes(project_id)?
-            .into_iter()
-            .map(|(row, _)| row)
-            .find(|row| row.id == id))
+    /// One open record of `project_id`, by its id.
+    fn open_record(&self, project_id: &str, id: i64) -> Result<Option<RecordedRow>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                &format!(
+                    "SELECT {ROW_COLUMNS} FROM recorded_processes p
+                     WHERE p.id = ?1 AND p.project_id = ?2 AND p.ended_at IS NULL"
+                ),
+                params![id, project_id],
+                row_of,
+            )
+            .optional()?
+            .flatten())
+        })
     }
 
-    /// `processes.list`: the project's open rows the flow asks for. A read: nothing changes.
+    /// The open records of `project_id` the flow asks for, whose run has ended, leaving out
+    /// `skip`.
+    fn pick(&self, project_id: &str, ask: &ListParams, skip: &BTreeSet<i64>) -> Result<Picked> {
+        let ask = ask.clamped();
+        let mut picked = Picked {
+            ids: Vec::new(),
+            kept_live: 0,
+            limited: false,
+        };
+        for (row, live) in self.open_records(project_id)? {
+            if !ask.kinds.contains(&row.kind) || skip.contains(&row.id) {
+                continue;
+            }
+            if live {
+                picked.kept_live += 1;
+            } else if picked.ids.len() >= ask.max_processes as usize {
+                picked.limited = true;
+            } else {
+                picked.ids.push(row.id);
+            }
+        }
+        Ok(picked)
+    }
+
+    /// `processes.list`: the project's open records the flow asks for. A read: nothing changes.
     pub(crate) fn processes_list(&self, wf: &WorkflowRow, ask: &ListParams) -> Result<Step> {
         let ask = ask.clamped();
-        let live = |status: &Option<String>| {
-            status
-                .as_deref()
-                .is_some_and(|s| matches!(s, "running" | "waiting" | "escalated" | "pending"))
-        };
-        let mut picked: Vec<i64> = Vec::new();
-        let mut kept_live = 0u32;
-        let mut limited = false;
-        for (row, status) in self.open_processes(&wf.project_id)? {
-            if !ask.kinds.contains(&row.kind) {
-                continue;
-            }
-            if ask.owners == Owners::Ended && live(&status) {
-                kept_live += 1;
-                continue;
-            }
-            if picked.len() >= ask.max_processes as usize {
-                limited = true;
-                continue;
-            }
-            picked.push(row.id);
-        }
+        let picked = self.pick(&wf.project_id, &ask, &BTreeSet::new())?;
         Ok(done(json!({
             "outcome": "listed",
-            "picked": picked,
-            "count": picked.len(),
-            "kept_live": kept_live,
-            "limited": limited,
-            "applied": {
-                "kinds": ask.kinds.len(),
-                "owners": ask.owners,
-                "max_processes": ask.max_processes,
-            },
+            "picked": picked.ids,
+            "count": picked.ids.len(),
+            "kept_live": picked.kept_live,
+            "limited": picked.limited,
+            // What `processes.stop` lists again with.
+            "applied": ask,
         })))
     }
 
-    /// `processes.stop`: stops each row `processes.list` picked, one at a time, under the
-    /// floors in this module's header. Each one is an event.
+    /// `processes.stop`: stops the records `processes.list` picked (`listed`) under the floors
+    /// in this module's header, in one batch. Then it lists again, for records a run that
+    /// ended meanwhile left open, until none is new or [`Ceilings::passes`] is reached. Each
+    /// process is a `STOPPING` event before any signal and a `STOPPED` event after.
     pub(crate) fn processes_stop(
         &self,
         wf: &WorkflowRow,
         stage_id: &str,
+        stamp: &FlowStamp,
+        listed: &Value,
         ask: &StopParams,
     ) -> Result<Step> {
         let ask = ask.clamped();
-        let listed = crate::shared_flows::output_of(wf, "processes.list");
-        let picked: Vec<i64> = listed["picked"]
+        let list: ListParams = serde_json::from_value(listed["applied"].clone()).map_err(|_| {
+            WorkflowError::invalid("processes.stop needs the output of processes.list before it")
+        })?;
+        let mut ids: Vec<i64> = listed["picked"]
             .as_array()
             .map(|ids| ids.iter().filter_map(Value::as_i64).collect())
             .unwrap_or_default();
         let control = self.process_control();
-        let stamp = crate::shared_flows::stamp(wf);
+        let mut budget = StopBudget::new(CEILINGS.total_stop_ms);
+        let mut tried = BTreeSet::new();
         let mut counts = serde_json::Map::new();
-        for id in picked {
-            // Read again: the row must still be open and the run's own project's.
-            let Some(row) = self.open_process(&wf.project_id, id)? else {
-                continue;
-            };
-            let how = stop_one(control.as_ref(), &row, &ask);
-            let now = self.now();
-            self.tx(|tx| {
-                if let Some(end) = how.end() {
-                    tx.execute(
-                        "UPDATE recorded_processes SET ended_at = ?2, end_reason = ?3
-                         WHERE id = ?1 AND ended_at IS NULL",
-                        params![row.id, now, end],
-                    )?;
-                }
-                ev(
-                    STOPPED_EVENT,
-                    json!({
-                        "projectId": wf.project_id,
-                        "workflowId": wf.workflow_id,
-                        "stepId": stage_id,
-                        "flowId": stamp.flow_id,
-                        "flowVersion": stamp.flow_version,
-                        "trigger": stamp.trigger,
-                        "recordId": row.id,
-                        "kind": row.kind,
-                        "ownerWorkflowId": row.workflow_id,
-                        "outcome": how,
-                    }),
-                )
-                .tag("projectId", &wf.project_id)
-                .tag("workflowId", &wf.workflow_id)
-                .emit(tx)
-            })?;
-            let n = counts.entry(how.as_str()).or_insert(json!(0));
-            *n = json!(n.as_u64().unwrap_or(0) + 1);
+        let mut passes = 0;
+        loop {
+            passes += 1;
+            tried.extend(ids.iter().copied());
+            for how in self.stop_records(wf, stage_id, stamp, &ids, &ask, &*control, &mut budget)? {
+                let n = counts.entry(how.as_str()).or_insert(json!(0));
+                *n = json!(n.as_u64().unwrap_or(0) + 1);
+            }
+            if passes >= CEILINGS.passes {
+                break;
+            }
+            // A run that ended meanwhile joined this run of the flow: its records are new.
+            ids = self.pick(&wf.project_id, &list, &tried)?.ids;
+            if ids.is_empty() {
+                break;
+            }
         }
         Ok(done(json!({
             "outcome": "done",
             "counts": counts,
+            "passes": passes,
             "applied": {
                 "grace_ms": ask.grace_ms,
                 "kill_after_grace": ask.kill_after_grace,
@@ -617,10 +966,105 @@ impl Workflows {
         })))
     }
 
+    /// One pass of `processes.stop` over the records `ids`.
+    #[allow(clippy::too_many_arguments)]
+    fn stop_records(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        stamp: &FlowStamp,
+        ids: &[i64],
+        ask: &StopParams,
+        control: &dyn ProcessControl,
+        budget: &mut StopBudget,
+    ) -> Result<Vec<Stopped>> {
+        let boot = control.boot_id();
+        let mut rows = Vec::new();
+        for id in ids {
+            // Read again: the record must still be open and the run's own project's.
+            if let Some(row) = self.open_record(&wf.project_id, *id)? {
+                let check = check(control, &row, boot.as_deref());
+                rows.push((row, check));
+            }
+        }
+        let payload = |row: &RecordedRow| {
+            json!({
+                "projectId": wf.project_id,
+                "workflowId": wf.workflow_id,
+                "stepId": stage_id,
+                "flowId": stamp.flow_id,
+                "flowVersion": stamp.flow_version,
+                "trigger": stamp.trigger,
+                "recordId": row.id,
+                "kind": row.kind,
+                "ownerWorkflowId": row.workflow_id,
+            })
+        };
+        // The intent first: a batch whose intent cannot be written signals nothing.
+        self.tx(|tx| {
+            for (row, check) in &rows {
+                if let Check::Signal(target) = check {
+                    let mut p = payload(row);
+                    p["group"] = json!(target.group);
+                    ev(STOPPING_EVENT, p)
+                        .tag("projectId", &wf.project_id)
+                        .tag("workflowId", &wf.workflow_id)
+                        .emit(tx)?;
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| {
+            WorkflowError::invalid(format!(
+                "processes.stop could not record what it was about to stop, so it stopped nothing: {e}"
+            ))
+        })?;
+        let batch: Vec<(&RecordedRow, Target)> = rows
+            .iter()
+            .filter_map(|(row, check)| match check {
+                Check::Signal(target) => Some((row, *target)),
+                Check::Done(_) => None,
+            })
+            .collect();
+        let mut signalled = stop_batch(control, &batch, ask, budget).into_iter();
+        let outcomes: Vec<(&RecordedRow, Stopped)> = rows
+            .iter()
+            .map(|(row, check)| match check {
+                Check::Done(how) => (row, *how),
+                Check::Signal(_) => (row, signalled.next().unwrap_or(Stopped::StillRunning)),
+            })
+            .collect();
+        let now = self.now();
+        self.tx(|tx| {
+            for (row, how) in &outcomes {
+                if let Some(end) = how.end() {
+                    tx.execute(
+                        "UPDATE recorded_processes SET ended_at = ?2, end_reason = ?3
+                         WHERE id = ?1 AND ended_at IS NULL",
+                        params![row.id, now, end],
+                    )?;
+                }
+                let mut p = payload(row);
+                p["outcome"] = json!(how);
+                ev(STOPPED_EVENT, p)
+                    .tag("projectId", &wf.project_id)
+                    .tag("workflowId", &wf.workflow_id)
+                    .emit(tx)?;
+            }
+            Ok(())
+        })?;
+        Ok(outcomes.into_iter().map(|(_, how)| how).collect())
+    }
+
     /// `processes.report`: the run's result in counts, as `PROJECT.PROCESSES.STOPPED`.
-    pub(crate) fn processes_report(&self, wf: &WorkflowRow, stage_id: &str) -> Result<Step> {
-        let listed = crate::shared_flows::output_of(wf, "processes.list");
-        let stopped = crate::shared_flows::output_of(wf, "processes.stop");
+    pub(crate) fn processes_report(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        stamp: &FlowStamp,
+        listed: &Value,
+        stopped: &Value,
+    ) -> Result<Step> {
         let n = |how: Stopped| stopped["counts"][how.as_str()].as_u64().unwrap_or(0);
         let left = n(Stopped::Unverifiable) + n(Stopped::SignalFailed) + n(Stopped::StillRunning);
         let ended = n(Stopped::Stopped) + n(Stopped::Killed);
@@ -637,7 +1081,6 @@ impl Workflows {
         for how in Stopped::ALL {
             counts.insert(how.as_str().into(), json!(n(how)));
         }
-        let stamp = crate::shared_flows::stamp(wf);
         self.tx(|tx| {
             ev(
                 REPORT_EVENT,
@@ -652,6 +1095,7 @@ impl Workflows {
                     "listed": listed["count"],
                     "keptLive": listed["kept_live"],
                     "limited": listed["limited"],
+                    "passes": stopped["passes"],
                     "counts": counts,
                 }),
             )
@@ -663,7 +1107,7 @@ impl Workflows {
     }
 
     /// After a run ends: when it left recorded processes open, the stop flow starts for its
-    /// project (`run-ended`). A run of a shared flow starts none.
+    /// project (`run-ended`). A run that starts none starts nothing.
     pub(crate) fn stop_left_processes(&self, workflow_id: &str) {
         let project: Result<Option<String>> = self.read(|c| {
             Ok(c.query_row(
@@ -713,52 +1157,6 @@ impl Workflows {
     }
 }
 
-/// Stops one recorded process under the floors; never touches a process whose id and start
-/// time do not both match the row.
-pub fn stop_one(control: &dyn ProcessControl, row: &RecordedRow, ask: &StopParams) -> Stopped {
-    if never_signalled(row.pid) {
-        return Stopped::Refused;
-    }
-    match control.seen(row.pid) {
-        Seen::Gone => return Stopped::AlreadyGone,
-        Seen::Unknown => return Stopped::Unverifiable,
-        Seen::Alive(start) if start != row.start_time => return Stopped::Reused,
-        Seen::Alive(_) => {}
-    }
-    // The group only while the recorded process still leads it; otherwise the process alone.
-    let target = Target {
-        pid: row.pid,
-        group: row.group && control.group_of(row.pid) == Some(row.pid),
-    };
-    if control.signal(target, Signal::Term).is_err() {
-        return Stopped::SignalFailed;
-    }
-    if control.wait_gone(row.pid, row.start_time, Duration::from_millis(ask.grace_ms)) {
-        return Stopped::Stopped;
-    }
-    if !ask.kill_after_grace {
-        return Stopped::StillRunning;
-    }
-    // Checked again right before the kill: it may have ended, or its id been reused, meanwhile.
-    match control.seen(row.pid) {
-        Seen::Alive(start) if start == row.start_time => {}
-        Seen::Alive(_) | Seen::Gone => return Stopped::Stopped,
-        Seen::Unknown => return Stopped::Unverifiable,
-    }
-    if control.signal(target, Signal::Kill).is_err() {
-        return Stopped::SignalFailed;
-    }
-    if control.wait_gone(
-        row.pid,
-        row.start_time,
-        Duration::from_millis(ask.kill_confirm_ms),
-    ) {
-        Stopped::Killed
-    } else {
-        Stopped::StillRunning
-    }
-}
-
 fn done(output: Value) -> Step {
     Step::Done {
         capture: None,
@@ -772,57 +1170,70 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    /// A scripted OS: what each id is, and every signal sent.
-    #[derive(Debug, Default)]
+    /// A scripted OS: what the process is now, what a signal makes of it, and every signal
+    /// and wait.
+    #[derive(Debug)]
     struct Fake {
-        seen: Mutex<Vec<Seen>>,
+        now: Mutex<Seen>,
         group: Option<u32>,
-        /// What a `TERM` does: the process ends.
-        ends_on_term: bool,
+        /// What the process is after a `TERM` (`None`: unchanged).
+        after_term: Option<Seen>,
+        /// What the process is after a `KILL` (`None`: unchanged).
+        after_kill: Option<Seen>,
         refuse_signals: bool,
-        /// What the OS says once a wait is over.
-        after_wait: Option<Seen>,
+        boot: Option<String>,
         sent: Mutex<Vec<(Target, Signal)>>,
+        waits: Mutex<Vec<Duration>>,
     }
 
     impl Fake {
         fn alive(start: u64) -> Self {
             Self {
-                seen: Mutex::new(vec![Seen::Alive(start)]),
-                ..Self::default()
+                now: Mutex::new(Seen::Alive(start)),
+                group: None,
+                after_term: None,
+                after_kill: Some(Seen::Gone),
+                refuse_signals: false,
+                boot: Some("boot-1".into()),
+                sent: Mutex::new(Vec::new()),
+                waits: Mutex::new(Vec::new()),
             }
-        }
-        fn now(&self) -> Seen {
-            *self.seen.lock().unwrap().last().unwrap()
         }
         fn sent(&self) -> Vec<(Target, Signal)> {
             self.sent.lock().unwrap().clone()
+        }
+        fn waits(&self) -> Vec<Duration> {
+            self.waits.lock().unwrap().clone()
         }
     }
 
     impl ProcessControl for Fake {
         fn seen(&self, _pid: u32) -> Seen {
-            self.now()
+            *self.now.lock().unwrap()
         }
         fn group_of(&self, _pid: u32) -> Option<u32> {
             self.group
         }
-        fn signal(&self, target: Target, signal: Signal) -> std::io::Result<()> {
-            if self.refuse_signals {
+        fn signal(&self, target: Target, start: u64, signal: Signal) -> std::io::Result<()> {
+            if self.refuse_signals || self.seen(target.pid) != Seen::Alive(start) {
                 return Err(std::io::ErrorKind::PermissionDenied.into());
             }
             self.sent.lock().unwrap().push((target, signal));
-            if signal == Signal::Kill || self.ends_on_term {
-                self.seen.lock().unwrap().push(Seen::Gone);
+            let next = match signal {
+                Signal::Term => self.after_term,
+                Signal::Kill => self.after_kill,
+            };
+            if let Some(next) = next {
+                *self.now.lock().unwrap() = next;
             }
             Ok(())
         }
-        fn wait_gone(&self, _pid: u32, start: u64, _within: Duration) -> bool {
-            let gone = self.now() != Seen::Alive(start);
-            if let Some(next) = self.after_wait {
-                self.seen.lock().unwrap().push(next);
-            }
-            gone
+        fn wait_gone(&self, pid: u32, start: u64, within: Duration) -> bool {
+            self.waits.lock().unwrap().push(within);
+            self.seen(pid).gone_for(start)
+        }
+        fn boot_id(&self) -> Option<String> {
+            self.boot.clone()
         }
     }
 
@@ -836,11 +1247,26 @@ mod tests {
         RecordedRow {
             id: 1,
             project_id: "proj".into(),
-            workflow_id: Some("wf".into()),
+            workflow_id: "wf".into(),
+            thread_id: None,
             kind: ProcessKind::Preview,
             pid,
             start_time: start,
+            boot_id: Some("boot-1".into()),
             group,
+        }
+    }
+
+    /// The whole stop of one record, as `processes.stop` does it.
+    fn stop_one(os: &Fake, row: &RecordedRow, ask: &StopParams) -> Stopped {
+        match check(os, row, os.boot.as_deref()) {
+            Check::Done(how) => how,
+            Check::Signal(target) => stop_batch(
+                os,
+                &[(row, target)],
+                ask,
+                &mut StopBudget::new(CEILINGS.total_stop_ms),
+            )[0],
         }
     }
 
@@ -854,53 +1280,74 @@ mod tests {
 
     #[test]
     fn an_id_whose_start_time_cannot_be_read_is_never_signalled() {
-        let os = Fake {
-            seen: Mutex::new(vec![Seen::Unknown]),
-            ..Fake::default()
-        };
+        let os = Fake::alive(1);
+        *os.now.lock().unwrap() = Seen::Unknown;
+        assert_eq!(
+            stop_one(&os, &row(4242, 111, true), &ASK),
+            Stopped::Unverifiable
+        );
+        assert!(os.sent().is_empty());
+        assert_eq!(Stopped::Unverifiable.end(), None);
+    }
+
+    #[test]
+    fn a_record_from_another_boot_is_gone_and_an_unknown_boot_is_never_signalled() {
+        // The machine restarted since: whatever has the id now is not the recorded process.
+        let mut os = Fake::alive(111);
+        os.boot = Some("boot-2".into());
+        assert_eq!(
+            stop_one(&os, &row(4242, 111, false), &ASK),
+            Stopped::AlreadyGone
+        );
+        // This boot cannot be read: nothing can be matched.
+        os.boot = None;
         assert_eq!(
             stop_one(&os, &row(4242, 111, false), &ASK),
             Stopped::Unverifiable
         );
+        // Nor when the record has no boot.
+        os.boot = Some("boot-1".into());
+        let mut unbooted = row(4242, 111, false);
+        unbooted.boot_id = None;
+        assert_eq!(stop_one(&os, &unbooted, &ASK), Stopped::Unverifiable);
         assert!(os.sent().is_empty());
     }
 
     #[test]
     fn the_daemon_and_the_first_processes_are_never_signalled() {
-        let os = Fake::alive(111);
         for pid in [0, 1, std::process::id()] {
-            assert_eq!(stop_one(&os, &row(pid, 111, false), &ASK), Stopped::Refused);
+            let os = Fake::alive(111);
+            assert_eq!(stop_one(&os, &row(pid, 111, true), &ASK), Stopped::Refused);
+            assert!(os.sent().is_empty());
         }
-        assert!(os.sent().is_empty());
     }
 
     #[test]
     fn a_process_is_asked_first_and_ends_without_a_kill() {
-        let os = Fake {
-            ends_on_term: true,
-            group: Some(4242),
-            ..Fake::alive(111)
-        };
-        assert_eq!(stop_one(&os, &row(4242, 111, true), &ASK), Stopped::Stopped);
-        let group = Target {
-            pid: 4242,
-            group: true,
-        };
-        assert_eq!(os.sent(), [(group, Signal::Term)]);
+        let mut os = Fake::alive(111);
+        os.after_term = Some(Seen::Gone);
+        assert_eq!(
+            stop_one(&os, &row(4242, 111, false), &ASK),
+            Stopped::Stopped
+        );
+        assert_eq!(
+            os.sent(),
+            [(
+                Target {
+                    pid: 4242,
+                    group: false
+                },
+                Signal::Term
+            )]
+        );
     }
 
     #[test]
     fn a_process_still_running_after_the_wait_is_killed() {
-        let os = Fake {
-            group: Some(4242),
-            ..Fake::alive(111)
-        };
-        assert_eq!(stop_one(&os, &row(4242, 111, true), &ASK), Stopped::Killed);
-        let group = Target {
-            pid: 4242,
-            group: true,
-        };
-        assert_eq!(os.sent(), [(group, Signal::Term), (group, Signal::Kill)]);
+        let os = Fake::alive(111);
+        assert_eq!(stop_one(&os, &row(4242, 111, false), &ASK), Stopped::Killed);
+        let signals: Vec<Signal> = os.sent().into_iter().map(|(_, s)| s).collect();
+        assert_eq!(signals, [Signal::Term, Signal::Kill]);
     }
 
     #[test]
@@ -918,70 +1365,148 @@ mod tests {
     }
 
     #[test]
-    fn the_group_is_signalled_only_while_the_process_leads_it() {
-        // It left its group (or never led one): only the process itself is asked.
-        let os = Fake {
-            ends_on_term: true,
-            group: Some(7),
-            ..Fake::alive(111)
-        };
+    fn the_group_is_signalled_only_when_tamma_made_it_and_the_process_leads_it() {
+        let mut os = Fake::alive(111);
+        os.group = Some(4242);
         stop_one(&os, &row(4242, 111, true), &ASK);
-        let alone = Target {
-            pid: 4242,
-            group: false,
-        };
-        assert_eq!(os.sent(), [(alone, Signal::Term)]);
+        assert!(os.sent().iter().all(|(t, _)| t.group));
+        // It no longer leads its group: the process alone.
+        let mut os = Fake::alive(111);
+        os.group = Some(99);
+        stop_one(&os, &row(4242, 111, true), &ASK);
+        assert!(os.sent().iter().all(|(t, _)| !t.group));
+        // Tamma did not start it leading a group: the process alone, even if it leads one now.
+        let mut os = Fake::alive(111);
+        os.group = Some(4242);
+        stop_one(&os, &row(4242, 111, false), &ASK);
+        assert!(os.sent().iter().all(|(t, _)| !t.group));
     }
 
     #[test]
     fn an_id_reused_during_the_wait_is_not_killed() {
-        // Alive through the TERM and the wait; by the look before the kill, another process
-        // has the id.
-        let os = Fake {
-            after_wait: Some(Seen::Alive(999)),
-            ..Fake::alive(111)
-        };
+        // Asked, it ended, and a new process took its id before the check before the kill.
+        let mut os = Fake::alive(111);
+        os.after_term = Some(Seen::Alive(999));
         assert_eq!(
             stop_one(&os, &row(4242, 111, false), &ASK),
             Stopped::Stopped
         );
-        let alone = Target {
-            pid: 4242,
-            group: false,
-        };
-        assert_eq!(os.sent(), [(alone, Signal::Term)], "never a kill");
+        assert_eq!(os.sent().len(), 1, "no kill: {:?}", os.sent());
+    }
+
+    #[test]
+    fn a_process_the_os_stops_seeing_after_the_term_is_unverifiable_not_gone() {
+        // After the `TERM` the OS cannot say: not counted gone, never killed, the record open.
+        let mut os = Fake::alive(111);
+        os.after_term = Some(Seen::Unknown);
+        let how = stop_one(&os, &row(4242, 111, false), &ASK);
+        assert_eq!(how, Stopped::Unverifiable);
+        assert_eq!(os.sent().len(), 1, "{:?}", os.sent());
+        assert_eq!(how.end(), None);
+    }
+
+    #[test]
+    fn a_process_the_os_stops_seeing_after_the_kill_is_unverifiable_not_killed() {
+        let mut os = Fake::alive(111);
+        os.after_kill = Some(Seen::Unknown);
+        let how = stop_one(&os, &row(4242, 111, false), &ASK);
+        assert_eq!(how, Stopped::Unverifiable);
+        assert_eq!(how.end(), None);
     }
 
     #[test]
     fn a_refused_signal_is_said_and_the_row_stays_open() {
-        let os = Fake {
-            refuse_signals: true,
-            ..Fake::alive(111)
-        };
+        let mut os = Fake::alive(111);
+        os.refuse_signals = true;
         let how = stop_one(&os, &row(4242, 111, false), &ASK);
         assert_eq!(how, Stopped::SignalFailed);
         assert_eq!(how.end(), None);
     }
 
     #[test]
-    fn a_flow_asking_for_more_than_the_ceilings_gets_the_ceilings() {
+    fn a_batch_is_asked_at_once_and_waited_for_once() {
+        let os = Fake::alive(111);
+        let (a, b) = (row(4242, 111, false), row(4343, 111, false));
+        let target = |pid| Target { pid, group: false };
+        let out = stop_batch(
+            &os,
+            &[(&a, target(4242)), (&b, target(4343))],
+            &StopParams {
+                kill_after_grace: false,
+                ..ASK
+            },
+            &mut StopBudget::new(CEILINGS.total_stop_ms),
+        );
+        assert_eq!(out, [Stopped::StillRunning, Stopped::StillRunning]);
+        // Both were asked before any wait: one grace for the batch, not one each.
+        let sent = os.sent();
+        assert_eq!(sent.len(), 2);
+        let waits = os.waits();
+        assert_eq!(waits.len(), 2);
+        assert!(waits
+            .iter()
+            .all(|w| *w <= Duration::from_millis(ASK.grace_ms)));
+    }
+
+    #[test]
+    fn every_wait_together_is_capped() {
+        // Only a second is left of the step's waits: the grace gets that, the kill none.
+        let os = Fake::alive(111);
+        let r = row(4242, 111, false);
+        let out = stop_batch(
+            &os,
+            &[(
+                &r,
+                Target {
+                    pid: 4242,
+                    group: false,
+                },
+            )],
+            &StopParams {
+                grace_ms: 30_000,
+                kill_after_grace: true,
+                kill_confirm_ms: 5_000,
+            },
+            &mut StopBudget::new(1_000),
+        );
+        assert_eq!(out, [Stopped::Killed]);
+        let waits = os.waits();
+        assert!(waits[0] <= Duration::from_millis(1_000), "{waits:?}");
+        assert_eq!(waits[1], Duration::ZERO);
+        // The budget itself never grants more than the code's total.
+        assert_eq!(
+            StopBudget::new(u64::MAX),
+            StopBudget::new(CEILINGS.total_stop_ms)
+        );
+    }
+
+    #[test]
+    fn a_flow_asking_for_more_than_the_ceilings_gets_the_ceilings_and_no_less_than_the_floor() {
         let ask = StopParams {
-            grace_ms: 600_000,
+            grace_ms: u64::MAX,
             kill_after_grace: true,
-            kill_confirm_ms: 60_000,
+            kill_confirm_ms: u64::MAX,
         }
         .clamped();
         assert_eq!(ask.grace_ms, CEILINGS.grace_ms);
         assert_eq!(ask.kill_confirm_ms, CEILINGS.kill_confirm_ms);
+        // No grace at all is not a stop that asks first: the floor holds.
+        let ask = StopParams { grace_ms: 0, ..ASK }.clamped();
+        assert_eq!(ask.grace_ms, MIN_GRACE_MS);
         let list = ListParams {
             kinds: vec![ProcessKind::Preview],
-            owners: Owners::Ended,
-            max_processes: 10_000,
+            max_processes: u32::MAX,
         }
         .clamped();
         assert_eq!(list.max_processes, CEILINGS.max_processes);
-        // Less than a ceiling applies as asked.
-        assert_eq!(ASK.clamped(), ASK);
+    }
+
+    #[test]
+    fn unknown_is_never_gone() {
+        assert!(Seen::Gone.gone_for(1));
+        assert!(Seen::Alive(2).gone_for(1));
+        assert!(!Seen::Alive(1).gone_for(1));
+        assert!(!Seen::Unknown.gone_for(1));
     }
 
     #[test]
@@ -989,7 +1514,7 @@ mod tests {
         for how in Stopped::ALL {
             assert_eq!(json!(how), json!(how.as_str()));
         }
-        let closes: Vec<&str> = Stopped::ALL.iter().filter_map(|h| h.end()).collect();
-        assert_eq!(closes, ["stopped", "killed", "gone", "reused", "refused"]);
+        let closing: Vec<_> = Stopped::ALL.into_iter().filter_map(Stopped::end).collect();
+        assert_eq!(closing, ["stopped", "killed", "gone", "reused", "refused"]);
     }
 }

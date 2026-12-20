@@ -3621,13 +3621,20 @@ impl Workflows {
     /// Drives a workflow until it waits, finishes or fails. Single driver per workflow: a
     /// concurrent call requests another pass and waits for the active driver. A run that
     /// ended leaving processes it recorded open starts `project.processes.stop`.
+    ///
+    /// Every long-lived program the run starts meanwhile is recorded for it
+    /// ([`tamma_core::long_lived`]).
     pub fn drive(&self, workflow_id: &str) -> Result<String> {
-        let status = self.drive_until_settled(workflow_id)?;
-        if !matches!(
-            status.as_str(),
-            "running" | "waiting" | "escalated" | "pending"
-        ) {
-            self.stop_left_processes(workflow_id);
+        let status = tamma_core::long_lived::recording(self.run_recorder(workflow_id), || {
+            self.drive_until_settled(workflow_id)
+        })?;
+        match self.run_is_live(workflow_id) {
+            Ok(true) => {}
+            Ok(false) => self.stop_left_processes(workflow_id),
+            Err(e) => tracing::warn!(
+                code = e.stable_code().unwrap_or("internal"),
+                "whether the run ended was not read"
+            ),
         }
         Ok(status)
     }

@@ -303,7 +303,7 @@ fn a_version_this_engine_cannot_run_turns_the_flow_off_and_says_which() {
     .unwrap();
     let mut newer: serde_json::Value = serde_json::from_str(&shipped).unwrap();
     newer["version"] = json!("2.0.0");
-    newer["requires"]["engine"] = json!(">=2");
+    newer["requires"]["engine"] = json!(">=3");
     let newer = newer.to_string();
     let flows = load(&[(REPOS_DISCOVER, &shipped), (REPOS_DISCOVER, &newer)]);
     let refused = wf
@@ -320,7 +320,7 @@ fn a_version_this_engine_cannot_run_turns_the_flow_off_and_says_which() {
     assert_eq!(off[0]["flowVersion"], "2.0.0");
     assert_eq!(
         off[0]["reason"],
-        "project.repos.discover 2.0.0 needs engine >=2; this engine is 1"
+        "project.repos.discover 2.0.0 needs engine >=3; this engine is 2"
     );
 }
 
