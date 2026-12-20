@@ -3639,20 +3639,26 @@ impl Workflows {
     }
 
     /// Drives a workflow until it waits, finishes or fails. Single driver per workflow: a
-    /// concurrent call requests another pass and waits for the active driver. A run that
-    /// ended leaving processes it recorded open starts `project.processes.stop`.
-    ///
-    /// Every long-lived program the run starts meanwhile is recorded for it
-    /// ([`tamma_core::long_lived`]).
+    /// concurrent call requests another pass and waits for the active driver. The id says
+    /// which engine runs it; a caller that knows the engine uses [`Self::recorded_drive`].
     pub fn drive(&self, workflow_id: &str) -> Result<String> {
+        self.recorded_drive(workflow_id, || self.drive_until_settled(workflow_id))
+    }
+
+    /// Runs `drive`, a drive of `run_id` by whichever engine runs it. Every long-lived program
+    /// the run starts meanwhile is recorded for it ([`tamma_core::long_lived`]), and a run that
+    /// ended leaving processes it recorded open starts `project.processes.stop`.
+    pub(crate) fn recorded_drive(
+        &self,
+        run_id: &str,
+        drive: impl FnOnce() -> Result<String>,
+    ) -> Result<String> {
         // Looked at however the drive ends, an error included.
         let _left_processes = AfterDrive {
             wf: self,
-            workflow_id,
+            workflow_id: run_id,
         };
-        tamma_core::long_lived::recording(self.run_recorder(workflow_id), || {
-            self.drive_until_settled(workflow_id)
-        })
+        tamma_core::long_lived::recording(self.run_recorder(run_id), drive)
     }
 
     fn drive_until_settled(&self, workflow_id: &str) -> Result<String> {
