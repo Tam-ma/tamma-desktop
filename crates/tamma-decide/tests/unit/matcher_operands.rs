@@ -81,7 +81,11 @@ fn repository_fetch_and_push_urls_are_read_into_separate_ordered_lists() {
             &mut fetch,
             &mut push,
             Instant::now() + Duration::from_secs(60),
-            &mut super::GitConfigIncludes::new(None, None),
+            &mut super::GitConfigIncludes::new(
+                Vec::new(),
+                None,
+                Instant::now() + Duration::from_secs(60),
+            ),
         );
         assert!(!incomplete);
         if collect {
@@ -1312,7 +1316,9 @@ fn when_only_a_run_root_is_known_the_activity_view_places_the_next_command_in_th
 /// `gitdir:` and `onbranch:` patterns match as git's `wildmatch` with `WM_PATHNAME` does.
 #[test]
 fn git_wildmatch_follows_gits_pathname_rules() {
-    use super::git_wildmatch as wm;
+    use std::time::{Duration, Instant};
+    let later = Instant::now() + Duration::from_secs(60);
+    let wm = |p: &str, t: &str, icase: bool| super::git_wildmatch(p, t, icase, later);
     let yes = [
         ("/home/me/work/**", "/home/me/work/repo/.git", false),
         ("**/repo/.git", "/home/me/work/repo/.git", false),
@@ -1347,4 +1353,54 @@ fn git_wildmatch_follows_gits_pathname_rules() {
     // What it does not handle fails closed instead of guessing.
     assert_eq!(wm("/home/[[:alpha:]]ork/**", "/home/work/x", false), None);
     assert_eq!(wm(&"a".repeat(5000), "a", false), None);
+    assert_eq!(
+        wm(&"*a".repeat(33), "a", false),
+        None,
+        "more than 32 runs of `*`"
+    );
+    assert_eq!(wm(&"*a".repeat(32), &"a".repeat(32), false), Some(true));
+    // A `*` past the walk deadline stops matching and fails closed.
+    assert_eq!(
+        super::git_wildmatch("/home/*/x", "/home/me/x", false, Instant::now()),
+        None
+    );
+}
+
+/// `gitdir:` resolves its pattern's prefix as git does: through links, keeping each other name
+/// as written, so the match stays case-sensitive on a case-insensitive disk.
+#[cfg(unix)]
+#[test]
+fn git_real_path_resolves_links_and_keeps_case() {
+    let root = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(root.path()).unwrap();
+    std::fs::create_dir_all(base.join("work/repo")).unwrap();
+    std::os::unix::fs::symlink(base.join("work"), base.join("link")).unwrap();
+    std::os::unix::fs::symlink("work", base.join("rel")).unwrap();
+
+    assert_eq!(
+        super::git_real_path(&base.join("link/repo")),
+        Some(base.join("work/repo"))
+    );
+    assert_eq!(
+        super::git_real_path(&base.join("rel/repo")),
+        Some(base.join("work/repo"))
+    );
+    assert_eq!(
+        super::git_real_path(&base.join("work/./x/../repo")),
+        None,
+        "a missing folder on the way gives None"
+    );
+    assert_eq!(
+        super::git_real_path(&base.join("work/repo/..")),
+        Some(base.join("work"))
+    );
+    // A case-insensitive disk finds `WORK`, but the name stays as written.
+    if std::fs::metadata(base.join("WORK")).is_ok() {
+        assert_eq!(
+            super::git_real_path(&base.join("WORK")),
+            Some(base.join("WORK"))
+        );
+    }
+    std::os::unix::fs::symlink("loop", base.join("loop")).unwrap();
+    assert_eq!(super::git_real_path(&base.join("loop")), None, "link loop");
 }

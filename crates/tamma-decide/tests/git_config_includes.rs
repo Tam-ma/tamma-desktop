@@ -238,23 +238,20 @@ fn include_if_gitdir_i_ignores_case_and_gitdir_does_not() {
 }
 
 #[test]
-fn include_if_onbranch_follows_the_checked_out_branch() {
-    let f = Fixture::new("onbranch");
-    f.write("outside.inc", &f.to_outside());
-    f.write(
-        ".gitconfig",
-        "[includeIf \"onbranch:main\"]\n\tpath = outside.inc\n",
-    );
-    let (id, lv) = f.fetch_level();
-    assert_eq!(lv, 101, "onbranch:main: got {id} ({lv})");
-
-    let g = Fixture::new("onbranch-no");
-    g.write("outside.inc", &g.to_outside());
-    g.write(
-        ".gitconfig",
-        "[includeIf \"onbranch:release/\"]\n\tpath = outside.inc\n",
-    );
-    assert_eq!(g.fetch_level(), ("git.fetch".to_owned(), 3), "other branch");
+fn include_if_onbranch_applies_whatever_the_branch() {
+    // The same command can switch branches before git reads its config
+    // (`git checkout -b release/x && git fetch origin`), so the branch checked out now says
+    // nothing: an `onbranch:` include applies whether it matches today or not.
+    for (tag, pattern) in [("onbranch", "main"), ("onbranch-other", "release/")] {
+        let f = Fixture::new(tag);
+        f.write("outside.inc", &f.to_outside());
+        f.write(
+            ".gitconfig",
+            &format!("[includeIf \"onbranch:{pattern}\"]\n\tpath = outside.inc\n"),
+        );
+        let (id, lv) = f.fetch_level();
+        assert_eq!(lv, 101, "onbranch:{pattern}: got {id} ({lv})");
+    }
 }
 
 #[test]
@@ -412,4 +409,61 @@ fn an_include_tamma_cannot_follow_still_counts_as_a_hook() {
         lv > base,
         "unfollowable include: got {id} ({lv}), want above a followed one: {base_id} ({base})"
     );
+}
+
+#[test]
+fn an_include_the_agent_may_write_first_fails_closed() {
+    // A file in the run (or project) can be written by the same command before git reads it
+    // (`echo '[core]hooksPath=…' > shared.gitconfig && git checkout -b x`), so what it holds now
+    // says nothing. That holds whether it exists yet or not.
+    for (tag, exists) in [("run-incl", true), ("run-incl-missing", false)] {
+        let f = Fixture::new(tag);
+        if exists {
+            std::fs::write(
+                f.repo.join("shared.gitconfig"),
+                "[user]\n\tname = Someone\n",
+            )
+            .unwrap();
+        }
+        let cfg = f.repo.join(".git/config");
+        let mut text = std::fs::read_to_string(&cfg).unwrap();
+        text.push_str("[include]\n\tpath = ../shared.gitconfig\n");
+        std::fs::write(&cfg, text).unwrap();
+        assert_fails_closed(&f, tag);
+        let (id, lv) = level(&f.ctx(), "git checkout -b feature");
+        assert!(lv >= 85, "{tag}: a possible hook, got {id} ({lv})");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn include_if_gitdir_matches_through_links_as_git_does() {
+    // git tries the git dir before and after links are resolved.
+    // 1. The pattern names the repo through a link: `~/link` -> `~/work`.
+    let f = Fixture::new("gitdir-link-pattern");
+    std::os::unix::fs::symlink(f.home.join("work"), f.home.join("link")).unwrap();
+    f.write("outside.inc", &f.to_outside());
+    f.write(
+        ".gitconfig",
+        "[includeIf \"gitdir:~/link/\"]\n\tpath = outside.inc\n",
+    );
+    let (id, lv) = f.fetch_level();
+    assert_eq!(lv, 101, "pattern through a link: got {id} ({lv})");
+
+    // 2. The run is given through a link, and the pattern names that path.
+    let g = Fixture::new("gitdir-link-run");
+    std::os::unix::fs::symlink(g.home.join("work"), g.home.join("alias")).unwrap();
+    g.write("outside.inc", &g.to_outside());
+    g.write(
+        ".gitconfig",
+        "[includeIf \"gitdir:alias/repo/.git\"]\n\tpath = outside.inc\n",
+    );
+    let via_link = g.home.join("alias/repo");
+    let c = MatchContext::for_run(&via_link)
+        .with_project_root(&via_link)
+        .with_home_dir(&g.home)
+        .with_log_fallbacks(false)
+        .with_walk_budget(Duration::from_secs(600));
+    let (id, lv) = level(&c, "git fetch origin");
+    assert_eq!(lv, 101, "run through a link: got {id} ({lv})");
 }

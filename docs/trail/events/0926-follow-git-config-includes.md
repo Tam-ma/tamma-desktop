@@ -17,7 +17,8 @@ in `~/.gitconfig`, in two independent places:
   `core.hooksPath` and raised every git form that may run a hook.
 
 Both now follow includes as git does. That covers `include.path`, `includeIf` with `gitdir:`,
-`gitdir/i:` and `onbranch:`, relative and `~/` paths, depth 10, and a missing include skipped.
+`gitdir/i:` and `onbranch:` (which applies whatever the branch), relative and `~/` paths,
+depth 10, and a missing include skipped.
 Includes share the deadline, the size cap and the entry cap. A config Tamma cannot follow
 still fails closed, and the hook check then keeps its old text test.
 
@@ -34,6 +35,15 @@ still fails closed, and the hook check then keeps its old text test.
 - `gitdir:` uses git's wildmatch with `WM_PATHNAME`, where `*` stops at `/`. The existing
   `glob_match` lets `*` cross `/`, so a new matcher was needed. It refuses `[:class:]` rather
   than guess.
+
+- A security review found that following includes trusted files the agent can write in the
+  same command (`echo … > shared.gitconfig && git fetch`), and branch state the command can
+  change (`git checkout -b x && …` before an `onbranch:` include). Following a config is only
+  as safe as the files it names are fixed for that command. An include inside the run or
+  project now fails closed, and `onbranch:` applies whatever the branch.
+- `canonicalize` is not git's realpath. On a case-insensitive disk it also takes each name's
+  case from the disk, which made a case-sensitive `gitdir:` pattern match the wrong case.
+  Resolving links only, keeping names as written, matches git.
 
 ## Open
 - Includes set through `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS` still fail closed.

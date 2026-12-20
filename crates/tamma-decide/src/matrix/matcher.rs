@@ -7312,20 +7312,23 @@ fn git_hooks_present(ctx: &MatchContext) -> bool {
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
     files
         .iter()
-        .any(|f| git_config_may_set_hooks_path(f, &repo, home.as_deref(), walk_deadline))
+        .any(|f| git_config_may_set_hooks_path(f, &repo, ctx, home.as_deref(), walk_deadline))
 }
 
 /// Whether the config at `path`, or a file it includes, may set `core.hooksPath`. Includes are
 /// followed as git follows them ([`GitConfigIncludes`]), so an include that only adds other
-/// settings is not a hook. A config whose includes cannot be followed is judged by its own text,
-/// as before: any include counts.
+/// settings is not a hook. A config whose includes cannot be followed, or that includes a file
+/// the agent may write first ([`git_config_includes_writable`]), is judged by its own text, as
+/// before: any include counts.
 fn git_config_may_set_hooks_path(
     path: &Path,
     repo: &GitRepoInfo,
+    ctx: &MatchContext,
     home: Option<&Path>,
     walk_deadline: std::time::Instant,
 ) -> bool {
-    let mut includes = GitConfigIncludes::new(Some(&repo.git_dir), home);
+    let mut includes = GitConfigIncludes::for_repo(Some(repo), ctx, walk_deadline);
+    includes.home = home;
     let failed = parse_git_config_into(
         path,
         false,
@@ -7344,7 +7347,7 @@ fn git_config_may_set_hooks_path(
             text.contains("hookspath") || (or_include && text.contains("include"))
         }
     };
-    if failed {
+    if failed || git_config_includes_writable(&includes, ctx) {
         return says_hooks(path, true);
     }
     includes.read.iter().any(|f| says_hooks(f, false))
@@ -17641,11 +17644,18 @@ const MAX_GIT_CONFIG_INCLUDE_DEPTH: usize = 10;
 
 /// What following `[include]`/`[includeIf]` needs while one config and its includes are read.
 struct GitConfigIncludes<'a> {
-    /// The run repo's git dir, for `gitdir:`/`gitdir/i:` and `onbranch:`. Outside a repo those
-    /// conditions are false, as in git.
-    git_dir: Option<&'a Path>,
+    /// The run repo's git dir as git may see it, for `gitdir:`/`gitdir/i:`: the canonical path
+    /// and the path before links are resolved, when they differ (git tries both). Empty outside a
+    /// repo, where those conditions are false, as in git.
+    git_dirs: Vec<PathBuf>,
     /// Home, for `~/` in include paths and `gitdir:` patterns.
     home: Option<&'a Path>,
+    /// When the walks of this classification stop: `gitdir:` matching is charged to it too.
+    walk_deadline: std::time::Instant,
+    /// Every include path met, resolved, whether the file exists or not: a file the agent may
+    /// write before git reads it makes the config one Tamma cannot judge
+    /// ([`git_config_includes_writable`]).
+    targets: Vec<PathBuf>,
     /// The files being read, outermost first (canonical): including one of them is a cycle.
     stack: Vec<PathBuf>,
     /// Include paths met so far, counted toward `MAX_GIT_CONFIG_ENTRIES` so the number of files
@@ -17656,15 +17666,58 @@ struct GitConfigIncludes<'a> {
 }
 
 impl<'a> GitConfigIncludes<'a> {
-    fn new(git_dir: Option<&'a Path>, home: Option<&'a Path>) -> Self {
+    fn new(
+        git_dirs: Vec<PathBuf>,
+        home: Option<&'a Path>,
+        walk_deadline: std::time::Instant,
+    ) -> Self {
         Self {
-            git_dir,
+            git_dirs,
             home,
+            walk_deadline,
+            targets: Vec::new(),
             stack: Vec::new(),
             count: 0,
             read: Vec::new(),
         }
     }
+
+    /// For the run's repository: its git dir, and the same dir under the run root as given before
+    /// links were resolved, when that differs.
+    fn for_repo(
+        repo: Option<&GitRepoInfo>,
+        ctx: &'a MatchContext,
+        walk_deadline: std::time::Instant,
+    ) -> Self {
+        let mut git_dirs = Vec::new();
+        if let Some(repo) = repo {
+            git_dirs.push(repo.git_dir.clone());
+            if let (Some(run), Some(raw)) = (ctx.run_root.as_deref(), ctx.raw_run_root.as_deref()) {
+                let raw_git_dir = normalize_path(&raw.join(".git"));
+                if repo.git_dir == run.join(".git") && raw_git_dir != repo.git_dir {
+                    git_dirs.push(raw_git_dir);
+                }
+            }
+        }
+        Self::new(git_dirs, ctx.home_dir.as_deref(), walk_deadline)
+    }
+}
+
+/// Whether a config read with `includes` named an include the agent may write before git reads
+/// it: a file in the run or the project, whether it exists yet or not. A command can change
+/// such a file and then run git (`echo … > x.inc && git fetch`), so what it holds now says
+/// nothing; the config fails closed. Files elsewhere (home, system) are writes that ask on
+/// their own.
+fn git_config_includes_writable(includes: &GitConfigIncludes<'_>, ctx: &MatchContext) -> bool {
+    includes.targets.iter().any(|t| {
+        let resolved = ResolvedPath {
+            path: normalize_path(t),
+            raw_joined: t.clone(),
+            unplaceable: false,
+            expanded_raw: t.to_string_lossy().into_owned(),
+        };
+        matches!(infer_path_scope(&resolved, ctx), Some("run" | "project"))
+    })
 }
 
 /// The file `[include] path = <val>` names, read from the config at `including`: `~/` from home,
@@ -17705,33 +17758,19 @@ fn git_config_include_condition(
         (p, false)
     } else if let Some(p) = cond.strip_prefix("gitdir/i:") {
         (p, true)
-    } else if let Some(p) = cond.strip_prefix("onbranch:") {
-        let Some(git_dir) = includes.git_dir else {
-            return Some(false);
-        };
-        let head = match super::host_disk::metadata(git_dir.join("HEAD")) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
-            Err(_) => return None,
-            Ok(m) if !m.is_file() || m.len() > 4096 => return None,
-            Ok(_) => super::read_meter::read_to_string(&git_dir.join("HEAD")).ok()?,
-        };
-        let Some(branch) = head.trim().strip_prefix("ref: refs/heads/") else {
-            // A detached HEAD is on no branch.
-            return Some(false);
-        };
-        let mut pat = p.to_owned();
-        if pat.ends_with('/') {
-            pat.push_str("**");
-        }
-        return git_wildmatch(&pat, branch, false);
+    } else if cond.starts_with("onbranch:") {
+        // The branch is state the same command can change (`git checkout -b x && git fetch`),
+        // so the branch checked out now says nothing about the one git will see: the include
+        // applies whatever the branch.
+        return Some(true);
     } else if cond.starts_with("hasconfig:") {
         return None;
     } else {
         return Some(false);
     };
-    let Some(git_dir) = includes.git_dir else {
+    if includes.git_dirs.is_empty() {
         return Some(false);
-    };
+    }
     let mut pat = if let Some(rest) = pattern.strip_prefix("~/") {
         format!("{}/{rest}", git_config_slashed(includes.home?))
     } else if let Some(rest) = pattern.strip_prefix("./") {
@@ -17748,15 +17787,104 @@ fn git_config_include_condition(
     if pat.ends_with('/') {
         pat.push_str("**");
     }
-    git_wildmatch(&pat, &git_config_slashed(git_dir), icase)
+    // git matches the git dir before and after links are resolved; a pattern written through a
+    // link (`~/work` -> `/Volumes/work`) is matched with its literal folders resolved too.
+    let mut patterns = vec![pat.clone()];
+    if let Some(resolved) = git_config_pattern_with_resolved_prefix(&pat) {
+        patterns.push(resolved);
+    }
+    let mut matched = false;
+    for pattern in &patterns {
+        for dir in &includes.git_dirs {
+            let text = git_config_slashed(dir);
+            matched |= git_wildmatch(pattern, &text, icase, includes.walk_deadline)?;
+        }
+    }
+    Some(matched)
+}
+
+/// `pat` with the folders before its first wildcard resolved through links, when they exist and
+/// resolve to another path.
+fn git_config_pattern_with_resolved_prefix(pat: &str) -> Option<String> {
+    let wild = pat.find(['*', '?', '[', '\\']).unwrap_or(pat.len());
+    let cut = pat[..wild].rfind('/')?;
+    let prefix = &pat[..cut];
+    if prefix.is_empty() {
+        return None;
+    }
+    let resolved = git_config_slashed(&git_real_path(Path::new(prefix))?);
+    (resolved != prefix).then(|| format!("{resolved}{}", &pat[cut..]))
+}
+
+/// `path` with its symbolic links resolved and every other name kept as written, as git's
+/// `strbuf_realpath` resolves a `gitdir:` pattern's prefix. `canonicalize` would also take each
+/// name's case from the disk, so on a case-insensitive disk `gitdir:~/WORK/` would match a
+/// `~/work` repo, which git's case-sensitive `gitdir:` does not. `None` when a folder on the way
+/// is missing or there are too many links.
+fn git_real_path(path: &Path) -> Option<PathBuf> {
+    const MAX_LINKS: usize = 40;
+    let mut queue: std::collections::VecDeque<PathBuf> = path
+        .components()
+        .map(|c| PathBuf::from(c.as_os_str()))
+        .collect();
+    let mut out = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = queue.pop_front() {
+        match part.components().next() {
+            Some(Component::Normal(name)) => {
+                let next = out.join(name);
+                if super::host_disk::symlink_metadata(&next)
+                    .ok()?
+                    .file_type()
+                    .is_symlink()
+                {
+                    links += 1;
+                    if links > MAX_LINKS {
+                        return None;
+                    }
+                    let target = super::host_disk::read_link(&next).ok()?;
+                    if target.is_absolute() {
+                        out = PathBuf::new();
+                    }
+                    for c in target.components().rev() {
+                        queue.push_front(PathBuf::from(c.as_os_str()));
+                    }
+                } else {
+                    out = next;
+                }
+            }
+            Some(Component::ParentDir) => {
+                out.pop();
+            }
+            Some(Component::CurDir) | None => {}
+            Some(Component::Prefix(_) | Component::RootDir) => out.push(&part),
+        }
+    }
+    Some(out)
 }
 
 /// git's `wildmatch` with `WM_PATHNAME`, as `gitdir:` and `onbranch:` use it: `*` and `?` stop at
 /// `/`, `**` as a whole path component crosses folders, `[...]` sets (`!`/`^` negates, ranges),
-/// `\` escapes. `None` for what it does not handle (`[:class:]`, over-long input), which fails
-/// the config closed rather than guess.
-fn git_wildmatch(pattern: &str, text: &str, icase: bool) -> Option<bool> {
+/// `\` escapes. `None` for what it does not handle (`[:class:]`, over-long input, more than
+/// `MAX_WILDMATCH_STAR_RUNS` runs of `*`) and once `walk_deadline` passes, which fails the config
+/// closed rather than guess.
+fn git_wildmatch(
+    pattern: &str,
+    text: &str,
+    icase: bool,
+    walk_deadline: std::time::Instant,
+) -> Option<bool> {
     const MAX_WILDMATCH_BYTES: usize = 4096;
+    const MAX_WILDMATCH_STAR_RUNS: usize = 32;
+    let star_runs = pattern
+        .as_bytes()
+        .windows(2)
+        .filter(|w| w[0] != b'*' && w[1] == b'*')
+        .count()
+        + usize::from(pattern.starts_with('*'));
+    if star_runs > MAX_WILDMATCH_STAR_RUNS {
+        return None;
+    }
     let (p, t) = if icase {
         (pattern.to_lowercase(), text.to_lowercase())
     } else {
@@ -17766,7 +17894,7 @@ fn git_wildmatch(pattern: &str, text: &str, icase: bool) -> Option<bool> {
         return None;
     }
     let mut memo = HashMap::new();
-    wildmatch_from(p.as_bytes(), t.as_bytes(), 0, 0, &mut memo)
+    wildmatch_from(p.as_bytes(), t.as_bytes(), 0, 0, &mut memo, walk_deadline)
 }
 
 /// [`git_wildmatch`] from pattern byte `pi` and text byte `ti`. Literal runs advance in a loop;
@@ -17777,6 +17905,7 @@ fn wildmatch_from(
     mut pi: usize,
     mut ti: usize,
     memo: &mut HashMap<(usize, usize), Option<bool>>,
+    deadline: std::time::Instant,
 ) -> Option<bool> {
     loop {
         let Some(&c) = p.get(pi) else {
@@ -17787,7 +17916,7 @@ fn wildmatch_from(
                 if let Some(&hit) = memo.get(&(pi, ti)) {
                     return hit;
                 }
-                let r = wildmatch_star(p, t, pi, ti, memo);
+                let r = wildmatch_star(p, t, pi, ti, memo, deadline);
                 memo.insert((pi, ti), r);
                 return r;
             }
@@ -17874,7 +18003,11 @@ fn wildmatch_star(
     pi: usize,
     ti: usize,
     memo: &mut HashMap<(usize, usize), Option<bool>>,
+    deadline: std::time::Instant,
 ) -> Option<bool> {
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
     let mut end = pi;
     while p.get(end) == Some(&b'*') {
         end += 1;
@@ -17886,11 +18019,11 @@ fn wildmatch_star(
             return Some(true);
         }
         // `**/`: no folders, or any folders ending at a `/` of the text.
-        if wildmatch_from(p, t, end + 1, ti, memo)? {
+        if wildmatch_from(p, t, end + 1, ti, memo, deadline)? {
             return Some(true);
         }
         for k in ti..t.len() {
-            if t[k] == b'/' && wildmatch_from(p, t, end + 1, k + 1, memo)? {
+            if t[k] == b'/' && wildmatch_from(p, t, end + 1, k + 1, memo, deadline)? {
                 return Some(true);
             }
         }
@@ -17899,7 +18032,7 @@ fn wildmatch_star(
     // Any run of bytes within one path component.
     let mut k = ti;
     loop {
-        if wildmatch_from(p, t, end, k, memo)? {
+        if wildmatch_from(p, t, end, k, memo, deadline)? {
             return Some(true);
         }
         if k >= t.len() || t[k] == b'/' {
@@ -18115,6 +18248,7 @@ fn parse_git_config_file(
                             else {
                                 return true;
                             };
+                            includes.targets.push(target.clone());
                             if parse_git_config_into(
                                 &target,
                                 collect_remotes,
@@ -18296,15 +18430,12 @@ fn load_global_git_url_rules(
     }
 
     if !rules.failed_closed {
-        // `includeIf "gitdir:"`/`"onbranch:"` in these files are judged against the run's repo.
+        // `includeIf "gitdir:"` in these files is judged against the run's repo.
         let repo = ctx
             .run_root
             .as_deref()
             .and_then(|r| resolve_git_repo_for_dir(r, ctx));
-        let mut includes = GitConfigIncludes::new(
-            repo.as_ref().map(|r| r.git_dir.as_path()),
-            ctx.home_dir.as_deref(),
-        );
+        let mut includes = GitConfigIncludes::for_repo(repo.as_ref(), ctx, walk_deadline);
         for (path, require_exists) in paths {
             if parse_git_config_into(
                 &path,
@@ -18319,6 +18450,9 @@ fn load_global_git_url_rules(
                 rules.failed_closed = true;
                 break;
             }
+        }
+        if git_config_includes_writable(&includes, ctx) {
+            rules.failed_closed = true;
         }
     }
 
@@ -18405,7 +18539,7 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
     let mut cfg = GitConfigRemotes::default();
-    let mut includes = GitConfigIncludes::new(Some(&repo.git_dir), ctx.home_dir.as_deref());
+    let mut includes = GitConfigIncludes::for_repo(Some(repo), ctx, walk_deadline);
     if parse_git_config_into(
         &repo.common_dir.join("config"),
         true,
@@ -18431,6 +18565,9 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
             &mut includes,
         )
     {
+        cfg.failed_closed = true;
+    }
+    if git_config_includes_writable(&includes, ctx) {
         cfg.failed_closed = true;
     }
 
