@@ -448,6 +448,47 @@ fn a_secret_in_a_thread_note_never_reaches_the_reply() {
     assert!(out["steps"]["reply"]["gather_loops"].is_u64(), "{out}");
 }
 
+/// #967 review, should-fix 3: a run checks each step's bounds again before the step runs, so
+/// a stored step whose limits were changed after load fails its run and reads nothing.
+#[test]
+fn a_stored_step_past_its_ceiling_fails_its_run_and_reads_nothing() {
+    let h = Harness::new();
+    let wf = open(&h);
+    wf.set_shared_flows(sample());
+    let started = wf
+        .shared_flow_run(
+            json!({"flow_id": SAMPLE_ID, "project_id": "p", "trigger": "person-request",
+                   "issue_id": "chat-bounds",
+                   "input": {"question": "Is the login fix done?", "trigger": "project-added",
+                             "flow_version": "9.9.9"},
+                   "wait": false}),
+            "local:test",
+        )
+        .unwrap();
+    let id = started["workflow_id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE workflows SET graph = json_set(graph, '$[1].params.task_rows', 1000000)
+             WHERE workflow_id = ?1",
+            [id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let said = match wf.drive(id) {
+        Ok(_) => common::status(&wf, id).to_string(),
+        Err(e) => e.to_string(),
+    };
+    let why = format!(
+        "status.gather's task_rows is 1000000; it must be between 1 and {}",
+        GatherParams::CEILINGS.task_rows
+    );
+    assert!(said.contains(&why), "{said}");
+    let run = common::status(&wf, id);
+    assert_ne!(run["status"], "completed", "{run}");
+    assert!(run["outputs"].get("read").is_none(), "{run}");
+}
+
 #[test]
 fn status_questions_still_run_the_built_in_flow_whatever_is_provided() {
     let h = Harness::new();
