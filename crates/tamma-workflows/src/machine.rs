@@ -2042,22 +2042,37 @@ impl Workflows {
         let Some(turn) = self.cfg.ports.agent_pids.turn_if_started(pid, start) else {
             return Ok(Owner::NotTammas);
         };
-        let run = match turn {
-            Some(turn) => self.read(|c| {
+        // Whose turn: as the turn registry has it (a work run's, a dev run's, a requirements
+        // run's, a chat's), else the run the turn is named for.
+        let owners = crate::service::lock(&self.turn_owners).clone();
+        let named = turn.map(|turn| {
+            owners
+                .and_then(|owners| owners(&turn))
+                .unwrap_or(TurnOwner {
+                    workflow_id: turn,
+                    project_id: None,
+                })
+        });
+        let Some(named) = named else {
+            return Ok(Owner::AgentTurn { workflow_id: None });
+        };
+        let project = match named.project_id {
+            Some(project) => Some(project),
+            None => self.read(|c| {
                 Ok(c.query_row(
-                    "SELECT workflow_id, project_id FROM workflows WHERE workflow_id = ?1",
-                    [&turn],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    "SELECT project_id FROM workflows WHERE workflow_id = ?1",
+                    [&named.workflow_id],
+                    |r| r.get::<_, String>(0),
                 )
                 .ok())
             })?,
-            None => None,
         };
-        Ok(match run {
-            Some((_, project)) if project != project_id => Owner::OtherProject,
-            run => Owner::AgentTurn {
-                workflow_id: run.map(|(id, _)| id),
+        Ok(match project {
+            Some(project) if project != project_id => Owner::OtherProject,
+            Some(_) => Owner::AgentTurn {
+                workflow_id: Some(named.workflow_id),
             },
+            None => Owner::AgentTurn { workflow_id: None },
         })
     }
 
