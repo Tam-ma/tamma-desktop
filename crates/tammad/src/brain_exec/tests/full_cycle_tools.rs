@@ -1325,6 +1325,8 @@ fn tracked_15k_repo() -> (
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     };
     git(&["init", "-q"]);
+    // The files are written with `\n`: no line-ending conversion on any runner's git.
+    git(&["config", "core.autocrlf", "false"]);
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "track 15k files"]);
     let head = git(&["rev-parse", "HEAD"]);
@@ -1334,11 +1336,14 @@ fn tracked_15k_repo() -> (
     (repo, repo_root, pin)
 }
 
-/// The unsandboxed gate for `cargo test` on [`tracked_15k_repo`] with the gate deadline
-/// given, and a fresh per-turn checkout memo (nothing remembered from another call).
+/// The unsandboxed gate for `cargo test`, run by `tool` (`Bash`, or a generic `shell` with
+/// `tool_set`), on [`tracked_15k_repo`] with the gate deadline given, and a fresh per-turn
+/// checkout memo (nothing remembered from another call). `None`: the call is not one the
+/// rules may decide alone (out of bounds), so it asks a person and never reaches the gate.
 fn gate_cargo_test_until(
     repo_root: &Path,
     pin: &tamma_providers::project_checks::ProjectChecks,
+    tool: (&str, tamma_providers::tool_actions::ToolSet),
     deadline: std::time::Instant,
 ) -> Option<(String, u8)> {
     let policy = tamma_providers::approvals::ReadPolicy {
@@ -1350,11 +1355,11 @@ fn gate_cargo_test_until(
     };
     let request = ApprovalRequest {
         request_id: "r-15k-gate".into(),
-        tool_name: "shell".into(),
+        tool_name: tool.0.into(),
         input: json!({"command": "cargo test"}),
         tool_use_id: None,
         suggestions: None,
-        tool_set: Some(tamma_providers::tool_actions::ToolSet::Codex),
+        tool_set: Some(tool.1),
     };
     let classified =
         bounded_classification_with_preclassified(&policy, Some(repo_root), &request, None)?;
@@ -1377,17 +1382,35 @@ fn gate_cargo_test_until(
 /// same call stays `test.run`. The 5 s bound guards only against a gross regression in the
 /// full verification: about 0.5 s on macOS, so 10x that, which covers a shared runner several
 /// times slower (a Windows runner has run 7x slow).
+///
+/// The command comes through `Bash`, read with the POSIX grammar on every OS, so this holds on
+/// Windows too. A generic `shell` on Windows (PowerShell, cmd) is never split into parts: no
+/// deadline is needed there, since it asks a person before any gate (checked below).
 #[test]
 fn a_pinned_check_on_a_15k_checkout_fails_closed_past_its_deadline_and_holds_within_it() {
     use std::time::{Duration, Instant};
+    use tamma_providers::tool_actions::ToolSet;
     let (_repo, repo_root, pin) = tracked_15k_repo();
+    let bash = ("Bash", ToolSet::Claude);
 
-    let expired = gate_cargo_test_until(&repo_root, &pin, Instant::now());
+    #[cfg(windows)]
+    assert_eq!(
+        gate_cargo_test_until(
+            &repo_root,
+            &pin,
+            ("shell", ToolSet::Codex),
+            Instant::now() + Duration::from_secs(60)
+        ),
+        None,
+        "a generic Windows shell asks a person"
+    );
+
+    let expired = gate_cargo_test_until(&repo_root, &pin, bash, Instant::now());
     assert_eq!(expired, Some(("shell.run.local".to_owned(), 85)));
 
     const REGRESSION_BOUND: Duration = Duration::from_secs(5);
     let started = Instant::now();
-    let generous = gate_cargo_test_until(&repo_root, &pin, started + Duration::from_secs(60));
+    let generous = gate_cargo_test_until(&repo_root, &pin, bash, started + Duration::from_secs(60));
     let took = started.elapsed();
     assert_eq!(
         generous.as_ref().map(|(id, _)| id.as_str()),

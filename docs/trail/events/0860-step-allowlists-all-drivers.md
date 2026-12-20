@@ -125,6 +125,11 @@ now print each decision against the 100 ms target and assert only a 2 s regressi
   slow one fails closed), so both sides are proven with the deadline given: an expired
   deadline fails closed (`shell.run.local`), a 60 s one keeps `test.run` (shepherd ruling).
   A test that asserts what a deadline does gives it the deadline; it never races one.
+- On Windows the deadline test got `None` for a generic `shell` (`ToolSet::Codex`) call: a
+  generic Windows shell is never split into parts (`posix_shell`), so the call is out of
+  bounds and asks a person before any gate. That is stricter than `shell.run.local`, not a
+  gap. The gate test runs through `Bash` (POSIX on every OS) and checks the Windows
+  generic-shell `None` separately. A shell test meant for every OS uses `Bash`.
 - A `#[cfg(feature = ...)]` attribute belongs to the item right after it: inserting a new
   function between an attribute and its function moves the gate. `cargo check -p <crate>`
   without the feature catches it; clippy over the crate's tests does not, since the crate's
