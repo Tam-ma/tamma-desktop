@@ -60,7 +60,7 @@ it.each([
 ])("an empty list says nothing was found only after a search looked (%s, %s)", async (status, outcome, words) => {
   host({
     project_repos_list: () => ({ repos: [] }),
-    project_repos_discover: () => ({ skipped: false, workflow_id: "wf", status, outputs: { report: { outcome } } }),
+    project_repos_discover: () => ({ skipped: false, workflow_id: "wf", status, steps: { report: { outcome } } }),
   });
   render(ProjectRepos, { projectId: "p" });
   // Nothing has searched this project yet, so nothing is claimed about it.
@@ -73,7 +73,7 @@ it.each([
 it("an empty list during a search says only that it is going", async () => {
   host({
     project_repos_list: () => ({ repos: [] }),
-    project_repos_discover: () => ({ skipped: false, workflow_id: "wf", status: "waiting", outputs: {} }),
+    project_repos_discover: () => ({ skipped: false, workflow_id: "wf", status: "waiting", steps: {} }),
   });
   render(ProjectRepos, { projectId: "p" });
   await fireEvent.click(await screen.findByTestId("project-repos-scan"));
@@ -95,7 +95,7 @@ it("Scan again runs the shared flow as a person request and reports a scan that 
     project_repos_list: () => ({ repos: listed }),
     project_repos_discover: () => {
       listed = [WEB, { ...API, state: "active" }];
-      return { flow_id: "project.repos.discover", skipped: false, outputs: { find: { outcome: "found", found: 2, limited: "deadline" }, report: { outcome: "changed" } } };
+      return { flow_id: "project.repos.discover", skipped: false, steps: { find: { outcome: "found", found: 2, limited: "deadline" }, report: { outcome: "changed" } } };
     },
   });
   render(ProjectRepos, { projectId: "p" });
@@ -129,7 +129,7 @@ it.each([
 ])("Scan again on a search that is %s says so instead of nothing", async (status, words) => {
   host({
     project_repos_list: () => ({ repos: [WEB] }),
-    project_repos_discover: () => ({ flow_id: "project.repos.discover", skipped: false, workflow_id: "wf", status, outputs: {} }),
+    project_repos_discover: () => ({ flow_id: "project.repos.discover", skipped: false, workflow_id: "wf", status, steps: {} }),
   });
   render(ProjectRepos, { projectId: "p" });
   await screen.findAllByTestId("project-repo");
@@ -149,7 +149,7 @@ it.each(["WORKFLOW.RUN.COMPLETED", "WORKFLOW.RUN.FAILED", "WORKFLOW.RUN.CANCELLE
     let listed = [WEB];
     const calls = host({
       project_repos_list: () => ({ repos: listed }),
-      project_repos_discover: () => ({ flow_id: "project.repos.discover", skipped: false, workflow_id: "wf", status: "waiting", outputs: {} }),
+      project_repos_discover: () => ({ flow_id: "project.repos.discover", skipped: false, workflow_id: "wf", status: "waiting", steps: {} }),
     });
     render(ProjectRepos, { projectId: "p" });
     await screen.findAllByTestId("project-repo");
@@ -211,7 +211,7 @@ it("a search that runs again clears the off line, and then nothing found is said
   openShop();
   render(ProjectRepos, { projectId: "p" });
   await screen.findByTestId("project-repos-scan-off");
-  reply = { skipped: false, reason: null, workflow_id: "wf", status: "completed", outputs: { find: { limited: null } } };
+  reply = { skipped: false, reason: null, workflow_id: "wf", status: "completed", steps: { find: { limited: null } } };
   await fireEvent.click(screen.getByTestId("project-repos-scan"));
   expect(await screen.findByText(en["repos.none"])).toBeVisible();
   expect(screen.queryByTestId("project-repos-scan-off")).toBeNull();
@@ -231,7 +231,7 @@ it("any other refusal of Scan again is shown as an error, not as a search that i
 it("a finished search shows no pending line", async () => {
   host({
     project_repos_list: () => ({ repos: [WEB] }),
-    project_repos_discover: () => ({ skipped: false, status: "completed", outputs: { find: { limited: null } } }),
+    project_repos_discover: () => ({ skipped: false, status: "completed", steps: { find: { limited: null } } }),
   });
   render(ProjectRepos, { projectId: "p" });
   await screen.findAllByTestId("project-repo");
@@ -243,7 +243,7 @@ it("a finished search shows no pending line", async () => {
 it("a full scan shows no early-stop line", async () => {
   host({
     project_repos_list: () => ({ repos: [WEB] }),
-    project_repos_discover: () => ({ outputs: { find: { outcome: "found", found: 1, limited: null } } }),
+    project_repos_discover: () => ({ steps: { find: { outcome: "found", found: 1, limited: null } } }),
   });
   render(ProjectRepos, { projectId: "p" });
   await screen.findAllByTestId("project-repo");

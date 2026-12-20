@@ -22,7 +22,7 @@ function watched() {
   const calls: DaemonOp[] = [];
   vi.spyOn(store, "call").mockImplementation(async (op) => {
     calls.push(op);
-    return (op.op === "project_repos_discover" ? { skipped: false, workflow_id: "wf", status: "completed", outputs: {} } : {}) as never;
+    return (op.op === "project_repos_discover" ? { skipped: false, workflow_id: "wf", status: "completed", steps: {} } : {}) as never;
   });
   const opens = (op: DaemonOp["op"]) => calls.filter((c) => c.op === op).map((c) => ("project_id" in c ? c.project_id : ""));
   return { store, opens };
