@@ -612,6 +612,9 @@ export function formatAccountDisplayName(
 }
 
 /** "Waiting for GLM Work — resumes at Tue 23:39" (local time). */
+/** How a held heavy step leaves the load gate: each ends the wait the run shows. */
+const MACHINE_GATE_ENDS = new Set(["released", "waited_out", "failed", "cancelled", "closed"]);
+
 /** The limits a held heavy step waits on, as the gate names them. */
 export const MACHINE_LIMITS = [
   "cpu",
@@ -679,6 +682,7 @@ export function runChipText(run: WorkflowRunState, approvals: number): string {
     return i18n.t(run.codingStalled.kind === "debug" ? "devruns.work.debugStalled" : "devruns.work.codingStalled");
   }
   if (run.status === "waiting" && run.waitingForLimits) return formatStatusLabel("waiting_for_limits");
+  if (run.status === "running" && run.waitingForMachine) return machineWaitText(run.waitingForMachine);
   return formatStatusLabel(run.status);
 }
 
@@ -853,7 +857,9 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
       ? `Needs you · ${stageTitle}`
       : activeRun.status === "waiting" && activeRun.waitingForLimits
         ? limitsWaitText(activeRun.waitingForLimits)
-        : stageTitle;
+        : activeRun.status === "running" && activeRun.waitingForMachine
+          ? machineWaitText(activeRun.waitingForMachine)
+          : stageTitle;
   } else if (!activeRun && runs.length > 0 && activeSubs.length === 0) {
     proj.currentTask = "";
   }
@@ -2578,6 +2584,24 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       }
       syncProjectWorkflowStatus(state, run.projectId);
       if (isEscalated) effects.push({ type: "attention", tab: "lawh" });
+      return;
+    }
+    case "MACHINE.LOAD.HELD": {
+      // A heavy step at the load gate. Only a run already known shows it; a step of no run
+      // (Tamma's own) has nowhere to show.
+      const workflowId = str(p, "workflowId") ?? tag(ev, "workflowId");
+      const run = workflowId ? state.workflowRuns[workflowId] : undefined;
+      if (!run) return;
+      const outcome = str(p, "outcome");
+      if (outcome === "held") {
+        const over = Array.isArray(p["over"]) ? p["over"].filter((l): l is string => typeof l === "string") : [];
+        run.waitingForMachine = { limits: over };
+      } else if (outcome && MACHINE_GATE_ENDS.has(outcome)) {
+        delete run.waitingForMachine;
+      } else {
+        return;
+      }
+      syncProjectWorkflowStatus(state, run.projectId);
       return;
     }
     case "WORKFLOW.RUN.RESUMED": {
