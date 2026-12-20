@@ -14,7 +14,7 @@ use super::{
     ReviewResult, ReviewSubmission, Side,
 };
 use crate::error::{codes, ConnectorError, Result};
-use crate::http::{Api, Auth};
+use crate::http::{encode_segment, Api, Auth};
 use crate::ids::{ConnectorKind, Principal};
 
 #[derive(Debug, Clone, Copy)]
@@ -51,6 +51,7 @@ pub(crate) fn map_pr(v: &Value) -> PullRequest {
         mergeable: mergeable.to_owned(),
         url: s(v, "html_url"),
         updated_at: s(v, "updated_at"),
+        author: v["user"]["login"].as_str().map(str::to_owned),
     }
 }
 
@@ -146,6 +147,67 @@ impl ForgeConnector for GitHub {
             &format!("/repos/{repo}/pulls/{number}"),
             Some(&body),
         )?))
+    }
+
+    fn pr_labels(&self, api: &Api<'_>, repo: &str, number: u64) -> Result<Vec<String>> {
+        // A pull request's labels are its issue's.
+        let v = api.json("GET", &format!("/repos/{repo}/issues/{number}"), None)?;
+        Ok(label_names(&v))
+    }
+
+    fn repo_label_exists(&self, api: &Api<'_>, repo: &str, name: &str) -> Result<bool> {
+        match api.json(
+            "GET",
+            &format!("/repos/{repo}/labels/{}", encode_segment(name)),
+            None,
+        ) {
+            Ok(v) => Ok(v["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))),
+            Err(e) if e.code == tamma_core::ErrorCode::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn add_pr_labels(
+        &self,
+        api: &Api<'_>,
+        repo: &str,
+        number: u64,
+        labels: &[String],
+    ) -> Result<Vec<String>> {
+        // POST adds to the labels already there (a PATCH of the whole set would overwrite a
+        // label someone put on meanwhile).
+        let v = api.json(
+            "POST",
+            &format!("/repos/{repo}/issues/{number}/labels"),
+            Some(&json!({"labels": labels})),
+        )?;
+        Ok(label_list(&v))
+    }
+
+    fn remove_pr_label(
+        &self,
+        api: &Api<'_>,
+        repo: &str,
+        number: u64,
+        name: &str,
+    ) -> Result<Vec<String>> {
+        match api.json(
+            "DELETE",
+            &format!(
+                "/repos/{repo}/issues/{number}/labels/{}",
+                encode_segment(name)
+            ),
+            None,
+        ) {
+            Ok(v) => Ok(label_list(&v)),
+            // Already off: read what is there.
+            Err(e) if e.code == tamma_core::ErrorCode::NotFound => {
+                self.pr_labels(api, repo, number)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn review(
@@ -267,4 +329,23 @@ impl ForgeConnector for GitHub {
         )?;
         Ok(())
     }
+}
+
+/// The label names of a GitHub label list (`[{"name": …}]`).
+fn label_list(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The label names of a GitHub issue or pull request object.
+fn label_names(v: &Value) -> Vec<String> {
+    v["labels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l["name"].as_str().map(str::to_owned))
+        .collect()
 }

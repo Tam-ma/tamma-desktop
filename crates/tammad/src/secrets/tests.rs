@@ -1384,8 +1384,19 @@ fn the_pipe_is_owner_only_under_any_umask() {
     // In a child process of its own: the umask is process-wide.
     if let (Ok(mask), Some(dir)) = (std::env::var(PROBE), std::env::var_os(DIR)) {
         let mask = libc::mode_t::from_str_radix(&mask, 8).unwrap();
-        // SAFETY: only this single-test child process changes its umask.
-        unsafe { libc::umask(mask) };
+        /// Puts the umask back when the test ends, by return or by panic. A coverage build
+        /// writes this process's profile as it exits, after the test: under `777` that file
+        /// is created with no permissions, and `llvm-profdata` cannot open it (it crashes,
+        /// and the whole coverage merge with it).
+        struct RestoreUmask(libc::mode_t);
+        impl Drop for RestoreUmask {
+            fn drop(&mut self) {
+                // SAFETY: only this single-test child process changes its umask.
+                unsafe { libc::umask(self.0) };
+            }
+        }
+        // SAFETY: as above.
+        let _restore = RestoreUmask(unsafe { libc::umask(mask) });
         let path = Path::new(&dir).join("pipe");
         fifo::create(&path).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
