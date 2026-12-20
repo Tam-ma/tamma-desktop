@@ -4,31 +4,28 @@
   "description": "A flow shipped with the app and run the same way on every tier. Each step names one primitive action and the parameters the flow gives it; the primitive checks its own parameters and keeps its own floors. The app refuses a definition that does not match this format, and only that flow is off.",
   "type": "object",
   "additionalProperties": false,
-  "required": [
-    "id",
-    "version",
-    "title",
-    "description",
-    "triggers",
-    "stages"
-  ],
+  "required": ["id", "version", "requires", "title", "description", "triggers", "stages"],
   "properties": {
     "id": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
     },
     "version": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "title": {
+      "description": "major.minor.patch: patch a fix, minor a compatible addition, major a change to the contract (inputs, outputs, outcomes or step ids). The file is flows/<id>/<version>.json, never changed once shipped.",
       "type": "string",
-      "minLength": 1
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
     },
-    "description": {
-      "type": "string",
-      "minLength": 1
+    "requires": {
+      "description": "The engine the definition needs: the engine API version rises when the engine adds or changes an action, node kind, event shape or schema.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["engine"],
+      "properties": {
+        "engine": { "type": "string", "pattern": "^>=[1-9][0-9]*$" }
+      }
     },
+    "title": { "type": "string", "minLength": 1 },
+    "description": { "type": "string", "minLength": 1 },
     "triggers": {
       "description": "What may start the flow, each with its rule.",
       "type": "object",

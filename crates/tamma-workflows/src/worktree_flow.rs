@@ -101,7 +101,7 @@ pub struct CreateParams {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub flow: String,
-    pub version: u32,
+    pub version: crate::shared_flows::FlowVersion,
     triggers: BTreeSet<String>,
     pub status: StatusParams,
     pub reuse: ReuseParams,
@@ -339,7 +339,7 @@ mod tests {
     use serde_json::json;
 
     fn shipped_text() -> Value {
-        serde_json::from_str(include_str!("../flows/run.worktrees.prepare.json")).unwrap()
+        serde_json::from_str(include_str!("../flows/run.worktrees.prepare/1.0.0.json")).unwrap()
     }
 
     fn plan_of(flow: &Value) -> Result<Plan, String> {
@@ -349,7 +349,10 @@ mod tests {
     #[test]
     fn the_shipped_plan_is_what_tamma_did_before() {
         let plan = Plan::shipped().unwrap();
-        assert_eq!((plan.flow.as_str(), plan.version), (WORKTREES_PREPARE, 1));
+        assert_eq!(
+            (plan.flow.as_str(), plan.version.to_string().as_str()),
+            (WORKTREES_PREPARE, "1.0.0")
+        );
         assert_eq!(plan.reuse.registered, Registered::Adopt);
         assert_eq!(plan.create.base_ref, "HEAD");
         assert_eq!(plan.create.start_from_origin, StartFrom::Setting);
@@ -366,7 +369,8 @@ mod tests {
         flow["runs"] = json!("workflow");
         assert!(plan_of(&flow).unwrap_err().contains("worktree.status"));
         let mut discover: Value =
-            serde_json::from_str(include_str!("../flows/project.repos.discover.json")).unwrap();
+            serde_json::from_str(include_str!("../flows/project.repos.discover/1.0.0.json"))
+                .unwrap();
         discover["runs"] = json!("inline");
         let text = discover.to_string();
         let loaded = load(&[(crate::shared_flows::REPOS_DISCOVER, &text)]);

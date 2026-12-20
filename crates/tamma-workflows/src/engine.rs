@@ -11336,7 +11336,8 @@ mod tests {
         let head = commit("second");
 
         let mut flow: Value =
-            serde_json::from_str(include_str!("../flows/run.worktrees.prepare.json")).unwrap();
+            serde_json::from_str(include_str!("../flows/run.worktrees.prepare/1.0.0.json"))
+                .unwrap();
         flow["stages"][2]["params"]["base_ref"] = json!("first");
         flow["stages"][2]["params"]["start_from_origin"] = json!("never");
         let plan = crate::worktree_flow::Plan::from_definition(&flow.to_string()).unwrap();

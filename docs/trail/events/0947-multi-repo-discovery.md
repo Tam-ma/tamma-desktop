@@ -71,6 +71,12 @@ in the middle of being described, and the test, never run locally without a buil
 only on CI. Deadline tests now hold the clock still for a counted number of looks and then jump,
 and assert the look count, so a new look shows up as a test failure that names it.
 
+A project without Git may not sit in a hidden folder, and tempfile names its folders
+`.tmp…`: every fixture path is hidden. The repository-list tests added a plain folder there, and
+were refused on their first CI run; the existing tests only ever added Git repositories, which
+skip that check. A test that adds a plain folder makes it in a visible temporary folder, as
+`git_init.rs` already did.
+
 A rule that decides whether a run "counts" (the throttle) is policy, so it is a flow parameter
 (`outcomes` on the trigger), not a hard-coded "no step failed".
 
@@ -78,6 +84,14 @@ Two worktree layouts are planned, and the reason belongs here. A single-repo run
 `<repo_id>/<workflow>` so nothing changes for the projects that exist today. A multi-repo run
 needs its worktrees side by side under one folder, `runs/<workflow>/<name>/`, so an agent sees
 the project's shape and relative paths between repos keep working.
+
+Flow definitions are versioned `id@major.minor.patch` (owner rule) and name the engine they
+need (`requires.engine`, `>=N` against `ENGINE_API_VERSION`). The loader reads the version and
+the engine before anything else, so a definition for a newer engine is refused for that reason,
+by name, even when it uses node kinds this engine cannot parse. A run pins the version it started
+with in its input; its row keeps only the major, which is the contract. A version that does not
+load turns the flow off rather than falling back to another version. Several versions loaded side
+by side, the CI bump check, range resolution and the older-app guard are #962.
 
 ## Open
 - The SaaS port of shared local flows and of `project_repos` (Tam-ma/tamma).

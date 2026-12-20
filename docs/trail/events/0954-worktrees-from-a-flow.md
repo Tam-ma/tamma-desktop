@@ -48,3 +48,9 @@ top, so a repository inside the project can only tighten them.
   the flow too, and a lint fails on any direct call to the worktree-add layer outside the
   primitives.
 - The tutorial-levels fixture needs regenerating for `worktree.status`.
+- #962 W0 TODO: the run row's integer `definition_version` holds only the flow's major; the
+  full `major.minor.patch` lives in the run's input. #962's version store replaces this.
+- The worktree flow is versioned like every shared flow
+  (`flows/run.worktrees.prepare/1.0.0.json`, `requires.engine >=1`); THREAD.WORKSPACE.READY
+  names it with `flowId` and `flowVersion`. `Loaded::get` refuses a flow when any of its
+  versions is broken, the same as the start path.

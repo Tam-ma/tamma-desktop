@@ -13,8 +13,8 @@ use common::{git, Harness};
 use serde_json::json;
 use tamma_git::repos::FoundRepo;
 use tamma_workflows::shared_flows::{
-    load, FlowStamp, OnGone, RecordSummary, RepoRegistry, DISABLED_EVENT, FOUND_EVENT,
-    REPOS_DISCOVER, REPOS_EVENT,
+    load, shared_flow, FlowStamp, FlowVersion, OnGone, RecordSummary, RepoRegistry, DISABLED_EVENT,
+    FOUND_EVENT, REPOS_DISCOVER, REPOS_EVENT,
 };
 
 /// One `record_found` call: project, relative folders, gone rule, stamp.
@@ -132,15 +132,26 @@ fn discovery_finds_what_the_flow_asks_for_and_records_it() {
     // The flow's depth (3) and skip list (`node_modules`) decided what was found.
     assert_eq!(rels, &["services/api", "web"]);
     assert_eq!(*on_gone, OnGone::MarkMissing);
-    assert_eq!(stamp.flow, REPOS_DISCOVER);
-    assert_eq!(stamp.flow_version, 1);
+    // The run pinned the version that loaded, and every event carries it in full.
+    let loaded = shared_flow(REPOS_DISCOVER).unwrap().version.to_string();
+    assert_eq!(loaded, "1.0.0");
+    assert_eq!(stamp.flow_id, REPOS_DISCOVER);
+    assert_eq!(stamp.flow_version.as_deref(), Some(loaded.as_str()));
     assert_eq!(stamp.trigger.as_deref(), Some("project-added"));
 
     let reported = h.events_of(REPOS_EVENT);
     assert_eq!(reported.len(), 1);
     let e = &reported[0];
-    assert_eq!(e["flow"], REPOS_DISCOVER);
-    assert_eq!(e["flowVersion"], 1);
+    assert_eq!(e["flowId"], REPOS_DISCOVER);
+    assert_eq!(e["flowVersion"], loaded.as_str());
+    let found = h.events_of(FOUND_EVENT);
+    assert_eq!(
+        (
+            found[0]["flowId"].as_str(),
+            found[0]["flowVersion"].as_str()
+        ),
+        (Some(REPOS_DISCOVER), Some(loaded.as_str()))
+    );
     assert_eq!(e["outcome"], "changed");
     assert_eq!(e["found"], 2);
     assert_eq!(e["repoIds"].as_array().unwrap().len(), 2);
@@ -305,12 +316,46 @@ fn a_flow_that_runs_inside_a_checkout_is_never_started_by_itself() {
 }
 
 #[test]
+fn a_version_this_engine_cannot_run_turns_the_flow_off_and_says_which() {
+    let h = harness();
+    let wf = h.open();
+    let shipped = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("flows/project.repos.discover/1.0.0.json"),
+    )
+    .unwrap();
+    let mut newer: serde_json::Value = serde_json::from_str(&shipped).unwrap();
+    newer["version"] = json!("2.0.0");
+    newer["requires"]["engine"] = json!(">=2");
+    let newer = newer.to_string();
+    let flows = load(&[(REPOS_DISCOVER, &shipped), (REPOS_DISCOVER, &newer)]);
+    let refused = wf
+        .shared_flow_run_in(
+            &flows,
+            json!({"flow_id": REPOS_DISCOVER, "project_id": "proj", "trigger": "project-added"}),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(refused.stable_code(), Some("WORKFLOW.SHARED_FLOW.DISABLED"));
+    let off = h.events_of(DISABLED_EVENT);
+    assert_eq!(off.len(), 1);
+    assert_eq!(off[0]["flowId"], REPOS_DISCOVER);
+    assert_eq!(off[0]["flowVersion"], "2.0.0");
+    assert_eq!(
+        off[0]["reason"],
+        "project.repos.discover 2.0.0 needs engine >=2; this engine is 1"
+    );
+}
+
+#[test]
 fn a_flow_whose_definition_did_not_load_is_off_and_says_why() {
     let h = harness();
     let wf = h.open();
     let flows = load(&[
         ("broken.flow", "{\"id\": "),
-        ("other.flow", "{\"id\": \"other.flow\", \"version\": 3}"),
+        (
+            "other.flow",
+            "{\"id\": \"other.flow\", \"version\": \"3.0.0\"}",
+        ),
     ]);
     let start = |flow_id: &str| {
         wf.shared_flow_run_in(
@@ -329,43 +374,72 @@ fn a_flow_whose_definition_did_not_load_is_off_and_says_why() {
     }
     let off = h.events_of(DISABLED_EVENT);
     assert_eq!(off.len(), 2);
-    assert_eq!(off[0]["flow"], "broken.flow");
+    assert_eq!(off[0]["flowId"], "broken.flow");
     assert!(off[0]["flowVersion"].is_null());
     assert!(off[0]["reason"]
         .as_str()
         .unwrap()
         .contains("does not parse"));
-    assert_eq!(off[1]["flow"], "other.flow");
-    assert_eq!(off[1]["flowVersion"], 3);
+    assert_eq!(off[1]["flowId"], "other.flow");
+    assert_eq!(off[1]["flowVersion"], "3.0.0");
 }
 
 #[test]
-fn every_shipped_definition_matches_the_format_schema() {
+fn every_shipped_definition_matches_the_format_schema_and_its_file() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("flows");
-    let read = |name: &str| -> serde_json::Value {
-        serde_json::from_str(&std::fs::read_to_string(dir.join(name)).unwrap()).unwrap()
+    let read = |path: &Path| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     };
-    let schema = read("shared-flow.schema.json");
+    let schema = read(&dir.join("shared-flow.schema.json"));
     let validator = jsonschema::validator_for(&schema).unwrap();
     let mut checked = 0;
     for entry in std::fs::read_dir(&dir).unwrap() {
-        let name = entry.unwrap().file_name().into_string().unwrap();
-        if name.ends_with(".json") && name != "shared-flow.schema.json" {
-            let flow = read(&name);
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        if name == "shared-flow.schema.json" {
+            continue;
+        }
+        // Every version is its own file: `flows/<id>/<major.minor.patch>.json`.
+        assert!(
+            entry.file_type().unwrap().is_dir(),
+            "{name} is not a flow folder"
+        );
+        let mut versions = Vec::new();
+        for file in std::fs::read_dir(entry.path()).unwrap() {
+            let path = file.unwrap().path();
+            let flow = read(&path);
             let errors: Vec<String> = validator
                 .iter_errors(&flow)
                 .map(|e| e.to_string())
                 .collect();
-            assert!(errors.is_empty(), "{name}: {errors:?}");
+            assert!(errors.is_empty(), "{}: {errors:?}", path.display());
+            assert_eq!(flow["id"], name.as_str(), "{}", path.display());
+            let stem = path.file_stem().unwrap().to_str().unwrap();
+            assert_eq!(flow["version"], stem, "{}", path.display());
+            assert_eq!(path.extension().unwrap(), "json");
+            versions.push(FlowVersion::try_from(stem.to_owned()).unwrap());
             checked += 1;
         }
+        // New runs use the highest version the app ships.
+        assert_eq!(
+            Some(shared_flow(&name).unwrap().version),
+            versions.into_iter().max()
+        );
     }
     assert!(checked >= 1);
     // The schema refuses what the loader refuses.
-    let mut bad = read("project.repos.discover.json");
-    bad["version"] = json!(0);
-    assert!(!validator.is_valid(&bad));
-    bad["version"] = json!(1);
+    let mut bad = read(&dir.join("project.repos.discover/1.0.0.json"));
+    for version in [json!(1), json!("1.0"), json!("01.0.0"), json!("1.0.0-beta")] {
+        bad["version"] = version.clone();
+        assert!(!validator.is_valid(&bad), "{version}");
+    }
+    bad["version"] = json!("1.0.0");
+    for engine in [json!(">=0"), json!("1"), json!(">1"), json!(1)] {
+        bad["requires"]["engine"] = engine.clone();
+        assert!(!validator.is_valid(&bad), "{engine}");
+    }
+    bad["requires"] = json!({"engine": ">=1"});
+    assert!(validator.is_valid(&bad));
     bad["stages"][0]["kind"] = json!("local");
     assert!(!validator.is_valid(&bad));
 }

@@ -357,7 +357,8 @@ pub struct WorkflowState {
     /// start one run.
     pub(crate) shared_flow_starts: Mutex<()>,
     /// The shared flows (id, version) already reported off by this process: said once each.
-    pub(crate) shared_flows_reported_off: Mutex<std::collections::BTreeSet<(String, Option<u64>)>>,
+    pub(crate) shared_flows_reported_off:
+        Mutex<std::collections::BTreeSet<(String, Option<String>)>>,
     /// Projects and threads for the hand-off tools (installed by the host).
     pub(crate) project_host: Mutex<Option<Arc<dyn crate::handoff::ProjectHost>>>,
     pub(crate) project_config: Mutex<Option<ProjectConfig>>,

@@ -78,8 +78,8 @@ fn a_child_works_in_another_repository_the_project_recorded() {
         .into_iter()
         .find(|e| e["threadId"] == child)
         .unwrap();
-    assert_eq!(ready["flow"], "run.worktrees.prepare");
-    assert_eq!(ready["flowVersion"], 1);
+    assert_eq!(ready["flowId"], "run.worktrees.prepare");
+    assert_eq!(ready["flowVersion"], "1.0.0");
     assert_eq!(ready["reused"], false);
 }
 
@@ -146,7 +146,7 @@ fn checkout_after_restart(
 /// The shipped worktree flow with `child_repos` set to `value`.
 fn flow_with_child_repos(value: &str) -> tamma_workflows::worktree_flow::Plan {
     let mut flow: Value = serde_json::from_str(include_str!(
-        "../../tamma-workflows/flows/run.worktrees.prepare.json"
+        "../../tamma-workflows/flows/run.worktrees.prepare/1.0.0.json"
     ))
     .unwrap();
     flow["stages"][0]["params"]["child_repos"] = json!(value);

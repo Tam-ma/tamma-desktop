@@ -841,7 +841,10 @@ impl Threads {
         }
         // The checkout comes from the shared flow `run.worktrees.prepare`.
         let plan = self.worktree_plan();
-        let flow = plan.as_ref().ok().map(|p| (p.flow.clone(), p.version));
+        let flow = plan
+            .as_ref()
+            .ok()
+            .map(|p| (p.flow.clone(), p.version.to_string()));
         // A root thread checks out the project folder; a child, the checkout its parent works
         // in, or another repository of the project the worktree flow let it work in. That one's
         // folder is read from the project's list and checked again here, at use, and the flow
@@ -944,8 +947,8 @@ impl Threads {
                             "branch": rec.branch,
                             "baseOid": rec.resolved_base_oid,
                             "pathLabel": crate::service::path_label(&rec.worktree_path),
-                            "flow": flow.as_ref().map(|f| &f.0),
-                            "flowVersion": flow.as_ref().map(|f| f.1),
+                            "flowId": flow.as_ref().map(|f| &f.0),
+                            "flowVersion": flow.as_ref().map(|f| &f.1),
                             "reused": reused,
                         }),
                     )
