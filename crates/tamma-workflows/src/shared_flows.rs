@@ -272,6 +272,9 @@ pub mod trigger {
     /// The gate holds a heavy step. Only in `load.leftovers`'s `stop_on`: the gate then starts
     /// the stop flow for the asking project's leftovers, once per hold (engine 2).
     pub const HEAVY_HOLD: &str = "heavy-hold";
+    /// A person asks how busy the computer is, in chat or from the status bar. Fired by #966b:
+    /// listed before that because `machine.load.check` is published first (engine 2).
+    pub const STATUS_REQUEST: &str = "status-request";
 }
 
 /// Every `outcome` a primitive's step gives. The steps emit these, and [`Primitive::outcomes`]
@@ -972,8 +975,11 @@ impl Workflows {
 
     /// Makes `flows` the shared flow definitions starts use, in place of any before: the app
     /// ships none, so until the host provides them every start says the flow is unavailable.
+    /// Flows that come after [`Self::recover`] also start what it could not: the stop of what
+    /// ended runs left, once.
     pub fn set_shared_flows(&self, flows: Loaded) {
         *crate::service::lock(&self.shared_flows) = Arc::new(flows);
+        self.stop_left_processes_when_provided();
     }
 
     /// Records that the engine would have used `flow_id`, and why it cannot (`reason`: mostly

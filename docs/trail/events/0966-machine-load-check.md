@@ -78,6 +78,8 @@ clock and wake the gate instead of sleeping, and every hold, timeout and recheck
 Never read slow OS state under a shared lock: one hung read becomes everyone's hang.
 
 ## Open
-- The status icon showing the reading (`status-request` is declared).
+- Asking for the reading in chat or from the status bar (`status-request`), and for the stop
+  (`person-request`): #966b. Until then the gate reads the check's limits and nothing in the app
+  starts a run of it.
 - Gate events per kind in the status view.
 - The SaaS port, through the supervisor.

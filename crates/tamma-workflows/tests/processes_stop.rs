@@ -613,6 +613,53 @@ fn a_start_stops_what_ended_runs_left_before_it_once_per_project() {
     assert_eq!(h.events_of(REPORT_EVENT).len(), 2);
 }
 
+/// The first start has no definitions yet: nothing is stopped and that is said. When the host
+/// provides the stop flow, what ended runs left is stopped once, also what a run left between
+/// the start and then. Definitions without the stop flow do not use that up.
+#[test]
+fn flows_that_come_after_the_start_stop_what_was_left_once() {
+    let (h, _repo) = Harness::new().with_git();
+    let before = open(&h);
+    let os = Os::with(&[4242, 4343, 5353].map(|pid| (pid, Seen::Alive(111))));
+    let at_start = left_behind(&h, &before, "one", 4242);
+    drop(before);
+
+    let wf = open(&h);
+    wf.set_shared_flows(Default::default());
+    wf.set_process_control(os.clone());
+    wf.recover().unwrap();
+    assert_eq!(h.events_of(UNAVAILABLE_EVENT).len(), 1);
+    let after_start = left_behind(&h, &wf, "two", 4343);
+    wf.set_shared_flows(Default::default());
+    assert!(os.sent().is_empty());
+    assert_eq!(row_end(&h, at_start), None);
+
+    let provide = || wf.set_shared_flows(common::sample_flows(&[(STOP_FLOW, &sample())]));
+    provide();
+    assert_eq!(row_end(&h, at_start).as_deref(), Some("stopped"));
+    assert_eq!(row_end(&h, after_start).as_deref(), Some("stopped"));
+    assert_eq!(h.events_of(REPORT_EVENT).len(), 2);
+
+    // An update of the definitions later is not a start.
+    let later = left_behind(&h, &wf, "one", 5353);
+    provide();
+    assert_eq!(row_end(&h, later), None);
+    assert_eq!(h.events_of(REPORT_EVENT).len(), 2);
+}
+
+/// Providing the flows before any start of Tamma's engine stops nothing: no start owes it.
+#[test]
+fn providing_flows_without_a_start_stops_nothing() {
+    let h = Harness::new();
+    let before = open(&h);
+    let os = Os::with(&[(4242, Seen::Alive(111))]);
+    let id = left_behind(&h, &before, "proj", 4242);
+    before.set_process_control(os.clone());
+    before.set_shared_flows(common::sample_flows(&[(STOP_FLOW, &sample())]));
+    assert!(os.sent().is_empty());
+    assert_eq!(row_end(&h, id), None);
+}
+
 /// With no stop flow provided, a run that leaves processes stops nothing, and an event says
 /// the flow is unavailable; a person's start is answered with the same reason. A run that left
 /// nothing says nothing.
