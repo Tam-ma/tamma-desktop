@@ -8975,9 +8975,12 @@ mod tests {
         );
     }
 
-    /// Lazy fetching is off for every command, not only refused through the settings check:
-    /// here the `NaRepo` is built without that check, and reading the missing base blob still
-    /// runs no `uploadpack`.
+    /// Lazy fetching is off for every command, not only refused through the settings check.
+    /// The settings check (`repo_guard::for_checks`) refuses this partial clone outright. Past
+    /// every settings check (the `NaRepo` built on the checkout's own, unguarded git), the read
+    /// of the missing base blob still runs no `uploadpack`: `GuardedRead` itself sets
+    /// `GIT_NO_LAZY_FETCH`. The fixture stays a partial clone, since only a promisor remote
+    /// makes git fetch a missing object at all.
     #[cfg(unix)]
     #[test]
     fn a_missing_object_is_never_fetched_even_past_the_settings_check() {
@@ -9012,9 +9015,15 @@ mod tests {
         )))
         .unwrap();
         assert!(NaRepo::new(&repo.git, repo.dir.path(), "HEAD").is_none());
+        let refused =
+            tamma_git::repo_guard::for_checks(&repo.git, repo.dir.path(), false).unwrap_err();
+        assert!(
+            tamma_git::repo_guard::refused_as_partial_clone(&refused),
+            "{refused:?}"
+        );
         let r = NaRepo {
             read: GuardedRead {
-                git: tamma_git::repo_guard::for_checks(&repo.git, repo.dir.path(), false).unwrap(),
+                git: repo.git.clone(),
                 root: repo.dir.path(),
                 scratch: tempfile::tempdir().unwrap(),
             },
