@@ -29,11 +29,11 @@ jobs:
           cargo test --locked -p tammad --test feature_e2e --no-run --message-format=json \
             | jq -r 'select(.executable != null and .target.name == "feature_e2e") | .executable' > bin.txt
           cat bin.txt
-      - name: Run the test 8 at a time, 25 rounds
+      - name: Run the test 12 at a time, 40 rounds
         run: |
           BIN=$(cat bin.txt); mkdir -p out; fails=0; total=0
-          for r in $(seq 1 25); do
-            for k in $(seq 1 8); do
+          for r in $(seq 1 40); do
+            for k in $(seq 1 12); do
               ( start=$(date +%s.%N)
                 if "$BIN" --exact cloud_issue_to_pr_merges_verified_change_without_uploading_content > out/$r-$k.log 2>&1; then echo pass > out/$r-$k.res; else echo fail > out/$r-$k.res; fi
                 echo "$(date +%s.%N) $start" | awk '{printf "%.2f\n", $1-$2}' >> out/$r-$k.res ) &
