@@ -647,17 +647,21 @@ async fn held_edit_preserves_matrix_action_and_strictest_level_across_targets() 
         dec_src.is_allow(),
         "src edit at 25 <= dial 50 should allow on writing step: {dec_src:?}"
     );
-    assert!(
-        held_audit_payloads(&w).is_empty(),
+    assert_eq!(
+        w.wf.queued_held_records_for_tests(),
+        1,
         "the allow's record waits for the writer"
     );
     w.wf.pause_held_records_for_tests(false);
-    // Each read drains the writer for up to 2 s first.
-    let mut reads = 1;
-    while held_audit_payloads(&w).is_empty() {
-        reads += 1;
-        assert!(reads <= 30, "the allow's record was never written");
+    let written_by = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while w.wf.queued_held_records_for_tests() > 0 {
+        assert!(
+            std::time::Instant::now() < written_by,
+            "the allow's record was never written"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    assert_eq!(held_audit_payloads(&w).len(), 1);
 
     // 2) CI workflow edit -> `fs.write.ci` (70 > dial 50) -> NOT allowed at 25!
     let ci_req = tamma_providers::driver::ApprovalRequest {

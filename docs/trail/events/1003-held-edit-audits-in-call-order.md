@@ -21,6 +21,9 @@ fails on both.
   a later refusal's.
 - `pause_held_records_for_tests` turns the slow-runner order into the order of every run, so the
   fix is tested on that order.
+- tammad lists `tamma-workflows` again as a dev-dependency with `test-fixtures`: workspace builds
+  turn the feature on through other crates, but `cargo test -p tammad` alone does not, and the
+  pause and the queue count are behind it.
 
 ## Keep doing
 A test that reads held-call audits by position waits for each allow's record before the next call.
