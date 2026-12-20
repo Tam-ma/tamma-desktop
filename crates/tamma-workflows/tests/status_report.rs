@@ -437,9 +437,11 @@ fn a_secret_in_a_thread_note_never_reaches_the_reply() {
     let out = ask(&wf, "Is the login fix done?");
     assert_eq!(out["status"], "completed", "{out}");
     let id = out["workflow_id"].as_str().unwrap();
-    // The run read the note: its sources hold it.
+    // The run read the note, token and all: its stored outputs hold it, so the reply's
+    // leaving it out is the reply's doing.
     let outputs = &common::status(&wf, id)["outputs"];
     assert!(outputs["read"].to_string().contains("note-1"), "{outputs}");
+    assert!(outputs.to_string().contains(&token), "{outputs}");
     assert!(!out.to_string().contains(&token), "{out}");
     // Its steps are given by their counts.
     assert_eq!(out["steps"]["read"]["loop"], 1, "{out}");
