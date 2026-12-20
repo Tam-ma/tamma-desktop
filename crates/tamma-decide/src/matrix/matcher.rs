@@ -10619,9 +10619,12 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
 
     let check_dir_outside =
         |dir: &str, base_cwd: Option<&Path>, ctx: &MatchContext| -> (PathBuf, bool) {
-            let mut outside = false;
+            let resolved = resolve_logical_paths_ctx(dir, base_cwd, ctx);
+            // Nothing resolved (the path budget ran out): the folder is unknown, so outside,
+            // as `check_chdir` reads it.
+            let mut outside = resolved.is_empty();
             let mut chosen = PathBuf::from("/__tamma_outside_unknown__");
-            for r in resolve_logical_paths_ctx(dir, base_cwd, ctx) {
+            for r in resolved {
                 let sc = infer_path_scope(&r, ctx);
                 if r.unplaceable || matches!(sc, Some("outside") | Some("project")) {
                     outside = true;

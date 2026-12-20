@@ -19,18 +19,22 @@ struct Run {
     worktree: PathBuf,
 }
 
+fn git_in(dir: &Path, args: &[&str]) {
+    let ok = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    assert!(ok.success(), "git {args:?}");
+}
+
 fn run() -> Run {
     let tmp = tempfile::tempdir().unwrap();
     let worktree = tamma_core::paths::canonicalize(tmp.path())
         .unwrap()
         .join("wt");
     std::fs::create_dir_all(worktree.join("app")).unwrap();
-    let ok = std::process::Command::new("git")
-        .args(["init", "-q", "-b", "feature"])
-        .current_dir(&worktree)
-        .status()
-        .unwrap();
-    assert!(ok.success());
+    git_in(&worktree, &["init", "-q", "-b", "feature"]);
     Run {
         _tmp: tmp,
         worktree,
@@ -382,12 +386,7 @@ fn a_lowered_shell_push_keeps_the_outside_floor() {
         &["remote", "add", "origin", outside.to_str().unwrap()][..],
         &["remote", "add", "net", "https://example.com/net.git"][..],
     ] {
-        let ok = std::process::Command::new("git")
-            .args(args)
-            .current_dir(wt)
-            .status()
-            .unwrap();
-        assert!(ok.success());
+        git_in(wt, args);
     }
     std::fs::write(wt.join("bad.git"), "not a gitfile\n").unwrap();
     let g = wt.join(".git");
@@ -495,12 +494,7 @@ fn a_lowered_shell_push_reads_a_path_from_where_git_runs() {
         &["init", "-q"][..],
         &["remote", "add", "up", "https://example.com/up.git"][..],
     ] {
-        let ok = std::process::Command::new("git")
-            .args(args)
-            .current_dir(&lib)
-            .status()
-            .unwrap();
-        assert!(ok.success());
+        git_in(&lib, args);
     }
     let mut c = ctx(&run);
     let (id, lv) = low_push_level(&c, "cd vendor/lib && git push up feature");
@@ -513,15 +507,6 @@ fn a_lowered_shell_push_reads_a_path_from_where_git_runs() {
         let (id, lv) = low_push_level(&c, cmd);
         assert!(lv >= 101, "`{cmd}`: got {id} ({lv})");
     }
-}
-
-fn git_in(dir: &std::path::Path, args: &[&str]) {
-    let ok = std::process::Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .status()
-        .unwrap();
-    assert!(ok.success(), "git {args:?}");
 }
 
 /// A push through a repo Tamma can't know: a git dir it can't place (`GIT_DIR=$X`,

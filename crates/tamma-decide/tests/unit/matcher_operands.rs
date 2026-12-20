@@ -1863,6 +1863,29 @@ fn a_push_through_a_git_dir_that_cant_be_placed_is_not_the_runs() {
     let env = |k: &str, v: &str| vec![(k.to_owned(), v.to_owned())];
     let push = ["git", "push", "origin", "tamma/x"];
     assert_eq!(owned(&push, &[]).as_deref(), Some("true"), "control");
+    // Controls: the run's own git dir or common dir, named relative or absolute, is the run's.
+    let own = run.join(".git").display().to_string();
+    let own_opt = format!("--git-dir={own}");
+    for (label, words, e) in [
+        ("GIT_DIR=.git", push.to_vec(), env("GIT_DIR", ".git")),
+        ("GIT_DIR=<run>/.git", push.to_vec(), env("GIT_DIR", &own)),
+        (
+            "GIT_COMMON_DIR=<run>/.git",
+            push.to_vec(),
+            env("GIT_COMMON_DIR", &own),
+        ),
+        (
+            "--git-dir=<run>/.git",
+            vec!["git", own_opt.as_str(), "push", "origin", "tamma/x"],
+            Vec::new(),
+        ),
+    ] {
+        assert_eq!(
+            owned(&words, &e).as_deref(),
+            Some("true"),
+            "control: {label}"
+        );
+    }
     let git_dir_opt = format!("--git-dir={o}");
     for (label, words, e) in [
         ("GIT_DIR=$X", push.to_vec(), env("GIT_DIR", "$X")),
@@ -1893,4 +1916,34 @@ fn a_push_through_a_git_dir_that_cant_be_placed_is_not_the_runs() {
     ] {
         assert!(!s1(&line), "{line}");
     }
+}
+
+/// A `--git-dir` or `--work-tree` whose path can't be resolved because the classification's
+/// path budget ran out is outside, as a `-C` there is: the git dir is unknown, so a push through
+/// it is not the run's own and its remotes are unknown.
+#[test]
+fn a_git_dir_past_the_path_budget_is_outside() {
+    let (_tmp, run, _nested) = run_and_nested_repo();
+    let ctx = super::MatchContext::for_run(&run);
+    let words = |w: &[&str]| w.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+    let control = super::peel_git_global_options(
+        &words(&["git", "--git-dir=.git", "push", "origin", "tamma/x"]),
+        &ctx,
+    );
+    assert!(!control.git_dir_outside, "control: within the budget");
+    ctx.eval_state.lock().unwrap().budget_exceeded = true;
+    let peeled = super::peel_git_global_options(
+        &words(&["git", "--git-dir=.git", "push", "origin", "tamma/x"]),
+        &ctx,
+    );
+    assert!(peeled.git_dir_outside && peeled.explicit_dir_outside);
+    let dirs = super::CommandGitDirs::of(Some(&peeled), &[], &ctx);
+    assert!(dirs.unusable);
+    assert!(super::git_remotes_unknown(&dirs, &ctx));
+    assert!(!super::is_run_repo_push_remote("origin", &ctx, &dirs, &[]));
+    let work_tree = super::peel_git_global_options(
+        &words(&["git", "--work-tree=src", "push", "origin", "tamma/x"]),
+        &ctx,
+    );
+    assert!(work_tree.explicit_dir_outside, "--work-tree");
 }

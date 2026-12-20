@@ -172,6 +172,12 @@ still fails closed, and the hook check then keeps its old text test.
   - Test a fact at the level that shows it. No shell push shows `branch.owned_by_run` in its
     classification (`git.push` matches only Tamma's own push; a raw push is 101, or the 85
     fallback when lowered), so ownership is tested on `infer_bash_facts` and S1 directly.
+- Round 13 lessons:
+  - Pin the allowed side next to the refused one: the run's own git dir, named relative or
+    absolute, and its own common dir still count as the run's. A fail-closed fix that also
+    refused those would pass every refusal test.
+  - Every path reader fails the same way when the path budget runs out. `check_chdir` read an
+    empty resolution as outside; `check_dir_outside` read it as inside, at a placeholder path.
 - #946: `insteadOf` rewrites of literal URL operands; the outside floor for a repo config that
   failed closed; a strict `.git` file reader for the folder walk (git dies there, it doesn't
   climb); `.git` symlink folders; `is_git_directory` for a named gitfile's target.
