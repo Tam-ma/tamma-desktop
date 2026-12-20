@@ -356,10 +356,24 @@ impl Default for MatchContext {
 /// of only on a slow runner. Not in shipped builds.
 #[cfg(any(test, feature = "test-fixtures"))]
 fn test_default_walk_budget() -> std::time::Duration {
-    super::host_disk::var("TAMMA_TEST_WALK_BUDGET_MS")
-        .ok()
-        .and_then(|ms| ms.trim().parse::<u64>().ok())
-        .map_or(MAX_WALK_DURATION, std::time::Duration::from_millis)
+    walk_budget_from_env_value(super::host_disk::var("TAMMA_TEST_WALK_BUDGET_MS"))
+}
+
+/// Reads a `TAMMA_TEST_WALK_BUDGET_MS` value. Unset means `MAX_WALK_DURATION`. Any other value
+/// must be a whole number of milliseconds: a typo panics, because falling back to the default
+/// would let the CI step that sets it pass without testing anything.
+#[cfg(any(test, feature = "test-fixtures"))]
+fn walk_budget_from_env_value(value: Result<String, std::env::VarError>) -> std::time::Duration {
+    match value {
+        Err(std::env::VarError::NotPresent) => MAX_WALK_DURATION,
+        Err(e) => panic!("TAMMA_TEST_WALK_BUDGET_MS is not usable: {e}"),
+        Ok(ms) => match ms.trim().parse::<u64>() {
+            Ok(ms) => std::time::Duration::from_millis(ms),
+            Err(e) => panic!(
+                "TAMMA_TEST_WALK_BUDGET_MS must be a whole number of milliseconds, got {ms:?}: {e}"
+            ),
+        },
+    }
 }
 
 impl MatchContext {

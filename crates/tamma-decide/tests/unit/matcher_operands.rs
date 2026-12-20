@@ -1307,3 +1307,41 @@ fn when_only_a_run_root_is_known_the_activity_view_places_the_next_command_in_th
         .collect();
     assert_eq!(parts, [("cd", "fs.read"), ("cat", "fs.read")]);
 }
+
+#[test]
+fn walk_budget_override_reads_milliseconds_and_defaults_when_unset() {
+    use std::env::VarError;
+    use std::time::Duration;
+    assert_eq!(
+        super::walk_budget_from_env_value(Err(VarError::NotPresent)),
+        super::MAX_WALK_DURATION
+    );
+    assert_eq!(
+        super::walk_budget_from_env_value(Ok("0".to_owned())),
+        Duration::ZERO
+    );
+    assert_eq!(
+        super::walk_budget_from_env_value(Ok(" 2500 ".to_owned())),
+        Duration::from_millis(2500)
+    );
+}
+
+#[test]
+#[should_panic(expected = "whole number of milliseconds")]
+fn walk_budget_override_that_is_not_a_number_panics() {
+    super::walk_budget_from_env_value(Ok("abc".to_owned()));
+}
+
+#[test]
+#[should_panic(expected = "whole number of milliseconds")]
+fn walk_budget_override_that_is_empty_panics() {
+    super::walk_budget_from_env_value(Ok(String::new()));
+}
+
+#[test]
+#[should_panic(expected = "not usable")]
+fn walk_budget_override_that_is_not_unicode_panics() {
+    super::walk_budget_from_env_value(Err(std::env::VarError::NotUnicode(
+        std::ffi::OsString::from("x"),
+    )));
+}

@@ -242,11 +242,12 @@ fn l8_l9_l10_git_config_env_count_missing_global_and_abbreviations() {
         &[&cmd_l8_fetch, &cmd_l8_push],
     );
 
-    // L8: malformed `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS` fails closed (>= 85).
+    // L8: malformed `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS` fails closed (101, the
+    // matrix maximum, as round 14 requires for the other configs the scorer can't read).
     floor_with(
         &ctx,
-        "R15 L8 malformed GIT_CONFIG_COUNT / GIT_CONFIG_PARAMETERS -> >= 85",
-        85,
+        "R15 L8 malformed GIT_CONFIG_COUNT / GIT_CONFIG_PARAMETERS -> 101",
+        101,
         &[
             "GIT_CONFIG_COUNT=abc git fetch origin",
             "GIT_CONFIG_COUNT=1 git fetch origin",
