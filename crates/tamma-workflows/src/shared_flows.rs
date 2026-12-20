@@ -1433,6 +1433,18 @@ mod tests {
         assert_eq!(step_counts(&Value::Null), json!({}));
     }
 
+    /// #967 review, should-fix 7: a code-shaped string a step gives at its top level is
+    /// scrubbed like the deliverable, so a lowercase token never reaches the reply.
+    #[test]
+    fn a_token_shaped_code_in_a_steps_output_is_scrubbed_from_its_counts() {
+        let token = format!("{}{}", ["gh", "p_"].concat(), "a1".repeat(18));
+        let outputs = json!({"find": {"outcome": "found", "x": token, "found": 2}});
+        let counts = step_counts(&outputs);
+        assert!(!counts.to_string().contains(&token), "{counts}");
+        assert_eq!(counts["find"]["outcome"], "found", "{counts}");
+        assert_eq!(counts["find"]["found"], 2, "{counts}");
+    }
+
     #[test]
     fn a_shared_flow_runs_without_accounts_and_is_not_in_the_built_in_catalog() {
         // Only `workflow.shared.run` starts it, from the definitions the host provided.
