@@ -3,6 +3,7 @@
  * state in place (works on plain objects in tests and on `$state` proxies in
  * the store) and returns UI effects (auto-open, menu, routes) for the shell.
  */
+import { obj } from "../ipc/daemon-ops";
 import { DEFAULT_CONFIG, type StudioConfig } from "../config/studio";
 import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
@@ -118,6 +119,8 @@ export interface DaemonState {
   commitPush: Record<string, CommitPushState>;
   /** The latest repository search a start answered for, per project (`project_repos_discover`). */
   repoDiscovery: Record<string, RepoDiscoveryState>;
+  /** Why this computer cannot search for repositories, from the last search's answer. */
+  repoSearchOff: RepoSearchOff;
   /**
    * Bumped per project on each `PROJECT.JEV_REASONING.CHANGED`, so an open Settings page reads
    * the switch again (it never trusts the event's value: the daemon's answer is the truth).
@@ -193,6 +196,7 @@ export function initialDaemonState(): DaemonState {
     repoHygiene: {},
     commitPush: {},
     repoDiscovery: {},
+    repoSearchOff: "",
     jevReasoningRevision: {},
     quota: { provider: "—", account: "—", sessionPct: null, weeklyPct: null, level: "unknown" },
     autonomy: 75,
@@ -316,18 +320,26 @@ export function recordRepoHygiene(state: DaemonState, projectId: string, raw: Re
   };
 }
 
-/** A repository search's run and the status its start answered with. */
-export type RepoDiscoveryState = { workflowId: string; status: string };
+/** A repository search's run, the status its start answered with, and whether a step failed. */
+export type RepoDiscoveryState = { workflowId: string; status: string; failed: boolean };
 
 /**
- * Records the run a `project_repos_discover` answer names (started, joined or recent). An
- * answer that names no run (nothing started) leaves the last one.
+ * Why a search cannot run: its flow is not on this computer ("unavailable"), or its definition
+ * did not load ("disabled"). About the computer, so it holds for every project.
+ */
+export type RepoSearchOff = "" | "unavailable" | "disabled";
+
+/**
+ * Records the run a `project_repos_discover` answer names (started, joined or recent), and
+ * whether this computer can search at all. An answer that names no run leaves the last one.
  */
 export function recordRepoDiscovery(state: DaemonState, projectId: string, raw: Record<string, unknown>): void {
+  state.repoSearchOff = raw["reason"] === "flow_unavailable" ? "unavailable" : "";
   const workflowId = raw["workflow_id"];
   const status = raw["status"];
   if (typeof workflowId !== "string" || typeof status !== "string") return;
-  state.repoDiscovery[projectId] = { workflowId, status };
+  const failed = Object.values(obj(raw["outputs"])).some((step) => obj(step)["outcome"] === "failed");
+  state.repoDiscovery[projectId] = { workflowId, status, failed };
 }
 
 /**
@@ -341,6 +353,18 @@ export function repoDiscoveryPending(state: DaemonState, projectId: string): "" 
   const status = state.workflowRuns[found.workflowId]?.status ?? found.status;
   if (status === "waiting") return "waiting";
   return status === "running" || status === "escalated" ? "running" : "";
+}
+
+/**
+ * How the project's latest repository search ended: "done" when it looked through the project,
+ * "failed" when it could not, "" when none has ended since the app started. Only "done" lets an
+ * empty list mean that there are no repositories.
+ */
+export function repoSearchEnd(state: DaemonState, projectId: string): "" | "done" | "failed" {
+  const found = state.repoDiscovery[projectId];
+  if (!found || repoDiscoveryPending(state, projectId)) return "";
+  const status = state.workflowRuns[found.workflowId]?.status ?? found.status;
+  return status === "completed" && !found.failed ? "done" : "failed";
 }
 
 /**

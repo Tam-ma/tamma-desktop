@@ -123,6 +123,30 @@ fn start(wf: &tamma_workflows::Workflows, trigger: &str, wait: bool) -> serde_js
     .unwrap()
 }
 
+/// The sample flow's definition, to change for one test.
+fn sample_value() -> serde_json::Value {
+    let text = std::fs::read_to_string(samples().join("sample.repos.scan/1.0.0.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// The sample flow with one of its search's parameters set to `value`.
+fn sample_searching(param: &str, value: u64) -> String {
+    let mut flow = sample_value();
+    flow["stages"][0]["params"][param] = json!(value);
+    flow.to_string()
+}
+
+/// The rows `workflow.list` shows for the definition `id`.
+fn listed(wf: &tamma_workflows::Workflows, id: &str) -> Vec<serde_json::Value> {
+    wf.workflow_list(json!({})).unwrap()["definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["id"] == id)
+        .cloned()
+        .collect()
+}
+
 fn found_rows(h: &Harness, workflow_id: &str) -> i64 {
     let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
     db.query_row(
@@ -342,12 +366,12 @@ fn a_flow_that_runs_inside_a_checkout_is_never_started_by_itself() {
 fn a_version_this_engine_cannot_run_turns_the_flow_off_and_says_which() {
     let h = harness();
     let wf = plain(&h);
-    let shipped = std::fs::read_to_string(samples().join("sample.repos.scan/1.0.0.json")).unwrap();
-    let mut newer: serde_json::Value = serde_json::from_str(&shipped).unwrap();
+    let mut newer = sample_value();
+    let sample = newer.to_string();
     newer["version"] = json!("2.0.0");
     newer["requires"]["engine"] = json!(">=2");
     let newer = newer.to_string();
-    let flows = load(&[(SAMPLE, &shipped), (SAMPLE, &newer)]);
+    let flows = load(&[(SAMPLE, &sample), (SAMPLE, &newer)]);
     let refused = wf
         .shared_flow_run_in(
             &flows,
@@ -466,7 +490,7 @@ fn the_sample_flows_match_the_format_schema_and_their_files() {
         );
     }
     assert!(checked >= 1);
-    // The schema refuses what the loader refuses.
+    // What the schema refuses in a version, an engine requirement and a step's kind.
     let mut bad = read(&dir.join("sample.repos.scan/1.0.0.json"));
     for version in [json!(1), json!("1.0"), json!("01.0.0"), json!("1.0.0-beta")] {
         bad["version"] = version.clone();
@@ -586,15 +610,198 @@ fn every_outcome_a_step_gives_is_one_its_primitive_lists() {
     let root = project(&h);
     let (wf, _) = open(&h, &root, false);
     check(&run(&wf, "person-request"));
-    // Every outcome the primitives list was given, but a limited search: no test project is
-    // large or slow enough to reach the sample flow's limits. The report's branch for it is
-    // the same `outcome::LIMITED` the list holds.
+    // A search that stops at its limit: found, recorded, limited.
+    let h = harness();
+    let (wf, _) = open(&h, &project(&h), false);
+    wf.set_shared_flows(load(&[(SAMPLE, &sample_searching("max_entries", 0))]));
+    check(&run(&wf, "person-request"));
+    // Every outcome the primitives list was given.
     let listed: std::collections::BTreeSet<_> = steps
         .iter()
         .flat_map(|(_, p)| p.outcomes.iter().map(move |o| (p.id, (*o).to_owned())))
         .collect();
-    let missing: Vec<_> = listed.difference(&given).collect();
-    assert_eq!(missing, [&("repos.report", outcome::LIMITED.to_owned())]);
+    assert_eq!(listed, given);
+}
+
+#[test]
+fn a_search_that_stops_at_a_limit_says_which_and_never_counts_as_recent() {
+    for (limit, said) in [("max_entries", "entries"), ("deadline_ms", "deadline")] {
+        let h = harness();
+        let (wf, _) = open(&h, &project(&h), false);
+        wf.set_shared_flows(load(&[(SAMPLE, &sample_searching(limit, 0))]));
+        let first = run(&wf, "project-opened");
+        assert_eq!(first["status"], "completed", "{first}");
+        assert_eq!(first["outputs"]["find"]["limited"], said, "{first}");
+        assert_eq!(first["outputs"]["report"]["outcome"], outcome::LIMITED);
+        assert_eq!(h.events_of(REPOS_EVENT)[0]["outcome"], outcome::LIMITED);
+        assert_eq!(h.events_of(REPOS_EVENT)[0]["limited"], said);
+        // The next open searches again at once, though the flow skips after a recent run.
+        let again = run(&wf, "project-opened");
+        assert_eq!(again["skipped"], false, "{limit}: {again}");
+        assert_ne!(again["workflow_id"], first["workflow_id"], "{limit}");
+    }
+}
+
+#[test]
+fn a_provided_definition_never_takes_a_built_in_workflows_id() {
+    let valid = {
+        let mut flow = sample_value();
+        flow["id"] = json!("adl.plan");
+        flow.to_string()
+    };
+    for text in [valid.as_str(), "{\"id\": "] {
+        let h = harness();
+        let (wf, _) = open(&h, &project(&h), false);
+        let flows = load(&[("adl.plan", text)]);
+        assert!(flows.flow("adl.plan").is_none());
+        assert_eq!(
+            flows.broken("adl.plan").unwrap().reason,
+            "adl.plan is the id of a workflow built into Tamma"
+        );
+        wf.set_shared_flows(flows);
+        let shared = || {
+            wf.shared_flow_run(
+                json!({"flow_id": "adl.plan", "project_id": "proj", "trigger": "person-request"}),
+                "local:test",
+            )
+            .unwrap_err()
+        };
+        assert_eq!(
+            shared().stable_code(),
+            Some("WORKFLOW.SHARED_FLOW.DISABLED")
+        );
+        let off = h.events_of(DISABLED_EVENT);
+        assert_eq!(off.len(), 1);
+        assert_eq!(off[0]["flowId"], "adl.plan");
+        // The built-in workflow still starts, and is listed once, as itself.
+        let started = wf
+            .workflow_start(
+                json!({"definition_id": "adl.plan", "project_id": "proj",
+                       "repo_path": h.base.join("shop/web"), "wait": false}),
+                "local:test",
+            )
+            .unwrap();
+        assert_eq!(started["status"], "running", "{started}");
+        let listed = listed(&wf, "adl.plan");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["title"], "Research and plan");
+        // Nor does a shared start answer with the built-in workflow's run.
+        assert_eq!(
+            shared().stable_code(),
+            Some("WORKFLOW.SHARED_FLOW.DISABLED")
+        );
+    }
+}
+
+#[test]
+fn a_run_already_going_is_answered_even_when_its_flow_is_off_or_gone() {
+    let h = harness();
+    let (wf, _) = open(&h, &project(&h), false);
+    let first = start(&wf, "project-added", false);
+    assert_eq!(first["status"], "running", "{first}");
+    for flows in [load(&[]), load(&[(SAMPLE, "{\"id\": ")])] {
+        wf.set_shared_flows(flows);
+        let again = start(&wf, "person-request", false);
+        assert_eq!(again["skipped"], false, "{again}");
+        assert_eq!(again["workflow_id"], first["workflow_id"]);
+        assert_eq!(again["status"], "running");
+    }
+    assert!(h.events_of(DISABLED_EVENT).is_empty());
+    // It ends, and then the next start says the flow is off.
+    assert_eq!(run(&wf, "person-request")["status"], "completed");
+    let off = wf
+        .shared_flow_run(
+            json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "person-request"}),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(off.stable_code(), Some("WORKFLOW.SHARED_FLOW.DISABLED"));
+}
+
+#[test]
+fn a_start_without_a_project_or_a_trigger_is_refused_before_the_flow_is_looked_at() {
+    let h = harness();
+    let wf = h.open();
+    // No definition is provided, and still the mistake in the call is what it hears about.
+    for (call, why) in [
+        (
+            json!({"flow_id": SAMPLE, "trigger": "project-added"}),
+            "project_id",
+        ),
+        (
+            json!({"flow_id": SAMPLE, "project_id": "", "trigger": "project-added"}),
+            "project_id",
+        ),
+        (json!({"flow_id": SAMPLE, "project_id": "proj"}), "trigger"),
+        (
+            json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "a\nb"}),
+            "trigger",
+        ),
+        (
+            json!({"project_id": "proj", "trigger": "project-added"}),
+            "flow_id",
+        ),
+    ] {
+        let refused = wf.shared_flow_run(call.clone(), "local:test").unwrap_err();
+        assert!(refused.message.contains(why), "{call}: {}", refused.message);
+    }
+}
+
+#[test]
+fn a_run_finishes_on_the_version_it_started_with_when_the_flows_are_swapped() {
+    let h = harness();
+    let (wf, registry) = open(&h, &project(&h), false);
+    let first = start(&wf, "person-request", false);
+    assert_eq!(first["status"], "running", "{first}");
+    // Version 2 looks one folder less deep and names its last step otherwise.
+    let mut next = sample_value();
+    next["version"] = json!("2.0.0");
+    next["stages"][0]["params"]["max_depth"] = json!(1);
+    next["stages"][2]["stage_id"] = json!("tell");
+    let next = load(&[(SAMPLE, &next.to_string())]);
+    assert!(next.broken.is_empty(), "{:?}", next.broken);
+    wf.set_shared_flows(next);
+    let done = run(&wf, "person-request");
+    assert_eq!(done["workflow_id"], first["workflow_id"]);
+    assert_eq!(done["status"], "completed", "{done}");
+    assert!(done["outputs"]["report"].is_object(), "{done}");
+    // The next run is the new version's.
+    let after = run(&wf, "person-request");
+    assert_ne!(after["workflow_id"], first["workflow_id"]);
+    assert!(after["outputs"]["tell"].is_object(), "{after}");
+    let calls = registry.calls.lock().unwrap();
+    let seen: Vec<_> = calls
+        .iter()
+        .map(|(_, rels, _, stamp)| (rels.join(" "), stamp.flow_version.clone().unwrap()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("services/api web".to_owned(), "1.0.0".to_owned()),
+            ("web".to_owned(), "2.0.0".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn the_list_shows_each_flow_once_at_the_version_a_start_runs() {
+    let h = harness();
+    let wf = h.open();
+    let version = |v: &str| {
+        let mut flow = sample_value();
+        flow["version"] = json!(v);
+        flow["title"] = json!(format!("Sample {v}"));
+        flow.to_string()
+    };
+    let (two, ten) = (version("2.0.0"), version("10.0.0"));
+    wf.set_shared_flows(load(&[(SAMPLE, &ten), (SAMPLE, &two)]));
+    let rows = listed(&wf, SAMPLE);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["version"], 10);
+    assert_eq!(rows[0]["title"], "Sample 10.0.0");
+    // A version that does not load turns the flow off, so no version of it is listed.
+    wf.set_shared_flows(load(&[(SAMPLE, &two), (SAMPLE, "{\"id\": ")]));
+    assert!(listed(&wf, SAMPLE).is_empty());
 }
 
 #[test]

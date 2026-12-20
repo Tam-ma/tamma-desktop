@@ -297,6 +297,7 @@ export class DaemonStore {
         this.unsubscribe = unsubscribe;
         this.subscriptionCount += 1;
         this.connection.phase = "connected";
+        this.openActiveProject();
         const features = info.daemonStatus?.connected ? (info.daemonStatus.daemon?.features ?? []) : [];
         if (features.includes("workflows")) {
           await this.readAutonomy().catch(e => { this.policyReadError = toTransportError(e).message; });
@@ -453,6 +454,7 @@ export class DaemonStore {
 
   private flush(batch: DaemonEvent[]): void {
     const effects = applyBatch(this.state, batch);
+    this.openActiveProject();
     let secretsChanged = false;
     this.settleRetry(batch);
     for (const item of batch) {
@@ -531,10 +533,30 @@ export class DaemonStore {
       this.projectSelectSeq += 1;
       this.markAgentMessagesRead(projectId);
       // Each project can chat with its own model, so the composer's label follows it.
-      if (changed && this.isLive) void this.loadChatProvider();
-      if (changed && this.isLive) void this.checkRepository(projectId, "project-opened").catch(() => {});
-      if (changed && this.isLive) void this.discoverRepositories(projectId).catch(() => {});
+      if (changed && this.isLive) this.openProject(projectId);
     }
+  }
+
+  /** The projects opened since the app started: a reconnect replays them and opens none again. */
+  private opened = new Set<string>();
+
+  /** What opening a project does. The daemon's own rules decide what really runs. */
+  private openProject(projectId: string): void {
+    this.opened.add(projectId);
+    void this.loadChatProvider();
+    void this.checkRepository(projectId, "project-opened").catch(() => {});
+    void this.discoverRepositories(projectId).catch(() => {});
+  }
+
+  /**
+   * Opens the project that is active without anyone selecting it: at startup the daemon's events
+   * name it. Once per project while the app runs. A project not known to be registered yet waits
+   * for the event that says so.
+   */
+  private openActiveProject(): void {
+    const project = this.activeProject;
+    if (!this.isLive || !project?.registered || project.scratch || this.opened.has(project.id)) return;
+    this.openProject(project.id);
   }
 
   /**
@@ -544,12 +566,23 @@ export class DaemonStore {
   async discoverRepositories(projectId: string): Promise<void> {
     const project = this.state.projects.find((p) => p.id === projectId);
     if (!project?.registered || project.scratch) return;
-    this.noteRepoDiscovery(projectId, await this.call({ op: "project_repos_discover", project_id: projectId, trigger: "project-opened" }));
+    await this.searchRepositories(projectId, "project-opened");
   }
 
-  /** Keeps the run a `project_repos_discover` answer names. */
-  noteRepoDiscovery(projectId: string, reply: unknown): void {
-    recordRepoDiscovery(this.state, projectId, obj(reply));
+  /**
+   * Starts the search and keeps what its answer says: the run it names, or why this computer
+   * cannot search. A search that is off answers `null`; any other error is the caller's.
+   */
+  async searchRepositories(projectId: string, trigger: "project-opened" | "person-request"): Promise<Record<string, unknown> | null> {
+    try {
+      const reply = obj(await this.call({ op: "project_repos_discover", project_id: projectId, trigger }));
+      recordRepoDiscovery(this.state, projectId, reply);
+      return reply;
+    } catch (e) {
+      if (toTransportError(e).code !== "WORKFLOW.SHARED_FLOW.DISABLED") throw e;
+      this.state.repoSearchOff = "disabled";
+      return null;
+    }
   }
 
   /** Runs the repository check (`project-opened` is skipped after a recent run). */

@@ -11,7 +11,7 @@
       "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
     },
     "version": {
-      "description": "major.minor.patch: patch a fix, minor a compatible addition, major a change to the contract (inputs, outputs, outcomes or step ids). The file is flows/<id>/<version>.json, never changed once shipped.",
+      "description": "major.minor.patch: patch a fix, minor a compatible addition, major a change to the contract (inputs, outputs, outcomes or step ids). The file is <id>/<version>.json in the folder the host provides, never changed once published.",
       "type": "string",
       "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
     },

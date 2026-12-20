@@ -3232,12 +3232,13 @@ impl Workflows {
                     "waiting_on": waiting_on(w, tasks, coding.as_ref()), "coding": coding,
                 }));
             }
-            // The shared flows the caller provided are listed too; a plain start refuses them.
+            // The shared flows the host provided are listed too, each once, at the version a
+            // start runs; a plain start refuses them.
             // One that runs inside a checkout is not a run, so it is left out.
             let shared = self.shared_flows();
             let as_runs = shared
-                .flows
-                .iter()
+                .all_startable()
+                .into_iter()
                 .filter(|f| f.runs == crate::shared_flows::Runs::Workflow);
             let definitions: Vec<Value> = catalog()
                 .into_iter()
