@@ -344,7 +344,9 @@ item the gates keep (its run came back, an agent started) isn't acted on and rec
 One per write of one of Tamma's own state files, written in full and all or nothing
 (`crates/tamma-providers/src/persist.rs`, `write_bytes_atomic`: the provider hub's
 `providers/state.json` after every change, and the copy kept before an upgrade moves its role
-rankings). Tamma's own act, outside any turn: `workflowId`, `turnId` and `toolCallId` are
+rankings). An append to a held-decision file is one too (`crates/tamma-workflows/src/held_record.rs`:
+a line of `held-decisions.journal`, and a parked record's line of `held-decisions.parked`,
+fsynced). A failed journal append is cut back to the length the journal had before it; `status` is `failed` for either file when the line was not kept. Tamma's own act, outside any turn: `workflowId`, `turnId` and `toolCallId` are
 `null`, and it carries no tag. The hub saves after every change, so the site marks the act as
 foldable: a burst of saves of one file is one event per window with `coalesced: n`.
 
@@ -416,6 +418,25 @@ changes the outcome.
 | `targetMs` | The target it missed. |
 
 Tags: `projectId`, `workflowId` (the run id, or `standalone`).
+
+### `DECISION.HELD.DENIED`
+
+A held tool call was denied without a rules audit of its own, and its terminal row was written
+before the denial was answered: the step was cancelled, the call's wait ran out (a lost claim,
+or an ask that timed out), its run is no longer active, or it was refused before the rules ran
+(a wake a workflow step may not schedule, the sandbox handshake nudge). It is written in the
+same transaction as the row, and only when the row changed: a call already decided keeps its
+row, and records nothing. A rules refusal and a person's answer have their
+`DECISION.AUDIT.MADE` instead.
+
+| field | what |
+|---|---|
+| `decisionKey` | The gate's decision key, as on the call's other records. |
+| `state` | `refuse` or `expired`. |
+| `reason` | The denial's fixed text, as the call was answered. |
+| `decisionMs` | Time from gate entry to the denial. |
+
+No tags: some of these denials come from the step's approval handler, which has only the key.
 
 ## Tamma's own acts
 

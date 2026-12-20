@@ -2465,6 +2465,31 @@ fn every_held_denial_is_written_before_it_is_answered() {
         .unwrap();
     assert!(is_deny(&res), "{res:?}");
     assert_eq!(denied_row(&wf, "inactive"), "This run is no longer active.");
+
+    // Each row written is recorded with it: one `DECISION.HELD.DENIED` per denial that wrote
+    // its row. The rules' own refusal has its audit instead, and the later denial that kept
+    // the decided row records nothing.
+    wf.flush();
+    let denied = h.events_of("DECISION.HELD.DENIED");
+    let of =
+        |key: &str| -> Vec<&Value> { denied.iter().filter(|e| e["decisionKey"] == key).collect() };
+    for (key, state) in [
+        ("cancelled", "expired"),
+        ("claim-lost", "expired"),
+        ("rolled-back", "expired"),
+        ("inactive", "refuse"),
+    ] {
+        let events = of(key);
+        assert_eq!(events.len(), 1, "{key}: {denied:?}");
+        assert_eq!(events[0]["state"], state, "{key}");
+        assert_eq!(
+            events[0]["reason"].as_str().unwrap(),
+            denied_row(&wf, key),
+            "{key}"
+        );
+        assert!(events[0]["decisionMs"].is_u64(), "{key}");
+    }
+    assert!(of("decided").is_empty(), "{denied:?}");
 }
 
 /// An ask that times out while it waits for the person leaves an `expired` row, never an open

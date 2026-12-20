@@ -64,6 +64,9 @@ pub(crate) const DRAIN_DEADLINE: Duration = Duration::from_secs(2);
 
 /// The WARN event for a rules decision over its measured target. It never changes the outcome.
 pub const DECISION_TARGET_MISSED: &str = "DECISION.TARGET.MISSED";
+/// A held call denied with no rules audit of its own (cancelled, expired while it waited, its
+/// run no longer active, a refusal before the rules ran): its terminal row was written.
+pub const DECISION_HELD_DENIED: &str = "DECISION.HELD.DENIED";
 
 /// Thread-note kinds the Orchestrator reads when automatic approvals stop and resume.
 pub const NOTE_STORAGE_FAILED: &str = "approvals.storage_failed";
@@ -269,24 +272,32 @@ impl HeldRecorder {
     /// Appends one line. A write that fails part-way drops the handle and cuts the journal back
     /// to its length before the write, so no half line stays in it.
     fn append(&self, journal: &mut Journal, record: &HeldRecord) -> std::io::Result<()> {
-        let f = match journal.file.take() {
-            Some(f) => f,
-            None => std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(&self.journal_path)?,
-        };
-        let f = journal.file.insert(f);
-        let before = f.seek(SeekFrom::End(0))?;
-        if let Err(e) = self.write_line(f, &line_of(record)) {
-            if let Err(cut) = f.set_len(before) {
-                tracing::warn!(error = %cut, "cutting a torn held-decision journal append failed");
+        let line = line_of(record);
+        let appended = (|| {
+            let f = match journal.file.take() {
+                Some(f) => f,
+                None => std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&self.journal_path)?,
+            };
+            let f = journal.file.insert(f);
+            let before = f.seek(SeekFrom::End(0))?;
+            if let Err(e) = self.write_line(f, &line) {
+                if let Err(cut) = f.set_len(before) {
+                    tracing::warn!(
+                        error = %cut,
+                        "cutting a torn held-decision journal append failed"
+                    );
+                }
+                journal.file = None;
+                return Err(e);
             }
-            journal.file = None;
-            return Err(e);
-        }
-        Ok(())
+            Ok(())
+        })();
+        record_held_file_written(&self.journal_path, line.len(), appended.is_ok());
+        appended
     }
 
     fn write_line(&self, f: &mut std::fs::File, line: &[u8]) -> std::io::Result<()> {
@@ -314,12 +325,17 @@ impl HeldRecorder {
     /// will never be written or queued again.
     fn park(&self, record: &HeldRecord) -> std::io::Result<()> {
         let path = self.journal_path.with_file_name(DEAD_LETTER_FILE);
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
-        f.write_all(&line_of(record))?;
-        f.sync_all()?;
+        let line = line_of(record);
+        let parked = (|| {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)?;
+            f.write_all(&line)?;
+            f.sync_all()
+        })();
+        record_held_file_written(&path, line.len(), parked.is_ok());
+        parked?;
         let mut q = lock(&self.queue);
         if q.records
             .front()
@@ -732,8 +748,9 @@ pub(crate) fn record_terminal_denial(
     decision_ms: u64,
     now: &str,
 ) -> Result<()> {
-    tx.prepare_cached(
-        "INSERT INTO held_tool_decisions
+    let changed = tx
+        .prepare_cached(
+            "INSERT INTO held_tool_decisions
              (decision_key, state, decider, reason, decision_ms, deadline_exceeded, updated_at)
          VALUES (?1, ?2, 'rules', ?3, ?4, 0, ?5)
          ON CONFLICT(decision_key) DO UPDATE SET
@@ -743,15 +760,51 @@ pub(crate) fn record_terminal_denial(
              decision_ms = excluded.decision_ms,
              updated_at = excluded.updated_at
          WHERE held_tool_decisions.state NOT IN ('proceed', 'refuse', 'expired')",
-    )?
-    .execute(rusqlite::params![
-        decision_key,
-        state,
-        reason,
-        i64::try_from(decision_ms).unwrap_or(i64::MAX),
-        now,
-    ])?;
+        )?
+        .execute(rusqlite::params![
+            decision_key,
+            state,
+            reason,
+            i64::try_from(decision_ms).unwrap_or(i64::MAX),
+            now,
+        ])?;
+    // Recorded only when the row changed: a decided row is kept, and so is its own record.
+    if changed == 1 {
+        ev(
+            DECISION_HELD_DENIED,
+            json!({
+                "decisionKey": decision_key,
+                "state": state,
+                "reason": reason,
+                "decisionMs": decision_ms,
+            }),
+        )
+        .emit(tx)?;
+    }
     Ok(())
+}
+
+/// [`tamma_core::act_events::STATE_WRITTEN`] for one append to a held-decision file (the
+/// journal, or the parked-record file): which file, how many bytes, and whether they were
+/// kept. An append is all or nothing: a failed one is cut back. Successful appends of one
+/// file fold into a count; a failure is never folded into a success.
+fn record_held_file_written(path: &Path, bytes: usize, ok: bool) {
+    let shown = tamma_core::act_events::shown_path(&path.to_string_lossy(), None);
+    let mut body = serde_json::Map::new();
+    body.insert("path".into(), json!(shown));
+    body.insert("bytes".into(), json!(bytes));
+    body.insert("status".into(), json!(if ok { "ok" } else { "failed" }));
+    tamma_core::act_own::record(tamma_core::act_own::OwnAct {
+        event_type: tamma_core::act_events::STATE_WRITTEN,
+        action_id: "fs.write",
+        key: format!(
+            "{}\0{}",
+            path.to_string_lossy(),
+            if ok { "ok" } else { "failed" }
+        ),
+        body,
+        fold: ok,
+    });
 }
 
 /// The durable state of one held decision, read by bounded recovery.
@@ -902,6 +955,78 @@ mod tests {
         assert!(!journal.with_extension("journal.tmp").exists());
         assert_eq!(rec.pending("whole"), Some(3));
         assert_eq!(rec.pending("torn"), None);
+    }
+
+    /// A record whose journal line is a size no other test's is: the act sink is process-wide,
+    /// and a path outside the home folder shows only as redacted.
+    fn padded(key: &str, pad: usize) -> HeldRecord {
+        HeldRecord {
+            payload: serde_json::json!({"pad": "x".repeat(pad)}),
+            ..record(key)
+        }
+    }
+
+    #[test]
+    fn journal_appends_and_parks_are_recorded_as_tammas_own_acts() {
+        use tamma_core::act_events as act;
+        let _lock = tamma_core::act_own::test_lock();
+        let (sink, seen) = tamma_core::act_own::collect();
+        let by_status = |bytes: usize| {
+            let (mut ok, mut failed) = (0u64, 0u64);
+            for e in seen.lock().unwrap().iter().filter(|e| {
+                e.event_type == act::STATE_WRITTEN && e.payload["bytes"] == bytes as u64
+            }) {
+                let n = e.payload["coalesced"].as_u64().unwrap_or(1);
+                match e.payload["status"].as_str() {
+                    Some("ok") => ok += n,
+                    Some("failed") => failed += n,
+                    other => panic!("status {other:?}: {}", e.payload),
+                }
+            }
+            (ok, failed)
+        };
+
+        // A journal append that is kept, then one that cannot be (the journal is a folder).
+        let dir = tempfile::tempdir().unwrap();
+        let rec = HeldRecorder::new(dir.path());
+        let kept = padded("kept", 6101);
+        rec.append(&mut lock(&rec.journal), &kept).unwrap();
+        let broken = tempfile::tempdir().unwrap();
+        std::fs::create_dir(broken.path().join(JOURNAL_FILE)).unwrap();
+        let unwritable = HeldRecorder::new(broken.path());
+        let lost = padded("lost", 6203);
+        assert!(unwritable
+            .append(&mut lock(&unwritable.journal), &lost)
+            .is_err());
+
+        // A record parked, then one whose park fails (the parked file is a folder).
+        let parked = padded("parked", 6307);
+        rec.park(&parked).unwrap();
+        std::fs::create_dir(broken.path().join(DEAD_LETTER_FILE)).unwrap();
+        let unparked = padded("unparked", 6409);
+        assert!(unwritable.park(&unparked).is_err());
+
+        assert!(tamma_core::act_own::flush());
+        drop(sink);
+        assert_eq!(by_status(line_of(&kept).len()), (1, 0));
+        assert_eq!(by_status(line_of(&lost).len()), (0, 1));
+        assert_eq!(by_status(line_of(&parked).len()), (1, 0));
+        assert_eq!(by_status(line_of(&unparked).len()), (0, 1));
+        let events = seen.lock().unwrap().clone();
+        let one = events
+            .iter()
+            .find(|e| {
+                e.event_type == act::STATE_WRITTEN
+                    && e.payload["bytes"] == line_of(&kept).len() as u64
+            })
+            .unwrap();
+        let p = act::full(act::STATE_WRITTEN, &one.payload);
+        assert_eq!(p["actionId"], "fs.write");
+        assert_eq!(p["actor"], "tamma");
+        assert_eq!(
+            p["path"],
+            act::shown_path(&dir.path().join(JOURNAL_FILE).to_string_lossy(), None)
+        );
     }
 
     #[test]

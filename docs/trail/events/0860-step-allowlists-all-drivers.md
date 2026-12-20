@@ -67,6 +67,10 @@ now print each decision against the 100 ms target and assert only a 2 s regressi
   re-queued; after a park, only a separate probe write ends the trouble. Claude allowlists match
   exact tool names: category widening let `Edit` allow `Write`. Pruning `held_tool_decisions` is
   follow-up #930.
+- The act-sites check counts a site's line text: rewriting a listed gap's line (wrapping
+  `append` in a closure) makes it a new site. A new or changed site gets a real event
+  (`ACT.STATE.WRITTEN` for held-decision file appends, `DECISION.HELD.DENIED` for terminal
+  denial rows), never a new gap (shepherd ruling).
 
 ## Keep doing
 
