@@ -349,6 +349,24 @@
       "locked": false
     },
     {
+      "about": "List the processes Tamma recorded for a project's runs (preview and dev servers, test runners, browsers, emulators, daemons): kinds and counts, nothing changes.",
+      "id": "project.processes.list",
+      "level": 0,
+      "locked": false
+    },
+    {
+      "about": "Stop a process Tamma itself started for a project's run and recorded, matched by its process id and start time: asked to end first, ended only after the flow's wait.",
+      "id": "process.stop.recorded",
+      "level": 0,
+      "locked": false
+    },
+    {
+      "about": "Read how busy this computer is: CPU load, memory, free disk on Tamma's volume and the project's, and the busiest processes, each tied to the Tamma run that started it or marked not Tamma's.",
+      "id": "machine.load.read",
+      "level": 0,
+      "locked": false
+    },
+    {
       "about": "Cancel one of the project's watchers or wake-ups.",
       "id": "watch.cancel",
       "level": 25,

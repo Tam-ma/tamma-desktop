@@ -1435,7 +1435,7 @@ judged   = true                 # picked by the shared flow machine.load.check a
 traits   = { group = "platform-automation", scope = "machine", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
 app      = "tamma"
 verb     = ["read"]
-where    = ["in"]
+where    = ["out"]
 aliases  = ["platform-task:machine.load.read"]
 note     = "New (#959). A read: level 0. Sizes, counts and run ids leave the step; never a process id, a process name or a path."
 

@@ -1434,7 +1434,7 @@ impl Workflows {
 
     /// The stop a start still owes, once the stop flow is there; `false` without that flow.
     pub(crate) fn stop_left_processes_when_provided(&self) -> bool {
-        if self.shared_flows().flow(STOP_FLOW).is_none() {
+        if self.shared_flows().startable(STOP_FLOW).is_none() {
             return false;
         }
         if self.left_processes_due.swap(false, Ordering::SeqCst) {

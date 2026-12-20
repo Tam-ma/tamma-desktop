@@ -261,7 +261,7 @@ fn gated(available_mb: u64) -> impl FnOnce(&tamma_workflows::Workflows) {
 async fn a_project_check_waits_for_the_load_gate_like_any_heavy_step() {
     let touch = ["touch", "check-ran"];
     let ((outcome, verified, report), wt) =
-        verify_in(node_checks(&touch), &["test"], gated(10)).await;
+        verify_in(node_checks(&touch), &["test", "lint"], gated(10)).await;
     assert_eq!(
         (outcome.status, outcome.note.as_deref()),
         (CallStatus::Failed, Some("verify_gate.load_gate")),
@@ -274,7 +274,7 @@ async fn a_project_check_waits_for_the_load_gate_like_any_heavy_step() {
     );
 
     let ((outcome, verified, report), wt) =
-        verify_in(node_checks(&touch), &["test"], gated(8_192)).await;
+        verify_in(node_checks(&touch), &["test", "lint"], gated(8_192)).await;
     assert_eq!(outcome.status, CallStatus::Succeeded, "{report}");
     assert!(verified, "{report}");
     assert!(

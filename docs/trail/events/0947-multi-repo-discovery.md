@@ -22,13 +22,16 @@ person. The flow holds every setting: the depth, the skip list, the entry and ti
 what happens to a repo that is gone. The code holds only the floors a flow can tighten but never
 loosen: depth 6, 50 000 entries, 10 seconds, never follow a link, never leave the project folder,
 never go inside a repo already found. A request above a floor gets the floor, and the output says
-which limit stopped the scan. The flow runs after a project is added, when a project is opened
-(skipped for a while after a finished run, as the definition says), and when the person asks.
+which limit stopped the scan. Once the host provides the definition (#962's store reader; until
+then discovery is off and every start says so), the flow runs after a project is added, when a
+project is opened (skipped for a while after a finished run, as the definition says), and when
+the person asks.
 
 Repos live in a new `project_repos` table (threads schema 7) with name, path, default branch and
-remote URL. Paths and remote URLs stay in local tables and local replies: events and run outputs
-carry names and counts only. A person can add a repo by path (it must be inside the project
-folder; one outside is refused) or remove one (it stays out of later scans until added again).
+remote URL. Paths, remote URLs and names (which come from folders) stay in local tables and
+local replies: events and run outputs carry counts and repository identities only. A person can
+add a repo by path (it must be inside the project folder; one outside is refused) or remove one
+(it stays out of later scans until added again).
 
 The review of #947 found two blockers. On Windows, the search compared folders in two
 canonical forms (`std::fs::canonicalize` gives `\\?\C:\...`; the repository identity uses
@@ -105,9 +108,24 @@ A test that pins a list (the level-0 actions, the plain labels) fails only once 
 failures in the same job are fixed: run the whole crate's tests before calling a job's
 failures known.
 
+A review found the panel saying "No repositories found" when nothing had been searched: the reply
+to opening a project was dropped because it named no run. An answer that says "nothing ran" is a
+state to show, not one to skip. It also found that a provided folder could take a built-in
+workflow's id and stop it from starting; the loader now refuses every id the engine defines.
+
+"Opening a project" ran only when someone selected it. At startup the daemon's events make a
+project active without a selection, so for a person with one project nothing ever opened: no
+search and no repository check. The store now opens the active project once per app start, and
+an empty list says "not searched yet" until a search has looked.
+
 ## Open
+- Discovery is off in the app until #962's store reader hands the definition in: every start answers
+  `flow_unavailable` and runs nothing. Until then "Add by path" is the only way to add a repository,
+  and it takes absolute paths only (#981).
+- The loader still accepts some things the format schema refuses (#978).
 - The SaaS port of shared local flows and of `project_repos` (Tam-ma/tamma).
-- Chat: the model cannot yet start the flow or list repos (`chat-request` is declared, not wired).
+- Chat: the model cannot yet start the flow or list repos. The flow has no `chat-request`
+  trigger until something fires it (TAM-128).
 - Worktree stage `run.worktrees.prepare` (next PR) and per-repo delivery (after it).
 - Copy mode for projects without Git is #942, not part of this stack.
 - #962 W0 TODO: the run row's integer `definition_version` holds only the flow's major; the
