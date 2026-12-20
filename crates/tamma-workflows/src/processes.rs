@@ -902,47 +902,47 @@ fn own_group() -> Option<u32> {
 
 /// How a signal reaches a cleared target now, looked at right before it is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Route {
+enum Via {
     /// The recorded process, still the same one ([`ProcessControl::signal`]).
     Leader,
     /// Its group by id: the leader has ended, a process of the group runs, and the group passed
     /// [`group_by_id`].
     GroupById,
-    /// Nothing is sent.
-    Done(Stopped),
 }
 
-/// Where a signal to `row` goes now. `ended` is what a target found gone is called.
-fn route(control: &dyn ProcessControl, row: &RecordedRow, target: Target, ended: Stopped) -> Route {
+/// How a signal to `row` goes now, or, when nothing is sent, what the target is. `ended` is
+/// what a target found gone is called.
+fn route(
+    control: &dyn ProcessControl,
+    row: &RecordedRow,
+    target: Target,
+    ended: Stopped,
+) -> std::result::Result<Via, Stopped> {
     match control.seen(row.pid) {
-        Seen::Alive(start) if start == row.start_time => Route::Leader,
+        Seen::Alive(start) if start == row.start_time => Ok(Via::Leader),
         Seen::Gone if target.group => match control.group_alive(row.pid) {
-            Some(true) => match group_by_id(control, row) {
-                Ok(()) => Route::GroupById,
-                Err(how) => Route::Done(how),
-            },
-            Some(false) => Route::Done(ended),
-            None => Route::Done(Stopped::StillRunning),
+            Some(true) => group_by_id(control, row).map(|()| Via::GroupById),
+            Some(false) => Err(ended),
+            None => Err(Stopped::StillRunning),
         },
-        Seen::Unknown => Route::Done(Stopped::Unverifiable),
+        Seen::Unknown => Err(Stopped::Unverifiable),
         // Gone, or its id now names another process: a group that had a member would have
         // kept the id, so nothing of it runs.
-        Seen::Alive(_) | Seen::Gone => Route::Done(ended),
+        Seen::Alive(_) | Seen::Gone => Err(ended),
     }
 }
 
-/// Sends `signal` the way `route` says.
+/// Sends `signal` the way `via` says.
 fn send(
     control: &dyn ProcessControl,
     row: &RecordedRow,
     target: Target,
-    route: Route,
+    via: Via,
     signal: Signal,
-) -> Option<std::io::Result<()>> {
-    match route {
-        Route::Leader => Some(control.signal(target, row.start_time, signal)),
-        Route::GroupById => Some(control.signal_group(row.pid, signal)),
-        Route::Done(_) => None,
+) -> std::io::Result<()> {
+    match via {
+        Via::Leader => control.signal(target, row.start_time, signal),
+        Via::GroupById => control.signal_group(row.pid, signal),
     }
 }
 
@@ -983,9 +983,9 @@ fn gone_within(
 /// is left to see the kill land. Right before each signal the target is looked at again
 /// ([`route`]) and its run asked again (`run_ended`: a run that came back keeps its process,
 /// `kept_live`). Each signal is sent only once `intend` wrote its intent: a `TERM`'s per target,
-/// after its run was asked and only when the `TERM` would reach it; a kill's for every target
-/// that would get one. A target whose intent cannot be written gets nothing. A group counts as stopped only once no process of it runs. The waits come
-/// out of `budget`.
+/// after its run was asked and only when the `TERM` would reach it; a kill's once for the batch,
+/// for every target that would get one. A target whose intent cannot be written gets nothing.
+/// A group counts as stopped only once no process of it runs. The waits come out of `budget`.
 pub fn stop_batch(
     control: &dyn ProcessControl,
     batch: &[(&RecordedRow, Target)],
@@ -1001,18 +1001,20 @@ pub fn stop_batch(
             out[i] = Some(Stopped::KeptLive);
             continue;
         }
-        let way = route(control, row, *target, Stopped::AlreadyGone);
-        if !matches!(way, Route::Done(_)) && !intend(&[(row, *target)], Signal::Term) {
+        let via = match route(control, row, *target, Stopped::AlreadyGone) {
+            Ok(via) => via,
+            Err(how) => {
+                out[i] = Some(how);
+                continue;
+            }
+        };
+        if !intend(&[(row, *target)], Signal::Term) {
             out[i] = Some(Stopped::StillRunning);
             continue;
         }
-        out[i] = match send(control, row, *target, way, Signal::Term) {
-            None => Some(match way {
-                Route::Done(how) => how,
-                Route::Leader | Route::GroupById => Stopped::StillRunning,
-            }),
-            Some(Ok(())) => None,
-            Some(Err(e)) => Some(after_failed_signal(
+        out[i] = match send(control, row, *target, via, Signal::Term) {
+            Ok(()) => None,
+            Err(e) => Some(after_failed_signal(
                 control,
                 row,
                 *target,
@@ -1044,8 +1046,8 @@ pub fn stop_batch(
             out[i] = Some(Stopped::StillRunning);
         } else {
             match route(control, row, *target, Stopped::Stopped) {
-                Route::Done(how) => out[i] = Some(how),
-                Route::Leader | Route::GroupById => planned[i] = true,
+                Err(how) => out[i] = Some(how),
+                Ok(_) => planned[i] = true,
             }
         }
     }
@@ -1075,18 +1077,20 @@ pub fn stop_batch(
             out[i] = Some(Stopped::KeptLive);
             continue;
         }
-        let way = route(control, row, *target, Stopped::Stopped);
-        out[i] = match send(control, row, *target, way, Signal::Kill) {
-            None => Some(match way {
-                Route::Done(how) => how,
-                Route::Leader | Route::GroupById => Stopped::StillRunning,
-            }),
-            Some(Ok(())) => {
+        let via = match route(control, row, *target, Stopped::Stopped) {
+            Ok(via) => via,
+            Err(how) => {
+                out[i] = Some(how);
+                continue;
+            }
+        };
+        out[i] = match send(control, row, *target, via, Signal::Kill) {
+            Ok(()) => {
                 killed[i] = true;
                 None
             }
             // It ended on its own after the wait, before the kill reached it.
-            Some(Err(e)) => Some(after_failed_signal(
+            Err(e) => Some(after_failed_signal(
                 control,
                 row,
                 *target,
