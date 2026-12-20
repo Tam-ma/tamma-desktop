@@ -2,7 +2,7 @@
 schema: 1
 kind: pr
 pr: 922
-title: Visual verify compares only git-tracked files for "checkout differs" and checks head scripts before consent
+title: Visual verify leaves git-ignored files out of "checkout differs" and checks head scripts before consent
 date: 2026-12-20
 session: 7062c29f-c974-461f-9500-a617d67344dc
 agent: claude-code
@@ -23,6 +23,23 @@ baf3abb72, was never pushed. It merged with main after main had changed `visual_
 - Before consent, the committed `head` is checked for a preview script with
   `git show head:package.json`.
 
+Review round 2 (a Sonnet review, no blockers) changed it:
+- **Only ignored files are left out.** Round 1 compared tracked files only, so a new
+  uncommitted `.npmrc` that no ignore rule covered stopped counting as a difference. Main
+  had counted it. The file set is now `ls-files --stage` plus
+  `ls-files --others --exclude-standard`.
+- **Submodules and nested repositories count in full.** A gitlink and an untracked nested
+  repository (`dir/`) keep every path inside them, so a changed or uninitialised one still
+  counts as a difference.
+- **The decision is a pure function.** `decide_checkout_divergence` takes the file-listing
+  closure and the fingerprints. A failed listing compares every file, a cap on either side
+  counts as different, and `gate_revision` binds the working copy's fingerprint, so each
+  divergence gets its own approval.
+- **`head_has_preview_candidate_scripts` returns `Err`** when git cannot read `head` or
+  `package.json` is over `MAX_FINGERPRINT_FILE_BYTES` (a bounded `cat-file`). The caller
+  then keeps its candidates, and the worktree step reports the failure as before. A
+  symlinked `package.json` is left to the full detection.
+
 ## What we learned
 - Two parts of baf3abb72 had no effect on main, and mutation testing showed it:
   - The static-fallback resets of the fallback and skip reasons and the flow flags. The
@@ -38,11 +55,24 @@ baf3abb72, was never pushed. It merged with main after main had changed `visual_
   the per-file filter: the committed checkout has no config, so only one side follows the
   reference.
 
+- "Tracked" was the wrong set: the false positives came from *ignored* files, and an
+  untracked file that no ignore rule covers is a real difference. Name the set after the
+  case it targets.
+- A failed `git ls-files` cannot reach the "checkout differs" comparison through the real
+  flow: the manifest listing runs the same command earlier and skips the auto-detected
+  preview first (pinned by `unlistable_working_copy_never_runs_the_preview`). The `None`
+  path is therefore tested on the pure decision function.
+- The approval rebinding (`:diff:<working-copy fingerprint>`) had no test until round 2.
+  Two divergences of the same workflow now have to give two bookmarks, while a change to
+  an ignored file keeps the same one.
+
 ## Keep doing
 - Mutate each part of a carried-over change after merging it with main: code that main made
   redundant only shows up as a mutation that survives.
 
 ## Open
+- Fingerprint gaps that predate #922: a file over 4 MiB is hashed by its length only, and
+  an unreadable file hashes the same on both sides. Both need their own PR.
 - `process_parsed_segment` still follows `.npmrc` references from nested PM config files
   without the tracked gate. A git-ignored nested `.npmrc` that names a tracked file can
   still cause a false "checkout differs" prompt. This fails safe: the result is an extra
