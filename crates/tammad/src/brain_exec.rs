@@ -1471,6 +1471,12 @@ impl TurnPermissions {
             .any(|t| matches!(t.as_str(), "Read" | "Grep" | "Glob"))
     }
 
+    /// The implement gate: an implementing role's step, and any step with write tools.
+    const IMPLEMENT: (&'static str, &'static str) = (
+        "agent-action:implement-task",
+        "Implement the requested change?",
+    );
+
     fn require(&mut self, action: (&'static str, &'static str)) {
         if !self.actions.contains(&action) {
             self.actions.push(action);
@@ -1486,20 +1492,16 @@ impl TurnPermissions {
     /// Harness write tools: the step writes, and needs the implement and file-write gates.
     fn write_tools(&mut self, tools: &'static [&'static str]) -> &'static [&'static str] {
         self.write = true;
-        self.require(IMPLEMENT);
+        self.require(Self::IMPLEMENT);
         self.require(("tool:file_write", "Edit files in the project worktree?"));
         tools
     }
 
     fn for_call(role: Role, names: &[String]) -> Option<Self> {
-        const IMPLEMENT: (&str, &str) = (
-            "agent-action:implement-task",
-            "Implement the requested change?",
-        );
         const TEST: (&str, &str) = ("tool:test_run", "Run project checks?");
         let mut p = Self::default();
         p.require(match role {
-            Role::Implementer | Role::Repairer | Role::Developer => IMPLEMENT,
+            Role::Implementer | Role::Repairer | Role::Developer => Self::IMPLEMENT,
             Role::Reviewer | Role::Pentester => {
                 ("agent-action:review-diff", "Review the project changes?")
             }

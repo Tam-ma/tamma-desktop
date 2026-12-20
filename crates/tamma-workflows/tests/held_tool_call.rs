@@ -2368,7 +2368,7 @@ fn held_tool_call_slow_task_insert_rolls_back_when_caller_times_out_during_creat
     );
 }
 
-fn wait_until(what: &str, done: impl Fn() -> bool) {
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let until = Instant::now() + std::time::Duration::from_secs(10);
     while !done() {
         assert!(Instant::now() < until, "timed out waiting: {what}");
