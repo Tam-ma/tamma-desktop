@@ -541,6 +541,12 @@ fn check(id: &str, text: &str, this_engine: u32) -> std::result::Result<SharedFl
         }
         let primitive =
             check_params(action, params).map_err(|e| format!("step {stage_id}: {e}"))?;
+        // The status steps find each other by what they do: each runs once a flow.
+        if primitive.id.starts_with("status.") && ran.contains(primitive.id) {
+            return Err(format!(
+                "step {stage_id} ({action}) runs a status step the flow already ran"
+            ));
+        }
         if let Some(missing) = primitive.after.iter().find(|p| !ran.contains(*p)) {
             return Err(format!(
                 "step {stage_id} ({action}) reads a {missing} step, which must come before it"
@@ -552,6 +558,16 @@ fn check(id: &str, text: &str, this_engine: u32) -> std::result::Result<SharedFl
     let Some(last) = last else {
         return Err("the flow has no step".into());
     };
+    // A flow that answers a question gives each start its own run, on every trigger: one
+    // person's question is never answered with another's run.
+    if ran.contains("status.classify") {
+        if let Some((trigger, _)) = flow.triggers.iter().find(|(_, r)| !r.each_start_runs) {
+            return Err(format!(
+                "trigger {trigger} must run on each start: the flow answers a question \
+                 (status.classify)"
+            ));
+        }
+    }
     if let Some(deliverable) = &flow.deliverable {
         if !ids.contains(deliverable.as_str()) {
             return Err(format!("the deliverable {deliverable} is not a step"));
