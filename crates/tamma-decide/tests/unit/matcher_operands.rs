@@ -1826,3 +1826,71 @@ fn a_push_remote_with_no_run_folder_is_not_verified() {
         assert!(!super::is_run_repo_push_remote("origin", &ctx, &d, &[]));
     }
 }
+
+/// A git dir the line names but Tamma can't place or open (`GIT_DIR=$X`, or one outside the
+/// project, here a repo whose `origin` has the run's own URL) leaves the repo git uses unknown:
+/// the push is never the run's own, on the per-part path or S1's. Falling back to the folder's
+/// repo would read the run's.
+#[test]
+fn a_push_through_a_git_dir_that_cant_be_placed_is_not_the_runs() {
+    let (tmp, run, _nested) = run_and_nested_repo();
+    let outside = tamma_core::paths::canonicalize(tmp.path())
+        .unwrap()
+        .join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["remote", "add", "origin", "https://example.com/run.git"][..],
+    ] {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&outside)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+    }
+    let ctx = super::MatchContext::for_run(&run);
+    let o = outside.join(".git").display().to_string();
+    let owned = |words: &[&str], env: &[(String, String)]| {
+        let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+        let peeled = super::peel_git_global_options(&words, &ctx);
+        let dirs = super::CommandGitDirs::of(Some(&peeled), env, &ctx);
+        let git_ctx = super::git_cwd_ctx(&ctx, &dirs);
+        let mut facts = crate::matrix::FactSet::new();
+        super::infer_bash_facts("git", &peeled.argv, &git_ctx, &dirs, env, &mut facts);
+        facts.get("branch.owned_by_run").map(str::to_owned)
+    };
+    let env = |k: &str, v: &str| vec![(k.to_owned(), v.to_owned())];
+    let push = ["git", "push", "origin", "tamma/x"];
+    assert_eq!(owned(&push, &[]).as_deref(), Some("true"), "control");
+    let git_dir_opt = format!("--git-dir={o}");
+    for (label, words, e) in [
+        ("GIT_DIR=$X", push.to_vec(), env("GIT_DIR", "$X")),
+        (
+            "GIT_COMMON_DIR=$X",
+            push.to_vec(),
+            env("GIT_COMMON_DIR", "$X"),
+        ),
+        ("GIT_DIR=<outside>", push.to_vec(), env("GIT_DIR", &o)),
+        (
+            "--git-dir=<outside>",
+            vec!["git", git_dir_opt.as_str(), "push", "origin", "tamma/x"],
+            Vec::new(),
+        ),
+    ] {
+        assert_eq!(owned(&words, &e), None, "{label}");
+    }
+    let matrix = crate::matrix::shipped_matrix();
+    let s1 = |line: &str| {
+        super::is_s1_commit_or_verified_push_segment(matrix, line, &ctx, &[Some(run.clone())])
+    };
+    assert!(s1("git push origin tamma/x"), "control");
+    for line in [
+        "GIT_DIR=$X git push origin tamma/x".to_owned(),
+        "GIT_COMMON_DIR=$X git push origin tamma/x".to_owned(),
+        format!("GIT_DIR='{o}' git push origin tamma/x"),
+        format!("git --git-dir='{o}' push origin tamma/x"),
+    ] {
+        assert!(!s1(&line), "{line}");
+    }
+}

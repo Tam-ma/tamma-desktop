@@ -1203,9 +1203,10 @@ fn a_work_tree_with_no_folder_keeps_the_run_repo() {
     }
 }
 
-/// With `cwd` unset a relative `--git-dir` is placed from the run root, where git runs: the
-/// run's own git dir, with a network `origin`, reads as the run's and the fetch stays below 101.
-/// Read from anywhere else (the process's own folder) the repo would be unknown.
+/// With `cwd` unset a relative `--git-dir` is placed from the run root, where git runs, so it is
+/// the run's own git dir. Naming a git dir is a hook raise wherever git runs
+/// (`fs.write.git_hooks`, 90, the same with `cwd` set); read from anywhere else (the process's
+/// own folder) the repo would be unknown and the fetch would fail closed at 101.
 #[test]
 fn a_relative_git_dir_with_no_folder_is_placed_from_the_run_root() {
     let f = Fixture::new("git-dir-no-cwd");
@@ -1216,8 +1217,11 @@ fn a_relative_git_dir_with_no_folder_is_placed_from_the_run_root() {
         "git --git-dir .git fetch origin",
         "GIT_DIR=.git git fetch origin",
     ] {
-        let (id, lv) = level(&c, cmd);
-        assert!(lv < 101, "`{cmd}`: got {id} ({lv})");
+        assert_eq!(
+            level(&c, cmd),
+            ("fs.write.git_hooks".to_owned(), 90),
+            "`{cmd}`"
+        );
     }
 }
 

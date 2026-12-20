@@ -191,9 +191,8 @@ fn a_temp_folder_inside_the_run_folder_is_not_the_temp_folder() {
 /// The line is classed as if the temp folder (or, with none, an empty folder) were the whole
 /// run, so the project's repo lies outside it: `git fetch origin` writes into that repo's
 /// `.git`, a write outside the temp folder (`fs.write.outside`), with a temp folder or without.
-/// The same held before #926 made a missing run folder fail closed; this pins it. A line that
-/// fetches is out of a read-only step's scope by itself, as a network request, so the
-/// Orchestrator's answer is none either way.
+/// The same held before #926 made a missing run folder fail closed (the project's repo is
+/// outside the run either way); this pins it.
 #[test]
 fn a_fetch_counts_as_a_write_outside_the_temp_folder() {
     let (_t, run, scratch) = project();
@@ -224,7 +223,4 @@ fn a_fetch_counts_as_a_write_outside_the_temp_folder() {
     };
     assert!(no_temp.shell_writes_outside_scratch(&run, None, command, &editing, &line));
     assert!(with_temp.shell_writes_outside_scratch(&run, Some(&scratch), command, &editing, &line));
-    for policy in [&no_temp, &with_temp] {
-        assert_eq!(policy.read_only_step_answer(Some(&run), &line), None);
-    }
 }

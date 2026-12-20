@@ -511,3 +511,77 @@ fn a_lowered_shell_push_reads_a_path_from_where_git_runs() {
         assert!(lv >= 101, "`{cmd}`: got {id} ({lv})");
     }
 }
+
+fn git_in(dir: &std::path::Path, args: &[&str]) {
+    let ok = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    assert!(ok.success(), "git {args:?}");
+}
+
+/// A push through a repo Tamma can't know: a git dir it can't place (`GIT_DIR=$X`,
+/// `GIT_COMMON_DIR=$X`), one outside the project (here a repo whose `origin` has the run's own
+/// URL), or an earlier `export GIT_DIR`. Under an account that lowers `git.push.shell`, the
+/// remotes-unknown floor keeps each at 101; the plain push takes the lowered path (control).
+/// At shipped levels every form is 101 by itself, the same for a push from a nested checkout
+/// (a subshell, `cd` or `-C`). Whether such a push is the run's own branch is a fact no shell
+/// push's level shows (`git.push` matches only Tamma's own push), so the unit tests in
+/// `matcher_operands.rs` check it.
+#[test]
+fn a_push_through_a_repo_that_cant_be_known_keeps_the_floor() {
+    let run = run();
+    let wt = &run.worktree;
+    git_in(
+        wt,
+        &["remote", "add", "origin", "https://example.com/run.git"],
+    );
+    let lib = wt.join("vendor/lib");
+    let outside = run._tmp.path().join("outside");
+    for (dir, url) in [
+        (&lib, "https://example.com/lib.git"),
+        (&outside, "https://example.com/run.git"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+        git_in(dir, &["init", "-q"]);
+        git_in(dir, &["remote", "add", "origin", url]);
+    }
+    let c = ctx(&run);
+    let (id, lv) = low_push_level(&c, "git push origin tamma/x");
+    assert!(lv < 101, "control: the run's own remote: {id} ({lv})");
+    let o = tamma_core::paths::canonicalize(&outside)
+        .unwrap()
+        .join(".git")
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    let unknown = [
+        "GIT_DIR=$X git push origin tamma/x".to_owned(),
+        "GIT_COMMON_DIR=$X git push origin tamma/x".to_owned(),
+        format!("GIT_DIR='{o}' git push origin tamma/x"),
+        format!("git --git-dir='{o}' push origin tamma/x"),
+        "export GIT_DIR=.git && git push origin tamma/x".to_owned(),
+        "export GIT_DIR=$X && git push origin tamma/x".to_owned(),
+    ];
+    for cmd in &unknown {
+        let (id, lv) = low_push_level(&c, cmd);
+        assert!(lv >= 101, "`{cmd}` lowered: {id} ({lv})");
+    }
+    let nested = [
+        "(cd vendor/lib; git push origin tamma/x)",
+        "(cd vendor/lib && git push origin tamma/x)",
+        "cd vendor/lib && git push origin tamma/x",
+        "git -C vendor/lib push origin tamma/x",
+    ];
+    for cmd in unknown.iter().map(String::as_str).chain(nested) {
+        for cls in both(&run, cmd) {
+            assert!(
+                cls.level >= 101,
+                "`{cmd}`: {} ({})",
+                cls.action_id,
+                cls.level
+            );
+        }
+    }
+}

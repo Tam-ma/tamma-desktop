@@ -157,9 +157,21 @@ still fails closed, and the hook check then keeps its old text test.
     tests that need a low fetch or push use a real repo.
   - Run the full crate suite, not only the filtered binaries, before a push that changes a
     shared default: the filtered set missed eight of the nine table tests.
-  - A check no mutation can catch is code to delete. `dirs.unusable` and the run-folder
-    `exists` filter in `is_run_repo_push_remote` repeated what `git_repo_for_command` already
-    returns, so they went.
+  - A check no mutation can catch is code to delete: the run-folder `exists` filter in
+    `is_run_repo_push_remote` repeated what `git_repo_for_command` already returns.
+- Round 12 lessons:
+  - A named git dir that can't be placed must not fall back. `--git-dir` outside the project
+    and `GIT_DIR=$X` left `git_dir` empty, so the repo was found from the folder, and the run's
+    own repo vouched for a push to another. `CommandGitDirs::unusable` now covers every named
+    git dir or common dir Tamma can't place or open, and the remote checks fail closed on it.
+  - Before calling a pin "no change", run it on main: a reviewer reading main's code can
+    reasonably expect the opposite. Paste the result.
+  - Two worktrees sharing one cargo target folder share the crate's build: after a build in
+    the other tree, cargo calls this tree's unchanged files fresh and runs the other tree's
+    code. Touch the sources before every run after switching trees, and check "Compiling".
+  - Test a fact at the level that shows it. No shell push shows `branch.owned_by_run` in its
+    classification (`git.push` matches only Tamma's own push; a raw push is 101, or the 85
+    fallback when lowered), so ownership is tested on `infer_bash_facts` and S1 directly.
 - #946: `insteadOf` rewrites of literal URL operands; the outside floor for a repo config that
   failed closed; a strict `.git` file reader for the folder walk (git dies there, it doesn't
   climb); `.git` symlink folders; `is_git_directory` for a named gitfile's target.

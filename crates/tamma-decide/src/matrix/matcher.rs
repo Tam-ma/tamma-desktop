@@ -17356,8 +17356,8 @@ fn git_repo_for_command(
 
 /// Whether the remotes a git network command reads can't be known, so the remote check fails
 /// closed: offline, or with no run folder on disk (the run's configured remotes are not read),
-/// after an earlier part set `GIT_DIR` or `GIT_COMMON_DIR`, or when the git dir named is a
-/// gitfile git refuses.
+/// after an earlier part set `GIT_DIR` or `GIT_COMMON_DIR`, or when the line names a git dir
+/// or common dir Tamma can't open ([`CommandGitDirs::unusable`]).
 fn git_remotes_unknown(dirs: &CommandGitDirs, ctx: &MatchContext) -> bool {
     super::host_disk::offline()
         || !ctx
@@ -17408,8 +17408,10 @@ struct CommandGitDirs {
     common_dir: Option<PathBuf>,
     /// Where git looks for the repo: [`PeeledGit::discovery_dir`]; else the command's folder.
     discovery_dir: Option<PathBuf>,
-    /// The git dir named is a file git refuses as a gitfile ([`named_gitfile_target`]): the
-    /// remotes git would read can't be known.
+    /// The line names a git dir or common dir Tamma can't open: a `--git-dir` outside the
+    /// project, a `GIT_DIR`/`GIT_COMMON_DIR` it can't place (`$X`), or a file git refuses as a
+    /// gitfile ([`named_gitfile_target`]). The repo, and so the remotes, git would read can't be
+    /// known: falling back to the folder's own repo would read another one.
     unusable: bool,
 }
 
@@ -17425,15 +17427,25 @@ impl CommandGitDirs {
             let rp = resolve_logical_path_for_ctx(&raw, base, ctx);
             (!rp.unplaceable).then_some(rp.path)
         };
+        // Named but not placed: a value Tamma can't resolve (`GIT_DIR=$X`).
+        let unplaced = |key: &str| {
+            env_override_value(cmd_env, key).is_some_and(|v| !v.is_empty()) && place(key).is_none()
+        };
+        // `--git-dir` outside the project is dropped from `git_dir`; git still uses it.
+        let flag_outside = peeled.is_some_and(|pg| pg.git_dir_outside);
         let git_dir = peeled
             .and_then(|pg| pg.git_dir.clone())
             .or_else(|| place("GIT_DIR"));
-        let unusable = git_dir.as_deref().is_some_and(|gd| {
-            super::host_disk::is_file(gd) && named_gitfile_target(gd, ctx).is_none()
-        });
+        let common_dir = place("GIT_COMMON_DIR");
+        let unusable = flag_outside
+            || (git_dir.is_none() && unplaced("GIT_DIR"))
+            || unplaced("GIT_COMMON_DIR")
+            || git_dir.as_deref().is_some_and(|gd| {
+                super::host_disk::is_file(gd) && named_gitfile_target(gd, ctx).is_none()
+            });
         Self {
             git_dir,
-            common_dir: place("GIT_COMMON_DIR"),
+            common_dir,
             discovery_dir,
             unusable,
         }
@@ -19036,15 +19048,17 @@ fn cwd_has_local_repo_path(cwd: &Path, name: &str, ctx: &MatchContext) -> bool {
 /// the run's own branch needs: the repo git uses (after `--git-dir`, `GIT_DIR`, `-C` or a `cd`)
 /// is the run's own repo, and `remote` is verified ([`is_verified_configured_git_remote_for`])
 /// in it. A remote of another repo vouches for nothing of the run's, whatever its URL: a nested
-/// checkout's `origin` is not the run's. False after an earlier part set `GIT_DIR` or
-/// `GIT_COMMON_DIR`, when the git dir named can't be opened, or when the run folder isn't on disk.
+/// checkout's `origin` is not the run's, and neither is a linked worktree's (its git dir is
+/// not the run's, so it fails closed). False after an earlier part set `GIT_DIR` or
+/// `GIT_COMMON_DIR`, when the line names a git dir or common dir that can't be placed or
+/// opened ([`CommandGitDirs::unusable`]), or when the run folder isn't on disk.
 fn is_run_repo_push_remote(
     remote: &str,
     ctx: &MatchContext,
     dirs: &CommandGitDirs,
     cmd_env: &[(String, String)],
 ) -> bool {
-    if ctx.git_dirs_tainted {
+    if ctx.git_dirs_tainted || dirs.unusable {
         return false;
     }
     // A run folder that isn't on disk has no repo to match.
