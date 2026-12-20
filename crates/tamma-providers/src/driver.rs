@@ -3321,6 +3321,64 @@ mod inherited_env_tests {
         assert!(recorded.process_env.0.get().is_none());
     }
 
+    /// A handler with no live read policy, as every chat turn's, that says which path the
+    /// allowlist gate sent a call down.
+    struct PathSeen;
+
+    impl ApprovalHandler for PathSeen {
+        fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
+            ApprovalDecision::deny("decide")
+        }
+        fn decide_judged_with_gate_ctx(
+            &self,
+            _req: &ApprovalRequest,
+            _gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
+        ) -> (ApprovalDecision, bool) {
+            (ApprovalDecision::deny("judged"), false)
+        }
+        fn decide_outside_allowlist_with_gate_ctx(
+            &self,
+            _req: &ApprovalRequest,
+            _violation: &crate::tool_allowlist::AllowlistViolation,
+            _gate: &ApprovalGate,
+            _gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
+        ) -> (ApprovalDecision, bool) {
+            (ApprovalDecision::deny("outside"), false)
+        }
+    }
+
+    /// Through the gate: it reads a Codex `shell` call with the turn's recorded environment, not
+    /// this process's. A recorded `BASH_ENV` (a file bash runs first) means `cat README.md` may
+    /// run something else, so the call is never a pure read and goes to the outside-allowlist
+    /// path, decided before any walk: this never fails on correct code. A gate that read this
+    /// process's environment instead (no `BASH_ENV`) would judge the call as a read whenever the
+    /// read fits the gate's 15 ms walk budget, so that mistake is caught on most runs, not all
+    /// (#991). On Windows no PowerShell line is a pure read, so the call goes outside either way.
+    #[test]
+    fn the_codex_read_gate_reads_the_turns_recorded_environment() {
+        assert_eq!(std::env::var_os("BASH_ENV"), None);
+        let dir = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("README.md"), "hello").unwrap();
+        let req = ApprovalRequest {
+            request_id: "r1".into(),
+            tool_name: "shell".into(),
+            input: serde_json::json!({ "command": "cat README.md" }),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Codex),
+        };
+        let exec = TurnExecutionContext::default().with_approvals(Arc::new(PathSeen));
+        assert!(exec.allowlist_read_policy(&req).is_none(), "no live policy");
+        *exec.inherited_env.lock().unwrap() =
+            Some(InheritedEnv::from_vars([("BASH_ENV", "/tmp/x.sh")]));
+        let allowed = vec!["read".to_owned()];
+        assert_eq!(
+            crate::tool_allowlist::decide(&exec, Some(&allowed), Some(&root), &req),
+            ApprovalDecision::deny("outside")
+        );
+    }
+
     /// A handler with no live read policy, as every chat turn's.
     struct NoLivePolicy;
 
