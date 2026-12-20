@@ -4662,20 +4662,41 @@ fn hash_fingerprint_path(h: &mut sha2::Sha256, label: &str, path: &Path, is_pack
     hash_fingerprint_path_with(h, label, path, is_package_json, false);
 }
 
-/// `b` with every CRLF read as LF.
-fn crlf_to_lf(b: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(b.len());
-    for (i, &byte) in b.iter().enumerate() {
-        if byte == b'\r' && b.get(i + 1) == Some(&b'\n') {
-            continue;
-        }
-        out.push(byte);
+/// Package-manager files the checkout comparison reads with CRLF as LF: data that is parsed,
+/// never run. Scripts (`.pnp.cjs`, pnpmfiles, `bin/*.sh`), `.env*` files and binary lockfiles
+/// (`bun.lockb`) are not here and keep their exact bytes: a CR in them changes what runs.
+const LINE_ENDING_NEUTRAL_FILES: &[&str] = &[
+    "package.json",
+    "pnpm-workspace.yaml",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+];
+
+/// The bytes the checkout comparison hashes for the file at `label`: CRLF read as LF for a
+/// [`LINE_ENDING_NEUTRAL_FILES`] file that git would also call text (no NUL, no CR without an
+/// LF after it), the exact bytes for anything else.
+fn comparison_bytes(label: &str, bytes: Vec<u8>) -> Vec<u8> {
+    let name = label.rsplit('/').next().unwrap_or(label);
+    let lone_cr = bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'));
+    if !LINE_ENDING_NEUTRAL_FILES.contains(&name) || bytes.contains(&0) || lone_cr {
+        return bytes;
     }
-    out
+    // Every CR here starts a CRLF.
+    bytes.into_iter().filter(|&b| b != b'\r').collect()
 }
 
-/// [`hash_fingerprint_path`], reading CRLF as LF in file contents when `normalize_line_endings`
-/// (used only to compare two checkouts, never for the approval fingerprint).
+/// [`hash_fingerprint_path`], reading file contents through [`comparison_bytes`] when
+/// `normalize_line_endings` (used only to compare two checkouts, never for the approval
+/// fingerprint).
 fn hash_fingerprint_path_with(
     h: &mut sha2::Sha256,
     label: &str,
@@ -4723,7 +4744,7 @@ fn hash_fingerprint_path_with(
     match read_bounded_regular_file(path) {
         Some(bytes) => {
             let bytes = if normalize_line_endings {
-                crlf_to_lf(&bytes)
+                comparison_bytes(label, bytes)
             } else {
                 bytes
             };
@@ -4892,6 +4913,15 @@ fn git_entry_path(raw: &[u8]) -> String {
 /// Lists [`UnignoredFiles`] across `inspect_root` and `preview_root` (paths relative to each, with
 /// `/`), or `None` when git cannot list either checkout or there is none: the caller then compares
 /// every file.
+/// What a log may say about a refusal from [`tamma_git::repo_guard::for_checks`]: its own
+/// refusals name no path; any other error (git's stderr, an I/O error) may, so it is not shown.
+fn shown_guard_refusal(error: &tamma_git::GitError) -> &str {
+    match error {
+        tamma_git::GitError::Conflict(reason) => reason,
+        _ => "git could not read the checkout",
+    }
+}
+
 fn git_unignored_files_union(
     git: &tamma_git::Git,
     inspect_root: Option<&Path>,
@@ -4902,7 +4932,16 @@ fn git_unignored_files_union(
     for dir in [inspect_root, preview_root].into_iter().flatten() {
         // The checkout's own settings could name programs (a file-system monitor, filter
         // drivers): run git with them switched off.
-        let git = tamma_git::repo_guard::for_checks(git, dir, false).ok()?;
+        let git = match tamma_git::repo_guard::for_checks(git, dir, false) {
+            Ok(git) => git,
+            Err(error) => {
+                tracing::warn!(
+                    reason = shown_guard_refusal(&error),
+                    "a checkout's git settings cannot be used to list its files; the checkouts count as different"
+                );
+                return None;
+            }
+        };
         let staged = git
             .cmd(dir)
             .args(["ls-files", "-z", "--stage"])
@@ -4919,7 +4958,10 @@ fn git_unignored_files_union(
         any_ok = true;
         // `--stage` entries are `<mode> <oid> <stage>\t<path>`; mode 160000 is a gitlink.
         for entry in staged.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-            let tab = entry.iter().position(|b| *b == b'\t')?;
+            let tab = entry
+                .iter()
+                .position(|b| *b == b'\t')
+                .expect("git ls-files --stage puts a tab before every path");
             let path = git_entry_path(&entry[tab + 1..]);
             if entry.starts_with(b"160000 ") {
                 out.opaque_dirs.push(path);
@@ -21052,6 +21094,22 @@ mod probes_r6 {
         // listing fail closed.
         std::fs::write(b.join(".git/info/grafts"), format!("{}\n", "1".repeat(40))).unwrap();
         assert!(git_unignored_files_union(&git, Some(&a), Some(&b)).is_none());
+        let refusal = tamma_git::repo_guard::for_checks(&git, &b, false).unwrap_err();
+        assert_eq!(
+            shown_guard_refusal(&refusal),
+            "git grafts could affect repository history"
+        );
+        // Any other error may carry a path, so the log does not show it.
+        let unreadable = tamma_git::repo_guard::for_checks(&git, &not_git, false).unwrap_err();
+        assert_eq!(
+            shown_guard_refusal(&unreadable),
+            "git could not read the checkout"
+        );
+        std::fs::remove_file(b.join(".git/info/grafts")).unwrap();
+        // An index git cannot read fails the listing: no file set, so the checkouts differ.
+        assert!(git_unignored_files_union(&git, Some(&a), Some(&b)).is_some());
+        std::fs::write(b.join(".git/index"), b"not an index").unwrap();
+        assert!(git_unignored_files_union(&git, Some(&a), Some(&b)).is_none());
     }
 
     /// The "checkout differs" decision: the file set reaches both fingerprints unchanged (`None`
@@ -21246,6 +21304,12 @@ mod probes_r6 {
         assert!(head_has_preview_candidate_scripts(&git, &repo, &head).is_err());
         std::fs::remove_file(repo.join(".git/info/grafts")).unwrap();
 
+        // A committed package.json whose blob is gone from the object store: an error.
+        let head = commit_pkg(Some(r#"{"scripts":{"dev":"vite"}}"#));
+        let blob = g(&["rev-parse", &format!("{head}:package.json")]);
+        std::fs::remove_file(repo.join(".git/objects").join(&blob[..2]).join(&blob[2..])).unwrap();
+        assert!(head_has_preview_candidate_scripts(&git, &repo, &head).is_err());
+
         // Too large to read, or a commit git cannot read: an error, so the caller keeps its
         // candidates and the worktree step reports the problem.
         let big = format!(
@@ -21261,6 +21325,64 @@ mod probes_r6 {
             "0123456789012345678901234567890123456789"
         )
         .is_err());
+    }
+
+    /// In a partial clone a committed `package.json` may not be in the object store yet, and
+    /// reading it would fetch it from the remote through the checkout's own `core.sshCommand`,
+    /// before anyone approved the preview. The check refuses the repository instead: an error,
+    /// and no program of the repository runs.
+    #[cfg(unix)]
+    #[test]
+    fn head_candidate_check_never_fetches_into_a_partial_clone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        let g = git_repo(&origin);
+        g(&["init", "-b", "main"]);
+        g(&["config", "uploadpack.allowFilter", "true"]);
+        std::fs::write(origin.join("package.json"), r#"{"scripts":{"dev":"vite"}}"#).unwrap();
+        let head = commit_all(&g);
+
+        let clone = tmp.path().join("clone");
+        let url = format!("file://{}", origin.display());
+        let clone_arg = clone.to_string_lossy().into_owned();
+        let t = git_repo(tmp.path());
+        t(&[
+            "clone",
+            "-q",
+            "--no-checkout",
+            "--filter=blob:none",
+            &url,
+            &clone_arg,
+        ]);
+        let c = git_repo(&clone);
+        let blob = c(&["rev-parse", &format!("{head}:package.json")]);
+        let marker = tmp.path().join("ssh-ran");
+        c(&["remote", "set-url", "origin", "ssh://x/y"]);
+        c(&[
+            "config",
+            "core.sshCommand",
+            &format!("touch '{}'; false", marker.display()),
+        ]);
+
+        let git = tamma_git::Git::system().unwrap();
+        assert!(head_has_preview_candidate_scripts(&git, &clone, &head).is_err());
+        assert!(
+            !marker.exists(),
+            "the check ran the clone's core.sshCommand"
+        );
+
+        // Without the guard, reading the blob does run it: the case above is a real one.
+        let plain = git
+            .cmd(&clone)
+            .args(["cat-file", "blob", &blob])
+            .run_allow_fail()
+            .unwrap();
+        assert!(!plain.success());
+        assert!(
+            marker.exists(),
+            "an unguarded read did not fetch; the case tests nothing"
+        );
     }
 
     /// A git-ignored `.npmrc` or `.yarnrc.yml` in the working copy may name a tracked file
@@ -21689,43 +21811,81 @@ mod probes_r6 {
         }
     }
 
-    /// The comparison hash reads CRLF as LF and nothing else: the same text with either line
-    /// ending hashes the same, any other change (including a lone CR) does not, and the approval
-    /// hash still tells the two apart. Paths git would quote (a leading `"`, a backslash, a CR)
-    /// are hashed like any other, since no git command reads them.
+    /// The comparison hash reads CRLF as LF in package-manager data files and nothing else: the
+    /// same text with either line ending hashes the same, any other change does not, and the
+    /// approval hash still tells the two apart. Content git would not call text (a NUL, a lone
+    /// CR) and files whose bytes are run or read as binary keep every byte. Paths git would
+    /// quote (a leading `"`, a backslash, a CR) are hashed like any other, since no git command
+    /// reads them.
     #[test]
     fn comparison_hash_reads_crlf_as_lf_only() {
         use sha2::Digest as _;
-        assert_eq!(crlf_to_lf(b"a\r\nb\r\n"), b"a\nb\n");
-        assert_eq!(crlf_to_lf(b"a\rb\r\r\n"), b"a\rb\r\n");
-        assert_eq!(crlf_to_lf(b"\r"), b"\r");
-
         let tmp = tempfile::tempdir().unwrap();
-        let names: &[&str] = if cfg!(unix) {
-            &[
-                "plain.lock",
-                "\"quoted.lock",
-                "back\\slash.lock",
-                "cr\r.lock",
-            ]
-        } else {
-            &["plain.lock"]
+        let hash = |label: &str, body: &[u8], normalize: bool| {
+            let path = tmp.path().join("file");
+            std::fs::write(&path, body).unwrap();
+            let mut h = sha2::Sha256::new();
+            hash_fingerprint_path_with(&mut h, label, &path, false, normalize);
+            h.finalize().to_vec()
         };
-        for name in names {
-            let hash = |body: &[u8], normalize: bool| {
-                let path = tmp.path().join(name);
-                std::fs::write(&path, body).unwrap();
-                let mut h = sha2::Sha256::new();
-                hash_fingerprint_path_with(&mut h, name, &path, false, normalize);
-                h.finalize().to_vec()
-            };
-            assert_eq!(hash(b"a\nb\n", true), hash(b"a\r\nb\r\n", true), "{name:?}");
-            assert_ne!(hash(b"a\nb\n", true), hash(b"a\nc\n", true), "{name:?}");
-            assert_ne!(hash(b"a\nb\n", true), hash(b"a\rb\n", true), "{name:?}");
+        for label in [
+            "yarn.lock",
+            "web/pnpm-lock.yaml",
+            "\"quoted/yarn.lock",
+            "back\\slash/yarn.lock",
+            "cr\r/yarn.lock",
+        ] {
+            assert_eq!(
+                hash(label, b"a\nb\n", true),
+                hash(label, b"a\r\nb\r\n", true),
+                "{label:?}"
+            );
             assert_ne!(
-                hash(b"a\nb\n", false),
-                hash(b"a\r\nb\r\n", false),
-                "{name:?}"
+                hash(label, b"a\nb\n", true),
+                hash(label, b"a\nc\n", true),
+                "{label:?}"
+            );
+            assert_ne!(
+                hash(label, b"a\nb\n", true),
+                hash(label, b"a\rb\n", true),
+                "{label:?}"
+            );
+            // Not text to git: a lone CR, or a NUL anywhere.
+            assert_ne!(
+                hash(label, b"a\rb\n", true),
+                hash(label, b"a\rb\r\n", true),
+                "{label:?}"
+            );
+            assert_ne!(
+                hash(label, b"\0a\n", true),
+                hash(label, b"\0a\r\n", true),
+                "{label:?}"
+            );
+            assert_ne!(
+                hash(label, b"a\nb\n", false),
+                hash(label, b"a\r\nb\r\n", false),
+                "{label:?}"
+            );
+        }
+        // Executed or binary files keep their bytes: a binary lockfile, scripts (where
+        // `\<CR><LF>` is no line continuation), `.env` files.
+        for label in [
+            "bun.lockb",
+            "bin/serve.sh",
+            ".pnp.cjs",
+            ".pnpmfile.cjs",
+            ".env",
+            ".env.local",
+        ] {
+            assert_ne!(
+                hash(label, b"a\nb\n", true),
+                hash(label, b"a\r\nb\r\n", true),
+                "{label:?}"
+            );
+            assert_ne!(
+                hash(label, b"vite \\\n --port 1\n", true),
+                hash(label, b"vite \\\r\n --port 1\r\n", true),
+                "{label:?}"
             );
         }
 
@@ -21767,8 +21927,11 @@ mod probes_r6 {
     /// Deciding "checkout differs" must never start a program the repository names: neither a
     /// `.gitattributes` filter driver (`filter.<x>.clean`) nor a file-system monitor
     /// (`core.fsmonitor`). Both come from the repository's own settings, which an implementation
-    /// run can write, and the comparison runs before any approval. Covers every git call the
-    /// comparison makes: the file listing, the head script check and the comparison fingerprint.
+    /// run can write, and the comparison runs before any approval. The file listing and the head
+    /// script check run guarded git; the comparison fingerprint runs no git at all and reads the
+    /// files itself. A lockfile that differs only by line endings is in the case, so a return to
+    /// git for the comparison (`hash-object`, `status` or `diff`, which run the clean filter)
+    /// fails here.
     #[cfg(unix)]
     #[test]
     fn checkout_comparison_never_runs_repository_programs() {

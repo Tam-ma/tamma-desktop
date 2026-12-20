@@ -58,6 +58,17 @@ remaining git calls (the unignored-file listing and the head `package.json` chec
 through `repo_guard::for_checks`: `SAFE_OPTIONS` (no replace objects, no fsmonitor), filter
 drivers off, grafts refused.
 
+Round 5 (security re-check of round 4) closed a lazy fetch. In a partial clone the head
+`package.json` blob may be missing, and `git cat-file` would fetch it through the
+checkout's own `core.sshCommand` before approval. `repo_guard::for_checks` now covers every
+caller: it refuses a partial clone (`extensions.partialClone`, or any promisor remote), sets
+`GIT_NO_LAZY_FETCH=1`, and without `network` sets every transport to `never` and
+`core.sshCommand=false`. The CRLF reading was narrowed to package-manager data files
+(`package.json`, the text lockfiles, `.npmrc`, yarnrc) that git would call text (no NUL, no
+lone CR). Executed and binary files keep their exact bytes: scripts (`bin/*.sh`,
+`.pnp.cjs`, pnpmfiles), `.env*` files and `bun.lockb`. A refused listing is now logged at
+`warn!`, showing only `for_checks`'s own path-free reasons.
+
 ## What we learned
 - Two parts of baf3abb72 had no effect on main, and mutation testing showed it:
   - The static-fallback resets of the fallback and skip reasons and the flow flags. The
@@ -94,6 +105,11 @@ drivers off, grafts refused.
   start programs and decide the result. Normalize CRLF in Rust instead.
 - `git status` (unlike `ls-files`) runs clean filters. Every git command run on an agent's
   checkout before approval needs `repo_guard::for_checks`.
+- Reading an object can run a program too: in a partial clone a missing blob is fetched on
+  demand, through the transport the checkout's own settings name. Guarding settings that
+  start programs has to include the ones that only run on a fetch.
+- Normalizing line endings is safe only for data that is parsed. In a shell script `\` then
+  CRLF is not a line continuation, so CRLF and LF there run differently.
 
 ## Keep doing
 - Mutate each part of a carried-over change after merging it with main: code that main made
@@ -107,7 +123,10 @@ drivers off, grafts refused.
   (`tamma_git::deps::worktree_has_manifest_or_lockfile_diff`), so a checkout's own
   `filter.<x>.clean` runs before the preview-command approval. The probe in #922 saw it run.
   Main's manifest scan (`git ls-files` in `RepoManifestCache`) also runs without
-  `SAFE_OPTIONS`. Both need their own PR.
+  `SAFE_OPTIONS`. Both need their own PR (#936, #937).
+- `VisualPreviewWorktree::create` runs `git worktree add` with plain git. In a partial clone
+  the checkout could fetch missing blobs through the repository's own transport settings.
+  It needs the same `for_checks` guard in its own PR.
 - Fingerprint gaps that predate #922: a file over 4 MiB is hashed by its length only, and
   an unreadable file hashes the same on both sides. Both need their own PR.
 - `process_parsed_segment` still follows `.npmrc` references from nested PM config files
