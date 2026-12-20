@@ -75,9 +75,6 @@ pub struct Limits {
     /// How long the check before merge waits for the asked-items read that review
     /// started on the same change, before it stops that read and starts its own.
     pub early_read_wait: Duration,
-    /// How long screen checks wait for a preview command to serve a local URL, shared by every
-    /// auto-detected candidate, before stopping it and trying the next or the built page.
-    pub preview_start_timeout: Duration,
 }
 
 impl Default for Limits {
@@ -90,7 +87,6 @@ impl Default for Limits {
             max_queued_occurrences: 1,
             misfire_grace_ms: 60_000,
             early_read_wait: Duration::from_secs(120),
-            preview_start_timeout: crate::visual_verify::PREVIEW_START_TIMEOUT,
         }
     }
 }

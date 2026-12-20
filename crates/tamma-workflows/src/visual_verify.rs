@@ -78,8 +78,25 @@ pub const ACTION_BROWSER_SCREENSHOT: &str = "tool:browser.screenshot";
 pub const EVENT_VISUAL_VERIFY_COMPLETED: &str = "WORKFLOW.VISUAL_VERIFY.COMPLETED";
 
 const MAX_FINDINGS: usize = 40;
-/// Default for [`crate::service::Limits::preview_start_timeout`].
-pub(crate) const PREVIEW_START_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long screen checks wait for a preview command to serve a local URL when the flow does not
+/// say (`visual_verify.preview_start_timeout_secs`).
+const PREVIEW_START_TIMEOUT: Duration = Duration::from_secs(15);
+/// The longest preview start a flow can ask for: a flow may set less, never more.
+const PREVIEW_START_TIMEOUT_CEILING: Duration = Duration::from_secs(10 * 60);
+/// The shortest: a zero budget would stop every preview command before it starts.
+const PREVIEW_START_TIMEOUT_FLOOR: Duration = Duration::from_secs(1);
+
+/// The preview start budget for a run: the flow's `visual_verify.preview_start_timeout_secs`,
+/// kept within [`PREVIEW_START_TIMEOUT_FLOOR`] and [`PREVIEW_START_TIMEOUT_CEILING`], or
+/// [`PREVIEW_START_TIMEOUT`] when it sets none (or sets something that is not a whole number).
+fn preview_start_budget(params: &Value) -> Duration {
+    params["visual_verify"]["preview_start_timeout_secs"]
+        .as_u64()
+        .map_or(PREVIEW_START_TIMEOUT, |secs| {
+            Duration::from_secs(secs)
+                .clamp(PREVIEW_START_TIMEOUT_FLOOR, PREVIEW_START_TIMEOUT_CEILING)
+        })
+}
 /// Hard ceiling on total escaped `preview_command` length accepted for human approval and shown
 /// verbatim in approval prompts. Commands beyond this limit are refused outright in plain words
 /// so no middle or trailing payload can ever be hidden.
@@ -6421,7 +6438,7 @@ impl Workflows {
             preview_commands,
             preview_root,
             static_dir,
-            self.cfg.limits.preview_start_timeout,
+            preview_start_budget(&wf.params),
             &self.cfg.ports.agent_pids,
         ) {
             Ok(pair) => pair,
@@ -19754,21 +19771,6 @@ mod probes_r6 {
         ws: Option<Arc<tamma_git::Workspace>>,
         chat: Option<Arc<dyn crate::ports::ChatModel>>,
     ) -> Workflows {
-        svc_with_preview_budget(tmp, level, ws, chat, PREVIEW_START_TIMEOUT)
-    }
-
-    /// A preview start budget that outlasts any runner: a test whose approved preview command
-    /// must run waits for that command to exit, never for the clock. `npm.cmd run start` on a
-    /// loaded Windows runner has taken more than the default 15 s to reach the script.
-    const PREVIEW_BUDGET_FOR_A_SCRIPT_THAT_MUST_RUN: Duration = Duration::from_secs(120);
-
-    fn svc_with_preview_budget(
-        tmp: &Path,
-        level: u8,
-        ws: Option<Arc<tamma_git::Workspace>>,
-        chat: Option<Arc<dyn crate::ports::ChatModel>>,
-        preview_start_timeout: Duration,
-    ) -> Workflows {
         let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
         fake.set_console(vec![]);
         fake.set_network(vec![]);
@@ -19784,7 +19786,6 @@ mod probes_r6 {
         );
         wf_cfg.ports.native = Some(rt);
         wf_cfg.ports.workspace = ws;
-        wf_cfg.limits.preview_start_timeout = preview_start_timeout;
         if let Some(c) = chat {
             wf_cfg.ports.chat = c;
         }
@@ -20142,15 +20143,51 @@ mod probes_r6 {
         );
     }
 
-    /// Screen checks wait for a preview command as long as `Limits::preview_start_timeout` says,
-    /// not a fixed 15 s. The approved script here writes its marker only after the default budget
-    /// has run out, so it runs to the end only when the configured budget is the one used.
+    /// A flow sets the preview start budget in whole seconds, within 1 s and 10 min; with none,
+    /// or with a value that is not a whole number of seconds, it is the default 15 s.
     #[test]
-    fn a_preview_command_runs_for_the_configured_start_budget_not_the_default() {
+    fn the_flows_preview_start_budget_is_kept_between_one_second_and_ten_minutes() {
+        let budget = |v: Value| preview_start_budget(&json!({"visual_verify": v}));
+        assert_eq!(preview_start_budget(&json!({})), Duration::from_secs(15));
+        assert_eq!(budget(json!("auto")), Duration::from_secs(15));
+        assert_eq!(budget(json!({"mode": "enabled"})), Duration::from_secs(15));
+        assert_eq!(
+            budget(json!({"preview_start_timeout_secs": 90})),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            budget(json!({"preview_start_timeout_secs": 600})),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            budget(json!({"preview_start_timeout_secs": 601})),
+            Duration::from_secs(600),
+            "a flow may set less than the ceiling, never more"
+        );
+        assert_eq!(
+            budget(json!({"preview_start_timeout_secs": u64::MAX})),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            budget(json!({"preview_start_timeout_secs": 0})),
+            Duration::from_secs(1)
+        );
+        for not_whole_seconds in [json!(-5), json!(2.5), json!("30"), json!(null)] {
+            assert_eq!(
+                budget(json!({"preview_start_timeout_secs": not_whole_seconds})),
+                Duration::from_secs(15)
+            );
+        }
+    }
+
+    /// The flow's preview start budget is the one screen checks keep: a preview command that
+    /// has not served by then is stopped, even though the default 15 s would have let it finish.
+    #[test]
+    fn a_preview_command_is_stopped_at_the_flows_start_budget() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
-        let marker = tmp.path().join("slow-script-ran.txt");
+        let marker = tmp.path().join("late-script-ran.txt");
         let g = git_repo(&repo);
         g(&["init", "-b", "main"]);
         std::fs::write(
@@ -20158,18 +20195,19 @@ mod probes_r6 {
             "<html><body><button>Add</button></body></html>",
         )
         .unwrap();
-        let after_default_budget_ms = (PREVIEW_START_TIMEOUT + Duration::from_secs(1)).as_millis();
+        // Writes its marker 3 s after it starts, then exits without serving: well inside the
+        // default budget, well past the flow's 1 s.
         std::fs::write(
-            repo.join("slow.js"),
+            repo.join("late.js"),
             format!(
-                "setTimeout(() => {{ require('fs').writeFileSync({:?}, 'ok'); process.exit(1); }}, {after_default_budget_ms});",
+                "setTimeout(() => {{ require('fs').writeFileSync({:?}, 'ok'); process.exit(1); }}, 3000);",
                 marker.to_string_lossy()
             ),
         )
         .unwrap();
         std::fs::write(
             repo.join("package.json"),
-            r#"{"name":"a","scripts":{"start":"node slow.js"}}"#,
+            r#"{"name":"a","scripts":{"start":"node late.js"}}"#,
         )
         .unwrap();
         let head = commit_all(&g);
@@ -20179,26 +20217,26 @@ mod probes_r6 {
                 .unwrap(),
         );
         // At dial 100 a clean working copy's auto-detected script runs without asking.
-        let s = svc_with_preview_budget(
-            tmp.path(),
-            100,
-            Some(ws),
-            None,
-            PREVIEW_BUDGET_FOR_A_SCRIPT_THAT_MUST_RUN,
-        );
+        let s = svc(tmp.path(), 100, Some(ws), None);
         let row = insert(
             &s,
             "wf-budget",
-            json!({"brief": "Add a todo", "repo_path": repo}),
+            json!({
+                "brief": "Add a todo",
+                "repo_path": repo,
+                "visual_verify": {"preview_start_timeout_secs": 1},
+            }),
             json!({"implement": {"head": head}}),
         );
         let step = s
             .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
             .unwrap();
+        // The step ends on the built page once the preview command is stopped; the stop has
+        // reaped the command's process tree, so the marker can no longer appear.
         assert!(matches!(step, crate::engine::Step::Done { .. }));
         assert!(
-            marker.exists(),
-            "the preview command was stopped at the default start budget, not the configured one"
+            !marker.exists(),
+            "the preview command ran past the flow's 1 s start budget"
         );
     }
 
@@ -20257,17 +20295,18 @@ mod probes_r6 {
             tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
                 .unwrap(),
         );
-        let s = svc_with_preview_budget(
-            tmp.path(),
-            100,
-            Some(ws),
-            None,
-            PREVIEW_BUDGET_FOR_A_SCRIPT_THAT_MUST_RUN,
-        );
+        let s = svc(tmp.path(), 100, Some(ws), None);
+        // The approved script must run to its end: wait for it to exit, not for the clock.
+        // `npm.cmd run start` on a loaded Windows runner has taken more than the default 15 s
+        // to reach it.
         let mut row = insert(
             &s,
             "wf-f",
-            json!({"brief": "Add a todo", "repo_path": repo}),
+            json!({
+                "brief": "Add a todo",
+                "repo_path": repo,
+                "visual_verify": {"preview_start_timeout_secs": PREVIEW_START_TIMEOUT_CEILING.as_secs()},
+            }),
             json!({"implement": {"head": head1}}),
         );
 
