@@ -569,6 +569,71 @@ fn judge_with(edit: impl FnOnce(&mut Value)) -> Loaded {
     flows_with(|stages| edit(&mut stages[1]["params"]))
 }
 
+/// The sample check, starting `flow` on leftovers (and declaring it).
+fn check_starting(id: &str, flow: &str) -> Value {
+    let mut def = common::sample_check();
+    def["id"] = json!(id);
+    def["requires"]["flows"] = json!({ flow: "^1.0" });
+    def["stages"][2]["params"]["flow"] = json!(flow);
+    def
+}
+
+fn refused(loaded: &Loaded, id: &str) -> String {
+    assert!(loaded.flows.iter().all(|f| f.id != id), "{id} loaded");
+    loaded
+        .broken
+        .iter()
+        .find(|b| b.id == id)
+        .unwrap_or_else(|| panic!("{id} is not refused: {:?}", loaded.broken))
+        .reason
+        .clone()
+}
+
+/// #966 review, item 6: a check whose leftovers would start the check itself is refused.
+#[test]
+fn a_check_that_stops_leftovers_with_itself_is_refused() {
+    let def = check_starting(CHECK_FLOW, CHECK_FLOW);
+    let loaded = load(&[(CHECK_FLOW, &def.to_string())]);
+    let why = refused(&loaded, CHECK_FLOW);
+    assert!(why.contains("starts itself"), "{why}");
+}
+
+/// #966 review, item 6: a check whose leftovers would start a workflow built into Tamma is
+/// refused: only a provided flow stops leftovers.
+#[test]
+fn a_check_that_stops_leftovers_with_a_built_in_workflow_is_refused() {
+    let built_in = "tamma-ai.issue-to-pr";
+    assert!(tamma_workflows::engine::definition(built_in).is_some());
+    let def = check_starting(CHECK_FLOW, built_in);
+    let loaded = load(&[(CHECK_FLOW, &def.to_string())]);
+    let why = refused(&loaded, CHECK_FLOW);
+    assert!(why.contains("built into Tamma"), "{why}");
+}
+
+/// #966 review, item 6: flows whose leftovers start each other in a cycle are each refused,
+/// loaded together or from one folder.
+#[test]
+fn checks_that_stop_leftovers_with_each_other_are_refused() {
+    let other = "sample.other.check";
+    let one = check_starting(CHECK_FLOW, other).to_string();
+    let two = check_starting(other, CHECK_FLOW).to_string();
+    let loaded = load(&[(CHECK_FLOW, &one), (other, &two)]);
+    for id in [CHECK_FLOW, other] {
+        let why = refused(&loaded, id);
+        assert!(why.contains("cycle"), "{why}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (id, text) in [(CHECK_FLOW, &one), (other, &two)] {
+        std::fs::create_dir(dir.path().join(id)).unwrap();
+        std::fs::write(dir.path().join(id).join("1.0.0.json"), text).unwrap();
+    }
+    let loaded = tamma_workflows::shared_flows::load_dir(dir.path());
+    for id in [CHECK_FLOW, other] {
+        let why = refused(&loaded, id);
+        assert!(why.contains("cycle"), "{why}");
+    }
+}
+
 #[test]
 fn a_flow_that_lists_no_stop_trigger_never_stops() {
     let h = Harness::new();
