@@ -715,7 +715,7 @@ class WindowsPathTests(unittest.TestCase):
     def test_a_path_on_another_drive_is_outside_the_repository(self):
         root = os.path.realpath(self.repo.root)
         d = Path(self.repo.out.name) / "x.d"
-        d.write_text("crates/a/src/lib.rs:\nC:/Users/runner/.cargo/registry/serde/src/lib.rs:\n")
+        d.write_text("crates/a/src/lib.rs:\nC:/rust/.cargo/registry/serde/src/lib.rs:\n")
         relpath = os.path.relpath
 
         def other_drive(path, start):
