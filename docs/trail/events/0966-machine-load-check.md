@@ -12,7 +12,9 @@ agent: claude-code
 The owner ruled that Tamma reads how busy the computer is, ties each busy process to what
 started it, holds heavy steps when the flow's limits are crossed, and stops leftovers (#959).
 Nothing in the tree read CPU, memory or the process list on all three platforms, so this adds
-`sysinfo` (system and disk only) instead of three readers to maintain.
+`sysinfo` (system only) instead of three readers to maintain. Free space is read on the
+folder's own volume: statvfs, and `GetDiskFreeSpaceExW` on Windows in `tamma-providers`, where
+unsafe code may live.
 
 `machine.load.check` is the third shared local flow: read → judge → leftovers → report. A busy
 process is tied to a run only when its id and start time match a row of the registry from
@@ -58,7 +60,19 @@ whatever the flow says. The kinds a thread keeps and the kind each family of che
 moved into the definitions. Limits are an enum, so an unknown name has nothing to fall back to.
 
 No definition ships in this repository (owner ruling). The gate looks the check up for each
-step; with none provided, heavy steps go on under the code's floors and an event says so once.
+step; with none provided, the gate holds nothing and only the code's disk floor applies.
+
+The third review found a shutdown failed queued steps, the gate still held steps with no flow
+loaded, a waited-out count stayed open for later steps, one kind with no room held up every
+other kind, and a held-out check read as failed tests. Now a shutdown leaves steps for the
+restart, the floor alone gates without a flow (a full disk fails the step, an unreadable one
+is said once), counts are waited out in full each time, the queue admits by kind, and a check
+the gate turned away is blocked (or, when Tamma is stopping, sends no receipt). The loader
+refuses a leftovers flow that is the check itself, built in, or in a cycle. A CPU share over a
+window older than the flow's is unknown; Windows judges CPU by how busy all CPUs were; memory
+under 256 MB fails the step after the wait; a read gets at least a second. An agent turn is tied
+to the project the turn registry names, so another project's chat or dev-run turn shows as
+another project's.
 
 ## What we learned
 A cached reading needs its key: what was read belongs with when it was read.
@@ -76,6 +90,11 @@ A gate that waits on a clock should wait on the run's injectable clock: tests th
 clock and wake the gate instead of sleeping, and every hold, timeout and recheck is exact.
 
 Never read slow OS state under a shared lock: one hung read becomes everyone's hang.
+
+A relaxation meant for measurements (look once more after a wait) must not reach counts: a
+count relaxed once stays open for every later step.
+
+FIFO across kinds is head-of-line blocking: order within a kind, let a kind with room pass.
 
 ## Open
 - Asking for the reading in chat or from the status bar (`status-request`), and for the stop
