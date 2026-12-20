@@ -2,6 +2,23 @@
 # profile so a test that hangs fails on its own after a few minutes instead of stopping the
 # whole job at its time limit, and every other test still runs and reports.
 
+[test-groups]
+# Tests that start a real headless Chrome run one at a time. Several Chrome process trees
+# at once on a CI runner delay what the tests time, for example when Chrome asks for a
+# page's icon. nextest runs each test in its own process, so the in-process lock in the
+# test files (kept for plain `cargo test`) cannot serialise them; this group does.
+headless-chrome = { max-threads = 1 }
+
+# Convention: a test that starts Chrome lives in a test binary whose name starts with
+# `headless_` (crates/*/tests/headless_*.rs), or its own name starts with `headless_`.
+# Each Chrome test helper fails its test when nextest runs it outside this group
+# (NEXTEST_TEST_GROUP), so a test that breaks the convention fails rather than running
+# beside other Chrome tests. Overrides in `profile.default` apply to every profile,
+# `ci` included.
+[[profile.default.overrides]]
+filter = 'binary(/^headless_/) | test(/^headless_/)'
+test-group = 'headless-chrome'
+
 [profile.ci]
 fail-fast = false
 # Slow after 60 s; ended and counted as a failure after four such periods.
@@ -14,10 +31,11 @@ failure-output = "immediate-final"
 filter = 'binary(dial75_corpus) & test(corpus_replays_with_no_action_missing_and_in_folder_work_runs_at_75)'
 slow-timeout = { period = "60s", terminate-after = 10 }
 
-# The store's performance gates time appends, replay and queries against fixed bounds. Run
-# beside the whole workspace's other test processes on a shared runner, the timings measure
-# the load, not the store (append p95 over its 500 ms bound on a Windows runner). They run
-# alone: the bounds stay as they are.
+# The store's performance gates time appends, replay and queries. Run beside the whole
+# workspace's other test processes, the timings measure the load, not the store, so they run
+# alone. What they enforce, and why short stalls pass, is in the header of
+# crates/tamma-store/tests/perf_gates.rs. Their measured values are printed on success too.
 [[profile.ci.overrides]]
 filter = 'package(tamma-store) & binary(perf_gates)'
 threads-required = "num-test-threads"
+success-output = "final"

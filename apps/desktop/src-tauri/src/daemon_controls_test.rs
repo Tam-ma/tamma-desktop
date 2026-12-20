@@ -154,9 +154,9 @@ async fn composer_reaches_model_and_running_driver_receives_answers_and_input() 
         .await
         .expect_err("no Chat ranking yet");
     assert_eq!(asked.code, "ROLES.NEEDS_RANKING", "{asked:?}");
-    let every_role: Vec<Value> = tamma_providers::roles::WORK_ROLES
+    let every_role: Vec<Value> = tamma_providers::roles::CanonicalRole::ALL
         .iter()
-        .map(|w| json!({"role": w.id, "entries": [{"instance_id": "work", "model": ""}]}))
+        .map(|r| json!({"role": r.as_str(), "entries": [{"instance_id": "work", "model": ""}]}))
         .collect();
     invoke(&client, json!({"op":"roles_set","roles":every_role})).await;
     let driver = factory.account("work");
@@ -513,7 +513,7 @@ async fn empty_model_usage_event_and_budget_totals_reported_on_real_daemon() {
     .await;
     invoke(
         &client,
-        json!({"op":"roles_set","roles":[{"role":"chat","entries":[{"instance_id":"claude-sub","model":""}]}]}),
+        json!({"op":"roles_set","roles":[{"role":"orchestrator","entries":[{"instance_id":"claude-sub","model":""}]}]}),
     )
     .await;
     let driver = factory.account("claude-sub");
@@ -528,9 +528,13 @@ async fn empty_model_usage_event_and_budget_totals_reported_on_real_daemon() {
             cache_write_input_tokens: 61_000,
         },
         reported_cost_micros: Some(250_000),
+        reported_cost_is_incremental: false,
         headers: Vec::new(),
         usage_id: Some("u-empty-model-1".into()),
         model: None,
+        launched_model: None,
+        aux_models: Vec::new(),
+        model_usage: Vec::new(),
         usage_reported: None,
         usage_from_session_log: false,
         single_request: false,

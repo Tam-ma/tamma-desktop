@@ -41,7 +41,8 @@ winreg = "0.56"
 tempfile.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
-nix = { workspace = true, features = ["fs"] }
+# `time`: the thread CPU clock, for tests that check how work grows under machine load.
+nix = { workspace = true, features = ["fs", "time"] }
 
 [lints]
 workspace = true

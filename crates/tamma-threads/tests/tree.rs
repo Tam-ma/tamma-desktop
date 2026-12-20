@@ -1767,5 +1767,331 @@ fn delegation_messages_and_governed_thread_switch_carry_framed_context() {
     assert!(handoff.contains("<tamma-context-handoff untrusted=\"true\">"));
 }
 
+#[test]
+fn delegated_thread_events_agree_on_effective_routing_role_and_keep_persona() {
+    let fx = Fx::new();
+    let agents = fx.home.join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("auditor.toml"),
+        r#"
+display_name = "Auditor"
+description = "Audits plans."
+prompt_template = "roles/reviewer"
+routing_role = "reviewer"
+default_workspace_mode = "shared"
+max_turns = 4
+max_concurrent_instances = 3
+"#,
+    )
+    .unwrap();
+    let t = fx.threads();
+    let parent = ok(
+        &t,
+        "thread.create",
+        json!({"title": "root", "project_id": "payments", "repo_path": fx.repo_str(), "workspace_mode": "shared"}),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Default persona alias (`planner` -> owner role `architect`).
+    let child_default = ok(
+        &t,
+        "thread.delegate",
+        json!({
+            "parent_thread_id": parent,
+            "role": "planner",
+            "task": "Draft design",
+            "isolation": "shared",
+        }),
+    )["thread"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(&t, "thread.drive", json!({"thread_id": child_default}));
+
+    // 2. Custom persona (`auditor`) with configured `routing_role = "reviewer"`.
+    let child_custom = ok(
+        &t,
+        "thread.delegate",
+        json!({
+            "parent_thread_id": parent,
+            "role": "auditor",
+            "task": "Review architecture",
+            "isolation": "shared",
+        }),
+    )["thread"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(&t, "thread.drive", json!({"thread_id": child_custom}));
+
+    let admitted_all = fx.events_of("THREAD.DELEGATION.ADMITTED");
+    let committed_all = fx.events_of("THREAD.CREATE.COMMITTED");
+    let spawned_all = fx.events_of("SUBTHREAD.SPAWN.RECORDED");
+    let status_all = fx.events_of("SUBTHREAD.STATUS.CHANGED");
+    for (tid, expected_role, expected_persona) in [
+        (&child_default, "architect", "planner"),
+        (&child_custom, "reviewer", "auditor"),
+    ] {
+        let admitted = admitted_all
+            .iter()
+            .find(|e| e["threadId"] == *tid)
+            .expect("THREAD.DELEGATION.ADMITTED");
+        assert_eq!(admitted["role"], expected_role, "{admitted}");
+        assert_eq!(admitted["persona"], expected_persona, "{admitted}");
+
+        let committed = committed_all
+            .iter()
+            .find(|e| e["threadId"] == *tid)
+            .expect("THREAD.CREATE.COMMITTED");
+        assert_eq!(committed["role"], expected_role, "{committed}");
+        assert_eq!(committed["persona"], expected_persona, "{committed}");
+
+        let spawned = spawned_all
+            .iter()
+            .find(|e| e["subThreadId"] == *tid)
+            .expect("SUBTHREAD.SPAWN.RECORDED");
+        assert_eq!(spawned["agent"], expected_role, "{spawned}");
+        assert_eq!(spawned["persona"], expected_persona, "{spawned}");
+
+        let statuses: Vec<_> = status_all
+            .iter()
+            .filter(|e| e["subThreadId"] == *tid)
+            .collect();
+        assert!(!statuses.is_empty(), "expected SUBTHREAD.STATUS.CHANGED");
+        for st in statuses {
+            assert_eq!(st["agent"], expected_role, "{st}");
+            assert_eq!(st["persona"], expected_persona, "{st}");
+        }
+    }
+}
+
+#[test]
+fn delegated_child_updates_effective_role_when_routing_changes_before_dispatch() {
+    let fx = Fx::new();
+    let agents = fx.home.join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let auditor = agents.join("auditor.toml");
+    std::fs::write(
+        &auditor,
+        r#"
+display_name = "Auditor"
+description = "Audits plans."
+prompt_template = "roles/reviewer"
+routing_role = "reviewer"
+default_workspace_mode = "shared"
+max_turns = 4
+max_concurrent_instances = 3
+"#,
+    )
+    .unwrap();
+    let t = fx.threads();
+    let parent = ok(
+        &t,
+        "thread.create",
+        json!({"title": "root", "project_id": "payments", "repo_path": fx.repo_str(), "workspace_mode": "shared"}),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Admit while `auditor` routes as `reviewer`.
+    let child = ok(
+        &t,
+        "thread.delegate",
+        json!({
+            "parent_thread_id": parent,
+            "role": "auditor",
+            "task": "Review architecture",
+            "isolation": "shared",
+        }),
+    )["thread"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Before the queued child executes, change `auditor`'s routing_role to `planner` (`architect`).
+    std::fs::write(
+        &auditor,
+        r#"
+display_name = "Auditor"
+description = "Audits plans."
+prompt_template = "roles/reviewer"
+routing_role = "planner"
+default_workspace_mode = "shared"
+max_turns = 4
+max_concurrent_instances = 3
+"#,
+    )
+    .unwrap();
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    assert_eq!(state(&t, &child), "completed");
+
+    let updated: Vec<_> = fx
+        .events_of("THREAD.ROLE.UPDATED")
+        .into_iter()
+        .filter(|e| e["threadId"] == child)
+        .collect();
+    assert_eq!(updated.len(), 1, "{updated:?}");
+    assert_eq!(updated[0]["previousRole"], "reviewer");
+    assert_eq!(updated[0]["role"], "architect");
+    assert_eq!(updated[0]["persona"], "auditor");
+
+    let statuses: Vec<_> = fx
+        .events_of("SUBTHREAD.STATUS.CHANGED")
+        .into_iter()
+        .filter(|e| e["subThreadId"] == child)
+        .collect();
+    assert!(
+        statuses.len() >= 2,
+        "expected working + completed status changes: {statuses:?}"
+    );
+    for st in &statuses {
+        assert_eq!(st["agent"], "architect", "must not emit stale role: {st}");
+        assert_eq!(st["persona"], "auditor", "{st}");
+    }
+    let completed = statuses
+        .iter()
+        .find(|st| st["workState"] == "completed")
+        .expect("completed SUBTHREAD.STATUS.CHANGED");
+    assert_eq!(completed["agent"], "architect", "{completed}");
+}
+
+#[test]
+fn thread_turn_records_requested_and_reported_models_separately() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let tid = root(&fx, &t, true);
+    // Routing selects `claude-opus-5-5` (from the default chain on `claude-work`), while the
+    // provider actually reports `claude-sonnet-4-6`.
+    let mut o = outcome("sonnet answered");
+    o.model = Some("claude-sonnet-4-6".into());
+    fx.factory.account("claude-work").next_turn(o);
+    ok(
+        &t,
+        "thread.send",
+        json!({"thread_id": tid, "text": "Plan it"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": tid}));
+
+    let completed = fx
+        .events_of("THREAD.TURN.COMPLETED")
+        .into_iter()
+        .find(|e| e["threadId"] == tid)
+        .expect("THREAD.TURN.COMPLETED");
+    assert_eq!(completed["model"], "claude-sonnet-4-6", "{completed}");
+    assert_eq!(
+        completed["reportedModel"], "claude-sonnet-4-6",
+        "{completed}"
+    );
+    assert!(
+        completed["requestedModel"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty() && m != "claude-sonnet-4-6"),
+        "requestedModel must stay distinct from reportedModel: {completed}"
+    );
+    let requested = completed["requestedModel"].as_str().unwrap().to_owned();
+
+    let view = get(&t, &tid);
+    let attempt = view["attempts"].as_array().unwrap().last().unwrap();
+    assert_eq!(attempt["model_id"], "claude-sonnet-4-6", "{attempt}");
+    assert_eq!(attempt["requested_model"], requested, "{attempt}");
+
+    let hist = t
+        .thread_history("payments", None, Some(&tid), false, None, 20)
+        .unwrap();
+    let hist_attempt = hist["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["kind"] == "attempt")
+        .expect("attempt in thread.history");
+    assert_eq!(
+        hist_attempt["model_id"], "claude-sonnet-4-6",
+        "{hist_attempt}"
+    );
+    assert_eq!(
+        hist_attempt["reported_model"], "claude-sonnet-4-6",
+        "{hist_attempt}"
+    );
+    assert_eq!(hist_attempt["requested_model"], requested, "{hist_attempt}");
+}
+
+#[test]
+fn v5_migration_moves_selected_model_to_requested_and_failed_attempt_starts_empty() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let tid = root(&fx, &t, true);
+    let mut o1 = outcome("first ok");
+    o1.model = Some("only-on-first".into());
+    fx.factory.account("claude-work").next_turn(o1);
+    ok(&t, "thread.send", json!({"thread_id": tid, "text": "one"}));
+    ok(&t, "thread.drive", json!({"thread_id": tid}));
+
+    // Next attempt fails without running a model: must NOT inherit `"only-on-first"`.
+    fx.factory
+        .account("claude-work")
+        .fail_next_turn(ProviderError::new(ErrorKind::InvalidRequest, "bad request"));
+    ok(&t, "thread.send", json!({"thread_id": tid, "text": "two"}));
+    ok(&t, "thread.drive", json!({"thread_id": tid}));
+
+    let hist = t
+        .thread_history("payments", None, Some(&tid), false, None, 20)
+        .unwrap();
+    let failed = hist["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["kind"] == "attempt" && it["state"] != "completed")
+        .expect("failed attempt in thread.history");
+    assert!(
+        failed["model_id"].is_null(),
+        "failed attempt must not invent reported model: {failed}"
+    );
+    assert!(
+        failed["reported_model"].is_null(),
+        "failed attempt must not invent reported model: {failed}"
+    );
+
+    // Simulate a legacy v5 DB where `thread_attempts.model_id` stored `"v5-selected-only"`
+    // and `requested_model` was not yet populated; reopening must migrate it to `requested_model`
+    // and leave `model_id` / `reported_model` NULL across repeated opens.
+    drop(t);
+    let db_path = fx.home.join("threads").join("threads.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = '5' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE thread_attempts SET model_id = 'v5-selected-only', requested_model = NULL WHERE state = 'completed'",
+            [],
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        let reopened = fx.threads();
+        let h = reopened
+            .thread_history("payments", None, Some(&tid), false, None, 20)
+            .unwrap();
+        let migrated = h["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["kind"] == "attempt" && it["state"] == "completed")
+            .expect("migrated attempt");
+        assert!(migrated["model_id"].is_null(), "{migrated}");
+        assert!(migrated["reported_model"].is_null(), "{migrated}");
+        assert_eq!(
+            migrated["requested_model"], "v5-selected-only",
+            "{migrated}"
+        );
+    }
+}
+
 #[path = "unit/panel_receipts.rs"]
 mod panel_receipts;

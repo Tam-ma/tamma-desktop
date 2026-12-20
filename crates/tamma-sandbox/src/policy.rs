@@ -9,7 +9,9 @@
 //! 3. [`Policy::deny_read`] is unreadable, even inside a read root (secrets, other apps, Tamma's
 //!    state root).
 //! 4. The run folder and its scratch folder are readable and writable, even inside a denied
-//!    region (runs live under the state root).
+//!    region (runs live under the state root). With [`Policy::write_roots`]
+//!    (`TAMMA_SANDBOX_WRITE_ROOTS`) the run folder is only readable, and the writable folders
+//!    are those roots and the scratch folder ([`Policy::writable_dirs`]).
 //! 5. [`Policy::write_files`] are writable (single files, such as a hook's message file).
 //! 6. [`Policy::deny_write`] is not writable, even inside the run folder (its `.git`).
 //! 7. Network: outbound only to loopback on [`Network::loopback_ports`] and the proxy port.
@@ -145,11 +147,13 @@ pub enum PolicyError {
     PathMissing,
     #[error("policy.path_not_absolute")]
     NotAbsolute,
-    /// The run or scratch folder is `/`, the home folder, the state root, or holds one of them.
+    /// The run or scratch folder, or a write root, is `/`, the home folder, the state root, or
+    /// holds one of them.
     #[error("policy.root_too_broad")]
     RootTooBroad,
-    /// The run or scratch folder is inside a denied region (other than one that holds the
-    /// state root, when the folder is inside the state root), or holds a denied path.
+    /// The run or scratch folder, or a write root, is inside a denied region (other than one
+    /// that holds the state root, when the folder is inside the state root), or holds a denied
+    /// path.
     #[error("policy.root_in_denied")]
     RootInDenied,
     /// An extra read root is `/`, the home folder or holds it, or holds the state root.
@@ -193,6 +197,7 @@ pub struct Policy {
     read_links: Vec<PathBuf>,
     deny_read: Vec<Deny>,
     write_files: Vec<PathBuf>,
+    write_roots: Option<Vec<PathBuf>>,
     deny_write: Vec<PathBuf>,
     network: Network,
     env: Vec<(String, String)>,
@@ -205,6 +210,7 @@ impl Policy {
             paths,
             read_roots: Vec::new(),
             write_files: Vec::new(),
+            write_roots: None,
             network: Network::default(),
             toolchains: true,
             self_test_probe: None,
@@ -246,6 +252,24 @@ impl Policy {
     pub fn write_files(&self) -> &[PathBuf] {
         &self.write_files
     }
+    /// The only folders writable besides the scratch folder, when the policy names them
+    /// (`TAMMA_SANDBOX_WRITE_ROOTS`): the run folder is then only readable, unless it is inside
+    /// one. `None`: the run folder is writable, as always.
+    pub fn write_roots(&self) -> Option<&[PathBuf]> {
+        self.write_roots.as_deref()
+    }
+    /// The folders a command may write in (before [`Self::deny_write`]): the run folder and the
+    /// scratch folder, or with [`Self::write_roots`] those roots and the scratch folder.
+    pub fn writable_dirs(&self) -> Vec<&Path> {
+        match &self.write_roots {
+            None => vec![self.run_root.as_path(), self.scratch.as_path()],
+            Some(roots) => roots
+                .iter()
+                .map(PathBuf::as_path)
+                .chain(std::iter::once(self.scratch.as_path()))
+                .collect(),
+        }
+    }
     /// Paths inside the run folder that stay unwritable (its `.git`).
     pub fn deny_write(&self) -> &[PathBuf] {
         &self.deny_write
@@ -258,15 +282,14 @@ impl Policy {
         &self.env
     }
 
-    /// Whether `path` is in a region the run may write (run or scratch folder, outside
+    /// Whether `path` is in a region the run may write (one of [`Self::writable_dirs`], outside
     /// [`Self::deny_write`], or one of [`Self::write_files`]).
     pub fn may_write(&self, path: &Path) -> bool {
         if self.deny_write.iter().any(|d| path.starts_with(d)) {
             return false;
         }
         self.write_files.iter().any(|f| f == path)
-            || path.starts_with(&self.run_root)
-            || path.starts_with(&self.scratch)
+            || self.writable_dirs().iter().any(|d| path.starts_with(d))
     }
 }
 
@@ -278,6 +301,7 @@ pub struct PolicyBuilder {
     paths: RunPaths,
     read_roots: Vec<PathBuf>,
     write_files: Vec<PathBuf>,
+    write_roots: Option<Vec<PathBuf>>,
     network: Network,
     toolchains: bool,
     self_test_probe: Option<PathBuf>,
@@ -332,6 +356,16 @@ impl PolicyBuilder {
         self
     }
 
+    /// The only folders writable besides the scratch folder (`TAMMA_SANDBOX_WRITE_ROOTS`). Each
+    /// must be an absolute, existing folder, and is held to the same limits as the run folder
+    /// (not `/`, home or the state root, nor holding them; not in a denied region). The run
+    /// folder stays readable, and writable only inside one of them. A backend that cannot
+    /// express this refuses the policy.
+    pub fn write_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.write_roots = Some(roots);
+        self
+    }
+
     /// Leave out the default toolchain folders under home (tests, or a caller that lists its
     /// own with [`Self::read_only`]).
     pub fn without_home_toolchains(mut self) -> Self {
@@ -356,8 +390,27 @@ impl PolicyBuilder {
             return Err(PolicyError::BadPort);
         }
 
+        let write_roots = match &self.write_roots {
+            None => None,
+            // Named but empty would mean "the scratch folder only": refused, never guessed.
+            Some(roots) if roots.is_empty() => return Err(PolicyError::PathMissing),
+            Some(roots) => {
+                let mut out: Vec<PathBuf> = Vec::new();
+                for r in roots {
+                    let r = canonical_dir(r)?;
+                    if !out.contains(&r) {
+                        out.push(r);
+                    }
+                }
+                Some(out)
+            }
+        };
+
         let deny_read = crate::defaults::deny_read(&home, &state_root);
-        for root in [&run_root, &scratch] {
+        for root in [&run_root, &scratch]
+            .into_iter()
+            .chain(write_roots.iter().flatten())
+        {
             if root.parent().is_none() || home.starts_with(root) || state_root.starts_with(root) {
                 return Err(PolicyError::RootTooBroad);
             }
@@ -438,6 +491,7 @@ impl PolicyBuilder {
             read_links,
             deny_read,
             write_files,
+            write_roots,
             deny_write,
             network: self.network,
             env,
@@ -562,6 +616,9 @@ fn default_env(scratch: &Path, network: &Network) -> Vec<(String, String)> {
         ("TMPDIR".to_owned(), tmp.clone()),
         ("TMP".to_owned(), tmp.clone()),
         ("TEMP".to_owned(), tmp),
+        // zsh ignores `TMPDIR` for heredocs (`<<'EOF'`) and `=(...)` process substitution and
+        // defaults `TMPPREFIX` to `/tmp/zsh`, which the sandbox denies.
+        ("TMPPREFIX".to_owned(), s(scratch.join("zsh"))),
         // Tools that cache under home write to the run's scratch folder instead (home is not
         // writable). npm writes logs to its cache even for `npm run`.
         ("XDG_CACHE_HOME".to_owned(), s(scratch.join("cache"))),
@@ -640,6 +697,14 @@ mod tests {
         assert!(policy.deny_write().contains(&run.join(".git")));
         assert!(policy.deny_read().contains(&Deny::Path(state)));
         assert!(policy.deny_read().contains(&Deny::Name(".env".to_owned())));
+        assert!(
+            policy
+                .env()
+                .iter()
+                .any(|(k, v)| k == "TMPPREFIX" && v == &scratch.join("zsh").to_string_lossy()),
+            "default_env must set TMPPREFIX inside scratch so zsh heredocs stay confined: {:?}",
+            policy.env()
+        );
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             for skipped in ["/opt", "/snap", "/usr", "/usr/share", "/usr/local"] {

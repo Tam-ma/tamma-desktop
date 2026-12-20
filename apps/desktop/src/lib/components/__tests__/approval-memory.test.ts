@@ -108,7 +108,7 @@ describe("remembered decisions in Settings", () => {
     expect(rows).toHaveLength(2);
     // Newest first.
     const [orch, person] = rows as [HTMLElement, HTMLElement];
-    expect(within(orch).getByTestId("approval-memory-source")).toHaveTextContent(i18n.t("roles.chat"));
+    expect(within(orch).getByTestId("approval-memory-source")).toHaveTextContent(i18n.t("roles.orchestrator"));
     expect(within(orch).getByTestId("approval-memory-decision")).toHaveTextContent(i18n.t("approvalMemory.deny"));
     expect(orch).toHaveTextContent("Docs");
     expect(within(person).getByTestId("approval-memory-source")).toHaveTextContent(i18n.t("approvalMemory.byPerson"));

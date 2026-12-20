@@ -47,9 +47,10 @@ describe("Experimental gating for Browser and Simulator right-pane tabs", () => 
     press("B", { shift: true });
     const pane = await screen.findByTestId("right-pane");
 
-    // Stable tabs are present.
+    // Stable tabs are present (Diff / PR stays hidden until toggled on in Settings).
+    expect(within(pane).getByRole("tab", { name: "Overview" })).toBeInTheDocument();
     expect(within(pane).getByRole("tab", { name: "Decisions" })).toBeInTheDocument();
-    expect(within(pane).getByRole("tab", { name: "Diff / PR" })).toBeInTheDocument();
+    expect(within(pane).queryByRole("tab", { name: "Diff / PR" })).toBeNull();
 
     // Unfinished tabs and their content frames are absent.
     expect(within(pane).queryByRole("tab", { name: "Browser" })).toBeNull();
@@ -60,8 +61,9 @@ describe("Experimental gating for Browser and Simulator right-pane tabs", () => 
     // Open command palette via ⌘K / Ctrl+K.
     press("k");
     await screen.findByPlaceholderText(/Type a command/);
+    expect(screen.getByRole("option", { name: "Open overview" })).toBeInTheDocument();
     expect(screen.getByRole("option", { name: "Open decisions" })).toBeInTheDocument();
-    expect(screen.getByRole("option", { name: "Open diff / PR" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "Open diff / PR" })).toBeNull();
     expect(screen.queryByRole("option", { name: "Open browser preview" })).toBeNull();
     expect(screen.queryByRole("option", { name: "Open simulator" })).toBeNull();
   });
@@ -73,8 +75,8 @@ describe("Experimental gating for Browser and Simulator right-pane tabs", () => 
     await renderWithFlags([]);
     const pane = await screen.findByTestId("right-pane");
 
-    // Persisted "browser" tab coerces to "lawh" without the flag.
-    expect(ui.rightTab).toBe("lawh");
+    // Persisted "browser" tab coerces to "overview" without the flag.
+    expect(ui.rightTab).toBe("overview");
     expect(within(pane).queryByTestId("browser-frame")).toBeNull();
 
     // Close the pane and try every store entry point for browser / simulator.
@@ -83,12 +85,12 @@ describe("Experimental gating for Browser and Simulator right-pane tabs", () => 
 
     ui.setRightTab("browser");
     ui.setRightTab("simulator");
-    expect(ui.rightTab).toBe("lawh");
+    expect(ui.rightTab).toBe("overview");
 
     ui.openRight("browser");
     ui.openRight("simulator");
     expect(ui.showRight).toBe(false);
-    expect(ui.rightTab).toBe("lawh");
+    expect(ui.rightTab).toBe("overview");
 
     ui.attention("browser");
     ui.attention("simulator");
@@ -148,7 +150,7 @@ describe("Experimental gating for Browser and Simulator right-pane tabs", () => 
 
     const pane = await screen.findByTestId("right-pane");
     expect(ui.rightTab).toBe("browser");
-    for (const tab of ["Decisions", "Browser", "Simulator", "Diff / PR"]) {
+    for (const tab of ["Overview", "Decisions", "Browser", "Simulator"]) {
       expect(within(pane).getByRole("tab", { name: tab })).toBeInTheDocument();
     }
 

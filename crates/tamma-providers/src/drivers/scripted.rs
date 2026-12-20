@@ -79,6 +79,7 @@ pub struct Counters {
 }
 
 /// A queued turn: a fixed outcome, or one built from the request it answers.
+#[allow(clippy::large_enum_variant)]
 enum Queued {
     Fixed(Result<TurnOutcome, ProviderError>),
     From(Box<dyn FnOnce(&TurnRequest) -> TurnOutcome + Send>),
@@ -114,6 +115,7 @@ struct Script {
     mcp_seen: Vec<Vec<String>>,
     /// The working folder each turn ran in, in order.
     cwd_seen: Vec<Option<std::path::PathBuf>>,
+    write_roots_seen: Vec<Vec<std::path::PathBuf>>,
     /// Events the next streaming turns stream before they answer, one list per turn.
     streamed: VecDeque<Vec<TurnEvent>>,
 }
@@ -210,6 +212,7 @@ impl ScriptedAccount {
                 auth: None,
                 mcp_seen: Vec::new(),
                 cwd_seen: Vec::new(),
+                write_roots_seen: Vec::new(),
                 streamed: VecDeque::new(),
             }),
         }
@@ -383,6 +386,11 @@ impl ScriptedAccount {
     /// The working folder each turn ran in, in order.
     pub fn cwd_seen(&self) -> Vec<Option<std::path::PathBuf>> {
         self.lock().cwd_seen.clone()
+    }
+
+    /// The `TAMMA_SANDBOX_WRITE_ROOTS` folders each turn was handed, in order.
+    pub fn write_roots_seen(&self) -> Vec<Vec<std::path::PathBuf>> {
+        self.lock().write_roots_seen.clone()
     }
 }
 
@@ -578,6 +586,7 @@ impl ProviderDriver for ScriptedDriver {
         let mut s = self.account.lock();
         s.requests.push(req.clone());
         s.cwd_seen.push(ctx.cwd.clone());
+        s.write_roots_seen.push(ctx.sandbox_write_roots.clone());
         check_restrictions(&s.capabilities, req)?;
         s.counters.turns += 1;
         s.env_seen.push(ctx.env.vars().clone());
@@ -624,9 +633,13 @@ impl ProviderDriver for ScriptedDriver {
                 cache_write_input_tokens: 0,
             },
             reported_cost_micros: s.reported_cost_micros,
+            reported_cost_is_incremental: false,
             headers: s.headers.clone(),
             usage_id: Some(format!("usage-{}", req.attempt_id)),
             model: None,
+            launched_model: (!req.model.is_empty()).then(|| req.model.clone()),
+            aux_models: Vec::new(),
+            model_usage: Vec::new(),
             usage_reported: None,
             usage_from_session_log: false,
             single_request: false,
@@ -789,9 +802,13 @@ impl ScriptedDriver {
             native_thread_id: Some(thread),
             usage,
             reported_cost_micros: None,
+            reported_cost_is_incremental: false,
             headers: Vec::new(),
             usage_id: Some(format!("usage-{}", req.attempt_id)),
             model: None,
+            launched_model: (!req.model.is_empty()).then(|| req.model.clone()),
+            aux_models: Vec::new(),
+            model_usage: Vec::new(),
             usage_reported: None,
             usage_from_session_log: false,
             single_request: false,

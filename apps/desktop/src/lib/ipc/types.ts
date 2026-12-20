@@ -132,11 +132,6 @@ export type LiveConnectionState = "connected" | "draining" | "disconnected";
 
 export type ExternalTarget = { kind: "url"; url: string } | { kind: "simulator" };
 
-export interface CommandError {
-  code: string;
-  message: string;
-}
-
 // ---------------------------------------------------------------------------
 // Daemon projection types
 // ---------------------------------------------------------------------------
@@ -166,6 +161,12 @@ export interface Project {
   currentTask: string;
   activeSubThreads: number;
   pendingDecisions: number;
+  /** The latest unanswered chat.ask, keyed by its thread row id. */
+  pendingQuestion?: {
+    id: string;
+    text: string;
+    at: number;
+  };
   /** Manually flagged by the user; never auto-hidden. */
   completed: boolean;
 }
@@ -209,16 +210,79 @@ export interface ChatQuotaOffer {
   switchTo: { offerId: string; instanceId: string; model: string } | null;
 }
 
+/** What happens next for a run's note that lists accounts (`quota.hint`). */
+export type ProviderStatusHint = "stopped" | "waiting_auto" | "waiting_manual";
+
+/**
+ * One account in a stopped turn's per-account list (`quota.accounts`): why it can't run now
+ * and when it resets, if known. `provider` is the product ("Claude"), so the chat groups by it.
+ */
+export interface ProviderStatusEntry {
+  accountId: string;
+  provider: string;
+  name: string;
+  /** `out`, `cannot_run` (with `code`), `sign_in`, `unreachable`, `model_unavailable`, `budget`, `off`, `near` or `unavailable`. */
+  state: string;
+  /** Why a `cannot_run` account can't run (`billing_past_due`, `subscription_unusable`, …). */
+  code: string | null;
+  resetsAt: number | null;
+}
+
+export interface AskQuestionItem {
+  id: string;
+  text: string;
+  options: string[];
+}
+
+export interface ChatAttachmentInput {
+  name: string;
+  content: string;
+  mime_type?: string;
+}
+
+export interface MessageAttachment {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  lineCount: number;
+  preview?: string | null;
+  /** Full text kept locally on the optimistic echo for instant preview before/after replay. */
+  content?: string | null;
+}
+
 export interface MessageItem {
   kind: "message";
   failure?: string | null;
   quota?: ChatQuotaOffer | null;
+  /** No account could answer: every account and why (the hub's per-account list). */
+  accounts?: ProviderStatusEntry[] | null;
+  /** What happens next, for a run's note that lists `accounts` (`quota.hint`): stopped
+   * (press Continue), waiting_auto (goes on by itself) or waiting_manual (press Try again).
+   * Absent for a chat reply. */
+  accountsHint?: ProviderStatusHint | null;
+  /** The Tamma AI run whose question this note announces (`tamma_ai.waiting`): the thread
+   *  shows that run's open questions under the note, answerable in place. */
+  brainRunId?: string | null;
+  /** Generated run.fixing notice. Keep the source text for locale changes. */
+  repairNotice?: boolean;
   id: string;
   role: "user" | "orc" | "system";
   author: string;
   text: string;
+  attachments?: MessageAttachment[];
   at: number;
   streaming: boolean;
+  /** True when Tamma posted this message via `chat.ask` (interactive question card). */
+  asks?: boolean;
+  /** Optional suggested answers for a single-question `chat.ask` card. */
+  askOptions?: string[];
+  /** Optional structured multi-question items on a `chat.ask` card. */
+  askQuestions?: AskQuestionItem[];
+  /** Person's answer attached to this question card so Q&A stays together on one card. */
+  answeredText?: string | null;
+  answeredAt?: number | null;
+  /** Set on the person's reply message when it answered an open question card (`asks: true`). */
+  replyToAskId?: string | null;
   senderKind?: SenderKind;
   senderThreadId?: string | null;
   senderAttemptId?: string | null;
@@ -286,7 +350,7 @@ export interface ReviewItem {
   kind: "review"; id: string; workflowId: string; reviewKind: ReviewKind; version: string; at: number;
 }
 
-export type CompletionVerdict = "all_done" | "not_finished" | "ready_to_merge";
+export type CompletionVerdict = "all_done" | "done_with_outside_checks" | "not_finished" | "ready_to_merge";
 
 export type CompletionNextAction =
   | "rerun_tests"
@@ -306,6 +370,17 @@ export interface CompletionCheck {
 export interface CompletionAskedItem {
   text: string;
   done: boolean;
+  cannotCheckHere?: boolean;
+  dependency?: string;
+  limitation?: string;
+  reason?: string;
+}
+
+export interface CompletionCannotCheckHereItem {
+  text: string;
+  dependency?: string;
+  limitation?: string;
+  reason: string;
 }
 
 export interface CompletionNextStep {
@@ -331,6 +406,7 @@ export interface RunCompletionItem {
   checks: CompletionCheck[];
   askedItems: CompletionAskedItem[];
   missingItems?: string[];
+  cannotCheckHere?: CompletionCannotCheckHereItem[];
   summary: string;
   nextStep: CompletionNextStep | null;
   readyToMerge?: ReadyToMerge | null;
@@ -484,6 +560,8 @@ export interface WorkflowRunState {
    * card follows it).
    */
   codingWait?: { kind: string; step: string | null };
+  /** Provider turns share a sub-thread across repairs. Bound each delegation to its own start. */
+  delegatedAttempts?: Partial<Record<"coding" | "debug", { runId: string | null; startedAt?: number }>>;
   /** Its coding (or debug) run asks you something: the run waits on you until you answer. */
   codingAsks?: { kind: string; step: string | null };
   /** Its coding (or debug) run stopped on a failed call and nothing runs it: resume the run. */
@@ -525,6 +603,10 @@ export interface LawhDecision {
   projectId: string;
   title: string;
   summary: string;
+  /** The redacted command a command-approval gate wants to run (local paths shown on this computer). */
+  command?: string;
+  /** Number of trailing characters omitted when `command` was cut to fit the display limit. */
+  commandTruncated?: number;
   url: string;
   status: "pending" | "decided";
   at: number;
@@ -563,6 +645,8 @@ export interface LawhDecision {
   /** Workflow task subject kind (e.g. `"requirements"`, `"document"`, `"not_done"`). */
   subjectKind?: string;
   notDone?: boolean;
+  /** Present only for a not-done subject, even before its open work is loaded. */
+  notDoneChecks?: string[];
   /** True when the not-done card offers "Accept as is" to override failing checks. */
   notDoneAcceptAsIs?: boolean;
   /** A not-done run's failing checks and the work each found open, by name (task inbox only). */
@@ -679,7 +763,7 @@ export interface ModelTier {
   models: string[];
 }
 
-export type FailoverReason = "preemptive" | "exhausted" | "recovered" | "manual" | "error";
+export type FailoverReason = "preemptive" | "exhausted" | "recovered" | "manual" | "error" | "restrictions_unenforced";
 
 export interface FailoverEntry {
   id: string;

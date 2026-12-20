@@ -69,6 +69,8 @@ const DEMO_PROMPTS: readonly DemoPrompt[] = [
 export class DemoOps {
   /** `daemon.health.check` findings (screenshot scenes; #590). */
   healthFindings: { code: string; detail: string; healable: boolean }[] = [];
+  /** What `workflow.status_answer` answers (screenshot harness scenes); null: nothing recorded yet. */
+  statusAnswer: Record<string, unknown> | null = null;
   private terminals: DemoTerminal[] = [];
   private nextTerm = 1;
   private fence = 10;
@@ -92,6 +94,7 @@ export class DemoOps {
   private readonly mcp = new DemoMcp();
   private decisionKeyLast4: string | null = null;
   private localServerOn = true;
+  private actionOverrides = new Map<string, { level: number; shipped_level: number; min_level: number | null; acknowledged?: string }>();
   private rankings: { role: string; entries: import("../../lib/ipc/daemon-ops").SettingsEntry[] }[] = [];
   private providerTurns = new Map<string, {
     turn_id: string;
@@ -374,7 +377,46 @@ export class DemoOps {
         const chain = this.rankings.find((x) => x.role === op.role);
         return { revision: this.rankings.length ? 1 : 0, automatic: !chain, chain };
       }
-      case "governance_dial_get": return { value: this.state().autonomy, dial_summary: this.state().actionCatalog };
+      case "governance_dial_get":
+        return {
+          value: this.state().autonomy,
+          dial_summary: this.state().actionCatalog,
+          action_overrides: Object.fromEntries(this.actionOverrides),
+        };
+      case "governance_action_override_list":
+        return { overrides: Object.fromEntries(this.actionOverrides) };
+      case "governance_action_override_set": {
+        if (op.action_id !== "orc.resolve.ambiguity") {
+          throw new Error(`\`${op.action_id}\` uses its built-in level and cannot be overridden locally`);
+        }
+        const minLevel = 100;
+        const shippedLevel = 101;
+        if (op.level === null || op.level === shippedLevel) {
+          this.actionOverrides.delete(op.action_id);
+        } else {
+          if (op.level < minLevel || op.level > 101) {
+            throw new Error(`\`${op.action_id}\` cannot be overridden below ${minLevel} (got ${op.level})`);
+          }
+          if (op.level <= 100 && op.acknowledged !== "always-ask-warning/1") {
+            throw new Error(`lowering \`${op.action_id}\` from always-ask requires acknowledging \`always-ask-warning/1\``);
+          }
+          this.actionOverrides.set(op.action_id, {
+            level: op.level,
+            shipped_level: shippedLevel,
+            min_level: 100,
+            ...(op.acknowledged ? { acknowledged: op.acknowledged } : {}),
+          });
+        }
+        const entry = this.actionOverrides.get(op.action_id);
+        return {
+          action_id: op.action_id,
+          level: entry?.level ?? shippedLevel,
+          shipped_level: shippedLevel,
+          min_level: 100,
+          source: entry ? "override" : "shipped",
+          overrides: Object.fromEntries(this.actionOverrides),
+        };
+      }
       // Demo mode has finished the automation tutorial, so the screens open for review.
       case "governance_tutorial_status":
         return { version: 1, required_version: 1, completed: true, needs_update: false, completed_version: 1, completed_at: "2026-11-28T09:00:00.000Z", level: this.state().autonomy, automation_paused: false, saved_to: "this_computer" };
@@ -697,6 +739,22 @@ export class DemoOps {
         if (op.section !== "logs") throw new TransportError("STORAGE.NOT_CLEARABLE", "this is kept and can't be cleared");
         if (op.token !== "demo-preview") throw new TransportError("STORAGE.PREVIEW_EXPIRED", "preview it again");
         return { action: "storage.clear.logs", section: op.section, row: op.row, bytes_freed: 16 * MIB, items_removed: 1, items_failed: 0, errors: [] };
+      case "workflow_status_answer":
+        return {
+          project_id: op.project_id,
+          workflow_id: "wf-status-demo",
+          status: "completed",
+          answered_at: new Date(this.now()).toISOString(),
+          question: "What's the status?",
+          claims: [],
+          stale_items: [],
+          sources_checked: ["event store", "decision board", "workflow runs", "thread history", "approvals"],
+          sources_unread: [],
+          notes: [],
+          computed_check_ok: true,
+          link: "tamma://workflow/wf-status-demo",
+          ...(this.statusAnswer ?? {}),
+        };
       case "decision_key_verify":
         return this.decisionKeyPresent
           ? { valid: true, status: "valid" }

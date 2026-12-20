@@ -61,9 +61,13 @@ describe("UiStore (locked 4-zone layout)", () => {
     // Gated tabs are ignored when their experimental flag is off.
     ui.attention("simulator");
     expect(ui.showRight).toBe(false);
-    expect(ui.rightTab).toBe("lawh");
+    expect(ui.rightTab).toBe("overview");
     expect(ui.attentionBadges.simulator).toBe(false);
 
+    // Diff/PR is gated behind showDiffPrTab (off by default).
+    ui.attention("diff");
+    expect(ui.showRight).toBe(false);
+    ui.setShowDiffPrTab(true);
     ui.attention("diff");
     expect(ui.showRight).toBe(true);
     expect(ui.rightTab).toBe("diff");
@@ -86,6 +90,7 @@ describe("UiStore (locked 4-zone layout)", () => {
     expect(ui.zen).toBe(true);
     expect(ui.attentionBadges.browser).toBe(false);
 
+    ui.setShowDiffPrTab(true);
     ui.attention("diff");
     expect(ui.zen).toBe(true);
     expect(ui.attentionBadges.diff).toBe(true);
@@ -124,19 +129,19 @@ describe("UiStore (locked 4-zone layout)", () => {
       first.setRightTab(tab);
       expect(first.rightTab).toBe(tab);
 
-      // Relaunch without the flag: resolved tab falls back to "lawh",
+      // Relaunch without the flag: resolved tab falls back to "overview",
       // while unrelated layout saves must leave the persisted tab intact.
       i18n.setExperimental([]);
       const hidden = new UiStore(storage);
-      expect(hidden.rightTab).toBe("lawh");
+      expect(hidden.rightTab).toBe("overview");
       hidden.toggleLeft();
       hidden.setTheme("light");
-      expect(hidden.rightTab).toBe("lawh");
+      expect(hidden.rightTab).toBe("overview");
       expect(JSON.parse(storage.getItem(LAYOUT_STORAGE_KEY) ?? "{}")).toMatchObject({ rightTab: tab });
 
       // Relaunch with the flag re-enabled: original selection returns.
       const restored = new UiStore(storage);
-      expect(restored.rightTab).toBe("lawh");
+      expect(restored.rightTab).toBe("overview");
       i18n.setExperimental([tab]);
       expect(restored.rightTab).toBe(tab);
     },

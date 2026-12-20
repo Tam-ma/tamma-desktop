@@ -162,6 +162,7 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
             Some(Command::Quotas(args)) => ops::quotas(&ctx, &args).await,
             Some(Command::Cost(args)) => ops::cost(&ctx, &args).await,
             Some(Command::Storage(args)) => ops::storage(&ctx, &args, json_mode).await,
+            Some(Command::Context { action }) => ops::context(&ctx, &action).await,
             Some(Command::Threads(args)) => match args.action {
                 None | Some(ThreadsAction::List) => commands::threads(&ctx).await,
                 Some(action) => ops::threads_action(&ctx, &action).await,
@@ -232,8 +233,16 @@ fn mcp_serve(root: StateRoot, tools: Option<&str>) -> Result<(), CliError> {
 
 /// `tamma daemon run`: the embedded tammad entry mode, in the foreground.
 fn daemon_run(root: StateRoot, log_stderr: bool, user_session_stdin: bool) -> Result<(), CliError> {
+    // Before any worker thread starts (it sets this process's own TMPDIR): share `tammad`'s macOS
+    // TCC-protected `TMPDIR` sanitization on the CLI cold-start daemon path.
+    #[cfg(target_os = "macos")]
+    let replaced_tmpdir_source = tammad::macos_tmpdir::sanitize_process_tmpdir();
     if let Err(e) = tammad::logging::init(&root, log_stderr) {
         eprintln!("warning: logging disabled: {e}");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(source) = replaced_tmpdir_source {
+        tammad::macos_tmpdir::log_replacement(source);
     }
     let user_session_secret = if user_session_stdin {
         use std::io::Read as _;

@@ -15,7 +15,7 @@
 //!    The verdict goes to the project's chat and, as a comment, to the issue (itself a governed
 //!    `issue.update`).
 //! 4. **Start** the "Fix and merge" flow unless the person is needed first. Every step names a
-//!    role (`Plan (planner)`), never a provider. The run's own gates still apply as it goes:
+//!    role (`Plan (architect)`), never a provider. The run's own gates still apply as it goes:
 //!    the verdict is a forecast, not a bypass.
 //! 5. **Progress** — [`Workflows::intake_tick`] posts a short update to the chat and the issue
 //!    when the run waits for the person, finishes or stops.
@@ -1380,7 +1380,7 @@ impl Workflows {
                     "no finished issue run is waiting for its completion check",
                 ));
             };
-            let done = verdict == "all_done";
+            let done = crate::completion::is_completed_verdict(Some(verdict.as_str()));
             let state = if done { "done" } else { "not_done" };
             tx.execute(
                 "UPDATE intakes SET state = ?3, done = ?4, progress_seq = progress_seq + 1,

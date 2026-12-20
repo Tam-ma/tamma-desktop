@@ -143,6 +143,7 @@ fn saved_accounts_drive_launch_restrictions_and_context_continuity() {
             cwd: None,
             mcp_servers: vec![],
             agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            sandbox_write_roots: Vec::new(),
         };
         if protocol == Http {
             check_http_methods(&kind, driver.as_ref(), ctx.clone());

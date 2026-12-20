@@ -69,7 +69,7 @@ export const MAX_CHECKPOINTS = 500;
 export const MAX_POLICY_HISTORY = 200;
 export const MAX_DECISION_EVALUATIONS = 100;
 
-export type RightTab = "lawh" | "browser" | "simulator" | "diff";
+export type RightTab = "overview" | "lawh" | "browser" | "simulator" | "diff";
 
 export type Effect =
   | { type: "limits.read" }
@@ -97,6 +97,8 @@ export type Effect =
   | { type: "requirements.refresh"; projectId: string }
   /** A debug or coding run changed: reload the runs (and the thread's cards). */
   | { type: "devruns.refresh"; projectId: string }
+  /** A Tamma AI run announced a human wait (`tamma_ai.waiting`): fetch open waits immediately. */
+  | { type: "brain.waits.refresh" }
   /** A metadata-only peer event arrived; hydrate message text via `orc_peer_messages`. */
   | { type: "peer.hydrate"; projectId: string }
   /** A signed-in account was appended as the last fallback of saved roles: say so once, refresh Roles. */

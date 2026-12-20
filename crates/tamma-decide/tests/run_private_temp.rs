@@ -344,9 +344,10 @@ fn only_this_runs_own_scratch_counts_for_the_check_redirect() {
             "npm test > //tmp/./x 2>&1; grep ok /tmp/x".to_owned(),
         ] {
             let (id, level) = classify_bash(&ctx, &cmd);
-            // Where the system temp folder is `/tmp` itself (Linux), its quoted spelling is the
-            // same mounted private `/tmp` as the plain one.
-            let shared_is_tmp = shared.to_string() == "/tmp"
+            // Where the system temp folder is `/tmp` itself (Linux, or `TMPDIR=/tmp`, which on
+            // macOS canonicalizes to `/private/tmp`), its quoted spelling is the same mounted
+            // private `/tmp` as the plain one: the classifier treats both roots as it.
+            let shared_is_tmp = ["/tmp", "/private/tmp"].contains(&shared.to_string().as_str())
                 && cmd
                     == format!("npm test > '{shared}/test.log' 2>&1; grep ok '{shared}/test.log'");
             let private_tmp = mounted
@@ -1014,5 +1015,82 @@ fn a_check_redirect_through_a_hard_link_in_scratch_into_the_run_folder_feeds_the
                 assert!(level >= 85, "mounted={mounted} {id} ({level}): {cmd}");
             }
         }
+    }
+}
+
+#[test]
+fn managed_chat_attachments_read_root_allows_reads_only_and_rejects_escapes() {
+    let f = Fixture::new();
+    let workflows_dir = f.state_root.join("workflows");
+    let att_dir = workflows_dir.join("attachments").join("proj-1");
+    std::fs::create_dir_all(&att_dir).unwrap();
+    let att_file = att_dir.join("msg-1-1-pasted-1.txt");
+    std::fs::write(&att_file, "long pasted log\n").unwrap();
+    let att_file_simplified = tamma_core::paths::simplified(&att_file);
+
+    let ctx = MatchContext::for_run(&f.wt)
+        .with_state_root(&f.state_root)
+        .with_read_roots([att_dir.clone()])
+        .with_log_fallbacks(false);
+    assert_eq!(
+        classify_read(&ctx, att_file.to_str().unwrap()),
+        ("fs.read".into(), 0),
+        "ToolCall::Read on managed chat attachments folder should be fs.read (0)"
+    );
+    assert_eq!(
+        classify_read(&ctx, att_file_simplified.to_str().unwrap()),
+        ("fs.read".into(), 0),
+        "ToolCall::Read via simplified path should match canonicalized attachments read_root"
+    );
+    assert_eq!(
+        classify_edit(&ctx, att_file.to_str().unwrap()),
+        ("fs.write.agent_permissions".into(), 101),
+        "writes into chat attachments folder must stay locked at 101"
+    );
+    assert_eq!(
+        classify_bash(&ctx, &format!("rm '{}'", att_file.display())),
+        ("fs.write.agent_permissions".into(), 101),
+        "deletes inside chat attachments folder must stay locked at 101"
+    );
+
+    // Parent `attachments` dir (without project segment) and `..` spelling must NOT get fs.read.
+    let bad_parent_ctx = MatchContext::for_run(&f.wt)
+        .with_state_root(&f.state_root)
+        .with_read_roots([workflows_dir.join("attachments")])
+        .with_log_fallbacks(false);
+    assert_eq!(
+        classify_read(&bad_parent_ctx, att_file.to_str().unwrap()),
+        ("fs.read.outside".into(), 90),
+        "parent workflows/attachments root must not lower reads to fs.read"
+    );
+
+    let dotdot_att = tamma_core::paths::simplified(&workflows_dir)
+        .join("attachments")
+        .join("proj-1")
+        .join("..")
+        .join("proj-1");
+    let dotdot_ctx = MatchContext::for_run(&f.wt)
+        .with_state_root(&f.state_root)
+        .with_read_roots([dotdot_att])
+        .with_log_fallbacks(false);
+    assert_eq!(
+        classify_read(&dotdot_ctx, att_file.to_str().unwrap()),
+        ("fs.read.outside".into(), 90),
+        "attachments read_root containing .. must stay fs.read.outside"
+    );
+
+    #[cfg(unix)]
+    {
+        let alias = workflows_dir.join("attachments").join("proj-alias");
+        std::os::unix::fs::symlink(&att_dir, &alias).unwrap();
+        let alias_ctx = MatchContext::for_run(&f.wt)
+            .with_state_root(&f.state_root)
+            .with_read_roots([alias])
+            .with_log_fallbacks(false);
+        assert_eq!(
+            classify_read(&alias_ctx, att_file.to_str().unwrap()),
+            ("fs.read.outside".into(), 90),
+            "symlinked attachments read_root must stay fs.read.outside"
+        );
     }
 }

@@ -55,7 +55,8 @@ it("routes layout actions through the same visible panes used by the app", async
   expect(ui.showDock).toBe(false);
   await choose("zen");
   expect(ui.zen).toBe(true);
-  for (const [action, tab] of [["lawh", "lawh"], ["diff", "diff"], ["browser", "browser"], ["sim", "simulator"]] as const) {
+  ui.setShowDiffPrTab(true);
+  for (const [action, tab] of [["overview", "overview"], ["lawh", "lawh"], ["diff", "diff"], ["browser", "browser"], ["sim", "simulator"]] as const) {
     await choose(action);
     expect([ui.rightTab, ui.showRight, ui.zen]).toEqual([tab, true, false]);
   }
@@ -140,4 +141,37 @@ it("finds a Settings page by search keywords and opens the tutorial from the pal
   await fireEvent.input(search, { target: { value: "" } });
   await choose("tutorial");
   expect(ui.view).toBe("tutorial");
+});
+
+it("queries cross-provider context history from the command palette", async () => {
+  daemon.connection.phase = "connected";
+  daemon.state.live = { state: "connected", daemon: null, reason: null };
+  const callSpy = vi.spyOn(daemon, "call").mockImplementation(async (op) => {
+    if (op.op === "context_search") {
+      return {
+        hits: [
+          {
+            project_id: "p1",
+            context_ref: "ctx:p1:0:1",
+            thread_key: "t:sub-9",
+            provider_instance_id: "codex-work",
+            model: "gpt-5.4",
+            snippet: "Switched provider after rate limit while implementing FTS5 search",
+          },
+        ],
+      };
+    }
+    return {};
+  });
+  render(CommandPalette);
+  const search = screen.getByPlaceholderText("Type a command, project or setting…");
+  await fireEvent.input(search, { target: { value: "FTS5 search" } });
+  const item = await screen.findByTestId("palette-item-ctx-ctx:p1:0:1");
+  expect(item).toBeVisible();
+  expect(item.textContent).toContain("codex-work/gpt-5.4");
+  expect(callSpy).toHaveBeenCalledWith(
+    expect.objectContaining({ op: "context_search", query: "FTS5 search" }),
+  );
+  await fireEvent.click(item);
+  expect(ui.view).toBe("activity");
 });

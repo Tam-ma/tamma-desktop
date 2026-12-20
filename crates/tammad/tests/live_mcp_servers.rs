@@ -178,9 +178,11 @@ async fn tool_calls(c: &mut Client) -> Vec<Value> {
 /// Runs one turn on `instance` and answers its approvals as the person would: Tamma's MCP tools
 /// and the added server's tools are allowed once, anything else is denied. Returns everything the turn streamed.
 async fn run(c: &mut Client, instance: &str, model: &str, word: &str) -> String {
-    let roles: Vec<Value> = tamma_providers::roles::WORK_ROLES
+    let roles: Vec<Value> = tamma_providers::roles::CanonicalRole::ALL
         .iter()
-        .map(|w| json!({"role": w.id, "entries": [{"instance_id": instance, "model": model}]}))
+        .map(
+            |r| json!({"role": r.as_str(), "entries": [{"instance_id": instance, "model": model}]}),
+        )
         .collect();
     call(c, "provider.roles.set", json!({"roles": roles})).await;
     let started = call(

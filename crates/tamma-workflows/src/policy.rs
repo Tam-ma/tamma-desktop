@@ -4,7 +4,11 @@
 //! The policy is one row (`policy.id = 1`) holding an [`AutonomyPolicy`] snapshot. Every change
 //! bumps `policyGeneration` (CAS with `expected_generation`), commits with its
 //! `POLICY.AUTONOMY.CHANGED` event, and is validated by the same sweep the contracts define.
-//! Shipped AlwaysHuman floors are re-imposed on every write, so no client can remove them.
+//! Shipped AlwaysHuman floors are re-imposed on every write, so no client can remove them
+//! (only actions that explicitly declare a `min_level` floor in the shipped matrix — currently
+//! `orc.resolve.ambiguity` — may be overridden locally, never below `min_level`).
+
+use std::collections::BTreeMap;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -14,12 +18,128 @@ use crate::docs::parse;
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::governance::{
-    action_levels_list, dial_summary, resolve_threshold, resolve_threshold_with, shipped_catalog,
-    shipped_matrix, validate_dial, validate_policy, AutonomyPolicy, Decision, LevelResolver,
-    ResolvedThreshold, ShippedLevels, ALWAYS_HUMAN, DIAL_MAX, DIAL_MIN,
+    action_levels_list_with, dial_summary, resolve_threshold_with, shipped_catalog, shipped_matrix,
+    validate_dial, validate_policy, ActionMatrix, AutonomyPolicy, Decision, LevelResolver,
+    LevelSource, ResolvedThreshold, ShippedLevels, ALWAYS_HUMAN, DIAL_MAX, DIAL_MIN,
 };
 use crate::service::{receipt_lookup, receipt_store, Workflows};
 use crate::tasks::{create_task, open_bookmark, Gate, NewTask};
+
+/// Action ID governing whether the Orchestrator may answer a requirements run's ask-stage
+/// questions on the person's behalf (requirements only; ships at 101 with `min_level = 100`).
+pub const RESOLVE_AMBIGUITY_ACTION_KEY: &str = "orc.resolve.ambiguity";
+
+/// Versioned acknowledgement token required when lowering a shipped always-ask (101) action
+/// to `<= 100` (`[overrides].acknowledge` in `action-matrix-v2.toml`).
+pub const ALWAYS_ASK_WARNING_ACK: &str = "always-ask-warning/1";
+
+/// `meta` key holding per-account v2 action level overrides (`BTreeMap<action_id, StoredActionOverride>`).
+pub const ACTION_OVERRIDES_META_KEY: &str = "policy.action_overrides";
+
+/// One stored per-account override for a single v2 action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredActionOverride {
+    pub level: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_by: Option<String>,
+}
+
+/// Whether `action` may carry a local override in this stopgap store: only unlocked actions
+/// that explicitly declare a `min_level` floor in the shipped matrix (currently only
+/// `orc.resolve.ambiguity`). All other actions use their built-in levels until synced
+/// per-account overrides (`tamma.action-overrides/1`) land.
+pub(crate) fn is_locally_overridable(action: &tamma_decide::matrix::MatrixAction) -> bool {
+    !action.locked && action.min_level.is_some()
+}
+
+/// [`LevelResolver`] backed by the persisted per-account action overrides in SQLite `meta`.
+///
+/// Only unlocked actions that declare `min_level` in the shipped matrix (today only
+/// `orc.resolve.ambiguity`) may be overridden here; every other action stays at its shipped
+/// level. Any stored value below `min_level` is clamped up to `min_override_level()` when
+/// loaded and again when resolved.
+#[derive(Debug, Clone, Default)]
+pub struct DbOverridesResolver {
+    overrides: BTreeMap<String, u8>,
+}
+
+impl LevelResolver for DbOverridesResolver {
+    fn effective_level(&self, matrix: &ActionMatrix, action_id: &str) -> Option<(u8, LevelSource)> {
+        let action = matrix.action_by_id(action_id)?;
+        if !is_locally_overridable(action) {
+            return Some((action.level, LevelSource::Shipped));
+        }
+        if let Some(&stored) = self.overrides.get(action_id) {
+            let effective = stored.clamp(action.min_override_level(), ALWAYS_HUMAN);
+            return Some((effective, LevelSource::Override));
+        }
+        Some((action.level, LevelSource::Shipped))
+    }
+}
+
+/// Loads raw stored overrides from `meta`, returning an empty map if absent or unreadable.
+fn load_raw_action_overrides(conn: &Connection) -> Result<BTreeMap<String, StoredActionOverride>> {
+    let raw = crate::db::meta(conn, ACTION_OVERRIDES_META_KEY)?;
+    Ok(raw
+        .and_then(|s| serde_json::from_str::<BTreeMap<String, StoredActionOverride>>(&s).ok())
+        .unwrap_or_default())
+}
+
+/// Loads active, canonicalized, floor-clamped local action overrides.
+///
+/// Only unlocked actions declaring `min_level` in the shipped matrix (today only
+/// `orc.resolve.ambiguity`) are loaded; every other key (unknown, locked, or any action
+/// without `min_level`) is ignored. Any stored level below `min_level` is clamped up when read.
+pub fn load_action_overrides(conn: &Connection) -> Result<BTreeMap<String, StoredActionOverride>> {
+    let raw = load_raw_action_overrides(conn)?;
+    let matrix = shipped_matrix();
+    let mut out = BTreeMap::new();
+    for (id, mut entry) in raw {
+        let Some(action) = matrix.resolve_action(&id) else {
+            continue;
+        };
+        if !is_locally_overridable(action) {
+            continue;
+        }
+        entry.level = entry.level.clamp(action.min_override_level(), ALWAYS_HUMAN);
+        out.insert(action.id.clone(), entry);
+    }
+    Ok(out)
+}
+
+/// Builds a [`DbOverridesResolver`] from the workflow database.
+pub(crate) fn load_overrides_resolver(conn: &Connection) -> Result<DbOverridesResolver> {
+    let overrides = load_action_overrides(conn)?
+        .into_iter()
+        .map(|(k, v)| (k, v.level))
+        .collect();
+    Ok(DbOverridesResolver { overrides })
+}
+
+fn overrides_json(overrides: &BTreeMap<String, StoredActionOverride>) -> Value {
+    let matrix = shipped_matrix();
+    let mut map = serde_json::Map::new();
+    for (id, entry) in overrides {
+        if let Some(action) = matrix.action_by_id(id) {
+            let effective = entry.level.clamp(action.min_override_level(), ALWAYS_HUMAN);
+            map.insert(
+                id.clone(),
+                json!({
+                    "level": effective,
+                    "shipped_level": action.level,
+                    "min_level": action.min_level,
+                    "acknowledged": entry.acknowledged,
+                    "set_at": entry.set_at,
+                }),
+            );
+        }
+    }
+    Value::Object(map)
+}
 
 /// `meta` key holding when saved per-action custom levels were dropped (the one-time notice).
 pub(crate) const CUSTOM_LEVELS_REMOVED_KEY: &str = "policy.custom_levels_removed_at";
@@ -87,10 +207,25 @@ pub(crate) fn load_built_in_policy(conn: &Connection) -> Result<AutonomyPolicy> 
 pub(crate) fn drop_custom_levels(conn: &Connection, now: &str) -> Result<bool> {
     let tx = conn.unchecked_transaction()?;
     let stored = load_stored_policy(&tx)?;
+    let matrix = shipped_matrix();
+    let raw_overrides = load_raw_action_overrides(&tx)?;
+    let mut kept_overrides = BTreeMap::new();
+    let mut dropped_overrides = 0usize;
+    for (id, mut entry) in raw_overrides {
+        if let Some(action) = matrix
+            .resolve_action(&id)
+            .filter(|a| is_locally_overridable(a))
+        {
+            entry.level = entry.level.clamp(action.min_override_level(), ALWAYS_HUMAN);
+            kept_overrides.insert(action.id.clone(), entry);
+        } else {
+            dropped_overrides += 1;
+        }
+    }
     let counts = [
         stored.document_overrides.len(),
         stored.group_assignments.len(),
-        stored.action_assignments.len(),
+        stored.action_assignments.len() + dropped_overrides,
         stored.custom_floors(),
     ];
     // Only a real removal migrates, audits and raises the notice.
@@ -99,6 +234,16 @@ pub(crate) fn drop_custom_levels(conn: &Connection, now: &str) -> Result<bool> {
         let mut next = stored.clone().without_custom_levels();
         next.policy_generation += 1;
         store_policy(&tx, &next, now)?;
+        if dropped_overrides > 0 {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![
+                    ACTION_OVERRIDES_META_KEY,
+                    serde_json::to_string(&kept_overrides)?
+                ],
+            )?;
+        }
         tx.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -206,9 +351,10 @@ fn store_policy(conn: &Connection, p: &AutonomyPolicy, now: &str) -> Result<()> 
 }
 
 /// Routing decision for `action_key` under the current policy (accepts both v2 IDs and
-/// legacy v1 aliases; built-in levels at the global dial).
+/// legacy v1 aliases; effective levels via per-account overrides at the global dial).
 pub(crate) fn decide(conn: &Connection, action_key: &str) -> Result<ResolvedThreshold> {
-    decide_with_resolver(conn, action_key, &ShippedLevels)
+    let resolver = load_overrides_resolver(conn)?;
+    decide_with_resolver(conn, action_key, &resolver)
 }
 
 /// [`decide`] with `action_key` at `level` instead of its shipped level (an action whose level
@@ -437,20 +583,31 @@ fn resolved_json(r: &ResolvedThreshold) -> Value {
     v
 }
 
-/// The built-in level of every action, with a plain label, for the read-only "what runs at
-/// your level" view (`built_in_levels` on `governance.dial.get`). `level` is null for actions
-/// that always ask a person.
-fn built_in_levels() -> Vec<Value> {
+/// The effective level of every action, with a plain label, for Settings → Automation → Autonomy
+/// (`built_in_levels` on `governance.dial.get`). `level` is null for actions that always ask a
+/// person.
+fn built_in_levels_with(resolver: &dyn LevelResolver) -> Vec<Value> {
+    let matrix = shipped_matrix();
     shipped_catalog()
         .descriptors
         .iter()
         .map(|d| {
+            let act = matrix.action_by_id(&d.key);
+            let (eff, src) = matrix
+                .effective_level_with(&d.key, resolver)
+                .unwrap_or((d.shipped_min_autonomy, LevelSource::Shipped));
+            let min_level = act.and_then(|a| a.min_level);
+            let locked = act.is_some_and(|a| a.locked);
             json!({
                 "key": d.key,
                 "group": d.group,
                 "label": crate::governance_labels::plain_label(&d.key).unwrap_or(&d.description),
                 "kind": if crate::governance_labels::is_document_acceptance(&d.key) { "document" } else { "action" },
-                "level": (d.shipped_min_autonomy < ALWAYS_HUMAN).then_some(d.shipped_min_autonomy),
+                "level": (eff < ALWAYS_HUMAN).then_some(eff),
+                "shipped_level": (d.shipped_min_autonomy < ALWAYS_HUMAN).then_some(d.shipped_min_autonomy),
+                "min_level": min_level,
+                "overridden": src == LevelSource::Override,
+                "locked": locked,
                 "escalatable": d.escalatable,
             })
         })
@@ -507,11 +664,20 @@ impl Workflows {
 
     /// `governance.dial.get`.
     pub fn governance_dial_get(&self) -> Result<Value> {
-        let (policy, tutorial, removed_at) = self.read(|c| {
+        let (policy, tutorial, removed_at, overrides, resolver) = self.read(|c| {
+            let overrides = load_action_overrides(c)?;
+            let resolver = DbOverridesResolver {
+                overrides: overrides
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.level))
+                    .collect(),
+            };
             Ok((
                 load_built_in_policy(c)?,
                 crate::tutorial::automation_allowed(c)?,
                 crate::db::meta(c, CUSTOM_LEVELS_REMOVED_KEY)?,
+                overrides,
+                resolver,
             ))
         })?;
         Ok(json!({
@@ -526,9 +692,10 @@ impl Workflows {
             "policy": policy,
             "catalog_version": shipped_catalog().catalog_version,
             "matrix_version": shipped_matrix().version,
-            "levels": action_levels_list(),
+            "levels": action_levels_list_with(&resolver),
             "dial_summary": dial_summary(),
-            "built_in_levels": built_in_levels(),
+            "built_in_levels": built_in_levels_with(&resolver),
+            "action_overrides": overrides_json(&overrides),
         }))
     }
 
@@ -824,25 +991,208 @@ impl Workflows {
         }))
     }
 
+    /// `governance.action_override.list`: active per-account action overrides (floor-clamped).
+    pub fn governance_action_override_list(&self) -> Result<Value> {
+        let overrides = self.read(load_action_overrides)?;
+        Ok(json!({ "overrides": overrides_json(&overrides) }))
+    }
+
+    /// `governance.action_override.set`: set or clear a local level override for an action that
+    /// declares `min_level` in the shipped matrix (currently only `orc.resolve.ambiguity`).
+    /// Desktop only (see the daemon's governance gate).
+    ///
+    /// Enforces:
+    /// - locked actions cannot be overridden (`POLICY.OVERRIDE.LOCKED`);
+    /// - actions without a matrix `min_level` cannot be overridden locally
+    ///   (`POLICY.OVERRIDE.NOT_ALLOWED`);
+    /// - `level` must be in `[min_override_level(), 101]` (`POLICY.OVERRIDE.OUT_OF_RANGE` /
+    ///   `POLICY.OVERRIDE.BELOW_MIN_LEVEL`);
+    /// - lowering a shipped level-101 action to `<= 100` requires
+    ///   `acknowledged = "always-ask-warning/1"` (`POLICY.OVERRIDE.ACK_REQUIRED`).
+    ///
+    /// Passing `level: null` or the action's shipped level clears the override.
+    pub fn governance_action_override_set(&self, raw: Value, principal: &str) -> Result<Value> {
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            action_id: String,
+            #[serde(default)]
+            level: Option<i64>,
+            #[serde(default)]
+            acknowledged: Option<String>,
+        }
+        let p: Params = parse(raw)?;
+        let matrix = shipped_matrix();
+        let Some(action) = matrix.resolve_action(&p.action_id) else {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                "POLICY.OVERRIDE.UNKNOWN_ACTION",
+                format!("unknown action `{}`", p.action_id),
+            )
+            .with_data(json!({"code": "POLICY.OVERRIDE.UNKNOWN_ACTION"})));
+        };
+        if action.locked {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                "POLICY.OVERRIDE.LOCKED",
+                format!("`{}` is locked and always asks", action.id),
+            )
+            .with_data(json!({"code": "POLICY.OVERRIDE.LOCKED", "action_id": action.id})));
+        }
+        if !is_locally_overridable(action) {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                "POLICY.OVERRIDE.NOT_ALLOWED",
+                format!(
+                    "`{}` uses its built-in level and cannot be overridden locally",
+                    action.id
+                ),
+            )
+            .with_data(json!({"code": "POLICY.OVERRIDE.NOT_ALLOWED", "action_id": action.id})));
+        }
+        let desired: Option<u8> = match p.level {
+            None => None,
+            Some(v) => {
+                if !(1..=i64::from(ALWAYS_HUMAN)).contains(&v) {
+                    return Err(WorkflowError::coded(
+                        tamma_core::ErrorCode::InvalidParams,
+                        "POLICY.OVERRIDE.OUT_OF_RANGE",
+                        format!("override level {v} is outside [1, {ALWAYS_HUMAN}]"),
+                    )
+                    .with_data(json!({"code": "POLICY.OVERRIDE.OUT_OF_RANGE"})));
+                }
+                let lvl = u8::try_from(v).unwrap_or(ALWAYS_HUMAN);
+                let min_allowed = action.min_override_level();
+                if lvl < min_allowed {
+                    return Err(WorkflowError::coded(
+                        tamma_core::ErrorCode::InvalidParams,
+                        "POLICY.OVERRIDE.BELOW_MIN_LEVEL",
+                        format!(
+                            "`{}` cannot be overridden below {min_allowed} (got {lvl})",
+                            action.id
+                        ),
+                    )
+                    .with_data(json!({
+                        "code": "POLICY.OVERRIDE.BELOW_MIN_LEVEL",
+                        "action_id": action.id,
+                        "min_level": min_allowed,
+                        "level": lvl,
+                    })));
+                }
+                if action.level == ALWAYS_HUMAN
+                    && lvl <= DIAL_MAX
+                    && p.acknowledged.as_deref() != Some(ALWAYS_ASK_WARNING_ACK)
+                {
+                    return Err(WorkflowError::coded(
+                        tamma_core::ErrorCode::InvalidParams,
+                        "POLICY.OVERRIDE.ACK_REQUIRED",
+                        format!(
+                            "lowering `{}` from always-ask requires acknowledging `{ALWAYS_ASK_WARNING_ACK}`",
+                            action.id
+                        ),
+                    )
+                    .with_data(json!({
+                        "code": "POLICY.OVERRIDE.ACK_REQUIRED",
+                        "action_id": action.id,
+                        "acknowledge": ALWAYS_ASK_WARNING_ACK,
+                    })));
+                }
+                (lvl != action.level).then_some(lvl)
+            }
+        };
+        let now = self.now();
+        self.tx(|tx| {
+            let mut raw_map = load_raw_action_overrides(tx)?;
+            let prev = raw_map
+                .get(&action.id)
+                .map(|e| e.level.clamp(action.min_override_level(), ALWAYS_HUMAN))
+                .unwrap_or(action.level);
+            // Keep only locally overridable canonical actions (dropping any disallowed keys).
+            raw_map.retain(|k, _| {
+                k == &action.id
+                    || matrix
+                        .resolve_action(k)
+                        .is_some_and(|a| is_locally_overridable(a) && a.id != action.id)
+            });
+            let (effective, source) = match desired {
+                Some(lvl) => {
+                    raw_map.insert(
+                        action.id.clone(),
+                        StoredActionOverride {
+                            level: lvl,
+                            acknowledged: p.acknowledged.clone(),
+                            set_at: Some(now.clone()),
+                            set_by: Some(principal.to_owned()),
+                        },
+                    );
+                    (lvl, LevelSource::Override)
+                }
+                None => {
+                    raw_map.remove(&action.id);
+                    (action.level, LevelSource::Shipped)
+                }
+            };
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![ACTION_OVERRIDES_META_KEY, serde_json::to_string(&raw_map)?],
+            )?;
+            let mut payload = json!({
+                "actionId": action.id,
+                "level": effective,
+                "previousLevel": prev,
+                "shippedLevel": action.level,
+                "source": source,
+                "changedBy": principal,
+            });
+            if let Some(ack) = p.acknowledged.as_deref().filter(|_| desired.is_some()) {
+                payload["acknowledged"] = json!(ack);
+            }
+            ev("POLICY.ACTION_OVERRIDE.CHANGED", payload)
+                .tag("policy", "autonomy")
+                .emit(tx)?;
+            let active = load_action_overrides(tx)?;
+            Ok(json!({
+                "action_id": action.id,
+                "level": effective,
+                "shipped_level": action.level,
+                "min_level": action.min_level,
+                "source": source,
+                "overrides": overrides_json(&active),
+            }))
+        })
+    }
+
     /// `governance.policy.check`: explainable, side-effect-free routing decision.
     pub fn governance_policy_check(&self, raw: Value) -> Result<Value> {
         let p: CheckParams = parse(raw)?;
         // A what-if check shows what the level would do once automation is on.
-        let mut policy = if p.dial.is_some() {
-            self.read(load_built_in_policy)?
-        } else {
-            self.read(load_policy)?
-        };
+        let (mut policy, resolver, tutorial_done) = self.read(|c| {
+            let pol = if p.dial.is_some() {
+                load_built_in_policy(c)?
+            } else {
+                load_policy(c)?
+            };
+            let res = load_overrides_resolver(c)?;
+            let done = crate::tutorial::automation_allowed(c)?;
+            Ok((pol, res, done))
+        })?;
         if let Some(d) = p.dial {
             policy.global_dial = validate_dial(d).map_err(|_| {
                 WorkflowError::invalid(format!("dial {d} is outside [{DIAL_MIN}, {DIAL_MAX}]"))
             })?;
         }
-        let r = resolve_threshold(
+        let eff_resolver: &dyn LevelResolver = if p.dial.is_some() {
+            &resolver
+        } else {
+            tutorial_gated_resolver(tutorial_done, &resolver)
+        };
+        let r = resolve_threshold_with(
             shipped_catalog(),
             &policy,
             &p.action_key,
             policy.global_dial,
+            eff_resolver,
         );
         Ok(resolved_json(&r))
     }

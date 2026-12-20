@@ -3198,26 +3198,71 @@ mod tests {
         assert!(drive_root().is_match("d%3A/x"));
     }
 
-    /// Long runs that once made the local-home search quadratic stay linear.
+    /// The CPU time this thread has used: time other work on the computer takes from it does not
+    /// count.
+    #[cfg(unix)]
+    fn thread_time() -> std::time::Duration {
+        nix::time::clock_gettime(nix::time::ClockId::CLOCK_THREAD_CPUTIME_ID)
+            .expect("the thread CPU clock is readable")
+            .into()
+    }
+
+    /// Elsewhere, the wall clock: the sizes' samples are the same length and take turns, so they
+    /// still meet the same load.
+    #[cfg(not(unix))]
+    fn thread_time() -> std::time::Duration {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
+    }
+
+    /// Long runs that once made the local-home search quadratic stay linear. Measured by how the
+    /// time per scrub grows (4x the input must take well under the 16x a quadratic search
+    /// would), never against a wall-clock limit, which a busy CI machine can miss.
+    ///
+    /// Each sample is timed by this thread's CPU clock, so a busy computer running other work
+    /// in its place does not count. The small size is scrubbed 4 times a sample, so both sizes'
+    /// samples are about as long and meet the same noise; the sizes take turns, and the
+    /// fastest of five samples of each is compared.
     #[test]
     fn long_escape_runs_scrub_in_linear_time() {
+        const GROWTH: u32 = 4;
+        const SAMPLES: usize = 5;
         let units = [
             "\\", "%5c", "'", "/", "\\u00", "%c3", "%2525", "\\\\ ", "'\\''", "\\u0025", "` ",
             "&#39;", "\\303", "^&", "../", "(~~",
         ];
+        let text_of = |unit: &str, bytes: usize| {
+            [unit.repeat(bytes / unit.len()), "/home/al1".into()].concat()
+        };
+        // The CPU time of one scrub of `text`, averaged over `times` of them.
+        let per_scrub = |text: &str, times: u32| {
+            let started = thread_time();
+            for _ in 0..times {
+                std::hint::black_box(scrub_with_homes(text, &["/home/al"]));
+            }
+            (thread_time() - started) / times
+        };
         for unit in units {
-            let text = [unit.repeat(256 * 1024 / unit.len()), "/home/al1".into()].concat();
-            let started = std::time::Instant::now();
-            let out = scrub_with_homes(&text, &["/home/al"]);
-            let took = started.elapsed();
+            let small_text = text_of(unit, 64 * 1024);
+            let large_text = text_of(unit, 64 * 1024 * GROWTH as usize);
+            // An untimed scrub of each warms caches and lazy statics.
+            let _ = per_scrub(&small_text, 1);
+            let _ = per_scrub(&large_text, 1);
+            let (mut small, mut large) = (std::time::Duration::MAX, std::time::Duration::MAX);
+            for _ in 0..SAMPLES {
+                small = small.min(per_scrub(&small_text, GROWTH));
+                large = large.min(per_scrub(&large_text, 1));
+            }
             assert!(
-                took < std::time::Duration::from_secs(1),
-                "{unit:?}: {took:?}"
+                large < small * 8 + std::time::Duration::from_millis(50),
+                "{unit:?}: 64 KiB took {small:?} a scrub, 256 KiB took {large:?} \
+                 (CPU time, fastest of {SAMPLES})"
             );
             // `/home/al1` is not this computer's home (`/home/al`); after a quote it is another
             // user's, so it may go, but nothing before it changes.
+            let out = scrub_with_homes(&large_text, &["/home/al"]);
             assert!(
-                out.starts_with(&text[..256 * 1024 - unit.len()]),
+                out.starts_with(&large_text[..256 * 1024 - unit.len()]),
                 "{unit:?}"
             );
         }

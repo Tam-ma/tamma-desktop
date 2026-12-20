@@ -9,7 +9,7 @@
  */
 import { en } from "../i18n/catalog.en";
 import type { IconName } from "../components/primitives/Icon.svelte";
-import { roleNameKey, WORK_ROLE_IDS } from "./roles";
+import { roleNameKey, ROLE_IDS } from "./roles";
 
 export type SettingsSectionId =
   | "ai-accounts"
@@ -63,7 +63,7 @@ export interface SettingsSectionDef {
 }
 
 /** The names of the kinds of work on the Roles page (display labels), so search finds a role card by its name. */
-const ROLE_NAMES = WORK_ROLE_IDS.map((id) => en[roleNameKey(id)])
+const ROLE_NAMES = ROLE_IDS.map((id) => en[roleNameKey(id)])
   .join(" ")
   .toLowerCase();
 
@@ -347,6 +347,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
         settings: [
           { key: "window.keep-running", label: en["app.keepOnClose"], keywords: "background quit close" },
           { key: "window.auto-open", label: "Open the side panel by itself", keywords: "auto open right pane side panel" },
+          { key: "window.diff-pr-tab", label: en["prefs.showDiffPrTab"], keywords: "diff pr tab right pane overview checkpoints ci" },
         ],
       },
     ],
