@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use tamma_core::long_lived::{recording, started, RecordSink, Spawned};
 use tamma_workflows::machine::{
     BusyProcess, HeavyKind, HeavyStep, LoadReading, LoadSource, Memory, Unreadable, VolumeFree,
-    VolumeRole, CEILINGS, CHECKED_EVENT, CHECK_FLOW, HELD_EVENT,
+    VolumeRole, CEILINGS, CHECKED_EVENT, CHECK_FLOW, DISK_UNKNOWN_EVENT, HELD_EVENT,
 };
 use tamma_workflows::processes::{
     ProcessControl, ProcessKind, ProcessOwner, Seen, Signal, Target, ThreadStates, STOPPED_EVENT,
@@ -1066,6 +1066,35 @@ fn without_a_check_flow_a_full_disk_fails_the_step_at_once() {
     let failed = wait_for(&h, "failed");
     assert_eq!(failed["over"], json!(["disk"]));
     assert_eq!(failed["waitedMs"], 0);
+}
+
+/// #966 review of the blockers: without a check, a volume the floor cannot read lets the step
+/// go, but never silently: one event per volume, its role and why, never its path, until a
+/// read of it works again.
+#[test]
+fn without_a_check_flow_an_unreadable_disk_lets_the_step_go_and_is_said_once() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let unreadable = LoadReading {
+        volumes: vec![(VolumeRole::TammaHome, Err(Unreadable::Failed))],
+        ..calm()
+    };
+    let machine = Machine::new(unreadable.clone());
+    gate(&wf, machine.clone(), load(&[]));
+    assert_eq!(wf.heavy_step(None, HeavyKind::TestRun, || 1).unwrap(), 1);
+    assert_eq!(wf.heavy_step(None, HeavyKind::Build, || 2).unwrap(), 2);
+    let said = h.events_of(DISK_UNKNOWN_EVENT);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0]["volume"], "tamma_home");
+    assert_eq!(said[0]["reason"], "failed");
+    let home = h.config().dir.to_string_lossy().into_owned();
+    assert!(!said[0].to_string().contains(&home), "no path: {}", said[0]);
+    // Read again, then lost again: said again.
+    machine.set(calm());
+    wf.heavy_step(None, HeavyKind::TestRun, || ()).unwrap();
+    machine.set(unreadable);
+    wf.heavy_step(None, HeavyKind::TestRun, || ()).unwrap();
+    assert_eq!(h.events_of(DISK_UNKNOWN_EVENT).len(), 2);
 }
 
 /// The result of a step on its own thread, or a failed test after half a minute (a step that

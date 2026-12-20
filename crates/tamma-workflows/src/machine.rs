@@ -47,6 +47,10 @@ pub const CHECK_FLOW: &str = "machine.load.check";
 pub const CHECKED_EVENT: &str = "MACHINE.LOAD.CHECKED";
 /// Recorded when the gate holds a heavy step, lets it go, or it leaves the queue.
 pub const HELD_EVENT: &str = "MACHINE.LOAD.HELD";
+/// The gate could not read a volume's free space while it applied only the code's disk floor:
+/// the step went on. Said once per volume until a read of it works again. The volume's role and
+/// why, never its path.
+pub const DISK_UNKNOWN_EVENT: &str = "MACHINE.LOAD.DISK_UNKNOWN";
 /// What asked for the check, in the event that says the gate has none.
 const HEAVY_STEP: &str = "heavy-step";
 

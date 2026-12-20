@@ -956,6 +956,12 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
 
     // The machine's load (#959): a heavy step at the gate (MACHINE.LOAD.HELD, here going on
     // with an unknown reading) and a check run (MACHINE.LOAD.CHECKED).
+    // Without a check, an unreadable disk lets the step go and says so
+    // (MACHINE.LOAD.DISK_UNKNOWN).
+    wf.set_shared_flows(tamma_workflows::shared_flows::load(&[]));
+    wf.set_load_gate(Arc::new(NoLoad));
+    wf.heavy_step(None, tamma_workflows::machine::HeavyKind::TestRun, || ())
+        .unwrap();
     wf.set_shared_flows(common::sample_flows(&[(
         tamma_workflows::machine::CHECK_FLOW,
         &common::sample_check(),
