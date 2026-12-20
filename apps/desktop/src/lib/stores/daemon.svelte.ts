@@ -50,6 +50,7 @@ import { normalizeValidation } from "../config/layers";
 import { modelChoices, type ModelChoice } from "../config/settings-routing";
 import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
 import { arr, b, n, nOrNull, obj, s, sOrNull, type ChatModelPick, type DaemonOp, type SettingsEntry, type TurnOptions } from "../ipc/daemon-ops";
+import { FLOW_TRIGGER } from "../ipc/flow-triggers";
 import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisions";
 import { providerLabel } from "../usage/model";
 import { accountLabel, catalogFromAccounts, type CatalogAccount } from "../chat/model-picker";
@@ -544,7 +545,7 @@ export class DaemonStore {
   async discoverRepositories(projectId: string): Promise<void> {
     const project = this.state.projects.find((p) => p.id === projectId);
     if (!project?.registered || project.scratch) return;
-    this.noteRepoDiscovery(projectId, await this.call({ op: "project_repos_discover", project_id: projectId, trigger: "project-opened" }));
+    this.noteRepoDiscovery(projectId, await this.call({ op: "project_repos_discover", project_id: projectId, trigger: FLOW_TRIGGER.projectOpened }));
   }
 
   /** Keeps the run a `project_repos_discover` answer names. */

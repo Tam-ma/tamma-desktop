@@ -390,7 +390,7 @@ pub(crate) async fn dispatch(
                 let discover = serde_json::json!({
                     "flow_id": tamma_workflows::shared_flows::REPOS_DISCOVER,
                     "project_id": added["project_id"],
-                    "trigger": "project-added",
+                    "trigger": tamma_workflows::shared_flows::trigger::PROJECT_ADDED,
                     "wait": true,
                 });
                 let principal = principal_for_check.clone();

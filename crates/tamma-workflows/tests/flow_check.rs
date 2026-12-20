@@ -197,6 +197,11 @@ fn sentinels() -> Vec<(&'static str, String, &'static str)> {
             "98765432109",
         ),
         (
+            "trigger",
+            edited("sample.x", &|d| d["triggers"] = json!({"zqtrigger": {}})),
+            "zqtrigger",
+        ),
+        (
             "outcome",
             edited("sample.x", &|d| {
                 d["triggers"]["project-opened"] =
@@ -287,10 +292,13 @@ fn params_every_search_refuses_are_refused_by_both() {
         ("roots", json!(["a/../.."]), "/stages/0/params/roots/0"),
         ("roots", json!(["C:/x"]), "/stages/0/params/roots/0"),
         ("roots", json!([""]), "/stages/0/params/roots/0"),
+        ("roots", json!([".", "src/"]), "/stages/0/params/roots/1"),
+        ("roots", json!(["a\u{0}"]), "/stages/0/params/roots/0"),
         ("roots", json!([]), "/stages/0/params/roots"),
         ("skip", json!(["a/b"]), "/stages/0/params/skip/0"),
         ("skip", json!(["a\\b"]), "/stages/0/params/skip/0"),
         ("skip", json!([""]), "/stages/0/params/skip/0"),
+        ("skip", json!(["a\u{0}"]), "/stages/0/params/skip/0"),
     ];
     for (field, v, at) in &refuse {
         let mut params = find_params();
@@ -537,6 +545,61 @@ fn the_declared_engine_must_cover_every_feature_the_flow_uses() {
         let v = listed[&format!("action:{}", p.id)].as_u64().unwrap();
         assert!(v >= 1 && v <= u64::from(ENGINE_API_VERSION));
     }
+    for t in tamma_workflows::shared_flows::TRIGGERS {
+        assert_eq!(listed[&format!("trigger:{}", t.id)], json!(t.since));
+        assert!(t.since >= 1 && t.since <= ENGINE_API_VERSION);
+    }
+}
+
+#[test]
+fn a_trigger_newer_than_the_declared_engine_is_a_finding() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "sample.one",
+        "1.0.0",
+        &sample("sample.one", "1.0.0"),
+    );
+    let mut features = flow_tooling::features();
+    features.insert("trigger:person-request".to_owned(), 2);
+    let report = flow_tooling::check_with_features(&[dir.path()], &[], &features).unwrap();
+    let f = only(&report);
+    assert_eq!(
+        (f.code, f.needs.as_deref()),
+        ("engine_too_low", Some(">=2"))
+    );
+}
+
+#[test]
+fn a_well_formed_trigger_nothing_fires_is_refused_by_both() {
+    let known = "one of project-added, project-opened, person-request";
+    for name in ["project-opend", "chat-request"] {
+        let mut bad = sample("sample.one", "1.0.0");
+        bad["triggers"] = json!({"person-request": {}, name: {}});
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "sample.one", "1.0.0", &bad);
+        let report = run(&[dir.path()], &[]);
+        let f = only(&report);
+        assert_eq!((f.code, f.at.as_deref()), ("trigger", Some("/triggers")));
+        assert_eq!(f.needs.as_deref(), Some(known));
+        let loaded = load(&[("sample.one", &bad.to_string())]);
+        assert!(loaded.flow("sample.one").is_none());
+        assert_eq!(
+            loaded.broken("sample.one").unwrap().reason,
+            format!("a trigger has a name that nothing fires, at /triggers (needs {known})")
+        );
+    }
+    let catalog = flow_tooling::catalog();
+    let listed: Vec<&str> = catalog["triggers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        listed,
+        ["project-added", "project-opened", "person-request"]
+    );
 }
 
 #[test]
@@ -1024,7 +1087,14 @@ fn the_checked_in_catalog_is_current() {
 #[test]
 fn the_catalog_has_the_agreed_shape_and_its_inputs_match_the_actions() {
     let catalog = flow_tooling::catalog();
-    for field in ["source", "version", "actions", "flowFloors", "engine"] {
+    for field in [
+        "source",
+        "version",
+        "actions",
+        "triggers",
+        "flowFloors",
+        "engine",
+    ] {
         assert!(catalog.get(field).is_some(), "{field}");
     }
     assert_eq!(catalog["engine"]["baseline"], 1);
@@ -1184,7 +1254,10 @@ fn numbers_too_large_to_read_are_findings() {
     let mut engine = sample("sample.one", "1.0.0");
     engine["requires"]["engine"] = json!(">=99999999999");
     write(dir.path(), "sample.one", "1.0.0", &engine);
-    assert_eq!(codes(&run(&[dir.path()], &[])), ["unreadable"]);
+    let report = run(&[dir.path()], &[]);
+    assert_eq!(codes(&report), ["unreadable"]);
+    // The version rules had no flow to compare, so not every check ran.
+    assert!(report.checked.is_empty());
 
     let dir = tempfile::tempdir().unwrap();
     let d = starter(json!({"sample.one": "^99999999999.0"}));

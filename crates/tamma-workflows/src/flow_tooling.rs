@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::shared_flows::{
-    self, EngineAtLeast, FlowVersion, SharedFlow, ENGINE_API_VERSION, PRIMITIVES,
+    self, EngineAtLeast, FlowVersion, SharedFlow, Trigger, ENGINE_API_VERSION, PRIMITIVES, TRIGGERS,
 };
 
 /// The definition format the schema below describes.
@@ -38,7 +38,8 @@ pub const MAX_INDEX_BYTES: usize = 1 << 20;
 const SCHEMA_TEXT: &str = include_str!("../flows/shared-flow.schema.json");
 
 /// The engine version that introduced each feature a definition can use: `kind:<stage kind>`
-/// and `action:<primitive>`. A definition must declare at least the highest one it uses.
+/// and `action:<primitive>` here, `trigger:<name>` in [`TRIGGERS`]. A definition must declare at
+/// least the highest one it uses.
 ///
 /// Every feature is at 1 today, so `engine_too_low` needs a higher number to show: the `flow`
 /// parameter (a step that starts a flow, #966) is the first that will have its own.
@@ -133,6 +134,11 @@ pub fn features() -> BTreeMap<String, u32> {
     FEATURES
         .iter()
         .map(|(k, v)| ((*k).to_owned(), *v))
+        .chain(
+            TRIGGERS
+                .iter()
+                .map(|t| (format!("trigger:{}", t.id), t.since)),
+        )
         .collect()
 }
 
@@ -148,6 +154,12 @@ pub fn min_engine_with(features: &BTreeMap<String, u32>, doc: &Value) -> u32 {
             ]
         })
         .flatten()
+        .chain(
+            doc["triggers"]
+                .as_object()
+                .into_iter()
+                .flat_map(|t| t.keys().map(|name| format!("trigger:{name}"))),
+        )
         .filter_map(|f| features.get(&f).copied())
         .fold(1, u32::max)
 }
@@ -183,6 +195,9 @@ pub fn catalog() -> Value {
         "version": CATALOG_FORMAT,
         "definitionFormat": DEFINITION_FORMAT,
         "actions": actions,
+        "triggers": TRIGGERS.iter()
+            .map(|t| json!({"id": t.id, "title": t.title}))
+            .collect::<Vec<_>>(),
         // Shared flows have no flow-level limits yet.
         "flowFloors": [],
         "engine": {
@@ -330,10 +345,6 @@ fn hex_sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn pointer_key(key: &str) -> String {
-    key.replace('~', "~0").replace('/', "~1")
-}
-
 /// A JSON value in which no object gives a key twice. A plain read keeps the last one, so two
 /// readers could see two different definitions.
 struct Unrepeated(Value);
@@ -436,15 +447,18 @@ fn schema_validator() -> &'static (Value, jsonschema::Validator) {
 }
 
 /// Where each thing `schema` refuses in `doc` is. A missing field is named by the pointer it
-/// would have. The validator's own message is never used: it can quote the value.
+/// would have, unless the pointer already stopped at a key above it. The validator's own message is never used: it can quote the value.
 fn refused_at(schema: &(Value, jsonschema::Validator), doc: &Value) -> BTreeSet<String> {
     schema
         .1
         .iter_errors(doc)
         .map(|e| {
-            let mut at = declared_pointer(&schema.0, e.instance_path.as_str());
+            let whole = e.instance_path.as_str();
+            let mut at = declared_pointer(&schema.0, whole);
             if let jsonschema::error::ValidationErrorKind::Required { property } = &e.kind {
-                at.extend(property.as_str().map(|p| format!("/{p}")));
+                if at == whole {
+                    at.extend(property.as_str().map(|p| format!("/{p}")));
+                }
             }
             at
         })
@@ -474,8 +488,7 @@ struct File {
     version: FlowVersion,
     folder: usize,
     sha256: String,
-    /// Every check ran on it.
-    checked: bool,
+    /// The flow, when it could be read: then every check runs on it.
     flow: Option<SharedFlow>,
 }
 
@@ -593,7 +606,6 @@ pub fn check_with_features(
                 version,
                 folder: index,
                 sha256: hex_sha256(&bytes),
-                checked: false,
                 flow: None,
             };
             report
@@ -607,7 +619,7 @@ pub fn check_with_features(
         .findings
         .sort_by(|a, b| (&a.flow, &a.version, &a.file).cmp(&(&b.flow, &b.version, &b.file)));
     for f in &files {
-        if f.checked {
+        if f.flow.is_some() {
             report.checked.push(Checked {
                 id: f.id.clone(),
                 version: f.version.to_string(),
@@ -621,7 +633,7 @@ pub fn check_with_features(
 }
 
 /// One thing wrong inside a definition. `at` is a JSON pointer of names the format declares,
-/// trigger names and flow ids.
+/// names in [`TRIGGERS`] and flow ids.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
     pub code: &'static str,
@@ -639,6 +651,7 @@ impl std::fmt::Display for Problem {
             "floor" => "a parameter asks for more than its floor",
             "engine_too_new" | "engine_too_low" => "it needs another engine version",
             "more" => "there are more problems than these",
+            "trigger" => "a trigger has a name that nothing fires",
             "step_twice" => "a step is named twice",
             "outcome" => "a trigger counts an outcome the last step never gives",
             "flow_undeclared" => "a step starts a flow that requires.flows does not list",
@@ -660,9 +673,8 @@ impl std::fmt::Display for Problem {
 /// What reading one definition gave.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reading {
-    /// Every check ran. Reading stops early at a newer engine or a format mismatch.
-    pub complete: bool,
-    /// The flow, when the app can read it. Only with no problems may it run.
+    /// The flow, when the app can read it. Reading stops early at a newer engine or a format
+    /// mismatch. Only with no problems may it run.
     pub flow: Option<SharedFlow>,
     pub problems: Vec<Problem>,
 }
@@ -680,7 +692,6 @@ pub fn read_definition(doc: &Value, features: &BTreeMap<String, u32>) -> Reading
         problems
     };
     let stopped = |problems: Vec<Problem>| Reading {
-        complete: false,
         flow: None,
         problems: capped(problems),
     };
@@ -745,17 +756,27 @@ pub fn read_definition(doc: &Value, features: &BTreeMap<String, u32>) -> Reading
     if declared.is_some_and(|d| d.0 < need) {
         out.push(problem("engine_too_low", None, Some(format!(">={need}"))));
     }
+    let fired = |name: &str| Trigger::named(name).is_some();
+    if doc["triggers"]
+        .as_object()
+        .is_some_and(|t| !t.keys().all(|name| fired(name)))
+    {
+        // The name is the author's own, so the pointer stops before it.
+        let known: Vec<&str> = TRIGGERS.iter().map(|t| t.id).collect();
+        let needs = format!("one of {}", known.join(", "));
+        out.push(problem("trigger", Some("/triggers".into()), Some(needs)));
+    }
     // The outcomes a trigger counts are ones its last step's primitive gives.
     let last = stages
         .last()
         .and_then(|s| s["action"].as_str())
         .and_then(shared_flows::primitive);
     if let (Some(last), Some(triggers)) = (last, doc["triggers"].as_object()) {
-        for (name, rule) in triggers {
+        for (name, rule) in triggers.iter().filter(|(name, _)| fired(name)) {
             let counted = rule["outcomes"].as_array().into_iter().flatten();
             for (j, o) in counted.enumerate() {
                 if !o.as_str().is_some_and(|o| last.outcomes.contains(&o)) {
-                    let at = format!("/triggers/{}/outcomes/{j}", pointer_key(name));
+                    let at = format!("/triggers/{name}/outcomes/{j}");
                     out.push(problem("outcome", Some(at), None));
                 }
             }
@@ -769,7 +790,7 @@ pub fn read_definition(doc: &Value, features: &BTreeMap<String, u32>) -> Reading
     }
     for flow in declared_flows.into_iter().flat_map(|d| d.keys()) {
         if !started.iter().any(|(s, _)| s == flow) {
-            let at = format!("/requires/flows/{}", pointer_key(flow));
+            let at = format!("/requires/flows/{flow}");
             out.push(problem("flow_unused", Some(at), None));
         }
     }
@@ -779,7 +800,6 @@ pub fn read_definition(doc: &Value, features: &BTreeMap<String, u32>) -> Reading
         out.push(problem("unreadable", None, None));
     }
     Reading {
-        complete: true,
         flow,
         problems: capped(out),
     }
@@ -813,7 +833,6 @@ fn check_file(file: &mut File, bytes: &[u8], features: &BTreeMap<String, u32>) -
     }
     let reading = read_definition(&doc, features);
     let findings = reading.problems.into_iter().map(finding).collect();
-    file.checked = reading.complete;
     file.flow = reading.flow;
     findings
 }
@@ -968,7 +987,7 @@ fn across(files: &[File], published: &BTreeMap<(String, FlowVersion), String>) -
                 out.push(Finding {
                     code: "flow_range",
                     sha256: Some(f.sha256.clone()),
-                    at: Some(format!("/requires/flows/{}", pointer_key(flow))),
+                    at: Some(format!("/requires/flows/{flow}")),
                     ..of(&f.id, f.version)
                 });
             }

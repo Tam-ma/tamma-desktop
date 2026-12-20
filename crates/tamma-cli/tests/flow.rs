@@ -235,6 +235,7 @@ fn neither_stream_shows_the_value_a_check_refused() {
             "987654321",
         ),
         ("outcome", "triggers", throttle, "zqoutcome"),
+        ("trigger", "triggers", json!({"zqtrigger": {}}), "zqtrigger"),
         ("step_twice", "stages", json!([report, report]), "zqstep"),
         (
             "unreadable",

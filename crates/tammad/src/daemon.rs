@@ -2180,6 +2180,7 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod flow_triggers;
     mod watchdog;
 
     /// The drain closes the provider hub: a thread of this daemon still running afterwards (a

@@ -19,7 +19,7 @@ and a C compiler (`build-essential`); no other system package.
 |---|---|
 | `engineApiVersion` | The number `requires.engine` is compared with (`ENGINE_API_VERSION`). |
 | `definitionSchema` | `version` (the definition format), `file`, and `schema` (the JSON Schema). |
-| `catalog` | `flow-catalog.v1.json`: every action with its inputs schema, outcomes, level and floors, and the engine version that introduced each feature. |
+| `catalog` | `flow-catalog.v1.json`: every action with its inputs schema, outcomes, level and floors, every trigger, and the engine version that introduced each feature. |
 
 Each release attaches both files as `shared-flow.schema.json` and `flow-catalog.v1.json`, next
 to the `tamma-cli-<platform>` archives. Readers ignore fields they do not know.
@@ -35,7 +35,9 @@ hashes were published. An index's `schema` must be `tamma.flow-index.v1`, in an 
 exist is an error. Files and folders whose name starts with a dot are ignored. Anything else in a
 checked folder that is not `<id>/<major.minor.patch>.json`, a linked folder included, is a
 `path` finding. In an `--against` folder it is an error (exit 2), because a folder of another
-shape would otherwise read as nothing published.
+shape would otherwise read as nothing published. An empty folder inside one is ignored when its
+name is a flow id, and counts as that same `path` finding or error when it is not (an empty
+`shared/` means the path is one level too high).
 
 | Exit code | Meaning |
 |---|---|
@@ -45,10 +47,12 @@ shape would otherwise read as nothing published.
 
 `checked` lists `{id, version, sha256}` for every version that was read and went through every
 check, including one with findings from those checks. A version skipped early (`path`, `size`,
-`json`, `engine_too_new`, `schema`) is not in it.
+`json`, `engine_too_new`, `schema`), or that the app cannot read at all (`unreadable` with no
+`at`), is not in it.
 
 `findings` lists `{code, flow, version, sha256, file, at, needs}`, leaving out fields that do not
-apply. `at` is a JSON pointer; a missing field is named by the pointer it would have.
+apply. `at` is a JSON pointer; a missing field is named by the pointer it would have, unless
+the pointer stops at a key above it (see below).
 
 The app's loader runs the same checks on each definition it loads (all but `path`, `size`,
 `duplicate`, `flow_range` and the version rules, which need the files around it), so it never
@@ -65,6 +69,7 @@ accepts what `check` refuses there. Its reasons name a problem and a pointer, ne
 | `inputs` | A step's parameters do not match its action's inputs schema | |
 | `floor` | A parameter asks for more than its code floor | `<=N` |
 | `engine_too_low` | The definition uses a feature newer than the engine it declares | `>=N` |
+| `trigger` | A trigger has a name nothing fires | `one of ...` |
 | `outcome` | A trigger counts an outcome the last step never gives | |
 | `flow_undeclared` | A step starts a flow that `requires.flows` does not list | |
 | `flow_unused` | `requires.flows` lists a flow no step starts | |
@@ -82,9 +87,9 @@ accepts what `check` refuses there. Its reasons name a problem and a pointer, ne
 
 Output holds ids, versions, hashes, codes and pointers, never a definition's values. A schema
 error is a code and a pointer, because a validator's own message can quote the value. A pointer
-holds the names the format declares, indexes, and, once a definition matches the format, its
-trigger names and the flow ids in `requires.flows`. It stops before any other key, because an
-author can write anything there.
+holds the names the format declares, indexes, and, once a definition matches the format, the
+names of known triggers and the flow ids in `requires.flows`. It stops before any other key,
+because an author can write anything there.
 
 ### Version rules
 
@@ -95,6 +100,14 @@ A change needs at least:
 - **minor**: a step or trigger added, a higher `requires.engine`, or any change to
   `requires.flows` (a flow added or removed, or a range changed in either direction);
 - **patch**: anything else.
+
+### Triggers
+
+`catalog.triggers` is a closed list: `project-added`, `project-opened` and `person-request`. A
+published version with a misspelled trigger would never start and could not be corrected, so a
+name nothing fires is refused, by the check and by the app's loader. The change that adds a call
+site adds its trigger, with the engine version it first appeared in, so `engine_too_low` covers
+triggers too.
 
 ### Flows that start flows
 

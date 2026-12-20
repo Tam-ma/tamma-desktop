@@ -249,6 +249,46 @@ pub mod outcome {
     pub const FAILED: &str = "failed";
 }
 
+/// A trigger a shared flow can name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Trigger {
+    pub id: &'static str,
+    pub title: &'static str,
+    /// The engine version that first fired it.
+    pub since: u32,
+}
+
+macro_rules! triggers {
+    ($($(#[$doc:meta])* $name:ident = $id:literal, $title:literal, since $since:literal;)*) => {
+        /// The names that start a shared flow: a call site fires one by its constant.
+        pub mod trigger {
+            $($(#[$doc])* pub const $name: &str = $id;)*
+        }
+
+        /// Every trigger something fires: a definition and a start can name no other.
+        pub const TRIGGERS: &[Trigger] = &[
+            $(Trigger { id: trigger::$name, title: $title, since: $since },)*
+        ];
+    };
+}
+
+// One line each. The change that adds a call site adds its line here.
+triggers! {
+    /// The daemon, after `project.add`.
+    PROJECT_ADDED = "project-added", "A project was added", since 1;
+    /// Desktop, when a project opens.
+    PROJECT_OPENED = "project-opened", "A project was opened", since 1;
+    /// Desktop, when the person asks ("Scan again").
+    PERSON_REQUEST = "person-request", "The person asked for it", since 1;
+}
+
+impl Trigger {
+    /// The trigger named `id`, if something fires it.
+    pub fn named(id: &str) -> Option<&'static Trigger> {
+        TRIGGERS.iter().find(|t| t.id == id)
+    }
+}
+
 /// A primitive action a shared flow's step can name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Primitive {
@@ -803,6 +843,11 @@ impl Workflows {
 
     /// [`Self::shared_flow_run`] over the definitions in `flows`.
     pub fn shared_flow_run_in(&self, flows: &Loaded, raw: Value, principal: &str) -> Result<Value> {
+        // The caller names the trigger, so a name nothing fires is refused whatever the flow is.
+        let trigger = raw["trigger"].as_str().unwrap_or_default();
+        if Trigger::named(trigger).is_none() {
+            return Err(WorkflowError::invalid("nothing fires that trigger"));
+        }
         let flow_id = raw["flow_id"].as_str().unwrap_or_default();
         if let Some(off) = flows.broken(flow_id) {
             // Said once per flow and version while this process runs; every start is refused.
@@ -837,7 +882,6 @@ impl Workflows {
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
             .ok_or_else(|| WorkflowError::invalid("project_id is required"))?;
-        let trigger = raw["trigger"].as_str().unwrap_or_default();
         let rule = flow
             .triggers
             .get(trigger)
@@ -1205,7 +1249,7 @@ mod tests {
         assert!(unlisted.flow("sample.throttle").is_none());
         assert_eq!(
             unlisted.broken("sample.throttle").unwrap().reason,
-            "it does not match the definition format, at /triggers/outcomes"
+            "it does not match the definition format, at /triggers"
         );
         let listed = load(&[(
             "sample.throttle",
@@ -1215,7 +1259,7 @@ mod tests {
         for (rule, why) in [
             (
                 json!({"outcomes": ["unchanged"]}),
-                "it does not match the definition format, at /triggers/skip_if_completed_within_secs",
+                "it does not match the definition format, at /triggers",
             ),
             (
                 json!({"skip_if_completed_within_secs": 600, "outcomes": []}),

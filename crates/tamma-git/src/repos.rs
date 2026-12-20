@@ -49,14 +49,15 @@ pub const FLOORS: Caps = Caps {
 };
 
 /// A start folder: names separated by `/`, none of them `..`, so it never names anything outside
-/// the project. `\\` and `:` are refused everywhere, as Windows reads them as a path. One rule
-/// for [`find`] and for the inputs schema a flow definition is checked with.
+/// the project. `\\` and `:` are refused everywhere, as Windows reads them as a path, and NUL, as
+/// no path can hold it. One rule for [`find`] and for the inputs schema a flow definition is
+/// checked with.
 pub const ROOT_PATTERN: &str = concat!(
-    r"^(\.|\.?[^./\\:][^/\\:]*|\.\.[^/\\:]+)",
-    r"(/(\.|\.?[^./\\:][^/\\:]*|\.\.[^/\\:]+))*$"
+    r"^(\.|\.?[^./\\:\x00][^/\\:\x00]*|\.\.[^/\\:\x00]+)",
+    r"(/(\.|\.?[^./\\:\x00][^/\\:\x00]*|\.\.[^/\\:\x00]+))*$"
 );
-/// A skip pattern matches one folder name, so it holds no separator.
-pub const SKIP_PATTERN: &str = r"^[^/\\]+$";
+/// A skip pattern matches one folder name, so it holds no separator and no NUL.
+pub const SKIP_PATTERN: &str = r"^[^/\\\x00]+$";
 
 /// How skip patterns compare with folder names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -584,12 +585,13 @@ mod tests {
         }
         let mut bad = vec![ask(&[], &[])];
         for root in [
-            "", "/etc", "..", "../x", "a/..", "a/../b", "a//b", "a\\b", "C:/x",
+            "", "/etc", "..", "../x", "a/..", "a/../b", "a//b", "a/", "a\\b", "C:/x", "\0", "a\0",
+            "..\0", "a/b\0",
         ] {
             bad.push(ask(&[root], &[]));
             bad.push(ask(&["web", root], &[]));
         }
-        bad.extend(["", "a/b", "a\\b"].map(|skip| ask(&["."], &[skip])));
+        bad.extend(["", "a/b", "a\\b", "a\0"].map(|skip| ask(&["."], &[skip])));
         for ask in bad {
             assert!(ask.refused().is_some(), "{ask:?}");
             assert!(

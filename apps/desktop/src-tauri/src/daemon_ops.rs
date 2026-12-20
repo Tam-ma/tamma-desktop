@@ -258,6 +258,8 @@ pub struct RoleRanking {
 
 /// The shared local flow that finds a project's repositories (`tamma_workflows::shared_flows`).
 const REPOS_DISCOVER_FLOW: &str = "project.repos.discover";
+/// The triggers Desktop fires it with (`tamma_workflows::shared_flows::trigger`).
+const REPOS_DISCOVER_TRIGGERS: [&str; 2] = ["project-opened", "person-request"];
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -3784,7 +3786,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             trigger,
         } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
-            m.insert("trigger".into(), json!(text("trigger", trigger, 64)?));
+            if !REPOS_DISCOVER_TRIGGERS.contains(&trigger.as_str()) {
+                return Err(bad("trigger must be project-opened or person-request"));
+            }
+            m.insert("trigger".into(), json!(trigger));
             m.insert("flow_id".into(), json!(REPOS_DISCOVER_FLOW));
             m.insert("wait".into(), json!(true));
             "workflow.shared.run"
@@ -5476,6 +5481,28 @@ mod tests {
             REPOS_DISCOVER_FLOW,
             tamma_workflows::shared_flows::REPOS_DISCOVER
         );
+    }
+
+    #[test]
+    fn desktop_fires_the_discovery_flow_only_with_its_own_triggers() {
+        use tamma_workflows::shared_flows::trigger;
+        assert_eq!(
+            REPOS_DISCOVER_TRIGGERS,
+            [trigger::PROJECT_OPENED, trigger::PERSON_REQUEST]
+        );
+        let ask = |trigger: &str| {
+            plan(
+                &op(json!({"op":"project_repos_discover","project_id":"p1","trigger":trigger}))
+                    .unwrap(),
+            )
+        };
+        for trigger in REPOS_DISCOVER_TRIGGERS {
+            assert!(ask(trigger).is_ok(), "{trigger}");
+        }
+        // `project-added` is the daemon's own.
+        for trigger in ["project-added", "project-opend", ""] {
+            assert!(ask(trigger).is_err(), "{trigger}");
+        }
     }
 
     fn op(v: Value) -> Result<DaemonOp, serde_json::Error> {

@@ -39,7 +39,7 @@
           },
           "roots": {
             "items": {
-              "pattern": "^(\\.|\\.?[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+)(/(\\.|\\.?[^./\\\\:][^/\\\\:]*|\\.\\.[^/\\\\:]+))*$",
+              "pattern": "^(\\.|\\.?[^./\\\\:\\x00][^/\\\\:\\x00]*|\\.\\.[^/\\\\:\\x00]+)(/(\\.|\\.?[^./\\\\:\\x00][^/\\\\:\\x00]*|\\.\\.[^/\\\\:\\x00]+))*$",
               "type": "string"
             },
             "minItems": 1,
@@ -47,7 +47,7 @@
           },
           "skip": {
             "items": {
-              "pattern": "^[^/\\\\]+$",
+              "pattern": "^[^/\\\\\\x00]+$",
               "type": "string"
             },
             "type": "array"
@@ -135,10 +135,27 @@
       "action:repos.find": 1,
       "action:repos.record": 1,
       "action:repos.report": 1,
-      "kind:action": 1
+      "kind:action": 1,
+      "trigger:person-request": 1,
+      "trigger:project-added": 1,
+      "trigger:project-opened": 1
     }
   },
   "flowFloors": [],
   "source": "tamma-desktop",
+  "triggers": [
+    {
+      "id": "project-added",
+      "title": "A project was added"
+    },
+    {
+      "id": "project-opened",
+      "title": "A project was opened"
+    },
+    {
+      "id": "person-request",
+      "title": "The person asked for it"
+    }
+  ],
   "version": 1
 }
