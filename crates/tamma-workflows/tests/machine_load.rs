@@ -500,6 +500,35 @@ fn each_agent_turn_is_tied_to_the_project_its_turn_is_for() {
     }
 }
 
+/// A source that leaves out every volume it was asked for.
+#[derive(Debug)]
+struct NoVolumes;
+
+impl LoadSource for NoVolumes {
+    fn read(&self, _volumes: &[(VolumeRole, PathBuf)], _processes: ProcessAsk) -> LoadReading {
+        calm()
+    }
+}
+
+/// #966 review, nit: a volume the source's reading leaves out is unreadable, never fine.
+#[test]
+fn a_volume_the_reading_leaves_out_is_unreadable() {
+    let h = Harness::new();
+    let wf = open(&h);
+    wf.set_shared_flows(flows());
+    wf.set_load_gate(Arc::new(NoVolumes));
+    let run = check(&wf, "person-request");
+    let read = &run["outputs"]["read"];
+    assert!(
+        read["volumes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"role": "tamma_home", "unreadable": "failed"})),
+        "{read}"
+    );
+    assert_eq!(run["outputs"]["judge"]["unknown"], json!(["disk"]), "{run}");
+}
+
 #[test]
 fn a_reused_id_is_tied_to_neither_the_run_nor_the_turn_that_had_it() {
     let (h, _repo) = Harness::new().with_git();
