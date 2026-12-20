@@ -15,6 +15,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # The one cargo-nextest version: the Windows build job archives with it and the shards run
+  # the archive with it.
+  NEXTEST_VERSION: 0.9.154
+
 jobs:
   # On PRs, decides which heavy jobs run. Pushes to main skip the filter and run
   # everything. Gated jobs are skipped (reported as passing), never removed, so
@@ -555,8 +560,7 @@ jobs:
   # The full workspace on Windows: one job builds every test into a nextest archive, the shard
   # jobs (their matrix sets how many) each run their share of the tests from it, one job runs
   # the doc tests beside them, and
-  # "Rust Tests (Windows, full workspace)" passes only when all of them did. The build job's id
-  # stays so the Rust cache key stays warm.
+  # "Rust Tests (Windows, full workspace)" passes only when all of them did.
   rust-workspace-windows:
     name: Rust Tests (Windows, build)
     needs: changes
@@ -582,7 +586,11 @@ jobs:
           # change to the crate selection.
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - uses: dtolnay/rust-toolchain@stable
+      # One cache for this job and the doc tests (rust-workspace-windows-doc): a second
+      # multi-GB Windows cache would crowd the repository's 10 GB cache limit.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-workspace-windows
       # Every target that does not build on Windows, in one pass. The JSON on stdout names each
       # build unit, whose dep-info (what it compiled in) the crate selection reads.
       - name: Build all tests
@@ -606,12 +614,12 @@ jobs:
         continue-on-error: true
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest@0.9.154
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
       - name: Install cargo-nextest (second try)
         if: steps.nextest.outcome == 'failure'
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest@0.9.154
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
       # A test build leaves the uniffi cdylib only in target/debug/deps; building the library
       # puts it at target/debug, where the archive (.config/nextest.toml) picks it up for
       # tamma-saqr-ffi's bindings tests.
@@ -669,7 +677,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # The build job's cache, read only. Only the build job, which builds every test, saves
+      # under the shared key; a cache saved here would hold only the doc tests' builds.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-workspace-windows
+          save-if: false
       - name: Doc tests
         if: env.RUST_TESTS != 'none'
         run: |
@@ -718,12 +731,12 @@ jobs:
         continue-on-error: true
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest@0.9.154
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
       - name: Install cargo-nextest (second try)
         if: steps.nextest.outcome == 'failure'
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest@0.9.154
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
       - uses: actions/download-artifact@v4
         with:
           name: nextest-archive-windows

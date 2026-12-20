@@ -114,6 +114,12 @@ const ROLES: &[(&str, &str, &str, &str, &[&str])] = &[
     ),
 ];
 
+/// The ids of the built-in roles a thread can be delegated to (`orchestrator`, `implementer`,
+/// `security`, ...): the AI turns the orchestrator's delegation runs as on this computer.
+pub fn role_ids() -> impl Iterator<Item = &'static str> {
+    ROLES.iter().map(|(id, ..)| *id)
+}
+
 /// The role-scoped tool that lets a role use the design service (the Juice connector).
 pub const DESIGN_TOOL: &str = tamma_workflows::design_tools::ROLE_TOOL;
 /// The one built-in role that has [`DESIGN_TOOL`].

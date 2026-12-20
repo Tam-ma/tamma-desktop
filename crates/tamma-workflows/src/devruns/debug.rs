@@ -50,6 +50,20 @@ pub const ROOT_CAUSE_REVIEW: &str = "root_cause_review";
 pub const FIX: &str = "fix";
 pub const VERIFY: &str = "verify";
 pub const REVIEW: &str = "review";
+/// Every stage of the flow, in order: each runs one AI turn ([`stage_prompt`]).
+pub const STAGE_IDS: [&str; 11] = [
+    INTAKE,
+    GATHER,
+    INSTRUMENT,
+    REPRODUCE,
+    HYPOTHESIZE,
+    EXPERIMENT,
+    ROOT_CAUSE,
+    ROOT_CAUSE_REVIEW,
+    FIX,
+    VERIFY,
+    REVIEW,
+];
 const COMPLETE: &str = "complete";
 const ESCALATE: &str = "escalate";
 const HALT: &str = "halt";
@@ -80,6 +94,11 @@ const MAX_GUIDANCE_CHARS: usize = 2000;
 pub const REPEATING: &str = "repeating";
 /// Stop the run (at a [`REPEATING`] wait).
 pub const CHOICE_ABORT: &str = "abort";
+/// A run a coding run handed its failure to, at any of its waits: end it and send the work back
+/// to coding with a direction (no root cause). The Orchestrator may pick it, as the person may.
+pub const CHOICE_BACK_TO_CODING: &str = "back_to_coding";
+/// How a hand-off run ends when it sent the work back to coding; its message is the direction.
+pub const BACK_TO_CODING: &str = "back_to_coding";
 
 /// Why a stage's receipt was not accepted, as closed codes (the "same result" a stage gets).
 const WHY_BLOCKED: &str = "blocked";
@@ -684,6 +703,13 @@ impl State {
             .map(str::trim)
             .filter(|a| !a.is_empty())
             .map(|a| a.chars().take(MAX_GUIDANCE_CHARS).collect::<String>());
+        if self.handoff && c == CHOICE_BACK_TO_CODING {
+            // Without a direction coding would only try again the same way: asked again.
+            let Some(direction) = guidance else {
+                return self.clone();
+            };
+            return next.terminal(ESCALATE, BACK_TO_CODING, &direction);
+        }
         if self
             .pending
             .as_ref()
@@ -997,6 +1023,14 @@ impl State {
         // `0` means no deadline (consistent with server `await_human` contract).
         let _ = now_ms;
         let expires_at_ms = 0;
+        let mut options = options;
+        if self.handoff {
+            let at = options.len().saturating_sub(1);
+            options.insert(
+                at,
+                WaitChoice::new(CHOICE_BACK_TO_CODING, "Back to coding with a direction"),
+            );
+        }
         self.pending = Some(PendingWait {
             wait_id: format!("wait-{stage}-{}", self.wait_seq),
             kind: kind.into(),
@@ -1958,5 +1992,63 @@ mod tests {
             summary: String::new(),
         });
         assert!(!receipt_valid(&bad_doc));
+    }
+
+    /// A run a coding run handed its failure to can send the work back to coding at any of
+    /// its waits, before the last choice (stop, or hand it to a person); a run of its own
+    /// cannot.
+    #[test]
+    fn a_hand_off_s_waits_offer_back_to_coding_with_a_direction() {
+        let ids = |s: &State| -> Vec<String> {
+            s.pending
+                .as_ref()
+                .unwrap()
+                .options
+                .iter()
+                .map(|o| o.id.clone())
+                .collect()
+        };
+        let mut own = State::initial(0);
+        own.pause_repeating(GATHER, "again".into());
+        assert_eq!(ids(&own), [CHOICE_MORE_INFO, CHOICE_ABORT]);
+        let mut handoff = State::initial(0);
+        handoff.handoff = true;
+        let mut repeating = handoff.clone();
+        repeating.pause_repeating(GATHER, "again".into());
+        assert_eq!(
+            ids(&repeating),
+            [CHOICE_MORE_INFO, CHOICE_BACK_TO_CODING, CHOICE_ABORT]
+        );
+        let not_reproduced = handoff.clone().pause_not_reproduced(0);
+        assert_eq!(
+            ids(&not_reproduced),
+            [
+                CHOICE_MORE_INFO,
+                CHOICE_NO_REPRO,
+                CHOICE_BACK_TO_CODING,
+                CHOICE_ESCALATE
+            ]
+        );
+        let no_cause = handoff.clone().pause_no_root_cause(0);
+        assert_eq!(
+            ids(&no_cause),
+            [CHOICE_MORE_INFO, CHOICE_BACK_TO_CODING, CHOICE_ESCALATE]
+        );
+
+        // Chosen with a direction, the run ends sent back, the direction its message.
+        let d = "Lower-case the greeting in greet().";
+        let back = no_cause.apply_human(Some(CHOICE_BACK_TO_CODING), Some(d));
+        assert!(matches!(
+            back.decision(),
+            DevDecision::Escalate { ref reason_code, ref message, .. }
+                if reason_code == BACK_TO_CODING && message == d
+        ));
+        // Without one it is asked again, unchanged.
+        let again = no_cause.apply_human(Some(" Back_To_Coding "), Some("  "));
+        assert_eq!(again, no_cause);
+        // A run of its own has no such choice: it is not taken as one.
+        let own = State::initial(0).pause_no_root_cause(0);
+        let other = own.apply_human(Some(CHOICE_BACK_TO_CODING), Some(d));
+        assert_eq!(other.reason_code.as_deref(), Some("needs_person"));
     }
 }
