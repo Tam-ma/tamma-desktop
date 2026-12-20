@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
-use tamma_brain_client::mock::{MockBrain, V3_AUTO_RESOLVED};
+use tamma_brain_client::mock::{MockBrain, V3_AUTO_RESOLVED, V3_STEP_LIMITS_WORKFLOW};
 use tamma_brain_client::protocol::{
     ExactCall, NextStepRequest, ReceiptStatus, RunContext, RunOrigin, StepReceipt,
     MAX_HYGIENE_COUNT,
@@ -365,6 +365,38 @@ async fn an_evaluate_receipt_with_a_dial_over_100_never_leaves() {
 }
 
 #[tokio::test]
+async fn an_evaluate_receipt_with_a_hygiene_count_over_the_bound_is_sent_as_a_plain_failure() {
+    let fixture = bearer();
+    let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    let store = Arc::new(BrainStore::open_in_memory().unwrap());
+    store.accept_workflow_consent().unwrap();
+    let client = RemoteWorkflowBrain::new(
+        reqwest::Client::new(),
+        mock.url(),
+        Arc::new(DeviceIdentity::ephemeral().unwrap()),
+        Some(zeroize::Zeroizing::new(fixture)),
+        store,
+    );
+    client.register_device(None, None).await.unwrap();
+    let req: tamma_brain_client::protocol::EvaluateRequest = serde_json::from_value(json!({
+        "run_token": "test", "kind": "gate", "autonomy": "guided",
+        "receipt": {"status": "succeeded", "notes": "clean", "outcome": "clean",
+                    "rules_added": MAX_HYGIENE_COUNT + 1},
+    }))
+    .unwrap();
+    client.evaluate(&req).await.unwrap();
+    let sent = mock
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|(p, _)| p == "/v1/workflows/evaluate")
+        .expect("an evaluate")
+        .1;
+    assert_eq!(sent["receipt"], json!({"status": "failed"}), "{sent}");
+    assert_eq!(sent["kind"], "gate");
+}
+
+#[tokio::test]
 async fn a_v3_start_never_goes_to_lite() {
     let fixture = bearer();
     let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
@@ -391,4 +423,33 @@ async fn a_v3_start_never_goes_to_lite() {
     }
     assert_eq!(mock.count("/v1/workflows/start"), 0);
     assert_eq!(mock.count("/v1/lite/workflows/start"), 0);
+}
+
+#[tokio::test]
+async fn a_step_with_a_v3_time_limit_is_refused_before_its_default_turn_runs() {
+    let s = seat(true).await;
+    let exec = Arc::new(Counting::default());
+    s.svc
+        .run_in_context(start(V3_STEP_LIMITS_WORKFLOW), context(), exec.clone())
+        .await
+        .unwrap();
+    for _ in 0..500 {
+        if s.mock.count("/v1/workflows/next-step") > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let sent = s
+        .mock
+        .requests()
+        .into_iter()
+        .find(|(p, _)| p == "/v1/workflows/next-step")
+        .expect("the step's receipt")
+        .1;
+    // Nothing ran, not even the default turn: the step reports `blocked`, `unsupported`.
+    assert!(exec.calls.lock().unwrap().is_empty());
+    assert_eq!(sent["receipt"]["status"], "blocked", "{sent}");
+    assert!(sent["receipt"]["notes"]
+        .as_str()
+        .is_some_and(|n| n.contains("unsupported")));
 }

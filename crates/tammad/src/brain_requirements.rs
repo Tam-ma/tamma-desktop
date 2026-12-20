@@ -346,14 +346,18 @@ impl RequirementsBackend for BrainRequirements {
     fn start(&self, run_id: &str, ctx: &RunContext, _max_rounds: u32, _: i64) -> Result<Advance> {
         // The round cap of a server run is the server workflow's own setting.
         let ctx = self.wire_context(ctx)?;
-        // The service checks the start: v1/v2 open on the first directive, a v3 start may
-        // open on any decision.
+        // A requirements start is v2 (it does not negotiate v3 yet): the service refuses one
+        // that does not open on a step.
         let (started, first) = self
             .block(self.service.requirements_start(ctx, run_id))
             .map_err(remote_error)?;
         Ok(Advance {
             token: started.run_token,
-            decision: decision(first),
+            decision: ReqDecision::Execute {
+                stage_id: first.stage_id.clone(),
+                step_seq: first.step_seq,
+                brain_role: Some(first.role.as_str().to_owned()),
+            },
             remote_run_id: Some(started.run_id),
         })
     }

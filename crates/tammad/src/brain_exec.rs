@@ -1961,10 +1961,14 @@ fn run_check_confined(
     }
 }
 
-/// Whether `call` carries a v3 field this executor does not honour yet (D14-6): a provider
-/// turn's `timeout_ms`, a git action's `base_ref` or `allow_detached`, a verify gate's `checks`.
-/// Such a call is refused as `unsupported`, never run without its limit or source. Only a v3
-/// run sends these fields, and v3 stays behind the off-by-default rollout gate.
+/// Whether `call` carries a v3 call field this executor does not honour yet (D14-6): a
+/// provider turn's `timeout_ms`, a git action's `base_ref` or `allow_detached`, a verify gate's
+/// `checks`. Such a call is refused as `unsupported`, never run without its limit or source,
+/// and an `unsupported` delivery action reports no outcome (never `denied`), so the run takes
+/// no fallback delivery. The step-level v3 fields (`timeout_ms`, `poll_interval_ms`,
+/// `retry_policy`, `approval_policy`, `output_schema`) are refused one level up, by the driver,
+/// before any call runs (`tamma_brain_client::driver::step_has_unhonoured_v3_fields`). Only a
+/// v3 run sends these fields, and v3 stays behind the off-by-default rollout gate.
 fn carries_unhonoured_v3_fields(call: &ExactCall) -> bool {
     match call {
         ExactCall::ProviderTurn { timeout_ms, .. } => timeout_ms.is_some(),
@@ -3869,6 +3873,22 @@ mod tests {
             let outcome = exec.execute(&ctx, call);
             assert_eq!(outcome.status, CallStatus::Blocked, "{call:?}");
             assert_eq!(outcome.note.as_deref(), Some("unsupported"), "{call:?}");
+        }
+        // A delivery action asked for a base this client cannot honour fails closed: no
+        // `denied`, so the run's local-merge fallback never delivers it another way.
+        for key in ["open_pull_request", "push", "merge"] {
+            let delivery = ExactCall::GitAction {
+                action_key: key.into(),
+                allow_detached: None,
+                base_ref: Some("origin/release".into()),
+            };
+            let outcome = exec.execute(&ctx, &delivery);
+            assert_eq!(outcome.note.as_deref(), Some("unsupported"), "{key}");
+            assert_eq!(
+                tamma_brain_client::derive_action_outcome(&outcome),
+                None,
+                "{key}"
+            );
         }
         // Without the v3 field each call is a v2 call again.
         let plain = [

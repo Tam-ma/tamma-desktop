@@ -240,8 +240,8 @@ impl DevBackend for BrainDev {
         _: i64,
     ) -> Result<DevAdvance> {
         let ctx = self.wire_context(ctx)?;
-        // The service checks the start: v1/v2 open on the first directive, a v3 start may
-        // open on any decision.
+        // A dev-run start is v2 (it does not negotiate v3 yet): the service refuses one that
+        // does not open on a step.
         let (started, first) = self
             .block(
                 self.service
@@ -250,7 +250,7 @@ impl DevBackend for BrainDev {
             .map_err(remote_error)?;
         Ok(DevAdvance {
             token: started.run_token,
-            decision: decision(first),
+            decision: decision(Decision::Execute(first)),
             remote_run_id: Some(started.run_id),
             stale: false,
         })
@@ -908,7 +908,7 @@ mod tests {
         }
     }
 
-    /// A coding cell whose start opens on a question (a v3 preflight wait).
+    /// A coding cell whose start opens on a question instead of a step.
     #[derive(Debug)]
     struct AskFirst;
 
@@ -953,10 +953,10 @@ mod tests {
         }
     }
 
-    /// The tammad side of the start seam: a start that opens on a question hands the run its
-    /// wait at once, with no step sent first.
+    /// A dev-run start is v2 (it does not negotiate v3 yet), so it must open on a step: one that
+    /// opens on a question is refused, and nothing is run or sent after it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_start_that_opens_on_a_question_waits_before_any_step() {
+    async fn a_v2_start_that_opens_on_a_question_is_refused() {
         let (_dir, exec, service) = connected(End::Cancel).await;
         exec.mock.set_dev_policy(Arc::new(AskFirst));
         let backend = BrainDev {
@@ -971,15 +971,10 @@ mod tests {
             request_id: None,
             origin: "chat".into(),
         };
-        let run = backend
+        assert!(backend
             .start("run-ask", &ctx, &StartSpec::default(), 0)
-            .unwrap();
-        let DevDecision::Await(wait) = run.decision else {
-            panic!("expected the opening question")
-        };
-        assert_eq!(wait.wait_id, "preflight-1");
-        assert_eq!(wait.options.len(), 2);
-        assert!(run.remote_run_id.is_some());
+            .is_err());
+        assert!(exec.mock.count("/v1/workflows/start") >= 1);
         assert_eq!(exec.mock.count("/v1/workflows/next-step"), 0);
     }
 

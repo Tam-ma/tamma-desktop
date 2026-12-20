@@ -36,13 +36,20 @@ keeps both main's local-only `executed_role` and #912's flattened `v3` facts.
   serialized.
 - A review then asked for the checks to know what was asked for. `check_start_response` takes
   the start request: an `auto` or v3 start must come back with a resolved workflow. The devrun
-  and requirements service starts run the same check and return the first decision. A Lite
-  route refuses a v3 start, and `evaluate` validates its receipt too.
+  and requirements starts don't negotiate v3 yet, so `check_v2_start` makes them open on a
+  step, and their first step comes back typed (a `StepDirective`). Supporting a preflight wait
+  there, before they could ever send one, was unreachable code. A Lite route refuses a v3
+  start, and `evaluate` validates and bounds its receipt like `next_step`.
 - `ReceiptV3::validate` had skipped the facts nested inside it (`project_facts` and the nested
   hygiene receipt). Each nested fact struct needs its own `validate` wired into the parent.
 - `DaemonExecutor` would have run a provider turn without its `timeout_ms`, a git action
   without its `base_ref` or `allow_detached`, and a verify gate without its `checks`. A call
-  that carries a v3 field the executor cannot honour is now refused as `unsupported`.
+  that carries a v3 field the executor cannot honour is now refused as `unsupported`, and so
+  is a whole step whose directive carries a v3 limit or policy (`timeout_ms`,
+  `poll_interval_ms`, `retry_policy`, `approval_policy`, `output_schema`), default turn
+  included. `unsupported` must fail closed: `derive_action_outcome` had mapped any blocked
+  delivery action to `denied`, which starts the local-merge fallback, so an unsupported
+  `base_ref` would have been delivered another way.
 - That round had no local build slot (at most 2 agents build at once), so CI was the first
   compile.
 

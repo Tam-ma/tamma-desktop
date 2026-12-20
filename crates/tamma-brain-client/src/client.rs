@@ -444,10 +444,19 @@ impl RemoteWorkflowBrain {
         self.post(paths::CANCEL, req, None).await
     }
 
-    /// `POST /v1/workflows/evaluate`.
+    /// `POST /v1/workflows/evaluate`. Its receipt is checked and bounded like a
+    /// [`Self::next_step`] receipt: validated first, and a hygiene count over the bound is sent
+    /// as a plain `failed` (never clamped).
     pub async fn evaluate(&self, req: &EvaluateRequest) -> BrainResult<EvaluateResponse> {
         if let Some(receipt) = &req.receipt {
             validate_receipt(receipt)?;
+            if receipt.v3.hygiene_count_out_of_range() {
+                let safe = EvaluateRequest {
+                    receipt: Some(receipt.clone().bound_hygiene()),
+                    ..req.clone()
+                };
+                return self.post(paths::EVALUATE, &safe, None).await;
+            }
         }
         self.post(paths::EVALUATE, req, None).await
     }

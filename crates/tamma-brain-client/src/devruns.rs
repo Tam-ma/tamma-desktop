@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
-    ActiveRunsRequest, ActiveRunsResponse, AnsweredBy, CancelRunRequest, Decision, DocumentSummary,
+    ActiveRunsRequest, ActiveRunsResponse, AnsweredBy, CancelRunRequest, DocumentSummary,
     IssueContext, NextStepRequest, NextStepResponse, RespondRequest, RunContext, StartRunRequest,
-    StartRunResponse, PROTOCOL_VERSION_V2,
+    StartRunResponse, StepDirective, PROTOCOL_VERSION_V2,
 };
 use crate::service::BrainService;
 use crate::triage::ALLOWED_KINDS;
@@ -374,15 +374,15 @@ impl BrainService {
     }
 
     /// `POST /v1/workflows/start` for `desktop-debug` or `desktop-coding`. `client_request_id`
-    /// makes a retry return the same run. Returns the response with its first decision, checked
-    /// like every start ([`crate::driver::check_start_response`]).
+    /// makes a retry return the same run. Returns the response with its first step: these
+    /// starts are v2 and must open on one ([`crate::driver::check_v2_start`]).
     pub async fn devrun_start(
         &self,
         workflow_id: &str,
         context: RunContext,
         labels: &[String],
         client_request_id: &str,
-    ) -> BrainResult<(StartRunResponse, Decision)> {
+    ) -> BrainResult<(StartRunResponse, StepDirective)> {
         self.check_can_run()?;
         if !is_dev_workflow(workflow_id) {
             return Err(BrainClientError::Invalid(
@@ -396,7 +396,7 @@ impl BrainService {
         }
         let req = start_request(workflow_id, context, labels, client_request_id);
         let started = self.client()?.start_run(&req).await?;
-        let first = crate::driver::check_start_response(&req, &started)?;
+        let first = crate::driver::check_v2_start(&req, &started)?;
         Ok((started, first))
     }
 

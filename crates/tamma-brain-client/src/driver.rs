@@ -202,6 +202,34 @@ pub fn check_start_response(
     Ok(first)
 }
 
+/// A v1/v2 start, as every dev-run and requirements start is (they do not negotiate v3 yet):
+/// [`check_start_response`], and it must open on a step. Returns that step's directive; a
+/// start that opens on any other decision is refused.
+pub fn check_v2_start(
+    req: &StartRunRequest,
+    resp: &StartRunResponse,
+) -> BrainResult<StepDirective> {
+    match check_start_response(req, resp)? {
+        Decision::Execute(first) => Ok(first),
+        _ => Err(BrainClientError::Protocol(
+            "a v1/v2 start must open on a step".into(),
+        )),
+    }
+}
+
+/// Whether a step's directive carries a v3 step field this client does not honour yet
+/// (D14-6): a step `timeout_ms`, a `poll_interval_ms`, a `retry_policy`, an `approval_policy`
+/// or an `output_schema`. Such a step is not run, not even its default turn: it reports
+/// `blocked` with the note `unsupported` rather than run without its limit or policy.
+/// `step_kind` and `narration` only describe the step, so they never refuse it.
+pub fn step_has_unhonoured_v3_fields(v3: &crate::protocol::DirectiveV3) -> bool {
+    v3.timeout_ms.is_some()
+        || v3.poll_interval_ms.is_some()
+        || v3.retry_policy.is_some()
+        || v3.approval_policy.is_some()
+        || v3.output_schema.is_some()
+}
+
 /// The call executed when a directive carries no `exact_calls`: one role turn.
 pub fn default_turn(d: &StepDirective) -> ExactCall {
     ExactCall::ProviderTurn {
@@ -235,13 +263,16 @@ fn or_flag(acc: Option<bool>, next: Option<bool>) -> Option<bool> {
 
 /// The outcome a delivery action reports when its executor did not set one: ran → `done`,
 /// waiting for approval → `needs_approval`, refused → `denied`. A failed or unfinished action
-/// reports none (the receipt status says it failed).
+/// reports none (the receipt status says it failed), and so does an action this client cannot
+/// run as asked (`unsupported`, e.g. a v3 `base_ref` it does not honour): that fails closed,
+/// never `denied`, which would let the run's local-merge fallback deliver it another way.
 pub fn derive_action_outcome(o: &CallOutcome) -> Option<ActionOutcome> {
     if let Some(a) = o.action_outcome {
         return Some(a);
     }
     match o.status {
         CallStatus::Succeeded => Some(ActionOutcome::Done),
+        CallStatus::Blocked if o.note.as_deref() == Some("unsupported") => None,
         CallStatus::Blocked
             if o.note.as_deref().and_then(crate::protocol::receipt_reason)
                 == Some("git_action.requires_approval") =>
@@ -1135,7 +1166,10 @@ impl RemoteRunDriver {
         let task = tokio::task::spawn_blocking(move || {
             let directive = directive;
             let stage_id = directive.stage_id.clone();
-            let calls: Vec<ExactCall> = if directive.exact_calls.is_empty() {
+            let unhonoured_step = step_has_unhonoured_v3_fields(&directive.v3);
+            let calls: Vec<ExactCall> = if unhonoured_step {
+                Vec::new()
+            } else if directive.exact_calls.is_empty() {
                 vec![default_turn(&directive)]
             } else {
                 directive
@@ -1151,7 +1185,11 @@ impl RemoteRunDriver {
                 directive: &directive,
                 cancel: &cancel,
             };
-            let mut outcomes = Vec::with_capacity(calls.len());
+            let mut outcomes = Vec::with_capacity(calls.len().max(1));
+            if unhonoured_step {
+                // None of the step's calls run (see `step_has_unhonoured_v3_fields`).
+                outcomes.push(CallOutcome::blocked("unsupported"));
+            }
             let mut action: Option<(String, ActionOutcome)> = None;
             for call in &calls {
                 if cancel.is_cancelled() {
@@ -1490,6 +1528,11 @@ mod tests {
         );
         assert_eq!(
             derive_action_outcome(&CallOutcome::failed("git_action.failed")),
+            None
+        );
+        // Unsupported fails closed: no `denied`, so no fallback delivery.
+        assert_eq!(
+            derive_action_outcome(&CallOutcome::blocked("unsupported")),
             None
         );
         let explicit = CallOutcome {

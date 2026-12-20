@@ -1194,7 +1194,11 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
     } else {
         Vec::new()
     };
-    let d = first.unwrap_or_else(|| directive(&ctx.marker, 1, "plan", Role::Planner, calls));
+    let mut d = first.unwrap_or_else(|| directive(&ctx.marker, 1, "plan", Role::Planner, calls));
+    if workflow == V3_STEP_LIMITS_WORKFLOW {
+        // A step with no calls (its default turn) and a v3 step time limit.
+        d.v3.timeout_ms = Some(60_000);
+    }
     if v3_body {
         return v3_start(ctx, st, &run_id, workflow, token, d);
     }
@@ -1206,6 +1210,9 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
         }),
     )
 }
+
+/// A workflow whose first step carries a v3 step `timeout_ms` and no calls.
+pub const V3_STEP_LIMITS_WORKFLOW: &str = "v3-step-limits.v1";
 
 /// The workflow the mock resolves `auto` to on a v3 start.
 pub const V3_AUTO_RESOLVED: &str = "desktop-issue-cycle";
@@ -2610,16 +2617,6 @@ fn dev_start(ctx: &Ctx, st: &mut State, body: &Value, workflow: &str, v2: bool) 
     };
     let wire = dev_wire(ctx, r, &run_id, decision);
     let token = dev_mint(r, &run_id);
-    if wire["kind"] != "execute" {
-        // Opening on another decision (a preflight wait, a halt) is a v3 start: it names the
-        // workflow and carries the decision, with no directive.
-        return (
-            200,
-            json!({"protocol_version": crate::protocol::PROTOCOL_VERSION_V3, "run_id": run_id,
-                   "workflow_id": workflow, "pack_version": "core@2026.11", "workflow_version": "1",
-                   "run_token": token, "decision": wire}),
-        );
-    }
     (
         200,
         json!({"protocol_version": PROTOCOL_VERSION_V2, "run_id": run_id, "pack_version": "core@2026.11",

@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tamma_brain_client::client::{validate_receipt, validate_start};
-use tamma_brain_client::driver::{check_start_response, negotiate_start};
+use tamma_brain_client::driver::{check_start_response, check_v2_start, negotiate_start};
 use tamma_brain_client::engine::Route;
 use tamma_brain_client::protocol::{
     capabilities, check_autonomy_dial, receipt_reason, v3_limits, CancelRunRequest,
@@ -872,4 +872,91 @@ fn a_receipt_checks_its_project_facts_and_its_nested_hygiene_receipt() {
     ] {
         assert!(validate_receipt(&bad).is_err(), "{:?}", bad.v3.hygiene);
     }
+}
+
+#[test]
+fn a_step_with_v3_limits_or_policies_this_client_cannot_honour_is_refused() {
+    use tamma_brain_client::driver::step_has_unhonoured_v3_fields;
+    use tamma_brain_client::protocol::DirectiveV3;
+    let exec: StartRunResponse =
+        serde_json::from_value(load("start_run_response_v3_execute.json")).unwrap();
+    let full = exec.directive.unwrap().v3;
+    assert!(step_has_unhonoured_v3_fields(&full));
+    // `step_kind` and `narration` only describe the step.
+    let described = DirectiveV3 {
+        step_kind: full.step_kind,
+        narration: full.narration.clone(),
+        ..DirectiveV3::default()
+    };
+    assert!(described.step_kind.is_some() && described.narration.is_some());
+    assert!(!step_has_unhonoured_v3_fields(&described));
+    assert!(!step_has_unhonoured_v3_fields(&DirectiveV3::default()));
+    // Each limit or policy alone refuses the step.
+    let alone = [
+        DirectiveV3 {
+            timeout_ms: full.timeout_ms,
+            ..DirectiveV3::default()
+        },
+        DirectiveV3 {
+            poll_interval_ms: full.poll_interval_ms,
+            ..DirectiveV3::default()
+        },
+        DirectiveV3 {
+            retry_policy: full.retry_policy.clone(),
+            ..DirectiveV3::default()
+        },
+        DirectiveV3 {
+            approval_policy: full.approval_policy.clone(),
+            ..DirectiveV3::default()
+        },
+        DirectiveV3 {
+            output_schema: full.output_schema.clone(),
+            ..DirectiveV3::default()
+        },
+    ];
+    for v3 in &alone {
+        assert!(step_has_unhonoured_v3_fields(v3), "{v3:?}");
+    }
+}
+
+#[test]
+fn a_v2_start_must_open_on_a_step() {
+    let exec: StartRunResponse =
+        serde_json::from_value(load("start_run_response_v3_execute.json")).unwrap();
+    let wait: StartRunResponse =
+        serde_json::from_value(load("start_run_response_v3_preflight_wait.json")).unwrap();
+    let v3: StartRunRequest = serde_json::from_value(load("start_run_request_v3.json")).unwrap();
+    // The dev-run and requirements starts: v2, a named workflow.
+    let v2 = StartRunRequest {
+        workflow_id: "desktop-coding".into(),
+        protocol_version: Some(PROTOCOL_VERSION_V2.into()),
+        ..v3.clone()
+    };
+    let first = check_v2_start(&v2, &exec).unwrap();
+    assert_eq!(Some(&first), exec.directive.as_ref());
+    // Opening on a question (or any decision but a step) is refused on v2...
+    assert!(check_v2_start(&v2, &wait).is_err());
+    let halt = StartRunResponse {
+        directive: None,
+        decision: Some(
+            serde_json::from_value(
+                json!({"kind": "halt", "body": {"code": "cancelled", "message": "x"}}),
+            )
+            .unwrap(),
+        ),
+        ..exec.clone()
+    };
+    assert!(check_v2_start(&v2, &halt).is_err());
+    // ...as is a start with nothing to run.
+    let empty = StartRunResponse {
+        directive: None,
+        decision: None,
+        ..exec
+    };
+    assert!(check_v2_start(&v2, &empty).is_err());
+    // A v3 start may open on the question.
+    assert!(matches!(
+        check_start_response(&v3, &wait).unwrap(),
+        Decision::AwaitHuman(_)
+    ));
 }
