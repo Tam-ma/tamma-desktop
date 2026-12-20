@@ -1427,6 +1427,22 @@ impl ExactCallExecutor for DaemonExecutor {
             return CallOutcome::blocked("unsupported");
         }
         let outcome = match call {
+            // v3 typed steps (D14-6) are not executed yet. They are only sent on a v3 run,
+            // which stays behind the off-by-default `full_v3` rollout gate. Refused before any
+            // stage is looked at: a stage that acts on its name (`triage.mark`,
+            // `labels.write`, ...) must never run its own action for a call that asks for
+            // another.
+            ExactCall::ProjectProbe { .. }
+            | ExactCall::HygieneAction { .. }
+            | ExactCall::DoneFacts { .. }
+            | ExactCall::TrackerAction { .. } => {
+                tracing::warn!(
+                    call = call.kind(),
+                    stage = %ctx.directive.stage_id,
+                    "refused a Tamma AI call this version can't run yet"
+                );
+                CallOutcome::blocked("unsupported")
+            }
             _ if tamma_brain_client::is_desktop_triage_stage(&ctx.directive.stage_id) => {
                 self.triage_call(ctx, call, &mut delivery)
             }
@@ -1468,12 +1484,6 @@ impl ExactCallExecutor for DaemonExecutor {
             }
             ExactCall::McpTool { .. } => CallOutcome::blocked("mcp_tool.not_approved"),
             ExactCall::FileIssue(f) => return self.file_issue(ctx, f),
-            // v3 typed steps (D14-6) are not executed yet. They are only sent on a v3 run,
-            // which stays behind the off-by-default `full_v3` rollout gate.
-            ExactCall::ProjectProbe { .. }
-            | ExactCall::HygieneAction { .. }
-            | ExactCall::DoneFacts { .. }
-            | ExactCall::TrackerAction { .. } => return CallOutcome::blocked("unsupported"),
         };
         // A delivery action reported `denied` leaves the review standing: the run's fallback
         // (the local merge) delivers that same reviewed change.

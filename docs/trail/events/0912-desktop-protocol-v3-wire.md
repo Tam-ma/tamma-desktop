@@ -90,6 +90,10 @@ keeps both main's local-only `executed_role` and #912's flattened `v3` facts.
   PR's `timeout_ms`. After such a merge, check every literal of each changed type.
 - The first mutation run found that no brain-client test refused a v2 start carrying both a
   question and a directive.
+- A stage that acts on its name ignores the call it was sent: `triage.mark`, `triage.unmark`,
+  `labels.write` and `split.create` would have run their own action for a v3-only call. The
+  executor now refuses v3-only calls before it looks at the stage (shepherd ruling: a call that
+  asks for one thing must never run another).
 
 ## Keep doing
 Run coverage on the added lines and a mutation pass on the key behaviours before calling

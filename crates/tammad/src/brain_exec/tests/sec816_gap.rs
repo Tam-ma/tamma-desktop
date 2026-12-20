@@ -1014,7 +1014,7 @@ print(json.dumps({
 }
 
 /// WARN-level logs written while `f` runs on this thread.
-fn warn_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
+pub(super) fn warn_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
     #[derive(Clone)]
     struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
     impl std::io::Write for Sink {
