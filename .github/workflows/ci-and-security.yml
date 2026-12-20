@@ -497,8 +497,9 @@ jobs:
       # Real `git commit`s run the hook through Git for Windows' sh and the built tamma.exe.
       - run: cargo test --locked -p tamma-cli --test hook_pre_commit
 
-  # The full workspace on Windows: one job builds every test into a nextest archive, six jobs
-  # each run a sixth of the tests from it, one job runs the doc tests beside them, and
+  # The full workspace on Windows: one job builds every test into a nextest archive, the shard
+  # jobs (their matrix sets how many) each run their share of the tests from it, one job runs
+  # the doc tests beside them, and
   # "Rust Tests (Windows, full workspace)" passes only when all of them did. The build job's id
   # stays so the Rust cache key stays warm.
   rust-workspace-windows:
@@ -549,7 +550,10 @@ jobs:
         with:
           name: nextest-archive-windows
           path: nextest-archive.tar.zst
-          retention-days: 1
+          # "Re-run failed jobs" on a shard needs the archive (about 4.2 GB) still there, so it
+          # stays a week rather than a day: about 4.2 GB of artifact storage per run, held for
+          # 7 days (free for this public repository; billed storage for a private one).
+          retention-days: 7
           compression-level: 0
           if-no-files-found: error
           # "Re-run failed jobs" builds and uploads the archive again under the same name.
@@ -573,7 +577,7 @@ jobs:
         run: cargo test --locked --workspace --doc
 
   rust-workspace-windows-shards:
-    name: Rust Tests (Windows, shard ${{ matrix.shard }}/6)
+    name: Rust Tests (Windows, shard ${{ matrix.shard }}/${{ strategy.job-total }})
     needs: rust-workspace-windows
     if: ${{ !cancelled() && needs.rust-workspace-windows.outputs.archived == 'true' }}
     runs-on: windows-latest
@@ -583,6 +587,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # The one place the shard count is set: the name and --partition use strategy.job-total.
         shard: [1, 2, 3, 4, 5, 6]
     defaults:
       run:
@@ -631,7 +636,7 @@ jobs:
           --archive-file nextest-archive.tar.zst
           --extract-to . --extract-overwrite
           --workspace-remap .
-          --partition hash:${{ matrix.shard }}/6
+          --partition hash:${{ matrix.shard }}/${{ strategy.job-total }}
 
   # The one check that reports the Windows full workspace: skipped exactly when the build is
   # (the path filter, or a failed change detection), otherwise it fails unless the build and
