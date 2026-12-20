@@ -1022,8 +1022,8 @@ fn layer_1_escapes_still_ask() {
     }
 }
 
-/// Every other test here reads the same with a script's kind of short names set in this
-/// process's environment (`T`, `t`, `D`, as a CI job's `env:` set them).
+/// Every other test here reads the same with every single-letter name set in this process's
+/// environment, as a CI job's `env:` may set `T`.
 #[test]
 fn the_tests_read_the_same_with_short_names_set() {
     foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");

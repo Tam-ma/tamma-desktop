@@ -6675,21 +6675,24 @@ mod tests {
         f_in(&[], s)
     }
 
-    /// The suite's own commands read the same with a script's kind of short names set in this
-    /// process's environment, as a CI job's `env:` set `T`, `t` and `D` (on Windows `T` and `t`
-    /// name one variable): every other test here runs again in a child with them set.
+    /// The suite's own commands read the same with every single-letter name set in this
+    /// process's environment, as a CI job's `env:` may set `T` (on Windows `T` and `t` name one
+    /// variable): every other test here runs again in a child with them set.
     #[test]
     #[allow(clippy::disallowed_types)]
     fn the_tests_read_the_same_with_short_names_set() {
         const NAME: &str = "matrix::normalize::tests::the_tests_read_the_same_with_short_names_set";
+        let names = ('a'..='z')
+            .chain('A'..='Z')
+            .map(|c| (c.to_string(), format!("/tmp/{c}")));
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["matrix::normalize::tests::", "--skip", NAME])
-            .envs([("T", "/tmp/T"), ("t", "/tmp/t"), ("D", "/tmp/D")])
+            .envs(names)
             .output()
             .unwrap();
         assert!(
             out.status.success(),
-            "the tests failed with T, t and D set in the environment:\n{}\n{}",
+            "the tests failed with every single-letter name set in the environment:\n{}\n{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
