@@ -119,11 +119,24 @@ still fails closed, and the hook check then keeps its old text test.
   - A context with no folder (`cwd` unset) runs at the run root. A chain that ends at
     `ctx.cwd` falls through to whatever overrode it (here the work tree). End each folder
     chain at the run root, and test the no-`cd` form, not only `cd`/`-C`.
-  - Read a gitfile as strictly as git. A looser read follows files git refuses; a refused
-    gitfile leaves the repo unknown, so the remote check fails closed. The folder walk stays
-    loose: made strict, it would climb past a broken `.git` file into a repo git never uses.
+  - A gitfile named by `--git-dir`/`GIT_DIR` fails closed wherever git refuses it. A looser
+    read follows files git refuses; a refused gitfile leaves the repo unknown, so the remote
+    check fails closed. Its 4 KiB cap is a conservative one (git's is 1 MiB); over it fails
+    closed. The folder walk stays loose: made strict, it would climb past a broken `.git` file
+    into a repo git never uses.
   - A value Tamma can't read is unknown in every check that reads it: `npm_config_location=$X`
     may be `global`, as `npm_config_global=$X` may be on.
+- Round 9 lessons:
+  - A raise that only fires under an override is still a raise to test: run the push checks
+    under a resolver that lowers `git.push.shell`, or the path-remote raise goes unobserved.
+  - One question, one helper: the remote-name guard, the push loop and the fetch loop each
+    verified a remote with their own copy, and the copies read different folders. They now
+    share `is_verified_configured_git_remote_for`, reading from where git runs.
+  - A floor that needs the disk must fail closed without it: no run folder now means the
+    remotes are unknown, as offline does.
+- #946: `insteadOf` rewrites of literal URL operands; the outside floor for a repo config that
+  failed closed; a strict `.git` file reader for the folder walk (git dies there, it doesn't
+  climb); `.git` symlink folders; `is_git_directory` for a named gitfile's target.
 - Includes set through `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS` still fail closed.
 - `hasconfig:remote.*.url:` fails closed; following it needs every config's remotes first.
 - #923 merges this in and raises the fail-closed score to 101.

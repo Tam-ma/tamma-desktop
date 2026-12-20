@@ -419,3 +419,94 @@ fn a_lowered_shell_push_keeps_the_outside_floor() {
         assert!(lv >= 101, "`{cmd}`: got {id} ({lv})");
     }
 }
+
+fn low_push_level(c: &MatchContext, command: &str) -> (String, u8) {
+    let cls = classify_call_with_map(
+        shipped_matrix(),
+        c,
+        &ToolCall::Bash {
+            command: command.into(),
+        },
+        CommandMap::builtin_ref(),
+        &LowShellPush,
+    );
+    (cls.action_id, cls.level)
+}
+
+/// A push remote that is no configured name is a path git writes to. Under an account that
+/// lowers `git.push.shell`, a path outside the project, written as such or through a link in
+/// the run, is still a write outside. Control: a folder in the run takes the lowered level.
+#[test]
+fn a_lowered_shell_push_to_a_path_outside_is_a_write_outside() {
+    let run = run();
+    std::fs::create_dir_all(run._tmp.path().join("outside-remote")).unwrap();
+    let c = ctx(&run);
+    let (id, lv) = low_push_level(&c, "git push app feature");
+    assert!(lv < 101, "control: a folder in the run: {id} ({lv})");
+    let mut cmds = vec![
+        "git push ../outside-remote feature",
+        "git push --repo ../outside-remote",
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../outside-remote", run.worktree.join("lnk")).unwrap();
+        cmds.push("git push lnk feature");
+    }
+    for cmd in cmds {
+        let (id, lv) = low_push_level(&c, cmd);
+        assert!(lv >= 101, "`{cmd}`: got {id} ({lv})");
+    }
+}
+
+/// With no run folder on disk (none named, or one that isn't there) a push's remotes can't be
+/// read: under a lowered `git.push.shell` it keeps the outside floor.
+#[test]
+fn a_lowered_shell_push_with_no_run_folder_keeps_the_floor() {
+    for (label, c) in [
+        ("no run folder", MatchContext::default()),
+        (
+            "a missing run folder",
+            MatchContext::for_run("/tamma-test-missing/run"),
+        ),
+    ] {
+        let (id, lv) = low_push_level(&c, "git push net feature");
+        assert!(lv >= 101, "{label}: got {id} ({lv})");
+    }
+}
+
+/// git reads a push remote that is a path from the folder it runs in, which a work tree doesn't
+/// move. At the run root (no folder in the context), `up` is a link in the run to a folder
+/// outside; in the work tree's own repo `up` is a network remote, which must not vouch for it.
+/// Control: run from that repo, `up` is the network remote.
+#[cfg(unix)]
+#[test]
+fn a_lowered_shell_push_reads_a_path_from_where_git_runs() {
+    let run = run();
+    let wt = &run.worktree;
+    std::fs::create_dir_all(run._tmp.path().join("outside-remote")).unwrap();
+    std::os::unix::fs::symlink("../outside-remote", wt.join("up")).unwrap();
+    let lib = wt.join("vendor/lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["remote", "add", "up", "https://example.com/up.git"][..],
+    ] {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&lib)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+    }
+    let mut c = ctx(&run);
+    let (id, lv) = low_push_level(&c, "cd vendor/lib && git push up feature");
+    assert!(lv < 101, "control: the network remote: {id} ({lv})");
+    c.cwd = None;
+    for cmd in [
+        "git --work-tree=vendor/lib push up feature",
+        "git -c core.worktree=vendor/lib push up feature",
+    ] {
+        let (id, lv) = low_push_level(&c, cmd);
+        assert!(lv >= 101, "`{cmd}`: got {id} ({lv})");
+    }
+}

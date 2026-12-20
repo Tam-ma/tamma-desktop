@@ -14261,6 +14261,8 @@ struct MatcherFormHost<'a> {
     is_pipe_rhs: bool,
     has_redirections: bool,
     is_push: bool,
+    /// The repo and folder the command's line gives git ([`CommandGitDirs::of`]).
+    git_dirs: CommandGitDirs,
 }
 
 impl MatcherFormHost<'_> {
@@ -14446,41 +14448,13 @@ impl FormValidationHost for MatcherFormHost<'_> {
             }
             ArgKind::BranchName => super::command_map::is_branch_name(value),
             ArgKind::CheckoutTarget => super::command_map::is_checkout_target(value),
-            ArgKind::RemoteName => {
-                if !is_plain_git_remote_name(value) {
-                    return false;
-                }
-                // Offline the run's remotes and folders are unknown: a name may be a local path.
-                if super::host_disk::offline() {
-                    return false;
-                }
-                let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
-                    return true;
-                };
-                if !super::host_disk::exists(run_root) {
-                    return true;
-                }
-                let cwd = self.eff_ctx.cwd.as_deref().unwrap_or(run_root);
-                if cwd_has_local_repo_path(cwd, value, self.eff_ctx) {
-                    return false;
-                }
-                let Some(repo) =
-                    git_repo_for_command(self.eff_ctx, run_root, &CommandGitDirs::default())
-                else {
-                    return false;
-                };
-                let cfg = load_repo_git_config_remotes(&repo, self.eff_ctx);
-                if !cfg.remotes.contains_key(value) {
-                    return false;
-                }
-                evaluate_configured_remote_url_risk(
-                    &repo,
-                    Some(value),
-                    self.is_push,
-                    self.cmd_env,
-                    self.eff_ctx,
-                ) == RemoteUrlRisk::SafeNetwork
-            }
+            ArgKind::RemoteName => is_verified_configured_git_remote_for(
+                value,
+                self.is_push,
+                &git_cwd_ctx(self.eff_ctx, &self.git_dirs),
+                &self.git_dirs,
+                self.cmd_env,
+            ),
             ArgKind::StashRef => {
                 value == "stash"
                     || (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
@@ -15422,6 +15396,11 @@ fn classify_bash_segment_inner(
             is_pipe_rhs,
             has_redirections,
             is_push: cmd0 == "git" && argv.get(1).map(String::as_str) == Some("push"),
+            git_dirs: if cmd0 == "git" {
+                CommandGitDirs::of(peeled_git.as_ref(), &stripped.env_assignments, eff_ctx)
+            } else {
+                CommandGitDirs::default()
+            },
         };
         match map.match_segment(cmd0, argv, &host) {
             SegmentMapOutcome::Matched(hit) => {
@@ -15642,23 +15621,30 @@ fn classify_bash_segment_inner(
         let push = parse_git_push_args(argv);
         // `git.push.shell` is 101 as shipped, but an account may lower it. A push whose remote
         // leads outside the project, or whose remotes can't be known, stays a write outside
-        // whatever the push is set to: an override loosens the push, never this floor.
+        // whatever the push is set to: an override loosens the push, never below
+        // `fs.write.outside`'s own level.
+        // With no run folder on disk the remotes can't be read either. (A raw push is 101 as
+        // shipped, and a tie keeps `git.push.shell`.)
         let dirs = CommandGitDirs::of(peeled_git.as_ref(), &stripped.env_assignments, eff_ctx);
         let outside = git_remotes_unknown(&dirs, eff_ctx)
-            || eff_ctx
+            || match eff_ctx
                 .run_root
                 .as_deref()
                 .filter(|r| super::host_disk::exists(r))
-                .and_then(|run_root| git_repo_for_remote_floor(eff_ctx, run_root, &dirs))
-                .is_some_and(|repo| {
-                    evaluate_configured_remote_url_risk(
-                        &repo,
-                        push.remote,
-                        true,
-                        &stripped.env_assignments,
-                        eff_ctx,
-                    ) == RemoteUrlRisk::OutsideProject
-                });
+            {
+                None => true,
+                Some(run_root) => {
+                    git_repo_for_remote_floor(eff_ctx, run_root, &dirs).is_some_and(|repo| {
+                        evaluate_configured_remote_url_risk(
+                            &repo,
+                            push.remote,
+                            true,
+                            &stripped.env_assignments,
+                            eff_ctx,
+                        ) == RemoteUrlRisk::OutsideProject
+                    })
+                }
+            };
         if outside {
             if let Some(act) = matrix.action_by_id("fs.write.outside") {
                 consider(build_classification(
@@ -15673,8 +15659,17 @@ fn classify_bash_segment_inner(
                 ));
             }
         }
+        // A remote that is no configured name is a path, read from where git runs (after `-C`;
+        // a work tree doesn't move it).
+        let git_ctx = git_cwd_ctx(eff_ctx, &dirs);
         for remote in [push.remote, push.repo_opt].into_iter().flatten() {
-            let treat_as_local = !is_verified_configured_git_remote(remote, eff_ctx);
+            let treat_as_local = !is_verified_configured_git_remote_for(
+                remote,
+                true,
+                &git_ctx,
+                &dirs,
+                &stripped.env_assignments,
+            );
             if treat_as_local {
                 let local_candidate = git_remote_as_local_path(remote).or_else(|| {
                     if !remote.contains("://") && !remote.contains(':') {
@@ -15684,7 +15679,7 @@ fn classify_bash_segment_inner(
                     }
                 });
                 if let Some(local_path) = local_candidate {
-                    let mut wcls = classify_edit(matrix, eff_ctx, local_path, resolver);
+                    let mut wcls = classify_edit(matrix, &git_ctx, local_path, resolver);
                     if stripped.elevated {
                         wcls.elevated = true;
                         wcls.traits.insert(ActionTrait::Elevated);
@@ -15719,8 +15714,16 @@ fn classify_bash_segment_inner(
             }
         }
         let sub = argv[1].as_str();
+        let dirs = CommandGitDirs::of(peeled_git.as_ref(), &stripped.env_assignments, eff_ctx);
+        let git_ctx = git_cwd_ctx(eff_ctx, &dirs);
         for remote in extract_git_remote_operands(sub, argv) {
-            if !is_verified_configured_git_remote_for(remote, false, eff_ctx) {
+            if !is_verified_configured_git_remote_for(
+                remote,
+                false,
+                &git_ctx,
+                &dirs,
+                &stripped.env_assignments,
+            ) {
                 let local_candidate = git_remote_as_local_path(remote).or_else(|| {
                     if !remote.contains("://") && !remote.contains(':') {
                         Some(remote)
@@ -15729,7 +15732,7 @@ fn classify_bash_segment_inner(
                     }
                 });
                 if let Some(local_path) = local_candidate {
-                    let mut wcls = classify_edit(matrix, eff_ctx, local_path, resolver);
+                    let mut wcls = classify_edit(matrix, &git_ctx, local_path, resolver);
                     if stripped.elevated {
                         wcls.elevated = true;
                         wcls.traits.insert(ActionTrait::Elevated);
@@ -17345,6 +17348,22 @@ fn git_remotes_unknown(dirs: &CommandGitDirs, ctx: &MatchContext) -> bool {
     super::host_disk::offline() || ctx.git_dirs_tainted || dirs.unusable
 }
 
+/// `ctx` with its folder set to where git runs ([`CommandGitDirs::discovery_dir`]): a remote that
+/// is a path is read from there, not from the work tree.
+fn git_cwd_ctx<'a>(
+    ctx: &'a MatchContext,
+    dirs: &CommandGitDirs,
+) -> std::borrow::Cow<'a, MatchContext> {
+    match &dirs.discovery_dir {
+        Some(d) if ctx.cwd.as_ref() != Some(d) => {
+            let mut c = ctx.clone();
+            c.cwd = Some(d.clone());
+            std::borrow::Cow::Owned(c)
+        }
+        _ => std::borrow::Cow::Borrowed(ctx),
+    }
+}
+
 /// The repo whose remotes a check that only raises reads: the command's
 /// ([`git_repo_for_command`]), else the run's. With no repo of its own (`GIT_DIR` from a sourced
 /// file Tamma can't read) git may still use the run's.
@@ -17433,14 +17452,15 @@ fn git_repo_at_git_dir(gd: &Path, ctx: &MatchContext) -> Option<GitRepoInfo> {
     })
 }
 
-/// The most of a gitfile read. git refuses a larger one (`READ_GITFILE_ERR_TOO_LARGE` in
-/// setup.c, at `PATH_MAX * 4`, 4 KiB on macOS); a larger file is no repo here either.
+/// The most of a gitfile read: a conservative cap, well under git's own limit (1 MiB,
+/// `READ_GITFILE_ERR_TOO_LARGE` in setup.c). A larger file fails closed.
 const MAX_GITFILE_BYTES: u64 = 4096;
 
-/// The git dir a gitfile named by `--git-dir` or `GIT_DIR` leads to, read as strictly as git
-/// reads it (`read_gitfile_gently`): at most [`MAX_GITFILE_BYTES`], starting `gitdir: `, the
-/// rest one path (trailing line ends dropped) naming a folder. `None` otherwise: git stops with
-/// "not a git repository", and the remote check fails closed ([`CommandGitDirs::unusable`]).
+/// The git dir a gitfile named by `--git-dir` or `GIT_DIR` leads to. It fails closed wherever
+/// git refuses the file (`read_gitfile_gently`): it must start `gitdir: ` and the rest be one
+/// path (trailing line ends dropped) naming a folder, within [`MAX_GITFILE_BYTES`]. `None`
+/// otherwise, and the remote check fails closed ([`CommandGitDirs::unusable`]). Unlike git it
+/// doesn't check that the folder is a repo (`is_git_directory`): #946.
 fn named_gitfile_target(file: &Path, ctx: &MatchContext) -> Option<PathBuf> {
     if super::host_disk::metadata(file).ok()?.len() > MAX_GITFILE_BYTES {
         return None;
@@ -18997,10 +19017,19 @@ fn cwd_has_local_repo_path(cwd: &Path, name: &str, ctx: &MatchContext) -> bool {
 /// `.git/config`, has no local/file:///`ext::` effective URL, and no local `<remote>`,
 /// `<remote>.git`, or `<remote>/.git` exists from `cwd`.
 fn is_verified_configured_git_remote(remote: &str, ctx: &MatchContext) -> bool {
-    is_verified_configured_git_remote_for(remote, true, ctx)
+    is_verified_configured_git_remote_for(remote, true, ctx, &CommandGitDirs::default(), &[])
 }
 
-fn is_verified_configured_git_remote_for(remote: &str, is_push: bool, ctx: &MatchContext) -> bool {
+/// [`is_verified_configured_git_remote`] for a command whose line names its repo or folder
+/// (`dirs`): the name is looked for as a path from where git runs, and as a remote of the repo
+/// git uses.
+fn is_verified_configured_git_remote_for(
+    remote: &str,
+    is_push: bool,
+    ctx: &MatchContext,
+    dirs: &CommandGitDirs,
+    cmd_env: &[(String, String)],
+) -> bool {
     if !is_plain_git_remote_name(remote) {
         return false;
     }
@@ -19016,18 +19045,22 @@ fn is_verified_configured_git_remote_for(remote: &str, is_push: bool, ctx: &Matc
         // syntactic plain-remote check.
         return true;
     }
-    let cwd = ctx.cwd.as_deref().unwrap_or(run_root);
+    let cwd = dirs
+        .discovery_dir
+        .as_deref()
+        .or(ctx.cwd.as_deref())
+        .unwrap_or(run_root);
     if cwd_has_local_repo_path(cwd, remote, ctx) {
         return false;
     }
-    let Some(repo) = git_repo_for_command(ctx, run_root, &CommandGitDirs::default()) else {
+    let Some(repo) = git_repo_for_command(ctx, run_root, dirs) else {
         return false;
     };
     let cfg = load_repo_git_config_remotes(&repo, ctx);
     if !cfg.remotes.contains_key(remote) {
         return false;
     }
-    evaluate_configured_remote_url_risk(&repo, Some(remote), is_push, &[], ctx)
+    evaluate_configured_remote_url_risk(&repo, Some(remote), is_push, cmd_env, ctx)
         == RemoteUrlRisk::SafeNetwork
 }
 
