@@ -1861,27 +1861,28 @@ impl Threads {
             // below, when it has a message to handle.
             let ids = crate::delegation::rules_repos_of(&row);
             let resolved = self.resolve_for(row.repo_path.as_deref())?;
-            // So does a project folder that is gone, or a project that is.
+            // So does a project that is gone, or a project folder that is (a thread that works
+            // under no other repository included).
+            let folder_gone = row
+                .repo_path
+                .as_deref()
+                .is_some_and(|folder| !Path::new(folder).is_dir());
             let targets = match self.repo_rules(&row.project_id, &ids) {
+                Ok(_) if folder_gone => Err("the project folder is not there".to_owned()),
                 Ok(targets) => Ok(targets),
-                Err(e)
-                    if e.stable_code() == Some(codes::SCOPE)
-                        || matches!(
-                            e.code,
-                            tamma_core::ErrorCode::NotFound | tamma_core::ErrorCode::InvalidParams
-                        ) =>
-                {
+                Err(e) if matches!(e.stable_code(), Some(codes::SCOPE | codes::PROJECT_GONE)) => {
                     Err(e.message)
                 }
                 Err(e) => return Err(e),
             };
-            // Agent messaging, worked out before the transaction; if it cannot be, the turn
-            // gets no token.
-            let view = match self.messaging_view(&row) {
+            // Agent messaging, worked out before the transaction, from the config above; if
+            // it cannot be (the database, or a project folder that is gone), the turn gets no
+            // token.
+            let view = match self.messaging_view(&row, Some(&resolved)) {
                 Ok(view) => Some(view),
                 Err(e) => {
                     tracing::warn!(
-                        code = e.stable_code().unwrap_or("internal"),
+                        code = e.stable_code().unwrap_or("uncoded"),
                         "agent messaging could not be worked out; the turn gets no messaging token"
                     );
                     None

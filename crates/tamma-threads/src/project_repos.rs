@@ -143,14 +143,7 @@ pub(crate) fn listed(
     db: &rusqlite::Connection,
     project_id: &str,
 ) -> Result<(Option<String>, Vec<ProjectRepo>)> {
-    let root = db
-        .query_row(
-            "SELECT path FROM projects WHERE id = ?1",
-            [project_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok((root, load(db, project_id)?))
+    Ok((stored_root(db, project_id)?, load(db, project_id)?))
 }
 
 /// `path` canonicalized again, while it is still a Git checkout inside `root`.
@@ -215,15 +208,33 @@ fn active_ids(tx: &rusqlite::Connection, project_id: &str) -> rusqlite::Result<(
 
 /// The project folder, canonical, as every recorded path is.
 fn project_root(db: &rusqlite::Connection, project_id: &str) -> Result<PathBuf> {
-    let path: Option<String> = db
+    canonical_root(stored_root(db, project_id)?)
+}
+
+/// The project folder as stored, `None` for a project that is gone.
+fn stored_root(db: &rusqlite::Connection, project_id: &str) -> Result<Option<String>> {
+    Ok(db
         .query_row(
             "SELECT path FROM projects WHERE id = ?1",
             [project_id],
             |r| r.get(0),
         )
-        .optional()?;
-    let path = path.ok_or_else(|| ThreadsError::not_found("project"))?;
-    canonicalize(&path).map_err(|_| ThreadsError::invalid("the project folder is not there"))
+        .optional()?)
+}
+
+/// The project folder stored as `stored` (`None`: the project is gone), canonical. Both
+/// refusals carry [`codes::PROJECT_GONE`].
+pub(crate) fn canonical_root(stored: Option<String>) -> Result<PathBuf> {
+    let path = stored.ok_or_else(|| {
+        ThreadsError::coded(
+            tamma_core::ErrorCode::NotFound,
+            codes::PROJECT_GONE,
+            "the project is no longer there",
+        )
+    })?;
+    canonicalize(&path).map_err(|_| {
+        ThreadsError::invalid_coded(codes::PROJECT_GONE, "the project folder is not there")
+    })
 }
 
 fn root_name(root: &Path) -> String {

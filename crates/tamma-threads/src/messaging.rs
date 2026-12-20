@@ -15,8 +15,8 @@ use crate::tree::{clip, is_terminal, load_thread, ThreadRow};
 /// the transaction that relies on it.
 #[derive(Debug, Clone, PartialEq)]
 enum FileSays {
-    /// No file (or no `.tamma` folder, or no folder at all for the project's own): the
-    /// repository says nothing.
+    /// No file (or no `.tamma` folder, or no folder at all for the project's own while the
+    /// project lists no repositories): the repository says nothing.
     Nothing,
     /// The file or its folder is there but cannot be read as a settings file: a link, a folder
     /// where the file should be, a folder that cannot be listed, a file that does not parse or
@@ -554,7 +554,14 @@ impl Threads {
     ///    ([`repository_says_no`]), wins over the machine-wide switch. A repository the thread
     ///    works in that is gone, or no longer where the project recorded it, may have said no.
     /// 3. Then the project's config as usual, where the machine-wide switch outranks the rest.
-    pub(crate) fn messaging_view(&self, row: &ThreadRow) -> Result<MessagingView> {
+    ///
+    /// `resolved` is `row`'s config when the caller already has it (so it is not worked out
+    /// again, and cannot fail here).
+    pub(crate) fn messaging_view(
+        &self,
+        row: &ThreadRow,
+        resolved: Option<&crate::config::Resolved>,
+    ) -> Result<MessagingView> {
         let (seen, root, repos) = self.read(|c| messaging_inputs(c, row))?;
         let project = row.repo_path.as_deref().map(Path::new);
         let ids = crate::delegation::rules_repos_of(row);
@@ -562,11 +569,7 @@ impl Threads {
         let root = if repos.is_empty() && ids.is_empty() {
             None
         } else {
-            let root = root.ok_or_else(|| ThreadsError::not_found("project"))?;
-            Some(
-                tamma_core::paths::canonicalize(&root)
-                    .map_err(|_| ThreadsError::invalid("the project folder is not there"))?,
-            )
+            Some(crate::project_repos::canonical_root(root)?)
         };
         let live = |path: &str| {
             root.as_deref()
@@ -639,12 +642,21 @@ impl Threads {
                     return Ok(Some(format!("the repository {name} {why}")));
                 }
             }
-            let resolved = match config.take() {
-                Some(resolved) => resolved,
-                None => self.resolve_with(row.repo_path.as_deref(), runtime.clone())?,
+            let switch_off = |resolved: &crate::config::Resolved| {
+                resolved.value["agents"]["messaging"][key] != true
             };
-            let off = resolved.value["agents"]["messaging"][key] != true;
-            config = Some(resolved);
+            let off = match resolved {
+                Some(resolved) => switch_off(resolved),
+                None => {
+                    let resolved = match config.take() {
+                        Some(resolved) => resolved,
+                        None => self.resolve_with(row.repo_path.as_deref(), runtime.clone())?,
+                    };
+                    let off = switch_off(&resolved);
+                    config = Some(resolved);
+                    off
+                }
+            };
             Ok(off.then(|| "it is off in Settings → Agents".to_owned()))
         };
         let view = MessagingView {
@@ -668,7 +680,7 @@ impl Threads {
             load_thread(c, sender.thread_id.as_deref().unwrap_or_default())
         });
         match from {
-            Ok(from) => self.messaging_view(&from).map(Some),
+            Ok(from) => self.messaging_view(&from, None).map(Some),
             Err(_) => Ok(None),
         }
     }
