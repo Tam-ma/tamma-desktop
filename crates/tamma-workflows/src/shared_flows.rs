@@ -233,6 +233,9 @@ pub struct Primitive {
     pub title: &'static str,
     /// Every `outcome` its step can give (a closed set).
     pub outcomes: &'static [&'static str],
+    /// The primitives whose output this one reads: each must run in an earlier step, or the
+    /// definition is refused when it loads.
+    pub after: &'static [&'static str],
 }
 
 /// Every primitive a shared flow can call.
@@ -251,6 +254,7 @@ const FIND: Primitive = Primitive {
     mutating: false,
     title: "Look for the project's repositories",
     outcomes: &[outcome::FOUND, outcome::FAILED],
+    after: &[],
 };
 
 const RECORD: Primitive = Primitive {
@@ -259,6 +263,7 @@ const RECORD: Primitive = Primitive {
     mutating: true,
     title: "Record the project's repositories?",
     outcomes: &[outcome::RECORDED, outcome::SKIPPED, outcome::FAILED],
+    after: &[],
 };
 
 const REPORT: Primitive = Primitive {
@@ -272,6 +277,7 @@ const REPORT: Primitive = Primitive {
         outcome::LIMITED,
         outcome::FAILED,
     ],
+    after: &[],
 };
 
 pub fn primitive(id: &str) -> Option<&'static Primitive> {
@@ -311,9 +317,15 @@ impl Loaded {
 /// Loads `files` (`(id, definition)`), checking each one; a bad one is set aside with its
 /// reason and never stops the others.
 pub fn load(files: &[(&str, &str)]) -> Loaded {
+    load_for_engine(files, ENGINE_API_VERSION)
+}
+
+/// [`load`] as an engine of version `engine` would: a definition needing a newer engine is
+/// refused by name.
+pub fn load_for_engine(files: &[(&str, &str)], engine: u32) -> Loaded {
     let mut loaded = Loaded::default();
     for (id, text) in files {
-        match check(id, text) {
+        match check(id, text, engine) {
             Ok(flow) => loaded.flows.push(flow),
             Err(reason) => loaded.broken.push(Broken {
                 id: (*id).to_owned(),
@@ -327,7 +339,7 @@ pub fn load(files: &[(&str, &str)]) -> Loaded {
     loaded
 }
 
-fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
+fn check(id: &str, text: &str, this_engine: u32) -> std::result::Result<SharedFlow, String> {
     let raw: Value =
         serde_json::from_str(text).map_err(|e| format!("the definition does not parse: {e}"))?;
     // The version and the engine it needs come first: a definition for a newer engine may use
@@ -355,9 +367,9 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
             ))
         }
     };
-    if engine.0 > ENGINE_API_VERSION {
+    if engine.0 > this_engine {
         return Err(format!(
-            "{id} {version} needs engine >={}; this engine is {ENGINE_API_VERSION}",
+            "{id} {version} needs engine >={}; this engine is {this_engine}",
             engine.0
         ));
     }
@@ -394,6 +406,7 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
         }
     }
     let mut ids = std::collections::BTreeSet::new();
+    let mut ran = std::collections::BTreeSet::new();
     let mut last = None;
     for stage in &flow.stages {
         let StageDef::Action {
@@ -407,7 +420,15 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
         if !ids.insert(stage_id.as_str()) {
             return Err(format!("step {stage_id} is named twice"));
         }
-        last = Some(check_params(action, params).map_err(|e| format!("step {stage_id}: {e}"))?);
+        let primitive =
+            check_params(action, params).map_err(|e| format!("step {stage_id}: {e}"))?;
+        if let Some(missing) = primitive.after.iter().find(|p| !ran.contains(*p)) {
+            return Err(format!(
+                "step {stage_id} ({action}) reads a {missing} step, which must come before it"
+            ));
+        }
+        ran.insert(primitive.id);
+        last = Some(primitive);
     }
     let Some(last) = last else {
         return Err("the flow has no step".into());
@@ -894,10 +915,10 @@ impl Workflows {
                 "outputs": run["outputs"],
             }))
         };
-        let workflow_id = {
+        let (workflow_id, joined) = {
             let _one_start = crate::service::lock(&self.shared_flow_starts);
             if let Some((id, ..)) = latest(true)? {
-                id
+                (id, true)
             } else {
                 if let (Some(within), Some((id, status, at, outputs))) =
                     (rule.skip_if_completed_within_secs, latest(false)?)
@@ -930,14 +951,21 @@ impl Workflows {
                     principal,
                     flow.definition(),
                 )?;
-                serde_json::from_value::<String>(started["workflow_id"].clone())?
+                (
+                    serde_json::from_value::<String>(started["workflow_id"].clone())?,
+                    false,
+                )
             }
         };
         // One driver per run: a caller that waits on a run already going waits for its driver.
         if raw["wait"].as_bool().unwrap_or(false) {
             self.drive(&workflow_id)?;
         }
-        reply(&workflow_id, None)
+        // `joined`: a run already going answered this start; its steps may have read what
+        // this trigger is about before it came.
+        let mut answer = reply(&workflow_id, None)?;
+        answer["joined"] = json!(joined);
+        Ok(answer)
     }
 }
 

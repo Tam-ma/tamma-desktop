@@ -357,6 +357,8 @@ pub struct WorkflowState {
     /// Held while a shared flow's start checks for a run and starts one: two triggers at once
     /// start one run.
     pub(crate) shared_flow_starts: Mutex<()>,
+    /// `run-ended` triggers a stop run already going answered: its end starts one follow-up.
+    pub(crate) stop_reruns: Mutex<crate::processes::StopReruns>,
     /// The shared flows (id, version) already reported off by this process: said once each.
     pub(crate) shared_flows_reported_off:
         Mutex<std::collections::BTreeSet<(String, Option<String>)>>,
@@ -473,6 +475,7 @@ impl Workflows {
             repo_registry: Mutex::new(None),
             process_control: Mutex::new(None),
             shared_flow_starts: Mutex::new(()),
+            stop_reruns: Mutex::default(),
             shared_flows_reported_off: Mutex::default(),
             project_host: Mutex::new(None),
             kicker: Mutex::new(None),

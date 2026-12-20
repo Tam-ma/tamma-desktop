@@ -13,7 +13,8 @@
 //! Floors that hold whatever the flow asks:
 //! - a process is signalled only when its id, its start time **and** the boot both match the
 //!   record, checked again right before each signal: a reused id, or an id from another boot,
-//!   never matches; on Linux the signal goes through a pidfd opened before that check;
+//!   never matches (a record from another boot is closed as gone only when no process with its
+//!   id and start time runs); on Linux the signal goes through a pidfd opened before that check;
 //! - only a record of the run's own project, never a process Tamma did not record (there is no
 //!   way to name a process except by its record);
 //! - never process 0 or 1, and never the daemon itself;
@@ -79,6 +80,7 @@ pub const LIST: crate::shared_flows::Primitive = crate::shared_flows::Primitive 
     mutating: false,
     title: "List the processes Tamma recorded for the project",
     outcomes: &[outcome::LISTED],
+    after: &[],
 };
 
 /// `processes.stop`: stopping Tamma's own recorded processes (owner dial: never asks).
@@ -88,6 +90,7 @@ pub const STOP: crate::shared_flows::Primitive = crate::shared_flows::Primitive 
     mutating: true,
     title: "Stop the processes Tamma's runs left behind?",
     outcomes: &[outcome::DONE],
+    after: &["processes.list"],
 };
 
 /// `processes.report`: the run's result in counts.
@@ -97,6 +100,7 @@ pub const REPORT: crate::shared_flows::Primitive = crate::shared_flows::Primitiv
     mutating: false,
     title: "Report the processes Tamma stopped",
     outcomes: &[outcome::STOPPED, outcome::PARTIAL, outcome::NOTHING],
+    after: &["processes.stop"],
 };
 
 /// The trigger a run's end starts the flow with.
@@ -161,8 +165,13 @@ pub struct StopParams {
     /// How long to wait for the kill to show.
     pub kill_confirm_ms: u64,
     /// A record whose process this step cannot verify (the OS cannot say whether it is still
-    /// the one Tamma started) is closed, unsignalled, once it is this old.
+    /// the one Tamma started) is closed, unsignalled, once it has been unverifiable this long.
     pub unverifiable_max_age_ms: u64,
+    /// How many times one step lists, the first included: later passes pick up records a run
+    /// that ended meanwhile left open.
+    pub max_passes: u32,
+    /// Every wait of one step together.
+    pub total_wait_ms: u64,
 }
 
 impl StopParams {
@@ -173,6 +182,10 @@ impl StopParams {
             unverifiable_max_age_ms: self
                 .unverifiable_max_age_ms
                 .clamp(MIN_UNVERIFIABLE_AGE_MS, CEILINGS.unverifiable_max_age_ms),
+            max_passes: self.max_passes.clamp(1, CEILINGS.passes),
+            total_wait_ms: self
+                .total_wait_ms
+                .clamp(MIN_GRACE_MS, CEILINGS.total_stop_ms),
             ..*self
         }
     }
@@ -427,7 +440,7 @@ pub enum Stopped {
     Stopped,
     /// It was still running after the wait and was ended.
     Killed,
-    /// It had already ended (or was recorded under another boot).
+    /// It had already ended (or was recorded under another boot and is not running).
     AlreadyGone,
     /// Another process now has its id (a different start time): left alone.
     Reused,
@@ -659,8 +672,16 @@ fn check(control: &dyn ProcessControl, row: &RecordedRow, boot: Option<&str>) ->
         return Check::Done(Stopped::Refused);
     }
     match (row.boot_id.as_deref(), boot) {
-        // Recorded under another boot: that process ended with it.
-        (Some(then), Some(now)) if then != now => return Check::Done(Stopped::AlreadyGone),
+        // Recorded under another boot: that process ended with it, unless a process with its
+        // id and start time still runs. The boot id then changed under it (macOS derives it
+        // from the clock), so it cannot be matched: left alone, its record open.
+        (Some(then), Some(now)) if then != now => {
+            return Check::Done(if control.seen(row.pid) == Seen::Alive(row.start_time) {
+                Stopped::Unverifiable
+            } else {
+                Stopped::AlreadyGone
+            })
+        }
         (Some(_), Some(_)) => {}
         _ => return Check::Done(Stopped::Unverifiable),
     }
@@ -1061,7 +1082,7 @@ impl Workflows {
             .map(|ids| ids.iter().filter_map(Value::as_i64).collect())
             .unwrap_or_default();
         let control = self.process_control();
-        let mut budget = StopBudget::new(CEILINGS.total_stop_ms);
+        let mut budget = StopBudget::new(ask.total_wait_ms);
         let mut tried = BTreeSet::new();
         let mut counts = serde_json::Map::new();
         let mut passes = 0;
@@ -1072,7 +1093,7 @@ impl Workflows {
                 let n = counts.entry(how.as_str()).or_insert(json!(0));
                 *n = json!(n.as_u64().unwrap_or(0) + 1);
             }
-            if passes >= CEILINGS.passes {
+            if passes >= ask.max_passes {
                 break;
             }
             // A run that ended meanwhile joined this run of the flow: its records are new.
@@ -1090,6 +1111,8 @@ impl Workflows {
                 "kill_after_grace": ask.kill_after_grace,
                 "kill_confirm_ms": ask.kill_confirm_ms,
                 "unverifiable_max_age_ms": ask.unverifiable_max_age_ms,
+                "max_passes": ask.max_passes,
+                "total_wait_ms": ask.total_wait_ms,
             },
         })))
     }
@@ -1184,7 +1207,7 @@ impl Workflows {
         let now_ms = self.now_ms();
         let now = crate::service::rfc3339_ms(now_ms);
         let max_age = i64::try_from(ask.unverifiable_max_age_ms).unwrap_or(i64::MAX);
-        let recorded_by = crate::service::rfc3339_ms(now_ms.saturating_sub(max_age));
+        let unverifiable_by = crate::service::rfc3339_ms(now_ms.saturating_sub(max_age));
         self.tx(|tx| {
             for (row, how) in &outcomes {
                 if let Some(end) = how.end() {
@@ -1200,15 +1223,29 @@ impl Workflows {
                     .tag("projectId", &wf.project_id)
                     .tag("workflowId", &wf.workflow_id)
                     .emit(tx)?;
-                // Unverifiable for longer than the flow allows: the record is closed, the
-                // process left as it is. Timestamps are UTC RFC 3339, so text order is time
-                // order.
-                if *how == Stopped::Unverifiable
-                    && tx.execute(
-                        "UPDATE recorded_processes SET ended_at = ?2, end_reason = 'aged_out'
-                         WHERE id = ?1 AND ended_at IS NULL AND recorded_at <= ?3",
-                        params![row.id, now, recorded_by],
-                    )? == 1
+                // Unverifiable for longer than the flow allows, counted from the first time
+                // it could not be verified: the record is closed, the process left as it is.
+                // A read that verifies the process starts the count again. Timestamps are UTC
+                // RFC 3339, so text order is time order.
+                if *how != Stopped::Unverifiable {
+                    tx.execute(
+                        "UPDATE recorded_processes SET unverifiable_since = NULL
+                         WHERE id = ?1 AND ended_at IS NULL",
+                        [row.id],
+                    )?;
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE recorded_processes
+                     SET unverifiable_since = COALESCE(unverifiable_since, ?2)
+                     WHERE id = ?1 AND ended_at IS NULL",
+                    params![row.id, now],
+                )?;
+                if tx.execute(
+                    "UPDATE recorded_processes SET ended_at = ?2, end_reason = 'aged_out'
+                     WHERE id = ?1 AND ended_at IS NULL AND unverifiable_since <= ?3",
+                    params![row.id, now, unverifiable_by],
+                )? == 1
                 {
                     let mut p = payload(row);
                     p["maxAgeMs"] = json!(ask.unverifiable_max_age_ms);
@@ -1295,31 +1332,99 @@ impl Workflows {
                 return;
             }
         };
-        // Driven in the background when the host has a driver; inline otherwise.
-        let background = self.has_kicker();
+        self.start_stop_on_run_end(&project);
+    }
+
+    /// Starts the stop flow for `project` on `run-ended`. A run of it already going answers
+    /// the trigger, but may have listed before this run ended: the trigger then waits for that
+    /// run's end, which starts one follow-up for all that wait ([`Self::stop_rerun_after`]).
+    fn start_stop_on_run_end(&self, project: &str) {
+        // Waiting before the start looks for a run already going: one that answers it is live
+        // after this, so its end finds this trigger.
+        let trigger = crate::service::lock(&self.stop_reruns).wait(project);
         let started = self.shared_flow_run(
             json!({
                 "flow_id": STOP_FLOW,
                 "project_id": project,
                 "trigger": RUN_ENDED,
-                "wait": !background,
+                "wait": false,
             }),
             "tamma:run-end",
         );
-        match started {
-            Ok(reply) if background => {
-                if let Some(id) = reply["workflow_id"].as_str() {
+        if started.as_ref().is_ok_and(|r| r["joined"] == true) {
+            return;
+        }
+        // A run of its own (or none, for the reason given) answers it: nothing waits.
+        crate::service::lock(&self.stop_reruns).drop_one(trigger);
+        let driven = started.and_then(|reply| match reply["workflow_id"].as_str() {
+            Some(id) if reply["skipped"] == false => {
+                // Driven in the background when the host has a driver; inline otherwise.
+                if self.has_kicker() {
                     self.kick(id);
+                    Ok(())
+                } else {
+                    self.drive(id).map(drop)
                 }
             }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(
-                    code = e.stable_code().unwrap_or("internal"),
-                    "process stop did not start"
-                );
-            }
+            _ => Ok(()),
+        });
+        if let Err(e) = driven {
+            tracing::warn!(
+                code = e.stable_code().unwrap_or("internal"),
+                "process stop did not run"
+            );
         }
+    }
+
+    /// After a stop run ends: one follow-up for the triggers that waited for it, if any.
+    pub(crate) fn stop_rerun_after(&self, workflow_id: &str) {
+        let project: Result<Option<String>> = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT project_id FROM workflows WHERE workflow_id = ?1 AND definition_id = ?2",
+                params![workflow_id, STOP_FLOW],
+                |r| r.get(0),
+            )
+            .optional()?)
+        });
+        match project {
+            Ok(Some(project)) => {
+                if crate::service::lock(&self.stop_reruns).take(&project) {
+                    self.start_stop_on_run_end(&project);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(
+                code = e.stable_code().unwrap_or("internal"),
+                "the follow-up of a stop run was not read"
+            ),
+        }
+    }
+}
+
+/// `run-ended` triggers that came while a stop run of their project went on, until it ends.
+#[derive(Debug, Default)]
+pub(crate) struct StopReruns {
+    next: u64,
+    waiting: Vec<(u64, String)>,
+}
+
+impl StopReruns {
+    /// Adds one trigger of `project`; its ticket.
+    fn wait(&mut self, project: &str) -> u64 {
+        self.next += 1;
+        self.waiting.push((self.next, project.to_owned()));
+        self.next
+    }
+
+    fn drop_one(&mut self, ticket: u64) {
+        self.waiting.retain(|(t, _)| *t != ticket);
+    }
+
+    /// Takes every trigger of `project`; whether there was one.
+    fn take(&mut self, project: &str) -> bool {
+        let before = self.waiting.len();
+        self.waiting.retain(|(_, p)| p != project);
+        self.waiting.len() != before
     }
 }
 
@@ -1437,6 +1542,8 @@ mod tests {
         kill_after_grace: true,
         kill_confirm_ms: 2_000,
         unverifiable_max_age_ms: 86_400_000,
+        max_passes: 3,
+        total_wait_ms: 40_000,
     };
 
     fn row(pid: u32, start: u64, group: bool) -> RecordedRow {
@@ -1489,13 +1596,20 @@ mod tests {
 
     #[test]
     fn a_record_from_another_boot_is_gone_and_an_unknown_boot_is_never_signalled() {
-        // The machine restarted since: whatever has the id now is not the recorded process.
-        let mut os = Fake::alive(111);
+        // The machine restarted since: a process with the id but another start time, or none,
+        // is not the recorded one.
+        let mut os = Fake::alive(222);
         os.boot = Some("boot-2".into());
-        assert_eq!(
-            stop_one(&os, &row(4242, 111, false), &ASK),
-            Stopped::AlreadyGone
-        );
+        let old = row(4242, 111, false);
+        assert_eq!(stop_one(&os, &old, &ASK), Stopped::AlreadyGone);
+        for now in [Seen::Gone, Seen::Unknown] {
+            *os.now.lock().unwrap() = now;
+            assert_eq!(stop_one(&os, &old, &ASK), Stopped::AlreadyGone, "{now:?}");
+        }
+        // The same id and start time still run: the boot id changed under the process, so its
+        // record is not closed as gone, and nothing is signalled.
+        *os.now.lock().unwrap() = Seen::Alive(111);
+        assert_eq!(stop_one(&os, &old, &ASK), Stopped::Unverifiable);
         // This boot cannot be read: nothing can be matched.
         os.boot = None;
         assert_eq!(
@@ -1784,6 +1898,8 @@ mod tests {
             kill_after_grace: true,
             kill_confirm_ms: u64::MAX,
             unverifiable_max_age_ms: u64::MAX,
+            max_passes: u32::MAX,
+            total_wait_ms: u64::MAX,
         }
         .clamped();
         assert_eq!(ask.grace_ms, CEILINGS.grace_ms);
@@ -1792,6 +1908,8 @@ mod tests {
             ask.unverifiable_max_age_ms,
             CEILINGS.unverifiable_max_age_ms
         );
+        assert_eq!(ask.max_passes, CEILINGS.passes);
+        assert_eq!(ask.total_wait_ms, CEILINGS.total_stop_ms);
         // No grace at all is not a stop that asks first: the floor holds.
         let ask = StopParams { grace_ms: 0, ..ASK }.clamped();
         assert_eq!(ask.grace_ms, MIN_GRACE_MS);
@@ -1802,6 +1920,14 @@ mod tests {
         }
         .clamped();
         assert_eq!(ask.unverifiable_max_age_ms, MIN_UNVERIFIABLE_AGE_MS);
+        // At least one pass, and at least the grace floor to wait in.
+        let ask = StopParams {
+            max_passes: 0,
+            total_wait_ms: 0,
+            ..ASK
+        }
+        .clamped();
+        assert_eq!((ask.max_passes, ask.total_wait_ms), (1, MIN_GRACE_MS));
         let list = ListParams {
             kinds: vec![ProcessKind::Preview],
             max_processes: u32::MAX,
