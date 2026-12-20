@@ -37,6 +37,10 @@ and tries again without the Azure mirror.
   download only, never around dpkg.
 - Do not compare `cargo test`'s printed totals with nextest's: tests that rerun their own binary
   print a second total. Compare by binary and test name.
+- nextest marked two sandbox tests leaky that `cargo test` had passed without a word
+  (`a_holder_that_does_not_identify_itself_is_refused`, `other_processes_are_out_of_sight`). Each
+  killed only a shell it had started, and the shell's `sleep` kept the test's output open. They
+  now start the shell in its own process group and kill the group.
 
 ## Keep doing
 Before raising a limit, compare the shard times with the table. Over 60% of the limit, add a shard.
