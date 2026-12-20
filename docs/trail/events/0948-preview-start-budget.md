@@ -2,7 +2,7 @@
 schema: 1
 kind: pr
 pr: 948
-title: Visual verify takes its preview start budget from the service limits
+title: The flow sets visual verify's preview start budget, clamped in code
 date: 2026-12-20
 session: 46435465-70e8-4a73-9ed7-e5fa7b9b74d8
 agent: claude-code
@@ -15,9 +15,11 @@ row on #915's Windows shard 5 ("approved head1 script should have run", 18.6 to 
 command is `npm.cmd run start` (cmd, then npm, then cmd, then `node approved.js`). Under
 shard-5 load that chain took more than 15 s to reach the script, so the tree was stopped before
 node wrote the marker. The static page fallback then served, and the step still ended `Done`.
-The budget is now `Limits::preview_start_timeout`, still 15 s by default. The r6 test gives it
-120 s, so it waits for the command to exit. A new test runs a script that writes its marker
-only after the default budget.
+The budget is now the flow's `visual_verify.preview_start_timeout_secs` (the workflow
+params already reach `run_visual_verify`). It is 15 s when unset and is clamped in code to
+between 1 s and a 10 min ceiling. The r6 test asks for the ceiling, so it waits for its script
+to exit. A new 3 s test gives a 1 s budget to a script that writes its marker at 3 s. The old
+fixed 15 s would have let it run.
 
 ## What we learned
 - Load alone did not reproduce it. Alone, under `cargo test` or nextest, the chain reached the
@@ -29,8 +31,13 @@ only after the default budget.
   worktree, the manifest scan deadline. A test that needs one path must check for that path.
 - A test whose subject must run to its end should wait for its exit, under a budget no runner
   reaches, not race the product's wall-clock default.
+- Owner rule: never hard-code what can be a flow. A time budget is policy, so it travels on
+  the flow's own carrier. Code keeps a hard ceiling: a flow may set less, never more.
+- To prove a budget is honoured, give it a short value and a subject that outlives it. That
+  takes seconds. A subject that outlives the default takes as long as the default.
 
 ## Open
+Project settings cannot set the budget yet: `project.visual_verify` takes only a mode.
 An approved auto-detected preview that neither serves nor exits within the budget falls back
 to the static page. Only a tracing warning records it, so the person is not told their dev
 server did not come up.
