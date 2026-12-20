@@ -433,12 +433,22 @@ fn each_busy_process_is_tied_to_what_started_it_as_this_project_may_see_it() {
 fn each_agent_turn_is_tied_to_the_project_its_turn_is_for() {
     let (h, _repo) = Harness::new().with_git();
     let wf = open(&h);
-    let os = Os::with(&[(AGENT, 222), (OTHERS_AGENT, 333)]);
+    let os = Os::with(&[
+        (AGENT, 222),
+        (OTHERS_AGENT, 333),
+        (STRANGER, 444),
+        (OTHERS, 555),
+    ]);
     use_os(&wf, &os);
     gate(
         &wf,
         Machine::new(LoadReading {
-            busiest: Ok(vec![busy(AGENT), busy(OTHERS_AGENT)]),
+            busiest: Ok(vec![
+                busy(AGENT),
+                busy(OTHERS_AGENT),
+                busy(STRANGER),
+                busy(OTHERS),
+            ]),
             ..calm()
         }),
         flows(),
@@ -463,11 +473,18 @@ fn each_agent_turn_is_tied_to_the_project_its_turn_is_for() {
         let _turn = tamma_core::agent_pids::enter_turn("turn-theirs");
         agents.register(OTHERS_AGENT)
     };
+    // An agent started outside any turn, and one whose turn neither the registry nor a run
+    // knows: agent turns of no known run.
+    let _no_turn = agents.register(STRANGER);
+    let _gone = {
+        let _turn = tamma_core::agent_pids::enter_turn("turn-gone");
+        agents.register(OTHERS)
+    };
     let run = check(&wf, "person-request");
     let read = &run["outputs"]["read"];
     assert_eq!(
         read["owners"],
-        json!({"agent_turn": 1, "other_project": 1}),
+        json!({"agent_turn": 3, "other_project": 1}),
         "{read}"
     );
     assert!(read["busiest"]
