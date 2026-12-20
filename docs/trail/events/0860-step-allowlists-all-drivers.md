@@ -74,12 +74,25 @@ now print each decision against the 100 ms target and assert only a 2 s regressi
 - An act's payload keeps only the fields its type lists (`act_events.rs`); any other field is
   stored under `dropped`. A new field (here `file` on `ACT.STATE.WRITTEN`) has to be added to
   that list, or a test matching on it sees no events.
-- `fs.write` is level 1, at or under `act_own`'s `COALESCE_MAX_LEVEL` (3), so its acts fold by
-  level whatever `fold` says: a mutant flipping `fold` for failures survives as equivalent.
-- `held_tool_call_bounded_recovery_never_blocks…` assumed a clear allow holds the writer lock;
-  since point (a) it does not. On a slow worker it recovered the journaled allow and failed on
-  timing alone. It now holds the writer with a refusal, which is committed before it is
-  answered.
+- `fs.write` is level 25 in the action matrix, above `act_own`'s `COALESCE_MAX_LEVEL` (3), so
+  only `fold: true` folds its acts. An earlier note here called a mutant flipping `fold` for
+  failures equivalent; it was wrong (shepherd ruling). It survived because `act_own::collect()`
+  gives every act level 1, which folds by level. Tests that count folded acts use
+  `collect_with_levels` with the matrix's real levels.
+- The bounded-recovery test assumed a clear allow holds the writer lock; since point (a) it
+  does not. On a slow worker it recovered the journaled allow and failed on timing alone. It now
+  holds the writer with a refusal, which is committed before it is answered, and is named for
+  what it checks: the denial arrives within its wall time while the writer is held.
+- `provisional` was never written by any released version (migration 20 is new in this PR), so
+  it was removed from migration 20's CHECK in place, with its unreachable handling.
+- A park is cut back to its length before the write when the write fails part-way, as a
+  journal append is. On Windows an append-only handle cannot `set_len`, so the park file opens
+  for write and seeks to the end.
+- The desktop composer test failed once on a Windows runner that was about 7× slow across the
+  whole job (pnpm install 2.4×, a registry-only test 6×, the lib suite 61.7 s against 8.7 s).
+  Nothing on the chat path waited longer: the test gave the whole chat 10 s of wall clock. It
+  now waits for the chat itself to end, which the turn's own waits bound, and reports whether
+  its poll acted first.
 - Windows failed two note tests that Linux and macOS passed: the writer flips the trouble flag,
   then stores its Orchestrator notes, and the tests counted notes right after seeing the flag.
   Windows' scheduling lost that race. The product order is right (approvals stop before a

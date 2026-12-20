@@ -6943,6 +6943,7 @@
       "count": 1,
       "events": [
         "DEVRUN.RUN.ANSWERED",
+        "RED.EDIT.RESOLVED",
         "REVIEW.LOOP.RESOLVED"
       ],
       "file": "crates/tamma-workflows/src/devruns/driver.rs",

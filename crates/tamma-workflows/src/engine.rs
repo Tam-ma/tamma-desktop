@@ -7604,7 +7604,7 @@ impl Workflows {
     /// Reads a durably committed terminal held-tool decision (`state` in `"proceed"` | `"refuse"` |
     /// `"expired"`) from the indexed `held_tool_decisions` table using the dedicated read-only WAL
     /// connection, strictly bounded by `deadline` (never blocking on the writer connection mutex
-    /// and never turning a `'provisional'` or `'escalated'` row into `Proceed`).
+    /// and never answering an open `'escalated'` row).
     pub fn lookup_held_tool_decision_until(
         &self,
         decision_key: &str,
@@ -7652,8 +7652,7 @@ impl Workflows {
                         .unwrap_or_else(|| "Denied by durable orchestrator decision.".to_owned()),
                     decision_ms,
                 })),
-                // Provisional and escalated states are non-terminal: durable recovery MUST NEVER
-                // turn an unfinalized or expired provisional decision into Proceed.
+                // `escalated`: asked and not answered yet, so nothing to recover.
                 _ => Ok(None),
             }
         })?;

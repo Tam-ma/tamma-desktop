@@ -568,8 +568,17 @@ pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Installs a sink that collects every event, for tests. Hold [`test_lock`] while using it.
+/// Every action id has level 1 here, so every act may be coalesced: a test of folding (or of
+/// an act that must not fold) uses [`collect_with_levels`] with the shipped matrix's level.
 #[cfg(any(test, feature = "test-fixtures"))]
 pub fn collect() -> (SinkGuard, Arc<Mutex<Vec<OwnEvent>>>) {
+    collect_with_levels(|_| Some(1))
+}
+
+/// [`collect`] with the action ids' levels given by `levels` (for example the shipped
+/// matrix's level for the one id a test records), so coalescing behaves as it does for real.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn collect_with_levels(levels: Levels) -> (SinkGuard, Arc<Mutex<Vec<OwnEvent>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let into = seen.clone();
     lock(&shared().limiter).keys.clear();
@@ -580,7 +589,7 @@ pub fn collect() -> (SinkGuard, Arc<Mutex<Vec<OwnEvent>>>) {
             lock(&into).extend(batch);
             Ok(())
         }),
-        |_| Some(1),
+        levels,
     );
     (guard, seen)
 }

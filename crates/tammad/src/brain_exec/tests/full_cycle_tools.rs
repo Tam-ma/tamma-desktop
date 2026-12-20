@@ -351,21 +351,41 @@ fn held_audit_payloads(w: &super::triage_run::World) -> Vec<Value> {
     .collect()
 }
 
-/// The `DECISION.HELD.DENIED` payload recorded for one gate's decision key.
-pub(super) fn held_denied_payload(w: &super::triage_run::World, decision_key: &str) -> Value {
+/// The `DECISION.HELD.DENIED` payload and tags recorded for one gate's decision key.
+pub(super) fn held_denied_event(
+    w: &super::triage_run::World,
+    decision_key: &str,
+) -> (Value, Vec<(String, String)>) {
     w.wf.flush();
     let conn = rusqlite::Connection::open(&w.workflows_db).unwrap();
     let mut stmt = conn
-        .prepare("SELECT payload FROM outbox WHERE event_type = 'DECISION.HELD.DENIED' ORDER BY id")
+        .prepare(
+            "SELECT payload, tags FROM outbox WHERE event_type = 'DECISION.HELD.DENIED' \
+             ORDER BY id",
+        )
         .unwrap();
-    let found: Vec<Value> = stmt
-        .query_map([], |r| r.get::<_, String>(0))
+    let found: Vec<(Value, Vec<(String, String)>)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         .unwrap()
-        .map(|raw| serde_json::from_str::<Value>(&raw.unwrap()).unwrap())
-        .filter(|p| p["decisionKey"] == decision_key)
+        .map(|row| {
+            let (payload, tags) = row.unwrap();
+            (
+                serde_json::from_str::<Value>(&payload).unwrap(),
+                serde_json::from_str::<Vec<(String, String)>>(&tags).unwrap(),
+            )
+        })
+        .filter(|(p, _)| p["decisionKey"] == decision_key)
         .collect();
     assert_eq!(found.len(), 1, "{decision_key}: {found:?}");
     found[0].clone()
+}
+
+/// The tags a held denial of `row`'s run carries.
+pub(super) fn run_tags(row: &WorkflowRow) -> Vec<(String, String)> {
+    vec![
+        ("projectId".to_owned(), row.project_id.clone()),
+        ("workflowId".to_owned(), row.workflow_id.clone()),
+    ]
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1577,11 +1597,15 @@ async fn held_early_denials_are_written_before_they_are_answered() {
         written(&gate),
         tamma_providers::turns::WORKFLOW_SLEEP_REFUSAL
     );
-    let event = held_denied_payload(&w, gate.decision_key());
+    let (event, tags) = held_denied_event(&w, gate.decision_key());
     assert_eq!(event["state"], "refuse");
     assert_eq!(
         event["reason"],
         tamma_providers::turns::WORKFLOW_SLEEP_REFUSAL
+    );
+    assert!(
+        tags.is_empty(),
+        "a call outside any run has no run tags: {tags:?}"
     );
 
     // A cancelled step: expired, and written.
@@ -1592,7 +1616,29 @@ async fn held_early_denials_are_written_before_they_are_answered() {
     let (decision, _) = handler(cancel).decide_outside_allowlist(&req, &violation, &gate);
     assert!(!decision.is_allow(), "{decision:?}");
     assert_eq!(written(&gate), "the step was cancelled");
-    let event = held_denied_payload(&w, gate.decision_key());
+    let (event, tags) = held_denied_event(&w, gate.decision_key());
     assert_eq!(event["state"], "expired");
     assert_eq!(event["reason"], "the step was cancelled");
+    assert!(
+        tags.is_empty(),
+        "a call outside any run has no run tags: {tags:?}"
+    );
+
+    // Inside a run, both denials carry its tags.
+    let row = w.executor("acme/gridcalc#140").workflow.clone().unwrap();
+    let in_run = |cancel: tokio_util::sync::CancellationToken| BrainStepApprovals {
+        workflow: Some(row.clone()),
+        ..handler(cancel)
+    };
+    let (req, violation) = call("ScheduleWakeup");
+    let gate = ApprovalGate::new();
+    let _ = in_run(tokio_util::sync::CancellationToken::new())
+        .decide_outside_allowlist(&req, &violation, &gate);
+    assert_eq!(held_denied_event(&w, gate.decision_key()).1, run_tags(&row));
+    let (req, violation) = call("Bash");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    let gate = ApprovalGate::new();
+    let _ = in_run(cancel).decide_outside_allowlist(&req, &violation, &gate);
+    assert_eq!(held_denied_event(&w, gate.decision_key()).1, run_tags(&row));
 }

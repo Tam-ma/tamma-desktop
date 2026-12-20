@@ -353,7 +353,7 @@ One per write of one of Tamma's own state files. Two kinds of write record it:
   disk, so a machine crash or power loss can lose the line (a killed process cannot). A failed
   journal append is cut back to the length the journal had before it. A parked line is fsynced;
   when the fsync fails the line may still be in the file, and the retry syncs it without writing
-  it again.
+  it again. A parked write that fails part-way is cut back, as a journal append is.
 
 Not recorded, by design: the journal's truncation once all its records are in the store
 (`written`) and its rewrite at start (`rewrite_journal`). Neither adds a decision: one drops
@@ -379,8 +379,10 @@ retried every 250 ms). A failure never folds into a success.
   was; the temporary file is removed, and when it cannot be, the write's error says so.
 - **Journal append:** `ok` means the line was written, though not fsynced. `failed` means it
   was not kept: the journal was cut back.
-- **Parked line:** `ok` means it is written and fsynced. `failed` means the open, write or
-  fsync failed; after a failed fsync the line may still be in the file.
+- **Parked line:** `ok` means it is written and fsynced. A retry that finds its line already
+  in the file (after a failed fsync) only syncs it, and records `ok` with that line's byte
+  count. `failed` means the open, write or fsync failed. A write that fails part-way is cut
+  back, so the file only holds whole lines; after a failed fsync the line may still be there.
 
 Gate fields: `actionId` `fs.write`, `level` its level in the shipped matrix, `decision` `auto`,
 `decidedBy` and `actor` `tamma` (stored small, as on Tamma's other own acts), and `coalesced` on

@@ -740,13 +740,13 @@ fn migrate_19(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
 }
 
 /// Schema 20: indexed durable state table for held out-of-allowlist tool decisions so bounded
-/// recovery reads O(1) by `decision_key` on a separate read connection and never confuses an
-/// uncommitted or expired provisional decision with `proceed`.
+/// recovery reads O(1) by `decision_key` on a separate read connection. A row is open
+/// (`escalated`: asked, not answered) or terminal; recovery answers only a terminal one.
 fn migrate_20(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS held_tool_decisions (
              decision_key TEXT PRIMARY KEY,
-             state TEXT NOT NULL CHECK (state IN ('provisional', 'proceed', 'refuse', 'expired', 'escalated')),
+             state TEXT NOT NULL CHECK (state IN ('proceed', 'refuse', 'expired', 'escalated')),
              decider TEXT NOT NULL,
              reason TEXT,
              decision_ms INTEGER NOT NULL,

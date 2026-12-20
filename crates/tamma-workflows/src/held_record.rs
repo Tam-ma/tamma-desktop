@@ -169,10 +169,19 @@ pub(crate) struct HeldRecorder {
     /// Test-only: a park's fsync fails (after its line was written).
     #[cfg(any(test, feature = "test-fixtures"))]
     fail_park_syncs: AtomicBool,
+    /// Test-only: a park writes half its line, then fails (a full disk).
+    #[cfg(any(test, feature = "test-fixtures"))]
+    tear_parks: AtomicBool,
     /// Test-only: how long each Orchestrator note waits before it is stored (milliseconds), so a
     /// test cannot pass by reading notes before the writer has stored them.
     #[cfg(feature = "test-fixtures")]
     note_delay_ms: std::sync::atomic::AtomicU64,
+    /// Test-only: notes refused by the injected failure, and notes stored, by kind: what a test
+    /// waits on instead of a sleep.
+    #[cfg(feature = "test-fixtures")]
+    note_failures: std::sync::atomic::AtomicUsize,
+    #[cfg(feature = "test-fixtures")]
+    notes_stored: Mutex<HashMap<String, usize>>,
 }
 
 impl HeldRecorder {
@@ -208,8 +217,14 @@ impl HeldRecorder {
             fail_notes: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-fixtures"))]
             fail_park_syncs: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-fixtures"))]
+            tear_parks: AtomicBool::new(false),
             #[cfg(feature = "test-fixtures")]
             note_delay_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "test-fixtures")]
+            note_failures: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "test-fixtures")]
+            notes_stored: Mutex::new(HashMap::new()),
         }
     }
 
@@ -341,18 +356,28 @@ impl HeldRecorder {
     }
 
     /// Moves `record` to the dead-letter file (fsynced). On success it is off the queue and
-    /// will never be written or queued again. A retry after a failed fsync may find its line
-    /// already in the file: it syncs it, never writes it twice.
+    /// will never be written or queued again. A write that fails part-way (a full disk) is cut
+    /// back, as a journal append is, so the file only holds whole lines. A retry after a failed
+    /// fsync may find its line already in the file: it syncs it, never writes it twice.
     fn park(&self, record: &HeldRecord) -> std::io::Result<()> {
         let line = line_of(record);
         let parked = (|| {
             let already = self.parked_keys().contains(&record.decision_key);
+            // `write` and a seek to the end, not `append`: on Windows an append-only handle
+            // cannot cut the file back (`set_len`).
             let mut f = std::fs::OpenOptions::new()
                 .create(true)
-                .append(true)
+                .write(true)
+                .truncate(false)
                 .open(&self.parked_path)?;
             if !already {
-                f.write_all(&line)?;
+                let before = f.seek(SeekFrom::End(0))?;
+                if let Err(e) = self.write_parked_line(&mut f, &line) {
+                    if let Err(cut) = f.set_len(before) {
+                        tracing::warn!(error = %cut, "cutting a torn parked-record write failed");
+                    }
+                    return Err(e);
+                }
             }
             self.sync_parked(&f)
         })();
@@ -368,6 +393,15 @@ impl HeldRecorder {
         drop(q);
         self.written(&record.decision_key);
         Ok(())
+    }
+
+    fn write_parked_line(&self, f: &mut std::fs::File, line: &[u8]) -> std::io::Result<()> {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        if self.tear_parks.load(Ordering::Acquire) {
+            f.write_all(&line[..line.len() / 2])?;
+            return Err(std::io::Error::other("injected torn parked-record write"));
+        }
+        f.write_all(line)
     }
 
     fn sync_parked(&self, f: &std::fs::File) -> std::io::Result<()> {
@@ -474,6 +508,18 @@ impl HeldRecorder {
         self.fail_commits.store(fail, Ordering::Release);
     }
 
+    /// Test-only: notes the injected failure refused so far.
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn note_failures_for_tests(&self) -> usize {
+        self.note_failures.load(Ordering::Acquire)
+    }
+
+    /// Test-only: notes of `kind` stored so far.
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn notes_stored_for_tests(&self, kind: &str) -> usize {
+        lock(&self.notes_stored).get(kind).copied().unwrap_or(0)
+    }
+
     /// Test-only: every Orchestrator note waits `delay` before it is stored.
     #[cfg(feature = "test-fixtures")]
     pub(crate) fn set_note_delay_for_tests(&self, delay: Duration) {
@@ -509,10 +555,18 @@ impl HeldRecorder {
         Ok(())
     }
 
+    #[cfg(feature = "test-fixtures")]
     fn injected_note_failure(&self) -> bool {
-        #[cfg(feature = "test-fixtures")]
-        return self.fail_notes.load(Ordering::Acquire);
-        #[cfg(not(feature = "test-fixtures"))]
+        let fail = self.fail_notes.load(Ordering::Acquire);
+        if fail {
+            self.note_failures.fetch_add(1, Ordering::AcqRel);
+        }
+        fail
+    }
+
+    #[cfg(not(feature = "test-fixtures"))]
+    #[allow(clippy::unused_self)]
+    fn injected_note_failure(&self) -> bool {
         false
     }
 
@@ -939,6 +993,12 @@ fn note(store: &Arc<WorkflowStore>, workflow_id: &str, kind: &str, text: &str) -
     });
     match stored {
         Ok(_) => {
+            #[cfg(feature = "test-fixtures")]
+            {
+                *lock(&store.held.notes_stored)
+                    .entry(kind.to_owned())
+                    .or_default() += 1;
+            }
             WorkflowStore::schedule_flush(store);
             true
         }
@@ -1059,6 +1119,18 @@ mod tests {
             .collect()
     }
 
+    /// The shipped matrix's level, as the daemon's sink gives it: `fs.write` is above
+    /// `COALESCE_MAX_LEVEL`, so only an act marked foldable folds.
+    fn matrix_level(action_id: &str) -> Option<u8> {
+        tamma_decide::matrix::effective_level(action_id).map(|(level, _)| level)
+    }
+
+    #[test]
+    fn fs_write_folds_only_when_its_act_is_marked_foldable() {
+        let level = matrix_level("fs.write").expect("fs.write is in the shipped matrix");
+        assert!(level > tamma_core::act_own::COALESCE_MAX_LEVEL, "{level}");
+    }
+
     fn total(acts: &[(String, u64, bool)], status: &str) -> u64 {
         acts.iter().filter(|a| a.0 == status).map(|a| a.1).sum()
     }
@@ -1068,7 +1140,7 @@ mod tests {
     #[test]
     fn journal_appends_are_recorded_and_a_failure_is_never_folded_into_kept_ones() {
         let _lock = tamma_core::act_own::test_lock();
-        let (sink, seen) = tamma_core::act_own::collect();
+        let (sink, seen) = tamma_core::act_own::collect_with_levels(matrix_level);
         let dir = tempfile::tempdir().unwrap();
         let rec = HeldRecorder::new(dir.path());
         for i in 0..11 {
@@ -1113,7 +1185,7 @@ mod tests {
     #[test]
     fn repeated_failed_parks_fold_into_a_count() {
         let _lock = tamma_core::act_own::test_lock();
-        let (sink, seen) = tamma_core::act_own::collect();
+        let (sink, seen) = tamma_core::act_own::collect_with_levels(matrix_level);
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(DEAD_LETTER_FILE)).unwrap();
         let rec = HeldRecorder::new(dir.path());
@@ -1138,7 +1210,7 @@ mod tests {
     #[test]
     fn a_park_retried_after_a_failed_fsync_writes_its_line_once() {
         let _lock = tamma_core::act_own::test_lock();
-        let (sink, seen) = tamma_core::act_own::collect();
+        let (sink, seen) = tamma_core::act_own::collect_with_levels(matrix_level);
         let dir = tempfile::tempdir().unwrap();
         let rec = HeldRecorder::new(dir.path());
         rec.fail_park_syncs.store(true, Ordering::Release);
@@ -1157,6 +1229,36 @@ mod tests {
         let acts = held_file_acts(&seen, "parked", &rec.parked_file.shown);
         assert_eq!(total(&acts, "failed"), 1, "{acts:?}");
         assert_eq!(total(&acts, "ok"), 1, "{acts:?}");
+    }
+
+    /// A park cut short part-way (a full disk) is cut back: the parked file only ever holds
+    /// whole lines, and the retry writes one that reads back.
+    #[test]
+    fn a_torn_park_is_cut_back_to_whole_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = HeldRecorder::new(dir.path());
+        rec.park(&record("before")).unwrap();
+        let whole = std::fs::read(dir.path().join(DEAD_LETTER_FILE)).unwrap();
+        rec.tear_parks.store(true, Ordering::Release);
+        assert!(rec.park(&record("torn")).is_err());
+        assert_eq!(
+            std::fs::read(dir.path().join(DEAD_LETTER_FILE)).unwrap(),
+            whole,
+            "the half line is cut back"
+        );
+        rec.tear_parks.store(false, Ordering::Release);
+        rec.park(&record("torn")).unwrap();
+        let raw = std::fs::read(dir.path().join(DEAD_LETTER_FILE)).unwrap();
+        let keys: Vec<String> = raw
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                serde_json::from_slice::<HeldRecord>(l)
+                    .expect("every parked line is whole")
+                    .decision_key
+            })
+            .collect();
+        assert_eq!(keys, ["before", "torn"]);
     }
 
     #[test]

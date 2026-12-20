@@ -687,7 +687,7 @@ fn held_tool_call_storage_error_stops_automatic_approvals_until_a_write_succeeds
         other => panic!("no inbox to ask in must refuse: {other:?}"),
     }
     // Told once (the writer stores the note after it flips the flag: wait for the note).
-    notes_once_stored(&h, &wf, "approvals.storage_failed", &row.workflow_id, 1);
+    notes_once_stored(&h, &wf, "approvals.storage_failed", 1, &row.workflow_id, 1);
 
     // Another run, whose own record never failed, is told too when its call is asked instead.
     let other = start_running_workflow(&h, &wf);
@@ -743,7 +743,14 @@ fn held_tool_call_storage_error_stops_automatic_approvals_until_a_write_succeeds
         .authorize_held_tool_call(Some(&row), &read_under_dial("after-recovery"), || false)
         .unwrap();
     assert!(matches!(res, HeldToolDecision::Allow { .. }), "{res:?}");
-    notes_once_stored(&h, &wf, "approvals.storage_recovered", &row.workflow_id, 1);
+    notes_once_stored(
+        &h,
+        &wf,
+        "approvals.storage_recovered",
+        2,
+        &row.workflow_id,
+        1,
+    );
     assert_eq!(notes("approvals.storage_failed"), 1);
     let kept: Vec<_> = h
         .events_of(DECISION_MADE_EVENT)
@@ -1966,11 +1973,36 @@ fn held_tool_call_slow_commit_never_delays_or_changes_an_automatic_allow() {
     }
 }
 
-/// R5-P1: Durable recovery runs on a dedicated WAL read-only connection with O(1) indexed lookup
-/// under ONE absolute caller deadline — even when the writer holds `self.conn` for 1,250 ms,
-/// recovery completes within budget and NEVER turns a `'provisional'` row into `Proceed`.
+/// A held decision's row is open (`escalated`) or terminal (`proceed`, `refuse`, `expired`):
+/// there is no other state for recovery to misread.
 #[test]
-fn held_tool_call_bounded_recovery_never_blocks_on_writer_lock_or_turns_provisional_into_proceed() {
+fn the_held_decision_table_takes_only_open_and_terminal_states() {
+    let h = Harness::new();
+    let _wf = h.open();
+    let conn = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let insert = |key: &str, state: &str| {
+        conn.execute(
+            "INSERT INTO held_tool_decisions
+                 (decision_key, state, decider, reason, decision_ms, updated_at)
+             VALUES (?1, ?2, 'rules', NULL, 0, '2026-12-20T00:00:00Z')",
+            [key, state],
+        )
+    };
+    for state in ["escalated", "proceed", "refuse", "expired"] {
+        insert(state, state).unwrap();
+    }
+    assert!(
+        insert("p", "provisional").is_err(),
+        "provisional is not a state"
+    );
+}
+
+/// R5-P1: Durable recovery runs on a dedicated WAL read-only connection with O(1) indexed lookup
+/// under ONE absolute caller deadline: while the writer holds its connection for 1,250 ms with
+/// a refusal not yet committed, the caller is answered within its bounded wall time, and with a
+/// denial (never an allow).
+#[test]
+fn held_tool_call_bounded_recovery_denies_within_its_wall_time_while_the_writer_is_held() {
     struct WriterHoldingHandler {
         wf: Arc<tamma_workflows::service::Workflows>,
     }
@@ -1991,7 +2023,7 @@ fn held_tool_call_bounded_recovery_never_blocks_on_writer_lock_or_turns_provisio
             // Claim WORKER_WON so the caller enters the bounded recovery path, then hold the
             // writer for 1,250 ms with a decision that is not committed yet. A clear allow takes
             // no writer lock (it is answered at once and journaled, so a late worker's allow is
-            // recovered from the journal: final, not provisional); a refusal is committed
+            // recovered from the journal: it is final); a refusal is committed
             // durably before it is answered, so it is what holds the writer here.
             assert!(gate.try_claim_worker());
             let started = Instant::now();
@@ -2071,7 +2103,8 @@ fn held_tool_call_bounded_recovery_never_blocks_on_writer_lock_or_turns_provisio
     let wall = t0.elapsed();
     assert!(
         !decision.is_allow(),
-        "provisional decision under held writer lock must NEVER recover as AllowOnce: {decision:?}"
+        "a refusal still being committed under the held writer lock must never recover as \
+         AllowOnce: {decision:?}"
     );
     assert!(
         wall < std::time::Duration::from_millis(550),
@@ -2378,29 +2411,32 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// The Orchestrator notes of `kind` on run `workflow_id`, once there are `n`: the writer stores
-/// a note after it flips the trouble flag (and a slow store makes that late), so a test waits for
-/// the note itself, then checks that no extra one follows.
+/// The Orchestrator notes of `kind` on run `workflow_id`, once the writer has stored `n` of
+/// that kind (it stores a note after it flips the trouble flag, and a slow store makes that
+/// late). The count of stored notes of that kind across all runs (`total`), not a sleep, says
+/// when to look; a duplicate shows as more stored than expected.
 fn notes_once_stored(
     h: &Harness,
     wf: &tamma_workflows::service::Workflows,
     kind: &str,
+    total: usize,
     workflow_id: &str,
     n: usize,
 ) -> Vec<Value> {
-    let of = || -> Vec<Value> {
-        h.events_of("ORC.MESSAGE.APPENDED")
-            .into_iter()
-            .filter(|e| e["kind"] == kind && e["workflowId"] == workflow_id)
-            .collect()
-    };
-    wait_until(&format!("{n} {kind} note(s)"), || {
-        wf.flush();
-        of().len() >= n
+    wait_until(&format!("{total} {kind} note(s) stored"), || {
+        wf.held_notes_stored_for_tests(kind) >= total
     });
-    std::thread::sleep(std::time::Duration::from_millis(100));
     wf.flush();
-    let found = of();
+    assert_eq!(
+        wf.held_notes_stored_for_tests(kind),
+        total,
+        "{kind}: stored once each"
+    );
+    let found: Vec<Value> = h
+        .events_of("ORC.MESSAGE.APPENDED")
+        .into_iter()
+        .filter(|e| e["kind"] == kind && e["workflowId"] == workflow_id)
+        .collect();
     assert_eq!(found.len(), n, "{kind}: {found:?}");
     found
 }
@@ -2796,7 +2832,7 @@ fn a_record_that_cannot_be_written_is_parked_and_only_a_probe_ends_the_trouble()
     wait_until("a probe to end the trouble", || {
         !wf.held_storage_trouble_for_tests()
     });
-    let parked = notes_once_stored(&h, &wf, "approvals.record_parked", &row.workflow_id, 1);
+    let parked = notes_once_stored(&h, &wf, "approvals.record_parked", 1, &row.workflow_id, 1);
     assert!(
         parked[0]["text"]
             .as_str()
@@ -2836,23 +2872,25 @@ fn the_recovered_note_is_kept_until_it_is_stored() {
         .authorize_held_tool_call(Some(&row), &read_under_dial("first"), || false)
         .unwrap();
     wait_until("the trouble", || wf.held_storage_trouble_for_tests());
-    notes_once_stored(&h, &wf, "approvals.storage_failed", id, 1);
+    notes_once_stored(&h, &wf, "approvals.storage_failed", 1, id, 1);
 
     wf.fail_held_notes_for_tests(true);
     wf.fail_held_records_for_tests(false);
     wait_until("the trouble to end", || {
         !wf.held_storage_trouble_for_tests()
     });
-    // Its note could not be stored: none, however long one waits.
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    notes_once_stored(&h, &wf, "approvals.storage_recovered", id, 0);
+    // Its note was tried and refused: none stored.
+    wait_until("the recovered note to be tried", || {
+        wf.held_note_failures_for_tests() >= 1
+    });
+    notes_once_stored(&h, &wf, "approvals.storage_recovered", 0, id, 0);
 
     wf.fail_held_notes_for_tests(false);
     let _ = wf
         .authorize_held_tool_call(Some(&row), &read_under_dial("second"), || false)
         .unwrap();
     // Stored at the next write.
-    notes_once_stored(&h, &wf, "approvals.storage_recovered", id, 1);
+    notes_once_stored(&h, &wf, "approvals.storage_recovered", 1, id, 1);
 }
 
 /// A bounded read that runs out of time interrupts only its own connection: a live-dial read

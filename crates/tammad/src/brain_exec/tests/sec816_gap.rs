@@ -1099,7 +1099,8 @@ async fn a_pending_handshake_denial_on_a_held_call_is_written_before_it_is_answe
         }
         other => panic!("the handshake denial was not written: {other:?}"),
     }
-    let event = super::full_cycle_tools::held_denied_payload(&run.w, gate.decision_key());
+    let (event, tags) = super::full_cycle_tools::held_denied_event(&run.w, gate.decision_key());
+    assert_eq!(tags, super::full_cycle_tools::run_tags(&run.row));
     assert_eq!(event["state"], "refuse");
     assert!(
         event["reason"]
