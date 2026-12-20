@@ -719,7 +719,7 @@ class WindowsPathTests(unittest.TestCase):
         relpath = os.path.relpath
 
         def other_drive(path, start):
-            if "C:/Users/" in path.replace("\\", "/"):
+            if "/.cargo/registry/" in path.replace("\\", "/"):
                 raise ValueError("path is on mount 'C:', start on mount 'D:'")
             return relpath(path, start)
 
