@@ -109,9 +109,25 @@ tray, tests) must never do that, or it would stop the daemon's live processes.
 
 Signalling a group by its id after its leader ended needs its own floor: the id can name a
 later, unrelated group once the old one is gone. Never the daemon's own group, and only while
-every running process of it started at or after the recorded leader. A listing that reads
-nothing is not an empty group unless the OS says no such group (`killpg` with no signal,
-`ESRCH`); an unreadable `/proc` is "cannot say", never "gone".
+every running process of it started at or after the recorded leader and is in the session the
+leader was recorded in (a `setsid` launcher that ends leaves its daemon in a later group with
+the same id, all of it newer). What this does not cover: a later group in the same session,
+all of it newer, which needs the ids to come round within that session while the record is
+open. A listing that reads nothing is not an empty group unless the OS says no such group
+(`killpg` with no signal, `ESRCH`); an unreadable `/proc` is "cannot say", never "gone", but
+a process that exits while its `/proc` line is read says `ESRCH`, which Rust does not map to
+`NotFound`: that one is not a member.
+
+Write each signal's intent only once the signal will be sent: after the target's run was
+asked, per target, so no `STOPPING` exists for a `TERM` that never went out. Count records
+kept for a live run in one set of ids across the list, the later passes and the signals.
+
+A test whose failure could signal the wrong process group must run where that group is its
+own: the own-group test re-runs itself in a helper that leads a fresh group and plays the
+daemon. A test that passes on the code before the fix pins behaviour; it is not the red test.
+`a_failed_read_of_the_run_counts_as_live_and_nothing_is_killed` passed before review 3 and
+stays as such a pin; the red case for a run read that fails before the `TERM` is
+`a_run_read_that_fails_before_the_term_sends_nothing`.
 
 ## Open
 - A trigger for "Tamma started", apart from `run-ended` (#994).

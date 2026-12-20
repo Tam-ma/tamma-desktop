@@ -139,8 +139,8 @@ pub fn parse_proc_stat_member(text: &str) -> Option<(u32, u32, bool)> {
 /// The processes of group `group` that are not zombies (a zombie runs no code), from the
 /// `/proc/<pid>/stat` text of every process. `None` when the listing or a read failed, or a
 /// line does not parse: the OS did not say. A process that ended before its line was read
-/// (`NotFound`) is not a member. The listing is not one snapshot: a process can start or end
-/// while it is read.
+/// (`NotFound`, or `ESRCH` from one that was exiting) is not a member. The listing is not one
+/// snapshot: a process can start or end while it is read.
 pub fn live_group_members<I>(stats: I, group: u32) -> Option<Vec<u32>>
 where
     I: IntoIterator<Item = std::io::Result<String>>,
@@ -149,7 +149,7 @@ where
     for stat in stats {
         let text = match stat {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if ended_while_read(&e) => continue,
             Err(_) => return None,
         };
         let (pid, in_group, zombie) = parse_proc_stat_member(&text)?;
@@ -158,6 +158,16 @@ where
         }
     }
     Some(members)
+}
+
+/// Whether a read of `/proc/<pid>/stat` failed because the process ended: `NotFound`, or
+/// `ESRCH` (no such process), which Rust does not map to `NotFound`.
+fn ended_while_read(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(nix::errno::Errno::ESRCH as i32) {
+        return true;
+    }
+    e.kind() == std::io::ErrorKind::NotFound
 }
 
 /// [`live_group_members`] over `/proc`.

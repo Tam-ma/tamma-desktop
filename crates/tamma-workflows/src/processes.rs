@@ -363,12 +363,31 @@ impl ProcessControl for OsProcesses {
         (!unknown).then_some(false)
     }
 
-    fn session_of(&self, _pid: u32) -> Option<u32> {
-        None
+    fn session_of(&self, pid: u32) -> Option<u32> {
+        #[cfg(unix)]
+        {
+            let pid = i32::try_from(pid).ok()?;
+            let session = nix::unistd::getsid(Some(nix::unistd::Pid::from_raw(pid))).ok()?;
+            u32::try_from(session.as_raw()).ok()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            None
+        }
     }
 
-    fn group_in_session(&self, _group: u32, _session: u32) -> Option<bool> {
-        None
+    fn group_in_session(&self, group: u32, session: u32) -> Option<bool> {
+        for pid in tamma_providers::run_ports::process_group_members(group)? {
+            match self.session_of(pid) {
+                Some(s) if s == session => {}
+                Some(_) => return Some(false),
+                // Ended since it was listed: no longer a member. Otherwise the OS did not say.
+                None if self.seen(pid) == Seen::Gone => {}
+                None => return None,
+            }
+        }
+        Some(true)
     }
 
     fn group_started_since(&self, group: u32, start: u64) -> Option<bool> {
@@ -842,9 +861,14 @@ fn exited_meanwhile(
 
 /// The floor on the group-by-id path, taken once a group's leader has ended: never the daemon's
 /// own group or process, and only a group whose every running process started at or after the
-/// record's leader (no process of a later group with that id did). Otherwise nothing is sent:
-/// `refused` for the daemon's, `unverifiable` for a process older than the leader or one whose
-/// start cannot be read.
+/// record's leader and is in the session the leader was recorded in. Otherwise nothing is sent:
+/// `refused` for the daemon's; `unverifiable` for a process older than the leader, one in
+/// another session (a `setsid` launcher that ended and left a process in a later group with
+/// that id), one whose start or session cannot be read, and a record with no session.
+///
+/// Not covered: a later group that took the id in the same session, all of whose processes
+/// started after the leader. For that, process ids must come round to the leader's again in
+/// that session while the record is open.
 fn group_by_id(
     control: &dyn ProcessControl,
     row: &RecordedRow,
@@ -852,9 +876,15 @@ fn group_by_id(
     if never_signalled(row.pid) || own_group() == Some(row.pid) {
         return Err(Stopped::Refused);
     }
-    match control.group_started_since(row.pid, row.start_time) {
-        Some(true) => Ok(()),
-        Some(false) | None => Err(Stopped::Unverifiable),
+    let Some(session) = row.session else {
+        return Err(Stopped::Unverifiable);
+    };
+    match (
+        control.group_started_since(row.pid, row.start_time),
+        control.group_in_session(row.pid, session),
+    ) {
+        (Some(true), Some(true)) => Ok(()),
+        _ => Err(Stopped::Unverifiable),
     }
 }
 
@@ -952,8 +982,9 @@ fn gone_within(
 /// them, then ends those still running (`KILL`) when the flow says so and enough of `budget`
 /// is left to see the kill land. Right before each signal the target is looked at again
 /// ([`route`]) and its run asked again (`run_ended`: a run that came back keeps its process,
-/// `kept_live`). A kill is sent only once `intend_kill` wrote the intent for every target that
-/// would get one. A group counts as stopped only once no process of it runs. The waits come
+/// `kept_live`). Each signal is sent only once `intend` wrote its intent: a `TERM`'s per target,
+/// after its run was asked and only when the `TERM` would reach it; a kill's for every target
+/// that would get one. A target whose intent cannot be written gets nothing. A group counts as stopped only once no process of it runs. The waits come
 /// out of `budget`.
 pub fn stop_batch(
     control: &dyn ProcessControl,
@@ -971,6 +1002,10 @@ pub fn stop_batch(
             continue;
         }
         let way = route(control, row, *target, Stopped::AlreadyGone);
+        if !matches!(way, Route::Done(_)) && !intend(&[(row, *target)], Signal::Term) {
+            out[i] = Some(Stopped::StillRunning);
+            continue;
+        }
         out[i] = match send(control, row, *target, way, Signal::Term) {
             None => Some(match way {
                 Route::Done(how) => how,
@@ -1191,13 +1226,16 @@ impl Workflows {
             })?;
             return Ok(None);
         };
+        // The session it is in: a later stop through its group's id signals only a group whose
+        // running processes are all in it ([`group_by_id`]).
+        let session = control.session_of(pid);
         let now = self.now();
         let id = self.tx(|tx| {
             tx.execute(
                 "INSERT INTO recorded_processes
                    (project_id, workflow_id, thread_id, kind, pid, start_time, boot_id,
-                    process_group, recorded_at, instance_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    process_group, recorded_at, instance_id, session_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     owner.project_id,
                     owner.workflow_id,
@@ -1208,7 +1246,8 @@ impl Workflows {
                     boot,
                     spawned.group(),
                     now,
-                    self.instance_id
+                    self.instance_id,
+                    session
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -1393,7 +1432,8 @@ impl Workflows {
         let mut tried = BTreeSet::new();
         let mut counts = serde_json::Map::new();
         let mut passes = 0;
-        // Records a run held when listed, and any a later pass finds held: each counted once.
+        // Records a run held when listed, any a later pass finds held, and any whose run came
+        // back before its signal: one set, so each counts once.
         let listed_kept: BTreeSet<i64> = listed["kept"]
             .as_array()
             .map(|ids| ids.iter().filter_map(Value::as_i64).collect())
@@ -1402,7 +1442,12 @@ impl Workflows {
         loop {
             passes += 1;
             tried.extend(ids.iter().copied());
-            for how in self.stop_records(wf, stage_id, stamp, &ids, &ask, &*control, &mut budget)? {
+            for (id, how) in
+                self.stop_records(wf, stage_id, stamp, &ids, &ask, &*control, &mut budget)?
+            {
+                if how == Stopped::KeptLive {
+                    kept.insert(id);
+                }
                 let n = counts.entry(how.as_str()).or_insert(json!(0));
                 *n = json!(n.as_u64().unwrap_or(0) + 1);
             }
@@ -1421,7 +1466,8 @@ impl Workflows {
             "outcome": outcome::DONE,
             "counts": counts,
             "passes": passes,
-            // Held by their run when a later pass listed them, not when the list did.
+            // Held by their run after the list, not when the list ran: when a later pass listed
+            // them, or right before a signal.
             "kept_live_later": kept.difference(&listed_kept).count(),
             "applied": {
                 "grace_ms": ask.grace_ms,
@@ -1445,7 +1491,7 @@ impl Workflows {
         ask: &StopParams,
         control: &dyn ProcessControl,
         budget: &mut StopBudget,
-    ) -> Result<Vec<Stopped>> {
+    ) -> Result<Vec<(i64, Stopped)>> {
         let boot = control.boot_id();
         let sweep = self.is_start_sweep(wf);
         let mut rows = Vec::new();
@@ -1475,26 +1521,6 @@ impl Workflows {
                 "ownerWorkflowId": row.workflow_id,
             })
         };
-        // The intent first: a batch whose intent cannot be written signals nothing.
-        self.tx(|tx| {
-            for (row, check) in &rows {
-                if let Check::Signal(target) = check {
-                    let mut p = payload(row);
-                    p["group"] = json!(target.group);
-                    p["signal"] = json!("term");
-                    ev(STOPPING_EVENT, p)
-                        .tag("projectId", &wf.project_id)
-                        .tag("workflowId", &wf.workflow_id)
-                        .emit(tx)?;
-                }
-            }
-            Ok(())
-        })
-        .map_err(|e| {
-            WorkflowError::invalid(format!(
-                "processes.stop could not record what it was about to stop, so it stopped nothing: {e}"
-            ))
-        })?;
         let batch: Vec<(&RecordedRow, Target)> = rows
             .iter()
             .filter_map(|(row, check)| match check {
@@ -1502,12 +1528,16 @@ impl Workflows {
                 Check::Done(_) => None,
             })
             .collect();
-        let mut intend = |to_kill: &[(&RecordedRow, Target)], _signal: Signal| {
+        // The intent before each signal ([`stop_batch`]): one that cannot be written is not sent.
+        let mut intend = |targets: &[(&RecordedRow, Target)], signal: Signal| {
             let written = self.tx(|tx| {
-                for (row, target) in to_kill {
+                for (row, target) in targets {
                     let mut p = payload(row);
                     p["group"] = json!(target.group);
-                    p["signal"] = json!("kill");
+                    p["signal"] = json!(match signal {
+                        Signal::Term => "term",
+                        Signal::Kill => "kill",
+                    });
                     ev(STOPPING_EVENT, p)
                         .tag("projectId", &wf.project_id)
                         .tag("workflowId", &wf.workflow_id)
@@ -1516,7 +1546,7 @@ impl Workflows {
                 Ok(())
             });
             if let Err(e) = &written {
-                tracing::warn!(error = %e, "processes.stop could not record a kill, so it sent none");
+                tracing::warn!(error = %e, "processes.stop could not record a signal, so it sent none");
             }
             written.is_ok()
         };
@@ -1584,7 +1614,10 @@ impl Workflows {
             }
             Ok(())
         })?;
-        Ok(outcomes.into_iter().map(|(_, how)| how).collect())
+        Ok(outcomes
+            .into_iter()
+            .map(|(row, how)| (row.id, how))
+            .collect())
     }
 
     /// `processes.report`: the run's result in counts, as `PROJECT.PROCESSES.STOPPED`.
@@ -1623,9 +1656,9 @@ impl Workflows {
                     "trigger": stamp.trigger,
                     "outcome": outcome,
                     "listed": listed["count"],
+                    // One set of records across the list, the later passes and the signals.
                     "keptLive": listed["kept_live"].as_u64().unwrap_or(0)
-                        + stopped["kept_live_later"].as_u64().unwrap_or(0)
-                        + n(Stopped::KeptLive),
+                        + stopped["kept_live_later"].as_u64().unwrap_or(0),
                     "limited": listed["limited"],
                     "passes": stopped["passes"],
                     "counts": counts,
@@ -1786,31 +1819,37 @@ impl Workflows {
         crate::service::lock(&self.start_sweeps).contains(project)
     }
 
-    /// Drives stop run `id` on a thread of its own. When no thread can start, the run is failed:
-    /// a later trigger must not join a run nobody drives.
+    /// Drives stop run `id` on a thread of its own ([`Self::drive_stop_with`]).
     fn drive_stop_elsewhere(&self, id: &str) -> Result<()> {
-        let started = self.spawn_stop_driver(id);
+        #[cfg(feature = "test-fixtures")]
+        if let Some(spawn) = crate::service::lock(&self.stop_spawner_for_tests).clone() {
+            return self.drive_stop_with(id, &*spawn);
+        }
+        self.drive_stop_with(id, &on_a_thread_of_its_own)
+    }
+
+    /// Drives stop run `id` through what `spawn` starts. When `spawn` cannot start it, the run
+    /// is failed: a later trigger must not join a run nobody drives.
+    fn drive_stop_with(
+        &self,
+        id: &str,
+        spawn: &dyn Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    ) -> Result<()> {
+        let (wf, run_id) = (self.clone(), id.to_owned());
+        let started = spawn(Box::new(move || {
+            if let Err(e) = wf.drive(&run_id) {
+                tracing::warn!(
+                    code = e.stable_code().unwrap_or("internal"),
+                    "process stop did not run"
+                );
+            }
+        }))
+        .map_err(|e| WorkflowError::internal(format!("process stop not started: {e}")));
         if let Err(e) = &started {
             let run = self.read(|c| crate::engine::load_workflow(c, id))?;
             self.fail_workflow(&run, e)?;
         }
         started
-    }
-
-    fn spawn_stop_driver(&self, id: &str) -> Result<()> {
-        let (wf, id) = (self.clone(), id.to_owned());
-        std::thread::Builder::new()
-            .name("tamma-process-stop".into())
-            .spawn(move || {
-                if let Err(e) = wf.drive(&id) {
-                    tracing::warn!(
-                        code = e.stable_code().unwrap_or("internal"),
-                        "process stop did not run"
-                    );
-                }
-            })
-            .map(drop)
-            .map_err(|e| WorkflowError::internal(format!("process stop not started: {e}")))
     }
 
     /// After a stop run ends: one follow-up for the triggers that waited for it, if any.
@@ -1842,6 +1881,14 @@ impl Workflows {
 
 /// Starts the driver of a stop run, off the caller's thread; an error when it cannot.
 pub type StopSpawner = Arc<dyn Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()> + Send + Sync>;
+
+/// How a stop run's driver starts in a shipped build: on a thread of its own.
+fn on_a_thread_of_its_own(drive: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("tamma-process-stop".into())
+        .spawn(drive)
+        .map(drop)
+}
 
 /// `run-ended` triggers that came while a stop run of their project went on, until it ends.
 #[derive(Debug, Default)]
