@@ -3734,8 +3734,23 @@ fn bounded_classification_with_preclassified(
         Some(c) => std::borrow::Cow::Borrowed(c),
         None => std::borrow::Cow::Owned(policy.classify("", "", scope, request)),
     };
-    (classified.in_scope && decision_is_bounded(&classified.request, policy.dial))
-        .then(|| classified.request.clone())
+    let ok = classified.in_scope && decision_is_bounded(&classified.request, policy.dial);
+    if !ok {
+        eprintln!(
+            "SCRATCH out of bounds: tool={} input={} scope={:?} scope_exists={:?} in_scope={} reason={:?} dial={} scratch_dir={:?} entries={:?} additional={:?}",
+            request.tool_name,
+            request.input,
+            scope,
+            scope.map(|s| s.is_dir()),
+            classified.in_scope,
+            classified.reason,
+            policy.dial,
+            policy.scratch_dir,
+            classified.request.action.all_entries().map(|e| (e.action_id.clone(), e.level, e.refused, e.force_human, e.out_of_scope)).collect::<Vec<_>>(),
+            classified.request.action.additional.iter().map(|e| (e.action_id.clone(), e.level)).collect::<Vec<_>>(),
+        );
+    }
+    ok.then(|| classified.request.clone())
 }
 
 /// What a Tamma AI step may read besides its worktree: the run's evidence folder, the

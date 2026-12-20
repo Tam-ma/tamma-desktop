@@ -605,11 +605,19 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
     .await
     .unwrap();
     if !approved_merge {
-        let activity = call(&mut c, "activity.list", json!({"project_id": id, "limit": 200})).await;
+        let activity = call(
+            &mut c,
+            "activity.list",
+            json!({"project_id": id, "limit": 200}),
+        )
+        .await;
         let read = |f: &str| std::fs::read_to_string(home.dir.path().join(f)).unwrap_or_default();
         eprintln!("SCRATCH decisions.jsonl:\n{}", read("decisions.jsonl"));
         eprintln!("SCRATCH calls.jsonl:\n{}", read("calls.jsonl"));
-        eprintln!("SCRATCH activity:\n{}", serde_json::to_string_pretty(&activity).unwrap());
+        eprintln!(
+            "SCRATCH activity:\n{}",
+            serde_json::to_string_pretty(&activity).unwrap()
+        );
     }
     assert!(
         approved_merge,
