@@ -185,4 +185,8 @@ Shepherd rulings on the re-review at `e1b77291a`:
   `empty_known()` for a shell on another computer.
 - Conservative by design (shepherd ruling): `assignment_is_local` and the tracked-files listing
   do not see an earlier `unset`/`env -u` on the line, and `export -n NAME` is not read. Both can
-  only make Tamma more cautious.
+  only make Tamma more cautious. On Windows a removal (`env -u`, `unset`) takes the exact
+  spelling only, so `unset git_dir` leaves an inherited `GIT_DIR` weighed (item 7 above).
+- Intended: the verify gate's `check_policy` reads tammad's environment. A check runs from an
+  emptied environment that gets back only some of tammad's variables, so tammad's set holds all
+  the check could inherit and can only over-ask.

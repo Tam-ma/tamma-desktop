@@ -254,3 +254,50 @@ fn a_later_command_does_not_reuse_the_config_an_earlier_one_read() {
         assert_eq!(level(&l, relative(), command), 101, "{command}");
     }
 }
+
+/// After `HOME=` on the line `~` names a folder Tamma can't place, so a config path under it is
+/// unreadable and the fetch fails closed. A fetch earlier on the line, read with the real home,
+/// does not answer for it.
+#[test]
+fn a_later_command_after_home_is_set_does_not_reuse_the_config_read_with_the_old_home() {
+    let l = layout();
+    // No `g.cfg` in the test's home: read there, the fetch is gitlab's.
+    let inherited = || InheritedEnv::from_vars([("GIT_CONFIG_GLOBAL", "~/g.cfg")]);
+    let alone = level(&l, inherited(), "git fetch gl");
+    assert!(
+        alone < 101,
+        "the control: read with the known home: {alone}"
+    );
+    for command in [
+        "HOME=/y; git fetch gl",
+        "git fetch gl; HOME=/y; git fetch gl",
+    ] {
+        assert_eq!(level(&l, inherited(), command), 101, "{command}");
+    }
+}
+
+/// On Windows a name matches in any case: a line's lowercase `git_config_global` may be the
+/// variable git reads, so its file is weighed, also after a fetch that read the inherited one.
+#[cfg(windows)]
+#[test]
+fn a_lowercase_git_config_global_on_the_line_is_weighed() {
+    let l = layout();
+    let control = level(&l, InheritedEnv::empty_known(), "git fetch gl");
+    assert!(
+        control < 101,
+        "the control: nothing sends gl outside: {control}"
+    );
+    for command in [
+        format!("git_config_global='{}' git fetch gl", l.config),
+        format!(
+            "git fetch gl; git_config_global='{}' git fetch gl",
+            l.config
+        ),
+    ] {
+        assert_eq!(
+            level(&l, InheritedEnv::empty_known(), &command),
+            101,
+            "{command}"
+        );
+    }
+}

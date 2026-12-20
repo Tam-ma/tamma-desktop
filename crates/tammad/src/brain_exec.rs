@@ -733,7 +733,11 @@ Return a JSON object with:
                 .and_then(|(w, wf)| w.cloud_checkout_tree(wf))
         };
         let tree_before = delivery.change.is_none().then(checkout_tree).flatten();
-        // What a check may run, read-only, as the step's own shell calls are read.
+        // What a check may run, read-only, as the step's own shell calls are read. It reads
+        // tammad's own environment (no `inherited_env`), on purpose: a check runs from an
+        // emptied environment that gets only some of tammad's variables back (`PATH`, `HOME`, the
+        // temp and toolchain folders), so what tammad has is everything the check could inherit.
+        // A variable tammad has and the check lacks can only make Tamma more cautious.
         let check_policy = tamma_providers::approvals::ReadPolicy {
             commands: confirmed.clone(),
             project_checks: self.check_pin(),
@@ -3073,7 +3077,10 @@ fn decide_tool_call_with_preclassified(
         .unwrap_or(false)
     };
     if workflows.upgrade().is_some_and(authorized) {
-        // A shell commit or push runs only after Tamma's secret-file check.
+        // A shell commit or push runs only after Tamma's secret-file check. The rules put every
+        // shell commit or push they can read at 101, which a step refuses before this point, so
+        // the check is the floor for rules that don't (tested past the rules, with the
+        // launch's `GIT_DIR`, in `an_inherited_git_dir_blocks_an_in_allowlist_commit_...`).
         match tamma_providers::shell_git_guard::check_request(scope, request, &policy.shell_env()) {
             Ok(()) => ApprovalDecision::AllowOnce,
             Err(blocked) => ApprovalDecision::deny(blocked.message()),

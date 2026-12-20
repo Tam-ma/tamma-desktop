@@ -132,9 +132,9 @@ struct PathEvalState {
     glob_match_cache: HashMap<(PathBuf, String), Option<Arc<Vec<std::ffi::OsString>>>>,
     symlink_walk_cache: HashMap<PathBuf, SymlinkWalkOutcome>,
     git_remotes_cache: HashMap<PathBuf, GitConfigRemotes>,
-    /// With the environment and folder the rules were read for: `env -i`, `unset` and `cd` change
-    /// them within one line, so a later command may read other files.
-    git_global_url_rules_cache: Option<(InheritedEnv, Option<PathBuf>, GitGlobalUrlRules)>,
+    /// With what the rules were read for: `env -i`, `unset`, `cd` and a `HOME=` or `PWD=`
+    /// assignment change it within one line, so a later command may read other files.
+    git_global_url_rules_cache: Option<(GitGlobalUrlRulesKey, GitGlobalUrlRules)>,
     git_packed_refs_cache: HashMap<PathBuf, Option<Arc<HashSet<String>>>>,
     git_index_check_cache: HashMap<PathBuf, IndexCheckOutcome>,
     /// The rules each path matches ([`path_rules_matched`]).
@@ -18276,6 +18276,28 @@ fn git_config_env_rules(
     Some(())
 }
 
+/// What decides which global git config files a command reads: the inherited environment,
+/// the folder a relative path is read from, and whether `~` and the folder can still be placed
+/// ([`resolve_logical_path_for_ctx`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitGlobalUrlRulesKey {
+    env: InheritedEnv,
+    base: Option<PathBuf>,
+    home_tainted: bool,
+    pwd_tainted: bool,
+}
+
+impl GitGlobalUrlRulesKey {
+    fn of(ctx: &MatchContext, base: Option<&Path>) -> Self {
+        Self {
+            env: ctx.inherited_env.clone(),
+            base: base.map(Path::to_path_buf),
+            home_tainted: ctx.home_tainted,
+            pwd_tainted: ctx.pwd_tainted,
+        }
+    }
+}
+
 /// L3 + L4 + L5 + L6: Loads system gitconfigs, global `~/.gitconfig`, and XDG `git/config` for
 /// `insteadOf`/`pushInsteadOf` rules, honouring `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_SYSTEM`, and
 /// `GIT_CONFIG_GLOBAL` (from command env prefix or the inherited env). Cached once per
@@ -18304,8 +18326,8 @@ fn load_global_git_url_rules(
     let base_dir = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
     if !has_cmd_override {
         if let Some(hit) = ctx.eval_state.lock().ok().and_then(|s| {
-            let (env, base, rules) = s.git_global_url_rules_cache.as_ref()?;
-            (*env == ctx.inherited_env && base.as_deref() == base_dir).then(|| rules.clone())
+            let (key, rules) = s.git_global_url_rules_cache.as_ref()?;
+            (*key == GitGlobalUrlRulesKey::of(ctx, base_dir)).then(|| rules.clone())
         }) {
             return hit;
         }
@@ -18358,11 +18380,8 @@ fn load_global_git_url_rules(
 
     if !has_cmd_override {
         if let Ok(mut s) = ctx.eval_state.lock() {
-            s.git_global_url_rules_cache = Some((
-                ctx.inherited_env.clone(),
-                base_dir.map(Path::to_path_buf),
-                rules.clone(),
-            ));
+            s.git_global_url_rules_cache =
+                Some((GitGlobalUrlRulesKey::of(ctx, base_dir), rules.clone()));
         }
     }
     rules
