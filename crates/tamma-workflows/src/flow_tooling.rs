@@ -447,7 +447,8 @@ fn schema_validator() -> &'static (Value, jsonschema::Validator) {
 }
 
 /// Where each thing `schema` refuses in `doc` is. A missing field is named by the pointer it
-/// would have, unless the pointer already stopped at a key above it. The validator's own message is never used: it can quote the value.
+/// would have, unless the pointer already stopped at a key above it. The validator's own
+/// message is never used: it can quote the value.
 fn refused_at(schema: &(Value, jsonschema::Validator), doc: &Value) -> BTreeSet<String> {
     schema
         .1
