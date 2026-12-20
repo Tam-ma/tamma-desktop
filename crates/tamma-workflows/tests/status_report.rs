@@ -361,16 +361,30 @@ fn a_flow_that_reads_the_projects_folder_still_needs_one() {
     assert!(h.events_of("WORKFLOW.RUN.STARTED").is_empty());
 }
 
+/// #967 review, item 5: a status primitive runs once a flow; a second one is refused by name.
 #[test]
-fn input_is_taken_only_where_each_start_is_its_own_run() {
-    let h = Harness::new();
-    let wf = h.open();
+fn a_status_primitive_named_twice_is_refused() {
+    let text = edited(|f| {
+        let again = f["stages"][1].clone();
+        let stages = f["stages"].as_array_mut().unwrap();
+        stages.insert(2, again);
+        stages[2]["stage_id"] = json!("read_again");
+    });
+    assert_eq!(
+        refused(&text),
+        "step read_again (status.gather) runs a status step the flow already ran"
+    );
+}
+
+/// #967 review, item 5: a flow that answers a question (`status.classify`) runs each start on
+/// its own, on every trigger: one person's question is never answered with another's run.
+#[test]
+fn a_question_flow_whose_trigger_does_not_run_each_start_is_refused() {
     let text = edited(|f| f["triggers"]["person-request"] = json!({}));
-    wf.set_shared_flows(load(&[(SAMPLE_ID, &text)]));
-    let out = ask(&wf, "Is the login fix done?");
-    assert_eq!(out["status"], "completed", "{out}");
-    let outputs = &common::status(&wf, out["workflow_id"].as_str().unwrap())["outputs"];
-    assert!(!outputs["ask"].to_string().contains("login"), "{outputs}");
+    assert_eq!(
+        refused(&text),
+        "trigger person-request must run on each start: the flow answers a question (status.classify)"
+    );
 }
 
 /// `workflow.shared.run` gives back the deliverable and each step's counts, never the steps'

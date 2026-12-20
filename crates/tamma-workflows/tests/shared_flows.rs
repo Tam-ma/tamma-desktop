@@ -123,6 +123,35 @@ fn start(wf: &tamma_workflows::Workflows, trigger: &str, wait: bool) -> serde_js
     .unwrap()
 }
 
+/// What the caller asks a flow is taken only where each start is its own run: a trigger that
+/// shares one run between starts takes the trigger and the version, never the caller's input.
+#[test]
+fn input_is_taken_only_where_each_start_is_its_own_run() {
+    let h = harness();
+    let root = project(&h);
+    let (wf, _registry) = open(&h, &root, true);
+    let out = wf
+        .shared_flow_run(
+            json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "project-added",
+                   "input": {"question": "Is the login fix done?"}, "wait": true}),
+            "local:test",
+        )
+        .unwrap();
+    let id = out["workflow_id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let input: String = db
+        .query_row(
+            "SELECT json_extract(params, '$.input') FROM workflows WHERE workflow_id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let input: serde_json::Value = serde_json::from_str(&input).unwrap();
+    assert!(input.get("question").is_none(), "{input}");
+    assert_eq!(input["trigger"], "project-added", "{input}");
+    assert_eq!(input["own_run"], false, "{input}");
+}
+
 /// The sample flow's definition, to change for one test.
 fn sample_value() -> serde_json::Value {
     let text = std::fs::read_to_string(samples().join("sample.repos.scan/1.0.0.json")).unwrap();
