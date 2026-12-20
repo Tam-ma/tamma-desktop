@@ -3805,8 +3805,8 @@ mod tests {
             // Two runs of the same issue: the older would be a replaced run, the newer a run
             // to report, and both have an event.
             c.execute_batch(&format!(
-                "INSERT INTO workflows VALUES ('wf-s1','{own}','status-x','p1','failed',4,NULL,'2026-12-17T10:00:00Z');
-                 INSERT INTO workflows VALUES ('wf-s2','{own}','status-x','p1','completed',4,NULL,'2026-12-18T10:00:00Z');"
+                "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-s1','{own}','status-x','p1','failed',4,NULL,'2026-12-17T10:00:00Z');
+                 INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-s2','{own}','status-x','p1','completed',4,NULL,'2026-12-18T10:00:00Z');"
             ))
             .unwrap();
             for id in ["wf-s1", "wf-s2"] {
@@ -3831,6 +3831,57 @@ mod tests {
             assert!(runs.sources.is_empty(), "{own}: {:?}", runs.sources);
             let events = gather_events(&c, &ctx).unwrap();
             assert!(events.sources.is_empty(), "{own}: {:?}", events.sources);
+        }
+    }
+
+    /// #967 review, item 1: a run is a status run by what it is (a step of its graph is a
+    /// `status.*` action or a status step), whatever id its flow has.
+    #[test]
+    fn a_status_run_under_any_flow_id_is_left_out_of_every_read() {
+        let action = json!([{"kind": "action", "stage_id": "ask", "action": "status.classify",
+                             "params": {}}]);
+        let local = json!([{"kind": "local", "stage_id": "gather", "op": "status_gather"}]);
+        for graph in [action, local] {
+            let c = scratch_db();
+            for (id, status, at) in [
+                ("wf-s1", "failed", "2026-12-17T10:00:00Z"),
+                ("wf-s2", "completed", "2026-12-18T10:00:00Z"),
+            ] {
+                c.execute(
+                    "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id,
+                        status, stage_index, escalation, updated_at, graph)
+                     VALUES (?1, 'sample.status.ask', 'status-x', 'p1', ?2, 1, NULL, ?3, ?4)",
+                    params![id, status, at, graph.to_string()],
+                )
+                .unwrap();
+                c.execute(
+                    "INSERT INTO outbox (event_type, payload, created_at) VALUES ('WORKFLOW.STAGE.COMPLETED', ?1, ?2)",
+                    params![json!({"projectId": "p1", "workflowId": id}).to_string(), at],
+                )
+                .unwrap();
+            }
+            // A run of another kind stays a source.
+            c.execute(
+                "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status,
+                    stage_index, escalation, updated_at, graph)
+                 VALUES ('wf-real', 'adl.feature', 'D1', 'p1', 'running', 1, NULL,
+                    '2026-12-18T09:00:00Z',
+                    '[{\"kind\":\"action\",\"stage_id\":\"find\",\"action\":\"repos.find\"}]')",
+                [],
+            )
+            .unwrap();
+            let ctx = GatherCtx {
+                run_id: "wf-now",
+                project_id: "p1",
+                tokens: &[],
+                rows: GatherParams::CEILINGS,
+            };
+            let (replaced, notes) = replaced_runs(&c, &ctx).unwrap();
+            assert!(replaced.is_empty() && notes.is_empty(), "{replaced:?}");
+            let runs = gather_runs(&c, &ctx).unwrap();
+            assert_eq!(runs.sources.len(), 1, "{:?}", runs.sources);
+            let events = gather_events(&c, &ctx).unwrap();
+            assert!(events.sources.is_empty(), "{:?}", events.sources);
         }
     }
 
@@ -4068,7 +4119,8 @@ mod tests {
             "CREATE TABLE tasks (task_id TEXT, kind TEXT, workflow_id TEXT, issue_id TEXT, project_id TEXT,
                 title TEXT, summary TEXT, state TEXT, resolved_by TEXT, revision INTEGER, updated_at TEXT);
              CREATE TABLE workflows (workflow_id TEXT, definition_id TEXT, issue_id TEXT, project_id TEXT,
-                status TEXT, stage_index INTEGER, escalation TEXT, updated_at TEXT);
+                status TEXT, stage_index INTEGER, escalation TEXT, updated_at TEXT,
+                graph TEXT NOT NULL DEFAULT '[]');
              CREATE TABLE outbox (id INTEGER PRIMARY KEY, event_type TEXT, payload TEXT, created_at TEXT);",
         )
         .unwrap();
@@ -4079,7 +4131,7 @@ mod tests {
     fn a_second_status_question_still_sees_the_project_events() {
         let c = scratch_db();
         c.execute(
-            "INSERT INTO workflows VALUES ('wf-real','adl.feature','D15-1','p1','running',2,NULL,'2026-12-18T09:00:00Z')",
+            "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-real','adl.feature','D15-1','p1','running',2,NULL,'2026-12-18T09:00:00Z')",
             [],
         )
         .unwrap();
@@ -4092,7 +4144,7 @@ mod tests {
         for i in 0..5 {
             let id = format!("wf-status-{i}");
             c.execute(
-                "INSERT INTO workflows VALUES (?1,'status-answer','status-x','p1','completed',4,NULL,'2026-12-18T10:00:00Z')",
+                "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES (?1,'status-answer','status-x','p1','completed',4,NULL,'2026-12-18T10:00:00Z')",
                 [&id],
             )
             .unwrap();
@@ -4154,9 +4206,9 @@ mod tests {
     fn runs_keep_the_newest_per_issue_and_say_what_a_wait_is_on() {
         let c = scratch_db();
         c.execute_batch(
-            "INSERT INTO workflows VALUES ('wf-old','adl.feature','D1','p1','failed',1,NULL,'2026-12-17T00:00:00Z');
-             INSERT INTO workflows VALUES ('wf-new','adl.feature','D1','p1','waiting',2,NULL,'2026-12-18T00:00:00Z');
-             INSERT INTO workflows VALUES ('wf-card','adl.feature','D2','p1','waiting',2,NULL,'2026-12-18T00:00:00Z');
+            "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-old','adl.feature','D1','p1','failed',1,NULL,'2026-12-17T00:00:00Z');
+             INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-new','adl.feature','D1','p1','waiting',2,NULL,'2026-12-18T00:00:00Z');
+             INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-card','adl.feature','D2','p1','waiting',2,NULL,'2026-12-18T00:00:00Z');
              INSERT INTO tasks VALUES ('t1','decision','wf-card','D2','p1','Approve plan','','pending',NULL,1,'2026-12-18T00:00:00Z');",
         )
         .unwrap();
@@ -4402,9 +4454,9 @@ mod tests {
     fn events_never_bring_back_a_replaced_run() {
         let c = scratch_db();
         c.execute_batch(
-            "INSERT INTO workflows VALUES ('wf-old','adl.feature','D1','p1','failed',1,NULL,'2026-12-17T00:00:00Z');
-             INSERT INTO workflows VALUES ('wf-new','adl.feature','D1','p1','running',2,NULL,'2026-12-18T00:00:00Z');
-             INSERT INTO workflows VALUES ('wf-plan','adl.plan','D1','p1','completed',3,NULL,'2026-12-16T00:00:00Z');",
+            "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-old','adl.feature','D1','p1','failed',1,NULL,'2026-12-17T00:00:00Z');
+             INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-new','adl.feature','D1','p1','running',2,NULL,'2026-12-18T00:00:00Z');
+             INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-plan','adl.plan','D1','p1','completed',3,NULL,'2026-12-16T00:00:00Z');",
         )
         .unwrap();
         let ctx = GatherCtx {
@@ -4599,10 +4651,10 @@ mod tests {
     fn a_replaced_run_is_said_and_a_cancelled_retry_keeps_the_failure() {
         let c = scratch_db();
         c.execute_batch(
-            "INSERT INTO workflows VALUES ('wf-old','adl.feature','D1','p1','failed',1,NULL,'2026-12-17T00:00:00Z');
-             INSERT INTO workflows VALUES ('wf-new','adl.feature','D1','p1','running',2,NULL,'2026-12-18T00:00:00Z');
-             INSERT INTO workflows VALUES ('wf-9old','adl.feature','D9','p1','failed',1,NULL,'2026-12-17T00:00:00Z');
-             INSERT INTO workflows VALUES ('wf-9new','adl.feature','D9','p1','cancelled',2,NULL,'2026-12-18T00:00:00Z');",
+            "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-old','adl.feature','D1','p1','failed',1,NULL,'2026-12-17T00:00:00Z');
+             INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-new','adl.feature','D1','p1','running',2,NULL,'2026-12-18T00:00:00Z');
+             INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-9old','adl.feature','D9','p1','failed',1,NULL,'2026-12-17T00:00:00Z');
+             INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-9new','adl.feature','D9','p1','cancelled',2,NULL,'2026-12-18T00:00:00Z');",
         )
         .unwrap();
         let read = gather_runs(&c, &ctx_all()).unwrap();
@@ -4629,19 +4681,19 @@ mod tests {
     fn a_run_replaced_past_the_row_limit_stays_replaced() {
         let c = scratch_db();
         c.execute(
-            "INSERT INTO workflows VALUES ('wf-old','adl.feature','D1','p1','failed',1,NULL,'2026-01-01T00:00:00Z')",
+            "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-old','adl.feature','D1','p1','failed',1,NULL,'2026-01-01T00:00:00Z')",
             [],
         )
         .unwrap();
         for i in 0..RUN_ROWS {
             c.execute(
-                "INSERT INTO workflows VALUES (?1,'adl.feature',?2,'p1','completed',1,NULL,'2026-06-01T00:00:00Z')",
+                "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES (?1,'adl.feature',?2,'p1','completed',1,NULL,'2026-06-01T00:00:00Z')",
                 [format!("wf-{i}"), format!("X{i}")],
             )
             .unwrap();
         }
         c.execute(
-            "INSERT INTO workflows VALUES ('wf-new','adl.feature','D1','p1','running',1,NULL,'2026-12-18T00:00:00Z')",
+            "INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-new','adl.feature','D1','p1','running',1,NULL,'2026-12-18T00:00:00Z')",
             [],
         )
         .unwrap();
@@ -4811,7 +4863,7 @@ mod tests {
         let c = scratch_db();
         c.execute_batch(
             "INSERT INTO tasks VALUES ('t-1','decision','wf-1','D1','p1','Pick db','','Pending',NULL,1,'2026-12-01T00:00:00Z');
-             INSERT INTO workflows VALUES ('wf-1','adl.feature','D1','p1','waiting',2,NULL,'2026-12-18T00:00:00Z');",
+             INSERT INTO workflows (workflow_id, definition_id, issue_id, project_id, status, stage_index, escalation, updated_at) VALUES ('wf-1','adl.feature','D1','p1','waiting',2,NULL,'2026-12-18T00:00:00Z');",
         )
         .unwrap();
         let read = gather_tasks(&c, &ctx_all()).unwrap();
