@@ -4296,6 +4296,19 @@
       "title": "Accept a blocking screen-check problem"
     }
   ],
+  "built_in": [
+    "adl.issue-to-pr",
+    "adl.plan",
+    "adl.spec",
+    "adl.status-answer",
+    "adl.triage",
+    "git-commit-push",
+    "repo-hygiene",
+    "status-answer",
+    "tamma-ai.bugfix-fast",
+    "tamma-ai.issue-to-pr",
+    "tamma-ai.parallel-feature"
+  ],
   "definitionFormat": 1,
   "engine": {
     "baseline": 1,

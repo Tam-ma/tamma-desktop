@@ -273,6 +273,8 @@ pub fn catalog() -> Value {
         "version": CATALOG_FORMAT,
         "definitionFormat": DEFINITION_FORMAT,
         "actions": actions,
+        // No definition can take one of these ids: the `built_in` finding.
+        "built_in": crate::engine::definition_ids(),
         "levels": LEVELS.iter()
             .map(|(level, title, description)| {
                 json!({"level": level, "title": title, "description": description})

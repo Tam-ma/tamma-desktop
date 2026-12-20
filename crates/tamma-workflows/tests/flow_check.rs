@@ -583,6 +583,41 @@ fn a_built_in_workflows_id_is_a_finding_and_the_loader_refuses_it_too() {
         .is_some());
 }
 
+/// The ids the catalog lists as built in are the ones refused, by the check and by the loader.
+#[test]
+fn every_id_the_catalog_lists_as_built_in_is_refused_by_both() {
+    let catalog = flow_tooling::catalog();
+    let ids: Vec<&str> = catalog["built_in"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap())
+        .collect();
+    assert!(ids.windows(2).all(|w| w[0] < w[1]), "sorted: {ids:?}");
+    // One of each kind: a workflow, the status answer's two names, a cloud playbook.
+    for id in [
+        "adl.plan",
+        tamma_workflows::status_answer::DEFINITION_ID,
+        tamma_workflows::status_answer::DEFINITION_ALIAS,
+        "tamma-ai.issue-to-pr",
+    ] {
+        assert!(ids.contains(&id), "{id}: {ids:?}");
+    }
+    for d in tamma_workflows::engine::catalog() {
+        assert!(ids.contains(&d.id.as_str()), "{}", d.id);
+    }
+    for id in ids {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = sample(id, "1.0.0");
+        write(dir.path(), id, "1.0.0", &taken);
+        assert_eq!(only(&run(&[dir.path()], &[])).code, "built_in", "{id}");
+        assert_eq!(
+            load(&[(id, &taken.to_string())]).broken(id).unwrap().reason,
+            format!("{id} is the id of a workflow built into Tamma")
+        );
+    }
+}
+
 #[test]
 fn an_unknown_triggers_outcomes_are_not_looked_at_so_its_name_is_never_shown() {
     let mut bad = sample("sample.one", "1.0.0");
@@ -1116,6 +1151,7 @@ fn the_catalog_has_the_agreed_shape_and_its_inputs_match_the_actions() {
         "source",
         "version",
         "actions",
+        "built_in",
         "levels",
         "triggers",
         "flowFloors",

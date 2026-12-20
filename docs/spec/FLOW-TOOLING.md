@@ -19,7 +19,7 @@ and a C compiler (`build-essential`); no other system package.
 |---|---|
 | `engineApiVersion` | The number `requires.engine` is compared with (`ENGINE_API_VERSION`). |
 | `definitionSchema` | `version` (the definition format), `file`, and `schema` (the JSON Schema). |
-| `catalog` | `flow-catalog.v1.json`: every action Tamma has, the levels, every trigger, and the engine version that introduced each feature. See [The catalog](#the-catalog). |
+| `catalog` | `flow-catalog.v1.json`: every action Tamma has, the ids of the built-in workflows, the levels, every trigger, and the engine version that introduced each feature. See [The catalog](#the-catalog). |
 
 Each release attaches both files as `shared-flow.schema.json` and `flow-catalog.v1.json`, next
 to the `tamma-cli-<platform>` archives. Readers ignore fields they do not know.
@@ -55,6 +55,11 @@ action, take the first entry whose `level` is at or above the action's.
 | 75, the level Tamma suggests | 1 to 75 | Runs on its own at the suggested level |
 | 100 | 76 to 100 | Asks first, unless you raise the level |
 | 101 | 101 | Always asks |
+
+`built_in` lists, sorted, the ids of the workflows built into Tamma, their other names included.
+A definition can't use one of them: it is the `built_in` finding, and the app's loader refuses it
+too. The list comes from the same table the engine looks a workflow up in. A catalog without the
+field is from before it was added, and says nothing about which ids are taken.
 
 ## `tamma flow check`
 

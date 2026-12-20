@@ -14,7 +14,8 @@ action of the action matrix, with `callable: false`, so the flow editor can show
 and what no step does yet. Each action has a description and a group, a step names the matrix
 action its level comes from (`matrix_action`), and `levels` explains every level in four ranges. Titles and
 levels come from the labels and the matrix that Settings uses. 19 matrix descriptions were rewritten in
-plain words (matrix version 4); no level changed.
+plain words (matrix version 4); no level changed. `built_in` lists the ids of the workflows built into
+Tamma, so the editor can show that refusal itself; the list and the lookup read one table.
 
 ## What we learned
 Adding entries to a published list breaks readers that took the list to mean "all of these can be
