@@ -8536,7 +8536,7 @@
       "file": "crates/tamma-workflows/src/orc/queue.rs",
       "function": "chat_queue_next",
       "kind": "durable_state",
-      "site": "let n = tx.execute("
+      "site": "tx.execute("
     },
     {
       "count": 1,
@@ -8544,17 +8544,7 @@
         "(event via helper)"
       ],
       "file": "crates/tamma-workflows/src/orc/queue.rs",
-      "function": "chat_queue_next",
-      "kind": "durable_state",
-      "site": "tx.execute("
-    },
-    {
-      "count": 2,
-      "events": [
-        "(event via helper)"
-      ],
-      "file": "crates/tamma-workflows/src/orc/queue.rs",
-      "function": "chat_queue_run",
+      "function": "chat_queue_settle",
       "kind": "durable_state",
       "site": "tx.execute("
     },

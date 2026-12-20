@@ -13,7 +13,8 @@
   import { plainText } from "../../text-entry";
   import { MAX_RUN_TITLE_CHARS, MAX_RUN_SUMMARY_CHARS } from "../../brain/tamma-ai";
   import { tammaAi } from "../../brain/brain.svelte";
-  import { startFailureMessage } from "../../ipc/transport";
+  import { refusalText } from "../../chat/refusal";
+  import { addedSince, sendIds } from "../../chat/send-ids";
   import { i18n } from "../../i18n/i18n.svelte";
   import TammaAiSentNotice from "../legal/TammaAiSentNotice.svelte";
   import Icon from "../primitives/Icon.svelte";
@@ -49,7 +50,6 @@
   // Per project: a send in one project never holds another's.
   let sendingFor = $state<Record<string, boolean>>({});
   const sending = $derived(projectId ? sendingFor[projectId] === true : false);
-  const queued = $derived(projectId ? (daemon.chatQueues[projectId] ?? []) : []);
   const draftCut = $derived(ui.draftCutFor(projectId));
   const restoredCut = $derived(projectId ? ui.draftCut[projectId] === true : false);
   let error = $state<string | null>(null);
@@ -164,9 +164,12 @@
   let consentFor = $state<string | null>(null);
 
   async function send(acceptConsent = false): Promise<void> {
+    // What is in the box at the press is what is sent, whatever the person types meanwhile.
     const pid = projectId;
-    const text = draft.trim();
+    const typed = draft;
+    const text = typed.trim();
     const staged = [...attachments];
+    const pick = modelPick;
     if (!pid || (!text && staged.length === 0) || sendingFor[pid]) return;
     if (staged.length === 0 && runLocal(text.toLowerCase())) return;
     ui.usageCard = false;
@@ -190,16 +193,18 @@
         await tammaAi.refresh();
       }
       consentFor = null;
-      if (projectId !== pid || draft.trim() !== text || ui.attachmentsFor(pid).length !== staged.length) return;
-      await daemon.enqueueChat(text, crypto.randomUUID(), modelPick, staged);
-      // Stored: the draft goes, unless the person has already typed on.
-      if (ui.draftFor(pid).trim() === text) ui.setDraft(pid, "");
-      if (ui.attachmentsFor(pid).length === staged.length) ui.setAttachments(pid, []);
+      const sent = staged.map((a) => a.id);
+      const id = sendIds.idFor(pid, JSON.stringify([text, sent]));
+      await daemon.enqueueChat(text, id, pick, staged, pid);
+      // Stored: exactly what was sent leaves the box; what was added meanwhile stays.
+      sendIds.acknowledged(pid);
+      ui.setDraft(pid, addedSince(typed, ui.draftFor(pid)));
+      ui.setAttachments(pid, ui.attachmentsFor(pid).filter((a) => !sent.includes(a.id)));
       if (projectId === pid) previewAttachmentId = null;
     } catch (cause) {
       // No account is chosen for Chat yet: ask who does the work instead of showing an error.
       if (rolesPrompt.handle(cause, pid)) return;
-      error = startFailureMessage(cause, i18n.t("chat.uncertain"));
+      error = refusalText(cause, i18n.t("chat.uncertain"));
     } finally {
       delete sendingFor[pid];
     }
@@ -256,7 +261,8 @@
   }}
   aria-label={i18n.t("chat.message")}
 >
-  {#if (consentFor && consentFor === projectId && tammaAi.status?.enabled && !tammaAi.status.workflowConsent) || ui.usageCard || (projectId && queued.length > 0)}
+  {#if projectId}{#key projectId}<ChatQueue {projectId} pick={modelPick} onEmpty={() => box?.focus()} />{/key}{/if}
+  {#if (consentFor && consentFor === projectId && tammaAi.status?.enabled && !tammaAi.status.workflowConsent) || ui.usageCard}
     <!-- Cards opened from the box sit above its divider, on the pane's 24 px gutters, and push the thread up rather than cover it. -->
     <div class="flex flex-col gap-2 px-6 pb-2" data-testid="composer-notices">
       {#if consentFor && consentFor === projectId && tammaAi.status?.enabled && !tammaAi.status.workflowConsent}
@@ -265,7 +271,6 @@
           <button class="btn btn-sm mt-2" type="button" disabled={sending || !hasPayload} onclick={() => void send(true)} data-testid="composer-accept-send">{i18n.t("tammaAi.acceptSend")}</button>
         </section>
       {/if}
-      {#if projectId && queued.length > 0}{#key projectId}<ChatQueue {projectId} />{/key}{/if}
       {#if ui.usageCard}
         <section class="card p-3" aria-label="Usage limits snapshot" data-testid="usage-limits-card">
           <div class="mb-2 flex items-center gap-2">
@@ -354,6 +359,7 @@
         oninput={(e) => onInput(e.currentTarget.value)}
         onpaste={onPaste}
         onkeydown={onKeydown}
+        onblur={() => ui.flushDrafts()}
         disabled={!projectId}
       ></textarea>
       <div class="flex items-center gap-1 pb-2 text-2xs text-muted">

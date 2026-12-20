@@ -13,11 +13,14 @@ Send was off while the Orchestrator replied, in every project, because `Composer
 `sending` flag and a `sending || session` guard. A daemon restart mid-reply left a message
 unanswered with nothing to show for it, and drafts lived in memory only.
 
-`orc/queue.rs` (schema 20) stores each message at once and reads each project's queue one turn at
-a time on the daemon's blocking pool. It holds primitives (enqueue, edit, remove, send again,
-list) and floors (50 waiting messages, the chat's own size limits). Messages that pile up are
-joined into the next turn. The claim and each edit or removal are one conditional update in one
-transaction. Once a message is read or removed the queue drops its text and files.
+`orc/queue.rs` (schema 20) stores each message at once and reads each project's queue one message
+per turn, in order, on the daemon's blocking pool. It holds primitives (enqueue, edit, remove, send
+again, list) and floors (50 waiting messages, the chat's own size limits). The claim and each edit
+or removal are one conditional update in one transaction. Once a message is read or removed the
+queue drops its text and files; a message that was cut off, refused or failed keeps them.
+
+The first version joined waiting messages into one turn. Review stopped that: joined messages
+shared one model pick and one fate. Grouping is left to #976 D's flow.
 
 Nine of twelve UI and draft tests failed with main's `Composer.svelte` and `ui.svelte.ts`.
 
@@ -35,7 +38,12 @@ Nine of twelve UI and draft tests failed with main's `Composer.svelte` and `ui.s
 - Faking a crash by editing rows back to `picked` stopped matching reality once settling cleared
   the text. A trigger that refuses the settling write is the real fault.
 - The turn's receipt is keyed by command id alone, so a queue that reuses the person's command id
-  as its batch id must check that no other project already used it, or that project's queue stops.
+  as its turn id must check that no other project already used it, or that project's queue stops.
+- Crash tests did not cover a graceful stop. While the daemon was stopping, the reader went on
+  claiming: each waiting message was picked up, refused by the stopping turn and lost its text.
+  Test both ways of stopping, and never let a refusal delete what the person wrote.
+- A queued "ok" can be read after Tamma has asked something new. Store what the person had seen
+  when they wrote it; an answer or approval counts only for that question.
 - `${V} args` in zsh does not split `$V`; a red-first run written that way ran nothing. Read the
   log of a run that was expected to fail before counting it.
 - The screenshots showed what tests did not: an English reason in the Arabic window, and a list of
@@ -43,5 +51,6 @@ Nine of twelve UI and draft tests failed with main's `Composer.svelte` and `ui.s
 
 ## Open
 - Stop acting at once, and asking which run: #976 B. Steering a run, and removing the
-  `completion_inputs` fallback: #976 C. Batching and routing rules as a flow: #976 D.
-- `RunCompletionCard`, `QuestionCard` and the Settings ask box still call `orc.chat` directly.
+  `completion_inputs` fallback: #976 C. Grouping and routing rules as a flow: #976 D.
+- `RunCompletionCard`, `QuestionCard` and the Settings ask box still call `orc.chat` directly, so
+  they run beside the queued turn and ahead of waiting messages: #976 B and D.

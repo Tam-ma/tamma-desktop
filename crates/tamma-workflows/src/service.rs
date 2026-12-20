@@ -154,6 +154,7 @@ pub const FAULT_POINTS: &[&str] = &[
     "workflow.auto_continue.before_resume",
     "workflow.auto_continue.resume",
     "workflow.failed.remove",
+    "orc.queue.settle",
 ];
 
 impl Faults {
@@ -370,6 +371,8 @@ pub struct WorkflowState {
     pub(crate) chat_queue_runner: Mutex<Option<crate::orc::queue::ChatQueueRunner>>,
     /// Projects whose chat queue is being read now → "more came meanwhile".
     pub(crate) chat_queue_draining: crate::orc::queue::Draining,
+    /// Whether the host is stopping (installed by the host): then no message is picked up.
+    pub(crate) chat_queue_stopping: Mutex<Option<crate::orc::queue::ChatQueueStopping>>,
     /// The issue sources behind `issue.*` and alert watchers (installed by the host).
     pub(crate) issues: Mutex<Option<Arc<crate::issue_sources::IssueSources>>>,
     pub(crate) limits: Mutex<Option<Arc<dyn crate::tools::LimitsSource>>>,
@@ -469,6 +472,7 @@ impl Workflows {
             side_quest_runner: Mutex::new(None),
             chat_queue_runner: Mutex::new(None),
             chat_queue_draining: Mutex::new(HashMap::new()),
+            chat_queue_stopping: Mutex::new(None),
             issues: Mutex::new(None),
             limits: Mutex::new(None),
             thread_switch: Mutex::new(None),

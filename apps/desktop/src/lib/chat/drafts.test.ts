@@ -150,8 +150,8 @@ describe("composer drafts across a restart", () => {
     storage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(["x"]));
     expect(loadDrafts(storage)).toEqual({});
     expect(loadDrafts(null)).toEqual({});
-    expect(() => saveDrafts(null, { shop: { text: "x", attachments: [], cut: false } })).not.toThrow();
+    expect(() => saveDrafts(null, { shop: { text: "x", attachments: [], cut: false } }, true)).not.toThrow();
     const broken = new MemoryStorage(0);
-    expect(() => saveDrafts(broken, { shop: { text: "x", attachments: [], cut: false } })).not.toThrow();
+    expect(() => saveDrafts(broken, { shop: { text: "x", attachments: [], cut: false } }, true)).not.toThrow();
   });
 });

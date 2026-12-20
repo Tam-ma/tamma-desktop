@@ -253,34 +253,53 @@ fn a_waiting_message_can_be_edited_or_removed_until_it_is_picked_up() {
 
     // The picked-up message is no longer the person's to change.
     let e = wf
-        .orc_queue_edit(json!({"project_id": "proj", "queue_id": first["queue_id"], "text": "x"}))
+        .orc_queue_edit(
+            json!({"project_id": "proj", "queue_id": first["queue_id"], "text": "x"}),
+            true,
+        )
         .unwrap_err();
     assert!(e.message.contains("picked it up"), "{}", e.message);
     let e = wf
-        .orc_queue_remove(json!({"project_id": "proj", "queue_id": first["queue_id"]}))
+        .orc_queue_remove(
+            json!({"project_id": "proj", "queue_id": first["queue_id"]}),
+            true,
+        )
         .unwrap_err();
     assert!(e.message.contains("picked it up"), "{}", e.message);
 
     wf.orc_queue_edit(
         json!({"project_id": "proj", "queue_id": second["queue_id"], "text": "Use version 3"}),
+        true,
     )
     .unwrap();
-    wf.orc_queue_remove(json!({"project_id": "proj", "queue_id": third["queue_id"]}))
-        .unwrap();
+    wf.orc_queue_remove(
+        json!({"project_id": "proj", "queue_id": third["queue_id"]}),
+        true,
+    )
+    .unwrap();
     // An empty edit is refused, like an empty message.
     assert!(wf
-        .orc_queue_edit(json!({"project_id": "proj", "queue_id": second["queue_id"], "text": "  "}))
+        .orc_queue_edit(
+            json!({"project_id": "proj", "queue_id": second["queue_id"], "text": "  "}),
+            true
+        )
         .is_err());
 
     gate.release.send(()).unwrap();
     runner.join();
     assert_eq!(chat.texts(), ["Start the release", "Use version 3"]);
     let e = wf
-        .orc_queue_edit(json!({"project_id": "proj", "queue_id": second["queue_id"], "text": "y"}))
+        .orc_queue_edit(
+            json!({"project_id": "proj", "queue_id": second["queue_id"], "text": "y"}),
+            true,
+        )
         .unwrap_err();
     assert!(e.message.contains("read it"), "{}", e.message);
     let e = wf
-        .orc_queue_remove(json!({"project_id": "proj", "queue_id": "no-such-message"}))
+        .orc_queue_remove(
+            json!({"project_id": "proj", "queue_id": "no-such-message"}),
+            true,
+        )
         .unwrap_err();
     assert!(e.message.contains("No queued message"), "{}", e.message);
     runner.release();
@@ -304,6 +323,7 @@ fn an_edit_racing_the_pick_up_has_exactly_one_winner() {
         barrier.wait();
         let edit = wf.orc_queue_edit(
             json!({"project_id": "proj", "queue_id": queued["queue_id"], "text": "edited"}),
+            true,
         );
         drain.join().unwrap();
         // Whatever won, the turn read exactly what the queue said it would.
@@ -432,14 +452,20 @@ fn a_restart_mid_reply_never_runs_the_turn_again_and_shows_it_for_the_person() {
         .contains("Send it again"));
 
     // Sending it again is the person's choice: a new turn of its own.
-    wf.orc_queue_send_again(json!({"project_id": "proj", "queue_id": listed[0]["queue_id"]}))
-        .unwrap();
+    wf.orc_queue_send_again(
+        json!({"project_id": "proj", "queue_id": listed[0]["queue_id"]}),
+        true,
+    )
+    .unwrap();
     assert!(read_message() >= 1);
     assert_eq!(submitted(), 2);
     assert!(items(&wf).is_empty());
     assert_eq!(started(), 2);
     let e = wf
-        .orc_queue_send_again(json!({"project_id": "proj", "queue_id": listed[0]["queue_id"]}))
+        .orc_queue_send_again(
+            json!({"project_id": "proj", "queue_id": listed[0]["queue_id"]}),
+            true,
+        )
         .unwrap_err();
     assert!(e.message.contains("could not read"), "{}", e.message);
 }
@@ -556,10 +582,16 @@ fn a_message_tamma_could_not_read_shows_why_and_can_be_sent_again() {
     assert!(chat.texts().is_empty());
 
     std::fs::remove_file(&blocked).unwrap();
-    wf.orc_queue_edit(json!({"project_id": "proj", "queue_id": queued["queue_id"], "text": ""}))
-        .unwrap();
-    wf.orc_queue_send_again(json!({"project_id": "proj", "queue_id": queued["queue_id"]}))
-        .unwrap();
+    wf.orc_queue_edit(
+        json!({"project_id": "proj", "queue_id": queued["queue_id"], "text": ""}),
+        true,
+    )
+    .unwrap();
+    wf.orc_queue_send_again(
+        json!({"project_id": "proj", "queue_id": queued["queue_id"]}),
+        true,
+    )
+    .unwrap();
     wf.orc_queue_drain("proj").unwrap();
     assert_eq!(chat.texts().len(), 1);
     assert!(items(&wf).is_empty());
@@ -604,8 +636,11 @@ fn the_queue_keeps_no_text_or_files_of_a_read_or_removed_message() {
     };
     let removed = send("take this back");
     send("read this");
-    wf.orc_queue_remove(json!({"project_id": "proj", "queue_id": removed["queue_id"]}))
-        .unwrap();
+    wf.orc_queue_remove(
+        json!({"project_id": "proj", "queue_id": removed["queue_id"]}),
+        true,
+    )
+    .unwrap();
     wf.orc_queue_drain("proj").unwrap();
     let db = db(&h);
     let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
@@ -623,6 +658,7 @@ fn the_queue_keeps_no_text_or_files_of_a_read_or_removed_message() {
 struct Scripted {
     replies: Mutex<Vec<Turn>>,
     read: Mutex<Vec<(String, Option<String>)>>,
+    prompts: Mutex<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -637,6 +673,7 @@ impl Scripted {
         Arc::new(Self {
             replies: Mutex::new(replies),
             read: Mutex::default(),
+            prompts: Mutex::default(),
         })
     }
 
@@ -650,6 +687,7 @@ impl ChatModel for Scripted {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         let model = req.model.as_ref().map(|m| m.model.clone());
         self.read.lock().unwrap().push((req.text.clone(), model));
+        self.prompts.lock().unwrap().push(req.prompt.clone());
         let next = self.replies.lock().unwrap().pop();
         match next {
             Some(Turn::Fails(e)) => return Err(e),
@@ -744,8 +782,11 @@ fn a_message_whose_reply_failed_keeps_its_text_and_files_and_says_why() {
     let reason = left[0]["reason"].as_str().unwrap();
     assert!(reason.contains("did not answer"), "{reason}");
 
-    wf.orc_queue_send_again(json!({"project_id": "proj", "queue_id": failed["queue_id"]}))
-        .unwrap();
+    wf.orc_queue_send_again(
+        json!({"project_id": "proj", "queue_id": failed["queue_id"]}),
+        true,
+    )
+    .unwrap();
     wf.orc_queue_drain("proj").unwrap();
     assert!(chat.texts()[2].contains("pasted-1.txt"), "{chat:?}");
     assert!(items(&wf).is_empty());
@@ -857,12 +898,15 @@ fn one_command_id_is_one_message_however_often_it_arrives() {
     assert_eq!(e.stable_code(), Some("CHAT.QUEUE.COMMAND_REUSED"), "{e}");
     // Changing the waiting message does not make the late retry a new one.
     let queue_id = first["queue_id"].clone();
-    wf.orc_queue_edit(json!({"project_id": "proj", "queue_id": queue_id, "text": "Rename both"}))
-        .unwrap();
+    wf.orc_queue_edit(
+        json!({"project_id": "proj", "queue_id": queue_id, "text": "Rename both"}),
+        true,
+    )
+    .unwrap();
     assert_eq!(send("Rename the button").unwrap()["queue_id"], queue_id);
     wf.orc_queue_drain("proj").unwrap();
     assert_eq!(states(&wf), [pair("Rename both", "failed")]);
-    wf.orc_queue_send_again(json!({"project_id": "proj", "queue_id": queue_id}))
+    wf.orc_queue_send_again(json!({"project_id": "proj", "queue_id": queue_id}), true)
         .unwrap();
     // Nor does sending it again.
     let late = send("Rename the button").unwrap();
@@ -890,14 +934,14 @@ fn every_refusal_has_a_code_the_message_box_can_explain() {
     let edit = |v: &Value, text: &str| {
         let mut raw = id(v);
         raw["text"] = json!(text);
-        wf.orc_queue_edit(raw).unwrap_err()
+        wf.orc_queue_edit(raw, true).unwrap_err()
     };
-    wf.orc_queue_remove(id(&removed)).unwrap();
+    wf.orc_queue_remove(id(&removed), true).unwrap();
     let long = "x".repeat(tamma_workflows::orc::MAX_TEXT_CHARS + 1);
     let refused = [
         (edit(&picked, "x"), "CHAT.QUEUE.PICKED"),
         (
-            wf.orc_queue_remove(id(&picked)).unwrap_err(),
+            wf.orc_queue_remove(id(&picked), true).unwrap_err(),
             "CHAT.QUEUE.PICKED",
         ),
         (edit(&removed, "x"), "CHAT.QUEUE.REMOVED"),
@@ -931,5 +975,55 @@ fn every_refusal_has_a_code_the_message_box_can_explain() {
     gate.release.send(()).unwrap();
     runner.join();
     assert_eq!(edit(&picked, "x").stable_code(), Some("CHAT.QUEUE.READ"));
+    runner.release();
+}
+
+/// Tamma's own question is answered by its model, so the model must know that a waiting "ok"
+/// came before it.
+#[test]
+fn a_turn_says_when_its_message_was_written_before_tammas_latest_words() {
+    let h = Harness::new();
+    let chat = Scripted::new(vec![]);
+    let wf = open_with(&h, chat.clone());
+    let runner = Runner::default();
+    runner.install(&wf, false);
+    enqueue(&wf, "Deploy it?");
+    enqueue(&wf, "ok");
+    wf.orc_queue_drain("proj").unwrap();
+    enqueue(&wf, "yes");
+    wf.orc_queue_drain("proj").unwrap();
+    let prompts = chat.prompts.lock().unwrap().clone();
+    let says = |n: usize| prompts[n].contains("does not answer, approve or confirm anything");
+    assert_eq!([says(0), says(1), says(2)], [false, true, false]);
+    assert!(prompts[2].contains("User: yes"), "{}", prompts[2]);
+    runner.release();
+}
+
+/// The same for the messages Tamma handles without a chat turn: an issue it could not take on,
+/// and a status check that did not finish.
+#[test]
+fn a_request_tamma_could_not_carry_out_keeps_its_text() {
+    let h = Harness::new();
+    let chat = Scripted::new(vec![]);
+    let wf = open_with(&h, chat.clone());
+    let runner = Runner::default();
+    runner.install(&wf, false);
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    // No issue source is connected here.
+    enqueue(&wf, "work on issue #12");
+    wf.orc_queue_drain("proj").unwrap();
+    h.faults.arm("workflow.stage.after_commit", 1);
+    enqueue(&wf, "What's waiting on me?");
+    wf.orc_queue_drain("proj").unwrap();
+    assert_eq!(h.faults.remaining("workflow.stage.after_commit"), 0);
+    assert_eq!(
+        states(&wf),
+        [
+            pair("work on issue #12", "failed"),
+            pair("What's waiting on me?", "failed"),
+        ]
+    );
+    assert!(chat.texts().is_empty(), "{chat:?}");
     runner.release();
 }

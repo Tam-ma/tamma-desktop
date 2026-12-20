@@ -5198,6 +5198,8 @@ const SURFACED_CODE_FAMILIES: [&str; 16] = [
     "WORKFLOW.",
     "CELL.",
     "BRAIN.",
+    // Why a chat message, or a change to a waiting one, was refused, shown in the UI's language.
+    "CHAT.",
     "CONNECTOR.",
     "GOVERNANCE.",
     "PAIRING.",

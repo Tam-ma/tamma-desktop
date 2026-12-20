@@ -126,7 +126,7 @@
         typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
           ? crypto.randomUUID()
           : `ask-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      await daemon.sendOrc(text, commandId, undefined, null, message.id);
+      await daemon.sendOrc(text, commandId, message.id);
     } catch {
       error = i18n.t("chat.question.sendFailed");
     } finally {

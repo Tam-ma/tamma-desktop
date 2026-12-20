@@ -54,7 +54,7 @@ import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisi
 import { providerLabel } from "../usage/model";
 import { accountLabel, catalogFromAccounts, type CatalogAccount } from "../chat/model-picker";
 import type { DraftAttachment } from "../chat/pasted-attachments";
-import type { ChatAttachmentInput, MessageAttachment } from "../ipc/types";
+import type { MessageAttachment } from "../ipc/types";
 import {
   AUTONOMY_MAX,
   AUTONOMY_MIN,
@@ -1102,37 +1102,14 @@ export class DaemonStore {
     return result;
   }
 
-  /**
-   * Sends one chat message. `pick` is the account, model and options chosen in the message box
-   * for this turn; without it the project's own default model answers.
-   */
-  async sendOrc(
-    text: string,
-    commandId?: string,
-    pick?: ChatModelPick | null,
-    attachments?: readonly DraftAttachment[] | null,
-    targetAskId?: string | null,
-  ): Promise<string | null> {
+  /** Sends one chat message straight to the project's Tamma, on the project's own model. */
+  async sendOrc(text: string, commandId?: string, targetAskId?: string | null): Promise<string | null> {
     const project_id = this.chatProjectId;
     if (!project_id) throw new Error(i18n.t("chat.select"));
     const now = Date.now();
     const replyToAskId = commandId
       ? attachOpenAskAnswer(this.state, project_id, commandId, text, now, targetAskId)
       : null;
-    const staged = attachments && attachments.length > 0 ? attachments : null;
-    const echoAttachments: MessageAttachment[] | undefined = staged?.map((a) => ({
-      id: a.id,
-      name: a.name,
-      sizeBytes: a.sizeBytes,
-      lineCount: a.lineCount,
-      preview: a.preview,
-      content: a.content,
-    }));
-    const payloadAttachments: ChatAttachmentInput[] | undefined = staged?.map((a) => ({
-      name: a.name,
-      content: a.content,
-      mime_type: a.mimeType,
-    }));
     if (commandId) {
       pushThread(this.state, project_id, {
         kind: "message",
@@ -1143,7 +1120,6 @@ export class DaemonStore {
         streaming: false,
         text,
         ...(replyToAskId ? { replyToAskId } : {}),
-        ...(echoAttachments ? { attachments: echoAttachments } : {}),
       });
     }
     const echo = commandId ? this.state.threads[project_id]?.find(item => item.id === commandId) : undefined;
@@ -1151,15 +1127,12 @@ export class DaemonStore {
     this.wakeWatch?.();
     let result;
     try {
-      const options = pickOptions(pick);
       result = obj(await this.request("daemon_call", {
         op: {
           op: "orc_chat",
           project_id,
           text,
-          ...(payloadAttachments ? { attachments: payloadAttachments } : {}),
           ...(commandId ? { command_id: commandId } : {}),
-          ...(pick ? { model: { instance_id: pick.instance_id, model: pick.model }, ...(options ? { options } : {}) } : {}),
         },
       }));
     } catch (error) {
@@ -1187,19 +1160,25 @@ export class DaemonStore {
   }
 
   /**
-   * Stores one chat message in the open project's queue at once; Tamma reads it next, after
-   * any reply it is giving. `pick` is the account, model and options chosen in the message box.
+   * Stores one chat message in a project's queue (the open one, unless given) at once; Tamma
+   * reads it after those sent before it. `pick` is the account, model and options chosen in
+   * the message box.
    */
   async enqueueChat(
     text: string,
     commandId: string,
     pick?: ChatModelPick | null,
     attachments?: readonly DraftAttachment[] | null,
+    project_id: string | null = this.chatProjectId,
   ): Promise<void> {
-    const project_id = this.chatProjectId;
     if (!project_id) throw new Error(i18n.t("chat.select"));
     const staged = attachments && attachments.length > 0 ? attachments : null;
     const options = pickOptions(pick);
+    if (staged) {
+      this.state.sentFiles[commandId] = staged.map(({ id, name, sizeBytes, lineCount, preview, content }) => ({
+        id, name, sizeBytes, lineCount, preview, content,
+      }));
+    }
     await this.call({
       op: "orc_queue_enqueue",
       project_id,
@@ -1221,6 +1200,8 @@ export class DaemonStore {
   /** Takes back a message still waiting, or dismisses one Tamma could not read. */
   async removeQueued(projectId: string, queueId: string): Promise<void> {
     await this.call({ op: "orc_queue_remove", project_id: projectId, queue_id: queueId });
+    const sent = this.chatQueues[projectId]?.find((m) => m.queueId === queueId)?.commandId;
+    if (sent) delete this.state.sentFiles[sent];
     await this.loadQueue(projectId).catch(() => {});
   }
 

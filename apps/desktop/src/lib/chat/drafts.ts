@@ -4,7 +4,8 @@
  * A stored draft is bounded by the same floors as a chat message: its text by the daemon's
  * 8,000-character limit, its pasted files by the attachment caps. What does not fit is cut,
  * never dropped silently: the draft records that it was cut and the message box says so.
- * When storage is full the text alone is kept.
+ * Texts and files are stored apart, so typing never writes the files again. When storage is
+ * full the texts are kept without their files, which is said the same way.
  */
 import {
   MAX_PASTED_ATTACHMENTS,
@@ -15,6 +16,7 @@ import {
 } from "./pasted-attachments";
 
 export const DRAFTS_STORAGE_KEY = "tamma.desktop.drafts.v1";
+export const DRAFT_FILES_STORAGE_KEY = "tamma.desktop.drafts.files.v1";
 /** The daemon's limit for one message's text (`MAX_TEXT_CHARS`). */
 export const MAX_DRAFT_CHARS = 8_000;
 
@@ -51,46 +53,58 @@ function isAttachment(raw: unknown): raw is DraftAttachment {
     && typeof r["lineCount"] === "number" && typeof r["preview"] === "string";
 }
 
-/** The drafts stored by an earlier run, bounded again (storage is never trusted). */
-export function loadDrafts(storage: Storage | null): Record<string, StoredDraft> {
-  let raw: unknown = null;
+function stored(storage: Storage | null, key: string): Record<string, unknown> {
   try {
-    const s = storage?.getItem(DRAFTS_STORAGE_KEY);
-    raw = s ? JSON.parse(s) : null;
+    const s = storage?.getItem(key);
+    const raw: unknown = s ? JSON.parse(s) : null;
+    return typeof raw === "object" && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   } catch {
     return {};
   }
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return {};
+}
+
+/** The drafts stored by an earlier run, bounded again (storage is never trusted). */
+export function loadDrafts(storage: Storage | null): Record<string, StoredDraft> {
+  const files = stored(storage, DRAFT_FILES_STORAGE_KEY);
   const out: Record<string, StoredDraft> = {};
-  for (const [project, value] of Object.entries(raw as Record<string, unknown>)) {
+  for (const [project, value] of Object.entries(stored(storage, DRAFTS_STORAGE_KEY))) {
     if (typeof value !== "object" || value === null) continue;
     const v = value as Record<string, unknown>;
-    const text = typeof v["text"] === "string" ? v["text"] : "";
-    const files = Array.isArray(v["attachments"]) ? v["attachments"].filter(isAttachment) : [];
-    const bounded = boundDraft(text, files);
-    if (!bounded.text && bounded.attachments.length === 0) continue;
-    out[project] = { ...bounded, cut: bounded.cut || v["cut"] === true };
+    const own = files[project];
+    const bounded = boundDraft(typeof v["text"] === "string" ? v["text"] : "", Array.isArray(own) ? own.filter(isAttachment) : []);
+    const cut = bounded.cut || v["cut"] === true;
+    // A draft that was only a file storage had no room for still says so.
+    if (bounded.text || bounded.attachments.length || cut) out[project] = { ...bounded, cut };
   }
   return out;
 }
 
-/** Stores every non-empty draft. When storage is full, the text alone is kept. */
-export function saveDrafts(storage: Storage | null, drafts: Record<string, StoredDraft>): void {
-  if (!storage) return;
-  const nonEmpty = Object.entries(drafts).filter(([, d]) => d.text || d.attachments.length);
-  const write = (value: Record<string, StoredDraft>) => {
-    if (Object.keys(value).length) storage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(value));
-    else storage.removeItem(DRAFTS_STORAGE_KEY);
-  };
-  try {
-    write(Object.fromEntries(nonEmpty));
-  } catch {
+/**
+ * Stores every draft there is; `files` says whether any pasted file changed since they were last
+ * stored. Returns the projects whose draft could not all be kept (storage full or missing).
+ */
+export function saveDrafts(storage: Storage | null, drafts: Record<string, StoredDraft>, files: boolean): string[] {
+  const all = Object.entries(drafts).filter(([, d]) => d.text || d.attachments.length || d.cut);
+  const withFiles = all.filter(([, d]) => d.attachments.length);
+  const write = (key: string, entries: [string, unknown][]): boolean => {
     try {
-      write(Object.fromEntries(nonEmpty
-        .filter(([, d]) => d.text)
-        .map(([p, d]) => [p, { text: d.text, attachments: [], cut: d.cut || d.attachments.length > 0 }])));
+      if (!storage) return false;
+      if (entries.length) storage.setItem(key, JSON.stringify(Object.fromEntries(entries)));
+      else storage.removeItem(key);
+      return true;
     } catch {
-      // Storage is unavailable: the drafts still live in memory until the app closes.
+      return false;
     }
+  };
+  const writeTexts = (lost: boolean) =>
+    write(DRAFTS_STORAGE_KEY, all.map(([p, d]) => [p, { text: d.text, cut: d.cut || (lost && d.attachments.length > 0) }]));
+  let lost = files && !write(DRAFT_FILES_STORAGE_KEY, withFiles.map(([p, d]) => [p, d.attachments]));
+  let kept = !lost && writeTexts(false);
+  if (!kept) {
+    // No room for everything: the words matter most, and no older files may come back.
+    lost = true;
+    write(DRAFT_FILES_STORAGE_KEY, []);
+    kept = writeTexts(true);
   }
+  return (kept ? (lost ? withFiles : []) : all).map(([p]) => p);
 }

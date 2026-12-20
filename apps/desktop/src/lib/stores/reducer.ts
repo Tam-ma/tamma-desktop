@@ -22,6 +22,7 @@ import {
   type ClonePhase,
   type Milestone,
   type ModelTier,
+  type MessageAttachment,
   type OrcItem,
   type PolicyChange,
   type PreviewState,
@@ -110,6 +111,8 @@ export interface DaemonState {
   projects: Project[];
   activeProjectId: string | null;
   threads: Record<string, OrcItem[]>;
+  /** The files this window sent, in full, by the message's command id: events carry a preview. */
+  sentFiles: Record<string, MessageAttachment[]>;
   subThreads: SubThread[];
   /** Projected local workflow runs keyed by `workflow_id`. */
   workflowRuns: Record<string, WorkflowRunState>;
@@ -187,6 +190,7 @@ export function initialDaemonState(): DaemonState {
     projects: [],
     activeProjectId: null,
     threads: {},
+    sentFiles: {},
     subThreads: [],
     workflowRuns: {},
     repoHygiene: {},

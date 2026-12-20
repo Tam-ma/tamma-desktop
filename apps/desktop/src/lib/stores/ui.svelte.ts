@@ -119,6 +119,16 @@ function sanitize(raw: unknown): Persisted {
   return out;
 }
 
+/** How long the person pauses before their drafts are stored. */
+const DRAFT_PAUSE_MS = 500;
+
+/** A change being typed to a queued message: which one, its words before, and the new ones. */
+export interface QueueEdit {
+  queueId: string;
+  original: string;
+  text: string;
+}
+
 function safeStorage(): Storage | null {
   try {
     return typeof localStorage === "undefined" ? null : localStorage;
@@ -222,6 +232,10 @@ export class UiStore {
 
   /** Projects whose stored draft did not fit the message floors and was cut (see `chat/drafts`). */
   draftCut = $state<Record<string, boolean>>({});
+  /** Projects whose draft storage had no room for, in full, when it was last written. */
+  private draftsUnkept = $state<string[]>([]);
+  /** Per project: the change the person is typing to a message in the queue. */
+  queueEdits = $state<Record<string, QueueEdit>>({});
 
   /** Pasted text file attachments staged in the composer, per project. */
   draftAttachments = $state<Record<string, DraftAttachment[]>>({});
@@ -248,22 +262,50 @@ export class UiStore {
       if (draft.attachments.length) this.draftAttachments[project] = draft.attachments;
       if (draft.cut) this.draftCut[project] = true;
     }
+    if (typeof window !== "undefined") {
+      window.addEventListener("pagehide", () => this.flushDrafts());
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "hidden") this.flushDrafts();
+      });
+    }
   }
 
-  /** Writes every project's draft, bounded, so it survives the app closing. */
-  private saveDrafts(): void {
+  /** Drafts not stored yet, whether a pasted file is among what changed, and the pause timer. */
+  private draftsChanged = false;
+  private draftFilesChanged = false;
+  private draftTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** Stores the drafts once the person pauses. */
+  private saveDrafts(files = false): void {
+    this.draftsChanged = true;
+    this.draftFilesChanged ||= files;
+    if (this.draftTimer !== null) clearTimeout(this.draftTimer);
+    this.draftTimer = setTimeout(() => this.flushDrafts(), DRAFT_PAUSE_MS);
+  }
+
+  /**
+   * Writes every project's draft now, bounded, so it survives the app closing: after a pause,
+   * when the message box loses focus, and when the window closes or the app quits.
+   */
+  flushDrafts(): void {
+    if (this.draftTimer !== null) clearTimeout(this.draftTimer);
+    this.draftTimer = null;
+    if (!this.draftsChanged) return;
     const all: Record<string, StoredDraft> = {};
-    for (const project of new Set([...Object.keys(this.drafts), ...Object.keys(this.draftAttachments)])) {
+    for (const project of new Set([...Object.keys(this.drafts), ...Object.keys(this.draftAttachments), ...Object.keys(this.draftCut)])) {
       const bounded = boundDraft(this.drafts[project] ?? "", this.draftAttachments[project] ?? []);
       all[project] = { ...bounded, cut: bounded.cut || this.draftCut[project] === true };
     }
-    saveDrafts(this.storage, all);
+    this.draftsUnkept = saveDrafts(this.storage, all, this.draftFilesChanged);
+    this.draftsChanged = false;
+    // Files there was no room for are tried again with the next change.
+    this.draftFilesChanged = this.draftsUnkept.length > 0;
   }
 
   /** Whether part of this project's draft will not be kept if the app closes, or was not. */
   draftCutFor(projectId: string | null): boolean {
     if (!projectId) return false;
-    if (this.draftCut[projectId]) return true;
+    if (this.draftCut[projectId] || this.draftsUnkept.includes(projectId)) return true;
     return boundDraft(this.drafts[projectId] ?? "", this.draftAttachments[projectId] ?? []).cut;
   }
 
@@ -645,12 +687,12 @@ export class UiStore {
   setAttachments(projectId: string, attachments: DraftAttachment[]): void {
     if (attachments.length) this.draftAttachments[projectId] = attachments;
     else delete this.draftAttachments[projectId];
-    this.saveDrafts();
+    this.saveDrafts(true);
   }
 
   addAttachment(projectId: string, attachment: DraftAttachment): void {
     this.draftAttachments[projectId] = [...(this.draftAttachments[projectId] ?? []), attachment];
-    this.saveDrafts();
+    this.saveDrafts(true);
   }
 
   removeAttachment(projectId: string, id: string): void {

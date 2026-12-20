@@ -84,9 +84,6 @@ pub(super) fn call(
         "workflow.status_answer" => wf.workflow_status_answer(raw, principal),
         "orc.chat" => wf.orc_chat(raw, principal),
         "orc.queue.enqueue" => wf.orc_queue_enqueue(raw, principal, None, false),
-        "orc.queue.edit" => wf.orc_queue_edit(raw),
-        "orc.queue.remove" => wf.orc_queue_remove(raw),
-        "orc.queue.send_again" => wf.orc_queue_send_again(raw),
         "orc.queue.list" => wf.orc_queue_list(raw),
         "orc.steer_mirror" => wf.orc_steer_mirror(raw),
         "orc.approve_start" => wf.orc_approve_start(raw, principal),
@@ -732,7 +729,7 @@ pub(crate) async fn dispatch(
     // never an agent), the same client `unattended_answer_allowed` lets answer cards and press
     // Start. Only then does a chat message count as the person's own words (`person: true`).
     let chat_person = desktop
-        || (matches!(method.as_str(), "orc.chat" | "orc.queue.enqueue")
+        || ((method == "orc.chat" || method.starts_with("orc.queue."))
             && state.unattended_origin
             && peer.principal.as_str().starts_with("local-uid:")
             && !is_agent);
@@ -782,6 +779,17 @@ pub(crate) async fn dispatch(
             return wf
                 .governance_dial_request(raw, &principal, desktop_connected)
                 .map_err(rpc_error);
+        }
+        // The person's queued words: only they change them, by the same rule as for sending.
+        match method.as_str() {
+            "orc.queue.edit" => return wf.orc_queue_edit(raw, chat_person).map_err(rpc_error),
+            "orc.queue.remove" => {
+                return wf.orc_queue_remove(raw, chat_person).map_err(rpc_error);
+            }
+            "orc.queue.send_again" => {
+                return wf.orc_queue_send_again(raw, chat_person).map_err(rpc_error);
+            }
+            _ => {}
         }
         let mut raw = raw;
         if let Some(threads) = threads {

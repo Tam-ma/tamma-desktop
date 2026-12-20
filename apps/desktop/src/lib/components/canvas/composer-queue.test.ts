@@ -34,6 +34,7 @@ beforeEach(() => {
     ui.setAttachments(p, []);
   }
   ui.usageCard = false;
+  ui.queueEdits = {};
   for (const p of ["repo", "other"]) delete daemon.state.threads[p];
   tammaAi.status = null;
   vi.spyOn(tammaAi, "refresh").mockResolvedValue(undefined);
@@ -148,7 +149,7 @@ it("says when a draft is longer than what is kept across a restart", async () =>
   mockQueue({});
   ui.setDraft("repo", "x".repeat(8_001));
   render(Composer);
-  expect(screen.getByTestId("composer-draft-cut")).toHaveTextContent("Only the first 8,000 characters");
+  expect(screen.getByTestId("composer-draft-cut")).toHaveTextContent("first 8,000 characters");
 });
 
 /** A daemon with one waiting message, whose state the test moves on. */

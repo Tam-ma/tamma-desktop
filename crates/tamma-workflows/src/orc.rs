@@ -127,6 +127,12 @@ fn lookup_tool(name: &str) -> bool {
         )
 }
 
+/// How a Tamma turn's prompt introduces the person's message.
+const USER: &str = "User";
+/// The same for one that waited in the chat queue while Tamma posted more: it is no answer,
+/// and no go-ahead, to anything in those later messages.
+const UNSEEN_USER: &str = "User (written before your latest messages above were posted, so it does not answer, approve or confirm anything in them)";
+
 /// The project used when a caller names none.
 pub const DEFAULT_PROJECT: &str = "default";
 
@@ -1339,21 +1345,29 @@ fn bounded_text(text: &str) -> Result<String> {
     Ok(text.to_owned())
 }
 
-fn bounded_chat_input(text: &str, attachments: &[ChatAttachmentInput]) -> Result<String> {
+/// A chat message's text, trimmed: within the limit, possibly empty.
+fn chat_text(text: &str) -> Result<String> {
     let trimmed = text.trim();
     if trimmed.contains('\0') {
         return Err(WorkflowError::invalid("`text` contains a NUL byte"));
     }
     if trimmed.chars().count() > MAX_TEXT_CHARS {
-        return Err(WorkflowError::invalid(format!(
-            "`text` exceeds {MAX_TEXT_CHARS} characters"
-        )));
+        return Err(WorkflowError::coded(
+            tamma_core::ErrorCode::InvalidParams,
+            "CHAT.TEXT.TOO_LONG",
+            format!("`text` exceeds {MAX_TEXT_CHARS} characters"),
+        ));
     }
+    Ok(trimmed.to_owned())
+}
+
+fn bounded_chat_input(text: &str, attachments: &[ChatAttachmentInput]) -> Result<String> {
+    let trimmed = chat_text(text)?;
     if attachments.is_empty() {
         if trimmed.is_empty() {
             return Err(WorkflowError::invalid("`text` must not be empty"));
         }
-        return Ok(trimmed.to_owned());
+        return Ok(trimmed);
     }
     if attachments.len() > MAX_CHAT_ATTACHMENTS {
         return Err(WorkflowError::invalid(format!(
@@ -1388,7 +1402,7 @@ fn bounded_chat_input(text: &str, attachments: &[ChatAttachmentInput]) -> Result
             )));
         }
     }
-    Ok(trimmed.to_owned())
+    Ok(trimmed)
 }
 
 fn safe_attachment_segment(raw: &str, fallback: &str, max_len: usize) -> String {
@@ -1653,7 +1667,8 @@ fn request_messages(
 }
 
 /// One chat message of the person's in a request, with who sent it and what Tamma said
-/// since their message before it (what it answers).
+/// since their message before it (what it answers). A message that waited in the chat queue
+/// answers only what was there when it was written (`seen_seq`).
 struct PersonSaid {
     author: String,
     /// Recorded as the verified person's own words (`person: true`: Tamma Desktop, or the
@@ -1690,8 +1705,10 @@ fn person_said(conn: &Connection, project: &str, message_id: &str) -> Result<Vec
                     FROM orc_messages o
                     WHERE o.project_id = ?1 AND o.channel = 'chat' AND o.direction = 'outbound'
                       AND o.kind IN ('orc', 'reply') AND o.seq < m.seq
+                      AND o.seq <= COALESCE(json_extract(m.body, '$.seen_seq'), m.seq)
                       AND o.seq > COALESCE((
-                        SELECT MAX(p.seq) FROM orc_messages p
+                        SELECT MAX(COALESCE(json_extract(p.body, '$.seen_seq'), p.seq))
+                        FROM orc_messages p
                         WHERE p.project_id = ?1 AND p.channel = 'chat'
                           AND p.direction = 'inbound' AND p.kind = 'user' AND p.seq < m.seq), 0)
                     ORDER BY o.seq)
@@ -3559,7 +3576,7 @@ impl Workflows {
             orc_id: &orc_id,
             message_id: &message_id,
             text: &text,
-            speaker: "User",
+            speaker: USER,
             command_id: None,
             normalized: None,
             model: None,
@@ -3596,6 +3613,20 @@ impl Workflows {
         principal: &str,
         root: Option<(String, String)>,
         person_verified: bool,
+    ) -> Result<Value> {
+        self.orc_project_chat_written(raw, principal, root, person_verified, None)
+    }
+
+    /// [`Self::orc_project_chat_from`] for a message that waited in the chat queue: `written`
+    /// is what its writer could have seen. It answers, approves and confirms nothing posted
+    /// later. `None`: it was written now.
+    pub(crate) fn orc_project_chat_written(
+        &self,
+        raw: Value,
+        principal: &str,
+        root: Option<(String, String)>,
+        person_verified: bool,
+        written: Option<&queue::Written>,
     ) -> Result<Value> {
         let normalized = raw.clone();
         let p: ChatParams = parse(raw)?;
@@ -3647,7 +3678,7 @@ impl Workflows {
         let tx_out = self.tx(|tx| {
             if let Some(cid) = &p.command_id {
                 if let (_, Some(previous)) = receipt_lookup(tx, "orc.chat", cid, &normalized)? {
-                    return Ok((String::new(), String::new(), Vec::new(), Some(previous), None));
+                    return Ok((String::new(), String::new(), Vec::new(), Some(previous), None, false));
                 }
             }
             if let Some(cid) = &p.command_id {
@@ -3669,6 +3700,19 @@ impl Workflows {
             let mut body = json!({"text": text, "author": principal, "person": person});
             if !attachment_values.is_empty() {
                 body["attachments"] = json!(attachment_values);
+            }
+            // What Tamma said, and asked with `chat.ask`, after the person wrote this.
+            let (mut unseen, mut unseen_question) = (false, false);
+            if let Some(written) = written {
+                body["seen_seq"] = json!(written.seen_seq);
+                (unseen, unseen_question) = tx.query_row(
+                    "SELECT COUNT(*) > 0, COALESCE(MAX(json_extract(body, '$.asks') = 1), 0)
+                     FROM orc_messages
+                     WHERE project_id = ?1 AND channel = 'chat' AND direction = 'outbound'
+                       AND kind IN ('orc', 'reply') AND seq > ?2",
+                    params![project, written.seen_seq],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
             }
             let id = record_message(
                 tx,
@@ -3711,6 +3755,9 @@ impl Workflows {
             if let Some(run_id) = &requirements_run {
                 submitted["requirementsRunId"] = json!(run_id);
             }
+            if unseen_question {
+                submitted["beforeQuestion"] = json!(true);
+            }
             ev("ORC.MESSAGE.SUBMITTED", submitted)
             .tag("projectId", &project)
             .tag("orcId", &orc_id)
@@ -3749,9 +3796,9 @@ impl Workflows {
             } else {
                 None
             };
-            Ok((orc_id, id, saved, None, repair))
+            Ok((orc_id, id, saved, None, repair, unseen))
         });
-        let (orc_id, message_id, saved_attachments, replay, repair) = match tx_out {
+        let (orc_id, message_id, saved_attachments, replay, repair, unseen) = match tx_out {
             Ok(v) => v,
             Err(e) => {
                 remove_saved_chat_attachments(&written_attachments.borrow());
@@ -3782,6 +3829,7 @@ impl Workflows {
                 person,
                 device: self.device_of(principal),
             },
+            written,
             p.command_id.as_deref(),
             &normalized,
         )? {
@@ -3822,7 +3870,7 @@ impl Workflows {
             orc_id: &orc_id,
             message_id: &message_id,
             text: &turn_text,
-            speaker: "User",
+            speaker: if unseen { UNSEEN_USER } else { USER },
             command_id: p.command_id.as_deref(),
             normalized: Some(&normalized),
             model: p.model.clone(),
@@ -3926,7 +3974,7 @@ impl Workflows {
                 .emit(tx)?;
                 id
             };
-            let response = json!({
+            let mut response = json!({
                 "message_id": w.message_id,
                 "reply_id": reply_id,
                 "reply": reply,
@@ -3935,6 +3983,9 @@ impl Workflows {
                 "orc": orc_row(tx, project)?,
                 "replayed": false,
             });
+            if status == "failed" {
+                response["unavailable"] = json!(true);
+            }
             if let Some(cid) = w.command_id {
                 let (digest, _) = receipt_lookup(tx, "orc.chat", cid, w.normalized)?;
                 receipt_store(tx, "orc.chat", cid, &digest, &response)?;
@@ -3984,7 +4035,8 @@ impl Workflows {
         let command_id = t.command_id;
         let t_wake = t.wake.clone();
         // P1 reads only a person's chat message, never a wake-up.
-        let hint = (t.speaker == "User")
+        let hint = [USER, UNSEEN_USER]
+            .contains(&t.speaker)
             .then(|| intent::flow_hint(self.cfg.ports.decisions.as_ref(), &text, &message_id))
             .flatten();
         // Only Jev acting on a confident reading (over its threshold) counts; a recommendation
@@ -4408,8 +4460,9 @@ impl Workflows {
                 "orc": row,
                 "replayed": false,
             });
-            if failure.is_some() {
+            if let Some(failure) = &failure {
                 response["unavailable"] = json!(true);
+                response["failure"] = json!(failure);
             }
             if let (Some(cid), Some(normalized)) = (command_id, t.normalized) {
                 let (digest, _) = receipt_lookup(tx, "orc.chat", cid, normalized)?;

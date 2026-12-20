@@ -2093,8 +2093,11 @@ fn a_waiting_ok_never_approves_a_document_posted_after_it_was_written() {
     assert_eq!(r["stage"], "approve", "{r}");
     assert_eq!(r["waiting_for_you"], true, "{r}");
     // Changed after the document was posted: the person's words about it.
-    wf.orc_queue_edit(json!({"project_id": "proj", "queue_id": edited, "text": "Looks good"}))
-        .unwrap();
+    wf.orc_queue_edit(
+        json!({"project_id": "proj", "queue_id": edited, "text": "Looks good"}),
+        true,
+    )
+    .unwrap();
 
     wf.orc_queue_drain("proj").unwrap();
     let held = held_of(&wf, &run);
