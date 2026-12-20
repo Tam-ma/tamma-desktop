@@ -1358,9 +1358,8 @@ impl Workflows {
         crate::service::lock(&self.stop_reruns).drop_one(trigger);
         let driven = started.and_then(|reply| match reply["workflow_id"].as_str() {
             Some(id) if reply["skipped"] == false => {
-                // Driven in the background when the host has a driver; inline otherwise.
+                // The start asked the host's driver to run it; without one it runs here.
                 if self.has_kicker() {
-                    self.kick(id);
                     Ok(())
                 } else {
                     self.drive(id).map(drop)
