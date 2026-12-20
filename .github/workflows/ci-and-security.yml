@@ -7,6 +7,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Rust caches: only runs on main save them (`save-if`), and every PR restores main's. A PR's own
+# copy can be read by that PR alone, and those copies filled the repository's 10 GB limit and
+# pushed main's caches out.
 permissions:
   contents: read
 
@@ -268,6 +271,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
         if: steps.check.outputs.has_cargo == 'true'
       - name: Ensure Chromium is available for headless visual tests
         if: steps.check.outputs.has_cargo == 'true'
@@ -339,6 +344,7 @@ jobs:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: shell-reader-musl
       - name: Build the static reader and test it
         env:
@@ -373,6 +379,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked -p tamma-connectors --lib http::https
       - run: cargo test --locked -p tamma-connectors --lib vault::windows_acl
       - run: cargo test --locked -p tamma-decide --test replay
@@ -394,6 +402,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --locked -p tamma-core -p tammad -p tamma-context --all-targets -- -D warnings
       - run: cargo test --locked -p tamma-core
       - run: cargo test --locked -p tammad --lib
@@ -463,6 +473,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Seatbelt end to end: self-test, confined spawns, the per-spawn report (#316).
       - run: cargo clippy --locked -p tamma-sandbox --all-targets -- -D warnings
       - run: cargo test --locked -p tamma-sandbox
@@ -492,6 +504,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Install, chain and remove with Windows paths (LF only, quoted forward-slash path).
       - run: cargo test --locked -p tamma-git --test secret_hook
       # Real `git commit`s run the hook through Git for Windows' sh and the built tamma.exe.
@@ -513,6 +527,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # As in the Desktop Host job: Tamma drops folders other accounts can change from the PATH
       # it gives the programs it starts, so node and python run from per-user copies.
       - name: Run node and python from per-user folders
@@ -578,6 +594,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             apps/desktop/src-tauri
             . -> target
@@ -631,6 +648,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             apps/desktop/src-tauri
             . -> target

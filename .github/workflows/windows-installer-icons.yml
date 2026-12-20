@@ -62,6 +62,7 @@ jobs:
       # This job never runs an installer, so nothing it saves to the cache comes from one.
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             . -> target
             apps/desktop/src-tauri -> target

@@ -74,6 +74,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: cli-${{ matrix.target }}
 
       - name: Build release binaries
@@ -180,6 +181,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: apps/desktop/src-tauri
           key: desktop-${{ matrix.target }}
 
@@ -315,6 +317,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: shell-reader-musl
 
       - name: Build the static reader
