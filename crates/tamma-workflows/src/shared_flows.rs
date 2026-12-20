@@ -909,6 +909,7 @@ impl Workflows {
                         "wait": false,
                     }),
                     principal,
+                    flow.definition(),
                 )?;
                 serde_json::from_value::<String>(started["workflow_id"].clone())?
             }
