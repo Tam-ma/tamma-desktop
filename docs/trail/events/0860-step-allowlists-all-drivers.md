@@ -1,0 +1,59 @@
+---
+schema: 1
+kind: pr
+pr: 860
+title: Enforce step tool allowlists across drivers, make max_turns optional, and settle held calls by rules
+date: 2026-12-20
+session: 8fa64923-6654-4725-a932-b23c89023858
+agent: claude-code
+---
+
+## What happened
+
+Full-mode coding steps skipped every non-Claude driver (Codex, Antigravity, Kimi Code,
+OpenCode `serve_bridge`) as `restrictions_unenforced`. Two capabilities caused the skips: the
+tool allowlist and `max_turns`. One shared pre-execution gate (`tool_allowlist::decide`) now
+checks each driver's approval channel against the step's allowlist. A driver without a channel
+that can block a call before it runs stays `enforces_tool_allowlist = false` and is still
+refused. `max_turns` no longer excludes a driver. It is forwarded only to drivers that enforce
+it, and the Brain omits it for clients that advertise `optional_max_turns`. The gateway
+(tamma-brain#45) must deploy before the Brain (tamma#762).
+
+The Orchestrator's rules decide a call held outside the allowlist (a held call). Review
+rounds 1 to 6 hardened the gate. Then the approval design was settled:
+- A clear allow is answered at once. Its record goes to `held-decisions.journal` (no fsync)
+  and is committed afterwards by the `tamma-held-record` writer. At start, journaled records
+  are rebuilt.
+- Refusals and asks are committed before they are answered.
+- 100 ms is a measured target. A miss writes `DECISION.TARGET.MISSED` and a WARN log, and
+  never changes the outcome.
+- A failed write stops automatic approvals. A later call the rules would allow is asked of
+  the person, and the run's Orchestrator thread gets one `approvals.storage_failed` note.
+
+The branch first refused those calls instead of asking. It also lacked a test for the WARN log
+and for a target miss on the refusal path. Twelve mutations across the four design points were
+all killed.
+
+## What we learned
+
+- The deadline-as-switch design (turn an allow into an ask or a deny past 100 ms) made
+  outcomes depend on disk speed. Windows CI needed a 500 ms budget for the same tests. Measuring
+  the rules' own time, with no write inside it, removed both problems.
+- Two durable commits per automatic decision (a provisional marker, then proceed) cost about
+  30 to 60 ms each on Windows (FlushFileBuffers). Moving the record off the answer path
+  removed them from the caller entirely.
+- The Orchestrator notice for storage trouble came only from the writer, so a run whose own
+  record never failed was never told. The first call of each run now notes it.
+- A textual merge of `act-sites.v1.json` went through cleanly but dropped a site main had
+  added (`status_fix_stale.rs`). Regenerate it with `ACT_SITES_BLESS=1` after every merge,
+  never trust the merged file.
+
+## Keep doing
+
+- Write the failing test for each design point first, then mutate the line it guards. The
+  test for "asked instead" was written against the refusal and failed for that reason.
+
+## Stop doing
+
+- Picking ask or refuse for a fail-closed path without a recorded ruling. Check the
+  approval design, and name its point in the test.

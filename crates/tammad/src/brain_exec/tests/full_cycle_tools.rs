@@ -862,7 +862,7 @@ async fn held_tool_call_end_to_end_p99_is_under_100ms_on_realistic_repo() {
             )
         })
         .collect();
-    slowest.sort_by(|a, b| b.0.cmp(&a.0));
+    slowest.sort_by_key(|a| std::cmp::Reverse(a.0));
     slowest.truncate(5);
     assert!(
         rec_p99 <= TARGET_MS,
