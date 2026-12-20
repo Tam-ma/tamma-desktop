@@ -4,7 +4,7 @@ import { en } from "../../i18n/catalog.en";
 import type { DaemonOp } from "../../ipc/daemon-ops";
 import { daemon } from "../../stores/daemon.svelte";
 import { applyStoredEvents } from "../../stores/projection";
-import { initialDaemonState } from "../../stores/reducer";
+import { initialDaemonState, recordRepoDiscovery, repoSearchEnd } from "../../stores/reducer";
 import ProjectRepos from "./ProjectRepos.svelte";
 
 beforeEach(() => {
@@ -324,4 +324,13 @@ it("opening a registered project asks the shared flow to look again; a scratch p
   daemon.selectProject("pad");
   await waitFor(() => expect(calls).toContainEqual({ op: "project_repos_discover", project_id: "shop", trigger: "project-opened" }));
   expect(calls.filter((op) => op.op === "project_repos_discover")).toHaveLength(1);
+});
+
+it("the discovery record reads a failed step from the answer's step counts", () => {
+  const state = initialDaemonState();
+  recordRepoDiscovery(state, "p", { flow_id: "f", workflow_id: "wf", status: "completed", steps: { find: { outcome: "found" }, report: { outcome: "failed" } } });
+  expect(state.repoDiscovery["p"]).toEqual({ workflowId: "wf", status: "completed", failed: true });
+  expect(repoSearchEnd(state, "p")).toBe("failed");
+  recordRepoDiscovery(state, "p", { flow_id: "f", workflow_id: "wf", status: "completed", steps: { report: { outcome: "recorded" } } });
+  expect(repoSearchEnd(state, "p")).toBe("done");
 });
