@@ -421,7 +421,10 @@ fn a_status_or_chat_request_only_reports_leftovers_and_a_threads_preview_survive
     for trigger in ["status-request", "chat-request"] {
         let run = check(&wf, trigger);
         assert_eq!(run["outputs"]["read"]["leftovers"], 1);
-        assert_eq!(run["outputs"]["leftovers"]["outcome"], "reported", "{trigger}");
+        assert_eq!(
+            run["outputs"]["leftovers"]["outcome"], "reported",
+            "{trigger}"
+        );
     }
     assert!(h.events_of(STOPPED_EVENT).is_empty());
     assert_eq!(os.seen(RECORDED), Seen::Alive(111));
@@ -433,10 +436,8 @@ fn a_status_or_chat_request_only_reports_leftovers_and_a_threads_preview_survive
 
 /// The shipped check with the `read` and `judge` parameters changed.
 fn flows_with(edit: impl FnOnce(&mut Value)) -> Loaded {
-    let mut def: Value = serde_json::from_str(include_str!(
-        "../flows/machine.load.check/1.0.0.json"
-    ))
-    .unwrap();
+    let mut def: Value =
+        serde_json::from_str(include_str!("../flows/machine.load.check/1.0.0.json")).unwrap();
     edit(&mut def["stages"]);
     let text = def.to_string();
     let flows = load(&[(CHECK_FLOW, text.as_str())]);
@@ -772,10 +773,7 @@ fn the_queues_wait_holds_while_a_read_hangs() {
     let machine = Machine::new(calm());
     let started = machine.on_read();
     let hold = machine.hang();
-    wf.set_load_gate(
-        machine,
-        judge_with(|p| p["queue_wait_ms"] = json!(500)),
-    );
+    wf.set_load_gate(machine, judge_with(|p| p["queue_wait_ms"] = json!(500)));
     let step = {
         let wf = wf.clone();
         std::thread::spawn(move || wf.heavy_step_for_tests(None, HeavyKind::TestRun, || 1))

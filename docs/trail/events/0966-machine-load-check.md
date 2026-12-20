@@ -28,6 +28,19 @@ The daemon turns the gate on, and test binaries leave it off. A CI runner's free
 Rust build can sit under the default 5 GB, and every heavy step in the daemon's suites would
 then queue for ten minutes.
 
+The first review found the check could stop a live thread's preview on a status request, and
+that the gate read the machine while holding its lock, so one hanging read stalled every heavy
+step. It also found unreadable values counted as fine, and a broken flow switched the gate off.
+
+Now `stop_on` in the flow names the triggers that may stop leftovers (a person's request by
+default). Reads run on one bounded worker with the flow's timeout. An unreadable input makes
+its limit `unknown`, and the flow says per limit whether unknown holds. A broken flow gates with
+the code's own ceilings. The queue is first in, first out, per-kind limits are flow params, and
+`on_timeout` fails a step on a full disk. Cancelled runs and shutdown leave the queue.
+
+While reworking, `shared_flow_run_in` turned out to start a run with the shipped steps rather
+than the definition it checked, so no test's edited params ever reached a run (fixed in #965).
+
 ## What we learned
 A gate that reads the real machine must not reach the test suites by default. Make it the
 host's choice, and give the tests a scripted source.
@@ -35,9 +48,12 @@ host's choice, and give the tests a scripted source.
 A held step should wake on the event that frees it: a heavy step ending notifies at once. Only
 a change in load waits for the flow's next look.
 
-A test that has to know a hold happened can wait on the event sink. A harness condvar notified
-on each recorded event replaces sleeps and polling.
+A gate that waits on a clock should wait on the run's injectable clock: tests then move the
+clock and wake the gate instead of sleeping, and every hold, timeout and recheck is exact.
+
+Never read slow OS state under a shared lock: one hung read becomes everyone's hang.
 
 ## Open
 - The status icon showing the reading (`status-request` is declared).
+- Gate events per kind in the status view.
 - The SaaS port, through the supervisor.

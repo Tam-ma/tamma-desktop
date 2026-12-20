@@ -83,6 +83,7 @@ pub fn plain_label(key: &str) -> Option<&'static str> {
         "project.repos.find" => "Look for the project's repositories",
         "project.repos.record" => "Record the repositories found in the project",
         "project.processes.list" => "List the programs Tamma started for a project",
+        "machine.load.read" => "See how busy this computer is",
         "process.stop.recorded" => "Stop programs Tamma started that its ended runs left behind",
         "fs.delete" => "Delete a file Git can bring back",
         "git.commit" => "Commit changes to the run's own branch",

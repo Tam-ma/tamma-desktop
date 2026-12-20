@@ -6050,11 +6050,11 @@ impl Workflows {
             }
         } else {
             let lint_run = self.run_tests(
-                            work,
-                            root,
-                            facts.lint_command.as_ref(),
-                            crate::machine::HeavyKind::Build,
-                        )?;
+                work,
+                root,
+                facts.lint_command.as_ref(),
+                crate::machine::HeavyKind::Build,
+            )?;
             facts.lint_ran = Some(lint_run.as_ref().is_some_and(ran));
             if let Some(lint) = lint_run.filter(ran) {
                 facts.lint_passed = Some(lint.passed());

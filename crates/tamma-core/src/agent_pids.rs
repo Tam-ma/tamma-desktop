@@ -534,7 +534,11 @@ mod tests {
             reg.register(pid)
         };
         assert_eq!(reg.turn_if_started(pid, 77), Some(Some("turn-b".into())));
-        assert_eq!(reg.turn_if_started(pid, 78), None, "a later process with the id");
+        assert_eq!(
+            reg.turn_if_started(pid, 78),
+            None,
+            "a later process with the id"
+        );
         assert_eq!(reg.turn_if_started(unprobed, 77), None);
         drop((g, u));
         assert_eq!(reg.turn_if_started(pid, 77), None);

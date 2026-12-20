@@ -545,7 +545,7 @@ pub fn busiest(mut all: Vec<BusyProcess>, top: usize) -> Vec<BusyProcess> {
         .take(top)
         .map(|p| p.pid)
         .collect();
-    all.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes));
+    all.sort_by_key(|a| std::cmp::Reverse(a.memory_bytes));
     let mut picked: Vec<BusyProcess> = Vec::new();
     for (i, p) in all.into_iter().enumerate() {
         if i < top || by_cpu.contains(&p.pid) {
@@ -576,8 +576,7 @@ pub fn mount_for(path: &str, mounts: &[String]) -> Option<usize> {
         .filter_map(|(i, m)| {
             let m = norm(m);
             let holds = path == m
-                || (path.starts_with(&m)
-                    && (m.ends_with('/') || path[m.len()..].starts_with('/')));
+                || (path.starts_with(&m) && (m.ends_with('/') || path[m.len()..].starts_with('/')));
             holds.then_some((i, m.len()))
         })
         .max_by_key(|(_, len)| *len)
@@ -671,7 +670,9 @@ pub enum Owner {
     },
     /// An agent process of a provider turn (its id and start time match the registration),
     /// with this project's run when the turn is one.
-    AgentTurn { workflow_id: Option<String> },
+    AgentTurn {
+        workflow_id: Option<String>,
+    },
     /// A process Tamma started for another project's run: its ids are not this project's to
     /// see.
     OtherProject,
@@ -771,7 +772,6 @@ impl LoadGate {
         self.reader.wake();
     }
 }
-
 
 /// Runs reads off the gate's lock, at most one at a time: a read that hangs holds no lock and
 /// no second thread; later reads wait for it up to their own deadline.
@@ -1033,7 +1033,11 @@ impl Workflows {
         };
         let addr = Arc::as_ptr(&gate) as usize;
         let owned_run = run.map(str::to_owned);
-        if HOLDING.with(|h| h.borrow().iter().any(|(g, r)| *g == addr && *r == owned_run)) {
+        if HOLDING.with(|h| {
+            h.borrow()
+                .iter()
+                .any(|(g, r)| *g == addr && *r == owned_run)
+        }) {
             // A step inside a heavy step of the same run: the outer place covers it.
             return Ok(HeavyPermit::free());
         }
@@ -1127,11 +1131,11 @@ impl Workflows {
                 None => {
                     drop(state);
                     // The read waits no longer than the queue does, and at least its floor.
-                    let until = now
-                        .saturating_add(ms(policy.read.read_timeout_ms))
-                        .min(deadline.unwrap_or(full).max(
-                            now.saturating_add(ms(CEILINGS.min_read_timeout_ms)),
-                        ));
+                    let until = now.saturating_add(ms(policy.read.read_timeout_ms)).min(
+                        deadline
+                            .unwrap_or(full)
+                            .max(now.saturating_add(ms(CEILINGS.min_read_timeout_ms))),
+                    );
                     let give_up = || crate::service::lock(&gate.state).closed || cancelled();
                     let r = Arc::new(self.read_load(
                         &gate.reader,
@@ -1395,9 +1399,7 @@ impl Workflows {
             Some(g) => (&g.reader, g.source.clone()),
             None => (Reader::standalone(), OsLoad::shared()),
         };
-        let until = self
-            .clock_ms()
-            .saturating_add(ms(ask.read_timeout_ms));
+        let until = self.clock_ms().saturating_add(ms(ask.read_timeout_ms));
         let reading = self.read_load(reader, &source, &paths, ask.top_processes, until, &|| false);
         let (recorded, recorded_limited) = self.recorded_open(CEILINGS.recorded_open)?;
         let mut busiest = Vec::new();
@@ -1792,7 +1794,11 @@ mod tests {
             .collect();
         assert_eq!(mount_for("C:\\Users\\me\\shop", &mounts), Some(0));
         assert_eq!(mount_for("d:\\work\\shop", &mounts), Some(2), "any case");
-        assert_eq!(mount_for("D:\\Workshop", &mounts), Some(1), "whole names only");
+        assert_eq!(
+            mount_for("D:\\Workshop", &mounts),
+            Some(1),
+            "whole names only"
+        );
         assert_eq!(mount_for("\\\\?\\D:\\Work\\shop", &mounts), Some(2));
         assert_eq!(mount_for("D:", &mounts), Some(1));
         assert_eq!(mount_for("/Volumes/Big/wt", &mounts), Some(4));

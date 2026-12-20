@@ -731,7 +731,10 @@ impl Workflows {
     }
 
     /// The project and thread of a run, whichever engine runs it; `None` for no such run.
-    pub(crate) fn owner_of_run(&self, workflow_id: &str) -> Result<Option<(String, Option<String>)>> {
+    pub(crate) fn owner_of_run(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
         self.read(|c| {
             let workflow = c
                 .query_row(
@@ -866,7 +869,10 @@ impl Workflows {
                  WHERE p.ended_at IS NULL ORDER BY p.id LIMIT ?1"
             ))?;
             let mut rows = stmt
-                .query_map([i64::try_from(cap).unwrap_or(i64::MAX).saturating_add(1)], row_of)?
+                .query_map(
+                    [i64::try_from(cap).unwrap_or(i64::MAX).saturating_add(1)],
+                    row_of,
+                )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let limited = rows.len() > cap;
             rows.truncate(cap);
