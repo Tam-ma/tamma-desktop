@@ -764,7 +764,9 @@ fn a_kicked_debug_run_that_ended_has_its_leftovers_stopped() {
 }
 
 /// A restart loses the follow-ups that waited, and no later run may end in the project: the
-/// next start stops what ended runs left, once per project. A live run's process stays.
+/// next start stops what ended runs left, once per project. What the earlier instance started
+/// for a run still waiting is a leftover too: no process of the old daemon belongs to a live
+/// turn after a restart.
 #[test]
 fn a_start_stops_what_ended_runs_left_before_it_once_per_project() {
     let (h, _repo) = Harness::new().with_git();
@@ -794,7 +796,7 @@ fn a_start_stops_what_ended_runs_left_before_it_once_per_project() {
     for id in left {
         assert_eq!(row_end(&h, id).as_deref(), Some("stopped"));
     }
-    assert_eq!(row_end(&h, kept), None, "its run goes on");
+    assert_eq!(row_end(&h, kept).as_deref(), Some("stopped"));
     let runs: Vec<(Value, Value)> = h
         .events_of(REPORT_EVENT)
         .iter()
@@ -804,6 +806,7 @@ fn a_start_stops_what_ended_runs_left_before_it_once_per_project() {
         runs,
         [
             (json!("one"), json!("run-ended")),
+            (json!("proj"), json!("run-ended")),
             (json!("two"), json!("run-ended"))
         ]
     );
@@ -813,7 +816,7 @@ fn a_start_stops_what_ended_runs_left_before_it_once_per_project() {
     again.ask_person_for_tests("effect:project.repos.record");
     again.recover().unwrap();
     settle_stops(&h, &again);
-    assert_eq!(h.events_of(REPORT_EVENT).len(), 2);
+    assert_eq!(h.events_of(REPORT_EVENT).len(), 3);
 }
 
 /// #965 review, item 4: after a restart no process of the old daemon belongs to a live turn.
