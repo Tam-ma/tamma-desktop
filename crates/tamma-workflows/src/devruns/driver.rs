@@ -2028,8 +2028,18 @@ impl Workflows {
             // measured time, never time it waited on the person) are this run's.
             let child_work_ms = store::data(tx, &child.run_id)?.facts.work_ms;
             r.bookmark_token = Some(parent_backend.charge_work(&token, child.step_seq, child_work_ms)?);
+            // Sent back to coding with a direction (no root cause): green tries again with it.
+            let direction = if root_cause.is_none()
+                && child.outcome_code.as_deref() == Some(debug::BACK_TO_CODING)
+            {
+                store::data(tx, &child.run_id)?.facts.notes
+            } else {
+                None
+            };
             let choice = if root_cause.is_some() {
                 coding::CHOICE_RETRY
+            } else if direction.is_some() {
+                coding::CHOICE_BACK_TO_CODING
             } else {
                 coding::CHOICE_ABORT
             };
@@ -2042,6 +2052,8 @@ impl Workflows {
                 }
                 store::save_facts(tx, &r.run_id, &d.facts)?;
                 r.pending_answer = Some(format!("root cause document sha256:{}", doc.sha256));
+            } else if let Some(d) = direction {
+                r.pending_answer = Some(d);
             } else {
                 // No confirmed root cause: green would only try again the same way. The coding
                 // run stops escalated, and the summary says which debug run and how it ended.
@@ -4793,12 +4805,17 @@ impl Workflows {
                             }
                         }
                     }
+                    facts.red_edit_refused = tracked_refused;
                     if !tracked_refused && validated_edits.needs_base_verification() {
                         green_base_verify =
                             Some((validated_edits, hash_changed, raw_reason.clone()));
                     }
-                    if !tracked_refused && raw_reason.is_some() {
+                    // An edit nobody refused is kept even without a reason: a decision may approve
+                    // it, and the run is then held to it (restores go back to it).
+                    if !tracked_refused && (raw_reason.is_some() || hash_changed) {
                         keep_red_snapshot(git, root, facts, false);
+                    }
+                    if !tracked_refused && raw_reason.is_some() {
                         if let Some(sha) = checked_hash.as_ref() {
                             if facts.red_tests_sha256.as_ref() != Some(sha) {
                                 facts.proposed_red_tests_sha256 = Some(sha.clone());
@@ -5758,8 +5775,13 @@ impl Workflows {
                 }
             }
         }
-        if !tracked_refused && raw_reason.is_some() {
+        facts.red_edit_refused = tracked_refused;
+        // An edit nobody refused is kept even without a reason: a decision may approve it, and
+        // the run is then held to it (restores go back to it).
+        if !tracked_refused && (raw_reason.is_some() || hash_changed) {
             keep_red_snapshot(git, root, facts, false);
+        }
+        if !tracked_refused && raw_reason.is_some() {
             if let Some(sha) = c.head_red_tests_sha256.as_ref() {
                 if facts.red_tests_sha256.as_ref() != Some(sha) {
                     facts.proposed_red_tests_sha256 = Some(sha.clone());
@@ -6050,6 +6072,7 @@ impl Workflows {
             // The self-review loop's rounds and decisions, as the cell reports them.
             if let (Some(before), Some(after)) = (before, local_coding_state(&row)) {
                 review_loop_events(tx, &row, &before, &after)?;
+                red_edit_events(tx, &row, &before, &after, &mut data.facts)?;
             }
             if let Some(id) = &advance.remote_run_id {
                 row.remote_run_id = Some(id.clone());
@@ -6244,6 +6267,15 @@ impl Workflows {
                         }
                     }
                     let handoff = w.reason_code.as_deref() == Some(coding::NEEDS_DEBUG);
+                    // Tamma's own guard refused the edit: nobody may approve it as it stands.
+                    if fresh
+                        && kind == Kind::Coding
+                        && coding::is_red_edit_decision(w.reason_code.as_deref())
+                        && data.facts.red_edit_refused
+                    {
+                        w.options.retain(|o| o.id != coding::CHOICE_APPROVE_RED_EDIT);
+                        w.question = format!("{} Tamma's own check refused the change to the tests (see the last notes), so it cannot be approved: restore them and try again, or stop.", w.question);
+                    }
                     // What Tamma itself saw of the tests, so the card never says more than it saw.
                     if handoff && fresh && kind == Kind::Coding {
                         w.question = format!("{} {}", test_results_sentence(&data.facts), w.question);
@@ -6349,6 +6381,11 @@ impl Workflows {
                                 | coding::NON_DEBUGGABLE_FAILURE
                         )
                         && !message.trim().is_empty();
+                    // A hand-off sent back to coding: its message is the direction coding
+                    // reads next.
+                    let back_to_coding =
+                        kind == Kind::Debug && reason_code == debug::BACK_TO_CODING;
+                    let loop_end = loop_end || back_to_coding;
                     let detail = if loop_end {
                         Some(message.clone())
                     } else {
@@ -6373,12 +6410,11 @@ impl Workflows {
                         .work_stage
                         .as_deref()
                         .is_some_and(|s| s.starts_with("child/"));
-                    let note_text = escalation_note(
-                        cycle_child,
-                        &stage_id,
-                        &reason_code,
-                        detail.as_deref(),
-                    );
+                    let note_text = if back_to_coding {
+                        "Debugging sent the work back to coding with a direction; coding tries again with it.".to_owned()
+                    } else {
+                        escalation_note(cycle_child, &stage_id, &reason_code, detail.as_deref())
+                    };
                     thread_note(tx, &row, &note_text, &now)?;
                     after = wake;
                 }
@@ -6634,15 +6670,21 @@ impl Workflows {
             if !orc_replan && !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
-            if review_decision {
-                // The Orchestrator decides a stuck review only within its authority (the cell's
-                // settle rules); either way the policy learns who answered.
+            let red_edit_decision = coding::is_red_edit_decision(wait.reason_code.as_deref());
+            if review_decision || red_edit_decision {
+                // The Orchestrator decides a stuck review or edited red tests only within its
+                // authority (the cell's settle rules); either way the policy learns who answered.
                 let Some(mut state) = local_coding_state(&row) else {
-                    return Err(WorkflowError::invalid("This review decision is not this computer's to answer."));
+                    return Err(WorkflowError::invalid("This decision is not this computer's to answer."));
                 };
-                if by_orchestrator {
+                if by_orchestrator && review_decision {
                     state
                         .orchestrator_may_decide(&choice, p.note.as_deref())
+                        .map_err(WorkflowError::invalid)?;
+                }
+                if by_orchestrator && red_edit_decision {
+                    state
+                        .orchestrator_may_decide_red_edit(&choice, p.note.as_deref())
                         .map_err(WorkflowError::invalid)?;
                 }
                 state.review_answer_by = Some(
@@ -6661,6 +6703,13 @@ impl Workflows {
                 let mut d = store::data(tx, &p.run_id)?;
                 d.facts.file_issue_approved = d.facts.file_issue_asked.clone();
                 store::save_facts(tx, &p.run_id, &d.facts)?;
+            }
+            // Back to coding is a direction for it: without one coding would only try again the
+            // same way.
+            if choice == debug::CHOICE_BACK_TO_CODING
+                && p.note.as_deref().map(str::trim).is_none_or(str::is_empty)
+            {
+                return Err(WorkflowError::invalid("Back to coding needs a direction: give it as the note."));
             }
             if wait.reason_code.as_deref() == Some(coding::NEEDS_DEBUG) && choice != coding::CHOICE_ABORT {
                 return Err(WorkflowError::invalid("Tamma retries with the root cause once debugging finds it. You can stop the run."));
@@ -6702,6 +6751,7 @@ impl Workflows {
                         | missing_tool::MISSING_TOOL
                         | coding::REVIEW_STUCK
                         | coding::ROUND_CAP_REACHED
+                        | coding::RED_TESTS_EDITED
                 )
             );
             let mut cancel_root = None;
@@ -6712,6 +6762,14 @@ impl Workflows {
             row.updated_at_ms = now_ms;
             crate::orc::asks::settled(tx, crate::orc::asks::DEVRUN, &p.run_id)?;
             if stop_wait && choice == coding::CHOICE_ABORT {
+                if red_edit_decision {
+                    devrun_event(
+                        tx,
+                        "RED.EDIT.RESOLVED",
+                        &row,
+                        json!({"decision": "cancel", "decidedBy": coding::BY_PERSON}),
+                    )?;
+                }
                 if review_decision {
                     // A cancel ends the run without the policy seeing it: recorded here.
                     let open = local_coding_state(&row).map(|st| st.review_open).unwrap_or_default();
@@ -6738,7 +6796,9 @@ impl Workflows {
                 // A review decision's text is the direction, or the reason for deferring.
                 let forwards = choice == coding::CHOICE_RETRY
                     || choice == coding::CHOICE_MORE_INFO
-                    || review_decision;
+                    || choice == debug::CHOICE_BACK_TO_CODING
+                    || review_decision
+                    || red_edit_decision;
                 if forwards && reason != Some(coding::NEEDS_DEBUG) {
                     row.pending_answer = forwarded_answer;
                 }
@@ -6799,6 +6859,19 @@ impl Workflows {
         if row.kind == "coding"
             && coding::is_review_decision(wait.reason_code.as_deref())
             && local_coding_state(row).is_some_and(|s| !s.orchestrator_can_settle())
+        {
+            return Ok(false);
+        }
+        // The same for edited red tests: its one restore direction given, and no approval
+        // offered.
+        let approvable = wait
+            .options
+            .iter()
+            .any(|o| o.id == coding::CHOICE_APPROVE_RED_EDIT);
+        if row.kind == "coding"
+            && coding::is_red_edit_decision(wait.reason_code.as_deref())
+            && local_coding_state(row)
+                .is_some_and(|s| !s.orchestrator_can_settle_red_edit(approvable))
         {
             return Ok(false);
         }
@@ -8915,6 +8988,37 @@ fn review_loop_events(
                 "assessment": deferred.map(|d| &d.assessment),
             }),
         )?;
+    }
+    Ok(())
+}
+
+/// The decisions on red tests edited without a reason between two states of a local coding run:
+/// `RED.EDIT.RESOLVED` per decision, with who decided and what. An approval is recorded in the
+/// facts as an approving red review's is: the run is held to the approved tests from now on.
+fn red_edit_events(
+    tx: &Connection,
+    row: &DevRunRow,
+    before: &coding::State,
+    after: &coding::State,
+    facts: &mut Facts,
+) -> Result<()> {
+    for r in after
+        .red_edit_resolutions
+        .iter()
+        .skip(before.red_edit_resolutions.len())
+    {
+        devrun_event(
+            tx,
+            "RED.EDIT.RESOLVED",
+            row,
+            json!({"decision": r.decision, "decidedBy": r.by}),
+        )?;
+        if r.decision == coding::CHOICE_APPROVE_RED_EDIT {
+            if let Some(approved) = after.approved_red_changes.last() {
+                facts.approved_red_changes.push(approved.clone());
+                facts.red_tests_sha256 = Some(approved.sha256.clone());
+            }
+        }
     }
     Ok(())
 }

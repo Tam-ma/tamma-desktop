@@ -13096,3 +13096,583 @@ fn coding_run_wait_answer_is_unaffected_by_orc_resolve_ambiguity() {
         "orchestrator"
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// Green passes but edits the frozen red tests without a reason, three times (the v0.1.66
+// benchmark run: 32 of 32 passed at every attempt, each refused as `red_tests_edited`). That is
+// not a failure debugging can find a root cause for: the Orchestrator decides whether the edit
+// stands or the tests are restored and coding tries again, never a debug hand-off.
+
+/// Red's two tests, edited by green (one assertion loosened) without a stated reason.
+const RED_TEST_EDITED: &str = "#[test]\nfn greets() { assert!(!greet().is_empty()); }\n#[test]\nfn greets_twice() { assert_eq!(greet(), greet()); }\n";
+const PASS32: &str = "test result: ok. 32 passed; 0 failed; 0 ignored";
+
+/// Design and red, then three green attempts that pass every test but edit red's tests
+/// without a reason: the run waits at green.
+fn green_that_edits_red_tests_three_times(f: &Fx, work: &str, wf: &Workflows) -> String {
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    for _ in 0..3 {
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "document": "Implemented greet.", "checks": ok_checks_coding(coding::GREEN)}),
+            &[
+                ("tests/greet_test.rs", RED_TEST_EDITED),
+                ("src/greet.rs", "pub fn greet() -> &'static str { \"hi\" }\n"),
+            ],
+        );
+        f.runner.push(0, PASS32);
+    }
+    let mut spec = start_spec(f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
+    spec.work_workflow_id = work.to_owned();
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    id
+}
+
+/// The held ask's wake-up for `run`: its message id and the ask itself.
+fn ask_for(f: &Fx, run: &str) -> (String, Value) {
+    ask_wakes(f)
+        .into_iter()
+        .rfind(|(_, b)| b["ask"]["run_id"] == run)
+        .map(|(m, b)| (m, b["ask"].clone()))
+        .unwrap_or_else(|| panic!("no ask for {run}"))
+}
+
+#[test]
+fn passing_green_that_edits_the_red_tests_goes_to_the_orchestrator_not_to_debugging() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = green_that_edits_red_tests_three_times(&f, &work, &wf);
+
+    let r = get(&wf, &id);
+    assert!(
+        !devruns(&wf).iter().any(|d| d["kind"] == "debug"),
+        "no debug run may start for passing tests: {:?}",
+        devruns(&wf)
+    );
+    assert!(f.h.events_of("DEVRUN.HANDOFF.STARTED").is_empty());
+    assert_eq!(r["wait"]["reason_code"], "red_tests_edited", "{r}");
+    assert_eq!(r["waiting_for"], "human", "{r}");
+    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    let (message_id, ask) = ask_for(&f, &id);
+    assert_eq!(ask["reason_code"], "red_tests_edited");
+    assert_eq!(
+        ask["options"],
+        json!(["restore_red_tests", "approve_red_edit", "abort"]),
+        "{ask}"
+    );
+
+    // The Orchestrator restores the tests and sends coding back with its direction.
+    let direction = "Keep greets() exact: return \"hi\", do not loosen the assertion.";
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    f.runner.push(0, PASS32);
+    script_coding_rest(&f.agent, 0);
+    orc_says(
+        &f,
+        "Restoring the tests.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "restore_red_tests", "note": direction}),
+        )],
+    );
+    orc_says(
+        &f,
+        "Coding goes on with the tests as red wrote them.",
+        vec![],
+    );
+    let out = wf.orc_wake("proj", &message_id).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["answered_by"], "orchestrator", "{r}");
+    let greens: Vec<String> = f
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt)
+        .collect();
+    assert_eq!(greens.len(), 4, "three refused attempts and the retry");
+    assert!(greens[3].contains(direction), "{}", greens[3]);
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/greet_test.rs")).unwrap(),
+        RED_TEST,
+        "the frozen red tests are back as red wrote them"
+    );
+    let resolved: Vec<Value> = f.h.events_of("RED.EDIT.RESOLVED");
+    assert_eq!(resolved.len(), 1, "{resolved:?}");
+    assert_eq!(resolved[0]["decision"], "restore_red_tests");
+    assert_eq!(resolved[0]["decidedBy"], "orchestrator");
+}
+
+#[test]
+fn the_orchestrator_may_approve_the_red_test_edit_as_the_red_review_would() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = green_that_edits_red_tests_three_times(&f, &work, &wf);
+    let (message_id, _) = ask_for(&f, &id);
+
+    let reason = "AC-2 only asks for a non-empty greeting; red's exact \"hi\" over-specified it.";
+    // The refactor puts red's original back (no reason): refused, and Tamma restores the
+    // approved tests, not red's, before the refactor runs again.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 0);
+    orc_says(
+        &f,
+        "The edit is right.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "approve_red_edit", "note": reason}),
+        )],
+    );
+    orc_says(&f, "Approved the change to the red tests.", vec![]);
+    let out = wf.orc_wake("proj", &message_id).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let calls = f.agent.calls();
+    assert_eq!(
+        calls.iter().filter(|c| c.stage == coding::GREEN).count(),
+        3,
+        "approval does not send green round again"
+    );
+    assert!(
+        !calls.iter().any(|c| c.stage == coding::RED_REVIEW),
+        "the Orchestrator's approval stands in for the red review"
+    );
+    let refactors: Vec<_> = calls
+        .iter()
+        .filter(|c| c.stage == coding::REFACTOR)
+        .collect();
+    assert_eq!(refactors.len(), 2);
+    assert!(
+        refactors[1].prompt.contains(coding::RED_TESTS_RESTORED),
+        "{}",
+        refactors[1].prompt
+    );
+    // The approved tests stay, and the self-review is told why they changed.
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/greet_test.rs")).unwrap(),
+        RED_TEST_EDITED
+    );
+    let review = calls
+        .iter()
+        .rfind(|c| c.stage == coding::SELF_REVIEW)
+        .unwrap();
+    assert!(review.prompt.contains(reason), "{}", review.prompt);
+    let resolved = f.h.events_of("RED.EDIT.RESOLVED");
+    assert_eq!(resolved.len(), 1, "{resolved:?}");
+    assert_eq!(resolved[0]["decision"], "approve_red_edit");
+    assert_eq!(resolved[0]["decidedBy"], "orchestrator");
+}
+
+#[test]
+fn the_orchestrator_needs_a_reason_to_approve_and_cannot_stop_the_run() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = green_that_edits_red_tests_three_times(&f, &work, &wf);
+    let (message_id, _) = ask_for(&f, &id);
+    orc_says(
+        &f,
+        "Approving.",
+        vec![
+            call(
+                "workflow.answer",
+                json!({"workflow_id": work, "choice": "approve_red_edit"}),
+            ),
+            call(
+                "workflow.answer",
+                json!({"workflow_id": work, "choice": "abort", "note": "stop"}),
+            ),
+        ],
+    );
+    orc_says(&f, "Could not.", vec![]);
+    let out = wf.orc_wake("proj", &message_id).unwrap();
+    assert_ne!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_ne!(out["tool_results"][1]["status"], "completed", "{out}");
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["wait"]["reason_code"], "red_tests_edited", "{r}");
+}
+
+#[test]
+fn without_an_orchestrator_the_person_decides_the_red_test_edit() {
+    let f = fx();
+    let wf = f.open();
+    let id = green_that_edits_red_tests_three_times(&f, "wf-none", &wf);
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], "red_tests_edited", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert!(!devruns(&wf).iter().any(|d| d["kind"] == "debug"));
+    // A restore without words is a plain retry with the tests restored.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    f.runner.push(0, PASS32);
+    script_coding_rest(&f.agent, 0);
+    respond(&wf, &id, "restore_red_tests");
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["answered_by"], "person");
+}
+
+// A debug run that came from a coding hand-off can send the work back to coding: the
+// Orchestrator picks it with a direction, and the coding run tries green again with it.
+#[test]
+fn a_hand_off_debug_run_can_send_the_work_back_to_coding() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    script_coding_design_red(&f.agent);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        );
+        f.runner.push(101, GREEN_FAIL);
+    }
+    // The hand-off's intake is ready; gather (unscripted) gets the same result three times and
+    // the debug run waits.
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "The greeting test fails.", "environment": "local", "verdict": "ready"}),
+    );
+    let mut spec = start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
+    spec.work_workflow_id = work.clone();
+    let coding_id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&coding_id).unwrap();
+    assert_eq!(
+        get(&wf, &coding_id)["wait"]["reason_code"],
+        coding::NEEDS_DEBUG
+    );
+    let child = run_of(&wf, "debug");
+    let child_id = child["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(child["wait"]["reason_code"], debug::REPEATING, "{child}");
+    assert_eq!(child["held_for"], "orchestrator", "{child}");
+    let (message_id, ask) = ask_for(&f, &child_id);
+    assert_eq!(ask["flow"], "debugging");
+    assert!(
+        ask["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o == "back_to_coding"),
+        "{ask}"
+    );
+
+    let direction = "greet() must return \"hi\" in lower case; the code upper-cases it.";
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    script_coding_rest(&f.agent, 0);
+    orc_says(
+        &f,
+        "Back to coding.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "back_to_coding", "note": direction}),
+        )],
+    );
+    orc_says(&f, "Coding goes on.", vec![]);
+    let out = wf.orc_wake("proj", &message_id).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    wf.devrun_drive(&coding_id).unwrap();
+
+    let child = get(&wf, &child_id);
+    assert_eq!(child["outcome_code"], "back_to_coding", "{child}");
+    assert_eq!(child["answered_by"], "orchestrator", "{child}");
+    let coding_run = get(&wf, &coding_id);
+    assert_eq!(coding_run["status"], "completed", "{coding_run}");
+    assert_eq!(coding_run["answered_by"], "debug_handoff", "{coding_run}");
+    // The debug run did not complete (no root cause): it ended sent back, not fixed.
+    assert_eq!(coding_run["summary"]["debug_rounds"], 0);
+    assert_eq!(
+        coding_run["summary"]["debug_runs"][0]["status"],
+        "escalated"
+    );
+    let green = f
+        .agent
+        .calls()
+        .into_iter()
+        .rfind(|c| c.stage == coding::GREEN)
+        .unwrap();
+    assert!(green.prompt.contains(direction), "{}", green.prompt);
+    assert!(
+        green
+            .prompt
+            .contains("Debugging sent the work back to coding without a root cause"),
+        "{}",
+        green.prompt
+    );
+}
+
+#[test]
+fn back_to_coding_needs_a_direction_and_only_a_hand_off_offers_it() {
+    let f = fx();
+    let wf = f.open();
+    // A debug run of its own (no coding run behind it) waits without the choice.
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Bug.", "environment": "local", "verdict": "ready"}),
+    );
+    let own = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Debug,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&own).unwrap();
+    let r = get(&wf, &own);
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert!(
+        !r["wait"]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["id"] == "back_to_coding"),
+        "{r}"
+    );
+    let refused = wf.devruns_respond(
+        json!({"run_id": own, "wait_id": r["wait"]["wait_id"], "choice": "back_to_coding", "note": "x"}),
+        "local:test",
+    );
+    assert!(refused.is_err());
+}
+
+/// An old test the repository already tracks, which green may not change without a cited
+/// requirement.
+const OLD_TEST: &str = "#[test]\nfn old_greeting() { assert_eq!(old(), \"hello\"); }\n";
+
+#[test]
+fn an_edit_tamma_s_own_check_refused_cannot_be_approved_and_goes_to_the_person_after_one_restore() {
+    let f = fx();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/old_test.rs"), OLD_TEST).unwrap();
+    git(&f.repo, &["add", "tests/old_test.rs"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "an old test"],
+    );
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    // Every attempt also loosens the old tracked test, citing nothing: Tamma's guard refuses it.
+    let edit_both = |f: &Fx| {
+        for _ in 0..3 {
+            f.agent.on_with_files(
+                Kind::Coding,
+                coding::GREEN,
+                json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+                &[
+                    ("tests/greet_test.rs", RED_TEST_EDITED),
+                    ("tests/old_test.rs", "#[test]\nfn old_greeting() {}\n"),
+                    (
+                        "src/greet.rs",
+                        "pub fn greet() -> &'static str { \"hi\" }\n",
+                    ),
+                ],
+            );
+            f.runner.push(0, PASS32);
+        }
+    };
+    edit_both(&f);
+    let mut spec = start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
+    spec.work_workflow_id = work.clone();
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], "red_tests_edited", "{r}");
+    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    let ids: Vec<&str> = r["wait"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["restore_red_tests", "abort"], "{r}");
+    assert!(r["wait"]["question"]
+        .as_str()
+        .unwrap()
+        .contains("cannot be approved"));
+    let (message_id, ask) = ask_for(&f, &id);
+    assert_eq!(ask["options"], json!(["restore_red_tests", "abort"]));
+
+    // Approving is not a choice; the Orchestrator restores, and the same happens again.
+    edit_both(&f);
+    orc_says(
+        &f,
+        "Restore.",
+        vec![
+            call(
+                "workflow.answer",
+                json!({"workflow_id": work, "choice": "approve_red_edit", "note": "fine"}),
+            ),
+            call(
+                "workflow.answer",
+                json!({"workflow_id": work, "choice": "restore_red_tests", "note": "Leave the old test alone."}),
+            ),
+        ],
+    );
+    orc_says(&f, "Restored.", vec![]);
+    let out = wf.orc_wake("proj", &message_id).unwrap();
+    assert_ne!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(out["tool_results"][1]["status"], "completed", "{out}");
+
+    // Its one restore spent and nothing it may approve: the person gets the card at once.
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], "red_tests_edited", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert!(r["held_for"].is_null(), "{r}");
+    assert_eq!(
+        f.agent
+            .calls()
+            .iter()
+            .filter(|c| c.stage == coding::GREEN)
+            .count(),
+        6
+    );
+    assert!(!devruns(&wf).iter().any(|d| d["kind"] == "debug"));
+}
+
+#[test]
+fn the_person_stopping_at_edited_red_tests_cancels_the_run_and_records_it() {
+    let f = fx();
+    let wf = f.open();
+    let id = green_that_edits_red_tests_three_times(&f, "wf-none", &wf);
+    respond(&wf, &id, "abort");
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "cancelled", "{r}");
+    let resolved = f.h.events_of("RED.EDIT.RESOLVED");
+    assert_eq!(resolved.len(), 1, "{resolved:?}");
+    assert_eq!(resolved[0]["decision"], "cancel");
+    assert_eq!(resolved[0]["decidedBy"], "person");
+}
+
+#[test]
+fn back_to_coding_from_a_person_needs_a_direction() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        );
+        f.runner.push(101, GREEN_FAIL);
+    }
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "The greeting test fails.", "environment": "local", "verdict": "ready"}),
+    );
+    let coding_id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&coding_id).unwrap();
+    let child = run_of(&wf, "debug");
+    let child_id = child["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(child["waiting_for_you"], true, "{child}");
+    let wait_id = child["wait"]["wait_id"].clone();
+    for note in [json!(null), json!("   ")] {
+        let refused = wf.devruns_respond(
+            json!({"run_id": child_id, "wait_id": wait_id, "choice": "back_to_coding", "note": note}),
+            "local:test",
+        );
+        assert!(refused.is_err(), "{refused:?}");
+    }
+    let direction = "Lower-case the greeting.";
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    script_coding_rest(&f.agent, 0);
+    wf.devruns_respond(
+        json!({"run_id": child_id, "wait_id": wait_id, "choice": "back_to_coding", "note": direction}),
+        "local:test",
+    )
+    .unwrap();
+    wf.devrun_drive(&coding_id).unwrap();
+    assert_eq!(get(&wf, &child_id)["outcome_code"], "back_to_coding");
+    assert_eq!(get(&wf, &child_id)["answered_by"], "person");
+    let r = get(&wf, &coding_id);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert!(f
+        .h
+        .events_of("ORC.MESSAGE.APPENDED")
+        .iter()
+        .any(|e| e["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Debugging sent the work back to coding")));
+}
