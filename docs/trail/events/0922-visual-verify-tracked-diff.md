@@ -89,14 +89,16 @@ Round 6 (review of round 5):
 - **S1:** a checkout's own `protocol.<name>.allow=always` (`ftp`, a `foo::` remote helper)
   beat `-c protocol.allow=never`. Checks without `network` now set `GIT_ALLOW_PROTOCOL`
   empty, which beats every setting.
-- **S2:** `GIT_NO_LAZY_FETCH` needs git 2.45.0 (`Documentation/RelNotes/2.45.0.txt`;
-  `git.txt` at v2.45.0), not 2.44. Older git is not refused (Ubuntu 22.04 ships 2.34): with
-  complete partial-clone detection (see round 7) a non-partial checkout never lazy-fetches.
-  Round 7 replaced the version-string gate with a probe (`git --no-lazy-fetch version`
-  exits 0 on a git that has the guard). A git without it is recorded once as
-  `REPO_GUARD.LAZY_FETCH_GUARD_UNAVAILABLE` (a `tracing` event; tamma-git has no workflow
-  event sink), and on it the deeper-layer test reports SKIPPED for the guarded read while
-  the refusal and the control still run.
+- **S2:** `GIT_NO_LAZY_FETCH` came in git 2.45.0 (`Documentation/RelNotes/2.45.0.txt`) and
+  in the 2.39.4, 2.40.2, 2.41.1, 2.42.2, 2.43.4 and 2.44.1 security releases. Older git is
+  not refused (Ubuntu 22.04 ships 2.34): with complete partial-clone detection (see round 7)
+  a non-partial checkout never lazy-fetches. Round 7 replaced the version-string gate with a
+  probe (`git --no-lazy-fetch version` exits 0 from 2.45.0 on; the security releases above
+  have the variable but not the option). A git that refuses the option is recorded once per
+  git program as `REPO_GUARD.LAZY_FETCH_GUARD_UNCONFIRMED` (a `tracing` event; tamma-git has
+  no workflow event sink): Tamma cannot confirm that it honours the variable. On it the
+  deeper-layer test prints SKIPPED for the guarded read; the refusal and the control still
+  run.
 - **S3:** `GuardedRead::new` had its own stricter promisor check. `for_checks` is now the
   one detector. A non-partial checkout missing an object is tested through the real
   `NaRepo::new` path, and the partial-clone test has a control: plain git does fetch.
@@ -115,6 +117,10 @@ Round 7 (re-check of round 6):
 - The offline `-c protocol.*=never` / `core.sshCommand=false` list was redundant with the
   empty `GIT_ALLOW_PROTOCOL` (the floor) and is gone; the test reads that the variable is
   set and empty offline.
+
+Re-review of round 7 (no blockers): the probe's answer was recorded by the first call,
+whatever it was and whichever git it asked. It is now kept per git program, and only for a git
+that answered. The probe is also asserted on a real git, and the fake gits check argument order.
 
 ## What we learned
 - Git reads a bare boolean key (`promisor` with no `=`) as true, and

@@ -17,8 +17,9 @@
 //! [`SAFE_OPTIONS`] and every filter driver switched off. The person's own global and system
 //! settings stay in effect.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -342,7 +343,7 @@ fn check_grafts(common_dir: &Path) -> Result<()> {
 /// included). Settings in included files and in `config.worktree` count. In a partial clone,
 /// reading a missing object (`cat-file`, `ls-tree`, a checkout) fetches it from the remote,
 /// starting the remote's transport (an SSH command, a remote helper, `uploadpack`) from the
-/// checkout's own settings. `GIT_NO_LAZY_FETCH` stops that only on a git that has it
+/// checkout's own settings. `GIT_NO_LAZY_FETCH` stops that only on a git that honours it
 /// ([`lazy_fetch_guard_available`]), so this detection is what keeps an older git from
 /// fetching.
 fn partial_clone(git: &Git, checkout: &Path) -> Result<bool> {
@@ -379,35 +380,76 @@ fn sets_partial_clone(record: &[u8]) -> bool {
     !matches!(value.as_str(), "false" | "no" | "off" | "0" | "")
 }
 
-/// Whether this git honours `GIT_NO_LAZY_FETCH`. The variable came with the `--no-lazy-fetch`
-/// option in git 2.45.0 (`Documentation/RelNotes/2.45.0.txt`: "git --no-lazy-fetch cmd"
-/// allows to run "cmd" while disabling lazy fetching), so a git that runs
-/// `git --no-lazy-fetch version` has it; an older one refuses the unknown option.
-pub fn lazy_fetch_guard_available(git: &Git, dir: &Path) -> bool {
-    git.cmd(dir)
+/// What [`lazy_fetch_guard`] found out about a git.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LazyFetchGuard {
+    /// It has `--no-lazy-fetch`, so it honours `GIT_NO_LAZY_FETCH`.
+    Confirmed,
+    /// It refused the option. It may honour the variable all the same: 2.39.4, 2.40.2, 2.41.1,
+    /// 2.42.2, 2.43.4 and 2.44.1 do (`promisor-remote.c`), without having the option.
+    Unconfirmed,
+    /// The probe gave no answer (git did not start, or was stopped).
+    NotProbed,
+}
+
+/// Asks `git` for the `--no-lazy-fetch` option, which came in git 2.45.0
+/// (`Documentation/RelNotes/2.45.0.txt`) and sets `GIT_NO_LAZY_FETCH`: a git that runs
+/// `git --no-lazy-fetch version` honours the variable.
+fn lazy_fetch_guard(git: &Git, dir: &Path) -> LazyFetchGuard {
+    let probe = git
+        .cmd(dir)
         .args(["--no-lazy-fetch", "version"])
-        .run_allow_fail()
-        .is_ok_and(|out| out.success())
+        .run_allow_fail();
+    match probe {
+        Ok(out) if out.success() => LazyFetchGuard::Confirmed,
+        Ok(out) if out.code.is_some() => LazyFetchGuard::Unconfirmed,
+        _ => LazyFetchGuard::NotProbed,
+    }
 }
 
-/// The event to record when `git` does not honour `GIT_NO_LAZY_FETCH`: lazy fetching is then
-/// kept off only by refusing partial clones.
-fn lazy_fetch_guard_note(git: &Git, dir: &Path) -> Option<&'static str> {
-    (!lazy_fetch_guard_available(git, dir)).then_some("REPO_GUARD.LAZY_FETCH_GUARD_UNAVAILABLE")
+/// Whether `git` is confirmed to honour `GIT_NO_LAZY_FETCH`. `false` is not proof that it does
+/// not: some older releases honour the variable without the option this asks for.
+pub fn lazy_fetch_guard_available(git: &Git, dir: &Path) -> bool {
+    lazy_fetch_guard(git, dir) == LazyFetchGuard::Confirmed
 }
 
-/// Records [`lazy_fetch_guard_note`] once per process.
+/// The git programs (path and version) that have answered the probe.
+type Probed = Mutex<HashSet<(PathBuf, String)>>;
+
+/// The event to record when `git` cannot confirm that it honours `GIT_NO_LAZY_FETCH`: lazy
+/// fetching is then known to be kept off only by refusing partial clones. At most once for each
+/// git program in `probed`; a probe that gave no answer records nothing and is asked again.
+fn lazy_fetch_guard_note(probed: &Probed, git: &Git, dir: &Path) -> Option<&'static str> {
+    let program = (git.binary().to_owned(), git.version().to_owned());
+    if probed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&program)
+    {
+        return None;
+    }
+    let found = lazy_fetch_guard(git, dir);
+    if found == LazyFetchGuard::NotProbed {
+        return None;
+    }
+    let first = probed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(program);
+    (first && found == LazyFetchGuard::Unconfirmed)
+        .then_some("REPO_GUARD.LAZY_FETCH_GUARD_UNCONFIRMED")
+}
+
+/// Records [`lazy_fetch_guard_note`], once per git program.
 fn note_lazy_fetch_guard(git: &Git, dir: &Path) {
-    static NOTED: std::sync::Once = std::sync::Once::new();
-    NOTED.call_once(|| {
-        if let Some(event) = lazy_fetch_guard_note(git, dir) {
-            tracing::warn!(
-                event,
-                git_version = git.version(),
-                "this git does not honour GIT_NO_LAZY_FETCH (git 2.45.0 or later does); partial clones are still refused"
-            );
-        }
-    });
+    static PROBED: LazyLock<Probed> = LazyLock::new(Mutex::default);
+    if let Some(event) = lazy_fetch_guard_note(&PROBED, git, dir) {
+        tracing::warn!(
+            event,
+            git_version = git.version(),
+            "cannot confirm that this git honours GIT_NO_LAZY_FETCH; partial clones are still refused"
+        );
+    }
 }
 
 const PARTIAL_CLONE_REFUSAL: &str = "a partial clone could fetch missing objects from its remote";
@@ -547,36 +589,67 @@ mod tests {
         }
     }
 
-    /// The lazy-fetch guard is probed, not read from a version string: a git that runs
-    /// `git --no-lazy-fetch version` honours `GIT_NO_LAZY_FETCH`; one that refuses the option
-    /// (git before 2.45.0) gets the one-time `REPO_GUARD.LAZY_FETCH_GUARD_UNAVAILABLE` note.
+    /// A git that runs `git --no-lazy-fetch version` is confirmed to honour
+    /// `GIT_NO_LAZY_FETCH`; one that refuses the option is not, and is noted once for each git
+    /// program. A git that could not be asked is noted as nothing and asked again.
     #[cfg(unix)]
     #[test]
-    fn the_lazy_fetch_guard_is_probed() {
+    fn the_lazy_fetch_guard_is_probed_and_noted_once_per_git() {
         let dir = tempfile::tempdir().unwrap();
+        // Strict about the order: `--no-lazy-fetch version` ends the command line (the option
+        // after `version` is an argument of `version`, not git's).
         let fake = |name: &str, on_flag: &str| {
             let path = dir.path().join(name);
             tamma_core::spawn_retry::write_executable(
                 &path,
                 format!(
-                    "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'git version 2.50.0'; exit 0; fi\ncase \" $* \" in *' --no-lazy-fetch '*) {on_flag};; esac\nexit 0\n"
+                    "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'git version 2.50.0'; exit 0; fi\nwhile [ $# -gt 2 ]; do shift; done\nif [ \"$1 $2\" != '--no-lazy-fetch version' ]; then exit 64; fi\n{on_flag}\n"
                 ),
             )
             .unwrap();
             Git::with_binary(path).unwrap()
         };
-        let old = fake(
-            "old-git",
-            "echo 'unknown option: --no-lazy-fetch' >&2; exit 129",
-        );
+        let refuses = "echo 'unknown option: --no-lazy-fetch' >&2; exit 129";
+        let old = fake("old-git", refuses);
+        let other_old = fake("other-old-git", refuses);
         let new = fake("new-git", "exit 0");
-        assert!(!super::lazy_fetch_guard_available(&old, dir.path()));
-        assert_eq!(
-            super::lazy_fetch_guard_note(&old, dir.path()),
-            Some("REPO_GUARD.LAZY_FETCH_GUARD_UNAVAILABLE")
-        );
+        let stopped = fake("stopped-git", "kill -9 $$");
         assert!(super::lazy_fetch_guard_available(&new, dir.path()));
-        assert_eq!(super::lazy_fetch_guard_note(&new, dir.path()), None);
+        for git in [&old, &stopped] {
+            assert!(!super::lazy_fetch_guard_available(git, dir.path()));
+        }
+
+        let probed = super::Probed::default();
+        let note = |git: &Git, at: &std::path::Path| super::lazy_fetch_guard_note(&probed, git, at);
+        let event = Some("REPO_GUARD.LAZY_FETCH_GUARD_UNCONFIRMED");
+        // Neither a confirmed git, a stopped one, nor one that could not start (its folder is
+        // gone) uses up another's note, or its own.
+        assert_eq!(note(&new, dir.path()), None);
+        assert_eq!(note(&stopped, dir.path()), None);
+        assert_eq!(note(&old, &dir.path().join("gone")), None);
+        assert_eq!(note(&old, dir.path()), event);
+        assert_eq!(note(&old, dir.path()), None);
+        assert_eq!(note(&other_old, dir.path()), event);
+    }
+
+    /// The probe says yes on a real git that has the option (2.45.0 or later).
+    #[test]
+    fn a_real_new_git_confirms_the_lazy_fetch_guard() {
+        let git = Git::system().unwrap();
+        let mut parts = git
+            .version()
+            .split_whitespace()
+            .find(|w| w.starts_with(|c: char| c.is_ascii_digit()))
+            .unwrap()
+            .split('.')
+            .map(|p| p.parse::<u32>().unwrap_or(0));
+        let version = (parts.next().unwrap(), parts.next().unwrap());
+        if version < (2, 45) {
+            eprintln!("SKIPPED: {} may not have --no-lazy-fetch", git.version());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert!(super::lazy_fetch_guard_available(&git, dir.path()));
     }
 
     /// A git that cannot read the settings (here one that exits 2) fails the partial-clone
@@ -706,8 +779,8 @@ mod tests {
         let offline = super::for_checks(&git, dir.path(), false).unwrap();
         let online = super::for_checks(&git, dir.path(), true).unwrap();
         // Without `network` every transport is refused (an empty `GIT_ALLOW_PROTOCOL`); a push
-        // check keeps the transports `SAFE_OPTIONS` allows.
-        #[cfg(unix)]
+        // check keeps the transports `SAFE_OPTIONS` allows. Git runs the alias with its own
+        // shell, on Windows too.
         for (checks, want) in [(&offline, "[]"), (&online, "[unset]")] {
             let out = checks
                 .cmd(dir.path())
