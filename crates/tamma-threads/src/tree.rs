@@ -1839,9 +1839,14 @@ impl Threads {
 
     /// Commits an attempt intent (or settles a drained queue). `None` = nothing to run.
     fn begin_attempt(&self, thread_id: &str) -> Result<Option<AttemptIntent>> {
-        let resolved = {
-            let repo = self.read(|c| load_thread(c, thread_id))?.repo_path;
-            self.resolve_for(repo.as_deref())?
+        let (resolved, targets) = {
+            let row = self.read(|c| load_thread(c, thread_id))?;
+            // The rules of every other repository it works under apply too.
+            let ids = crate::delegation::rules_repos_of(&row);
+            (
+                self.resolve_for(row.repo_path.as_deref())?,
+                self.repo_rules(&row.project_id, &ids)?,
+            )
         };
         // A turn started by another agent's message is work nobody asked for: it waits until
         // the automation tutorial is finished. A person's own message always runs.
@@ -1894,7 +1899,12 @@ impl Threads {
                 settle_drained(tx, &mut row)?;
                 return Ok(None);
             };
-            let max_turns = resolved.role(&row.role_id).and_then(|r| r["max_turns"].as_i64()).unwrap_or(80);
+            // The lowest turn budget of every rule set that applies.
+            let max_turns = std::iter::once(&resolved)
+                .chain(&targets)
+                .map(|rules| rules.role(&row.role_id).and_then(|r| r["max_turns"].as_i64()).unwrap_or(80))
+                .min()
+                .unwrap_or(80);
             if row.turns >= max_turns {
                 fail(
                     tx,

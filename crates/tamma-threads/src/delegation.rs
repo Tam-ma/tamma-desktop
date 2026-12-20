@@ -154,15 +154,44 @@ struct ChildSpec {
     /// Another repository of the project this child works in (its `repo_id`), when the
     /// worktree flow allowed it; `None` is its parent's.
     checkout_repo_id: Option<String>,
-    /// The repository whose rules apply on top of the project's: the one this child works
-    /// in, or the one its parent works under (`None`: the project's rules only).
-    rules_repo_id: Option<String>,
+    /// The repositories whose rules apply on top of the project's: every one its parent works
+    /// under, then the one this child works in (empty: the project's rules only).
+    rules_repo_ids: Vec<String>,
     brief: String,
 }
 
-/// The repository whose rules apply to `row` on top of the project's (`rules_repo_id`).
-fn rules_repo_of(row: &ThreadRow) -> Option<String> {
-    row.options["rules_repo_id"].as_str().map(str::to_owned)
+/// The repositories whose rules apply to `row` on top of the project's (`rules_repo_ids`).
+pub(crate) fn rules_repos_of(row: &ThreadRow) -> Vec<String> {
+    row.options["rules_repo_ids"]
+        .as_array()
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|id| id.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `parent`'s rule repositories, then `id` when it is not one of them already.
+fn with_repo(mut ids: Vec<String>, id: Option<&str>) -> Vec<String> {
+    if let Some(id) = id.filter(|id| !ids.iter().any(|x| x == id)) {
+        ids.push(id.to_owned());
+    }
+    ids
+}
+
+/// The stricter of two governance decisions: `denied` beats `human` beats `automated`.
+fn stricter<'a>(a: &'a str, b: &'a str) -> &'a str {
+    let rank = |x: &str| match x {
+        "denied" => 2,
+        "human" => 1,
+        _ => 0,
+    };
+    if rank(b) > rank(a) {
+        b
+    } else {
+        a
+    }
 }
 
 fn options_of(spec: &ChildSpec) -> Value {
@@ -173,8 +202,8 @@ fn options_of(spec: &ChildSpec) -> Value {
     if let Some(id) = &spec.checkout_repo_id {
         o.insert("checkout_repo_id".into(), json!(id));
     }
-    if let Some(id) = &spec.rules_repo_id {
-        o.insert("rules_repo_id".into(), json!(id));
+    if !spec.rules_repo_ids.is_empty() {
+        o.insert("rules_repo_ids".into(), json!(spec.rules_repo_ids));
     }
     o.insert("effective_role".into(), json!(spec.effective_role));
     o.insert("launch".into(), json!("local"));
@@ -331,8 +360,8 @@ impl Threads {
         let Ok(resolved) = self.resolve_for(row.repo_path.as_deref()) else {
             return Ok(Err("the project's settings changed and need fixing first"));
         };
-        // The rules of another repository it works under apply too; the stricter wins.
-        let Ok(target) = self.repo_rules(&row.project_id, rules_repo_of(&row).as_deref()) else {
+        // The rules of every other repository it works under apply too; the stricter wins.
+        let Ok(targets) = self.repo_rules(&row.project_id, &rules_repos_of(&row)) else {
             return Ok(Err(
                 "the repository it works in changed and needs a look first",
             ));
@@ -341,7 +370,7 @@ impl Threads {
         if row.parent_thread_id.is_some() {
             keys.push(format!("agent-action:delegate.{}", row.role_id));
         }
-        for rules in std::iter::once(&resolved).chain(target.as_ref()) {
+        for rules in std::iter::once(&resolved).chain(&targets) {
             if row.autonomy_level < rules.min_autonomy() {
                 return Ok(Err("its automation level is now below the allowed minimum"));
             }
@@ -357,71 +386,92 @@ impl Threads {
         Ok(Ok(()))
     }
 
-    /// The config of the repository whose rules apply on top of the project's, read from the
-    /// project's list: `None` when there is none. A repository no longer in the list is
-    /// refused (fail closed).
-    fn repo_rules(&self, project_id: &str, repo_id: Option<&str>) -> Result<Option<Resolved>> {
-        let Some(id) = repo_id else {
-            return Ok(None);
-        };
-        let (folder, _) = self
-            .read(|c| crate::project_repos::recorded_repo(c, project_id, id))?
-            .ok_or_else(|| {
-                ThreadsError::conflict(
-                    codes::SCOPE,
-                    "the repository is no longer in the project's list",
-                )
-            })?;
-        Ok(Some(self.resolve_for(Some(&folder))?))
+    /// The configs of the repositories whose rules apply on top of the project's, read from
+    /// the project's list. A repository no longer in the list is refused (fail closed).
+    pub(crate) fn repo_rules(
+        &self,
+        project_id: &str,
+        repo_ids: &[String],
+    ) -> Result<Vec<Resolved>> {
+        repo_ids
+            .iter()
+            .map(|id| {
+                let (folder, _) = self
+                    .read(|c| crate::project_repos::recorded_repo(c, project_id, id))?
+                    .ok_or_else(|| {
+                        ThreadsError::conflict(
+                            codes::SCOPE,
+                            "the repository is no longer in the project's list",
+                        )
+                    })?;
+                self.resolve_for(Some(&folder))
+            })
+            .collect()
     }
 
-    /// [`Self::admit_child`] under the project's rules and, when given, another repository's:
-    /// both must admit the child, with the same role, at the lower autonomy.
-    fn admit_under_both(
+    /// [`Self::admit_child`] under the project's rules and every other repository's
+    /// (`targets`): each must admit the child, with the same role defined the same way. A
+    /// repository can only lower the child's autonomy (its maximum caps it) or raise the floor
+    /// it must reach.
+    fn admit_under_all(
         &self,
         resolved: &Resolved,
-        target: Option<&Resolved>,
+        targets: &[Resolved],
         parent: &ThreadRow,
         role_raw: &str,
         autonomy: Option<u8>,
     ) -> Result<(String, u8)> {
-        let (role, autonomy) = self.admit_child(resolved, parent, role_raw, autonomy)?;
-        let Some(there) = target else {
-            return Ok((role, autonomy));
+        // A child asked for above a repository's maximum is refused; one that takes its
+        // parent's level gets the lower of it and that maximum.
+        let cap = targets.iter().map(Resolved::max_autonomy).min();
+        let autonomy = match (autonomy, cap) {
+            (Some(asked), Some(cap)) if asked > cap => {
+                return Err(ThreadsError::invalid_coded(
+                    codes::AUTONOMY_FLOOR,
+                    format!("child autonomy must be at most {cap} in the repository it works in"),
+                ));
+            }
+            (Some(asked), _) => asked,
+            (None, cap) => cap.map_or(parent.autonomy_level, |cap| parent.autonomy_level.min(cap)),
         };
-        let (role_there, autonomy_there) =
-            self.admit_child(there, parent, role_raw, Some(autonomy))?;
-        if role_there != role {
-            return Err(ThreadsError::conflict(
-                codes::SCOPE,
-                format!(
-                    "the project and the repository it works in define the role `{}` differently",
-                    clip(role_raw, 64)
-                ),
-            ));
+        let (role, autonomy) = self.admit_child(resolved, parent, role_raw, Some(autonomy))?;
+        let definition = resolved.role(&role);
+        for there in targets {
+            let (role_there, _) = self.admit_child(there, parent, role_raw, Some(autonomy))?;
+            if role_there != role || there.role(&role_there) != definition {
+                return Err(ThreadsError::conflict(
+                    codes::SCOPE,
+                    format!(
+                        "the project and the repository it works in define the role `{}` differently",
+                        clip(role_raw, 64)
+                    ),
+                ));
+            }
         }
-        Ok((role, autonomy.min(autonomy_there)))
+        Ok((role, autonomy))
     }
 
-    /// [`Self::admit_governance`] under the project's rules and, when given, another
-    /// repository's: both must allow it; the stricter decision is kept.
-    fn admit_governance_under_both(
+    /// [`Self::admit_governance`] under the project's rules and every other repository's: each
+    /// must allow it; the strictest decision is kept.
+    fn admit_governance_under_all(
         &self,
         resolved: &Resolved,
-        target: Option<&Resolved>,
+        targets: &[Resolved],
         keys: &[String],
         confirmed: bool,
     ) -> Result<Value> {
-        let here = self.admit_governance(resolved, keys, confirmed)?;
-        let Some(there) = target else {
-            return Ok(here);
-        };
-        let there = self.admit_governance(there, keys, confirmed)?;
-        Ok(if there["decision"] == "human" {
-            there
-        } else {
-            here
-        })
+        let mut kept = self.admit_governance(resolved, keys, confirmed)?;
+        for there in targets {
+            let there = self.admit_governance(there, keys, confirmed)?;
+            let (a, b) = (
+                kept["decision"].as_str().unwrap_or("denied"),
+                there["decision"].as_str().unwrap_or("denied"),
+            );
+            if stricter(a, b) != a {
+                kept = there;
+            }
+        }
+        Ok(kept)
     }
 
     fn admit_governance(
@@ -550,14 +600,15 @@ impl Threads {
             .map(|(_, f)| f.to_string_lossy().into_owned());
         let resolved = self.resolve_for(parent.repo_path.as_deref())?;
         // A child in another repository, or under a parent that works in one, must also be
-        // admitted by that repository's own rules: they can only tighten the project's.
-        let rules_repo_id = other_repo
-            .as_ref()
-            .map(|(id, _)| id.clone())
-            .or_else(|| rules_repo_of(&parent));
-        let target = self.repo_rules(&parent.project_id, rules_repo_id.as_deref())?;
+        // admitted by every such repository's own rules: they can only tighten the project's.
+        // A child of a thread in one repository that works in another is under both.
+        let rules_repo_ids = with_repo(
+            rules_repos_of(&parent),
+            other_repo.as_ref().map(|(id, _)| id.as_str()),
+        );
+        let targets = self.repo_rules(&parent.project_id, &rules_repo_ids)?;
         let (role, autonomy) =
-            self.admit_under_both(&resolved, target.as_ref(), &parent, &p.role, p.autonomy)?;
+            self.admit_under_all(&resolved, &targets, &parent, &p.role, p.autonomy)?;
         parent_checkout_ready(&parent)?;
         // Thread turns carry no tool restriction, so a role marked read-only can still write:
         // with no explicit choice every child gets its own checkout (only `scratch`, no folder
@@ -614,9 +665,9 @@ impl Threads {
         if isolation == "worktree" {
             keys.push("effect:worktree.create".into());
         }
-        let mut admission = self.admit_governance_under_both(
+        let mut admission = self.admit_governance_under_all(
             &resolved,
-            target.as_ref(),
+            &targets,
             &keys,
             p.confirmed.unwrap_or(false),
         )?;
@@ -665,7 +716,7 @@ impl Threads {
                 None => self.flow_base_ref(isolation == "worktree")?,
             },
             checkout_repo_id: other_repo.map(|(id, _)| id),
-            rules_repo_id,
+            rules_repo_ids,
             brief: crate::tree::with_supplied_context(task, p.context),
         };
         let child = self.tx(|tx| {
@@ -1025,21 +1076,25 @@ impl Threads {
         }
         let parent = self.read(|c| load_thread(c, &p.parent_thread_id))?;
         let resolved = self.resolve_for(parent.repo_path.as_deref())?;
-        let gov = &resolved.value["governance"]["panel"];
-        let min = gov["min_members"].as_u64().unwrap_or(2);
-        let max = gov["max_members"].as_u64().unwrap_or(3);
-        let distinct = gov["require_distinct_families"] != json!(false);
-        let want = u64::from(p.members.unwrap_or(u8::try_from(min).unwrap_or(2)));
+        let rules_repo_ids = rules_repos_of(&parent);
+        let targets = self.repo_rules(&parent.project_id, &rules_repo_ids)?;
+        // Every rule set's panel bounds apply: the narrowest range wins.
+        let (mut min, mut max, mut distinct) = (0, u64::MAX, false);
+        for rules in std::iter::once(&resolved).chain(&targets) {
+            let gov = &rules.value["governance"]["panel"];
+            min = min.max(gov["min_members"].as_u64().unwrap_or(2));
+            max = max.min(gov["max_members"].as_u64().unwrap_or(3));
+            distinct |= gov["require_distinct_families"] != json!(false);
+        }
+        let want = u64::from(p.members.unwrap_or(u8::try_from(min).unwrap_or(u8::MAX)));
         if want < min || want > max {
             return Err(ThreadsError::invalid(format!(
                 "a review panel has {min}-{max} members"
             )));
         }
-        let rules_repo_id = rules_repo_of(&parent);
-        let target = self.repo_rules(&parent.project_id, rules_repo_id.as_deref())?;
-        let (role, autonomy) = self.admit_under_both(
+        let (role, autonomy) = self.admit_under_all(
             &resolved,
-            target.as_ref(),
+            &targets,
             &parent,
             p.role.as_deref().unwrap_or("reviewer"),
             None,
@@ -1066,9 +1121,9 @@ impl Threads {
         if member_mode == "worktree" {
             keys.push("effect:worktree.create".into());
         }
-        let admission = self.admit_governance_under_both(
+        let admission = self.admit_governance_under_all(
             &resolved,
-            target.as_ref(),
+            &targets,
             &keys,
             p.confirmed.unwrap_or(false),
         )?;
@@ -1184,7 +1239,7 @@ impl Threads {
                     fork_point: None,
                     base_ref: base_ref.clone(),
                     checkout_repo_id: None,
-                    rules_repo_id: rules_repo_id.clone(),
+                    rules_repo_ids: rules_repo_ids.clone(),
                     brief: brief.clone(),
                 };
                 let child = insert_child(tx, &mut parent, &spec, &admission)?;

@@ -594,13 +594,25 @@ mod fault_points {
     /// Every point the code hits or passes is listed, so a test harness can find it.
     #[test]
     fn every_fault_point_in_the_code_is_listed() {
-        let sources = [
-            include_str!("delegation.rs"),
-            include_str!("tree.rs"),
-            include_str!("service.rs"),
-        ];
+        // Every source file of the crate, so a fault point added anywhere is seen.
+        fn sources(dir: &std::path::Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(std::fs::read_to_string(&path).unwrap());
+                }
+            }
+        }
+        let mut all = Vec::new();
+        sources(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut all,
+        );
+        assert!(all.len() > 10, "{} source files", all.len());
         let mut found = Vec::new();
-        for source in sources {
+        for source in &all {
             for call in [".hit(\"", ".pass(\""] {
                 for (at, _) in source.match_indices(call) {
                     let rest = &source[at + call.len()..];

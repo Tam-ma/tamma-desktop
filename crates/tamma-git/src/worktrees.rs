@@ -200,6 +200,79 @@ pub struct CreateOptions<'a> {
 /// Refuses a repository whose top folder or Git directory is not inside `root`. A folder
 /// swapped for a link, or a `.git` file pointing elsewhere, is seen here: the identity is what
 /// Git resolved, canonicalized again.
+/// A checkout's repository as discovered again under its lock: the Git that runs pinned to it,
+/// and the on-disk identity of its top folder, Git directory and common directory.
+struct LockedRepo {
+    git: Git,
+    pins: Vec<crate::registry::DirPin>,
+}
+
+impl LockedRepo {
+    /// Under the repository lock, before any write: the repository is discovered again from
+    /// its canonical top folder and must be the one first checked (same top folder, common
+    /// directory and id) and inside `root`, Git directory included. Every later Git call runs
+    /// with `--git-dir` and `--work-tree` set to what was checked, so Git does not look for a
+    /// repository again.
+    fn discover(git: &Git, first: &RepoIdentity, root: &Path) -> Result<LockedRepo> {
+        let refuse = |why: &str| {
+            GitError::UnsafePath(format!(
+                "the repository changed after it was checked: {why}"
+            ))
+        };
+        let (again, git_dir) = RepoIdentity::discover_with_git_dir(git, &first.toplevel)
+            .map_err(|_| refuse("it is no longer a Git checkout"))?;
+        if again.toplevel != first.toplevel
+            || again.common_dir != first.common_dir
+            || again.repo_id != first.repo_id
+        {
+            return Err(refuse("Git resolves it to another repository"));
+        }
+        repository_inside(&again, root)?;
+        path_inside(&git_dir, root)?;
+        let pins = [&again.toplevel, &git_dir, &again.common_dir]
+            .into_iter()
+            .map(|p| crate::registry::DirPin::capture(p))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| refuse("a link or a file is in its path"))?;
+        let flag = |name: &str, p: &Path| {
+            let mut s = std::ffi::OsString::from(name);
+            s.push(p.as_os_str());
+            s
+        };
+        Ok(LockedRepo {
+            git: git.with_defaults([
+                flag("--git-dir=", &git_dir),
+                flag("--work-tree=", &again.toplevel),
+            ]),
+            pins,
+        })
+    }
+
+    /// Just before `git worktree add`: the pinned folders are still the same directories, at
+    /// the same symlink-free paths. A folder or `.git` swapped since is refused. What remains
+    /// is the moment between this check and Git opening the folder, which the Git command line
+    /// cannot close (it takes paths, not open directories).
+    fn still_pinned(&self) -> Result<()> {
+        if self.pins.iter().all(|p| p.verify().is_some()) {
+            Ok(())
+        } else {
+            Err(GitError::UnsafePath(
+                "the repository changed after it was checked: a folder was replaced".into(),
+            ))
+        }
+    }
+}
+
+fn path_inside(path: &Path, root: &Path) -> Result<()> {
+    let refuse = || GitError::UnsafePath("the repository is not inside the project folder".into());
+    let canonical = |p: &Path| tamma_core::paths::canonicalize(p).map_err(|_| refuse());
+    if canonical(path)?.starts_with(canonical(root)?) {
+        Ok(())
+    } else {
+        Err(refuse())
+    }
+}
+
 fn repository_inside(repo: &RepoIdentity, root: &Path) -> Result<()> {
     let refuse = || GitError::UnsafePath("the repository is not inside the project folder".into());
     let canonical = |p: &Path| tamma_core::paths::canonicalize(p).map_err(|_| refuse());
@@ -631,11 +704,13 @@ impl Workspace {
             (hook.0)();
         }
         let _guard = self.locks.lock(&repo);
-        // Again under the lock: a folder swapped for a link while origin was fetched is refused
-        // before any branch or worktree is written.
-        if let Some(root) = inside {
-            repository_inside(&repo, root)?;
-        }
+        // Again under the lock: a folder or `.git` swapped while origin was fetched is refused
+        // before any branch or worktree is written, and Git is pinned to what was checked.
+        let locked = match inside {
+            Some(root) => Some(LockedRepo::discover(&self.git, &repo, root)?),
+            None => None,
+        };
+        let git = locked.as_ref().map_or(&self.git, |l| &l.git);
 
         if let Some(existing) = self.read(|m| {
             m.worktrees
@@ -653,11 +728,7 @@ impl Workspace {
 
         let fetched = origin.and_then(|(remote, branch)| {
             let remote_ref = format!("refs/remotes/{remote}/{branch}");
-            let oid = self
-                .git
-                .resolve_commit(&repo.toplevel, &remote_ref)
-                .ok()?
-                .oid;
+            let oid = git.resolve_commit(&repo.toplevel, &remote_ref).ok()?.oid;
             Some((format!("refs/heads/{branch}"), oid))
         });
         let started_from_origin = fetched.is_some();
@@ -671,16 +742,15 @@ impl Workspace {
                         "A revision needs a commit and a named base branch".into(),
                     ));
                 }
-                self.git
-                    .cmd(&repo.toplevel)
+                git.cmd(&repo.toplevel)
                     .args(["check-ref-format", &req.base_ref])
                     .run()?;
-                let r = self.git.resolve_commit(&repo.toplevel, revision)?;
+                let r = git.resolve_commit(&repo.toplevel, revision)?;
                 (Some(req.base_ref.clone()), r.oid)
             }
             (None, Some((branch, oid))) => (Some(branch), oid),
             (None, None) => {
-                let r = self.git.resolve_commit(&repo.toplevel, &req.base_ref)?;
+                let r = git.resolve_commit(&repo.toplevel, &req.base_ref)?;
                 (r.full_ref, r.oid)
             }
         };
@@ -694,8 +764,7 @@ impl Workspace {
         let branch_short = format!("{MANAGED_BRANCH_PREFIX}{name}");
         let branch_full = format!("refs/heads/{branch_short}");
         if req.mode == CheckoutMode::Branch {
-            let exists = self
-                .git
+            let exists = git
                 .cmd(&repo.toplevel)
                 .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
                 .arg(&branch_full)
@@ -710,6 +779,9 @@ impl Workspace {
         std::fs::create_dir_all(self.layout.repo_dir(&repo.repo_id))?;
 
         let common_dir_pin = crate::registry::DirPin::capture(&repo.common_dir);
+        // Not pinned: these reads look at the main checkout, a different folder, and keep the
+        // pin only when it resolves to this repository's common dir and id; a mismatch drops
+        // it, it never writes.
         let original_checkout_pin = common_dir_pin.as_ref().and_then(|cd_pin| {
             let entries = self.git_worktrees(&cd_pin.path).ok()?;
             let main = entries.first()?;
@@ -759,7 +831,7 @@ impl Workspace {
         })?;
 
         let reason = format!("tamma-op:{}", record.operation_id);
-        let mut cmd = self.git.cmd(&repo.toplevel).args([
+        let mut cmd = git.cmd(&repo.toplevel).args([
             "worktree",
             "add",
             "--lock",
@@ -770,11 +842,14 @@ impl Workspace {
             CheckoutMode::Branch => cmd.args(["-b", branch_short.as_str()]),
             CheckoutMode::Detached => cmd.arg("--detach"),
         };
-        let added = cmd
-            .arg("--end-of-options")
-            .arg(&path)
-            .arg(&resolved_oid)
-            .run();
+        let cmd = cmd.arg("--end-of-options").arg(&path).arg(&resolved_oid);
+        if let (Some(hook), Some(_)) = (&self.config.before_worktree_add, &locked) {
+            (hook.0)();
+        }
+        let added = match &locked {
+            Some(locked) => locked.still_pinned().and_then(|()| cmd.run()),
+            None => cmd.run(),
+        };
         if let Err(e) = added {
             // Git did not register a checkout; drop the intent. A partially created directory
             // is removed only when it is empty.

@@ -243,7 +243,17 @@ fn a_child_admitted_to_another_repository_is_refused_once_the_flow_keeps_it_home
     let got = checkout_after_restart(&fx, Some(flow_with_child_repos("parent")), |_, _, _, _| {});
     assert_eq!(got["thread"]["workspace_state"], "failed", "{got}");
     assert!(got["thread"]["worktree_path"].is_null(), "{got}");
-    assert!(got.to_string().contains("THREAD.SCOPE_MISMATCH"), "{got}");
+    assert_eq!(
+        got["thread"]["last_error_code"], "THREAD.WORKSPACE_UNAVAILABLE",
+        "{got}"
+    );
+    assert!(
+        got["thread"]["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("THREAD.SCOPE_MISMATCH"),
+        "{got}"
+    );
 }
 
 #[test]
@@ -445,4 +455,192 @@ fn a_role_the_two_repositories_define_differently_is_refused() {
         "THREAD.SCOPE_MISMATCH"
     );
     ok(&t, "thread.delegate", delegate(&parent, &fx.repo));
+}
+
+/// `api` and also `web`, a second repository the project recorded.
+fn project_with_api_and_web(
+    fx: &Fx,
+    t: &tamma_threads::Threads,
+) -> (String, String, PathBuf, PathBuf) {
+    let (project, parent, api) = project_with_api(fx, t);
+    let web = fx.repo.join("web");
+    committed_repo(&web, "web.rs");
+    ok(
+        t,
+        "project.repos.add",
+        json!({"project_id": project, "path": web}),
+    );
+    (project, parent, api, web)
+}
+
+fn governance_file(repo: &Path, text: &str) {
+    std::fs::create_dir_all(repo.join(".tamma")).unwrap();
+    std::fs::write(repo.join(".tamma/governance.toml"), text).unwrap();
+}
+
+#[test]
+fn a_child_of_one_repository_working_in_another_is_under_the_rules_of_both() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let (_, parent, api, web) = project_with_api_and_web(&fx, &t);
+    let child = child_in_api(&t, &parent, &api, true);
+    // `api` (where its parent works) denies reviewers; `web` says nothing.
+    deny_in(&t, &api, "agent-action:delegate.reviewer");
+    let to_web = json!({"parent_thread_id": child, "role": "reviewer", "task": "Check web", "repo_path": web});
+    assert_eq!(
+        err_code(&t, "thread.delegate", to_web.clone()),
+        "GOVERNANCE.DENIED"
+    );
+    // Allowed again in `api`, a denial in `web` refuses it too.
+    deny_in(&t, &api, "agent-action:delegate.nobody");
+    deny_in(&t, &web, "agent-action:delegate.reviewer");
+    assert_eq!(
+        err_code(&t, "thread.delegate", to_web.clone()),
+        "GOVERNANCE.DENIED"
+    );
+    deny_in(&t, &web, "agent-action:delegate.nobody");
+    let d = ok(&t, "thread.delegate", to_web);
+    // The grandchild carries both repositories' rules, the parent's first.
+    let id = d["thread"]["thread_id"].as_str().unwrap();
+    deny_in(&t, &api, "effect:model.turn.run");
+    assert!(!t.resume_one(id).unwrap());
+}
+
+#[test]
+fn a_repository_caps_the_autonomy_of_work_in_it() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    let parent_level = thread(&t, &parent)["thread"]["autonomy_level"]
+        .as_u64()
+        .unwrap();
+    assert!(parent_level > 50, "{parent_level}");
+    governance_file(&api, "max_autonomy = 50\n");
+    // Taking its parent's level, the child gets the repository's maximum.
+    let d = ok(&t, "thread.delegate", delegate(&parent, &api));
+    assert_eq!(d["thread"]["autonomy_level"], 50, "{d}");
+    // Asking for more than that maximum is refused.
+    let mut more = delegate(&parent, &api);
+    more["autonomy"] = json!(parent_level);
+    assert_eq!(
+        err_code(&t, "thread.delegate", more),
+        "THREAD.AUTONOMY_FLOOR"
+    );
+    // The project folder's own work keeps its parent's level.
+    let home = ok(&t, "thread.delegate", delegate(&parent, &fx.repo));
+    assert_eq!(home["thread"]["autonomy_level"], parent_level);
+}
+
+#[test]
+fn a_repository_floor_above_the_childs_level_is_refused() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    governance_file(&api, "min_autonomy = 100\n");
+    assert_eq!(
+        err_code(&t, "thread.delegate", delegate(&parent, &api)),
+        "THREAD.AUTONOMY_FLOOR"
+    );
+    ok(&t, "thread.delegate", delegate(&parent, &fx.repo));
+}
+
+#[test]
+fn a_repository_that_asks_a_person_keeps_the_question() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    governance_file(
+        &api,
+        "always_escalate = [\"agent-action:delegate.implementer\"]\n",
+    );
+    assert_eq!(
+        err_code(&t, "thread.delegate", delegate(&parent, &api)),
+        "GOVERNANCE.CONFIRMATION_REQUIRED"
+    );
+    let mut confirmed = delegate(&parent, &api);
+    confirmed["confirmed"] = json!(true);
+    let d = ok(&t, "thread.delegate", confirmed);
+    assert_eq!(d["admission"]["decision"], "human", "{d}");
+    ok(&t, "thread.delegate", delegate(&parent, &fx.repo));
+}
+
+#[test]
+fn a_grandchild_resumes_only_while_its_repositorys_rules_allow_it() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    let child = child_in_api(&t, &parent, &api, true);
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": child, "role": "reviewer", "task": "Check it"}),
+    );
+    let grandchild = d["thread"]["thread_id"].as_str().unwrap().to_owned();
+    ok(&t, "thread.drive", json!({"thread_id": grandchild}));
+    deny_in(&t, &api, "agent-action:delegate.reviewer");
+    assert!(!t.resume_one(&grandchild).unwrap());
+}
+
+#[test]
+fn a_panel_under_a_repository_has_the_narrowest_size_of_all_rules() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    let child = child_in_api(&t, &parent, &api, true);
+    let refused = |members: u8| {
+        let p = json!({"parent_thread_id": child, "role": "reviewer", "subject": "Check it", "members": members});
+        t.call("thread.panel", "test", p).unwrap_err().to_string()
+    };
+    governance_file(&api, "[panel]\nmin_members = 3\n");
+    assert!(
+        refused(2).contains("a review panel has 3-3 members"),
+        "{}",
+        refused(2)
+    );
+    governance_file(&api, "[panel]\nmax_members = 2\n");
+    assert!(
+        refused(3).contains("a review panel has 2-2 members"),
+        "{}",
+        refused(3)
+    );
+}
+
+#[test]
+fn a_role_the_repository_defines_differently_under_the_same_name_is_refused() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    // Same id, another definition: a different turn budget.
+    ok(
+        &t,
+        "config.set_local",
+        json!({"repo_path": api, "path": "roles.implementer.max_turns", "value": 3}),
+    );
+    assert_eq!(
+        err_code(&t, "thread.delegate", delegate(&parent, &api)),
+        "THREAD.SCOPE_MISMATCH"
+    );
+    ok(&t, "thread.delegate", delegate(&parent, &fx.repo));
+}
+
+#[test]
+fn work_in_a_repository_stops_at_its_lower_turn_budget() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let (_, parent, api) = project_with_api(&fx, &t);
+    let child = child_in_api(&t, &parent, &api, false);
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    ok(
+        &t,
+        "config.set_local",
+        json!({"repo_path": api, "path": "roles.implementer.max_turns", "value": 1}),
+    );
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": child, "text": "One more"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    let row = thread(&t, &child)["thread"].clone();
+    assert_eq!(row["work_state"], "failed", "{row}");
 }

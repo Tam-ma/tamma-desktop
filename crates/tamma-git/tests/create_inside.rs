@@ -57,6 +57,14 @@ impl Fx {
     /// A workspace whose checkouts run `hook(project, outside)` just before the repository
     /// lock (and the check made again under it).
     fn with_hook(hook: impl FnOnce(&Path, &Path) -> Option<TestHook>) -> Fx {
+        Fx::with_hooks(hook, |_, _| None)
+    }
+
+    /// As [`Fx::with_hook`], and `add(project, outside)` runs just before `git worktree add`.
+    fn with_hooks(
+        hook: impl FnOnce(&Path, &Path) -> Option<TestHook>,
+        add: impl FnOnce(&Path, &Path) -> Option<TestHook>,
+    ) -> Fx {
         let tmp = tempfile::tempdir().unwrap();
         let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let project = base.join("project");
@@ -65,6 +73,7 @@ impl Fx {
         committed_repo(&outside);
         let mut config = WorkspaceConfig::new(base.join("worktrees"));
         config.before_locked_inside_check = hook(&project, &outside);
+        config.before_worktree_add = add(&project, &outside);
         let ws = Workspace::open(config).unwrap();
         Fx {
             _tmp: tmp,
@@ -148,5 +157,78 @@ fn a_folder_swapped_for_a_link_after_the_first_check_is_refused_under_the_lock()
     let api = fx.project.join("api");
     committed_repo(&api);
     assert!(matches!(fx.create(&api), Err(GitError::UnsafePath(_))));
+    fx.outside_untouched();
+}
+
+/// `<project>/api/.git` becomes a `gitdir:` file naming the outside repository, so Git run in
+/// `api` would now resolve to the outside repository.
+fn swap_git_dir_for_a_file_to_outside(project: &Path, outside: &Path) -> TestHook {
+    let (api, outside) = (project.join("api"), outside.to_owned());
+    TestHook(std::sync::Arc::new(move || {
+        std::fs::remove_dir_all(api.join(".git")).unwrap();
+        let gitdir = outside.join(".git");
+        std::fs::write(
+            api.join(".git"),
+            format!("gitdir: {}\n", gitdir.to_string_lossy()),
+        )
+        .unwrap();
+    }))
+}
+
+#[test]
+fn a_git_directory_swapped_for_a_file_to_outside_before_the_lock_is_refused_under_it() {
+    // Under the lock the repository is discovered again; the identity Git now resolves is not
+    // the one first checked.
+    let fx = Fx::with_hook(|project, outside| {
+        Some(swap_git_dir_for_a_file_to_outside(project, outside))
+    });
+    let api = fx.project.join("api");
+    committed_repo(&api);
+    let refused = fx.create(&api);
+    assert!(
+        matches!(refused, Err(GitError::UnsafePath(_))),
+        "{refused:?}"
+    );
+    fx.outside_untouched();
+}
+
+#[test]
+fn a_git_directory_swapped_for_a_file_to_outside_just_before_the_add_is_refused() {
+    // Every Git call after the check is pinned to the checked Git directory and top folder,
+    // whose on-disk identity is verified again just before `git worktree add`.
+    let fx = Fx::with_hooks(
+        |_, _| None,
+        |project, outside| Some(swap_git_dir_for_a_file_to_outside(project, outside)),
+    );
+    let api = fx.project.join("api");
+    committed_repo(&api);
+    let refused = fx.create(&api);
+    assert!(
+        matches!(refused, Err(GitError::UnsafePath(_))),
+        "{refused:?}"
+    );
+    fx.outside_untouched();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_swapped_for_a_link_just_before_the_add_is_refused() {
+    let fx = Fx::with_hooks(
+        |_, _| None,
+        |project, outside| {
+            let (api, outside) = (project.join("api"), outside.to_owned());
+            Some(TestHook(std::sync::Arc::new(move || {
+                std::fs::remove_dir_all(&api).unwrap();
+                std::os::unix::fs::symlink(&outside, &api).unwrap();
+            })))
+        },
+    );
+    let api = fx.project.join("api");
+    committed_repo(&api);
+    let refused = fx.create(&api);
+    assert!(
+        matches!(refused, Err(GitError::UnsafePath(_))),
+        "{refused:?}"
+    );
     fx.outside_untouched();
 }

@@ -211,6 +211,9 @@ pub struct Primitive {
     pub action_key: &'static str,
     /// Changes something (asks through its action's gate).
     pub mutating: bool,
+    /// The level `action_key` has in the shipped matrix; a flow whose step's action is not
+    /// there at this level does not load.
+    pub level: u8,
     /// The question a gate shows.
     pub title: &'static str,
 }
@@ -221,29 +224,74 @@ pub struct Primitive {
 pub const PRIMITIVES: &[Primitive] = &[
     Primitive {
         id: "repos.find",
+        level: 0,
         action_key: "platform-task:project.repos.find",
         mutating: false,
         title: "Look for the project's repositories",
     },
     Primitive {
         id: "repos.record",
+        level: 0,
         action_key: "effect:project.repos.record",
         mutating: true,
         title: "Record the project's repositories?",
     },
     Primitive {
         id: "repos.report",
+        level: 0,
         action_key: "platform-task:project.repos.find",
         mutating: false,
         title: "Report the project's repositories",
     },
 ];
 
-/// The steps of an inline (worktree) flow, in the order they run; it names every one.
-const WORKTREE_STEPS: [&str; 3] = ["worktree.status", "worktree.reuse", "worktree.create"];
+/// The steps of an inline (worktree) flow, in the order they run; it names every one. Each
+/// goes through its action's gate: finding a checkout is a read, reusing or making one makes
+/// a checkout (`worktree.create`).
+pub const WORKTREE_PRIMITIVES: [Primitive; 3] = [
+    Primitive {
+        id: "worktree.status",
+        level: 0,
+        action_key: "worktree.status",
+        mutating: false,
+        title: "Find the checkout already made for this work",
+    },
+    Primitive {
+        id: "worktree.reuse",
+        level: 20,
+        action_key: "effect:worktree.create",
+        mutating: true,
+        title: "Use the checkout already made for this work?",
+    },
+    Primitive {
+        id: "worktree.create",
+        level: 20,
+        action_key: "effect:worktree.create",
+        mutating: true,
+        title: "Make a checkout for this work?",
+    },
+];
 
 pub fn primitive(id: &str) -> Option<&'static Primitive> {
-    PRIMITIVES.iter().find(|p| p.id == id)
+    PRIMITIVES
+        .iter()
+        .chain(&WORKTREE_PRIMITIVES)
+        .find(|p| p.id == id)
+}
+
+/// Whether `p`'s action is in the shipped matrix at the level `p` expects.
+fn in_the_matrix(p: &Primitive) -> std::result::Result<(), String> {
+    match tamma_decide::matrix::shipped_matrix().effective_level(p.action_key) {
+        Some((level, _)) if level == p.level => Ok(()),
+        Some((level, _)) => Err(format!(
+            "{} goes through {}, which is level {level}, not {}",
+            p.id, p.action_key, p.level
+        )),
+        None => Err(format!(
+            "{} goes through {}, which is not an action",
+            p.id, p.action_key
+        )),
+    }
 }
 
 /// A definition that did not load, and why. Only that flow is off.
@@ -365,6 +413,9 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
         }
         let at =
             check_params(flow.runs, action, params).map_err(|e| format!("step {stage_id}: {e}"))?;
+        if let Some(p) = primitive(action) {
+            in_the_matrix(p).map_err(|e| format!("step {stage_id}: {e}"))?;
+        }
         if !named.insert(action.as_str()) {
             return Err(format!(
                 "step {stage_id}: {action} is already a step of this flow"
@@ -383,8 +434,8 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
         return Err("the flow has no step".into());
     }
     if flow.runs == Runs::Inline {
-        if let Some(missing) = WORKTREE_STEPS.iter().find(|a| !named.contains(**a)) {
-            return Err(format!("the flow has no {missing} step"));
+        if let Some(missing) = WORKTREE_PRIMITIVES.iter().find(|p| !named.contains(p.id)) {
+            return Err(format!("the flow has no {} step", missing.id));
         }
     }
     Ok(flow)
@@ -931,11 +982,46 @@ mod tests {
     }
 
     #[test]
-    fn every_primitive_is_a_shipped_matrix_action() {
-        let m = tamma_decide::matrix::shipped_matrix();
-        for p in PRIMITIVES {
-            assert!(m.canonical_action_id(p.action_key).is_some(), "{}", p.id);
+    fn every_primitive_is_a_shipped_matrix_action_at_its_level() {
+        for p in PRIMITIVES.iter().chain(&WORKTREE_PRIMITIVES) {
+            assert_eq!(in_the_matrix(p), Ok(()));
         }
+        let wrong = Primitive {
+            level: 0,
+            ..WORKTREE_PRIMITIVES[2]
+        };
+        assert_eq!(
+            in_the_matrix(&wrong),
+            Err(
+                "worktree.create goes through effect:worktree.create, which is level 20, not 0"
+                    .into()
+            )
+        );
+        let unknown = Primitive {
+            action_key: "worktree.erase",
+            ..WORKTREE_PRIMITIVES[0]
+        };
+        assert!(in_the_matrix(&unknown)
+            .unwrap_err()
+            .contains("not an action"));
+    }
+
+    #[test]
+    fn the_worktree_steps_are_the_worktree_matrix_actions() {
+        let steps: Vec<_> = WORKTREE_PRIMITIVES.iter().map(|p| p.id).collect();
+        assert_eq!(
+            steps,
+            ["worktree.status", "worktree.reuse", "worktree.create"]
+        );
+        let m = tamma_decide::matrix::shipped_matrix();
+        let ids: Vec<_> = WORKTREE_PRIMITIVES
+            .iter()
+            .map(|p| m.canonical_action_id(p.action_key).unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            ["worktree.status", "worktree.create", "worktree.create"]
+        );
     }
 
     #[test]

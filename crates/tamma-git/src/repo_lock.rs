@@ -29,6 +29,13 @@ impl RepoIdentity {
     /// Identifies the repository containing `path` (which must be an absolute directory inside
     /// a non-bare checkout).
     pub fn discover(git: &Git, path: &Path) -> Result<RepoIdentity> {
+        Self::discover_with_git_dir(git, path).map(|(repo, _)| repo)
+    }
+
+    /// As [`RepoIdentity::discover`], with the canonical Git directory of the checkout itself
+    /// (the common dir for a main checkout, `<common>/worktrees/<name>` for a linked one),
+    /// read by the same Git call.
+    pub fn discover_with_git_dir(git: &Git, path: &Path) -> Result<(RepoIdentity, PathBuf)> {
         let not_repo = |reason: &str| GitError::NotARepository {
             path: path.to_path_buf(),
             reason: reason.to_owned(),
@@ -47,6 +54,7 @@ impl RepoIdentity {
                 "--path-format=absolute",
                 "--git-common-dir",
                 "--show-toplevel",
+                "--absolute-git-dir",
             ])
             .run_allow_fail()?;
         if !out.success() {
@@ -54,18 +62,23 @@ impl RepoIdentity {
         }
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         let mut lines = text.lines();
-        let (Some(common), Some(top)) = (lines.next(), lines.next()) else {
+        let (Some(common), Some(top), Some(dir)) = (lines.next(), lines.next(), lines.next())
+        else {
             return Err(not_repo("bare repositories are not supported"));
         };
         let common_dir =
             std::fs::canonicalize(common.trim()).map_err(|e| not_repo(&e.to_string()))?;
         let toplevel =
             tamma_core::paths::canonicalize(top.trim()).map_err(|e| not_repo(&e.to_string()))?;
-        Ok(RepoIdentity {
-            repo_id: repo_id_for(&common_dir),
-            common_dir,
-            toplevel,
-        })
+        let git_dir = std::fs::canonicalize(dir.trim()).map_err(|e| not_repo(&e.to_string()))?;
+        Ok((
+            RepoIdentity {
+                repo_id: repo_id_for(&common_dir),
+                common_dir,
+                toplevel,
+            },
+            git_dir,
+        ))
     }
 }
 
