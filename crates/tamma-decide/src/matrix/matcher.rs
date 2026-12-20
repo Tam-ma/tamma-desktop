@@ -6660,7 +6660,7 @@ fn classify_bash(
                     p.sep == "|",
                     p.line_breaks.then_some(p.semis.as_deref()),
                     part_ctx.cwd.clone(),
-                    unset.as_slice(),
+                    &[][..], // scratch mutation: repeat cache ignores the unset names
                 );
                 if let Some(earlier) = seen.get(&key) {
                     parts.extend_from_within(earlier.clone());
