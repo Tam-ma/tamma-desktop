@@ -420,6 +420,39 @@ fn every_shipped_definition_matches_the_format_schema_and_its_file() {
     assert!(validator.is_valid(&bad));
     bad["stages"][0]["kind"] = json!("local");
     assert!(!validator.is_valid(&bad));
+    // A trigger's skip and its outcomes, on a sample flow written for this test: both the
+    // schema and the loader refuse a skip without outcomes, outcomes without a skip, and an
+    // empty list.
+    let sample = |rule: serde_json::Value| {
+        json!({
+            "id": "sample.throttle",
+            "version": "1.0.0",
+            "requires": {"engine": ">=1"},
+            "title": "Sample",
+            "description": "A sample flow for a test.",
+            "triggers": {"project-opened": rule},
+            "stages": [{"kind": "action", "stage_id": "report", "action": "repos.report", "params": {}}],
+        })
+    };
+    let good = sample(json!({"skip_if_completed_within_secs": 600, "outcomes": ["unchanged"]}));
+    assert!(validator.is_valid(&good));
+    assert!(load(&[("sample.throttle", &good.to_string())])
+        .flow("sample.throttle")
+        .is_some());
+    for rule in [
+        json!({"skip_if_completed_within_secs": 600}),
+        json!({"outcomes": ["unchanged"]}),
+        json!({"skip_if_completed_within_secs": 600, "outcomes": []}),
+    ] {
+        let flow = sample(rule.clone());
+        assert!(!validator.is_valid(&flow), "schema: {rule}");
+        assert!(
+            load(&[("sample.throttle", &flow.to_string())])
+                .flow("sample.throttle")
+                .is_none(),
+            "loader: {rule}"
+        );
+    }
 }
 
 #[test]

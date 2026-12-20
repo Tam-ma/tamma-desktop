@@ -9,7 +9,7 @@ mod common;
 use common::Harness;
 use serde_json::{json, Value};
 use tamma_workflows::engine::StageDef;
-use tamma_workflows::shared_flows::{load, load_for_engine, shared_flow};
+use tamma_workflows::shared_flows::{load, load_for_engine, primitive, shared_flow};
 use tamma_workflows::status_answer::{
     AnswerParams, GatherParams, DEFINITION_ID, LEGACY_IDS, MAX_LOOP_BACKS,
 };
@@ -217,6 +217,19 @@ fn a_flow_that_names_its_steps_otherwise_runs_the_same() {
     assert!(outputs["tidy"].is_object(), "{outputs}");
     for old in ["classify", "gather", "reconcile", "answer", "fix-stale"] {
         assert!(outputs.get(old).is_none(), "{old}: {outputs}");
+    }
+    // The status primitives declare no outcomes, and their steps give none.
+    for name in names {
+        assert!(outputs[name].get("outcome").is_none(), "{name}: {outputs}");
+    }
+    for p in [
+        "status.classify",
+        "status.gather",
+        "status.reconcile",
+        "status.answer",
+        "status.fix_stale",
+    ] {
+        assert!(primitive(p).unwrap().outcomes.is_empty(), "{p}");
     }
 }
 
