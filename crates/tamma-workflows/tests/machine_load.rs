@@ -1158,6 +1158,7 @@ fn an_unreadable_value_goes_on_with_an_event_or_holds_as_the_flow_says() {
     let wf = open(&h);
     let no_load = LoadReading {
         load_1m: Err(Unreadable::NotOnThisOs),
+        cpu_share: Err(Unreadable::Failed),
         ..calm()
     };
     let machine = Machine::new(no_load);
@@ -1752,17 +1753,7 @@ fn without_a_check_heavy_steps_go_on_under_the_codes_floors_only() {
         )
         .unwrap();
     assert_eq!(out["reason"], "flow_unavailable");
-
-    busy_machine.set(full_disk());
-    h.clock.advance(i64::try_from(CEILINGS.recheck_ms).unwrap());
-    let step = {
-        let wf = wf.clone();
-        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::Build, || 1))
-    };
-    assert_eq!(wait_for(&h, "held")["over"], json!(["disk"]));
-    later(&h, &wf, i64::try_from(CEILINGS.queue_wait_ms).unwrap());
-    let err = step.join().unwrap().unwrap_err();
-    assert_eq!(err.stable_code(), Some("MACHINE.LOAD.BUSY"));
+    // (A full disk without a check: `without_a_check_flow_a_full_disk_fails_the_step_at_once`.)
 
     // Provided later, the check's own limits hold the next step.
     busy_machine.set(low_memory());
@@ -1772,7 +1763,7 @@ fn without_a_check_heavy_steps_go_on_under_the_codes_floors_only() {
         let wf = wf.clone();
         std::thread::spawn(move || wf.heavy_step(None, HeavyKind::Build, || 1))
     };
-    assert_eq!(wait_for_nth(&h, "held", 2)["flowVersion"], "1.0.0");
+    assert_eq!(wait_for(&h, "held")["flowVersion"], "1.0.0");
     later(&h, &wf, WAIT);
     step.join().unwrap().unwrap();
 }
@@ -1850,6 +1841,7 @@ fn a_project_check_counts_as_the_kind_the_flow_gives_it() {
     let wf = open(&h);
     let no_load = LoadReading {
         load_1m: Err(Unreadable::NotOnThisOs),
+        cpu_share: Err(Unreadable::Failed),
         ..calm()
     };
     gate(&wf, Machine::new(no_load), flows());
@@ -2125,6 +2117,7 @@ fn a_hold_or_a_check_that_joins_a_running_stop_does_not_say_it_started_one() {
 fn every_step_gives_an_outcome_its_primitive_declares() {
     let no_load = LoadReading {
         load_1m: Err(Unreadable::NotOnThisOs),
+        cpu_share: Err(Unreadable::Failed),
         ..calm()
     };
     let mut seen = std::collections::BTreeSet::new();

@@ -2442,6 +2442,7 @@ mod tests {
     fn a_flow_asking_past_the_ceilings_or_floors_gets_them() {
         let ask = JudgeParams {
             max_load_per_cpu: 1_000.0,
+            max_cpu_percent: 1_000.0,
             min_free_memory_mb: 0,
             min_free_disk_mb: 0,
             max_heavy_steps: 1_000,
@@ -2456,6 +2457,19 @@ mod tests {
         }
         .clamped();
         assert_eq!(ask.max_load_per_cpu, CEILINGS.max_load_per_cpu);
+        assert_eq!(ask.max_cpu_percent, CEILINGS.max_cpu_percent);
+        for (share, clamped) in [
+            (0.0, CEILINGS.min_cpu_percent),
+            (-1.0, CEILINGS.min_cpu_percent),
+            (f64::NAN, CEILINGS.max_cpu_percent),
+            (f64::INFINITY, CEILINGS.max_cpu_percent),
+        ] {
+            let asked = JudgeParams {
+                max_cpu_percent: share,
+                ..limits()
+            };
+            assert_eq!(asked.clamped().max_cpu_percent, clamped, "{share}");
+        }
         assert_eq!(ask.min_free_memory_mb, CEILINGS.min_free_memory_mb);
         assert_eq!(ask.min_free_disk_mb, CEILINGS.min_free_disk_mb);
         assert_eq!(ask.max_heavy_steps, CEILINGS.max_heavy_steps);
