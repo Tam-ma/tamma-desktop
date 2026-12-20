@@ -2621,6 +2621,70 @@ fn a_resume_on_a_turn_for_words_written_before_the_run_stopped_does_not_release_
     assert!(!card_open(), "the resume answered the card");
 }
 
+/// The run stops again, with a new card, after the person's words were written with the old one
+/// in view. A resume on the turn for those words must not take the new card as answered: the
+/// floor is checked in the resume's own transaction, against the card it would consume.
+#[test]
+fn a_resume_never_releases_a_card_put_to_the_person_after_its_words_were_written() {
+    let chat = Arc::new(ResumesInChat {
+        inner: CompletionChat::all_done(),
+        run: Mutex::default(),
+    });
+    let (h, wf, stalled) = escalated_nit_fixture_with(
+        Some("n-1 - Tidied the helper as suggested."),
+        true,
+        chat.clone(),
+    );
+    let id = stalled["workflow_id"].as_str().unwrap().to_owned();
+    let db = rusqlite::Connection::open(
+        h.base
+            .join("state")
+            .join("workflows")
+            .join("workflows.sqlite"),
+    )
+    .unwrap();
+    let old: String = db
+        .query_row(
+            "SELECT json_extract(escalation, '$.user_escalation_bookmark') FROM workflows
+             WHERE workflow_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    *chat.run.lock().unwrap() = Some(id.clone());
+    wf.set_chat_queue_runner(Arc::new(|_| {}));
+    // Written with the first card in view.
+    wf.orc_queue_enqueue(
+        json!({"text": "Go on with it.", "project_id": "shop"}),
+        "local:test",
+        None,
+        true,
+    )
+    .unwrap();
+    // The run stops again before the message is read: a new card is the person's now.
+    db.execute_batch(&format!(
+        "INSERT INTO bookmarks (bookmark_id, workflow_id, generation, gate, subject_id,
+            subject_revision, attempt, request, response_schema, opened_at)
+         SELECT 'bm-new', workflow_id, generation, gate, subject_id, subject_revision,
+            attempt + 1000, request, response_schema, opened_at FROM bookmarks
+         WHERE bookmark_id = '{old}';
+         UPDATE bookmarks SET closed_at = '2026-12-02T00:00:00Z' WHERE bookmark_id = '{old}';
+         UPDATE workflows SET escalation = json_set(escalation, '$.user_escalation_bookmark', 'bm-new')
+         WHERE workflow_id = '{id}';"
+    ))
+    .unwrap();
+    wf.orc_queue_drain("shop").unwrap();
+    let open: bool = db
+        .query_row(
+            "SELECT closed_at IS NULL FROM bookmarks WHERE bookmark_id = 'bm-new'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(open, "the new card is still the person's");
+    assert_eq!(common::status(&wf, &id)["status"], "escalated");
+}
+
 /// Wraps another completion chat's JSON the way models often answer: in a fenced block,
 /// optionally after a sentence of prose.
 #[derive(Debug)]
