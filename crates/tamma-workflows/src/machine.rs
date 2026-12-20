@@ -771,17 +771,22 @@ impl LoadSource for OsLoad {
         let in_window = |then: u64| {
             (MIN_CPU_WINDOW_MS..=processes.cpu_window_ms).contains(&now.saturating_sub(then))
         };
-        state.sys.refresh_cpu_usage();
-        // With no sample in the window (the first read, or one after an idle gap), a second
-        // sample the shortest window later: a burst's first step is not judged on unknown.
-        let mut sampled = now;
-        if !state.last_cpu.is_some_and(in_window) {
-            (self.pause)(MIN_CPU_WINDOW_MS);
+        let cpu_share = if processes.cpu_window_ms == NO_CPU {
+            Err(Unreadable::NotAsked)
+        } else {
             state.sys.refresh_cpu_usage();
-            sampled = (self.now)();
-        }
-        state.last_cpu = Some(sampled);
-        let cpu_share = Ok(f64::from(state.sys.global_cpu_usage()));
+            // With no sample in the window (the first read, or one after an idle gap), a
+            // second sample the shortest window later: a burst's first step is not judged on
+            // unknown.
+            let mut sampled = now;
+            if !state.last_cpu.is_some_and(in_window) {
+                (self.pause)(MIN_CPU_WINDOW_MS);
+                state.sys.refresh_cpu_usage();
+                sampled = (self.now)();
+            }
+            state.last_cpu = Some(sampled);
+            Ok(f64::from(state.sys.global_cpu_usage()))
+        };
         state.sys.refresh_memory();
         let total = state.sys.total_memory();
         let memory = if total > 0 {
@@ -800,7 +805,12 @@ impl LoadSource for OsLoad {
                 true,
                 ProcessRefreshKind::nothing().with_memory().with_cpu(),
             );
-            let measured = state.last_scan.replace(now).is_some_and(in_window);
+            // Timed when it runs, after any pause for the CPU sample.
+            let scanned = (self.now)();
+            let measured = state.last_scan.replace(scanned).is_some_and(|then| {
+                (MIN_CPU_WINDOW_MS..=processes.cpu_window_ms)
+                    .contains(&scanned.saturating_sub(then))
+            });
             let all: Vec<BusyProcess> = state
                 .sys
                 .processes()
@@ -1823,7 +1833,7 @@ impl Workflows {
             &gate.reader,
             &gate.source,
             volumes,
-            gate_processes(MIN_CPU_WINDOW_MS),
+            gate_processes(NO_CPU),
             until,
             &|| closed() || cancelled(),
         );
