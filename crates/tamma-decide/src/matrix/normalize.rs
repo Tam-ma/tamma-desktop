@@ -6698,6 +6698,27 @@ mod tests {
         );
     }
 
+    /// A function or startup file the shell imports from its environment may change what a
+    /// program name runs. A name that is not UTF-8 cannot be read, so it counts as one.
+    #[test]
+    fn an_inherited_function_startup_file_or_unreadable_name_may_change_programs() {
+        use crate::matrix::host_disk::{hermetic_env, hermetic_env_os};
+        {
+            let _env = hermetic_env(&[("FUNCTION_NAME", "x"), ("ENVIRONMENT", "x")]);
+            assert!(!inherited_programs_changed());
+        }
+        for name in ["BASH_FUNC_ls%%", "BASH_ENV", "ENV"] {
+            let _env = hermetic_env(&[(name, "x")]);
+            assert!(inherited_programs_changed(), "{name}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let _env = hermetic_env_os([(std::ffi::OsString::from_vec(vec![b'B', 0xff]), "x")]);
+            assert!(inherited_programs_changed());
+        }
+    }
+
     /// A script's own short name is not local when the agent's shell inherits it: a program the
     /// script runs may read it, so the reader fails closed and keeps the `$NAME` word.
     #[test]
