@@ -192,6 +192,13 @@ mod hermetic {
         }
     }
 
+    /// Shows no values: an environment may hold secrets.
+    impl std::fmt::Debug for HermeticEnv {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("HermeticEnv").finish_non_exhaustive()
+        }
+    }
+
     impl Drop for HermeticEnv {
         fn drop(&mut self) {
             let previous = self.previous.take();

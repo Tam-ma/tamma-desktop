@@ -6662,7 +6662,13 @@ mod tests {
 
     /// [`f`] with `env` as the environment the agent's shell inherits.
     fn f_in(env: &[(&str, &str)], s: &str) -> Option<String> {
-        f_flat(env, s, Some(Path::new("/run/tmp")), Some(Path::new("/run/wt"))).map(|f| f.joined())
+        f_flat(
+            env,
+            s,
+            Some(Path::new("/run/tmp")),
+            Some(Path::new("/run/wt")),
+        )
+        .map(|f| f.joined())
     }
 
     fn f(s: &str) -> Option<String> {
@@ -6705,7 +6711,10 @@ mod tests {
         assert!(assignment_is_local("D"));
         drop(inherited);
         assert_eq!(f("D=1; ls $D").as_deref(), Some("ls 1"));
-        assert_ne!(f_in(&[("D", "/tmp/D")], "D=1; ls $D").as_deref(), Some("ls 1"));
+        assert_ne!(
+            f_in(&[("D", "/tmp/D")], "D=1; ls $D").as_deref(),
+            Some("ls 1")
+        );
     }
 
     /// The joined parts, and whether any part is marked for line breaks.
