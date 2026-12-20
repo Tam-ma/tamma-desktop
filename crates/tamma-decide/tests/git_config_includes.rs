@@ -858,3 +858,118 @@ fn a_git_dir_from_another_folder_uses_that_repos_remotes() {
         check(&c, tmp.path(), "private /tmp");
     }
 }
+
+/// `GIT_COMMON_DIR` moves where git reads the repo config (`config` lives in the common dir),
+/// whichever way it found the git dir. A common dir whose `origin` is a folder outside makes the
+/// fetch a write outside, though the git dir named is the run's, whose `origin` is on the
+/// network.
+#[test]
+fn git_common_dir_moves_the_repo_config() {
+    let f = Fixture::new("common-dir");
+    let scratch = f.home.parent().unwrap().join("scratch");
+    let plain = scratch.join("plain");
+    let other = scratch.join("other");
+    let remote = f.outside.join("up");
+    for d in [&plain, &other, &remote] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    for args in [
+        &["init", "-q"][..],
+        &["remote", "add", "origin", remote.to_str().unwrap()][..],
+    ] {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(&other)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?}");
+    }
+    let c = f.ctx().with_scratch_root(&scratch);
+    let (g, o, p, r) = (
+        f.repo.join(".git"),
+        other.join(".git"),
+        plain.display(),
+        f.repo.display(),
+    );
+    let (g, o) = (g.display(), o.display());
+    let (id, lv) = level(&c, &format!("cd '{p}' && git --git-dir='{g}' fetch origin"));
+    assert!(
+        lv < 101,
+        "no common dir: the run's network origin: {id} ({lv})"
+    );
+    let (id, lv) = level(&c, "git fetch origin");
+    assert!(lv < 101, "no common dir: a fetch from the run: {id} ({lv})");
+    for cmd in [
+        format!("cd '{p}' && GIT_COMMON_DIR='{o}' git --git-dir='{g}' fetch origin"),
+        format!("cd '{p}' && GIT_COMMON_DIR='{o}' GIT_DIR='{g}' git pull origin"),
+        format!("cd '{r}' && GIT_COMMON_DIR='{o}' git fetch origin"),
+        // The same git dir with another common dir is another config: the first fetch's
+        // remotes are not reused.
+        format!("git fetch origin && GIT_COMMON_DIR='{o}' git fetch origin"),
+        format!("export GIT_COMMON_DIR='{o}'; cd '{p}' && git --git-dir='{g}' fetch origin"),
+        // Set by an earlier part, the common dir (and so the remotes) can't be known: the
+        // remote check fails closed, in the run's own repo too. (Every raw push is 101 anyway.)
+        format!("export GIT_COMMON_DIR='{o}'; git fetch origin"),
+        format!("GIT_COMMON_DIR='{o}'; git pull origin"),
+        format!("GIT_DIR='{g}'; export GIT_DIR; git ls-remote origin"),
+        format!("cd '{p}' && GIT_COMMON_DIR=\"$X\" git --git-dir='{g}' fetch origin"),
+    ] {
+        let (id, lv) = level(&c, &cmd);
+        assert!(lv >= 101, "`{cmd}`: got {id} ({lv})");
+    }
+}
+
+/// git places a relative `--git-dir` from the folder it is in after every `-C`, not from where
+/// the command started.
+#[test]
+fn a_relative_git_dir_is_placed_after_every_dash_c() {
+    let f = Fixture::new("git-dir-after-c");
+    let scratch = f.home.parent().unwrap().join("scratch");
+    let own = scratch.join("own");
+    let remote = f.outside.join("up");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::create_dir_all(&remote).unwrap();
+    let st = Command::new("git")
+        .args(["remote", "set-url", "origin"])
+        .arg(&remote)
+        .current_dir(&f.repo)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    for args in [
+        &["init", "-q"][..],
+        &["remote", "add", "origin", "https://example.com/own.git"][..],
+    ] {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(&own)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?}");
+    }
+    let c = f.ctx().with_scratch_root(&scratch);
+    let (o, r, s) = (own.display(), f.repo.display(), scratch.display());
+    // From its own repo, `.git` after `-C <run>` is the run's, whose `origin` is outside.
+    for cmd in [
+        format!("cd '{o}' && git -C '{r}' --git-dir=.git fetch origin"),
+        format!("cd '{o}' && git --git-dir=.git -C '{r}' fetch origin"),
+        format!("cd '{o}' && git -C '{s}' -C ../home/work/repo --git-dir=.git fetch origin"),
+    ] {
+        let (id, lv) = level(&c, &cmd);
+        assert!(lv >= 101, "`{cmd}`: got {id} ({lv})");
+    }
+    // `../repo/.git` after `-C <scratch>` is a folder outside the run (from where the command
+    // starts, the run, it would be the run's own `.git`): the outside check sees it. Control:
+    // the same `-C` with a git dir that lands in the run.
+    let (_, inside) = level(
+        &c,
+        &format!("git -C '{s}' --git-dir=../home/work/repo/.git checkout -b x"),
+    );
+    for cmd in [
+        format!("git -C '{s}' --git-dir=../repo/.git checkout -b x"),
+        format!("git -C '{s}' --git-dir ../repo/.git checkout -b x"),
+    ] {
+        let (id, lv) = level(&c, &cmd);
+        assert!(lv > inside, "`{cmd}`: got {id} ({lv}), in the run {inside}");
+    }
+}

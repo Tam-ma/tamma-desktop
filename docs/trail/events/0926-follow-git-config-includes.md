@@ -74,6 +74,13 @@ still fails closed, and the hook check then keeps its old text test.
 - A test asserting a lowering in a nested repo failed on both the old and the new code, which
   is how the same-repo guard came to light: run new tests on the fix too, not only the base.
 - git's set loop compares each character before it reads a following `-`: `[c-a]` matches `c`.
+- The repo git uses has more inputs than the git dir: `GIT_COMMON_DIR` moves `config`, a
+  relative `--git-dir` is placed after every `-C`, and a variable an earlier part exported never
+  reaches the git part's own environment. Each was a way to read the run's safe remotes while
+  git reads another config. Cache keys must hold every input too: one keyed by git dir alone
+  reused the first fetch's remotes for a second fetch with another common dir.
+- Check the level a raise could reach before adding it. Every raw `git push` is already 101,
+  so a push-side remote raise can't change anything; the fetch side is where it matters.
 - git's `WM_CASEFOLD` is not "lowercase everything". Set letters and escaped letters keep
   their case, and a lowercase letter also matches a range that holds its uppercase form.
 - An unknown `includeIf` condition fails closed, unlike git, which ignores it. A later git

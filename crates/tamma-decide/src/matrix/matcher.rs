@@ -131,7 +131,7 @@ struct PathEvalState {
     /// listed), so a glob the classification judges several times lists its directory once.
     glob_match_cache: HashMap<(PathBuf, String), Option<Arc<Vec<std::ffi::OsString>>>>,
     symlink_walk_cache: HashMap<PathBuf, SymlinkWalkOutcome>,
-    git_remotes_cache: HashMap<PathBuf, GitConfigRemotes>,
+    git_remotes_cache: HashMap<(PathBuf, PathBuf), GitConfigRemotes>,
     /// Keyed by the git dir the rules were read for: `includeIf "gitdir:"` depends on it.
     git_global_url_rules_cache: HashMap<PathBuf, GitGlobalUrlRules>,
     git_packed_refs_cache: HashMap<PathBuf, Option<Arc<HashSet<String>>>>,
@@ -282,6 +282,9 @@ pub struct MatchContext {
     cwd_untrusted: bool,
     /// Set when an earlier segment in the same compound command assigned to `HOME`.
     home_tainted: bool,
+    /// Set when an earlier segment in the same compound command assigned to `GIT_DIR` or
+    /// `GIT_COMMON_DIR`: the repo, and so the remotes, a later git uses aren't known.
+    git_dirs_tainted: bool,
     /// Per-classification path-expansion budget and `canonicalize`/`symlink_metadata` cache.
     eval_state: Arc<Mutex<PathEvalState>>,
     /// Pre-canonicalization `run_root` spelling passed to [`Self::for_run`], preserved so
@@ -336,6 +339,7 @@ impl Default for MatchContext {
             npm_global_env: false,
             cwd_untrusted: false,
             home_tainted: false,
+            git_dirs_tainted: false,
             eval_state: Arc::new(Mutex::new(PathEvalState::default())),
             raw_run_root: None,
             raw_scratch_root: None,
@@ -9902,6 +9906,8 @@ fn record_segment_side_effects<F: FnMut(Classification)>(
             current_ctx.cwd = Some(PathBuf::from("/__tamma_outside_unknown__"));
         } else if name == "HOME" {
             current_ctx.home_tainted = true;
+        } else if matches!(name, "GIT_DIR" | "GIT_COMMON_DIR") {
+            current_ctx.git_dirs_tainted = true;
         }
     };
     for (k, _) in &stripped.env_assignments {
@@ -10578,6 +10584,11 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
     let mut explicit_dir_outside = false;
     let mut explicit_dir_in_read_root = false;
     let mut git_dir: Option<PathBuf> = None;
+    // `--git-dir` as written (the last one wins). git places it from the folder it is in after
+    // every `-C`, so it is placed once the options are read.
+    let mut git_dir_raw: Option<&str> = None;
+    // The folder the `-C` options lead to (`--work-tree` doesn't move git).
+    let mut chdir: Option<PathBuf> = None;
     let mut no_optional_locks = false;
     let mut inline_scripts = Vec::new();
     let mut worktree_overrides = Vec::new();
@@ -10702,18 +10713,9 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
         if arg == "--git-dir" {
             // H12: `--git-dir` redirects git to an agent-controlled repo/config (same as `GIT_DIR` -> 90).
             dangerous_config = true;
-            if let Some(dir) = argv.get(i + 1) {
-                let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
-                let (p, is_out) = check_dir_outside(dir, cwd, ctx);
-                if is_out {
-                    git_dir_outside = true;
-                    explicit_dir_outside = true;
-                } else {
-                    hook_config = true;
-                    git_dir = Some(p);
-                }
-            } else {
-                hook_config = true;
+            match argv.get(i + 1) {
+                Some(dir) => git_dir_raw = Some(dir),
+                None => hook_config = true,
             }
             i += 2;
             continue;
@@ -10721,15 +10723,7 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
         if let Some(dir) = arg.strip_prefix("--git-dir=") {
             // H12: `--git-dir=` redirects git to an agent-controlled repo/config -> 90.
             dangerous_config = true;
-            let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
-            let (p, is_out) = check_dir_outside(dir, cwd, ctx);
-            if is_out {
-                git_dir_outside = true;
-                explicit_dir_outside = true;
-            } else {
-                hook_config = true;
-                git_dir = Some(p);
-            }
+            git_dir_raw = Some(dir);
             i += 1;
             continue;
         }
@@ -10765,6 +10759,7 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
                     .or(ctx.cwd.as_deref())
                     .or(ctx.run_root.as_deref());
                 let (p, scope) = check_chdir(dir, cwd, ctx);
+                chdir = Some(p.clone());
                 cwd_override = Some(p);
                 match scope {
                     GitChdirScope::Run => {}
@@ -10827,6 +10822,20 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
         }
         // Unknown git global option: stop peeling so it isn't silently discarded.
         break;
+    }
+    if let Some(dir) = git_dir_raw {
+        let cwd = chdir
+            .as_deref()
+            .or(ctx.cwd.as_deref())
+            .or(ctx.run_root.as_deref());
+        let (p, is_out) = check_dir_outside(dir, cwd, ctx);
+        if is_out {
+            git_dir_outside = true;
+            explicit_dir_outside = true;
+        } else {
+            hook_config = true;
+            git_dir = Some(p);
+        }
     }
     for wt in &worktree_overrides {
         let cwd = cwd_override
@@ -14437,7 +14446,9 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 if cwd_has_local_repo_path(cwd, value, self.eff_ctx) {
                     return false;
                 }
-                let Some(repo) = git_repo_for_command(self.eff_ctx, run_root, None) else {
+                let Some(repo) =
+                    git_repo_for_command(self.eff_ctx, run_root, &CommandGitDirs::default())
+                else {
                     return false;
                 };
                 let cfg = load_repo_git_config_remotes(&repo, self.eff_ctx);
@@ -15196,7 +15207,8 @@ fn classify_bash_segment_inner(
                 .take_while(|a| a.as_str() != "--")
                 .any(|a| a == "--all");
         // Offline the run's configured remotes are unknown: any may lead outside the project.
-        if super::host_disk::offline() {
+        // So are they after an earlier part set `GIT_DIR` or `GIT_COMMON_DIR`.
+        if super::host_disk::offline() || eff_ctx.git_dirs_tainted {
             git_remote_disqualified = true;
             git_remote_outside_project = true;
         }
@@ -15204,11 +15216,11 @@ fn classify_bash_segment_inner(
             if super::host_disk::exists(run_root) {
                 // Raise only: with no repo of its own (`GIT_DIR` from a sourced file Tamma can't
                 // read), the run's remotes are still checked.
-                let git_dir =
-                    command_git_dir(peeled_git.as_ref(), &stripped.env_assignments, eff_ctx);
-                if let Some(repo) = git_repo_for_command(eff_ctx, run_root, git_dir.as_deref())
-                    .or_else(|| resolve_git_repo_for_dir(run_root, eff_ctx))
-                {
+                let dirs =
+                    CommandGitDirs::of(peeled_git.as_ref(), &stripped.env_assignments, eff_ctx);
+                if let Some(repo) = git_repo_for_command(eff_ctx, run_root, &dirs).or_else(|| {
+                    resolve_git_repo_for_dir(run_root, eff_ctx).map(|r| dirs.apply(r, eff_ctx))
+                }) {
                     let mut worst_risk = RemoteUrlRisk::SafeNetwork;
                     if remotes.is_empty() || has_all_flag {
                         worst_risk = evaluate_configured_remote_url_risk(
@@ -15636,29 +15648,29 @@ fn classify_bash_segment_inner(
             if super::host_disk::exists(run_root) {
                 // No fallback to the run's repo here: with no repo of its own the push fails the
                 // same-repo guard and is already `git.push.shell`, the highest level.
-                let git_dir =
-                    command_git_dir(peeled_git.as_ref(), &stripped.env_assignments, eff_ctx);
-                if let Some(repo) = git_repo_for_command(eff_ctx, run_root, git_dir.as_deref()) {
-                    if evaluate_configured_remote_url_risk(
+                let dirs =
+                    CommandGitDirs::of(peeled_git.as_ref(), &stripped.env_assignments, eff_ctx);
+                let outside = git_repo_for_command(eff_ctx, run_root, &dirs).is_some_and(|repo| {
+                    evaluate_configured_remote_url_risk(
                         &repo,
                         push.remote,
                         true,
                         &stripped.env_assignments,
                         eff_ctx,
                     ) == RemoteUrlRisk::OutsideProject
-                    {
-                        if let Some(act) = matrix.action_by_id("fs.write.outside") {
-                            consider(build_classification(
-                                matrix,
-                                act,
-                                resolver,
-                                MatchedBy::Rule,
-                                0,
-                                1,
-                                stripped.elevated,
-                                stripped.opaque,
-                            ));
-                        }
+                });
+                if outside {
+                    if let Some(act) = matrix.action_by_id("fs.write.outside") {
+                        consider(build_classification(
+                            matrix,
+                            act,
+                            resolver,
+                            MatchedBy::Rule,
+                            0,
+                            1,
+                            stripped.elevated,
+                            stripped.opaque,
+                        ));
                     }
                 }
             }
@@ -17300,36 +17312,62 @@ struct GitRepoInfo {
     common_dir: PathBuf,
 }
 
-/// The repository a git command uses, in git's order: the git dir it names (`git_dir`, from
-/// `--git-dir` or `GIT_DIR`), else the one around its folder (after `cd`, `git -C` or
+/// The repository a git command uses, in git's order: the git dir it names (`--git-dir` or
+/// `GIT_DIR`), else the one around its folder, with `GIT_COMMON_DIR` applied (after `cd`, `git -C` or
 /// `env -C`). `None` when there is none, an unknown folder (`cd "$X"`) included. The fetch
 /// check, which only raises a score, falls back to the run's repo then; checks that lower one
 /// don't.
 fn git_repo_for_command(
     ctx: &MatchContext,
     run_root: &Path,
-    git_dir: Option<&Path>,
+    dirs: &CommandGitDirs,
 ) -> Option<GitRepoInfo> {
-    match git_dir {
+    let repo = match &dirs.git_dir {
         Some(gd) => git_repo_at_git_dir(gd, ctx),
         None => resolve_git_repo_for_dir(ctx.cwd.as_deref().unwrap_or(run_root), ctx),
-    }
+    }?;
+    Some(dirs.apply(repo, ctx))
 }
 
-/// The git dir a command names: `--git-dir` (git sets `GIT_DIR` from it, so it wins), else
-/// `GIT_DIR` from the line or the environment, placed from the command's folder.
-fn command_git_dir(
-    peeled: Option<&PeeledGit>,
-    cmd_env: &[(String, String)],
-    ctx: &MatchContext,
-) -> Option<PathBuf> {
-    if let Some(gd) = peeled.and_then(|pg| pg.git_dir.clone()) {
-        return Some(gd);
+/// What a command's line says about the repo git uses: the git dir it names (`--git-dir`, which
+/// git turns into `GIT_DIR`, so it wins; else `GIT_DIR`), and `GIT_COMMON_DIR`, which moves
+/// the common dir (and so the repo `config`) whichever way git found the git dir. Both are
+/// read from the line or the environment and placed from the command's folder. A value that
+/// can't be placed is left out: the outside check already raises it.
+#[derive(Default)]
+struct CommandGitDirs {
+    git_dir: Option<PathBuf>,
+    common_dir: Option<PathBuf>,
+}
+
+impl CommandGitDirs {
+    fn of(peeled: Option<&PeeledGit>, cmd_env: &[(String, String)], ctx: &MatchContext) -> Self {
+        let place = |key: &str| {
+            let raw = env_override_value(cmd_env, key).filter(|v| !v.is_empty())?;
+            let rp = resolve_logical_path_for_ctx(
+                &raw,
+                ctx.cwd.as_deref().or(ctx.run_root.as_deref()),
+                ctx,
+            );
+            (!rp.unplaceable).then_some(rp.path)
+        };
+        Self {
+            git_dir: peeled
+                .and_then(|pg| pg.git_dir.clone())
+                .or_else(|| place("GIT_DIR")),
+            common_dir: place("GIT_COMMON_DIR"),
+        }
     }
-    let raw = env_override_value(cmd_env, "GIT_DIR").filter(|v| !v.is_empty())?;
-    let rp =
-        resolve_logical_path_for_ctx(&raw, ctx.cwd.as_deref().or(ctx.run_root.as_deref()), ctx);
-    (!rp.unplaceable).then_some(rp.path)
+
+    /// `repo` with `GIT_COMMON_DIR` applied.
+    fn apply(&self, mut repo: GitRepoInfo, ctx: &MatchContext) -> GitRepoInfo {
+        if let Some(c) = &self.common_dir {
+            repo.common_dir = ctx
+                .cached_canonicalize(c)
+                .unwrap_or_else(|| normalize_path(c));
+        }
+        repo
+    }
 }
 
 /// The repository whose git dir is `gd`, as git opens it for `GIT_DIR`: its common dir is the
@@ -18665,12 +18703,11 @@ fn load_global_git_url_rules(
 /// per `git_dir` in `PathEvalState` (worktrees that share a `common_dir` differ in
 /// `config.worktree` and in what `includeIf "gitdir:"` matches) and bounded by L4 caps (1 MiB / 10k entries / 150ms).
 fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitConfigRemotes {
-    if let Some(hit) = ctx
-        .eval_state
-        .lock()
-        .ok()
-        .and_then(|s| s.git_remotes_cache.get(&repo.git_dir).cloned())
-    {
+    if let Some(hit) = ctx.eval_state.lock().ok().and_then(|s| {
+        s.git_remotes_cache
+            .get(&(repo.git_dir.clone(), repo.common_dir.clone()))
+            .cloned()
+    }) {
         return hit;
     }
 
@@ -18719,7 +18756,7 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
 
     if let Ok(mut s) = ctx.eval_state.lock() {
         s.git_remotes_cache
-            .insert(repo.git_dir.clone(), cfg.clone());
+            .insert((repo.git_dir.clone(), repo.common_dir.clone()), cfg.clone());
     }
     cfg
 }
@@ -18890,7 +18927,7 @@ fn is_verified_configured_git_remote_for(remote: &str, is_push: bool, ctx: &Matc
     if cwd_has_local_repo_path(cwd, remote, ctx) {
         return false;
     }
-    let Some(repo) = git_repo_for_command(ctx, run_root, None) else {
+    let Some(repo) = git_repo_for_command(ctx, run_root, &CommandGitDirs::default()) else {
         return false;
     };
     let cfg = load_repo_git_config_remotes(&repo, ctx);
