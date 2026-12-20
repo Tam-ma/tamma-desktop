@@ -13791,6 +13791,13 @@ fn an_edit_verify_made_may_only_be_restored() {
             .contains("so it cannot be approved"),
         "{r}"
     );
+    // The decider sees what verify changed, as for an edit green made.
+    let question = r["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.contains("`tests/greet_test.rs`")
+            && question.contains("assert!(!greet().is_empty());"),
+        "{question}"
+    );
     // The person cannot approve it either: the choice is not on offer.
     let refused = wf.devruns_respond(
         json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "approve_red_edit", "note": "fine"}),
@@ -13939,4 +13946,51 @@ fn the_orchestrator_restores_again_only_an_edit_not_restored_before() {
     );
     respond(&wf, &id, "restore_red_tests");
     assert_eq!(get(&wf, &id)["wait"], Value::Null);
+}
+
+/// The Orchestrator approves an edit, the review of the test change rejects it, and the
+/// attempts make that same edit again: the Orchestrator may not approve it again (that would
+/// loop review after review), nor restore it again, so the person decides.
+#[test]
+fn an_edit_the_review_rejected_goes_to_the_person_when_made_again() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = green_that_edits_red_tests_three_times(&f, &work, &wf);
+    let (message_id, _) = ask_for(&f, &id);
+    f.agent.on(
+        Kind::Coding,
+        coding::RED_REVIEW,
+        json!({"status": "succeeded", "review_approved": false, "document": "AC-2 asks for \"hi\".", "checks": ok_checks_coding(coding::RED_REVIEW)}),
+    );
+    three_more_passing_edits(&f, RED_TEST_EDITED);
+    orc_says(
+        &f,
+        "The edit looks fine.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "approve_red_edit", "note": "fine"}),
+        )],
+    );
+    orc_says(&f, "Approved.", vec![]);
+    let out = wf.orc_wake("proj", &message_id).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    wf.devrun_drive(&id).unwrap();
+
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], "red_tests_edited", "{r}");
+    assert_ne!(r["held_for"], "orchestrator", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    let e = wf
+        .devruns_answer_as_orchestrator_for_tests(json!({
+            "run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "approve_red_edit", "note": "fine"
+        }))
+        .unwrap_err();
+    assert!(e.message.contains("rejected"), "{}", e.message);
+    assert_eq!(get(&wf, &id)["wait"]["wait_id"], r["wait"]["wait_id"]);
+    assert!(
+        wait_options(&r).iter().any(|o| o == "approve_red_edit"),
+        "the person may still decide it"
+    );
 }

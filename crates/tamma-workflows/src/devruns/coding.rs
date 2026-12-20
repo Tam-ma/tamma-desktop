@@ -690,6 +690,10 @@ pub struct State {
     /// progress: the Orchestrator may restore only an edit not among them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub red_edit_restored: Vec<String>,
+    /// The hashes of edits the review of a test change rejected. The Orchestrator may not
+    /// approve one of them again; the person may.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub red_edit_rejected: Vec<String>,
     /// Every resolved [`RED_TESTS_EDITED`] decision, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub red_edit_resolutions: Vec<RedEditResolution>,
@@ -990,6 +994,7 @@ impl State {
             review_answer_by: None,
             unreasoned_red_tests_sha256: None,
             red_edit_restored: Vec::new(),
+            red_edit_rejected: Vec::new(),
             red_edit_resolutions: Vec::new(),
             review_resolutions: Vec::new(),
             review_decision: None,
@@ -1275,13 +1280,7 @@ impl State {
                         next.revise(SESSION, SESSION, note, true, code)
                     }
                     VERIFY => next.revise(VERIFY, fix_stage, Some(VERIFY_FAILED_NOTE), true, code),
-                    RED_REVIEW => next.revise(
-                        RED_REVIEW,
-                        fix_stage,
-                        Some(RED_CHANGE_REJECTED_NOTE),
-                        false,
-                        code,
-                    ),
+                    RED_REVIEW => next.red_review_rejected(fix_stage, code),
                     SELF_REVIEW => next.revise(SELF_REVIEW, GREEN, None, true, code),
                     s => next.revise(s, s, None, true, code),
                 };
@@ -1666,13 +1665,7 @@ impl State {
             }
             RED_REVIEW => {
                 if receipt.review_approved != Some(true) {
-                    return next.revise(
-                        RED_REVIEW,
-                        fix_stage,
-                        Some(RED_CHANGE_REJECTED_NOTE),
-                        false,
-                        "red_change_rejected",
-                    );
+                    return next.red_review_rejected(fix_stage, "red_change_rejected");
                 }
                 let accepted = next.proposed_red_tests_sha256.take();
                 let reason = next.proposed_red_change_reason.take().unwrap_or_default();
@@ -2406,6 +2399,23 @@ impl State {
         self.terminal(COMPLETE, "completed", message)
     }
 
+    /// The review of a test change rejected the proposed edit: it is remembered, and restored
+    /// as any refused edit is (the Orchestrator may not send the same edit back to the review,
+    /// see `red_edit_rejected_before`), and the step that made it goes again.
+    fn red_review_rejected(mut self, fix_stage: &str, code: &str) -> State {
+        if let Some(sha) = self.proposed_red_tests_sha256.clone() {
+            self.red_edit_rejected.push(sha.clone());
+            self.red_edit_restored.push(sha);
+        }
+        self.revise(
+            RED_REVIEW,
+            fix_stage,
+            Some(RED_CHANGE_REJECTED_NOTE),
+            false,
+            code,
+        )
+    }
+
     fn after_green(mut self) -> State {
         // Past green: a reason kept for tests that never went to the reviewer is spent.
         self.proposed_red_tests_sha256 = None;
@@ -2709,11 +2719,19 @@ impl State {
             .is_some_and(|sha| self.red_edit_restored.contains(sha))
     }
 
+    /// The review of a test change rejected the last attempt's edit before: approving it again
+    /// would only send it back to that review.
+    fn red_edit_rejected_before(&self) -> bool {
+        self.unreasoned_red_tests_sha256
+            .as_ref()
+            .is_some_and(|sha| self.red_edit_rejected.contains(sha))
+    }
+
     /// Whether the Orchestrator can do anything with this red-edit decision: restore an edit
-    /// not restored before, or approve (`approvable`: the wait still offers it). If not, the
-    /// card goes straight to the person.
+    /// not restored before, or approve one the review has not rejected (`approvable`: the wait
+    /// still offers approval). If not, the card goes straight to the person.
     pub fn orchestrator_can_settle_red_edit(&self, approvable: bool) -> bool {
-        !self.red_edit_repeats() || approvable
+        !self.red_edit_repeats() || (approvable && !self.red_edit_rejected_before())
     }
 
     /// The Orchestrator's answer to a red-edit decision, checked against its authority (as a
@@ -2732,6 +2750,9 @@ impl State {
             ),
             CHOICE_RESTORE_RED_TESTS if self.red_edit_repeats() => Err(
                 "The tests were restored from this same change before, and the attempts made it again: approve the change (if it is right) or give it to the person with workflow.ask_person.".into(),
+            ),
+            CHOICE_APPROVE_RED_EDIT if self.red_edit_rejected_before() => Err(
+                "The review of a test change rejected this same change before: restore the tests (if you have not already) or give it to the person with workflow.ask_person.".into(),
             ),
             CHOICE_RESTORE_RED_TESTS | CHOICE_APPROVE_RED_EDIT => Ok(()),
             _ => Err("That is not one of the choices.".into()),
@@ -6059,6 +6080,56 @@ mod tests {
         );
         assert_eq!(rejected.red_tests_sha256.as_deref(), Some(SHA));
         assert!(rejected.approved_red_changes.is_empty());
+        // The rejected edit is remembered (and Tamma restores it, as any refused edit): made
+        // again, the Orchestrator may neither approve nor restore it, so the person decides.
+        assert_eq!(rejected.red_edit_rejected, [SHA2]);
+        assert_eq!(rejected.red_edit_restored, [SHA2]);
+        let mut again = rejected;
+        for _ in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
+            again = again.advance(Some(&green(true, SHA2)), 0);
+        }
+        assert_eq!(
+            again.pending.as_ref().unwrap().reason_code,
+            RED_TESTS_EDITED
+        );
+        let refused = again
+            .orchestrator_may_decide_red_edit(CHOICE_APPROVE_RED_EDIT, Some("still right"))
+            .unwrap_err();
+        assert!(refused.contains("workflow.ask_person"), "{refused}");
+        assert!(!again.orchestrator_can_settle_red_edit(true));
+        // A new edit is the Orchestrator's to decide again.
+        let mut other = again.clone();
+        other.unreasoned_red_tests_sha256 = Some(SHA3.into());
+        assert!(other
+            .orchestrator_may_decide_red_edit(CHOICE_APPROVE_RED_EDIT, Some("r"))
+            .is_ok());
+        assert!(other.orchestrator_can_settle_red_edit(true));
+        // The person may still decide it, approval included.
+        let by_person = decide(
+            &again,
+            BY_PERSON,
+            CHOICE_APPROVE_RED_EDIT,
+            Some("I checked it"),
+        );
+        assert_eq!(by_person.stage, RED_REVIEW);
+    }
+
+    /// What the decisions remember survives the bookmark the run is kept in.
+    #[test]
+    fn restored_and_rejected_edits_survive_the_bookmark() {
+        let mut s = edited_three_times();
+        s.red_edit_restored = vec![SHA2.into()];
+        s.red_edit_rejected = vec![SHA3.into()];
+        let back: State = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.red_edit_restored, [SHA2]);
+        assert_eq!(back.red_edit_rejected, [SHA3]);
+        assert_eq!(back.unreasoned_red_tests_sha256.as_deref(), Some(SHA2));
+        // An older bookmark without them reads as none.
+        let mut v = serde_json::to_value(&s).unwrap();
+        v.as_object_mut().unwrap().remove("red_edit_restored");
+        v.as_object_mut().unwrap().remove("red_edit_rejected");
+        let old: State = serde_json::from_value(v).unwrap();
+        assert!(old.red_edit_restored.is_empty() && old.red_edit_rejected.is_empty());
     }
 
     #[test]
