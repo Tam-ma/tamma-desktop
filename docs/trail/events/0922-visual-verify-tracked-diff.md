@@ -69,6 +69,14 @@ lone CR). Executed and binary files keep their exact bytes: scripts (`bin/*.sh`,
 `.pnp.cjs`, pnpmfiles), `.env*` files and `bun.lockb`. A refused listing is now logged at
 `warn!`, showing only `for_checks`'s own path-free reasons.
 
+What changes for people (shepherd ruling: refusing partial clones is accepted, fail closed).
+In a partial clone (`git clone --filter=...`, or any promisor remote) Tamma cannot compare
+the committed checkout with the working copy without risking a fetch, so the checkouts
+always count as different: dial 100 asks before running the preview, and the approval
+starts with "This checkout is a partial clone, so Tamma cannot safely compare the committed
+checkout with your working copy and asks before running it." A safe partial-clone path is
+tracked in its own issue.
+
 ## What we learned
 - Two parts of baf3abb72 had no effect on main, and mutation testing showed it:
   - The static-fallback resets of the fallback and skip reasons and the flow flags. The

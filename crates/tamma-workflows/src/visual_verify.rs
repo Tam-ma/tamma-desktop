@@ -4922,11 +4922,23 @@ fn shown_guard_refusal(error: &tamma_git::GitError) -> &str {
     }
 }
 
+/// Why [`git_unignored_files_union`] could not list the checkouts' files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnlistedFiles {
+    /// A checkout is a partial clone: reading it could fetch from its remote, so it is refused.
+    PartialClone,
+    /// Git could not list them (not a repository, an unreadable index, a refused setting).
+    Failed,
+}
+
+/// What an approval summary says when a partial clone kept the checkouts from being compared.
+const PARTIAL_CLONE_NOTICE: &str = "This checkout is a partial clone, so Tamma cannot safely compare the committed checkout with your working copy and asks before running it.";
+
 fn git_unignored_files_union(
     git: &tamma_git::Git,
     inspect_root: Option<&Path>,
     preview_root: Option<&Path>,
-) -> Option<UnignoredFiles> {
+) -> std::result::Result<UnignoredFiles, UnlistedFiles> {
     let mut out = UnignoredFiles::default();
     let mut any_ok = false;
     for dir in [inspect_root, preview_root].into_iter().flatten() {
@@ -4939,21 +4951,25 @@ fn git_unignored_files_union(
                     reason = shown_guard_refusal(&error),
                     "a checkout's git settings cannot be used to list its files; the checkouts count as different"
                 );
-                return None;
+                return Err(if tamma_git::repo_guard::refused_as_partial_clone(&error) {
+                    UnlistedFiles::PartialClone
+                } else {
+                    UnlistedFiles::Failed
+                });
             }
         };
         let staged = git
             .cmd(dir)
             .args(["ls-files", "-z", "--stage"])
             .run_allow_fail()
-            .ok()?;
+            .map_err(|_| UnlistedFiles::Failed)?;
         let others = git
             .cmd(dir)
             .args(["ls-files", "-z", "--others", "--exclude-standard"])
             .run_allow_fail()
-            .ok()?;
+            .map_err(|_| UnlistedFiles::Failed)?;
         if !staged.success() || !others.success() {
-            return None;
+            return Err(UnlistedFiles::Failed);
         }
         any_ok = true;
         // `--stage` entries are `<mode> <oid> <stage>\t<path>`; mode 160000 is a gitlink.
@@ -4980,7 +4996,11 @@ fn git_unignored_files_union(
             }
         }
     }
-    any_ok.then_some(out)
+    if any_ok {
+        Ok(out)
+    } else {
+        Err(UnlistedFiles::Failed)
+    }
 }
 
 /// Which checkout a "checkout differs" fingerprint is taken from.
@@ -4996,6 +5016,9 @@ enum CheckoutSide {
 struct CheckoutDivergence {
     differs: bool,
     working_copy_fingerprint: Option<String>,
+    /// A partial clone kept the checkouts from being compared: they count as different, and
+    /// the approval summary says why ([`PARTIAL_CLONE_NOTICE`]).
+    partial_clone: bool,
 }
 
 impl CheckoutDivergence {
@@ -5014,26 +5037,31 @@ impl CheckoutDivergence {
 }
 
 /// Compares the two checkouts by script bodies and by fingerprints limited to the files
-/// `list_files` returns. When it returns `None` (git could not list them), every file is
-/// compared. A fingerprint that hits a cap on either side counts as a difference.
+/// `list_files` returns. When git could not list them, every file is compared; when a checkout
+/// is a partial clone, the checkouts count as different. A fingerprint that hits a cap on either
+/// side counts as a difference.
 fn decide_checkout_divergence(
-    list_files: impl FnOnce() -> Option<UnignoredFiles>,
+    list_files: impl FnOnce() -> std::result::Result<UnignoredFiles, UnlistedFiles>,
     bodies_differ: bool,
     mut fingerprint: impl FnMut(CheckoutSide, Option<&UnignoredFiles>) -> PreviewFingerprintResult,
 ) -> CheckoutDivergence {
-    let files = list_files();
+    let listed = list_files();
+    let partial_clone = listed == Err(UnlistedFiles::PartialClone);
+    let files = listed.ok();
     let working_copy = fingerprint(CheckoutSide::WorkingCopy, files.as_ref());
     let preview = fingerprint(CheckoutSide::Preview, files.as_ref());
     match (working_copy, preview) {
         (PreviewFingerprintResult::Bound(wc), PreviewFingerprintResult::Bound(pv)) => {
             CheckoutDivergence {
-                differs: bodies_differ || wc != pv,
+                differs: partial_clone || bodies_differ || wc != pv,
                 working_copy_fingerprint: Some(wc),
+                partial_clone,
             }
         }
         _ => CheckoutDivergence {
             differs: true,
             working_copy_fingerprint: None,
+            partial_clone,
         },
     }
 }
@@ -6557,9 +6585,13 @@ impl Workflows {
             let divergence = if preview_worktree_guard.is_some() {
                 decide_checkout_divergence(
                     || {
-                        self.cfg.ports.workspace.as_ref().and_then(|ws| {
-                            git_unignored_files_union(ws.git(), inspect_root, preview_root)
-                        })
+                        self.cfg
+                            .ports
+                            .workspace
+                            .as_ref()
+                            .map_or(Err(UnlistedFiles::Failed), |ws| {
+                                git_unignored_files_union(ws.git(), inspect_root, preview_root)
+                            })
                     },
                     inspect_bodies != run_bodies,
                     |side, files| match side {
@@ -6585,7 +6617,13 @@ impl Workflows {
                 CheckoutDivergence {
                     differs: false,
                     working_copy_fingerprint: None,
+                    partial_clone: false,
                 }
+            };
+            let differs_lead = if divergence.partial_clone {
+                PARTIAL_CLONE_NOTICE
+            } else {
+                "The committed checkout to preview differs from your current working copy."
             };
             let checkout_differs_from_inspect = divergence.differs;
             let gate_revision = divergence.gate_revision(&preview_fingerprint);
@@ -6593,7 +6631,7 @@ impl Workflows {
                 let unconfirmed_level = unconfirmed_preview_command_level();
                 let preview_summary = if checkout_differs_from_inspect {
                     format!(
-                        "The committed checkout to preview differs from your current working copy. Runs the auto-detected (unconfirmed) package.json preview command `{cmd_display}` from that committed checkout on this machine before checking its screens. Approval is bound to the command, package-manager config, and script definitions in that checkout (app source and build configs are not covered)."
+                        "{differs_lead} Runs the auto-detected (unconfirmed) package.json preview command `{cmd_display}` from that committed checkout on this machine before checking its screens. Approval is bound to the command, package-manager config, and script definitions in that checkout (app source and build configs are not covered)."
                     )
                 } else {
                     format!(
@@ -6650,11 +6688,11 @@ impl Workflows {
             } else {
                 let preview_summary = match (checkout_differs_from_inspect, preview_url.as_deref()) {
                     (true, Some(u)) => format!(
-                        "The committed checkout to preview differs from your current working copy. Runs the project command `{cmd_display}` in that committed checkout to start the local app preview at {} before checking its screens.",
+                        "{differs_lead} Runs the project command `{cmd_display}` in that committed checkout to start the local app preview at {} before checking its screens.",
                         strip_url_credentials(u)
                     ),
                     (true, None) => format!(
-                        "The committed checkout to preview differs from your current working copy. Runs the project command `{cmd_display}` in that committed checkout to start the local app preview before checking its screens."
+                        "{differs_lead} Runs the project command `{cmd_display}` in that committed checkout to start the local app preview before checking its screens."
                     ),
                     (false, Some(u)) => format!(
                         "Runs the project command `{cmd_display}` to start the local app preview at {} before checking its screens.",
@@ -21087,13 +21125,17 @@ mod probes_r6 {
 
         let not_git = tmp.path().join("not-git");
         std::fs::create_dir_all(&not_git).unwrap();
-        assert!(git_unignored_files_union(&git, Some(&a), Some(&not_git)).is_none());
-        assert!(git_unignored_files_union(&git, Some(&not_git), Some(&a)).is_none());
-        assert!(git_unignored_files_union(&git, None, None).is_none());
+        assert!(
+            git_unignored_files_union(&git, Some(&a), Some(&not_git)) == Err(UnlistedFiles::Failed)
+        );
+        assert!(
+            git_unignored_files_union(&git, Some(&not_git), Some(&a)) == Err(UnlistedFiles::Failed)
+        );
+        assert!(git_unignored_files_union(&git, None, None) == Err(UnlistedFiles::Failed));
         // Git runs with the checks' guards: a grafts file (which rewrites history) makes the
         // listing fail closed.
         std::fs::write(b.join(".git/info/grafts"), format!("{}\n", "1".repeat(40))).unwrap();
-        assert!(git_unignored_files_union(&git, Some(&a), Some(&b)).is_none());
+        assert!(git_unignored_files_union(&git, Some(&a), Some(&b)) == Err(UnlistedFiles::Failed));
         let refusal = tamma_git::repo_guard::for_checks(&git, &b, false).unwrap_err();
         assert_eq!(
             shown_guard_refusal(&refusal),
@@ -21107,9 +21149,16 @@ mod probes_r6 {
         );
         std::fs::remove_file(b.join(".git/info/grafts")).unwrap();
         // An index git cannot read fails the listing: no file set, so the checkouts differ.
-        assert!(git_unignored_files_union(&git, Some(&a), Some(&b)).is_some());
+        assert!(git_unignored_files_union(&git, Some(&a), Some(&b)).is_ok());
         std::fs::write(b.join(".git/index"), b"not an index").unwrap();
-        assert!(git_unignored_files_union(&git, Some(&a), Some(&b)).is_none());
+        assert!(git_unignored_files_union(&git, Some(&a), Some(&b)) == Err(UnlistedFiles::Failed));
+        // A partial clone is refused, and said to be one.
+        let ga = git_repo(&a);
+        ga(&["config", "remote.origin.promisor", "true"]);
+        assert_eq!(
+            git_unignored_files_union(&git, Some(&a), None),
+            Err(UnlistedFiles::PartialClone)
+        );
     }
 
     /// The "checkout differs" decision: the file set reaches both fingerprints unchanged (`None`
@@ -21129,7 +21178,7 @@ mod probes_r6 {
 
         let mut seen = Vec::new();
         let d = decide_checkout_divergence(
-            || None,
+            || Err(UnlistedFiles::Failed),
             false,
             |side, files| {
                 seen.push((side, files.cloned()));
@@ -21147,14 +21196,15 @@ mod probes_r6 {
             d,
             CheckoutDivergence {
                 differs: false,
-                working_copy_fingerprint: Some("same".to_owned())
+                working_copy_fingerprint: Some("same".to_owned()),
+                partial_clone: false,
             }
         );
         assert_eq!(d.gate_revision("pv"), "pv");
 
         let mut seen = Vec::new();
         decide_checkout_divergence(
-            || Some(set.clone()),
+            || Ok(set.clone()),
             false,
             |side, files| {
                 seen.push((side, files.cloned()));
@@ -21171,7 +21221,7 @@ mod probes_r6 {
 
         let differs = |wc: &str, pv: &str, bodies: bool| {
             decide_checkout_divergence(
-                || Some(set.clone()),
+                || Ok(set.clone()),
                 bodies,
                 |side, _| match side {
                     CheckoutSide::WorkingCopy => bound(wc),
@@ -21190,7 +21240,7 @@ mod probes_r6 {
 
         for capped in [CheckoutSide::WorkingCopy, CheckoutSide::Preview] {
             let d = decide_checkout_divergence(
-                || None,
+                || Err(UnlistedFiles::Failed),
                 false,
                 |side, _| {
                     if side == capped {
@@ -21204,12 +21254,44 @@ mod probes_r6 {
                 d,
                 CheckoutDivergence {
                     differs: true,
-                    working_copy_fingerprint: None
+                    working_copy_fingerprint: None,
+                    partial_clone: false,
                 },
                 "cap on {capped:?}"
             );
             assert_eq!(d.gate_revision("pv"), "pv:diff:none");
         }
+
+        // A partial clone: every file is fingerprinted, and the checkouts count as different
+        // even when the fingerprints match.
+        let mut seen = Vec::new();
+        let d = decide_checkout_divergence(
+            || Err(UnlistedFiles::PartialClone),
+            false,
+            |side, files| {
+                seen.push((side, files.cloned()));
+                bound("same")
+            },
+        );
+        assert_eq!(
+            seen,
+            [
+                (CheckoutSide::WorkingCopy, None),
+                (CheckoutSide::Preview, None)
+            ]
+        );
+        assert_eq!(
+            d,
+            CheckoutDivergence {
+                differs: true,
+                working_copy_fingerprint: Some("same".to_owned()),
+                partial_clone: true,
+            }
+        );
+        assert_eq!(d.gate_revision("pv"), "pv:diff:same");
+        let capped =
+            decide_checkout_divergence(|| Err(UnlistedFiles::PartialClone), false, |_, _| cap());
+        assert!(capped.partial_clone && capped.differs);
     }
 
     /// `head_has_preview_candidate_scripts` reads the committed `package.json`, never the
@@ -21722,6 +21804,34 @@ mod probes_r6 {
             second, third,
             "an ignored file must not change the approval"
         );
+    }
+
+    /// A partial clone cannot be compared safely (reading it could fetch from its remote), so
+    /// dial 100 asks even when nothing differs, and the approval says why in plain words.
+    #[test]
+    fn partial_clone_asks_and_says_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, head, ws) = vite_repo(tmp.path(), ".npmrc\n");
+        git_repo(&repo)(&["config", "remote.origin.promisor", "true"]);
+        let s = svc(tmp.path(), 100, Some(ws), None);
+        let row = insert(
+            &s,
+            "wf-partial-clone",
+            json!({"brief": "Add a todo", "repo_path": repo}),
+            json!({"implement": {"head": head}}),
+        );
+        let (step, task) = run_at_100(&s, &row);
+        assert!(
+            matches!(step, crate::engine::Step::Waiting { .. }),
+            "{task:?}"
+        );
+        let task = task.unwrap();
+        assert_eq!(
+            task["subject"]["checkout_differs_from_working_copy"],
+            json!(true)
+        );
+        let summary = task["summary"].as_str().unwrap_or_default();
+        assert!(summary.starts_with(PARTIAL_CLONE_NOTICE), "{summary}");
     }
 
     /// When git cannot read `head`, the auto-detected candidates are kept, so the isolated
