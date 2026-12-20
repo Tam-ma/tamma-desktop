@@ -168,10 +168,11 @@ pub struct TriggerRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_if_completed_within_secs: Option<i64>,
     /// The outcomes of a completed run's last step that make it count for
-    /// `skip_if_completed_within_secs`. A rule that skips must list them: a definition with
-    /// the skip and no list is refused when it loads.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub outcomes: Vec<String>,
+    /// `skip_if_completed_within_secs`. Given exactly when the skip is, never empty, and each
+    /// one an outcome the last step's primitive can give: a definition otherwise is refused
+    /// when it loads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcomes: Option<Vec<String>>,
 }
 
 /// One shipped shared flow.
@@ -217,6 +218,8 @@ pub struct Primitive {
     pub level: u8,
     /// The question a gate shows.
     pub title: &'static str,
+    /// Every `outcome` its step can give (a closed set).
+    pub outcomes: &'static [&'static str],
 }
 
 /// Every primitive a flow that runs as its own run can call. Each step goes through the gate
@@ -230,6 +233,7 @@ pub const PRIMITIVES: &[Primitive] = &[
         action_key: "platform-task:project.repos.find",
         mutating: false,
         title: "Look for the project's repositories",
+        outcomes: &["found", "failed"],
     },
     Primitive {
         id: "repos.record",
@@ -237,6 +241,7 @@ pub const PRIMITIVES: &[Primitive] = &[
         action_key: "effect:project.repos.record",
         mutating: true,
         title: "Record the project's repositories?",
+        outcomes: &["recorded", "skipped", "failed"],
     },
     Primitive {
         id: "repos.report",
@@ -244,6 +249,7 @@ pub const PRIMITIVES: &[Primitive] = &[
         action_key: "platform-task:project.repos.find",
         mutating: false,
         title: "Report the project's repositories",
+        outcomes: &["changed", "unchanged", "limited", "failed"],
     },
 ];
 
@@ -259,6 +265,8 @@ pub const WORKTREE_PRIMITIVES: [Primitive; 3] = [
         action_key: "worktree.status",
         mutating: false,
         title: "Find the checkout already made for this work",
+        // Inline steps give no outcome a trigger could count.
+        outcomes: &[],
     },
     Primitive {
         id: "worktree.reuse",
@@ -266,6 +274,8 @@ pub const WORKTREE_PRIMITIVES: [Primitive; 3] = [
         action_key: "effect:worktree.create",
         mutating: true,
         title: "Use the checkout already made for this work?",
+        // Inline steps give no outcome a trigger could count.
+        outcomes: &[],
     },
     Primitive {
         id: "worktree.create",
@@ -273,6 +283,8 @@ pub const WORKTREE_PRIMITIVES: [Primitive; 3] = [
         action_key: "effect:worktree.create",
         mutating: true,
         title: "Make a checkout for this work?",
+        // Inline steps give no outcome a trigger could count.
+        outcomes: &[],
     },
 ];
 
@@ -430,15 +442,27 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
         return Err("the flow has no trigger".into());
     }
     for (trigger, rule) in &flow.triggers {
-        if rule.skip_if_completed_within_secs.is_some() && rule.outcomes.is_empty() {
-            return Err(format!(
-                "trigger {trigger} skips after a recent run but lists no outcomes that count"
-            ));
+        match (rule.skip_if_completed_within_secs, &rule.outcomes) {
+            (Some(_), None) => {
+                return Err(format!(
+                    "trigger {trigger} skips after a recent run but lists no outcomes that count"
+                ))
+            }
+            (None, Some(_)) => {
+                return Err(format!(
+                    "trigger {trigger} lists outcomes but never skips after a recent run"
+                ))
+            }
+            (_, Some(listed)) if listed.is_empty() => {
+                return Err(format!("trigger {trigger} lists no outcomes"))
+            }
+            _ => {}
         }
     }
     let mut ids = std::collections::BTreeSet::new();
     let mut named = std::collections::BTreeSet::new();
     let mut last: Option<(usize, &str)> = None;
+    let mut last_action = None;
     for stage in &flow.stages {
         let StageDef::Action {
             stage_id,
@@ -469,9 +493,21 @@ fn check(id: &str, text: &str) -> std::result::Result<SharedFlow, String> {
             }
         }
         last = Some((at, action));
+        last_action = Some(action.as_str());
     }
-    if flow.stages.is_empty() {
+    let Some(last) = last_action else {
         return Err("the flow has no step".into());
+    };
+    // The outcomes a trigger counts are ones its last step's primitive can give.
+    let last = primitive(last);
+    for (trigger, rule) in &flow.triggers {
+        for listed in rule.outcomes.iter().flatten() {
+            if !last.is_some_and(|p| p.outcomes.contains(&listed.as_str())) {
+                return Err(format!(
+                    "trigger {trigger} counts the outcome {listed}, which the last step never gives"
+                ));
+            }
+        }
     }
     if flow.runs == Runs::Inline {
         if let Some(missing) = WORKTREE_PRIMITIVES.iter().find(|p| !named.contains(p.id)) {
@@ -647,7 +683,7 @@ fn counts_as_recent(flow: &SharedFlow, rule: &TriggerRule, outputs: &str) -> boo
         .last()
         .and_then(|last| steps.get(last.id()))
         .and_then(|step| step["outcome"].as_str())
-        .is_some_and(|o| rule.outcomes.iter().any(|listed| listed == o))
+        .is_some_and(|o| rule.outcomes.iter().flatten().any(|listed| listed == o))
 }
 
 /// The kind of a search error, without its text (which can name a folder).
@@ -1280,7 +1316,12 @@ mod tests {
     fn a_run_counts_as_recent_by_the_outcomes_its_trigger_lists() {
         let flow = shared_flow(REPOS_DISCOVER).unwrap();
         let opened = &flow.triggers["project-opened"];
-        let listed: Vec<&str> = opened.outcomes.iter().map(String::as_str).collect();
+        let listed: Vec<&str> = opened
+            .outcomes
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
         assert_eq!(listed, ["changed", "unchanged"]);
         let run = |report: &str| {
             json!({
@@ -1298,7 +1339,7 @@ mod tests {
         assert!(!counts_as_recent(flow, opened, "not steps"));
         // A flow may count a limited search as done.
         let lenient = TriggerRule {
-            outcomes: vec!["limited".into()],
+            outcomes: Some(vec!["limited".into()]),
             ..opened.clone()
         };
         assert!(counts_as_recent(flow, &lenient, &run("limited")));
@@ -1423,6 +1464,25 @@ mod tests {
             &sample(json!({"skip_if_completed_within_secs": 600, "outcomes": ["unchanged"]})),
         )]);
         assert!(listed.flow("sample.throttle").is_some());
+        for (rule, why) in [
+            (
+                json!({"outcomes": ["unchanged"]}),
+                "trigger project-opened lists outcomes but never skips after a recent run",
+            ),
+            (
+                json!({"skip_if_completed_within_secs": 600, "outcomes": []}),
+                "trigger project-opened lists no outcomes",
+            ),
+            // A misspelled outcome would never match, so the skip would never apply.
+            (
+                json!({"skip_if_completed_within_secs": 600, "outcomes": ["unchaged"]}),
+                "trigger project-opened counts the outcome unchaged, which the last step never gives",
+            ),
+        ] {
+            let off = load(&[("sample.throttle", &sample(rule.clone()))]);
+            assert!(off.flow("sample.throttle").is_none(), "{rule}");
+            assert_eq!(off.broken("sample.throttle").unwrap().reason, why, "{rule}");
+        }
     }
 
     #[test]

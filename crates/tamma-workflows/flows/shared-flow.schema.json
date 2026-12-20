@@ -38,7 +38,10 @@
           "skip_if_completed_within_secs": { "type": "integer", "minimum": 0 },
           "outcomes": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true, "minItems": 1 }
         },
-        "dependentRequired": { "skip_if_completed_within_secs": ["outcomes"] }
+        "dependentRequired": {
+          "skip_if_completed_within_secs": ["outcomes"],
+          "outcomes": ["skip_if_completed_within_secs"]
+        }
       }
     },
     "stages": {
