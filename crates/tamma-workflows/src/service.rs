@@ -1079,6 +1079,10 @@ impl Workflows {
         let side_quests_interrupted = self.side_quest_recover()?;
         let wakes = self.watch_recover()?;
         let mut resumed = Vec::new();
+        if self.cfg.resume_on_recover {
+            // Before runs resume: what an ended run left can hold a port or file they need.
+            self.stop_left_processes_at_start();
+        }
         let requirements = if self.cfg.resume_on_recover {
             match self.requirements_resume(serde_json::json!({})) {
                 Ok(v) => v["runs"].as_array().map_or(0, Vec::len),

@@ -445,7 +445,7 @@ fn the_sample_flows_match_the_format_schema_and_their_files() {
             "title": "Sample",
             "description": "A sample flow for a test.",
             "triggers": {"project-opened": rule},
-            "stages": [{"kind": "action", "stage_id": "report", "action": "repos.report", "params": {}}],
+            "stages": read(&samples().join("sample.repos.scan/1.0.0.json"))["stages"],
         })
     };
     let good = sample(json!({"skip_if_completed_within_secs": 600, "outcomes": ["unchanged"]}));

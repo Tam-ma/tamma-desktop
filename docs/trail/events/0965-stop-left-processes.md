@@ -59,10 +59,16 @@ macOS derives the boot id from the clock. The pass count and the total wait beca
 parameters. Each primitive declares which ones must run before it, and the loader refuses a
 definition that breaks the order.
 
+Those waiting triggers live in memory, so a restart lost them, and the leftovers stayed until
+some later run in the same project left a process too. When Tamma starts it now runs the stop
+flow once for each project with a process an ended run left open.
+
 No definition ships in this repository (owner ruling). With none provided, a run that leaves
 processes stops nothing and `SHARED_FLOW.DEFINITION.UNAVAILABLE` says so; the records stay open.
 
 ## What we learned
+Work kept only in memory needs a query at start that finds the same work from what is stored.
+
 A trigger that is answered by a run already going may have come after that run read its inputs.
 Register the trigger before looking for the run, so the run's end cannot miss it.
 

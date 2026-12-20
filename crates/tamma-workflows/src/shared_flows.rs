@@ -205,6 +205,13 @@ impl SharedFlow {
     }
 }
 
+/// The triggers the engine itself starts a shared flow on, each with the engine version that
+/// first fires it. Every call site uses these.
+pub mod trigger {
+    /// A run ended, or had ended when Tamma started, leaving recorded processes open (engine 2).
+    pub const RUN_ENDED: &str = "run-ended";
+}
+
 /// Every `outcome` a primitive's step gives. The steps emit these, and [`Primitive::outcomes`]
 /// lists them, so a trigger's `outcomes` are checked against what the steps really say.
 pub mod outcome {
@@ -259,7 +266,7 @@ const RECORD: Primitive = Primitive {
     mutating: true,
     title: "Record the project's repositories?",
     outcomes: &[outcome::RECORDED, outcome::SKIPPED, outcome::FAILED],
-    after: &[],
+    after: &["repos.find"],
 };
 
 const REPORT: Primitive = Primitive {
@@ -273,7 +280,7 @@ const REPORT: Primitive = Primitive {
         outcome::LIMITED,
         outcome::FAILED,
     ],
-    after: &[],
+    after: &["repos.find", "repos.record"],
 };
 
 pub fn primitive(id: &str) -> Option<&'static Primitive> {
@@ -1299,7 +1306,7 @@ mod tests {
                 "title": "Sample",
                 "description": "A sample flow for a test.",
                 "triggers": {"person-request": {}, "project-opened": rule},
-                "stages": [{"kind": "action", "stage_id": "report", "action": "repos.report"}],
+                "stages": steps_up_to("repos.report", json!({})),
             })
             .to_string()
         };
@@ -1349,7 +1356,58 @@ mod tests {
         assert!(params_of::<ReportParams>("repos.report", &Value::Null).is_ok());
     }
 
-    /// A small sample flow, written for these tests: one step, `last` taking `params`, and a
+    /// A `last` step taking `params`, after the steps it reads.
+    fn steps_up_to(last: &str, params: Value) -> Value {
+        let find = json!({"roots": ["."], "max_depth": 1, "skip": [], "skip_case": "platform",
+                          "descend_into_repos": false, "max_entries": 10, "deadline_ms": 100});
+        let mut steps: Vec<Value> = primitive(last)
+            .unwrap()
+            .after
+            .iter()
+            .map(|action| {
+                let params = match *action {
+                    "repos.find" => find.clone(),
+                    _ => json!({"on_gone": "mark_missing"}),
+                };
+                json!({"kind": "action", "stage_id": action.replace('.', "-"),
+                       "action": action, "params": params})
+            })
+            .collect();
+        steps.push(json!({"kind": "action", "stage_id": "last", "action": last,
+                          "params": params}));
+        json!(steps)
+    }
+
+    #[test]
+    fn a_repository_step_before_the_one_it_reads_or_without_it_is_refused() {
+        let swapped = |a: usize, b: usize| {
+            reason(&discover_with(|f| {
+                f["stages"].as_array_mut().unwrap().swap(a, b);
+            }))
+        };
+        let without = |i: usize| {
+            reason(&discover_with(|f| {
+                f["stages"].as_array_mut().unwrap().remove(i);
+            }))
+        };
+        let record =
+            "step record (repos.record) reads a repos.find step, which must come before it";
+        let report =
+            "step report (repos.report) reads a repos.record step, which must come before it";
+        assert_eq!(swapped(0, 1), record);
+        assert_eq!(swapped(1, 2), report);
+        assert_eq!(without(0), record);
+        assert_eq!(without(1), report);
+        // A report alone, with neither.
+        assert_eq!(
+            reason(&discover_with(|f| {
+                f["stages"].as_array_mut().unwrap().drain(..2);
+            })),
+            "step report (repos.report) reads a repos.find step, which must come before it"
+        );
+    }
+
+    /// A small sample flow, written for these tests: it ends in `last` taking `params`, with a
     /// `project-opened` trigger with `rule`. Returns why it did not load, if it did not.
     fn sample_refused(last: &str, params: Value, rule: Value) -> Option<String> {
         let text = json!({
@@ -1359,7 +1417,7 @@ mod tests {
             "title": "Sample",
             "description": "A sample flow for a test.",
             "triggers": {"project-opened": rule},
-            "stages": [{"kind": "action", "stage_id": "last", "action": last, "params": params}],
+            "stages": steps_up_to(last, params),
         })
         .to_string();
         let loaded = load(&[("sample.throttle", &text)]);
