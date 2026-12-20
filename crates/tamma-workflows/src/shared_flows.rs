@@ -259,24 +259,28 @@ pub const PRIMITIVES: &[Primitive] = &[
         action_key: "platform-task:machine.load.read",
         mutating: false,
         title: "Read how busy this computer is",
+        outcomes: &["read"],
     },
     Primitive {
         id: "load.judge",
         action_key: "platform-task:machine.load.read",
         mutating: false,
         title: "Judge the reading against the flow's limits",
+        outcomes: &["ok", "busy", "unknown"],
     },
     Primitive {
         id: "load.leftovers",
         action_key: "effect:process.stop.recorded",
         mutating: true,
         title: "Stop the processes Tamma's ended runs left behind?",
+        outcomes: &["none", "reported", "stop_started"],
     },
     Primitive {
         id: "load.report",
         action_key: "platform-task:machine.load.read",
         mutating: false,
         title: "Report how busy this computer is",
+        outcomes: &["ok", "busy", "unknown", "failed"],
     },
 ];
 

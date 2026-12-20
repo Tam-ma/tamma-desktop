@@ -25,7 +25,9 @@ use tamma_workflows::machine::{
 use tamma_workflows::processes::{
     ProcessControl, ProcessKind, ProcessOwner, Seen, Signal, Target, ThreadStates, STOPPED_EVENT,
 };
-use tamma_workflows::shared_flows::{load, loaded, Loaded, DISABLED_EVENT, ENGINE_API_VERSION};
+use tamma_workflows::shared_flows::{
+    load, loaded, primitive, Loaded, DISABLED_EVENT, ENGINE_API_VERSION,
+};
 use tamma_workflows::Workflows;
 
 const MB: u64 = 1024 * 1024;
@@ -1189,4 +1191,60 @@ fn the_check_requires_this_engine() {
     let def: Value =
         serde_json::from_str(include_str!("../flows/machine.load.check/1.0.0.json")).unwrap();
     assert_eq!(def["requires"]["engine"], format!(">={ENGINE_API_VERSION}"));
+}
+
+/// Each step's `outcome` is one its primitive declares, and the report gives each of its own:
+/// within limits, over one, unknown, and `failed` for a flow with no judging step.
+#[test]
+fn every_step_gives_an_outcome_its_primitive_declares() {
+    let no_load = LoadReading {
+        load_1m: Err(Unreadable::NotOnThisOs),
+        ..calm()
+    };
+    let no_judge = {
+        let mut def: Value =
+            serde_json::from_str(include_str!("../flows/machine.load.check/1.0.0.json")).unwrap();
+        def["stages"].as_array_mut().unwrap().remove(1);
+        let text = def.to_string();
+        let flows = load(&[(CHECK_FLOW, text.as_str())]);
+        assert!(flows.broken.is_empty(), "{:?}", flows.broken);
+        flows
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for (reading, flows) in [
+        (calm(), loaded().clone()),
+        (low_memory(), loaded().clone()),
+        (no_load, loaded().clone()),
+        (calm(), no_judge),
+    ] {
+        let h = Harness::new();
+        let wf = open(&h);
+        wf.set_load_gate(Machine::new(reading), loaded().clone());
+        let stages = serde_json::to_value(&flows.flow(CHECK_FLOW).unwrap().stages).unwrap();
+        let run = check_in(&wf, &flows, "status-request");
+        for stage in stages.as_array().unwrap() {
+            let (id, action) = (
+                stage["stage_id"].as_str().unwrap(),
+                stage["action"].as_str().unwrap(),
+            );
+            let outcome = run["outputs"][id]["outcome"].as_str().unwrap().to_owned();
+            assert!(
+                primitive(action)
+                    .unwrap()
+                    .outcomes
+                    .contains(&outcome.as_str()),
+                "{action}: {outcome}"
+            );
+            if action == "load.report" {
+                seen.insert(outcome);
+            }
+        }
+    }
+    let declared: std::collections::BTreeSet<String> = primitive("load.report")
+        .unwrap()
+        .outcomes
+        .iter()
+        .map(|o| (*o).to_owned())
+        .collect();
+    assert_eq!(seen, declared);
 }
