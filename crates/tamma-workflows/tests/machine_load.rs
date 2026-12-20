@@ -1008,33 +1008,77 @@ fn a_flow_asking_past_the_ceilings_gets_them_at_the_gate() {
     assert_eq!(applied["recheck_ms"], CEILINGS.min_recheck_ms);
 }
 
+/// #966 review, blocker 2: without a loaded check (none provided, or one that did not load)
+/// the gate holds nothing: no queue, no count, no CPU or memory limit. It says once that the
+/// flow is off.
 #[test]
-fn a_broken_flow_gates_with_the_codes_ceilings_and_says_so() {
+fn without_a_check_flow_the_gate_holds_nothing_and_says_so() {
     let h = Harness::new();
     let wf = open(&h);
     // Off the host's choice: no gate, nothing held.
     assert_eq!(wf.heavy_step(None, HeavyKind::TestRun, || 1).unwrap(), 1);
-    let below_floor = Machine::new(low_memory());
-    gate(&wf, below_floor.clone(), load(&[(CHECK_FLOW, "{\"id\": ")]));
-    let step = {
+    let busy = Machine::new(LoadReading {
+        load_1m: Ok(1_000.0),
+        ..low_memory()
+    });
+    gate(&wf, busy.clone(), load(&[(CHECK_FLOW, "{\"id\": ")]));
+    let (inside, go, first) = hold_a_place(&wf, None, HeavyKind::TestRun);
+    inside.recv().unwrap();
+    // A second of the same kind, with the machine as busy as it gets: at once.
+    let second = {
         let wf = wf.clone();
         std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 2))
     };
-    // 100 MB free is under the code's own floor: held even with the flow off.
-    let held = wait_for(&h, "held");
-    assert_eq!(held["over"], json!(["memory"]));
-    assert_eq!(held["flowVersion"], Value::Null);
+    assert_eq!(join_within(second).unwrap(), 2);
+    drop(go);
+    first.join().unwrap();
+    assert!(
+        h.events_of(HELD_EVENT).is_empty(),
+        "nothing is held or queued"
+    );
     let disabled = h.events_of(DISABLED_EVENT);
     assert_eq!(disabled.len(), 1);
     assert_eq!(disabled[0]["flowId"], CHECK_FLOW);
-    assert_eq!(disabled[0]["gate"], "ceilings");
-    later(&h, &wf, i64::try_from(CEILINGS.queue_wait_ms).unwrap());
-    assert_eq!(step.join().unwrap().unwrap(), 2);
+    assert_eq!(disabled[0]["gate"], "disk_floor");
     // Said once per gate.
-    below_floor.set(calm());
-    h.clock.advance(i64::try_from(CEILINGS.recheck_ms).unwrap());
     wf.heavy_step(None, HeavyKind::Build, || ()).unwrap();
     assert_eq!(h.events_of(DISABLED_EVENT).len(), 1);
+}
+
+/// #966 review, blocker 2: without a check flow the code's disk floor still holds: a step
+/// fails at once, never waits, with a plain reason.
+#[test]
+fn without_a_check_flow_a_full_disk_fails_the_step_at_once() {
+    let h = Harness::new();
+    let wf = open(&h);
+    gate(&wf, Machine::new(full_disk()), load(&[]));
+    let step = {
+        let wf = wf.clone();
+        std::thread::spawn(move || wf.heavy_step(None, HeavyKind::TestRun, || 1))
+    };
+    let err = join_within(step).unwrap_err();
+    assert_eq!(err.stable_code(), Some("MACHINE.LOAD.DISK_FULL"));
+    assert!(
+        err.message.contains("disk") && !err.message.contains("min_free"),
+        "{}",
+        err.message
+    );
+    let failed = wait_for(&h, "failed");
+    assert_eq!(failed["over"], json!(["disk"]));
+    assert_eq!(failed["waitedMs"], 0);
+}
+
+/// The result of a step on its own thread, or a failed test after half a minute (a step that
+/// waits on the harness clock would wait forever).
+fn join_within<T: Send + 'static>(
+    t: std::thread::JoinHandle<tamma_workflows::Result<T>>,
+) -> tamma_workflows::Result<T> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(t.join().unwrap());
+    });
+    rx.recv_timeout(Duration::from_secs(30))
+        .expect("the step waited")
 }
 
 /// A step held while its project has leftovers starts `project.processes.stop` for them, once
