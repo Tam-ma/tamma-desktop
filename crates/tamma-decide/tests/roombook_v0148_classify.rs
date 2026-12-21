@@ -15,15 +15,12 @@ mod foreign_env;
 mod walk_budget;
 use std::path::PathBuf;
 
-use tamma_decide::matrix::host_disk::{hermetic_env, HermeticEnv};
 use tamma_decide::matrix::{
     classify_call, classify_call_with_map, shipped_matrix, CommandMap, ShippedLevels, ToolCall,
     DIAL_DEFAULT_V2,
 };
 
 struct Layout {
-    /// The test's own environment: none of this process's variables (`foreign_env`).
-    _env: HermeticEnv,
     _tmp: tempfile::TempDir,
     home: PathBuf,
     state: PathBuf,
@@ -32,7 +29,6 @@ struct Layout {
 }
 
 fn layout() -> Layout {
-    let env = hermetic_env(&[]);
     let tmp = tempfile::tempdir().unwrap();
     let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let home = base.join("home");
@@ -57,7 +53,6 @@ fn layout() -> Layout {
         std::fs::write(wt.join(f), "x\n").unwrap();
     }
     Layout {
-        _env: env,
         _tmp: tmp,
         home,
         state,
@@ -254,7 +249,8 @@ fn local_servers_are_within_the_default_dial() {
 }
 
 /// Every other test here reads the same with every single-letter name set in this process's
-/// environment, as a CI job's `env:` may set `T`.
+/// environment, as a CI job's `env:` may set `T`: the classifier reads only the environment
+/// a test gives it.
 #[test]
 fn the_tests_read_the_same_with_short_names_set() {
     foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");

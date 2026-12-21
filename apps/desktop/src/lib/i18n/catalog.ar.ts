@@ -1565,6 +1565,8 @@ export const ar: Record<MessageKey, string> = {
   "completion.nextStep.addressReviewOne": "معالجة تعليق مراجعة واحد",
   "completion.nextStep.addressReviewMany": "معالجة {count} تعليقات مراجعة",
   "completion.readyToMerge": "جاهز للدمج",
+  "completion.nestedProject": "مستودعات متداخلة فيها تغييرات أو يتعذّر فحصها: {names}",
+  "completion.nestedCheckout": "أُبقيت نسخة العمل. مستودعات متداخلة فيها تغييرات أو يتعذّر فحصها: {names}",
   "completion.nextStep.checkAgain": "تحقّق مجددًا",
   "merge.copy": "نسخ الأمر",
   "merge.copied": "تم النسخ",

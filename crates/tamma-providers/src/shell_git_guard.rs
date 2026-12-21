@@ -81,9 +81,13 @@ repository, no remote it could reach, or too many commits). {tools}"
 }
 
 /// A refusal of a shell commit or push also tells the agent to use Tamma's checked tools.
-pub fn steer(decision: ApprovalDecision, req: &ApprovalRequest) -> ApprovalDecision {
+pub fn steer(
+    decision: ApprovalDecision,
+    req: &ApprovalRequest,
+    env: &tamma_decide::matrix::InheritedEnv,
+) -> ApprovalDecision {
     match decision {
-        ApprovalDecision::Deny { reason } if commits_or_pushes(req) => {
+        ApprovalDecision::Deny { reason } if commits_or_pushes(req, env) => {
             ApprovalDecision::deny(format!("{reason}. {SHELL_GIT_STEER}"))
         }
         other => other,
@@ -91,22 +95,28 @@ pub fn steer(decision: ApprovalDecision, req: &ApprovalRequest) -> ApprovalDecis
 }
 
 /// Whether a shell request commits or pushes (or may, through an alias or text Tamma can't
-/// split).
-pub fn commits_or_pushes(req: &ApprovalRequest) -> bool {
+/// split). `env` is the environment the agent's shell inherits (the turn's
+/// [`crate::approvals::ReadPolicy::shell_env`]).
+pub fn commits_or_pushes(req: &ApprovalRequest, env: &tamma_decide::matrix::InheritedEnv) -> bool {
     // Judged as the gate judges it: an ACP `execute` tool is the command line it runs.
     let req = &*crate::tool_actions::canonical(req);
     let Some(command) = crate::env_access::shell_command_text(req) else {
         return false;
     };
-    match shell_git_writes(&command, Path::new("/")) {
+    match shell_git_writes(&command, Path::new("/"), env) {
         Some(writes) => !writes.is_empty(),
         None => names_git(&command),
     }
 }
 
 /// Whether a shell request a person allowed may run. `root` is the turn's folder; the request's
-/// own `cwd`, when it has one, must be inside it.
-pub fn check_request(root: Option<&Path>, req: &ApprovalRequest) -> Result<(), Blocked> {
+/// own `cwd`, when it has one, must be inside it. `env` is the environment the agent's shell
+/// inherits: a `GIT_DIR` there points git at another repository.
+pub fn check_request(
+    root: Option<&Path>,
+    req: &ApprovalRequest,
+    env: &tamma_decide::matrix::InheritedEnv,
+) -> Result<(), Blocked> {
     let req = &*crate::tool_actions::canonical(req);
     let Some(command) = crate::env_access::shell_command_text(req) else {
         return Ok(());
@@ -117,7 +127,7 @@ pub fn check_request(root: Option<&Path>, req: &ApprovalRequest) -> Result<(), B
             None | Some(serde_json::Value::Null) => Some(root),
             Some(v) => v.as_str().and_then(|s| inside(&root, s)),
         });
-    check(&command, cwd.as_deref())
+    check(&command, cwd.as_deref(), env)
 }
 
 fn inside(root: &Path, arg: &str) -> Option<PathBuf> {
@@ -132,10 +142,14 @@ fn inside(root: &Path, arg: &str) -> Option<PathBuf> {
 
 /// Whether the shell `command`, started in `cwd`, may run. `None` for `cwd`: Tamma doesn't know
 /// where it runs, so any commit or push in it fails closed.
-pub fn check(command: &str, cwd: Option<&Path>) -> Result<(), Blocked> {
+pub fn check(
+    command: &str,
+    cwd: Option<&Path>,
+    env: &tamma_decide::matrix::InheritedEnv,
+) -> Result<(), Blocked> {
     let writes = match cwd {
-        Some(cwd) => shell_git_writes(command, cwd),
-        None => shell_git_writes(command, Path::new("/")).map(|ws| {
+        Some(cwd) => shell_git_writes(command, cwd, env),
+        None => shell_git_writes(command, Path::new("/"), env).map(|ws| {
             ws.into_iter()
                 .map(|w| ShellGitWrite { dir: None, ..w })
                 .collect()

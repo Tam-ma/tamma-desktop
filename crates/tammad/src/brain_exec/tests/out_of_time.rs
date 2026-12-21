@@ -209,6 +209,9 @@ fn step(w: &World, repo: &std::path::Path, workflow: Option<WorkflowRow>) -> Bra
         scope: Some(repo.to_path_buf()),
         cancel: CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Arc::new(std::sync::Mutex::new(Some(
+            tamma_decide::matrix::InheritedEnv::empty_known(),
+        ))),
     }
 }
 

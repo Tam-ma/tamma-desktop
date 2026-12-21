@@ -167,6 +167,46 @@ fn worktree_child_runs_merges_back_and_cancel_preserves_dirty_edits() {
     );
 }
 
+/// A repository nested in the checkout that can't be checked safely (here a partial clone) may
+/// hold edits: cancelling keeps the checkout. The reply says which repository it was, the record does not.
+#[test]
+fn cancel_keeps_a_checkout_with_an_unverifiable_nested_repository_and_names_it() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = root(&fx, &t, true);
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "implementer", "task": "Vendor it", "isolation": "worktree"}),
+    );
+    let child = d["thread"]["thread_id"].as_str().unwrap();
+    let wt = std::path::PathBuf::from(d["thread"]["worktree_path"].as_str().unwrap());
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let identity = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
+        common::git(dir, &[&identity, args].concat())
+    };
+    let nested = wt.join("vendored");
+    std::fs::create_dir(&nested).unwrap();
+    git(&nested, &["init", "-q"]);
+    git(&nested, &["commit", "-q", "--allow-empty", "-m", "n"]);
+    git(&wt, &["add", "vendored"]);
+    git(&wt, &["commit", "-q", "--no-verify", "-m", "vendor"]);
+    git(&nested, &["config", "remote.origin.promisor", "true"]);
+
+    let c = ok(&t, "thread.cancel", json!({"thread_id": child}));
+    let outcome = &c["outcomes"][0];
+    assert_eq!(outcome["outcome"], "preserved_dirty", "{c}");
+    let reason = outcome["detail"]["reason"].as_str().unwrap();
+    assert!(reason.contains("a repository nested"), "{reason}");
+    assert!(!reason.contains("vendored"), "{reason}");
+    assert_eq!(outcome["detail"][tamma_threads::NESTED], "\"vendored\"");
+    // What is stored reaches models (`tamma_thread_read`): no name there.
+    let stored = get(&t, child)["cleanup"].clone();
+    assert_eq!(stored[0]["detail"]["reason"], reason);
+    assert!(!stored.to_string().contains("vendored"), "{stored}");
+    assert!(nested.join(".git").exists());
+}
+
 #[test]
 fn steer_mirrors_silently_and_queue_is_durable_fifo() {
     let fx = Fx::new();

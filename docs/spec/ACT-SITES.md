@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 516 | 447 |
+| fs_write | 517 | 448 |
 | network | 122 | 122 |
 | durable_state | 713 | 288 |
-| **all** | **1354** | **857** |
+| **all** | **1355** | **858** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -117,7 +117,6 @@ acts **Tamma itself** performs outside a turn.
 | `plan_sources.rs` | `https_get`: 5 network; `kimi_plan`: 1 network; `zai_quota_url`: 1 network | none |
 | `profiles.rs` | `prune_secrets`: 1 fs_write; `purge`: 1 fs_write; `secure_dir`: 2 fs_write; `stage_secret`: 3 fs_write | none |
 | `setup.rs` | `extract_verification_uri`: 1 network | none |
-| `widget_snapshot.rs` | `write_widget_snapshot_atomic`: 5 fs_write | none |
 
 ## OS sandbox backends (Seatbelt, Landlock, Windows) and probes
 
@@ -146,7 +145,7 @@ acts **Tamma itself** performs outside a turn.
 | `restore.rs` | `remove_inside`: 2 fs_write; `restore`: 2 fs_write | none |
 | `secret_hook.rs` | `install_for`: 1 fs_write; `remove`: 1 fs_write; `replace`: 4 fs_write; `save`: 4 fs_write; `write_new`: 1 fs_write | none |
 | `setup.rs` | `append_log`: 2 fs_write; `spawn_deps_install`: 2 fs_write; `spawn_setup`: 2 fs_write | none |
-| `worktrees.rs` | `create_checkout_inside`: 2 fs_write; `remove_inner`: 1 fs_write | none |
+| `worktrees.rs` | `create_checkout_inside`: 2 fs_write; `remove_inner`: 1 fs_write; `restore`: 5 fs_write | none |
 
 ## The event store itself: events, projections, blobs, backups
 
@@ -245,7 +244,7 @@ acts **Tamma itself** performs outside a turn.
 | `test_command.rs` | `clear_unconfirmed`: 1 durable_state; `note_lint_skipped`: 1 durable_state; `resolve`: 1 durable_state; `test_command_gate`: 2 durable_state; `test_command_resume`: 1 durable_state | (event via helper), LAWH.DECISION.LOCKED, TASK.GATE.RESOLVED, TEST_COMMAND.CARD.ANSWERED, TEST_COMMAND.LINT.SKIPPED [TEST_COMMAND.CARD.ASKED, TEST_COMMAND.RUN.NOT_DONE, TEST_COMMAND.START.CONFIRMED] |
 | `triage_markers.rs` | `reconcile_triage_marker`: 1 durable_state; `triage_marker_clear`: 1 durable_state; `triage_marker_set`: 1 durable_state | TRIAGE.MARKER.CLEANED |
 | `tutorial.rs` | `seed_finished`: 2 durable_state, 1 fs_write; `store`: 1 durable_state | none |
-| `visual_verify.rs` | `accept_visual_findings`: 1 durable_state; `capture_and_save`: 1 fs_write; `ensure_safe_artifacts_dir`: 1 fs_write; `probe_loopback_ready`: 1 network; `start_preview_command_with_probe`: 1 network | (event via helper) [VISUAL_VERIFY.ARTIFACTS.INSIDE_REPO, WORKFLOW.VISUAL_VERIFY.COMPLETED] |
+| `visual_verify.rs` | `accept_visual_findings`: 1 durable_state; `capture_and_save`: 1 fs_write; `create`: 1 fs_write; `ensure_safe_artifacts_dir`: 1 fs_write; `probe_loopback_ready`: 1 network; `start_preview_command_with_probe`: 1 network | (event via helper) [VISUAL_VERIFY.ARTIFACTS.INSIDE_REPO, WORKFLOW.VISUAL_VERIFY.COMPLETED] |
 | `watch.rs` | `github_nudge`: 1 durable_state; `wake_project`: 4 durable_state; `watch_cancel_for`: 1 durable_state; `watch_create`: 1 durable_state; `watch_recover`: 1 durable_state | (event via helper), ORC.TRIGGER.INTERRUPTED, ORC.TRIGGER.RECEIVED, ORC.WATCH.CANCELLED, ORC.WATCH.CREATED |
 
 ## Threads: tree, prompts, transfer

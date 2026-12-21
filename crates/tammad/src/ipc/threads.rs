@@ -92,6 +92,37 @@ fn rpc_error(e: ThreadsError) -> RpcError {
     }
 }
 
+/// Which nested repositories stopped a merge or kept a checkout: Tamma Desktop sees their names,
+/// a merge's in the message it shows. Anyone else (an agent's model, the CLI, another device)
+/// gets the reason without them.
+fn name_nested(result: Result<Value, RpcError>, desktop: bool) -> Result<Value, RpcError> {
+    use tamma_threads::NESTED;
+    match result {
+        Ok(mut reply) => {
+            if !desktop {
+                let outcomes = reply.get_mut("outcomes").and_then(Value::as_array_mut);
+                for outcome in outcomes.into_iter().flatten() {
+                    if let Some(detail) = outcome["detail"].as_object_mut() {
+                        detail.remove(NESTED);
+                    }
+                }
+            }
+            Ok(reply)
+        }
+        Err(mut e) => {
+            let names = e
+                .data
+                .as_mut()
+                .and_then(Value::as_object_mut)
+                .and_then(|d| d.remove(NESTED));
+            if let (true, Some(Value::String(names))) = (desktop, names) {
+                e.message = format!("{} ({names})", e.message);
+            }
+            Err(e)
+        }
+    }
+}
+
 fn workflow_rpc_error(e: tamma_workflows::WorkflowError) -> RpcError {
     let err = RpcError::new(e.code, e.message);
     match e.data {
@@ -342,6 +373,7 @@ pub(crate) async fn dispatch(
     );
     let method = method.to_owned();
     let principal = peer.principal.as_str().to_owned();
+    let desktop = peer.user_session == super::UserSessionKind::DesktopCapability;
     let is_add = method == "project.add";
     let removed = (method == "project.remove")
         .then(|| {
@@ -378,6 +410,7 @@ pub(crate) async fn dispatch(
     .await
     {
         Ok(r) => {
+            let r = name_nested(r, desktop);
             if r.is_ok() && changes_config {
                 if let Some(host) = &state.saqr {
                     host.settings_changed.notify_one();
@@ -480,6 +513,42 @@ mod discovery_log_tests {
             discovery_not_run(&Err(off)).unwrap(),
             "WORKFLOW.SHARED_FLOW.DISABLED"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod nested_tests {
+    use super::{name_nested, RpcError};
+    use serde_json::json;
+    use tamma_core::ErrorCode;
+
+    /// Only Tamma Desktop learns which nested repository stopped a merge or kept a checkout.
+    #[test]
+    fn only_desktop_gets_the_names_of_nested_repositories() {
+        let reply = || {
+            Ok(
+                json!({"outcomes": [{"detail": {"reason": "kept", (tamma_threads::NESTED): "\"n\""}}]}),
+            )
+        };
+        let shown = name_nested(reply(), true).unwrap();
+        assert_eq!(
+            shown["outcomes"][0]["detail"][tamma_threads::NESTED],
+            "\"n\""
+        );
+        let shown = name_nested(reply(), false).unwrap();
+        assert_eq!(shown["outcomes"][0]["detail"], json!({"reason": "kept"}));
+
+        let refused = || {
+            let data = json!({"code": "C", (tamma_threads::NESTED): "\"n\""});
+            Err(RpcError::new(ErrorCode::Conflict, "Nothing was merged").with_data(data))
+        };
+        let e = name_nested(refused(), true).unwrap_err();
+        assert_eq!(e.message, "Nothing was merged (\"n\")");
+        assert_eq!(e.data, Some(json!({"code": "C"})));
+        let e = name_nested(refused(), false).unwrap_err();
+        assert_eq!(e.message, "Nothing was merged");
+        assert_eq!(e.data, Some(json!({"code": "C"})));
     }
 }
 

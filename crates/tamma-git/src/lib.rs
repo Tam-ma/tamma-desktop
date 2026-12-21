@@ -17,6 +17,7 @@
 //!   own commits (names only).
 //! * [`repo_guard`] — what an agent's checkout may make git run (its git folders and own
 //!   settings), for `git-commit-push`.
+//! * [`nested`] — repositories nested in a checkout: read and staged without running theirs.
 //! * [`hook_setup`] — the project's hooks, and whether an agent changed them.
 //! * [`init`] — `git init` in a folder the person asked to make a repository (never on its own).
 //! * [`repos`] — `repos.find`, the bounded search for a project's repositories (flow parameters,
@@ -31,6 +32,7 @@ pub mod error;
 pub mod hook_setup;
 pub mod hygiene;
 pub mod init;
+pub mod nested;
 pub mod observe;
 pub mod reconcile;
 pub mod registry;
@@ -66,7 +68,7 @@ pub use runner::{Git, ResolvedRef};
 pub use setup::{port_base, SetupNotifier, SetupPlan, SetupResolver, SetupStatus};
 pub use sync::BranchSyncOutcome;
 pub use worktrees::{
-    dir_size_excluding_git, ready_to_merge_message, CreateOptions, CreateRequest, Landing,
+    dir_size_excluding_git, ready_to_merge_message, CreateOptions, CreateRequest, Dirt, Landing,
     MergeBack, RemoveOptions, RemoveOutcome, RootBlock, RootUpdate, WorktreeSize, WorktreeStatus,
     MAX_SIZE_WALK_ENTRIES,
 };

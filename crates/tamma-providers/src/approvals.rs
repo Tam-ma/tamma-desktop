@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 pub use tamma_decide::governance::is_governance_command;
 use tamma_decide::governance::{is_env_assignment, is_tamma_binary};
+use tamma_decide::matrix::InheritedEnv;
 
 use std::sync::Arc;
 use tamma_decide::{
@@ -300,6 +301,16 @@ pub struct ReadPolicy {
     /// and eligible for the active session's own read-only `tool-results/` carve-out.
     #[serde(default, skip)]
     pub claude_config_dir: Option<PathBuf>,
+    /// The environment the agent's shell inherits, as the turn's launch recorded it: its
+    /// `LaunchEnv` together with this process's own
+    /// ([`crate::driver::TurnExecutionContext::record_inherited_env`]). `None` before a launch
+    /// recorded one: [`Self::shell_env`] then gives this process's environment.
+    #[serde(default, skip)]
+    pub inherited_env: Option<tamma_decide::matrix::InheritedEnv>,
+    /// This process's environment, read once for this policy when no launch recorded one
+    /// ([`Self::shell_env`]).
+    #[serde(skip)]
+    pub process_env: ProcessEnvMemo,
     /// Active provider harness session ID for this turn (e.g. Claude Code's `session_id` from
     /// `TurnEvent::SessionStarted`). Used solely to allow read-only access to this session's own
     /// `tool-results/` spill directory under `~/.claude*/projects/<project>/<session>/tool-results`
@@ -343,7 +354,35 @@ impl PartialEq for ListenerProbeRef {
 
 impl Eq for ListenerProbeRef {}
 
+/// This process's environment, read at most once for a policy: a policy decides many calls, each
+/// with several rules that read the environment. Never serialized, and no part of a policy's
+/// equality.
+#[derive(Debug, Clone, Default)]
+pub struct ProcessEnvMemo(pub(crate) std::sync::OnceLock<tamma_decide::matrix::InheritedEnv>);
+
+impl PartialEq for ProcessEnvMemo {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ProcessEnvMemo {}
+
 impl ReadPolicy {
+    /// The environment the agent's shell inherits ([`Self::inherited_env`]); this process's own
+    /// when no launch recorded one, as the classifier read it before it took one. Either way
+    /// shared, never rebuilt per call.
+    pub fn shell_env(&self) -> tamma_decide::matrix::InheritedEnv {
+        match &self.inherited_env {
+            Some(env) => env.clone(),
+            None => self
+                .process_env
+                .0
+                .get_or_init(tamma_decide::matrix::InheritedEnv::of_this_process)
+                .clone(),
+        }
+    }
+
     /// Whether this turn has at least one runtime-validated confirmed command or unchanged
     /// pinned project check eligible for `test.run` under `root` (calling the exact
     /// [`Self::confirmed_commands`] filter that runtime enforcement uses).
@@ -546,13 +585,14 @@ impl ReadPolicy {
         let in_scope =
             || !missing_mounted_scratch && self.scope_kind(root, eff_req) != ScopeKind::OutOfScope;
         let tool_kind = ToolKind::classify(&req.tool_name);
-        let operation = classify_tool_operation(tool_kind, eff_req);
+        let operation = classify_tool_operation(tool_kind, eff_req, &self.shell_env());
         let mut match_ctx = match (&canonical_root, &validated_cwd) {
             (Some(r), Some(cwd)) => MatchContext::for_run(root.unwrap_or(r)).with_cwd(cwd),
             (Some(r), None) => MatchContext::for_run(root.unwrap_or(r)),
             _ => MatchContext::default(),
         }
         .with_read_roots(readable_roots.clone())
+        .with_inherited_env(self.shell_env())
         .with_test_commands(self.commands.clone())
         .with_run_commits(self.revisions.clone())
         .with_sandbox_verified(eff_sandbox)
@@ -1121,7 +1161,9 @@ impl ReadPolicy {
                     && canonical_root
                         .as_ref()
                         .zip(validated_cwd.as_ref())
-                        .is_some_and(|(r, cwd)| shell_mentions_protected_dep_path(r, cwd, command));
+                        .is_some_and(|(r, cwd)| {
+                            shell_mentions_protected_dep_path(r, cwd, command, &self.shell_env())
+                        });
                 if mutates_protected_dep {
                     let raised = classify_call(
                         matrix,
@@ -1278,7 +1320,9 @@ impl ReadPolicy {
         // A file Tamma wrote a secret into, a credential variable Tamma injected into the agent
         // (`printenv`, `$GLM_API_KEY`), or a secret file the matrix's rules don't name: always
         // `fs.read.secrets`, which asks at every dial (the secret guard knows these at run time).
-        let (entry, mut abstract_view) = if !entry.is_always_human() && reads_secret_file(eff_req) {
+        let (entry, mut abstract_view) = if !entry.is_always_human()
+            && reads_secret_file(eff_req, &self.shell_env())
+        {
             let cls = classify_call(
                 matrix,
                 &match_ctx,
@@ -1384,7 +1428,7 @@ impl ReadPolicy {
         let request_in_scope =
             if own.is_none() && matches!(req.tool_name.as_str(), "Bash" | "shell") {
                 !missing_mounted_scratch
-                    && !reads_secret_file(eff_req)
+                    && !reads_secret_file(eff_req, &self.shell_env())
                     && !entry.out_of_scope
                     && shell_stays_in
             } else {
@@ -1538,7 +1582,9 @@ impl ReadPolicy {
                     self.effective_sandbox_verified(req),
                 )
             }
-            None => MatchContext::default().with_net(self.net.policy()),
+            None => MatchContext::default()
+                .with_inherited_env(self.shell_env())
+                .with_net(self.net.policy()),
         };
         tamma_decide::matrix::shell_net_parts(command, &ctx)
     }
@@ -1653,7 +1699,7 @@ impl ReadPolicy {
         {
             return None;
         }
-        let parts = tamma_decide::matrix::shell_parts(command, Some(&root))?;
+        let parts = tamma_decide::matrix::shell_parts(command, Some(&root), &self.shell_env())?;
         let [part] = parts.as_slice() else {
             return None;
         };
@@ -2162,7 +2208,8 @@ impl ReadPolicy {
         let Some(command) = req.input["command"].as_str() else {
             return true;
         };
-        let Some(parts) = tamma_decide::matrix::shell_parts(command, Some(&cwd)) else {
+        let Some(parts) = tamma_decide::matrix::shell_parts(command, Some(&cwd), &self.shell_env())
+        else {
             return true;
         };
         let scratch = self.validated_scratch(&root);
@@ -2180,6 +2227,7 @@ impl ReadPolicy {
             .map(|s| self.scratch_dir.as_deref().unwrap_or(s));
         let mut ctx = MatchContext::for_run(run.unwrap_or(&cwd))
             .with_cwd(&cwd)
+            .with_inherited_env(self.shell_env())
             .with_sandbox_verified(editing.effective_sandbox_verified(req))
             .with_net(self.net.policy());
         if let Some(raw) = run {
@@ -2243,6 +2291,7 @@ impl ReadPolicy {
         let empty_run = cwd.join(".tamma-no-temp-folder");
         let mut ctx = MatchContext::for_run(run.unwrap_or(&empty_run))
             .with_cwd(cwd)
+            .with_inherited_env(self.shell_env())
             .with_run_commits(self.revisions.clone())
             .with_sandbox_verified(editing.effective_sandbox_verified(req))
             .with_net(self.net.policy());
@@ -2298,7 +2347,7 @@ impl ReadPolicy {
         req: &ApprovalRequest,
     ) -> Option<(Classification, String)> {
         let command = req.input["command"].as_str()?;
-        if is_governance_command(command)
+        if is_governance_command(command, &self.shell_env())
             || shell_forces_human(req)
             || !posix_shell(req)
             || self.check_review(Some(root), req).is_some()
@@ -2330,7 +2379,7 @@ impl ReadPolicy {
     }
 
     fn scope_kind(&self, root: Option<&Path>, req: &ApprovalRequest) -> ScopeKind {
-        if reads_secret_file(req) {
+        if reads_secret_file(req, &self.shell_env()) {
             return ScopeKind::OutOfScope;
         }
         let Some(raw_root) = root else {
@@ -2712,6 +2761,7 @@ impl ReadPolicy {
         let mut ctx = MatchContext::for_run(raw_root)
             .with_cwd(cwd)
             .with_oldpwd(self.shell_oldpwd.as_deref())
+            .with_inherited_env(self.shell_env())
             .with_read_roots(roots.iter().cloned())
             .with_test_commands(self.confirmed_commands(root))
             .with_run_commits(self.revisions.clone())
@@ -2795,7 +2845,7 @@ impl ReadPolicy {
             }
         }
         if command.contains("curl") || command.contains("wget") {
-            for (host, ips) in resolve_http_hostnames_bounded(command) {
+            for (host, ips) in resolve_http_hostnames_bounded(command, &ctx.inherited_env) {
                 ctx = ctx.with_resolved_host(host, ips);
             }
         }
@@ -2806,7 +2856,7 @@ impl ReadPolicy {
     /// A Tamma governance command is `governance.change` (101).
     fn classify_shell(&self, ctx: &MatchContext, command: &str) -> Classification {
         let matrix = shipped_matrix();
-        if is_governance_command(command) {
+        if is_governance_command(command, &self.shell_env()) {
             return classify_call(
                 matrix,
                 ctx,
@@ -2949,7 +2999,7 @@ impl ReadPolicy {
             ctx = ctx.sharing_out_of_time_with(sink);
         }
         let cls = self.classify_shell(&ctx, command);
-        if ambiguous_backslash(&without_data_heredocs(command)) {
+        if ambiguous_backslash(&without_data_heredocs(command, &self.shell_env())) {
             return (cls, Some(AskReason::ShellOutsideCheckout));
         }
         if self.git_out_of_scope(root, cwd, command, &roots) {
@@ -2958,7 +3008,8 @@ impl ReadPolicy {
         // Inspect both sides of any patch-showing `git show`/`git diff`/`git log` (including
         // deleted or historical files no longer in `.git/index`) so a commit deletion patch can
         // never reveal a secret file.
-        let patch_secret = git_command_patch_secret_status(root, cwd, command, &roots);
+        let patch_secret =
+            git_command_patch_secret_status(root, cwd, command, &roots, &self.shell_env());
         if patch_secret == GitPatchSecretCheck::Sensitive
             || (patch_secret == GitPatchSecretCheck::Unverifiable && cls.level < 85)
         {
@@ -2992,7 +3043,7 @@ impl ReadPolicy {
                 id: "fs.read".into(),
             },
         );
-        let git_dirs = git_target_dirs(root, cwd, command, &roots);
+        let git_dirs = git_target_dirs(root, cwd, command, &roots, &self.shell_env());
         let mut index_secret = None;
         let mut lowerable = |p: &tamma_decide::matrix::PartDecision| {
             if p.level <= read.level {
@@ -3053,7 +3104,7 @@ impl ReadPolicy {
     /// `-C <dir>` is allowed when `<dir>` resolves cleanly inside `root` or (for read-only
     /// subcommands of the same repository) inside one of `roots`.
     fn git_out_of_scope(&self, root: &Path, cwd: &Path, command: &str, roots: &[PathBuf]) -> bool {
-        let Some(argvs) = shell_part_argvs(command) else {
+        let Some(argvs) = shell_part_argvs(command, &self.shell_env()) else {
             return false;
         };
         let extra = Readable::new(roots, &self.revisions);
@@ -3220,7 +3271,8 @@ impl ReadPolicy {
         let mut confirmable = true;
         // Every command the request runs, as the shell parts read it (subshells and `bash -c`
         // opened), and as the plain list reads it.
-        let mut argvs: Vec<Vec<String>> = shell_part_argvs(command).unwrap_or_default();
+        let mut argvs: Vec<Vec<String>> =
+            shell_part_argvs(command, &self.shell_env()).unwrap_or_default();
         for (_, stages) in command_list(command, true).unwrap_or_default() {
             if let Some(argv) = stages.first().and_then(|s| shlex::split(s)) {
                 if !argvs.contains(&argv) {
@@ -3506,8 +3558,13 @@ fn targets_protected_dep_path(root: &Path, cwd: &Path, arg: &str) -> bool {
     is_protected_dep_path(Path::new(trimmed))
 }
 
-fn shell_mentions_protected_dep_path(root: &Path, cwd: &Path, command: &str) -> bool {
-    if let Some(argvs) = shell_part_argvs(command) {
+fn shell_mentions_protected_dep_path(
+    root: &Path,
+    cwd: &Path,
+    command: &str,
+    env: &InheritedEnv,
+) -> bool {
+    if let Some(argvs) = shell_part_argvs(command, env) {
         for argv in argvs {
             for w in argv {
                 if targets_protected_dep_path(root, cwd, &w) {
@@ -3935,8 +3992,11 @@ fn same_command(confirmed: &[String], argv: &[String]) -> bool {
 /// The shell text #315's readers (its floor, its backslash check) and the governance check
 /// read: the command with each heredoc that is only data taken out by #320's normalizer (#353),
 /// or the command as written when the normalizer does not read it, which fails closed as before.
-pub(crate) fn without_data_heredocs(command: &str) -> std::borrow::Cow<'_, str> {
-    match shell_without_data_heredocs(command) {
+pub(crate) fn without_data_heredocs<'a>(
+    command: &'a str,
+    env: &InheritedEnv,
+) -> std::borrow::Cow<'a, str> {
+    match shell_without_data_heredocs(command, env) {
         Some(data) if !data.bodies.is_empty() => std::borrow::Cow::Owned(data.text),
         _ => std::borrow::Cow::Borrowed(command),
     }
@@ -6569,9 +6629,15 @@ fn same_git_common_dir(a: &Path, b: &Path) -> bool {
 
 /// Every directory a git subcommand in `command` inspects (always includes `cwd`, plus any
 /// `-C <dir>` target inside `root` or `roots`).
-fn git_target_dirs(root: &Path, cwd: &Path, command: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
+fn git_target_dirs(
+    root: &Path,
+    cwd: &Path,
+    command: &str,
+    roots: &[PathBuf],
+    env: &InheritedEnv,
+) -> Vec<PathBuf> {
     let mut dirs = vec![cwd.to_path_buf()];
-    let Some(argvs) = shell_part_argvs(command) else {
+    let Some(argvs) = shell_part_argvs(command, env) else {
         return dirs;
     };
     for argv in &argvs {
@@ -6628,8 +6694,9 @@ fn git_command_patch_secret_status(
     cwd: &Path,
     command: &str,
     roots: &[PathBuf],
+    env: &InheritedEnv,
 ) -> GitPatchSecretCheck {
-    let Some(argvs) = shell_part_argvs(command) else {
+    let Some(argvs) = shell_part_argvs(command, env) else {
         return GitPatchSecretCheck::Clean;
     };
     let mut worst = GitPatchSecretCheck::Clean;
@@ -7290,9 +7357,9 @@ pub const SECRET_FILE_READ_KEY: &str = "fs.read.secrets";
 /// glob counts only when it is aimed at secret material: it can match a file Tamma wrote a
 /// secret into, or only secret file names (`.dev.var?`). General globs (`./*`, `src/*`, `.*`)
 /// are left to the matrix's own path and glob rules.
-pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
+pub fn reads_secret_file(req: &ApprovalRequest, env: &InheritedEnv) -> bool {
     let req = &*crate::tool_actions::canonical(req);
-    names_secret(req, &concrete_secret, &concrete_secret)
+    names_secret(req, env, &concrete_secret, &concrete_secret)
 }
 
 /// [`reads_secret_file`], each path the call names also judged where it lands (#1021): the
@@ -7314,7 +7381,11 @@ pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
 /// names something that exists. So a bare `.ssh` in a message is no path, but a secret folder's
 /// path in prose (`git commit -m "fix ~/.ssh/config"`) is refused: the safe side, which the
 /// agent can reword around.
-pub fn reads_secret_file_in(root: Option<&Path>, req: &ApprovalRequest) -> bool {
+pub fn reads_secret_file_in(
+    root: Option<&Path>,
+    req: &ApprovalRequest,
+    env: &InheritedEnv,
+) -> bool {
     let req = &*crate::tool_actions::canonical(req);
     let roots: Vec<PathBuf> = root
         .into_iter()
@@ -7371,9 +7442,12 @@ pub fn reads_secret_file_in(root: Option<&Path>, req: &ApprovalRequest) -> bool 
                     .any(|real| secret_here(&real))
         })
     };
-    names_secret(req, &|p| concrete_secret(p) || secret_path(p, true), &|p| {
-        concrete_secret(p) || secret_path(p, p.contains(['/', '\\']))
-    })
+    names_secret(
+        req,
+        env,
+        &|p| concrete_secret(p) || secret_path(p, true),
+        &|p| concrete_secret(p) || secret_path(p, p.contains(['/', '\\'])),
+    )
 }
 
 /// A path with its `.` and `..` parts resolved by name, as written (a `..` past its start is
@@ -7435,6 +7509,7 @@ fn landing(path: &Path, hops: u8) -> Option<PathBuf> {
 /// variables Tamma injected.
 fn names_secret(
     req: &ApprovalRequest,
+    env: &InheritedEnv,
     secret_path: &dyn Fn(&str) -> bool,
     word: &dyn Fn(&str) -> bool,
 ) -> bool {
@@ -7477,7 +7552,7 @@ fn names_secret(
     // parameter expansions stay visible to `reads_secret_env`.
     ["command", "cmd"].iter().any(|k| {
         req.input[*k].as_str().is_some_and(|c| {
-            let (stripped, unquoted_expansions) = match shell_without_data_heredocs(c) {
+            let (stripped, unquoted_expansions) = match shell_without_data_heredocs(c, env) {
                 Some(data) if !data.bodies.is_empty() => {
                     (std::borrow::Cow::Owned(data.text), data.unquoted_expansions)
                 }
@@ -7579,26 +7654,35 @@ fn without_shell_comments(command: &str) -> std::borrow::Cow<'_, str> {
 pub fn p4_facts(
     req: &ApprovalRequest,
     baseline: Disposition,
+    env: &InheritedEnv,
 ) -> (Disposition, ToolKind, ToolOperation) {
     let req = &*crate::tool_actions::canonical(req);
     let is_gov_shell = (matches!(req.tool_name.as_str(), "shell" | "Bash")
         && req.input["command"]
             .as_str()
-            .is_some_and(is_governance_command))
-        || reads_secret_file(req);
+            .is_some_and(|c| is_governance_command(c, env)))
+        || reads_secret_file(req, env);
     let baseline = if is_gov_shell && baseline == Disposition::Run {
         Disposition::Ask
     } else {
         baseline
     };
     let tool_kind = ToolKind::classify(&req.tool_name);
-    (baseline, tool_kind, classify_tool_operation(tool_kind, req))
+    (
+        baseline,
+        tool_kind,
+        classify_tool_operation(tool_kind, req, env),
+    )
 }
 
-fn classify_tool_operation(tool_kind: ToolKind, req: &ApprovalRequest) -> ToolOperation {
+fn classify_tool_operation(
+    tool_kind: ToolKind,
+    req: &ApprovalRequest,
+    env: &InheritedEnv,
+) -> ToolOperation {
     if tool_kind == ToolKind::Shell {
         let cmd = req.input["command"].as_str().unwrap_or("");
-        if is_governance_command(cmd) {
+        if is_governance_command(cmd, env) {
             return ToolOperation::OtherShell;
         }
         let mut words: Vec<String> = cmd.split_whitespace().map(str::to_owned).collect();
@@ -7648,8 +7732,9 @@ impl ApprovalReview {
         req: &ApprovalRequest,
         baseline: Disposition,
         autonomy_level: u8,
+        env: &InheritedEnv,
     ) -> Self {
-        let (baseline, tool_kind, operation) = p4_facts(req, baseline);
+        let (baseline, tool_kind, operation) = p4_facts(req, baseline, env);
         let mut point = DecisionPoint::new("P4");
         engine.configure(&mut point);
         let mut review = Self {
@@ -7746,14 +7831,14 @@ impl ApprovalReview {
 /// Extracts up to 4 unique non-literal hostnames from `curl`/`wget` segments in `command` for
 /// decision-time DNS resolution, preserving any trailing dot so system resolvers do not append
 /// search suffixes to an explicit FQDN.
-fn extract_http_dns_query_hosts(command: &str) -> Vec<String> {
+fn extract_http_dns_query_hosts(command: &str, env: &InheritedEnv) -> Vec<String> {
     use std::collections::BTreeSet;
     use tamma_decide::matrix::local_hosts::{analyze_curl, analyze_wget, UrlHostClass};
 
     const MAX_HOSTS: usize = 4;
 
     let mut hosts: BTreeSet<String> = BTreeSet::new();
-    for raw_argv in tamma_decide::matrix::shell_part_argvs(command)
+    for raw_argv in tamma_decide::matrix::shell_part_argvs(command, env)
         .into_iter()
         .flatten()
     {
@@ -7799,13 +7884,16 @@ fn extract_http_dns_query_hosts(command: &str) -> Vec<String> {
 /// Resolves non-literal hostnames referenced by `curl`/`wget` segments in `command` within a
 /// strict time budget (150 ms total, max 4 unique hosts) so public-looking DNS names resolving to
 /// metadata (101) or LAN/loopback (90) are upgraded at decision time without blocking offline.
-fn resolve_http_hostnames_bounded(command: &str) -> Vec<(String, Vec<std::net::IpAddr>)> {
+fn resolve_http_hostnames_bounded(
+    command: &str,
+    env: &InheritedEnv,
+) -> Vec<(String, Vec<std::net::IpAddr>)> {
     use std::net::{IpAddr, ToSocketAddrs as _};
     use std::time::{Duration, Instant};
 
     const DNS_BUDGET: Duration = Duration::from_millis(150);
 
-    let host_list = extract_http_dns_query_hosts(command);
+    let host_list = extract_http_dns_query_hosts(command, env);
     if host_list.is_empty() {
         return Vec::new();
     }
@@ -8018,7 +8106,11 @@ mod tests {
                 suggestions: None,
                 tool_set: None,
             };
-            classify_tool_operation(ToolKind::Shell, &req)
+            classify_tool_operation(
+                ToolKind::Shell,
+                &req,
+                &tamma_decide::matrix::InheritedEnv::empty_known(),
+            )
         };
         for cmd in [
             "git commit -m x",
@@ -9157,7 +9249,11 @@ mod tests {
                 let r = req(tool, input);
                 // Globs are the matrix's to class; every concrete read is the guard's too.
                 let glob = input.to_string().contains('*');
-                assert_eq!(reads_secret_file(&r), !glob, "{input}");
+                assert_eq!(
+                    reads_secret_file(&r, &tamma_decide::matrix::InheritedEnv::empty_known()),
+                    !glob,
+                    "{input}"
+                );
                 assert!(!policy.in_scope(Some(root.path()), &r), "{input}");
                 let d = policy.classify_decision("p", "r", Some(root.path()), &r);
                 assert!(d.action.primary.is_always_human(), "{input}");
@@ -9203,7 +9299,10 @@ mod tests {
             ("Bash", json!({"command": "(( 1 # )); cat .env"})),
         ] {
             let r = req(tool, &input);
-            assert!(reads_secret_file(&r), "{input}");
+            assert!(
+                reads_secret_file(&r, &tamma_decide::matrix::InheritedEnv::empty_known()),
+                "{input}"
+            );
             let policy = ReadPolicy {
                 dial: 100,
                 worktree_edits: true,
@@ -9221,7 +9320,10 @@ mod tests {
             "ls\n# .env stays out of git\nls src",
         ] {
             assert!(
-                !reads_secret_file(&req("Bash", &json!({"command": input}))),
+                !reads_secret_file(
+                    &req("Bash", &json!({"command": input})),
+                    &tamma_decide::matrix::InheritedEnv::empty_known()
+                ),
                 "{input}"
             );
         }
@@ -9251,7 +9353,13 @@ mod tests {
             ("Read", json!({"file_path": "src/main.rs"})),
             ("Grep", json!({"pattern": "process.env", "path": "src"})),
         ] {
-            assert!(!reads_secret_file(&req(tool, &input)), "{input}");
+            assert!(
+                !reads_secret_file(
+                    &req(tool, &input),
+                    &tamma_decide::matrix::InheritedEnv::empty_known()
+                ),
+                "{input}"
+            );
         }
     }
 
@@ -9266,19 +9374,20 @@ mod tests {
             suggestions: None,
             tool_set: None,
         };
+        let env = tamma_decide::matrix::InheritedEnv::empty_known();
         for input in [
             json!({"changes": [{"path": ".env", "kind": {"type": "add"}}]}),
             json!({"changes": [{"path": "notes.txt", "kind": {"type": "update", "move_path": ".env"}}]}),
             json!({"changes": [{"path": "notes.txt", "kind": {"type": "update", "movePath": ".env"}}]}),
             json!({"changes": [{"path": "src/a.rs"}, {"path": ".env"}]}),
         ] {
-            assert!(reads_secret_file(&patch(&input)), "{input}");
+            assert!(reads_secret_file(&patch(&input), &env), "{input}");
         }
         for input in [
             json!({"changes": [{"path": "src/a.rs", "kind": {"type": "add"}}]}),
             json!({"changes": [{"path": ".env.example"}]}),
         ] {
-            assert!(!reads_secret_file(&patch(&input)), "{input}");
+            assert!(!reads_secret_file(&patch(&input), &env), "{input}");
         }
         // A multi-edit's edits may each name a file.
         let multi = |input: serde_json::Value| ApprovalRequest {
@@ -9290,17 +9399,24 @@ mod tests {
             let mut edit = json!({"old_string": "a", "new_string": "b"});
             edit[key] = json!(".env");
             assert!(
-                reads_secret_file(&multi(json!({"file_path": "notes.txt", "edits": [edit]}))),
+                reads_secret_file(
+                    &multi(json!({"file_path": "notes.txt", "edits": [edit]})),
+                    &env,
+                ),
                 "{key}"
             );
         }
-        assert!(!reads_secret_file(&multi(json!({"file_path": "notes.txt",
-            "edits": [{"old_string": "a", "new_string": "b"}]}))));
+        assert!(!reads_secret_file(
+            &multi(json!({"file_path": "notes.txt",
+            "edits": [{"old_string": "a", "new_string": "b"}]})),
+            &env,
+        ));
     }
 
     /// #1021: the floor's secret folders are the matrix's own lists, on the path as written.
     #[test]
     fn a_write_into_a_secret_folder_reaches_a_secret() {
+        let env = tamma_decide::matrix::InheritedEnv::empty_known();
         let call = |tool: &str, input: serde_json::Value| ApprovalRequest {
             request_id: "r".into(),
             tool_name: tool.into(),
@@ -9320,7 +9436,7 @@ mod tests {
             // A public key is no secret by its name, but a secret folder holds it.
             "~/.ssh/id_rsa.pub",
         ] {
-            assert!(reads_secret_file_in(None, &write(path)), "{path}");
+            assert!(reads_secret_file_in(None, &write(path), &env), "{path}");
         }
         for path in [
             "id_rsa.pub",
@@ -9328,17 +9444,19 @@ mod tests {
             ".kube/notes.txt",
             ".env.example",
         ] {
-            assert!(!reads_secret_file_in(None, &write(path)), "{path}");
+            assert!(!reads_secret_file_in(None, &write(path), &env), "{path}");
         }
         // A word of a command is a path by its folders only when it has a separator.
         let bash = |command: &str| call("Bash", json!({"command": command}));
         assert!(reads_secret_file_in(
             None,
-            &bash("echo k >> ~/.ssh/authorized_keys")
+            &bash("echo k >> ~/.ssh/authorized_keys"),
+            &env,
         ));
         assert!(!reads_secret_file_in(
             None,
-            &bash("git commit -m 'fix .ssh handling'")
+            &bash("git commit -m 'fix .ssh handling'"),
+            &env,
         ));
         // A general glob is left to the matrix: only one aimed at secret material counts.
         for command in [
@@ -9348,13 +9466,17 @@ mod tests {
             "cat cfg/*.json",
             "ls **",
         ] {
-            assert!(!reads_secret_file_in(None, &bash(command)), "{command}");
+            assert!(
+                !reads_secret_file_in(None, &bash(command), &env),
+                "{command}"
+            );
         }
         // A secret folder's path in prose is refused: the safe side, which the agent can
         // reword around.
         assert!(reads_secret_file_in(
             None,
-            &bash("git commit -m \"fix ~/.ssh/config\"")
+            &bash("git commit -m \"fix ~/.ssh/config\""),
+            &env,
         ));
         // A harness's own spellings of a path and a command, read raw when the gate has no
         // shape for the call (here: two folders that disagree).
@@ -9364,21 +9486,27 @@ mod tests {
         };
         assert!(reads_secret_file_in(
             None,
-            &acp(json!({"locations": [{"path": ".env"}], "cwd": "a", "workdir": "b"}))
+            &acp(json!({"locations": [{"path": ".env"}], "cwd": "a", "workdir": "b"})),
+            &env,
         ));
         for key in ["filePath", "paths"] {
             let mut input = json!({"content": "x"});
             input[key] = json!(".env");
-            assert!(reads_secret_file_in(None, &call("Write", input)), "{key}");
+            assert!(
+                reads_secret_file_in(None, &call("Write", input), &env),
+                "{key}"
+            );
         }
         assert!(reads_secret_file_in(
             None,
-            &call("Bash", json!({"cmd": "cat .env"}))
+            &call("Bash", json!({"cmd": "cat .env"})),
+            &env,
         ));
         // A call the gate has no shape for may carry search text in `patterns`: no path.
         assert!(!reads_secret_file_in(
             None,
-            &call("websearch", json!({"patterns": ["credentials"]}))
+            &call("websearch", json!({"patterns": ["credentials"]})),
+            &env,
         ));
     }
 
@@ -9387,6 +9515,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_write_through_a_link_reaches_where_it_lands() {
+        let env = tamma_decide::matrix::InheritedEnv::empty_known();
         let dir = tempfile::tempdir().unwrap();
         let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
         let repo = root.join("repo");
@@ -9413,8 +9542,9 @@ mod tests {
         };
         let write = |input: serde_json::Value| call("Write", input);
         let at = |name: &str| repo.join(name).to_string_lossy().into_owned();
-        let secret =
-            |input: serde_json::Value| reads_secret_file_in(Some(repo.as_path()), &write(input));
+        let secret = |input: serde_json::Value| {
+            reads_secret_file_in(Some(repo.as_path()), &write(input), &env)
+        };
         for name in ["link.txt", "keys/authorized_keys", "ghost.txt"] {
             assert!(secret(json!({"file_path": name})), "{name}");
             assert!(secret(json!({"file_path": at(name)})), "{name}");
@@ -9432,7 +9562,7 @@ mod tests {
                 json!({"locations": [{"path": "inner.txt"}], "cwd": "a", "directory": "b"}),
             )
         };
-        assert!(reads_secret_file_in(Some(repo.as_path()), &acp));
+        assert!(reads_secret_file_in(Some(repo.as_path()), &acp, &env));
         // A `..` is judged by name as well as where the system lands it: through a part that
         // isn't there (which the system can't follow) and after a linked folder (where the
         // system goes up from the link's target).
@@ -9452,26 +9582,32 @@ mod tests {
         // With no folder to start from, a relative link is not followed.
         assert!(!reads_secret_file_in(
             None,
-            &write(json!({"file_path": "link.txt"}))
+            &write(json!({"file_path": "link.txt"})),
+            &env,
         ));
         // A word of a command is followed when it names something that is there.
         let bash = |command: &str| {
             reads_secret_file_in(
                 Some(repo.as_path()),
                 &call("Bash", json!({"command": command})),
+                &env,
             )
         };
         assert!(bash("cat link.txt"));
         assert!(bash("echo k >> keys/authorized_keys"));
         assert!(!bash("cat plain.txt"));
         // The guard's own check, with no folder, stays as it was.
-        assert!(!reads_secret_file(&write(json!({"file_path": "link.txt"}))));
+        assert!(!reads_secret_file(
+            &write(json!({"file_path": "link.txt"})),
+            &env,
+        ));
     }
 
     /// #1021: a path below the turn's root is judged from the root down, so a checkout kept
     /// under a secret folder's name is not all secret; one that lands outside it is judged whole.
     #[test]
     fn a_checkout_under_a_secret_folder_is_judged_from_its_root_down() {
+        let env = tamma_decide::matrix::InheritedEnv::empty_known();
         let dir = tempfile::tempdir().unwrap();
         let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
         let repo = root.join(".aws/repo");
@@ -9488,6 +9624,7 @@ mod tests {
                     suggestions: None,
                     tool_set: None,
                 },
+                &env,
             )
         };
         let write = |path: String| call("Write", json!({"file_path": path, "content": "x"}));
@@ -9511,6 +9648,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_windows_spelling_of_a_secret_is_the_secret() {
+        let env = tamma_decide::matrix::InheritedEnv::empty_known();
         let dir = tempfile::tempdir().unwrap();
         let repo = tamma_core::paths::canonicalize(dir.path()).unwrap();
         for name in [".env ", ".env::$DATA", "~\\.ssh.\\authorized_keys"] {
@@ -9522,7 +9660,10 @@ mod tests {
                 suggestions: None,
                 tool_set: None,
             };
-            assert!(reads_secret_file_in(Some(repo.as_path()), &req), "{name}");
+            assert!(
+                reads_secret_file_in(Some(repo.as_path()), &req, &env),
+                "{name}"
+            );
         }
     }
 
@@ -9596,7 +9737,10 @@ mod tests {
         ];
 
         for cmd in cases {
-            assert!(is_governance_command(cmd), "expected governance: {cmd}");
+            assert!(
+                is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::empty_known()),
+                "expected governance: {cmd}"
+            );
             for dial in [0u8, 70, 75, 90, 100] {
                 let policy = ReadPolicy {
                     own_scope: None,
@@ -9635,7 +9779,7 @@ mod tests {
             "tamma status",
         ] {
             assert!(
-                !is_governance_command(safe),
+                !is_governance_command(safe, &tamma_decide::matrix::InheritedEnv::empty_known()),
                 "unexpected governance: {safe}"
             );
         }
@@ -11740,18 +11884,23 @@ mod review_pr320_round4 {
     #[test]
     fn http_dns_query_preserves_trailing_dot_and_skips_localhost() {
         assert_eq!(
-            extract_http_dns_query_hosts("curl -s https://Evil.Example.COM./"),
+            extract_http_dns_query_hosts(
+                "curl -s https://Evil.Example.COM./",
+                &tamma_decide::matrix::InheritedEnv::empty_known()
+            ),
             vec!["evil.example.com.".to_owned()]
         );
         assert_eq!(
             extract_http_dns_query_hosts(
-                "curl -s https://localhost./ && curl -s http://127.0.0.1/"
+                "curl -s https://localhost./ && curl -s http://127.0.0.1/",
+                &tamma_decide::matrix::InheritedEnv::empty_known()
             ),
             Vec::<String>::new()
         );
         assert_eq!(
             extract_http_dns_query_hosts(
-                "curl -s https://api.example.com/ && wget https://api.example.com./"
+                "curl -s https://api.example.com/ && wget https://api.example.com./",
+                &tamma_decide::matrix::InheritedEnv::empty_known()
             ),
             vec!["api.example.com".to_owned(), "api.example.com.".to_owned()]
         );
@@ -11973,7 +12122,7 @@ mod heredoc_data_353 {
             "tee -a src/a.js <<'EOF' >/dev/null\nconst s = 'a\\nb'; // eval `$x`\nEOF",
             "cat >> src/a.js <<EOF\nplain text, eval and node and config\nEOF",
         ] {
-            assert!(!is_governance_command(cmd), "{cmd}");
+            assert!(!is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::empty_known()), "{cmd}");
             assert_eq!(repo.primary(cmd), ("fs.write".to_owned(), Some(25)), "{cmd}");
             assert!(repo.runs(75, cmd), "{cmd}");
             assert!(!repo.runs(20, cmd), "{cmd}");
@@ -12008,7 +12157,10 @@ mod heredoc_data_353 {
             "python3 - <<'EOF'\nconfig = 1\nEOF",
             "cat <<'EOF' | tee x.sh\neval \"$x\"\nEOF",
         ] {
-            assert!(is_governance_command(cmd), "{cmd}");
+            assert!(
+                is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::empty_known()),
+                "{cmd}"
+            );
             assert!(!repo.runs(100, cmd), "{cmd}");
         }
     }
@@ -12019,7 +12171,10 @@ mod heredoc_data_353 {
     fn the_target_decides_a_data_heredoc() {
         let repo = Repo::new();
         let hook = "cat > .git/hooks/pre-commit <<'EOF'\n#!/bin/sh\neval \"$x\"\nEOF";
-        assert!(!is_governance_command(hook));
+        assert!(!is_governance_command(
+            hook,
+            &tamma_decide::matrix::InheritedEnv::empty_known()
+        ));
         assert_eq!(
             repo.primary(hook),
             ("fs.write.git_hooks".to_owned(), Some(90))
@@ -12058,7 +12213,10 @@ mod heredoc_data_353 {
             "tee run.sh <<'EOF'\nT=tamma; $T policy set x\nEOF",
             "cat > a.txt <<'EOF'\nnc -U ~/.tamma/daemon.sock\nEOF",
         ] {
-            assert!(is_governance_command(cmd), "{cmd}");
+            assert!(
+                is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::empty_known()),
+                "{cmd}"
+            );
             assert!(!repo.runs(100, cmd), "{cmd}");
         }
     }
@@ -12074,7 +12232,10 @@ mod heredoc_data_353 {
             "cat > t.js <<'EOF'\neval \"$x\"\nEOF2",
             "cat > t.js <<'EOF'\nconst a = 1;\n",
         ] {
-            assert!(!is_governance_command(cmd), "{cmd}");
+            assert!(
+                !is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::empty_known()),
+                "{cmd}"
+            );
             assert_eq!(repo.primary(cmd).0, "fs.write", "{cmd}");
             assert!(repo.runs(75, cmd), "{cmd}");
         }
@@ -12085,7 +12246,10 @@ mod heredoc_data_353 {
     fn an_unread_heredoc_fails_closed() {
         let repo = Repo::new();
         let cmd = "case x in a) cat > t.js <<'EOF'\neval \"$x\"\nEOF\n;; esac";
-        assert!(is_governance_command(cmd), "{cmd}");
+        assert!(
+            is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::empty_known()),
+            "{cmd}"
+        );
         assert!(!repo.runs(100, cmd), "{cmd}");
         for cmd in [
             "cat > t.js <<EOF\n$(id)\nEOF",
@@ -12167,7 +12331,13 @@ mod heredoc_data_353 {
             ] {
                 assert!(!repo.runs(75, &cmd), "{cmd}");
                 if body.contains("eval") {
-                    assert!(is_governance_command(&cmd), "{cmd}");
+                    assert!(
+                        is_governance_command(
+                            &cmd,
+                            &tamma_decide::matrix::InheritedEnv::empty_known()
+                        ),
+                        "{cmd}"
+                    );
                 }
             }
         }
@@ -12185,17 +12355,26 @@ mod heredoc_data_353 {
             "echo \\é && cat >> src/a.js <<'EOF'\n\\é\nEOF",
             "printf '%s' \"\\é\" > src/é.txt 2>&1",
         ] {
-            assert!(!is_governance_command(cmd), "{cmd}");
+            assert!(
+                !is_governance_command(cmd, &tamma_decide::matrix::InheritedEnv::empty_known()),
+                "{cmd}"
+            );
             let _ = repo.runs(75, cmd);
             let _ = repo.primary(cmd);
-            let _ = without_data_heredocs(cmd);
+            let _ = without_data_heredocs(cmd, &tamma_decide::matrix::InheritedEnv::empty_known());
         }
         assert_eq!(
-            shell_part_argvs("cat \\é.txt"),
+            shell_part_argvs(
+                "cat \\é.txt",
+                &tamma_decide::matrix::InheritedEnv::empty_known()
+            ),
             Some(vec![vec!["cat".to_owned(), "é.txt".to_owned()]])
         );
         assert_eq!(
-            shell_part_argvs("echo \"\\é\" > é.txt"),
+            shell_part_argvs(
+                "echo \"\\é\" > é.txt",
+                &tamma_decide::matrix::InheritedEnv::empty_known()
+            ),
             Some(vec![vec!["echo".to_owned(), "\\é".to_owned()]])
         );
         // The floor's command text is cut on a character boundary.
@@ -12263,6 +12442,9 @@ mod heredoc_data_353 {
 
 pub(crate) mod git_config;
 
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod inherited_env_tests;
 #[cfg(all(test, unix))]
 mod mounted_path_tests;
 #[cfg(test)]
