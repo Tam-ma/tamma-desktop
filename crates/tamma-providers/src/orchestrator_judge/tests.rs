@@ -182,8 +182,8 @@ fn every_named_action_within_the_dial_runs() {
 /// The rules classify a path the list names twice, once as the read the action says and once as
 /// the write that would touch it, and never again: when no write probe is held, the first
 /// probe's classing is the one the record keeps, not a second look at the same call. A replay of
-/// a remembered shape (Layer 3) is this classing alone, so each extra one is time the answer
-/// takes (the replay must stay within 10 ms on the slowest test machine).
+/// a remembered shape (Layer 3) is this classing and little else, so each extra one is time the
+/// answer takes ([`a_replay_takes_no_longer_than_its_own_classings`]).
 #[test]
 fn a_named_path_is_classed_once_as_a_read_and_once_as_a_write() {
     let f = Fixture::new();
@@ -234,6 +234,54 @@ fn a_named_path_is_classed_once_as_a_read_and_once_as_a_write() {
         .map(|t| (t.target.as_str(), t.action.as_str()))
         .collect::<Vec<_>>();
     assert_eq!(kept, [("src/*.txt", "fs.read"), ("src/*.txt", "fs.write")]);
+}
+
+/// A replay of a remembered shape (Layer 3) is the engine's classing of the call's path, once as
+/// a read and once as a write, and nothing that waits. The classings are counted. The time is
+/// held to the same two classings made alone, timed in turn with the replays on this machine, so
+/// a slow machine slows both. Each side is its fastest of eight, since other work on the machine
+/// only adds time. Three times leaves room for the prompt and the list a replay also builds
+/// (about a quarter more than its classings when measured for #779).
+#[test]
+fn a_replay_takes_no_longer_than_its_own_classings() {
+    let f = Fixture::new();
+    let req = bash("frobnicate src/a.txt");
+    let audit = rules(&f.policy, f.root.path(), &req);
+    let ask = ask_for(&f, &req, &audit);
+    let call = |tool: &str, input: serde_json::Value| ApprovalRequest {
+        tool_name: tool.into(),
+        input,
+        ..bash("")
+    };
+    let read = call("Read", json!({"file_path": "src/a.txt"}));
+    let write = call("Write", json!({"file_path": "src/a.txt", "content": ""}));
+    // One decision's view of the disk, as an approval has: each path is looked up once.
+    let _disk = tamma_core::paths::DiskScope::open();
+    let (mut alone, mut replayed) = (Vec::new(), Vec::new());
+    for _ in 0..8 {
+        let started = Instant::now();
+        rules(&f.policy, f.root.path(), &read);
+        rules(&f.policy, f.root.path(), &write);
+        alone.push(started.elapsed());
+
+        let before = crate::orchestrator_route::CLASSED.with(std::cell::Cell::get);
+        let started = Instant::now();
+        let record = replay(&ask, "am-0", &["fs.read"], &["src/a.txt".to_owned()]);
+        replayed.push(started.elapsed());
+        let after = crate::orchestrator_route::CLASSED.with(std::cell::Cell::get);
+        assert_eq!(
+            record.map(|r| r.outcome),
+            Some(JudgeOutcome::Allowed),
+            "the shape is answered from memory"
+        );
+        assert_eq!(after - before, 2, "the path, as a read and as a write");
+    }
+    let (own, best) = (alone.iter().min().unwrap(), replayed.iter().min().unwrap());
+    assert!(
+        *best <= *own * 3,
+        "a replay took {best:?} at best and its classings alone {own:?}: it waits, or does more \
+         than class the path (replays {replayed:?}, classings {alone:?})"
+    );
 }
 
 #[test]

@@ -173,7 +173,7 @@ pub fn default_turn(d: &StepDirective) -> ExactCall {
         role: d.role,
         tier: d.recommended_tier,
         allowed_tools: Vec::new(),
-        max_turns: 1,
+        max_turns: None,
     }
 }
 
