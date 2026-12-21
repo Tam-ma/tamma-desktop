@@ -51,12 +51,32 @@ pub const FAULT_POINTS: &[&str] = &[
     "wake.before_process",
     // Commit an attempt intent but "crash" before the provider turn runs.
     "drive.before_turn",
+    // Commit a child's checkout intent but "crash" before the checkout is made.
+    "checkout.before",
+    // Between the worktree flow's check of a recorded repository and the checkout made from
+    // it (a callback point: see [`Faults::on`]).
+    "checkout.after_recheck",
+    // After agent messaging is worked out for a thread and before the transaction that relies
+    // on it (a callback point: see [`Faults::on`]).
+    "messaging.after_read",
 ];
 
-/// Armed fault points (each hit consumes one arm).
-#[derive(Debug, Default)]
+/// A callback run when its fault point is passed.
+pub type FaultHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Armed fault points (each hit consumes one arm), and callbacks run at a point.
+#[derive(Default)]
 pub struct Faults {
     armed: Mutex<HashMap<String, u32>>,
+    hooks: Mutex<HashMap<String, FaultHook>>,
+}
+
+impl std::fmt::Debug for Faults {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Faults")
+            .field("armed", &self.armed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Faults {
@@ -69,6 +89,27 @@ impl Faults {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(point.to_owned(), times);
+    }
+
+    /// Runs `hook` each time `point` is passed (tests: something changes at that moment).
+    pub fn on(&self, point: &str, hook: FaultHook) {
+        self.hooks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(point.to_owned(), hook);
+    }
+
+    /// Passes `point`: runs its callback, if a test set one.
+    pub(crate) fn pass(&self, point: &str) {
+        let hook = self
+            .hooks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(point)
+            .cloned();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     pub(crate) fn hit(&self, point: &str) -> bool {
@@ -103,6 +144,9 @@ pub struct ThreadsConfig {
     /// Trusted exporter keys for `tamma-local-export-v1` archives.
     pub trusted_import_keys: Vec<TrustedKey>,
     pub faults: Arc<Faults>,
+    /// The worktree flow's plan, which the flow loader checked; `None` (nothing in the app
+    /// hands one over yet) keeps the checkout code below it.
+    pub worktree_flow: Option<tamma_workflows::worktree_flow::Plan>,
 }
 
 impl std::fmt::Debug for ThreadsConfig {
@@ -126,6 +170,7 @@ impl ThreadsConfig {
             auto_drive: true,
             trusted_import_keys: Vec::new(),
             faults: Faults::new(),
+            worktree_flow: None,
         }
     }
 
@@ -543,3 +588,58 @@ pub(crate) fn receipt_store(
 #[cfg(test)]
 #[path = "../tests/unit/interrupted_operations.rs"]
 mod interrupted_operations;
+
+#[cfg(test)]
+mod fault_points {
+    use super::FAULT_POINTS;
+
+    /// Every point the code hits or passes is listed, so a test harness can find it.
+    #[test]
+    fn every_fault_point_in_the_code_is_listed() {
+        // Every source file of the crate, so a fault point added anywhere is seen.
+        fn sources(dir: &std::path::Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(std::fs::read_to_string(&path).unwrap());
+                }
+            }
+        }
+        let mut all = Vec::new();
+        sources(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut all,
+        );
+        assert!(all.len() > 10, "{} source files", all.len());
+        let mut found = Vec::new();
+        for source in &all {
+            for call in [".hit(\"", ".pass(\""] {
+                for (at, _) in source.match_indices(call) {
+                    let rest = &source[at + call.len()..];
+                    if let Some(end) = rest.find('"') {
+                        found.push(rest[..end].to_owned());
+                    }
+                }
+            }
+        }
+        for point in [
+            "checkout.before",
+            "checkout.after_recheck",
+            "drive.before_turn",
+            "messaging.after_read",
+        ] {
+            assert!(
+                found.iter().any(|f| f == point),
+                "{point} is not in the code"
+            );
+        }
+        for point in &found {
+            assert!(
+                FAULT_POINTS.contains(&point.as_str()),
+                "{point} is not listed"
+            );
+        }
+    }
+}
