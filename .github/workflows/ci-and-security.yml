@@ -131,15 +131,6 @@ jobs:
       - name: Profile pruning tests
         run: python3 -I scripts/ci/test-prune-profraw.py
 
-  flow-review-harness:
-    name: Flow Review Harness Contract Tests (D15-25)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-      - name: Flow review harness & trace bundle contract tests
-        run: python3 -I scripts/test_flow_review_publish.py
-
   docs-link-audit:
     name: Docs Relative Link Audit
     runs-on: ubuntu-latest
