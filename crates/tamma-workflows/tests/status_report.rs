@@ -392,7 +392,8 @@ fn a_project_the_person_does_not_have_starts_no_flow() {
     }
 }
 
-/// #967 review, item 5: a status primitive runs once a flow; a second one is refused by name.
+/// #967 review, item 5: a status primitive runs once a flow (as every primitive does); a second
+/// one is refused by name.
 #[test]
 fn a_status_primitive_named_twice_is_refused() {
     let text = edited(|f| {
@@ -403,7 +404,7 @@ fn a_status_primitive_named_twice_is_refused() {
     });
     assert_eq!(
         refused(&text),
-        "step read_again (status.gather) runs a status step the flow already ran"
+        "step read_again: status.gather is already a step of this flow"
     );
 }
 

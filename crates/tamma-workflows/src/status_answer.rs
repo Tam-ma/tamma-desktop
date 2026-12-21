@@ -329,12 +329,11 @@ const fn read_step(
     Primitive {
         id,
         action_key: "fs.read",
+        level: 0,
         mutating: false,
         title,
         outcomes: &[],
         after,
-        // The status steps find each other by what they do.
-        once_per_flow: true,
         needs_own_run,
     }
 }

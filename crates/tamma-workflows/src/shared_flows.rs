@@ -61,6 +61,17 @@ pub const OWN_RUN: &str = "own_run";
 /// (`requires.engine`), and a newer one than this engine is refused.
 pub const ENGINE_API_VERSION: u32 = 2;
 
+/// How a shared flow runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Runs {
+    /// As its own run, started by `workflow.shared.run`.
+    #[default]
+    Workflow,
+    /// Inside another step (a run's or a thread's checkout); never started by itself.
+    Inline,
+}
+
 /// A flow's version, `major.minor.patch`: patch a fix, minor a compatible addition, major a
 /// change to its contract (inputs, outputs, outcomes or step ids).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -191,6 +202,8 @@ pub struct SharedFlow {
     pub id: String,
     pub version: FlowVersion,
     pub requires: Requires,
+    #[serde(default)]
+    pub runs: Runs,
     pub title: String,
     pub description: String,
     /// The step whose output the run delivers, given back by `workflow.shared.run`. A flow
@@ -257,6 +270,9 @@ pub struct Primitive {
     pub action_key: &'static str,
     /// Changes something (asks through its action's gate).
     pub mutating: bool,
+    /// The level `action_key` has in the shipped matrix; a flow whose step's action is not
+    /// there at this level does not load.
+    pub level: u8,
     /// The question a gate shows.
     pub title: &'static str,
     /// Every `outcome` its step can give (a closed set).
@@ -264,14 +280,15 @@ pub struct Primitive {
     /// The primitives whose output this one reads: each must run in an earlier step, or the
     /// definition is refused when it loads.
     pub after: &'static [&'static str],
-    /// Runs at most once a flow: the steps after it find it by what it does.
-    pub once_per_flow: bool,
     /// A flow that calls it answers one start (a question): every trigger must say
     /// `each_start_runs`.
     pub needs_own_run: bool,
 }
 
-/// Every primitive a shared flow can call.
+/// Every primitive a flow that runs as its own run can call. Each step goes through the gate
+/// of its primitive's action (`action_key`, checked against the shipped matrix when a flow
+/// loads). The worktree primitives are in [`WORKTREE_PRIMITIVES`]: they run only inside a
+/// checkout ([`crate::worktree_flow`]), never as a step of a run.
 pub const PRIMITIVES: &[Primitive] = &[
     FIND,
     RECORD,
@@ -285,28 +302,29 @@ pub const PRIMITIVES: &[Primitive] = &[
 
 const FIND: Primitive = Primitive {
     id: "repos.find",
+    level: 0,
     action_key: "platform-task:project.repos.find",
     mutating: false,
     title: "Look for the project's repositories",
     outcomes: &[outcome::FOUND, outcome::FAILED],
     after: &[],
-    once_per_flow: false,
     needs_own_run: false,
 };
 
 const RECORD: Primitive = Primitive {
     id: "repos.record",
+    level: 0,
     action_key: "effect:project.repos.record",
     mutating: true,
     title: "Record the project's repositories?",
     outcomes: &[outcome::RECORDED, outcome::SKIPPED, outcome::FAILED],
     after: &[],
-    once_per_flow: false,
     needs_own_run: false,
 };
 
 const REPORT: Primitive = Primitive {
     id: "repos.report",
+    level: 0,
     action_key: "platform-task:project.repos.find",
     mutating: false,
     title: "Report the project's repositories",
@@ -317,12 +335,99 @@ const REPORT: Primitive = Primitive {
         outcome::FAILED,
     ],
     after: &[],
-    once_per_flow: false,
     needs_own_run: false,
 };
 
+/// The steps of an inline (worktree) flow, in the order they run; it names every one. Each
+/// names the matrix action it is governed by (`action_key`, checked against the shipped matrix
+/// when a flow loads): finding a checkout is a read, reusing or making one makes a checkout
+/// (`worktree.create`). The checkout step that runs them is admitted under that action
+/// (`effect:worktree.create`), not each step on its own.
+pub const WORKTREE_PRIMITIVES: [Primitive; 3] = [
+    Primitive {
+        id: "worktree.status",
+        level: 0,
+        action_key: "worktree.status",
+        mutating: false,
+        title: "Find the checkout already made for this work",
+        // Inline steps give no outcome a trigger could count.
+        outcomes: &[],
+        after: &[],
+        needs_own_run: false,
+    },
+    Primitive {
+        id: "worktree.reuse",
+        level: 20,
+        action_key: "effect:worktree.create",
+        mutating: true,
+        title: "Use the checkout already made for this work?",
+        // Inline steps give no outcome a trigger could count.
+        outcomes: &[],
+        after: &[],
+        needs_own_run: false,
+    },
+    Primitive {
+        id: "worktree.create",
+        level: 20,
+        action_key: "effect:worktree.create",
+        mutating: true,
+        title: "Make a checkout for this work?",
+        // Inline steps give no outcome a trigger could count.
+        outcomes: &[],
+        after: &[],
+        needs_own_run: false,
+    },
+];
+
 pub fn primitive(id: &str) -> Option<&'static Primitive> {
-    PRIMITIVES.iter().find(|p| p.id == id)
+    PRIMITIVES
+        .iter()
+        .chain(&WORKTREE_PRIMITIVES)
+        .find(|p| p.id == id)
+}
+
+/// Whether `p`'s action is in the shipped matrix at the level `p` expects, and changes
+/// something exactly when `p` says it does (the matrix's `read_only` flag).
+fn in_the_matrix(p: &Primitive) -> std::result::Result<(), String> {
+    let matrix = tamma_decide::matrix::shipped_matrix();
+    match matrix.effective_level(p.action_key) {
+        Some((level, _)) if level != p.level => {
+            return Err(format!(
+                "{} goes through {}, which is level {level}, not {}",
+                p.id, p.action_key, p.level
+            ))
+        }
+        Some(_) => {}
+        None => {
+            return Err(format!(
+                "{} goes through {}, which is not an action",
+                p.id, p.action_key
+            ))
+        }
+    }
+    let read_only = matrix.resolve_action(p.action_key).is_some_and(|a| {
+        a.traits
+            .flags
+            .contains(&tamma_decide::matrix::MatrixFlag::ReadOnly)
+    });
+    if read_only == p.mutating {
+        return Err(format!(
+            "{} goes through {}, which {}, but the step says it {}",
+            p.id,
+            p.action_key,
+            if read_only {
+                "only reads"
+            } else {
+                "changes something"
+            },
+            if p.mutating {
+                "changes something"
+            } else {
+                "only reads"
+            },
+        ));
+    }
+    Ok(())
 }
 
 /// A definition that did not load, and why. Only that flow is off.
@@ -352,6 +457,17 @@ impl Loaded {
 
     pub fn broken(&self, id: &str) -> Option<&Broken> {
         self.broken.iter().find(|b| b.id == id)
+    }
+
+    /// The flow `id`, or why there is none: its definition did not load, or no such flow.
+    pub fn get(&self, id: &str) -> std::result::Result<&SharedFlow, String> {
+        // A version that did not load turns the flow off, as `workflow.shared.run` does:
+        // nothing falls back to another version.
+        match (self.broken(id), self.flow(id)) {
+            (Some(off), _) => Err(off.reason.clone()),
+            (None, Some(flow)) => Ok(flow),
+            (None, None) => Err(format!("there is no shared flow {id}")),
+        }
     }
 
     /// The flow a start of `id` runs: none when a version of it did not load (the flow is off).
@@ -537,8 +653,8 @@ fn check(id: &str, text: &str, this_engine: u32) -> std::result::Result<SharedFl
         }
     }
     let mut ids = std::collections::BTreeSet::new();
-    let mut ran = std::collections::BTreeSet::new();
-    let mut last = None;
+    let mut named = std::collections::BTreeSet::new();
+    let mut last: Option<(usize, &Primitive)> = None;
     for stage in &flow.stages {
         let StageDef::Action {
             stage_id,
@@ -551,30 +667,37 @@ fn check(id: &str, text: &str, this_engine: u32) -> std::result::Result<SharedFl
         if !ids.insert(stage_id.as_str()) {
             return Err(format!("step {stage_id} is named twice"));
         }
-        let primitive =
-            check_params(action, params).map_err(|e| format!("step {stage_id}: {e}"))?;
-        // Steps that find each other by what they do (the status steps) run once a flow.
-        if primitive.once_per_flow && ran.contains(primitive.id) {
+        let (at, p) =
+            check_params(flow.runs, action, params).map_err(|e| format!("step {stage_id}: {e}"))?;
+        in_the_matrix(p).map_err(|e| format!("step {stage_id}: {e}"))?;
+        if !named.insert(p.id) {
             return Err(format!(
-                "step {stage_id} ({action}) runs a status step the flow already ran"
+                "step {stage_id}: {action} is already a step of this flow"
             ));
         }
-        if let Some(missing) = primitive.after.iter().find(|p| !ran.contains(*p)) {
+        if let Some(missing) = p.after.iter().find(|r| !named.contains(*r)) {
             return Err(format!(
                 "step {stage_id} ({action}) reads a {missing} step, which must come before it"
             ));
         }
-        ran.insert(primitive.id);
-        last = Some(primitive);
+        if let Some((before, previous)) = last {
+            if at < before {
+                return Err(format!(
+                    "step {stage_id}: {action} runs before {}, so it must come first",
+                    previous.id
+                ));
+            }
+        }
+        last = Some((at, p));
     }
-    let Some(last) = last else {
+    let Some((_, last)) = last else {
         return Err("the flow has no step".into());
     };
     // A flow that answers a question gives each start its own run, on every trigger: one
     // person's question is never answered with another's run.
     if let Some(asks) = PRIMITIVES
         .iter()
-        .find(|p| p.needs_own_run && ran.contains(p.id))
+        .find(|p| p.needs_own_run && named.contains(p.id))
     {
         if let Some((trigger, _)) = flow.triggers.iter().find(|(_, r)| !r.each_start_runs) {
             return Err(format!(
@@ -598,33 +721,63 @@ fn check(id: &str, text: &str, this_engine: u32) -> std::result::Result<SharedFl
             }
         }
     }
+    if flow.runs == Runs::Inline {
+        if let Some(missing) = WORKTREE_PRIMITIVES.iter().find(|p| !named.contains(p.id)) {
+            return Err(format!("the flow has no {} step", missing.id));
+        }
+    }
     Ok(flow)
 }
 
-/// The primitive `action` names, when `params` are what it takes.
-fn check_params(action: &str, params: &Value) -> Result<&'static Primitive> {
-    match action {
-        "repos.find" => params_of::<tamma_git::repos::FindParams>(action, params).map(|_| &FIND),
-        "repos.record" => params_of::<RecordParams>(action, params).map(|_| &RECORD),
-        "repos.report" => params_of::<ReportParams>(action, params).map(|_| &REPORT),
-        "status.classify" => params_of::<crate::status_answer::NoParams>(action, params)
-            .map(|_| &crate::status_answer::CLASSIFY),
-        "status.gather" => params_of::<crate::status_answer::GatherParams>(action, params)
+/// Whether `params` are what the primitive `action` takes, in a flow that runs as `runs`. A
+/// worktree primitive runs only inside a checkout (an inline flow); the others only in a run.
+/// Gives the primitive and the step's place in its flow: a flow's steps run in this order (find, record,
+/// report; classify, gather, reconcile, answer, fix_stale; status, reuse, create).
+fn check_params(runs: Runs, action: &str, params: &Value) -> Result<(usize, &'static Primitive)> {
+    use crate::status_answer as st;
+    use crate::worktree_flow as wt;
+    match (runs, action) {
+        (Runs::Workflow, "repos.find") => {
+            params_of::<tamma_git::repos::FindParams>(action, params).map(|_| (0, &FIND))
+        }
+        (Runs::Workflow, "repos.record") => {
+            params_of::<RecordParams>(action, params).map(|_| (1, &RECORD))
+        }
+        (Runs::Workflow, "repos.report") => {
+            params_of::<ReportParams>(action, params).map(|_| (2, &REPORT))
+        }
+        (Runs::Workflow, "status.classify") => {
+            params_of::<st::NoParams>(action, params).map(|_| (0, &st::CLASSIFY))
+        }
+        (Runs::Workflow, "status.gather") => params_of::<st::GatherParams>(action, params)
             .and_then(|p| p.check().map_err(WorkflowError::invalid))
-            .map(|()| &crate::status_answer::GATHER),
-        "status.reconcile" => params_of::<crate::status_answer::NoParams>(action, params)
-            .map(|_| &crate::status_answer::RECONCILE),
-        "status.answer" => params_of::<crate::status_answer::AnswerParams>(action, params)
+            .map(|()| (1, &st::GATHER)),
+        (Runs::Workflow, "status.reconcile") => {
+            params_of::<st::NoParams>(action, params).map(|_| (2, &st::RECONCILE))
+        }
+        (Runs::Workflow, "status.answer") => params_of::<st::AnswerParams>(action, params)
             .and_then(|p| p.check().map_err(WorkflowError::invalid))
-            .map(|()| &crate::status_answer::ANSWER),
-        "status.fix_stale" => params_of::<crate::status_answer::NoParams>(action, params)
-            .map(|_| &crate::status_answer::FIX_STALE),
-        other => Err(no_primitive(other)),
+            .map(|()| (3, &st::ANSWER)),
+        (Runs::Workflow, "status.fix_stale") => {
+            params_of::<st::NoParams>(action, params).map(|_| (4, &st::FIX_STALE))
+        }
+        (Runs::Inline, "worktree.status") => {
+            params_of::<wt::StatusParams>(action, params).map(|_| (0, &WORKTREE_PRIMITIVES[0]))
+        }
+        (Runs::Inline, "worktree.reuse") => {
+            params_of::<wt::ReuseParams>(action, params).map(|_| (1, &WORKTREE_PRIMITIVES[1]))
+        }
+        (Runs::Inline, "worktree.create") => {
+            params_of::<wt::CreateParams>(action, params).map(|_| (2, &WORKTREE_PRIMITIVES[2]))
+        }
+        (runs, other) => Err(WorkflowError::invalid(format!(
+            "no primitive action named {other} in a flow that runs {}",
+            match runs {
+                Runs::Workflow => "as its own run",
+                Runs::Inline => "inline",
+            }
+        ))),
     }
-}
-
-fn no_primitive(action: &str) -> WorkflowError {
-    WorkflowError::invalid(format!("no primitive action named {action}"))
 }
 
 /// How `repos.record` treats a recorded repository a search no longer finds.
@@ -797,8 +950,7 @@ impl Workflows {
         action: &str,
         params: &Value,
     ) -> Result<Step> {
-        // Each primitive by name, its parameters checked as at load (the run's stored steps
-        // may come from elsewhere); any other action fails the step.
+        check_params(Runs::Workflow, action, params)?;
         match action {
             "repos.find" => self.repos_find(wf, params_of(action, params)?),
             "repos.record" => self.repos_record(wf, &params_of::<RecordParams>(action, params)?),
@@ -824,11 +976,7 @@ impl Workflows {
                 ask.check().map_err(WorkflowError::invalid)?;
                 self.status_answer_step(wf, &stamp(wf), ask)
             }
-            "status.fix_stale" => {
-                params_of::<crate::status_answer::NoParams>(action, params)?;
-                self.status_fix_stale(wf, stage_id, &stamp(wf))
-            }
-            other => Err(no_primitive(other)),
+            _ => self.status_fix_stale(wf, stage_id, &stamp(wf)),
         }
     }
 
@@ -1025,6 +1173,11 @@ impl Workflows {
         let (flow_id, project_id, trigger) =
             (word("flow_id")?, word("project_id")?, word("trigger")?);
         let startable = match flows.startable(flow_id) {
+            Some(flow) if flow.runs == Runs::Inline => {
+                return Err(WorkflowError::invalid(
+                    "this shared flow runs inside a checkout, never by itself",
+                ));
+            }
             Some(flow) => {
                 let rule = flow.triggers.get(trigger).ok_or_else(|| {
                     WorkflowError::invalid("this flow does not start on that trigger")
@@ -1253,6 +1406,78 @@ mod tests {
     }
 
     #[test]
+    fn a_primitive_that_says_it_changes_nothing_where_the_matrix_says_otherwise_is_refused() {
+        // A sample primitive: the read step's action, said to change something.
+        let writes = Primitive {
+            mutating: true,
+            ..WORKTREE_PRIMITIVES[0]
+        };
+        assert!(in_the_matrix(&writes)
+            .unwrap_err()
+            .contains("worktree.status goes through worktree.status, which"));
+        // And the other way: a write said to change nothing.
+        let reads = Primitive {
+            mutating: false,
+            ..WORKTREE_PRIMITIVES[2]
+        };
+        assert!(in_the_matrix(&reads).is_err());
+    }
+
+    #[test]
+    fn every_primitive_is_a_shipped_matrix_action_at_its_level() {
+        for p in PRIMITIVES.iter().chain(&WORKTREE_PRIMITIVES) {
+            assert_eq!(in_the_matrix(p), Ok(()));
+        }
+        let wrong = Primitive {
+            level: 0,
+            ..WORKTREE_PRIMITIVES[2]
+        };
+        assert_eq!(
+            in_the_matrix(&wrong),
+            Err(
+                "worktree.create goes through effect:worktree.create, which is level 20, not 0"
+                    .into()
+            )
+        );
+        let unknown = Primitive {
+            action_key: "worktree.erase",
+            ..WORKTREE_PRIMITIVES[0]
+        };
+        assert!(in_the_matrix(&unknown)
+            .unwrap_err()
+            .contains("not an action"));
+    }
+
+    #[test]
+    fn the_worktree_steps_are_the_worktree_matrix_actions() {
+        let steps: Vec<_> = WORKTREE_PRIMITIVES.iter().map(|p| p.id).collect();
+        assert_eq!(
+            steps,
+            ["worktree.status", "worktree.reuse", "worktree.create"]
+        );
+        let m = tamma_decide::matrix::shipped_matrix();
+        let ids: Vec<_> = WORKTREE_PRIMITIVES
+            .iter()
+            .map(|p| m.canonical_action_id(p.action_key).unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            ["worktree.status", "worktree.create", "worktree.create"]
+        );
+    }
+
+    #[test]
+    fn getting_a_flow_says_why_there_is_none() {
+        let loaded = load(&[("x.y", "{")]);
+        assert!(loaded.get("x.y").unwrap_err().contains("does not parse"));
+        assert!(loaded.get("z.w").unwrap_err().contains("no shared flow"));
+        assert_eq!(
+            load(&[(SAMPLE_ID, SAMPLE)]).get(SAMPLE_ID).unwrap().id,
+            SAMPLE_ID
+        );
+    }
+
+    #[test]
     fn a_bad_definition_is_off_by_itself_and_says_why() {
         let bad_version = discover_with(|f| f["version"] = json!(0));
         let unknown_action = discover_with(|f| f["stages"][1]["action"] = json!("repos.erase"));
@@ -1396,6 +1621,24 @@ mod tests {
     }
 
     #[test]
+    fn a_flow_with_any_broken_version_is_refused_by_get_as_at_the_start() {
+        // A good 1.0.0 and a broken 1.1.0: nothing falls back to the version that loaded.
+        let good = discover_with(|f| f["version"] = json!("1.0.0"));
+        let bad = discover_with(|f| {
+            f["version"] = json!("1.1.0");
+            f["requires"] = json!({"engine": ">=999"});
+        });
+        let loaded = load(&[(SAMPLE_ID, &good), (SAMPLE_ID, &bad)]);
+        let refused = loaded.get(SAMPLE_ID).unwrap_err();
+        assert!(refused.contains("needs engine >=999"), "{refused}");
+        let only_good = load(&[(SAMPLE_ID, &good)]);
+        assert_eq!(
+            only_good.get(SAMPLE_ID).unwrap().version.to_string(),
+            "1.0.0"
+        );
+    }
+
+    #[test]
     fn discovery_carries_the_flows_parameters_not_the_codes_caps() {
         let flow = sample();
         assert_eq!(flow.version.to_string(), "1.0.0");
@@ -1510,6 +1753,78 @@ mod tests {
             .descriptors
             .iter()
             .all(|d| d.key != step.action_key()));
+    }
+
+    #[test]
+    fn a_step_repeated_or_out_of_order_is_refused_by_name() {
+        let worktrees: Value = serde_json::from_str(crate::worktree_flow::SAMPLE).unwrap();
+        let worktrees_with = |edit: &dyn Fn(&mut Vec<Value>)| {
+            let mut flow = worktrees.clone();
+            edit(flow["stages"].as_array_mut().unwrap());
+            flow.to_string()
+        };
+        let renamed = |mut step: Value, id: &str| {
+            step["stage_id"] = json!(id);
+            step
+        };
+        let find_twice = discover_with(|f| {
+            let again = renamed(f["stages"][0].clone(), "find_again");
+            f["stages"].as_array_mut().unwrap().insert(1, again);
+        });
+        let report_first = discover_with(|f| f["stages"].as_array_mut().unwrap().swap(0, 2));
+        let create_twice = worktrees_with(&|s| {
+            let again = renamed(s[2].clone(), "create_again");
+            s.push(again);
+        });
+        let create_first = worktrees_with(&|s| s.swap(0, 2));
+        let no_status = worktrees_with(&|s| {
+            s.remove(0);
+        });
+        let step =
+            |flow: &Value, i: usize| flow["stages"][i]["stage_id"].as_str().unwrap().to_owned();
+        let discover: Value = serde_json::from_str(SAMPLE).unwrap();
+        let cases = [
+            (
+                SAMPLE_ID,
+                find_twice,
+                "step find_again: repos.find is already a step".to_owned(),
+            ),
+            (
+                SAMPLE_ID,
+                report_first,
+                format!(
+                    "step {}: repos.record runs before repos.report",
+                    step(&discover, 1)
+                ),
+            ),
+            (
+                crate::worktree_flow::SAMPLE_ID,
+                create_twice,
+                "step create_again: worktree.create is already a step".to_owned(),
+            ),
+            (
+                crate::worktree_flow::SAMPLE_ID,
+                create_first,
+                format!(
+                    "step {}: worktree.reuse runs before worktree.create",
+                    step(&worktrees, 1)
+                ),
+            ),
+            (
+                crate::worktree_flow::SAMPLE_ID,
+                no_status,
+                "the flow has no worktree.status step".to_owned(),
+            ),
+        ];
+        for (id, text, why) in cases {
+            let off = load(&[(id, &text)]);
+            assert!(off.flow(id).is_none(), "{why}");
+            assert!(
+                off.broken(id).unwrap().reason.contains(&why),
+                "{why}: {:?}",
+                off.broken
+            );
+        }
     }
 
     #[test]

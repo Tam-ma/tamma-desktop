@@ -145,7 +145,7 @@ acts **Tamma itself** performs outside a turn.
 | `restore.rs` | `remove_inside`: 2 fs_write; `restore`: 2 fs_write | none |
 | `secret_hook.rs` | `install_for`: 1 fs_write; `remove`: 1 fs_write; `replace`: 4 fs_write; `save`: 4 fs_write; `write_new`: 1 fs_write | none |
 | `setup.rs` | `append_log`: 2 fs_write; `spawn_deps_install`: 2 fs_write; `spawn_setup`: 2 fs_write | none |
-| `worktrees.rs` | `create_checkout`: 2 fs_write; `remove_inner`: 1 fs_write | none |
+| `worktrees.rs` | `create_checkout_inside`: 2 fs_write; `remove_inner`: 1 fs_write | none |
 
 ## The event store itself: events, projections, blobs, backups
 
