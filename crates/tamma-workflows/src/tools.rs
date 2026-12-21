@@ -1316,20 +1316,7 @@ impl Workflows {
         args: Value,
         claim: Option<&str>,
     ) -> Result<Value> {
-        self.builtin_tool_call_with(caller, tool_name, args, claim, None)
-    }
-
-    /// [`Self::builtin_tool_call`] for a Tamma turn's own call: an `issue.work` it makes is
-    /// refused, in the start's own transaction, while `thread` has an open requirements run
-    /// (#529).
-    pub(crate) fn builtin_tool_call_unless_requirements_open(
-        &self,
-        caller: &ToolCaller,
-        tool_name: &str,
-        args: Value,
-        thread: &str,
-    ) -> Result<Value> {
-        self.builtin_tool_call_with(caller, tool_name, args, None, Some(thread))
+        self.builtin_tool_call_with(caller, tool_name, args, claim)
     }
 
     fn builtin_tool_call_with(
@@ -1338,7 +1325,6 @@ impl Workflows {
         tool_name: &str,
         args: Value,
         claim: Option<&str>,
-        unless_open_on: Option<&str>,
     ) -> Result<Value> {
         let project_id = caller.project_id().to_owned();
         crate::service::stable_id("project_id", &project_id)?;
@@ -1461,7 +1447,7 @@ impl Workflows {
             self.tool_event(caller, tool, json!({"switchKind": result["switch_kind"]}))?;
             result
         } else {
-            self.run_builtin(caller, tool, planned, claim, unless_open_on)?
+            self.run_builtin(caller, tool, planned, claim)?
         };
         Ok(with(base, json!({"status": "completed", "result": result})))
     }
@@ -1576,7 +1562,6 @@ impl Workflows {
         tool: &BuiltinTool,
         planned: Planned,
         claim: Option<&str>,
-        unless_open_on: Option<&str>,
     ) -> Result<Value> {
         let project_id = caller.project_id();
         let ctx = || -> Result<IssueContext> {
@@ -1615,7 +1600,7 @@ impl Workflows {
                 self.tool_event(caller, tool, json!({"issue": found.reference, "comments": found.comments.len(), "linkedPrs": found.linked_prs.len()}))?;
                 Ok(found.to_tool_json())
             }
-            Planned::Work(issue) => self.intake_run(caller, &issue, claim, unless_open_on),
+            Planned::Work(issue) => self.intake_run(caller, &issue, claim),
             Planned::IssueUpdate(issue, change, command_id) => {
                 // A bare number means the project's own tracker; resolve it first so the
                 // intake records below use the same key as the issue they describe.

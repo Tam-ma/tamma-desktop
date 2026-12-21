@@ -1361,16 +1361,24 @@ fn a_wake_up_that_finishes_after_a_switch_does_not_put_the_old_orchestrator_back
     );
 }
 
-/// Each project caps live background threads at `MAX_LIVE_SIDE_QUESTS`, refusing one more with a
-/// clear tool answer, and restart recovery marks interrupted background threads finished so the
-/// slots are freed on reboot.
+/// Each project derives default live background thread concurrency from hardware capacity
+/// (never a hardcoded cap of 4; Lawh D-9), honors user-configured caps (`set_max_concurrent_subthreads`),
+/// refuses one more above the configured cap with a clear tool answer, and frees slots on restart
+/// recovery.
 #[test]
 fn background_threads_are_capped_per_project_and_freed_on_recovery() {
     let (h, repo) = common::Harness::new().with_git();
     let wf = h.open();
     let (quests, _) = recording_host(&wf);
     let root = Some(("proj".to_owned(), repo.to_string_lossy().into_owned()));
-    let cap = tamma_workflows::orc::subthreads::MAX_LIVE_SIDE_QUESTS;
+    // Hardware-derived default is >= 8 (never capped at 4).
+    assert!(
+        wf.max_concurrent_subthreads()
+            >= tamma_workflows::orc::subthreads::MIN_DEFAULT_SUBTHREAD_CONCURRENCY
+    );
+    // Configure an explicit user limit of 4 to verify enforcement + recovery cleanly in one turn.
+    let cap = 4;
+    wf.set_max_concurrent_subthreads(Some(cap));
     let first_batch: Vec<(&str, Value)> = (0..cap)
         .map(|i| {
             (
@@ -1813,7 +1821,8 @@ fn an_erroring_or_panicking_side_quest_still_frees_its_live_slot() {
     let wf = h.open();
     let _ = recording_host(&wf);
     let root = Some(("proj".to_owned(), repo.to_string_lossy().into_owned()));
-    let cap = tamma_workflows::orc::subthreads::MAX_LIVE_SIDE_QUESTS;
+    let cap = 4;
+    wf.set_max_concurrent_subthreads(Some(cap));
 
     // Fill all live slots.
     let batch: Vec<(&str, Value)> = (0..cap)
