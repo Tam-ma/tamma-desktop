@@ -243,6 +243,8 @@ fn no_finding_and_no_loader_reason_quotes_the_value_it_refused() {
         assert!(!out.contains(word), "{code}: {out}");
         let loaded = load(&[("sample.x", &text)]);
         let off = format!("{:?}", loaded.broken("sample.x").unwrap());
+        // A loader reason may name a step by its id (#954's step rules), and quote nothing else.
+        let off = off.replace(&format!("step {word}: "), "step <id>: ");
         assert!(!off.contains(word), "{code}: {off}");
     }
 }
