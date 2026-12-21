@@ -296,6 +296,16 @@ impl MockBrain {
             .insert(id.into(), steps);
     }
 
+    /// Install custom [`StepDirective`]s for a playbook (e.g. D15-2 `review_vote` /
+    /// `output_schema` and D15-2b `labels.write` Brain-supplied `labels`).
+    pub fn set_playbook_directives(&self, id: &str, steps: Vec<StepDirective>) {
+        self.state
+            .lock()
+            .expect("mock state")
+            .playbooks
+            .insert(id.into(), steps.into());
+    }
+
     /// Install where a playbook's verify stages send a failure (`verify` → `repair` in
     /// `issue-to-pr`, `check` → `fix` in `bugfix-fast`) and its `max_loops`. A delivery whose
     /// done checks failed is routed by these, as the cell routes it; a playbook without them
@@ -1012,6 +1022,9 @@ fn directive(
         directive_hash: "0".repeat(64),
         expires_at_ms: now_ms() + 600_000,
         watermark_id: format!("wm-{marker}"),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
     }
 }
 

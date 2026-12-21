@@ -107,9 +107,14 @@ pub fn implemented_flows() -> Vec<ImplementedFlow> {
     flows.push(ImplementedFlow::new(
         tamma_brain_client::triage::DESKTOP_TRIAGE_WORKFLOW_ID,
         FULL,
-        tamma_providers::roles::TAMMA_AI_ROUTING_ROLES
-            .iter()
-            .copied(),
+        [
+            "orchestrator",
+            "developer",
+            "product_owner",
+            "tester",
+            "pentester",
+            "devops",
+        ],
     ));
     flows
 }

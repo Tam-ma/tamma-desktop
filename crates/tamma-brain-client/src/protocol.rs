@@ -451,6 +451,36 @@ pub struct StepDirective {
     pub directive_hash: String,
     pub expires_at_ms: u64,
     pub watermark_id: String,
+    /// D15-2: explicit review-vote operation flag so any specialist role extracts
+    /// `review_approved` without requiring `Role::Reviewer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_vote: Option<bool>,
+    /// D15-2 / v3: structured output schema identifier (e.g. `"review_vote"`,
+    /// `"review_findings"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<String>,
+    /// D15-2b: Brain-supplied final `tamma:` labels for `labels.write` (validated against
+    /// `ALLOWED_TAMMA_LABELS`). Empty on older Brain servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+}
+
+impl StepDirective {
+    /// Whether this directive explicitly requests a review vote (`review_approved`) regardless
+    /// of which specialist role runs the turn (D15-2).
+    pub fn is_review_vote(&self) -> bool {
+        self.review_vote == Some(true) || self.output_schema.as_deref() == Some("review_vote")
+    }
+
+    /// Whether this directive is a review operation whose turn output must be parsed for a
+    /// verdict: explicit `review_vote` / `output_schema`, legacy `Role::Reviewer`, or a
+    /// `desktop-triage` review stage.
+    pub fn is_review_operation(&self, turn_role: Role) -> bool {
+        self.is_review_vote()
+            || self.output_schema.as_deref() == Some("review_findings")
+            || turn_role == Role::Reviewer
+            || crate::triage::is_desktop_triage_review_stage(&self.stage_id)
+    }
 }
 
 impl std::fmt::Debug for StepDirective {
@@ -970,16 +1000,12 @@ pub struct StepReceipt {
     /// `file_issue` stage: the issue filed or reused (with `action_outcome: done`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filed_issue: Option<FiledIssue>,
-    /// The role the hub admitted this step's AI turn as (D15-1): read from the dispatch that
-    /// ran it (`ProviderHub::run_turn_streaming` → `run_turn_inner` admission, the last
-    /// attempt after any failover), never copied from the directive. `None` for a
-    /// deterministic or bookkeeping step, which runs no provider turn; that step's logical
-    /// owner is catalog metadata, not a receipt field.
-    ///
-    /// Kept on this computer for now: D15-2 sends it to the Brain once every hop
-    /// (`ALLOWED_RECEIPT_FIELDS`, the gateway, `BrainCellDtos.StepReceipt`,
-    /// `DesktopTriagePolicy.ReceiptJsonFor`) keeps it.
-    #[serde(default, skip_serializing)]
+    /// The role the hub admitted this step's AI turn as (D15-1 / D15-2): read from the dispatch
+    /// that ran it (`ProviderHub::run_turn_streaming` → `run_turn_inner` admission, the last
+    /// attempt after any failover), never copied from the directive. Omitted (`None`) on
+    /// deterministic or bookkeeping steps, which run no provider turn; that step's logical owner
+    /// is catalog metadata, not a receipt field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed_role: Option<CanonicalRole>,
 }
 
@@ -1852,6 +1878,9 @@ mod tests {
             directive_hash: "h".into(),
             expires_at_ms: 0,
             watermark_id: "WM-MARKER".into(),
+            review_vote: None,
+            output_schema: None,
+            labels: Vec::new(),
         };
         let shown = format!("{d:?}");
         assert!(!shown.contains("MARKER"), "{shown}");
