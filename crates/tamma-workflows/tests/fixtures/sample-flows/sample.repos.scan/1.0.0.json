@@ -1,0 +1,55 @@
+{
+  "id": "sample.repos.scan",
+  "version": "1.0.0",
+  "requires": {
+    "engine": ">=1"
+  },
+  "title": "Sample: scan for repositories",
+  "description": "A made-up flow for tests: look for repositories, record them, report what changed.",
+  "triggers": {
+    "project-added": {},
+    "project-opened": {
+      "skip_if_completed_within_secs": 300,
+      "outcomes": [
+        "changed",
+        "unchanged"
+      ]
+    },
+    "person-request": {}
+  },
+  "stages": [
+    {
+      "kind": "action",
+      "stage_id": "find",
+      "action": "repos.find",
+      "params": {
+        "roots": [
+          "."
+        ],
+        "max_depth": 2,
+        "skip": [
+          ".*",
+          "node_modules"
+        ],
+        "skip_case": "platform",
+        "descend_into_repos": false,
+        "max_entries": 5000,
+        "deadline_ms": 5000
+      }
+    },
+    {
+      "kind": "action",
+      "stage_id": "record",
+      "action": "repos.record",
+      "params": {
+        "on_gone": "mark_missing"
+      }
+    },
+    {
+      "kind": "action",
+      "stage_id": "report",
+      "action": "repos.report",
+      "params": {}
+    }
+  ]
+}

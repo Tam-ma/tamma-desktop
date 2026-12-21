@@ -21,7 +21,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::error::Result;
 
 /// Bumped with each additive migration.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -401,6 +401,27 @@ pub fn open(path: &Path) -> Result<Connection> {
              UPDATE threads
                SET model_id = NULL
              WHERE panel_id IS NULL AND model_id IS NOT NULL;",
+        )?;
+    }
+    if version < 7 {
+        // A project's Git repositories (see `crate::project_repos`). Paths and remote
+        // addresses stay local; a removed project takes its rows with it.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS project_repos (
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                -- Unique without case: `Web` and `web` would be one folder on macOS and Windows.
+                name TEXT NOT NULL COLLATE NOCASE,
+                path TEXT NOT NULL,
+                repo_id TEXT NOT NULL,
+                default_branch TEXT,
+                remote_url TEXT,
+                source TEXT NOT NULL CHECK (source IN ('root', 'found', 'added')),
+                state TEXT NOT NULL CHECK (state IN ('active', 'excluded', 'missing')),
+                found_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (project_id, path),
+                UNIQUE (project_id, name)
+            );",
         )?;
     }
     tx.execute(
