@@ -36,11 +36,15 @@ fn writing_step(w: &World, repo: &Path, row: WorkflowRow, in_worktree: bool) -> 
         policy: tamma_providers::approvals::ReadPolicy {
             dial: 75,
             worktree_edits: true,
+            inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
             ..Default::default()
         },
         scope: Some(repo.to_path_buf()),
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Arc::new(std::sync::Mutex::new(Some(
+            tamma_decide::matrix::InheritedEnv::empty_known(),
+        ))),
     }
 }
 

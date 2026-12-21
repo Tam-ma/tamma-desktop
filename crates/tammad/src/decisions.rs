@@ -1509,7 +1509,14 @@ retry_budget = 1
             suggestions: None,
             tool_set: None,
         };
-        tamma_providers::approvals::ApprovalReview::evaluate(engine, &req, baseline, 75).disposition
+        tamma_providers::approvals::ApprovalReview::evaluate(
+            engine,
+            &req,
+            baseline,
+            75,
+            &tamma_decide::matrix::InheritedEnv::empty_known(),
+        )
+        .disposition
     }
 
     #[test]
@@ -1847,6 +1854,7 @@ retry_budget = 1
             &req,
             baseline,
             75,
+            &tamma_decide::matrix::InheritedEnv::empty_known(),
         )
         .disposition;
         let body = f.wire.requests().last().unwrap().body.clone().unwrap();

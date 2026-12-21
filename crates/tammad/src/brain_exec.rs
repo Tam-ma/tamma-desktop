@@ -546,8 +546,11 @@ Return a JSON object with:
         // unconfined) and `test.run` (confined vs clean-at-base, TAM-110) follow it.
         let turn_sandbox = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
         let confined_turn = turn_sandbox.clone();
+        // The hub records the environment it launches the agent with here, after this is built.
+        let inherited_env = tamma_providers::driver::InheritedEnvSlot::default();
         let execution = tamma_providers::driver::TurnExecutionContext::default()
             .with_sandbox_controller(turn_sandbox)
+            .with_inherited_env_slot(inherited_env.clone())
             .with_approvals(Arc::new(BrainStepApprovals {
                 step: d.stage_id.clone(),
                 role,
@@ -558,6 +561,7 @@ Return a JSON object with:
                 scope,
                 cancel,
                 confined_turn,
+                inherited_env,
             }))
             .with_control(tamma_providers::driver::TurnControl::from_token(
                 ctx.cancel.clone(),
@@ -753,7 +757,12 @@ Return a JSON object with:
                 .and_then(|(w, wf)| w.cloud_checkout_tree(wf))
         };
         let tree_before = delivery.change.is_none().then(checkout_tree).flatten();
-        // What a check may run, read-only, as the step's own shell calls are read.
+        // What a check may run, read-only, as the step's own shell calls are read. It reads
+        // tammad's own environment (no `inherited_env`), on purpose: a check runs from an
+        // emptied environment that gets only some of tammad's variables back (`PATH`, `HOME`, the
+        // temp and toolchain folders), so what tammad has is everything the check could inherit.
+        // A variable tammad has and the check lacks can only make Tamma more cautious about which
+        // names are present; on the confined path a value the check sees may differ from tammad's.
         let check_policy = tamma_providers::approvals::ReadPolicy {
             commands: confirmed.clone(),
             project_checks: self.check_pin(),
@@ -2363,6 +2372,9 @@ struct BrainStepApprovals {
     scope: Option<PathBuf>,
     cancel: tokio_util::sync::CancellationToken,
     confined_turn: Arc<tamma_providers::sandbox::TurnSandboxController>,
+    /// The environment the hub launched the agent with, once it did
+    /// ([`tamma_providers::driver::TurnExecutionContext::record_inherited_env`]).
+    inherited_env: tamma_providers::driver::InheritedEnvSlot,
 }
 
 impl BrainStepApprovals {
@@ -2392,7 +2404,14 @@ impl BrainStepApprovals {
             .map(|wf| wf.effective_dial())
             .unwrap_or(self.policy.dial);
         let eff_worktree_edits = self.policy.worktree_edits && self.in_worktree;
+        let inherited_env = self
+            .inherited_env
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .or_else(|| self.policy.inherited_env.clone());
         let turn_policy = if sandbox_verified == self.policy.sandbox_verified
+            && inherited_env == self.policy.inherited_env
             && live_dial == self.policy.dial
             && eff_worktree_edits == self.policy.worktree_edits
         {
@@ -2402,6 +2421,7 @@ impl BrainStepApprovals {
                 dial: live_dial,
                 worktree_edits: eff_worktree_edits,
                 sandbox_verified,
+                inherited_env,
                 ..self.policy.clone()
             })
         };
@@ -2559,9 +2579,11 @@ impl tamma_providers::driver::ApprovalHandler for BrainStepApprovals {
             .ok()?
         {
             Some(tamma_workflows::engine::HeldToolDecision::Allow { .. }) => {
+                let (turn_policy, _, _) = self.live_policy_and_confinement();
                 let decision = match tamma_providers::shell_git_guard::check_request(
                     self.scope.as_deref(),
                     request,
+                    &turn_policy.shell_env(),
                 ) {
                     Ok(()) => ApprovalDecision::AllowOnce,
                     Err(blocked) => ApprovalDecision::deny(blocked.message()),
@@ -2570,10 +2592,17 @@ impl tamma_providers::driver::ApprovalHandler for BrainStepApprovals {
                     decision.is_allow() && !tamma_providers::driver::reads_files_only(request);
                 Some((decision, may_change))
             }
-            Some(tamma_workflows::engine::HeldToolDecision::Deny { reason, .. }) => Some((
-                tamma_providers::shell_git_guard::steer(ApprovalDecision::deny(reason), request),
-                false,
-            )),
+            Some(tamma_workflows::engine::HeldToolDecision::Deny { reason, .. }) => {
+                let (turn_policy, _, _) = self.live_policy_and_confinement();
+                Some((
+                    tamma_providers::shell_git_guard::steer(
+                        ApprovalDecision::deny(reason),
+                        request,
+                        &turn_policy.shell_env(),
+                    ),
+                    false,
+                ))
+            }
             None => None,
         }
     }
@@ -2773,7 +2802,12 @@ fn decide_outside_allowlist_call(
         // A call that reaches a secret file (by its name, its secret folder, or where its links
         // land) is refused before anything else is weighed (#1021): whatever the rules class it
         // as, it is never put to a person nor allowed.
-        _ if tamma_providers::approvals::reads_secret_file_in(scope, request) => {
+        _ if tamma_providers::approvals::reads_secret_file_in(
+            scope,
+            request,
+            &policy.shell_env(),
+        ) =>
+        {
             hard_refusal = Some(SECRET_FILE_REFUSAL.to_owned());
             (
                 tamma_providers::approvals::SECRET_FILE_READ_KEY.to_owned(),
@@ -2956,7 +2990,7 @@ fn decide_outside_allowlist_call(
     // A commit or push the git guard blocks is refused by the rules (and recorded as refused),
     // never allowed and then blocked after its allow was recorded.
     let guard_refusal = hard_refusal.is_none().then(|| {
-        tamma_providers::shell_git_guard::check_request(scope, request)
+        tamma_providers::shell_git_guard::check_request(scope, request, &policy.shell_env())
             .err()
             .map(|blocked| blocked.message())
     });
@@ -2990,12 +3024,36 @@ fn decide_outside_allowlist_call(
         Ok(HeldToolDecision::Deny { reason, .. }) if guard_refusal.is_some() => {
             ApprovalDecision::deny(reason)
         }
-        Ok(HeldToolDecision::Deny { reason, .. }) => {
-            tamma_providers::shell_git_guard::steer(ApprovalDecision::deny(reason), request)
+        Ok(HeldToolDecision::Deny { reason, .. }) => tamma_providers::shell_git_guard::steer(
+            ApprovalDecision::deny(reason),
+            request,
+            &policy.shell_env(),
+        ),
+        Err(e) => {
+            // The rules' answer could not be read or saved: the call is denied all the same, and
+            // the denial is written like any other. When the store itself failed, that write
+            // fails too and `record_held_denial` logs it.
+            tracing::warn!(
+                error = %e,
+                tool = %violation.tool_name,
+                decision_key = gate.decision_key(),
+                "held tool call denied: its decision could not be read or saved"
+            );
+            w.record_held_denial(
+                gate.decision_key(),
+                HeldDenial::Refused,
+                HELD_DECISION_FAILED,
+                elapsed_ms(),
+                workflow,
+            );
+            ApprovalDecision::deny(violation.denial_message())
         }
-        Err(_) => ApprovalDecision::deny(violation.denial_message()),
     }
 }
+
+/// The recorded reason of a held call denied because its decision could not be read or saved.
+const HELD_DECISION_FAILED: &str =
+    "Denied: Tamma could not read or save its decision on this call.";
 
 /// One tool call of a Tamma AI step: refused outside its bounds, then put to the run's
 /// governance gate.
@@ -3040,7 +3098,7 @@ fn decide_tool_call_with_preclassified(
     }
     // A call that reaches a secret file is refused as one before the rules weigh it, as a held
     // call is (#1021): where a link lands counts, which the rules' classing may not see.
-    if tamma_providers::approvals::reads_secret_file_in(scope, request) {
+    if tamma_providers::approvals::reads_secret_file_in(scope, request, &policy.shell_env()) {
         return ApprovalDecision::deny(SECRET_FILE_REFUSAL);
     }
     // What the call is, whatever the harness names its tool: Claude Code's `Bash`, Codex's
@@ -3115,8 +3173,11 @@ fn decide_tool_call_with_preclassified(
         .unwrap_or(false)
     };
     if workflows.upgrade().is_some_and(authorized) {
-        // A shell commit or push runs only after Tamma's secret-file check.
-        match tamma_providers::shell_git_guard::check_request(scope, request) {
+        // A shell commit or push runs only after Tamma's secret-file check. The rules put every
+        // shell commit or push they can read at 101, which a step refuses before this point, so
+        // the check is the floor for rules that don't (tested past the rules, with the
+        // launch's `GIT_DIR`, in `an_inherited_git_dir_blocks_an_in_allowlist_commit_...`).
+        match tamma_providers::shell_git_guard::check_request(scope, request, &policy.shell_env()) {
             Ok(()) => ApprovalDecision::AllowOnce,
             Err(blocked) => ApprovalDecision::deny(blocked.message()),
         }
@@ -3124,6 +3185,7 @@ fn decide_tool_call_with_preclassified(
         tamma_providers::shell_git_guard::steer(
             ApprovalDecision::deny("Project policy requires approval."),
             request,
+            &policy.shell_env(),
         )
     }
 }
@@ -5299,6 +5361,7 @@ mod tests {
     mod check_results;
     mod file_issue_run;
     mod full_cycle_tools;
+    mod held_inherited_env;
     mod held_secret_write;
     mod probe816;
     mod role_floor;

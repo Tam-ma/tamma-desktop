@@ -1093,6 +1093,13 @@ impl Workflows {
         self.store.held.set_fail_commits_for_tests(fail);
     }
 
+    /// Test-only: makes the rules' own commit of a held decision fail, while the denial written
+    /// after it (`record_held_denial`) still commits.
+    #[cfg(feature = "test-fixtures")]
+    pub fn fail_held_rules_commits_for_tests(&self, fail: bool) {
+        self.store.held.set_fail_rules_commits_for_tests(fail);
+    }
+
     /// Test-only: held-decision notes the injected note failure refused so far.
     #[cfg(feature = "test-fixtures")]
     pub fn held_note_failures_for_tests(&self) -> usize {

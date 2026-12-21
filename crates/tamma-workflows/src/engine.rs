@@ -8183,7 +8183,7 @@ impl Workflows {
             Wait(String),
         }
         let store = self.store_arc();
-        let step = store.held.injected_commit_failure().and_then(|()| {
+        let step = store.held.injected_rules_commit_failure().and_then(|()| {
             self.tx_commit_or_rollback_deferred_flush(|tx| {
                 if cancelled() {
                     return Ok(TxOutcome::Rollback(()));

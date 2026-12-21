@@ -80,16 +80,22 @@ fn forecast_reports_the_step_that_requires_a_person() {
 #[test]
 fn shell_consumers_preserve_arguments_and_separators() {
     let script = "echo 'two words' && echo end";
-    let parts = shell_parts(script, None).unwrap();
+    let parts = shell_parts(script, None, &InheritedEnv::empty_known()).unwrap();
     let joined = join_shell_parts(parts.iter().map(|p| (p.sep, p.text.as_str())));
     let expected = vec![vec!["echo", "two words"], vec!["echo", "end"]];
-    assert_eq!(shell_part_argvs(&joined).unwrap(), expected);
+    assert_eq!(
+        shell_part_argvs(&joined, &InheritedEnv::empty_known()).unwrap(),
+        expected
+    );
     let plain = shell_plain_list(&joined).unwrap();
     assert_eq!(plain[1].sep, "&&");
     assert_eq!(plain[1].words, ["echo", "end"]);
-    let clean = shell_without_data_heredocs(script).unwrap();
+    let clean = shell_without_data_heredocs(script, &InheritedEnv::empty_known()).unwrap();
     assert!(clean.bodies.is_empty());
-    assert_eq!(shell_part_argvs(&clean.text).unwrap(), expected);
+    assert_eq!(
+        shell_part_argvs(&clean.text, &InheritedEnv::empty_known()).unwrap(),
+        expected
+    );
     let stripped = strip_shell_wrappers(
         ["env", "LC_ALL=C", "echo", "hello"]
             .map(str::to_owned)
