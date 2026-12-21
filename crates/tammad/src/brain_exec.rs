@@ -2740,13 +2740,11 @@ fn decide_outside_allowlist_call(
     // A refusal only because a check still ran out of time with the full budget (`out_of_time`,
     // from [`time_is_why`]) is put to a person instead when the run says to hold it, within the
     // write floor ([`may_put_to_person`]).
-    let hold_instead =
-        |decision: &tamma_decide::decision::DecisionRequest,
-         out_of_time: Option<tamma_decide::matrix::OutOfTime>| {
-            out_of_time.is_some()
-                && on_time_out == tamma_workflows::tool_checks::OnTimeOut::Hold
-                && may_put_to_person(step_allows_writes, request, decision)
-        };
+    let hold_instead = |out_of_time: Option<tamma_decide::matrix::OutOfTime>| {
+        out_of_time.is_some()
+            && on_time_out == tamma_workflows::tool_checks::OnTimeOut::Hold
+            && may_put_to_person(step_allows_writes, request)
+    };
     let canonical = tamma_providers::tool_actions::canonical(request);
     let mut summary = None;
     let mut hard_refusal: Option<String> = None;
@@ -2831,7 +2829,7 @@ fn decide_outside_allowlist_call(
                         }
                     }
                 }
-            } else if hold_instead(&classified, out_of_time) {
+            } else if hold_instead(out_of_time) {
                 call_out_of_time = out_of_time;
                 summary = Some(shell_card_summary_from_value(
                     &canonical.input["command"],
@@ -2883,12 +2881,21 @@ fn decide_outside_allowlist_call(
                 (winning.action_id, Some(winning.level), title)
             } else {
                 let any_refused = classified.action.all_entries().any(|e| e.refused);
+                let any_secret = classified
+                    .action
+                    .all_entries()
+                    .any(|e| is_secret(&e.action_id));
                 let any_floor = classified
                     .action
                     .additional
                     .iter()
                     .any(|e| e.refused || e.force_human);
-                if step_allows_writes && !in_worktree && is_write_tool && !any_refused && !any_floor
+                if step_allows_writes
+                    && !in_worktree
+                    && is_write_tool
+                    && !any_refused
+                    && !any_floor
+                    && !any_secret
                 {
                     // Writing step with no managed worktree: never classify an edit to the
                     // person's original checkout as a worktree edit; route it as
@@ -2899,7 +2906,7 @@ fn decide_outside_allowlist_call(
                         Some(tamma_decide::decision::ALWAYS_HUMAN),
                         "Edit a file outside a managed worktree?",
                     )
-                } else if hold_instead(&classified, out_of_time) {
+                } else if hold_instead(out_of_time) {
                     call_out_of_time = out_of_time;
                     summary = file_tool_card(tool, &canonical.input);
                     (
@@ -2917,14 +2924,15 @@ fn decide_outside_allowlist_call(
                         call_out_of_time = out_of_time;
                         held_refusal_message(&classified, &winning, ask_reason, out_of_time)
                     });
-                    let (act, lvl) = if !in_worktree && is_write_tool {
-                        (
-                            "fs.write.outside".to_owned(),
-                            winning.level.max(tamma_decide::decision::ALWAYS_HUMAN),
-                        )
-                    } else {
-                        (winning.action_id, winning.level)
-                    };
+                    let (act, lvl) =
+                        if !in_worktree && is_write_tool && !is_secret(&winning.action_id) {
+                            (
+                                "fs.write.outside".to_owned(),
+                                winning.level.max(tamma_decide::decision::ALWAYS_HUMAN),
+                            )
+                        } else {
+                            (winning.action_id, winning.level)
+                        };
                     (act, Some(lvl), "Allow this step's tool call?")
                 }
             }
@@ -3084,14 +3092,14 @@ fn decide_tool_call_with_preclassified(
     // level that always asks.
     let held = |classified: &tamma_providers::approvals::Classified, why: &Refusal| {
         let check = why.out_of_time?;
-        (on_time_out == OnTimeOut::Hold
-            && may_put_to_person(policy.worktree_edits, request, &classified.request))
-        .then(|| {
-            let named = tamma_decide::decision::DecisionModule::with_rules(policy.dial)
-                .preview(&classified.request)
-                .action_id;
-            (held_action(request, named), check)
-        })
+        (on_time_out == OnTimeOut::Hold && may_put_to_person(policy.worktree_edits, request)).then(
+            || {
+                let named = tamma_decide::decision::DecisionModule::with_rules(policy.dial)
+                    .preview(&classified.request)
+                    .action_id;
+                (held_action(request, named), check)
+            },
+        )
     };
     // A shell call whose command Tamma cannot read (any harness's shell tool) runs nothing it
     // can judge: refused.
@@ -3955,26 +3963,15 @@ fn should_retry(
 
 /// Whether a call refused only because a check ran out of time ([`time_is_why`]: nothing
 /// else refuses it) may be put to a person when the run says to hold it. On a step that does
-/// not allow writes, only a call the late check names a read ([`is_read`], each of its
-/// entries, as [`held_action`] puts them): anything else (a command, a git fallback, a call
-/// it could not name) may write, and is refused as out of time. The other floors (a secret, a
-/// rule, the floor, a refused entry, a changed check) already make the refusal not time's.
-/// Both paths ask this.
-fn may_put_to_person(
-    step_allows_writes: bool,
-    request: &ApprovalRequest,
-    decision: &tamma_decide::decision::DecisionRequest,
-) -> bool {
-    step_allows_writes
-        || decision
-            .action
-            .all_entries()
-            .all(|e| is_read(&held_action(request, e.action_id.clone())))
-}
-
-/// Whether `action_id` is a read: `fs.read` or one of its kinds.
-fn is_read(action_id: &str) -> bool {
-    action_id == "fs.read" || action_id.starts_with("fs.read.")
+/// not allow writes, only a native file-read, search, or listing tool
+/// ([`tamma_providers::driver::reads_files_only`]) may be held: a shell command whose late
+/// link walk fails closed as `fs.read.outside` (90) can outrank a lower-level write or delete
+/// in the same command (`rm a && ls -LR big`, `ls -LR big > out`, `find -L big -delete`), so
+/// shell commands are always refused as out of time on read-only steps. The other floors (a
+/// secret, a rule, the floor, a refused entry, a changed check) already make the refusal not
+/// time's. Both paths ask this.
+fn may_put_to_person(step_allows_writes: bool, request: &ApprovalRequest) -> bool {
+    step_allows_writes || tamma_providers::driver::reads_files_only(request)
 }
 
 /// The action a call held because its check ran out of time is put to a person as: what the
@@ -3993,19 +3990,28 @@ fn held_action(request: &ApprovalRequest, named: String) -> String {
 }
 
 /// What a held file read, search or listing acts on, as its card shows it the way a command's
-/// card shows the command: the path (`Read`), the pattern and where it searches (`Grep`), the
-/// pattern and, when given, where (`Glob`). `None` for any other tool, or one that names none.
+/// card shows the command: the path (`Read`), the pattern/glob and where it searches (`Grep`),
+/// the pattern and/or where (`Glob`, including canonicalized directory listings). `None` for any
+/// other tool, or one that names none.
 fn file_tool_target(tool: &str, input: &serde_json::Value) -> Option<String> {
-    let field = |key: &str| input[key].as_str().filter(|v| !v.is_empty());
+    let field = |key: &str| input[key].as_str().map(str::trim).filter(|v| !v.is_empty());
     let path = field("file_path").or_else(|| field("path"));
     let pattern = field("pattern");
     match tool {
         "Read" => path.map(str::to_owned),
-        "Grep" => pattern.map(|p| format!("\"{p}\" in {}", path.unwrap_or("."))),
-        "Glob" => pattern.map(|p| match path {
-            Some(path) => format!("{p} in {path}"),
-            None => p.to_owned(),
-        }),
+        "Grep" => match (pattern, field("glob"), path) {
+            (Some(p), _, dir) => Some(format!("\"{p}\" in {}", dir.unwrap_or("."))),
+            (None, Some(g), Some(dir)) => Some(format!("{g} in {dir}")),
+            (None, Some(g), None) => Some(g.to_owned()),
+            (None, None, Some(dir)) => Some(dir.to_owned()),
+            (None, None, None) => None,
+        },
+        "Glob" => match (pattern, path) {
+            (Some(p), Some(dir)) => Some(format!("{p} in {dir}")),
+            (Some(p), None) => Some(p.to_owned()),
+            (None, Some(dir)) => Some(dir.to_owned()),
+            (None, None) => None,
+        },
         _ => None,
     }
 }

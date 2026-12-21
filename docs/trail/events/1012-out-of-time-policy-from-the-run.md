@@ -42,7 +42,11 @@ was.
   put a late read as the read it is (`fs.read`); otherwise the held recorder refuses
   `unknown` with no card.
 - On a step that doesn't write, a floor that lists write names misses what the late check
-  can't name (`shell.run`, git fallbacks, `unknown`). Allow only known reads instead.
+  can't name (`shell.run`, git fallbacks, `unknown`), and even allowing `fs.read.*` fails
+  because a late shell link walk (`fs.read.outside`, 90) outranks a write or delete in the
+  same command (`rm a && ls -LR big`, `ls -LR big > out`, `find -L big -delete`). Allow only
+  native file-read, search, and listing tools (`reads_files_only`) to be held on read-only
+  steps.
 - A card put to a person says what the call acts on: a held search shows its pattern and
   where, as a command's card shows the command. Its fallback text must not call a step's own
   tool "outside its allowed tools".

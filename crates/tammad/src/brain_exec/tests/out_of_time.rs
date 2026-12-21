@@ -1157,3 +1157,90 @@ fn the_floor_keeps_the_refusal_its_own() {
     );
     assert_eq!(time_is_why(&policy, Some(&repo), &call, &classified), None);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hold_refuses_write_or_delete_shell_outranked_by_late_link_walk_on_read_only_step() {
+    let w = world().await;
+    let (_dir, repo) = node_repo();
+    with_a_big_folder(&repo);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let run = run_with(&w, Some(serde_json::json!({"on_time_out": "hold"})));
+    let workflow_id = run.workflow_id.clone();
+    // Each command combines a write/delete with a link walk that fails closed as
+    // `fs.read.outside` (90), outranking the lower-level write/delete entry. On a read-only
+    // step, hold must never put any of these to a person.
+    for cmd in [
+        "rm src/lib.rs && ls -LR big",
+        "ls -LR big > pwned.txt",
+        "find -L big -delete",
+    ] {
+        let call = bash(cmd);
+        let late = || read_only(with_budget(step(&w, &repo, Some(run.clone())), NO_TIME));
+        for (path, (decision, gated)) in on_both_paths(&w, &workflow_id, late, &repo, &call)
+            .into_iter()
+            .enumerate()
+        {
+            assert!(!gated, "{cmd} (path {path}) was put to a person");
+            assert!(!decision.is_allow(), "{cmd} (path {path}) ran");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outside_allowlist_secret_write_without_worktree_is_hard_refused() {
+    let w = world().await;
+    let (_dir, repo) = node_repo();
+    std::fs::write(repo.join(".env"), "SECRET=1\n").unwrap();
+    let run = run_with(&w, Some(serde_json::json!({"on_time_out": "hold"})));
+    let workflow_id = run.workflow_id.clone();
+    let call = ApprovalRequest {
+        request_id: "r".into(),
+        tool_name: "Write".into(),
+        input: serde_json::json!({
+            "file_path": repo.join(".env").to_string_lossy(),
+            "content": "SECRET=2\n",
+        }),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: None,
+    };
+    let mut holding = step(&w, &repo, Some(run));
+    holding.in_worktree = false;
+    let gate_ctx = past_deadline_gate(&holding, &repo, &call);
+    let gate = tamma_providers::driver::ApprovalGate::new();
+    let ((decision, _), gated) = tokio::task::block_in_place(|| {
+        super::shell_approvals::watching_gates(&w.wf, &workflow_id, &holding.cancel, || {
+            holding.decide_outside_allowlist_with_gate_ctx(&call, &outside(&call), &gate, &gate_ctx)
+        })
+    });
+    assert!(
+        !gated,
+        "a secret write without a worktree was put to a person"
+    );
+    assert!(!decision.is_allow(), "a secret write ran");
+}
+
+#[test]
+fn file_tool_target_handles_canonical_list_and_non_claude_grep() {
+    assert_eq!(
+        file_tool_target("Glob", &serde_json::json!({"path": "src/ui"})).as_deref(),
+        Some("src/ui")
+    );
+    assert_eq!(
+        file_tool_target(
+            "Grep",
+            &serde_json::json!({"glob": "*.rs", "path": "crates"})
+        )
+        .as_deref(),
+        Some("*.rs in crates")
+    );
+    assert_eq!(
+        file_tool_target("Grep", &serde_json::json!({"path": "crates"})).as_deref(),
+        Some("crates")
+    );
+    assert_eq!(
+        file_tool_target("Read", &serde_json::json!({"file_path": "   "})),
+        None
+    );
+}
