@@ -230,6 +230,9 @@ fn verify(run: &Run) -> (CallOutcome, bool) {
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
     };
     let cancel = CancellationToken::new();
     let ctx = StepContext {
@@ -938,6 +941,9 @@ print(json.dumps({
             directive_hash: "0".repeat(64),
             expires_at_ms: 0,
             watermark_id: String::new(),
+            review_vote: None,
+            output_schema: None,
+            labels: Vec::new(),
         };
         let mut delivery = Delivery::default();
         let (outcome, gated) = tokio::task::block_in_place(|| {

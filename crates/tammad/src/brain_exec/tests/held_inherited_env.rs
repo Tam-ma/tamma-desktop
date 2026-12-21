@@ -237,12 +237,16 @@ async fn a_steps_approvals_read_the_environment_the_agent_was_launched_with() {
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        review_vote: None,
+        output_schema: None,
+        labels: vec![],
     };
     let call = ExactCall::ProviderTurn {
         role: Role::Implementer,
         tier: ModelTier::Balanced,
         allowed_tools: vec!["read_file".into(), "edit_file".into(), "bash".into()],
         max_turns: Some(8),
+        skill: None,
     };
     let step = |run_id: &str, name: &str| {
         w.account

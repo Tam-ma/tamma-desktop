@@ -5,6 +5,8 @@
 
 #[path = "support/foreign_env.rs"]
 mod foreign_env;
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 
 use std::path::{Path, PathBuf};
 
@@ -38,9 +40,7 @@ fn run() -> Run {
 }
 
 fn ctx(run: &Run) -> MatchContext {
-    MatchContext::for_run(&run.worktree)
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
-        .with_cwd(&run.worktree)
+    walk_budget::for_run(&run.worktree).with_cwd(&run.worktree)
 }
 
 fn classify(ctx: &MatchContext, map: &CommandMap, command: &str) -> Classification {

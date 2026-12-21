@@ -1,5 +1,7 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use tamma_decide::{decision::*, matrix::*};
 
 #[test]
@@ -125,8 +127,7 @@ fn local_listener_registration_ends_after_the_last_guard_drops() {
 #[test]
 fn remembered_public_target_is_extracted_without_contacting_the_service() {
     let tmp = tempfile::tempdir().unwrap();
-    let ctx = MatchContext::default()
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let ctx = walk_budget::default_ctx()
         .with_home_dir(tmp.path())
         .with_xdg_config_home(tmp.path());
     let parts = shell_net_parts("curl -I https://example.org/status", &ctx);
@@ -222,8 +223,7 @@ fn compound_step_uses_the_highest_level_of_its_constituent_calls() {
     std::fs::create_dir(&run).unwrap();
     let note = read.join("note.txt");
     std::fs::write(&note, "sample").unwrap();
-    let ctx = MatchContext::for_run(&run)
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let ctx = walk_budget::for_run(&run)
         .with_read_roots([read])
         .with_state_root(base.join("state"))
         .with_facts(
@@ -263,8 +263,7 @@ fn loopback_target_identity_includes_both_address_and_port() {
     assert!(listener.matches_url(&target));
     assert!(!listener.matches_url(&parse_url_target("http://127.0.0.1:52342")));
     assert!(RunListenerTarget::from_url(&parse_url_target("https://example.org")).is_none());
-    let ctx = MatchContext::default()
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let ctx = walk_budget::default_ctx()
         .with_run_listeners([listener])
         .with_local_service_targets([(listener, LocalServiceClass::Run)])
         .with_resolved_host(" Example.ORG. ", ["192.0.2.1".parse().unwrap()]);
@@ -343,8 +342,7 @@ fn shell_part_and_target_metadata_reach_the_decision_audit_payload() {
         "class":"public","method":"read","ident":"none","ident_result":"no_listener","family":"v4"
     }))
     .unwrap();
-    let ctx = MatchContext::for_run(tmp.path())
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let ctx = walk_budget::for_run(tmp.path())
         .with_home_dir(tmp.path())
         .with_net_target(probe.clone());
     let classified = classify_call_with_map(
@@ -393,9 +391,7 @@ fn network_host_class_codes_match_serialized_facts() {
 fn an_explicit_local_service_class_can_raise_the_review_level_of_a_project_status_request() {
     use local_hosts::parse_url_target;
     let tmp = tempfile::tempdir().unwrap();
-    let ctx = MatchContext::for_run(tmp.path())
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
-        .with_home_dir(tmp.path());
+    let ctx = walk_budget::for_run(tmp.path()).with_home_dir(tmp.path());
     let url = "http://127.0.0.1:52341/status";
     let target = RunListenerTarget::from_url(&parse_url_target(url)).unwrap();
     let ctx = ctx.with_local_service_targets([(target, LocalServiceClass::Project)]);

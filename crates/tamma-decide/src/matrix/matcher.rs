@@ -3130,6 +3130,30 @@ fn windows_file_name_for_protection(name: &str) -> &str {
         .trim_end_matches(['.', ' '])
 }
 
+/// Rewrites every normal component of `path` with [`windows_file_name_for_protection`] so
+/// folder-based secret checks (`~/.ssh./authorized_keys`, `.aws /config`, `.kube./config::$DATA`)
+/// see the same names Windows resolves on disk. This spelling never establishes scope.
+fn windows_path_for_protection(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => match part.to_str() {
+                Some(s) => {
+                    let cleaned = windows_file_name_for_protection(s);
+                    if cleaned.is_empty() {
+                        out.push(part);
+                    } else {
+                        out.push(cleaned);
+                    }
+                }
+                None => out.push(part),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn windows_protection_spelling(path: &str) -> &str {
     let name_at = path
         .rfind(['/', '\\'])
@@ -12686,6 +12710,19 @@ pub fn is_sensitive_path(path: &Path) -> bool {
     is_sensitive_file_path(path)
 }
 
+/// [`is_sensitive_path`] for a path as the system opens it, judged from `root` down. The path
+/// is placed as the matcher places it (on Windows one spelling, `..` resolved, and the trailing
+/// dots and spaces Windows drops removed). When it lies below `root`, only its part below
+/// `root` is judged, so a checkout kept under a folder such as `.aws` is not all secret. A path
+/// outside `root`, or with no `root`, is judged whole.
+pub fn is_sensitive_path_below(path: &Path, root: Option<&Path>) -> bool {
+    let placed = normalize_path(path);
+    match root.and_then(|root| plat_path::below(&placed, &normalize_path(root))) {
+        Some(rel) => is_sensitive_file_path(Path::new(&rel)),
+        None => is_sensitive_file_path(&placed),
+    }
+}
+
 /// Scans a searched directory (used by native `Grep` / `Glob` tools) for reachable sensitive
 /// files, hard-linked / non-regular files in read roots, and escaping symlinks.
 ///
@@ -12769,7 +12806,12 @@ fn is_sensitive_file_path(path: &Path) -> bool {
         }
     }
     // The folder rules are the shared list's, so a folder cannot be secret here only.
-    tamma_sensitive_paths::secret_place(path)
+    if cfg!(windows) {
+        let cleaned = windows_path_for_protection(path);
+        tamma_sensitive_paths::secret_place(&cleaned)
+    } else {
+        tamma_sensitive_paths::secret_place(path)
+    }
 }
 
 /// Returns true if a `.gitignore` / `.git/info/exclude` file may contain a `!` negation rule
@@ -22041,6 +22083,64 @@ mod tests {
             command: "cat src/credentials/index.ts".into(),
         };
         assert_ne!(id(shell), "fs.read.secrets");
+    }
+
+    /// #1021: a path is judged from its root down; outside the root, or with none, whole.
+    #[test]
+    fn a_sensitive_path_is_judged_below_its_root() {
+        let root = Path::new("/w/.aws/repo");
+        assert!(is_sensitive_path_below(
+            Path::new("/w/.aws/repo/.env"),
+            Some(root)
+        ));
+        assert!(!is_sensitive_path_below(
+            Path::new("/w/.aws/repo/notes.txt"),
+            Some(root)
+        ));
+        assert!(!is_sensitive_path_below(
+            Path::new("/w/.aws/repo/a/../b.txt"),
+            Some(root)
+        ));
+        assert!(is_sensitive_path_below(
+            Path::new("/w/.aws/notes.txt"),
+            Some(root)
+        ));
+        assert!(is_sensitive_path_below(
+            Path::new("/w/.aws/repo/notes.txt"),
+            None
+        ));
+        assert!(is_sensitive_path_below(
+            Path::new("/w/repo/.ssh/id_rsa.pub"),
+            Some(Path::new("/w/repo"))
+        ));
+        assert!(!is_sensitive_path_below(
+            Path::new("/w/repo/id_rsa.pub"),
+            Some(Path::new("/w/repo"))
+        ));
+    }
+
+    /// #1021: on Windows, trailing dots/spaces and alternate data streams on parent directory
+    /// segments resolve to the same directory on disk, so secret-folder detection must see the
+    /// cleaned component names too.
+    #[test]
+    fn windows_path_for_protection_cleans_secret_parent_dirs() {
+        for (raw, expected_secret) in [
+            ("/home/dev/.ssh./authorized_keys", true),
+            ("/home/dev/.ssh /authorized_keys", true),
+            ("/home/dev/.aws./credentials", true),
+            ("/home/dev/.kube./config::$DATA", true),
+            ("~/.ssh./authorized_keys", true),
+            ("/home/dev/src/notes.txt", false),
+            ("/home/dev/src./notes.txt", false),
+        ] {
+            let cleaned = windows_path_for_protection(Path::new(raw));
+            assert_eq!(
+                tamma_sensitive_paths::secret_place(&cleaned),
+                expected_secret,
+                "{raw} -> {}",
+                cleaned.display()
+            );
+        }
     }
 
     /// The matcher's path rule holds no string of its own: its folder rules are the shared

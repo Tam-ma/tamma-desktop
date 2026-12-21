@@ -13,6 +13,8 @@
 //!   2.5 s in debug).
 #![allow(clippy::disallowed_types)]
 
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -160,8 +162,7 @@ fn make_repo(tag: &str, with_env: bool) -> (Tmp, PathBuf, PathBuf, MatchContext)
     git_run(&repo, &["add", "src/main.rs", ".gitignore"]);
     git_run(&repo, &["commit", "-q", "-m", "init"]);
 
-    let ctx = MatchContext::for_run(&repo)
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let ctx = walk_budget::for_run(&repo)
         .with_project_root(&repo)
         .with_home_dir(&home)
         .with_test_commands(vec![vec!["cargo".into(), "test".into()]])
@@ -338,8 +339,7 @@ fn round15_over_raises_reflog_no_includes_cd_and_rg_dotfiles() {
 
     // Adding `.rgignore` immediately restores 85 for plain `rg foo`.
     std::fs::write(repo.join(".rgignore"), "!.env\n").expect("write .rgignore");
-    let ctx_rgignore = MatchContext::for_run(&repo)
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let ctx_rgignore = walk_budget::for_run(&repo)
         .with_project_root(&repo)
         .with_home_dir(repo.parent().expect("parent").join("home"))
         .with_log_fallbacks(false);

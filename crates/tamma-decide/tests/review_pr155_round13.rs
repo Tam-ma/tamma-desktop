@@ -15,6 +15,8 @@
 //! - Over-raises: `git diff --stat origin/main...HEAD` and `git log --follow src/main.rs` -> 1.
 #![allow(clippy::disallowed_types)]
 
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -192,8 +194,7 @@ fn h22_h23_h24_h25_explicit_arity_check_and_double_dash_disambiguation() {
     std::fs::write(run.join(&hist_sha), "").unwrap();
     std::fs::write(run.join("packedref"), "").unwrap();
 
-    let c = MatchContext::for_run(&run)
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let c = walk_budget::for_run(&run)
         .with_project_root(&run)
         .with_home_dir(&home)
         .with_log_fallbacks(false);
@@ -362,8 +363,7 @@ fn l3_global_and_xdg_gitconfig_insteadof_and_fail_closed() {
     )
     .unwrap();
 
-    let c = MatchContext::for_run(&run)
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let c = walk_budget::for_run(&run)
         .with_project_root(&proj)
         .with_home_dir(&home)
         .with_log_fallbacks(false);
@@ -448,8 +448,7 @@ fn l4_oversized_git_config_fails_closed_fast() {
 
     // The walks get all the time they want, so the 85 below comes from the size cap and never
     // from a walk deadline passing on a slow runner.
-    let c = MatchContext::for_run(&run)
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let c = walk_budget::for_run(&run)
         .with_project_root(&run)
         .with_home_dir(&home)
         .with_log_fallbacks(false)

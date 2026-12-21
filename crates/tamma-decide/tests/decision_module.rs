@@ -1,6 +1,8 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -1236,7 +1238,7 @@ fn jev_receives_v2_abstract_context_without_commands_paths_names_or_when_facts()
     use tamma_decide::decision::{ActionTrait, NoopAuditSink};
     use tamma_decide::matrix::{
         classify_call, shipped_matrix, ActionAffects, ActionCost, ActionScope, ActionUndo,
-        LevelSource, MatchContext, MatchedBy, ToolCall,
+        LevelSource, MatchedBy, ToolCall,
     };
 
     let m = shipped_matrix();
@@ -1244,8 +1246,7 @@ fn jev_receives_v2_abstract_context_without_commands_paths_names_or_when_facts()
     // sees as one it may run.
     let canary_cmd = "apt-get install -y CANARY_PKG_7781";
     let canary_root = "/private/CANARY_WORKSPACE_7781";
-    let ctx = MatchContext::for_run(canary_root)
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let ctx = walk_budget::for_run(canary_root)
         .with_fact("env", "qa")
         .with_log_fallbacks(false);
     let cls = classify_call(

@@ -6,12 +6,14 @@
 
 #[path = "support/foreign_env.rs"]
 mod foreign_env;
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tamma_decide::matrix::{
-    classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+    classify_call_with_map, shipped_matrix, CommandMap, ShippedLevels, ToolCall,
 };
 
 /// A git checkout as the run's folder, with `README.md` committed and `build/` untracked.
@@ -46,8 +48,7 @@ impl Repo {
     }
 
     fn classify(&self, command: &str) -> (String, u8) {
-        let ctx = MatchContext::for_run(&self.root)
-            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+        let ctx = walk_budget::for_run(&self.root)
             .with_project_root(&self.root)
             .with_log_fallbacks(false);
         let cls = classify_call_with_map(

@@ -3,14 +3,16 @@
 //! guarantees.
 #![allow(clippy::disallowed_types)]
 
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use std::path::Path;
 
 use ed25519_dalek::SigningKey;
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_spec;
 use tamma_decide::matrix::{
     classify_call, classify_call_with_map, shipped_matrix, CommandMap, CommandMapError,
-    MatchContext, ShippedLevels, ToolCall, COMMAND_MAP_DOMAIN, COMMAND_MAP_KIND,
-    COMMAND_MAP_SCHEMA_VERSION, MAX_COMMAND_MAP_BYTES, PROD_COMMAND_MAP_KEYS,
+    ShippedLevels, ToolCall, COMMAND_MAP_DOMAIN, COMMAND_MAP_KIND, COMMAND_MAP_SCHEMA_VERSION,
+    MAX_COMMAND_MAP_BYTES, PROD_COMMAND_MAP_KEYS,
 };
 use tamma_decide::signed_envelope::{
     sign_envelope_for_tests, verify_signed_envelope, EnvelopeError, EnvelopePolicy, SignedEnvelope,
@@ -55,9 +57,7 @@ fn signed_command_map_envelope_verifies_and_classifies() {
     assert!(!verified.map.is_empty());
     assert!(verified.map.dropped_forms().is_empty());
 
-    let ctx = MatchContext::for_run("/workspace/run-1")
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
-        .with_log_fallbacks(false);
+    let ctx = walk_budget::for_run("/workspace/run-1").with_log_fallbacks(false);
     let ls = classify_call_with_map(
         matrix,
         &ctx,
@@ -328,8 +328,7 @@ fn key_rotation_supports_current_and_next_and_retires_old() {
 #[test]
 fn empty_map_fails_closed_to_85_while_raise_only_rules_still_escalate() {
     let matrix = shipped_matrix();
-    let ctx = MatchContext::for_run("/workspace/run-1")
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let ctx = walk_budget::for_run("/workspace/run-1")
         .with_test_commands(vec![vec!["cargo".into(), "test".into()]])
         .with_preview_commands(vec![vec!["npm".into(), "run".into(), "dev".into()]])
         .with_log_fallbacks(false);

@@ -67,6 +67,10 @@ pub struct StageSpec {
     /// before settle existed) the stage goes to the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settle: Option<Settle>,
+    /// Optional registered skill id attached to this stage (D15-5). Loads
+    /// `prompts/skills/<skill>.md` + output schema while keeping model lookup strictly on `role`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
 }
 
 impl StageSpec {
@@ -1965,7 +1969,18 @@ impl Workflows {
             "{}:produce:r{}:a{}",
             run.run_id, run.round, run.repair_attempt
         );
-        let mut brief = spec.brief.clone();
+        let mut brief = if let Some(skill_id) = spec.skill.as_deref() {
+            let role = tamma_core::roles::routing_role(&spec.role).ok_or_else(|| {
+                WorkflowError::invalid(format!(
+                    "stage `{}` has unrecognized role `{}` for skill `{skill_id}`",
+                    spec.stage_id, spec.role
+                ))
+            })?;
+            crate::skills::compose(role, skill_id, &spec.brief)
+                .map_err(|e| WorkflowError::invalid(format!("stage `{}`: {e}", spec.stage_id)))?
+        } else {
+            spec.brief.clone()
+        };
         for line in &ctx.brief_extra {
             brief.push('\n');
             brief.push_str(line);

@@ -1,6 +1,8 @@
 //! Round-6 structural fail-closed layer (A1–A5) and regression tests (B1–B9) for the action
 //! levels v2 matcher.
 #![allow(clippy::disallowed_types)]
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -27,8 +29,7 @@ fn classify_fixture(
 }
 
 fn ctx() -> MatchContext {
-    MatchContext::for_run("/workspace/worktrees/run-1")
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    walk_budget::for_run("/workspace/worktrees/run-1")
         .with_project_root("/workspace")
         .with_scratch_root("/workspace/scratch/run-1")
         .with_home_dir("/home/dev")
@@ -381,8 +382,7 @@ fn a5_and_b7_b8_real_fs_globs_through_symlinks_and_chmod_rl_rh() {
     std::fs::write(run.join("src/a.txt"), "inside\n").unwrap();
     symlink(&home, src_sub.join("hl")).unwrap();
 
-    let c = MatchContext::for_run(&run)
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let c = walk_budget::for_run(&run)
         .with_project_root(&proj)
         .with_home_dir(&home)
         .with_log_fallbacks(false);
@@ -540,8 +540,7 @@ fn a_glob_over_a_big_directory_spends_the_path_evaluation_budget_only_on_matches
         for i in 0..entries {
             std::fs::write(run.join(format!("big/f{i}")), "x").unwrap();
         }
-        let c = MatchContext::for_run(&run)
-            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+        let c = walk_budget::for_run(&run)
             .with_project_root(&run)
             .with_home_dir(tmp.p().join("home"))
             .with_log_fallbacks(false);

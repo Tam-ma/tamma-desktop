@@ -4,6 +4,8 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
@@ -14,8 +16,7 @@ use tamma_decide::matrix::{
 
 fn run_ctx() -> MatchContext {
     let root = PathBuf::from("/home/dev/project");
-    MatchContext::for_run(&root)
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    walk_budget::for_run(&root)
         .with_cwd(&root)
         .with_home_dir("/home/dev")
         .with_run_listeners([
@@ -170,8 +171,7 @@ fn curl_local_reads_vs_writes_and_other_service_tiers() {
     }
 
     // Project server: GET -> 50, write -> net.request.send (85).
-    let proj_ctx = MatchContext::for_run("/home/dev/project")
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let proj_ctx = walk_budget::for_run("/home/dev/project")
         .with_fact("local.service", "project")
         .with_log_fallbacks(false);
     let p_get = classify(&proj_ctx, "curl -s http://127.0.0.1:3000/health");
@@ -189,8 +189,7 @@ fn curl_local_reads_vs_writes_and_other_service_tiers() {
     );
 
     // Other identified local service: GET -> 80 (owner undecided), write -> 85.
-    let other_ctx = MatchContext::for_run("/home/dev/project")
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let other_ctx = walk_budget::for_run("/home/dev/project")
         .with_fact("local.service", "other")
         .with_log_fallbacks(false);
     let o_get = classify(&other_ctx, "curl -s http://127.0.0.1:4000/status");
@@ -205,8 +204,7 @@ fn curl_local_reads_vs_writes_and_other_service_tiers() {
     );
 
     // Risky -> 95, Control -> 101, Tamma -> 101 (locked).
-    let risky_ctx = MatchContext::for_run("/home/dev/project")
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let risky_ctx = walk_budget::for_run("/home/dev/project")
         .with_fact("local.service", "risky")
         .with_log_fallbacks(false);
     let r = classify(&risky_ctx, "curl -s http://127.0.0.1:6379/");
@@ -215,8 +213,7 @@ fn curl_local_reads_vs_writes_and_other_service_tiers() {
         ("net.request.local.service", 95)
     );
 
-    let ctrl_ctx = MatchContext::for_run("/home/dev/project")
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let ctrl_ctx = walk_budget::for_run("/home/dev/project")
         .with_fact("local.service", "control")
         .with_log_fallbacks(false);
     let c = classify(&ctrl_ctx, "curl -s http://127.0.0.1:9222/json");
@@ -225,8 +222,7 @@ fn curl_local_reads_vs_writes_and_other_service_tiers() {
         ("net.request.local.control", 101)
     );
 
-    let tamma_ctx = MatchContext::for_run("/home/dev/project")
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let tamma_ctx = walk_budget::for_run("/home/dev/project")
         .with_fact("local.service", "tamma")
         .with_log_fallbacks(false);
     #[derive(Debug)]
@@ -400,8 +396,7 @@ fn codex_review_regressions_pr_a() {
     std::fs::create_dir_all(&xdg).unwrap();
     // Comment-only `.curlrc` is harmless.
     std::fs::write(home.join(".curlrc"), "# comment only\n\n").unwrap();
-    let clean_rc_ctx = MatchContext::for_run("/home/dev/project")
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let clean_rc_ctx = walk_budget::for_run("/home/dev/project")
         .with_cwd("/home/dev/project")
         .with_home_dir(&home)
         .with_xdg_config_home(&xdg)
@@ -462,8 +457,7 @@ fn codex_review_regressions_pr_a() {
         "proxy = http://127.0.0.1:8080\n",
     )
     .unwrap();
-    let home_only_ctx = MatchContext::for_run("/home/dev/project")
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let home_only_ctx = walk_budget::for_run("/home/dev/project")
         .with_cwd("/home/dev/project")
         .with_home_dir(&home)
         .with_run_listeners([RunListenerTarget::V4(Ipv4Addr::LOCALHOST, 8792)])
@@ -564,8 +558,7 @@ fn codex_review_regressions_pr_a() {
     );
 
     // 5. Run ownership matches exact `(address / family, port)` — never port alone!
-    let v4_only_ctx = MatchContext::for_run("/home/dev/project")
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let v4_only_ctx = walk_budget::for_run("/home/dev/project")
         .with_cwd("/home/dev/project")
         .with_home_dir("/home/dev")
         .with_run_listeners([RunListenerTarget::V4(Ipv4Addr::LOCALHOST, 3000)])
@@ -588,8 +581,7 @@ fn codex_review_regressions_pr_a() {
             "{cmd} must not inherit 127.0.0.1:3000 ownership"
         );
     }
-    let v6_ctx = MatchContext::for_run("/home/dev/project")
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let v6_ctx = walk_budget::for_run("/home/dev/project")
         .with_cwd("/home/dev/project")
         .with_home_dir("/home/dev")
         .with_run_listeners([RunListenerTarget::V6(Ipv6Addr::LOCALHOST, 3000)])

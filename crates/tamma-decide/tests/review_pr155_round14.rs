@@ -18,6 +18,8 @@
 //! - Over-raises: `git stash show --stat stash@{0}` -> 25 and `git log --no-follow src/main.rs` -> 1.
 #![allow(clippy::disallowed_types)]
 
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -162,8 +164,7 @@ fn make_repo_and_home(tag: &str) -> (Tmp, PathBuf, PathBuf, MatchContext) {
     git_run(&repo, &["add", "src/main.rs"]);
     git_run(&repo, &["commit", "-q", "-m", "init"]);
 
-    let ctx = MatchContext::for_run(&repo)
-        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
+    let ctx = walk_budget::for_run(&repo)
         .with_project_root(&repo)
         .with_home_dir(&home)
         .with_log_fallbacks(false);
