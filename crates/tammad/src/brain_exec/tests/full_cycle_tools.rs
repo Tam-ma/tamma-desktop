@@ -643,11 +643,31 @@ async fn held_edit_preserves_matrix_action_and_strictest_level_across_targets() 
     let _ = handler
         .policy
         .classify("", "", handler.scope.as_deref(), &src_req);
+    // An allow is answered first and its record written after; a refusal is written before it
+    // is answered. The writer is held, as on a slow runner, so the allow's record is still
+    // queued here; the test waits for it before the next call, so the audits below read back
+    // in call order.
+    w.wf.pause_held_records_for_tests(true);
     let (dec_src, _) = handler.decide_outside_allowlist(&src_req, &violation, &ApprovalGate::new());
     assert!(
         dec_src.is_allow(),
         "src edit at 25 <= dial 50 should allow on writing step: {dec_src:?}"
     );
+    assert_eq!(
+        w.wf.queued_held_records_for_tests(),
+        1,
+        "the allow's record waits for the writer"
+    );
+    w.wf.pause_held_records_for_tests(false);
+    let written_by = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while w.wf.queued_held_records_for_tests() > 0 {
+        assert!(
+            std::time::Instant::now() < written_by,
+            "the allow's record was never written"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(held_audit_payloads(&w).len(), 1);
 
     // 2) CI workflow edit -> `fs.write.ci` (70 > dial 50) -> NOT allowed at 25!
     let ci_req = tamma_providers::driver::ApprovalRequest {

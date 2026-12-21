@@ -1130,6 +1130,12 @@ impl Workflows {
         self.store.held.parked_keys_for_tests()
     }
 
+    /// Test-only: held records queued for the writer and not yet written.
+    #[cfg(feature = "test-fixtures")]
+    pub fn queued_held_records_for_tests(&self) -> usize {
+        self.store.held.queued_for_tests()
+    }
+
     /// Test-only: a live-dial read on the shared read connection that keeps a query running for
     /// `hold` first, so a bounded read can time out while it runs.
     #[cfg(feature = "test-fixtures")]
