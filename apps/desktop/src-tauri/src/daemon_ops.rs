@@ -256,6 +256,9 @@ pub struct RoleRanking {
     pub rules: Option<SettingsRoleModels>,
 }
 
+/// The shared local flow that finds a project's repositories (`tamma_workflows::shared_flows`).
+const REPOS_DISCOVER_FLOW: &str = "project.repos.discover";
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonOp {
@@ -952,6 +955,26 @@ pub enum DaemonOp {
     /// person's own request.
     ProjectGitInit {
         project_id: String,
+    },
+    /// A project's recorded repositories, with their folders (local only).
+    ProjectReposList {
+        project_id: String,
+    },
+    /// The person adds a repository inside the project folder.
+    ProjectReposAdd {
+        project_id: String,
+        path: String,
+    },
+    /// The person takes a repository out of the project's list.
+    ProjectReposRemove {
+        project_id: String,
+        name: String,
+    },
+    /// Looks for the project's repositories again (the shared flow `project.repos.discover`);
+    /// the flow decides which triggers start it and when one is skipped.
+    ProjectReposDiscover {
+        project_id: String,
+        trigger: String,
     },
     /// Whether a project's Tamma may ask Jev while it reasons (`project.jev_reasoning`).
     ProjectJevReasoningGet {
@@ -3742,6 +3765,30 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "project.git_init"
         }
+        DaemonOp::ProjectReposList { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "project.repos.list"
+        }
+        DaemonOp::ProjectReposAdd { project_id, path } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("path".into(), json!(text("path", path, 4096)?));
+            "project.repos.add"
+        }
+        DaemonOp::ProjectReposRemove { project_id, name } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("name".into(), json!(text("name", name, 200)?));
+            "project.repos.remove"
+        }
+        DaemonOp::ProjectReposDiscover {
+            project_id,
+            trigger,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("trigger".into(), json!(text("trigger", trigger, 64)?));
+            m.insert("flow_id".into(), json!(REPOS_DISCOVER_FLOW));
+            m.insert("wait".into(), json!(true));
+            "workflow.shared.run"
+        }
         DaemonOp::ProjectJevReasoningGet { project_id } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "project.jev_reasoning.get"
@@ -5421,6 +5468,15 @@ pub async fn daemon_call<R: tauri::Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Desktop names the discovery flow by the id the daemon starts it under.
+    #[test]
+    fn the_discovery_flow_id_is_the_daemons() {
+        assert_eq!(
+            REPOS_DISCOVER_FLOW,
+            tamma_workflows::shared_flows::REPOS_DISCOVER
+        );
+    }
 
     fn op(v: Value) -> Result<DaemonOp, serde_json::Error> {
         serde_json::from_value(v)
