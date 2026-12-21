@@ -771,6 +771,30 @@ pub struct WorkflowRow {
     pub updated_at: String,
 }
 
+impl WorkflowRow {
+    /// The flow sub-thread this workflow executes in (D15-6b).
+    /// Top-level flows own a flow sub-thread (`workflow_id`); nested child flows reuse their
+    /// parent flow's single sub-thread and never spawn an extra sub-thread.
+    pub fn flow_thread_id(&self) -> &str {
+        self.params["flow_thread_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.workflow_id)
+    }
+
+    /// Parent workflow id when this workflow runs nested inside another flow.
+    pub fn parent_workflow_id(&self) -> Option<&str> {
+        self.params["parent_workflow_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Whether this workflow runs nested inside a parent flow's sub-thread.
+    pub fn is_nested_flow(&self) -> bool {
+        self.parent_workflow_id().is_some()
+    }
+}
+
 const SELECT_WORKFLOW: &str =
     "SELECT workflow_id, definition_id, definition_version, issue_id, project_id,
     correlation_id, status, stage_index, generation, dry_run, params, graph, accepted, outputs,
@@ -1973,6 +1997,11 @@ fn sub_thread_waiting_on(
     failure: Option<&Value>,
     waiting_on: Option<&str>,
 ) -> Result<()> {
+    // D15-6b: nested flows execute inside their parent flow's single sub-thread and never
+    // spawn or mutate separate sub-threads.
+    if wf.is_nested_flow() {
+        return Ok(());
+    }
     let id = format!("{}:{}", wf.workflow_id, stage.id());
     let mut payload = json!({
         "subThreadId": id,
@@ -2389,6 +2418,10 @@ pub(crate) struct StartParams {
     /// command it then ends not done instead of waiting on the person's card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     person: Option<bool>,
+    /// Parent workflow id when this flow runs nested inside a running parent flow (D15-6b).
+    /// Nested child flows execute inside their parent's single sub-thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_workflow_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2463,11 +2496,11 @@ impl Workflows {
 
     /// `workflow.start`.
     pub fn workflow_start(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, false, None, None)
+        self.start_workflow(raw, principal, false, None)
     }
 
     pub(crate) fn start_with_approved_lint(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, true, None, None)
+        self.start_workflow(raw, principal, true, None)
     }
 
     /// Starts the shared flow `flow`, from the definitions the caller provided;
@@ -2478,30 +2511,7 @@ impl Workflows {
         principal: &str,
         flow: WorkflowDefinition,
     ) -> Result<Value> {
-        self.start_workflow(raw, principal, false, None, Some(flow))
-    }
-
-    /// A start a Tamma turn makes on its own (#529): refused, in the start's own transaction,
-    /// while `thread` has an open requirements run, so a reply sent while that run works
-    /// never starts a second flow beside it. A person's "new request" never comes here.
-    pub(crate) fn start_unless_requirements_open(
-        &self,
-        raw: Value,
-        principal: &str,
-        thread: &str,
-    ) -> Result<Value> {
-        self.start_workflow(raw, principal, true, Some(thread), None)
-    }
-
-    /// [`Self::workflow_start`] refused the same way while `thread` has an open requirements
-    /// run: an issue a Tamma turn takes on (`issue.work`, #529).
-    pub(crate) fn workflow_start_unless_requirements_open(
-        &self,
-        raw: Value,
-        principal: &str,
-        thread: &str,
-    ) -> Result<Value> {
-        self.start_workflow(raw, principal, false, Some(thread), None)
+        self.start_workflow(raw, principal, false, Some(flow))
     }
 
     fn start_workflow(
@@ -2509,7 +2519,6 @@ impl Workflows {
         raw: Value,
         principal: &str,
         approved_proposal: bool,
-        unless_open_on: Option<&str>,
         shared_flow: Option<WorkflowDefinition>,
     ) -> Result<Value> {
         let mut p: StartParams = parse(raw)?;
@@ -2547,6 +2556,7 @@ impl Workflows {
             ("issue_id", &p.issue_id),
             ("project_id", &p.project_id),
             ("repo_id", &p.repo_id),
+            ("parent_workflow_id", &p.parent_workflow_id),
         ] {
             if let Some(v) = v {
                 stable_id(field, v)?;
@@ -2772,13 +2782,23 @@ impl Workflows {
                     return Ok((previous["workflow_id"].as_str().unwrap_or_default().to_owned(), Some(previous)));
                 }
             }
-            if let Some(thread) = unless_open_on {
-                let project_id = p.project_id.as_deref().unwrap_or("default");
-                crate::requirements::driver::refuse_if_requirements_open(tx, project_id, thread)?;
-            }
             let workflow_id = format!("wf-{}", new_id());
             let issue_id = p.issue_id.clone().unwrap_or_else(|| format!("local-{}", new_id()));
             let project_id = p.project_id.clone().unwrap_or_else(|| "default".into());
+            // D15-6b: top-level flows get their own flow sub-thread (`workflow_id`); nested
+            // child flows inherit and stay inside their parent flow's single sub-thread.
+            let flow_thread_id = match &p.parent_workflow_id {
+                Some(parent_id) => {
+                    let parent = load_workflow(tx, parent_id)?;
+                    if parent.project_id != project_id {
+                        return Err(WorkflowError::invalid(
+                            "Parent workflow belongs to another project.",
+                        ));
+                    }
+                    parent.flow_thread_id().to_owned()
+                }
+                None => workflow_id.clone(),
+            };
             let mut params = json!({
                 "repo_id": p.repo_id, "repo_path": repo_path, "base_ref": p.base_ref,
                 "test_command": p.test_command, "lint_command": p.lint_command, "build_command": p.build_command,
@@ -2787,7 +2807,11 @@ impl Workflows {
                 "started_by": principal, "confirmed_commands": confirmed, "captures_chat_inputs": true,
                 "requirements": requirements_run.as_ref().map(|run_id| json!({"state": "gathering", "run_id": run_id})),
                 "person": p.person,
+                "flow_thread_id": flow_thread_id,
             });
+            if let Some(parent_id) = &p.parent_workflow_id {
+                params["parent_workflow_id"] = json!(parent_id);
+            }
             if let Some(context) = &p.context {
                 params["supplied_context"] = json!(context);
             }
@@ -2827,7 +2851,11 @@ impl Workflows {
             }
             let mut started = json!({
                 "definition_version": def.version, "dry_run": wf.dry_run, "started_by": principal, "stages": stages.len(),
+                "flowThreadId": wf.flow_thread_id(),
             });
+            if let Some(parent_id) = wf.parent_workflow_id() {
+                started["parentWorkflowId"] = json!(parent_id);
+            }
             if let Some(record) = &design_skip {
                 started["design_step"] = record.clone();
             }
@@ -2989,6 +3017,7 @@ impl Workflows {
                     };
                     Some(json!({
                         "run_id": req_row.run_id,
+                        "thread_id": req_row.thread_id,
                         "status": req_row.status,
                         "phase": req_row.phase,
                         "stage": req_row.stage,
@@ -3004,6 +3033,10 @@ impl Workflows {
                 None => None,
             };
             let mut v = serde_json::to_value(&wf)?;
+            v["flow_thread_id"] = json!(wf.flow_thread_id());
+            if let Some(parent_id) = wf.parent_workflow_id() {
+                v["parent_workflow_id"] = json!(parent_id);
+            }
             v["waiting_on"] = json!(waiting_on(&wf, !tasks.is_empty(), coding.as_ref()));
             v["coding"] = json!(coding);
             if let Some(req) = requirements {
@@ -3111,7 +3144,7 @@ impl Workflows {
                 .collect();
             let count = 1 + stages.len();
             let root = json!({
-                "thread_id": wf.workflow_id,
+                "thread_id": wf.flow_thread_id(),
                 "workflow_id": wf.workflow_id,
                 "kind": "workflow",
                 "role_id": wf.definition_id,
@@ -10412,7 +10445,10 @@ impl Workflows {
             self.devrun_start(&crate::devruns::DevStart {
                 kind,
                 project_id: wf.project_id.clone(),
-                thread_id: source.as_ref().map(|s| s.thread_id.clone()),
+                thread_id: source
+                    .as_ref()
+                    .map(|s| s.thread_id.clone())
+                    .or_else(|| Some(wf.flow_thread_id().to_owned())),
                 work_workflow_id: wf.workflow_id.clone(),
                 // The stage and the attempt: a retry reuses the run this names.
                 work_stage,
