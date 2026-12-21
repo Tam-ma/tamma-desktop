@@ -255,6 +255,10 @@ fn coding_child(stage: &str) -> tamma_brain_client::protocol::SubWorkflowSpawn {
     }
 }
 
+/// How long a test waits for a change it expects before it calls the change lost. A wait ends
+/// when the change comes, so this only bounds a hung test.
+const CHILD_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopping_the_parent_cancels_its_active_coding_child() {
     use serde_json::json;
@@ -332,24 +336,35 @@ async fn stopping_the_parent_cancels_its_active_coding_child() {
     }));
     agent.hold(coding::DESIGN);
     let stop = cancel.clone();
-    let task = tokio::task::spawn_blocking(move || {
-        exec.run_child("parent", coding_child(coding::DESIGN), &stop)
+    // The child's task says when it ends, so a child that never holds its turn fails now
+    // and not at the backstop.
+    let child_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let task = tokio::task::spawn_blocking({
+        let (agent, child_ended) = (agent.clone(), child_ended.clone());
+        move || {
+            let answer = exec.run_child("parent", coding_child(coding::DESIGN), &stop);
+            child_ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            agent.poke();
+            answer
+        }
     });
-    let observed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while !agent.holding() && !task.is_finished() {
-            tokio::task::yield_now().await;
+    // Waits for the agent's own changes (its turn held, its turn cancelled), never a clock:
+    // the backstop only ends a child whose change never comes.
+    let observed = tokio::task::spawn_blocking({
+        let (agent, cancel) = (agent.clone(), cancel.clone());
+        move || {
+            let held = agent.wait_until(CHILD_BACKSTOP, |a| {
+                a.holding() || child_ended.load(std::sync::atomic::Ordering::SeqCst)
+            });
+            if !held || !agent.holding() {
+                return false;
+            }
+            cancel.cancel();
+            agent.wait_until(CHILD_BACKSTOP, |a| !a.cancelled().is_empty())
         }
-        if !agent.holding() {
-            return false;
-        }
-        cancel.cancel();
-        while agent.cancelled().is_empty() {
-            tokio::task::yield_now().await;
-        }
-        true
     })
     .await
-    .unwrap_or(false);
+    .unwrap();
     cancel.cancel();
     agent.release();
     let answer = task.await.unwrap();
