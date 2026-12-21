@@ -437,7 +437,7 @@ fn held_tool_call_clear_allow_waits_on_no_disk_and_refusals_stay_durable() {
     );
     // The answer stands for bounded recovery while its record is queued.
     assert!(matches!(
-        wf.lookup_held_tool_decision("clear-allow").unwrap(),
+        wf.held_tool_decision_for_tests("clear-allow").unwrap(),
         Some(HeldToolDecision::Allow { .. })
     ));
     wf.pause_held_records_for_tests(false);
@@ -477,7 +477,7 @@ fn held_tool_call_clear_allow_waits_on_no_disk_and_refusals_stay_durable() {
         "a refusal is committed before it is answered"
     );
     assert!(matches!(
-        wf.lookup_held_tool_decision("hard-refusal").unwrap(),
+        wf.held_tool_decision_for_tests("hard-refusal").unwrap(),
         Some(HeldToolDecision::Deny { .. })
     ));
 }
@@ -534,7 +534,7 @@ fn held_tool_call_allow_cut_off_before_its_record_is_rebuilt_at_restart() {
         audits[0]
     );
     assert!(matches!(
-        wf.lookup_held_tool_decision("cut-off").unwrap(),
+        wf.held_tool_decision_for_tests("cut-off").unwrap(),
         Some(HeldToolDecision::Allow {
             decider: "rules",
             ..
@@ -2461,7 +2461,7 @@ fn above_dial(key: &str) -> HeldToolCall<'_> {
 }
 
 fn denied_row(wf: &tamma_workflows::service::Workflows, key: &str) -> String {
-    match wf.lookup_held_tool_decision(key).unwrap() {
+    match wf.held_tool_decision_for_tests(key).unwrap() {
         Some(HeldToolDecision::Deny { reason, .. }) => reason,
         other => panic!("{key}: no terminal denial was written: {other:?}"),
     }
