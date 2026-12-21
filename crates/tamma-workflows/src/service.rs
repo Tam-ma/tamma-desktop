@@ -1045,6 +1045,20 @@ impl Workflows {
         self.store.flush()
     }
 
+    /// Test-only: a slow bounded read, as on a loaded machine. Another thread holds the bounded
+    /// reads' connection for `hold` from the moment this returns.
+    #[cfg(feature = "test-fixtures")]
+    pub fn hold_bounded_reads_for_tests(&self, hold: Duration) {
+        let store = Arc::clone(&self.store);
+        let (held, is_held) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _conn = lock(&store.bounded_conn);
+            let _ = held.send(());
+            std::thread::sleep(hold);
+        });
+        let _ = is_held.recv();
+    }
+
     /// Test-only: holds the held-record writer (a stop before the record is written).
     #[cfg(feature = "test-fixtures")]
     pub fn pause_held_records_for_tests(&self, paused: bool) {
