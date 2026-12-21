@@ -1291,6 +1291,9 @@ impl Workflows {
     /// Dry run: what would happen if `project_id` called `tool_name` now (rules only, no audit,
     /// no remote decider, nothing runs).
     pub fn builtin_tool_preview(&self, project_id: &str, tool_name: &str) -> Result<Decision> {
+        if crate::orch_tools::orch_tool(tool_name).is_some() {
+            return self.orch_tool_preview(project_id, tool_name);
+        }
         let tool = builtin_tool(tool_name)
             .ok_or_else(|| WorkflowError::invalid(format!("unknown tool `{tool_name}`")))?;
         let (req, dial) = self.tool_request(project_id, tool, None)?;
@@ -1340,6 +1343,9 @@ impl Workflows {
         claim: Option<&str>,
         unless_open_on: Option<&str>,
     ) -> Result<Value> {
+        if crate::orch_tools::orch_tool(tool_name).is_some() {
+            return self.orch_tool_call(caller, tool_name, args);
+        }
         let project_id = caller.project_id().to_owned();
         crate::service::stable_id("project_id", &project_id)?;
         let tool = builtin_tool(tool_name)
@@ -1552,12 +1558,17 @@ impl Workflows {
         match decision.outcome {
             DecisionOutcome::Refuse => Ok(Governed::Stop(with(
                 base,
-                json!({"status": "denied", "reason": decision.reason.message()}),
+                json!({
+                    "status": "denied",
+                    "code": crate::orch_tools::RefusalCode::PolicyDenied.as_str(),
+                    "reason": decision.reason.message(),
+                }),
             ))),
             DecisionOutcome::Escalate if !human && !answered => Ok(Governed::Stop(with(
                 base,
                 json!({
                     "status": "needs_you",
+                    "code": crate::orch_tools::RefusalCode::ApprovalRequired.as_str(),
                     "reason": decision.reason.message(),
                     "message": format!("{} needs your OK at the current automation level.", tool.step),
                 }),

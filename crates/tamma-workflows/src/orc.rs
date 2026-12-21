@@ -50,7 +50,7 @@ use serde_json::{json, Map, Value};
 use crate::docs::parse;
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
-use crate::governance::{Decision, MCP_TOOL_INVOKE_KEY};
+use crate::governance::Decision;
 use crate::ports::{chat_route, ChatRequest, ToolCall};
 use crate::service::{new_id, receipt_lookup, receipt_store, stable_id, Workflows};
 
@@ -118,9 +118,14 @@ fn lookup_tool(name: &str) -> bool {
     name != "thread_wait"
         && crate::tools::builtin_tool(name).map_or_else(
             || {
-                TOOLS
-                    .iter()
-                    .any(|(n, _, kind, _)| *n == name && *kind == "read")
+                crate::orch_tools::orch_tool(name).map_or_else(
+                    || {
+                        TOOLS
+                            .iter()
+                            .any(|(n, _, kind, _)| *n == name && *kind == "read")
+                    },
+                    |spec| spec.read_only,
+                )
             },
             |tool| tool.read_only,
         )
@@ -993,12 +998,6 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         Some("platform-task:schedule.control"),
         "mutation",
         "Run a schedule now.",
-    ),
-    (
-        "mcp.invoke",
-        Some(MCP_TOOL_INVOKE_KEY),
-        "mutation",
-        "Invoke an MCP tool (always needs a human).",
     ),
     (
         "project_list",
@@ -2219,7 +2218,8 @@ impl Workflows {
         })
     }
 
-    /// `orc.tools`: the closed, governed toolset with each mutation's current decision.
+    /// `orc.tools`: the closed, governed toolset with each mutation's current decision and unified
+    /// handler-schema contract.
     pub fn orc_tools(&self) -> Result<Value> {
         self.read(|c| {
             let mut tools = Vec::new();
@@ -2240,15 +2240,31 @@ impl Workflows {
                     "action_key": action,
                     "decision": decision,
                     "description": description,
+                    "input_schema": crate::orch_tools::unified_tool_schema(name),
                 });
                 if !outside_fallback.is_null() {
                     view["outside_fallback"] = outside_fallback;
                 }
                 tools.push(view);
             }
+            for spec in crate::orch_tools::ORCH_TOOLS {
+                let decision =
+                    serde_json::to_value(crate::policy::decide(c, spec.action_id)?.decision)?;
+                let kind = if spec.read_only { "read" } else { "mutation" };
+                tools.push(json!({
+                    "name": spec.name,
+                    "kind": kind,
+                    "group": spec.group.as_str(),
+                    "action_key": spec.action_id,
+                    "decision": decision,
+                    "paginated": spec.paginated,
+                    "description": spec.description,
+                    "input_schema": (spec.schema)(),
+                }));
+            }
             Ok(json!({
                 "tools": tools,
-                "excluded": ["document.register", "task.respond", "governance.dial.set", "tool:shell_execute", "tool:file_write", "effect:git.push"],
+                "excluded": ["mcp.invoke", "document.register", "task.respond", "governance.dial.set", "tool:shell_execute", "tool:file_write", "effect:git.push"],
             }))
         })
     }
@@ -2422,6 +2438,9 @@ impl Workflows {
             }
             for (name, action, _, description) in TOOLS {
                 out.push_str(&format!("- {name}: {description}{}\n", action.map(|a| format!(" [governed by {a}]")).unwrap_or_default()));
+            }
+            for spec in crate::orch_tools::ORCH_TOOLS {
+                out.push_str(&format!("- {}: {} [governed by {}]\n", spec.name, spec.description, spec.action_id));
             }
             out.push_str(&format!("- {CHAT_ASK}: {CHAT_ASK_DESCRIPTION}\n"));
             if self.side_quest_runner().is_some() {
@@ -2821,8 +2840,16 @@ impl Workflows {
         if let Some(tool) = crate::tools::builtin_tool(&call.tool) {
             return self.orc_builtin_tool(orc_id, project, tool, call, busy_thread.as_deref());
         }
+        if let Some(spec) = crate::orch_tools::orch_tool(&call.tool) {
+            return self.orc_orch_tool(orc_id, project, spec, call);
+        }
         let Some((name, action, _, _)) = TOOLS.iter().find(|(n, ..)| *n == call.tool) else {
-            return json!({"tool": call.tool, "status": "denied", "reason": "not in the orchestrator toolset"});
+            return json!({
+                "tool": call.tool,
+                "status": "denied",
+                "code": crate::orch_tools::RefusalCode::UnknownTool.as_str(),
+                "reason": "not in the orchestrator toolset",
+            });
         };
         let principal = principal(project, orc_id);
         // Every action the call takes; the strictest answer decides, and names its key.
@@ -3208,15 +3235,51 @@ impl Workflows {
                     json!({"tool": tool.name, "status": "completed", "action_key": v["action_id"], "result": v["result"]})
                 }
                 Some("needs_you") => {
-                    json!({"tool": tool.name, "status": "approval_required", "action_key": v["action_id"], "reason": v["message"], "decision_id": v["decision_id"]})
+                    json!({"tool": tool.name, "status": "approval_required", "code": v["code"], "action_key": v["action_id"], "reason": v["message"], "decision_id": v["decision_id"]})
                 }
                 _ => {
-                    json!({"tool": tool.name, "status": "denied", "action_key": v["action_id"], "reason": v["reason"]})
+                    json!({"tool": tool.name, "status": "denied", "code": v["code"], "action_key": v["action_id"], "reason": v["reason"]})
                 }
             },
             Err(e) => requirements_open_refused(tool.name, &e).unwrap_or_else(
                 || json!({"tool": tool.name, "status": "failed", "reason": e.message}),
             ),
+        }
+    }
+
+    /// One Story D15-7 orchestrator tool called by the project's own Tamma.
+    fn orc_orch_tool(
+        &self,
+        orc_id: &str,
+        project: &str,
+        spec: &crate::orch_tools::OrchToolSpec,
+        call: &ToolCall,
+    ) -> Value {
+        let caller = crate::tools::ToolCaller::Tamma {
+            project_id: project.to_owned(),
+            orc_id: orc_id.to_owned(),
+        };
+        match self.orch_tool_call(&caller, spec.name, call.args.clone()) {
+            Ok(v) => match v["status"].as_str() {
+                Some("completed") => {
+                    json!({"tool": spec.name, "status": "completed", "action_key": v["action_id"], "result": v["result"]})
+                }
+                Some("needs_you") => {
+                    json!({"tool": spec.name, "status": "approval_required", "code": v["code"], "action_key": v["action_id"], "reason": v["message"], "decision_id": v["decision_id"]})
+                }
+                Some("refused") => {
+                    json!({"tool": spec.name, "status": "refused", "code": v["code"], "action_key": v["action_id"], "reason": v["reason"], "detail": v["detail"]})
+                }
+                _ => {
+                    json!({"tool": spec.name, "status": "denied", "code": v["code"], "action_key": v["action_id"], "reason": v["reason"]})
+                }
+            },
+            Err(e) => json!({
+                "tool": spec.name,
+                "status": "failed",
+                "code": e.stable_code().unwrap_or(crate::orch_tools::RefusalCode::InvalidArguments.as_str()),
+                "reason": e.message,
+            }),
         }
     }
 
