@@ -903,6 +903,7 @@ class ThisRepoTests(unittest.TestCase):
         "crates/tamma-workflows/src/repo_files.rs: .github/workflows": "a folder name the classifier matches",
         "crates/tamma-workflows/src/status_fix_stale.rs: docs/stories/epic-D15/story-D15-26/D15-26-status-answer-and-right-pane-overview.md": "a document path in a recorded event",
         "crates/tamma-workflows/src/visual_verify.rs: apps/desktop/src-tauri/tauri.conf.json": "joined to a temporary monorepo",
+        "crates/tammad/src/brain_exec/tests/full_cycle_tools.rs: .github/workflows": "folders made in a temporary project",
     }
 
     def test_every_path_a_crate_names_in_another_folder_is_scanned_or_explained(self):

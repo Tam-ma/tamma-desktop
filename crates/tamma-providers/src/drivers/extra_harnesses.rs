@@ -299,6 +299,11 @@ trait Codec: Send {
     /// Whether the harness reads protocol frames from stdin for the whole turn. When `false`,
     /// stdin is closed right after the opening frames (some CLIs read stdin until EOF).
     fn interactive(&self) -> bool;
+    /// Whether the codec is still waiting for the peer to confirm its effective pre-execution
+    /// permission policy before sending the prompt (fail-closed two-phase handshake).
+    fn awaiting_policy_confirmation(&self) -> bool {
+        false
+    }
     fn decode(&mut self, frame: Value) -> Vec<Inbound>;
     fn approval_frame(
         &self,
@@ -401,6 +406,16 @@ struct PendingOpenCodeStep {
 #[derive(Debug, Default)]
 struct OpenCodeCodec {
     interactive: bool,
+    /// When `true` (restricted `serve_bridge` turn), the bridge MUST explicitly confirm that
+    /// the running OpenCode server + session applied the effective `permission: {"*": "ask"}`
+    /// policy BEFORE Desktop sends the prompt frame.
+    require_permission_policy: bool,
+    permission_policy_confirmed: bool,
+    /// Prompt held back until effective policy is confirmed on the actual server + session.
+    deferred_prompt: Option<String>,
+    /// Requested session id on resume (`req.native_thread_id`), if any. On restricted turns,
+    /// policy confirmation and every subsequent event must match this session id.
+    expected_session: Option<String>,
     session: SessionNote,
     /// Characters already emitted per text/reasoning part id.
     streamed: HashMap<String, usize>,
@@ -420,6 +435,19 @@ struct OpenCodeCodec {
     pending_steps: Vec<PendingOpenCodeStep>,
     /// Deduplication index from OpenCode `part.id` to its slot in `pending_steps`.
     step_index_by_part_id: HashMap<String, usize>,
+}
+
+/// True only when an OpenCode effective permission map sets `"*": "ask"` and contains no
+/// `"allow"` override that could bypass pre-execution permission prompts.
+fn opencode_policy_enforces_ask(policy: &Value) -> bool {
+    let Some(obj) = policy.as_object() else {
+        return false;
+    };
+    if obj.get("*").and_then(Value::as_str) != Some("ask") {
+        return false;
+    }
+    obj.values()
+        .all(|v| matches!(v.as_str(), Some("ask" | "deny")))
 }
 
 impl OpenCodeCodec {
@@ -663,21 +691,109 @@ impl OpenCodeCodec {
     }
 }
 
+/// Recursively collects every distinct non-empty `sessionID` / `sessionId` / `session_id` value
+/// appearing anywhere in an OpenCode JSON frame. Returns `Err` on malformed (empty or non-string)
+/// session id fields so restricted turns never act on conflicting or spoofed envelopes.
+fn collect_frame_session_ids(v: &Value) -> Result<Vec<String>, String> {
+    fn walk(v: &Value, out: &mut Vec<String>) -> Result<(), String> {
+        match v {
+            Value::Object(map) => {
+                for (k, val) in map {
+                    if matches!(k.as_str(), "sessionID" | "sessionId" | "session_id") {
+                        match val {
+                            Value::String(s) if !s.is_empty() => {
+                                if !out.iter().any(|existing| existing == s) {
+                                    out.push(s.clone());
+                                }
+                            }
+                            Value::Null => {}
+                            _ => {
+                                return Err(format!(
+                                    "malformed `{k}` value in OpenCode frame: {val}"
+                                ));
+                            }
+                        }
+                    } else {
+                        walk(val, out)?;
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, out)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(v, &mut out)?;
+    Ok(out)
+}
+
 impl Codec for OpenCodeCodec {
     fn interactive(&self) -> bool {
         self.interactive
+    }
+
+    fn awaiting_policy_confirmation(&self) -> bool {
+        self.require_permission_policy && !self.permission_policy_confirmed
     }
 
     fn decode(&mut self, v: Value) -> Vec<Inbound> {
         let mut out = Vec::new();
         let kind = s_at(&v, "/type").unwrap_or_default().to_owned();
         let props = v.get("properties").cloned().unwrap_or(Value::Null);
-        let session = s_at(&v, "/sessionID")
+        // Extract session identity ONLY from real protocol-level session fields — NEVER from
+        // arbitrary nested `metadata` objects.
+        let protocol_session = s_at(&v, "/sessionID")
             .or_else(|| s_at(&props, "/sessionID"))
             .or_else(|| s_at(&v, "/part/sessionID"))
             .or_else(|| s_at(&props, "/part/sessionID"))
+            .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        self.session.note(session.as_deref(), &mut out);
+        if self.require_permission_policy {
+            // Recursive scan is strictly a conflict/spoof detector: reject any frame carrying
+            // malformed session fields, more than one distinct session id anywhere in the JSON
+            // tree, or any session id disagreeing with the bound/requested session.
+            let sids = match collect_frame_session_ids(&v) {
+                Ok(sids) => sids,
+                Err(msg) => {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(format!(
+                        "OpenCode serve_bridge sent `{kind}` with {msg}; failing closed"
+                    )))));
+                    return out;
+                }
+            };
+            if sids.len() > 1 {
+                out.push(Inbound::Done(Err(ProviderError::unsupported(format!(
+                    "OpenCode serve_bridge sent `{kind}` with conflicting sessionIDs {sids:?}; failing closed"
+                )))));
+                return out;
+            }
+            let bound = self
+                .session
+                .0
+                .as_deref()
+                .or(self.expected_session.as_deref());
+            if let Some(expected) = bound {
+                if let Some(actual) = protocol_session
+                    .as_deref()
+                    .or_else(|| sids.first().map(String::as_str))
+                {
+                    if actual != expected {
+                        out.push(Inbound::Done(Err(ProviderError::unsupported(format!(
+                            "OpenCode serve_bridge sent `{kind}` for mismatched session `{actual}` \
+                             (expected `{expected}`); failing closed"
+                        )))));
+                        return out;
+                    }
+                }
+            }
+        }
+        let frame_session = protocol_session;
+        self.session.note(frame_session.as_deref(), &mut out);
         let part = v
             .get("part")
             .or_else(|| props.get("part"))
@@ -742,53 +858,164 @@ impl Codec for OpenCodeCodec {
             }
         }
         match kind.as_str() {
+            "permission.policy" | "ready" => {
+                let policy = v
+                    .get("effective")
+                    .or_else(|| props.get("effective"))
+                    .or_else(|| v.get("permissionPolicy"))
+                    .or_else(|| props.get("permissionPolicy"))
+                    .or_else(|| v.get("permission"))
+                    .or_else(|| props.get("permission"));
+                if let Some(p) = policy {
+                    if opencode_policy_enforces_ask(p) {
+                        if self.require_permission_policy {
+                            let policy_sid = s_at(&props, "/sessionID")
+                                .or_else(|| s_at(&v, "/sessionID"))
+                                .filter(|s| !s.is_empty());
+                            let Some(confirmed_sid) = policy_sid else {
+                                out.push(Inbound::Done(Err(ProviderError::unsupported(
+                                    "OpenCode serve_bridge confirmed permission policy without carrying its protocol-level sessionID; failing closed before sending prompt",
+                                ))));
+                                return out;
+                            };
+                            if let Some(expected) = self.expected_session.as_deref() {
+                                if confirmed_sid != expected {
+                                    out.push(Inbound::Done(Err(ProviderError::unsupported(
+                                        format!(
+                                            "OpenCode serve_bridge confirmed policy for session `{confirmed_sid}` instead of requested `{expected}`; failing closed before sending prompt"
+                                        ),
+                                    ))));
+                                    return out;
+                                }
+                            }
+                            if self.session.0.as_deref() != Some(confirmed_sid) {
+                                out.push(Inbound::Done(Err(ProviderError::unsupported(format!(
+                                    "OpenCode serve_bridge confirmed policy for session `{confirmed_sid}` instead of established `{:?}`; failing closed before sending prompt",
+                                    self.session.0
+                                )))));
+                                return out;
+                            }
+                        }
+                        self.permission_policy_confirmed = true;
+                        if let Some(prompt) = self.deferred_prompt.take() {
+                            let mut frame = json!({"type": "prompt", "text": prompt});
+                            if let Some(sid) = &self.session.0 {
+                                frame["sessionID"] = json!(sid);
+                            }
+                            out.push(Inbound::Send(frame));
+                        }
+                    } else if self.require_permission_policy {
+                        out.push(Inbound::Done(Err(ProviderError::unsupported(format!(
+                            "OpenCode serve_bridge effective permission policy does not enforce `{{\"*\": \"ask\"}}` (got {p}); failing closed without sending prompt"
+                        )))));
+                    }
+                } else if self.require_permission_policy {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(format!(
+                        "OpenCode serve_bridge sent `{kind}` without an effective permission policy object; failing closed without sending prompt"
+                    )))));
+                }
+            }
             "step_start" => {
                 self.unkeyed_step_model = None;
             }
             "text" | "reasoning" => {
+                if self.require_permission_policy && !self.permission_policy_confirmed {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(
+                        "OpenCode serve_bridge did not confirm effective `permission: {\"*\": \"ask\"}` policy before turn output (e.g. reused server without overlay); failing closed",
+                    ))));
+                    return out;
+                }
                 let id = s_at(&part, "/id").unwrap_or("part").to_owned();
                 let text = s_at(&part, "/text").unwrap_or_default().to_owned();
                 self.part_text(&id, &text, kind == "reasoning", &mut out);
             }
             "message.part.delta" => {
+                if self.require_permission_policy && !self.permission_policy_confirmed {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(
+                        "OpenCode serve_bridge did not confirm effective `permission: {\"*\": \"ask\"}` policy before turn output (e.g. reused server without overlay); failing closed",
+                    ))));
+                    return out;
+                }
                 let id = s_at(&props, "/partID").unwrap_or("part").to_owned();
                 let field = s_at(&props, "/field").unwrap_or("text");
                 let delta = s_at(&props, "/delta").unwrap_or_default().to_owned();
                 self.part_delta(&id, &delta, field == "reasoning", &mut out);
             }
-            "message.part.updated" => match s_at(&part, "/type") {
-                Some("step-start") => {
-                    self.unkeyed_step_model = None;
+            "message.part.updated" => {
+                if self.require_permission_policy && !self.permission_policy_confirmed {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(
+                        "OpenCode serve_bridge did not confirm effective `permission: {\"*\": \"ask\"}` policy before turn activity (e.g. reused server without overlay); failing closed",
+                    ))));
+                    return out;
                 }
-                Some("text") | Some("reasoning") => {
-                    let id = s_at(&part, "/id").unwrap_or("part").to_owned();
-                    let thinking = s_at(&part, "/type") == Some("reasoning");
-                    if let Some(d) = s_at(&props, "/delta") {
-                        let d = d.to_owned();
-                        self.part_delta(&id, &d, thinking, &mut out);
-                    } else {
-                        let text = s_at(&part, "/text").unwrap_or_default().to_owned();
-                        self.part_text(&id, &text, thinking, &mut out);
+                match s_at(&part, "/type") {
+                    Some("step-start") => {
+                        self.unkeyed_step_model = None;
                     }
+                    Some("text") | Some("reasoning") => {
+                        let id = s_at(&part, "/id").unwrap_or("part").to_owned();
+                        let thinking = s_at(&part, "/type") == Some("reasoning");
+                        if let Some(d) = s_at(&props, "/delta") {
+                            let d = d.to_owned();
+                            self.part_delta(&id, &d, thinking, &mut out);
+                        } else {
+                            let text = s_at(&part, "/text").unwrap_or_default().to_owned();
+                            self.part_text(&id, &text, thinking, &mut out);
+                        }
+                    }
+                    Some("tool") => self.tool_part(&part, &mut out),
+                    Some("step-finish") => self.step_finish(
+                        &part,
+                        frame_model.as_deref(),
+                        frame_msg_id.as_deref(),
+                        &mut out,
+                    ),
+                    _ => {}
                 }
-                Some("tool") => self.tool_part(&part, &mut out),
-                Some("step-finish") => self.step_finish(
+            }
+            "tool_use" => {
+                if self.require_permission_policy && !self.permission_policy_confirmed {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(
+                        "OpenCode serve_bridge did not confirm effective `permission: {\"*\": \"ask\"}` policy before tool execution (e.g. reused server without overlay); failing closed",
+                    ))));
+                    return out;
+                }
+                self.tool_part(&part, &mut out);
+            }
+            "step_finish" => {
+                if self.require_permission_policy && !self.permission_policy_confirmed {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(
+                        "OpenCode serve_bridge did not confirm effective `permission: {\"*\": \"ask\"}` policy before step completion; failing closed",
+                    ))));
+                    return out;
+                }
+                self.step_finish(
                     &part,
                     frame_model.as_deref(),
                     frame_msg_id.as_deref(),
                     &mut out,
-                ),
-                _ => {}
-            },
-            "tool_use" => self.tool_part(&part, &mut out),
-            "step_finish" => self.step_finish(
-                &part,
-                frame_model.as_deref(),
-                frame_msg_id.as_deref(),
-                &mut out,
-            ),
+                );
+            }
             "permission.asked" | "permission.updated" => {
+                if self.require_permission_policy && !self.permission_policy_confirmed {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(
+                        "OpenCode serve_bridge did not confirm effective `permission: {\"*\": \"ask\"}` policy before permission prompts; failing closed",
+                    ))));
+                    return out;
+                }
                 let p = if props.is_null() { &v } else { &props };
+                if self.require_permission_policy {
+                    let req_sid = s_at(p, "/sessionID")
+                        .or_else(|| s_at(&v, "/sessionID"))
+                        .filter(|s| !s.is_empty());
+                    if req_sid.is_none() || req_sid != self.session.0.as_deref() {
+                        out.push(Inbound::Done(Err(ProviderError::unsupported(format!(
+                            "OpenCode serve_bridge sent `{kind}` without matching protocol-level bound session `{:?}` (got `{req_sid:?}`); failing closed before answering approval",
+                            self.session.0
+                        )))));
+                        return out;
+                    }
+                }
                 let id = s_at(p, "/id").unwrap_or_default().to_owned();
                 let req = ApprovalRequest {
                     request_id: id,
@@ -813,7 +1040,15 @@ impl Codec for OpenCodeCodec {
             "session.error" => out.push(Inbound::Done(Err(Self::error(
                 props.get("error").unwrap_or(&Value::Null),
             )))),
-            "session.idle" | "done" => out.push(self.finish()),
+            "session.idle" | "done" => {
+                if self.require_permission_policy && !self.permission_policy_confirmed {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(
+                        "OpenCode serve_bridge completed without confirming effective `permission: {\"*\": \"ask\"}` policy; failing closed",
+                    ))));
+                } else {
+                    out.push(self.finish());
+                }
+            }
             _ => {}
         }
         out
@@ -844,7 +1079,14 @@ impl Codec for OpenCodeCodec {
     }
 
     /// `opencode run` exits once the session idles; a finished step is its completion signal.
+    /// For restricted `serve_bridge`, EOF before confirming effective permission policy fails
+    /// closed with `ErrorKind::Unsupported` (e.g. legacy bridge exiting when `start` omits `text`).
     fn on_eof(&mut self) -> Option<Result<Final, ProviderError>> {
+        if self.require_permission_policy && !self.permission_policy_confirmed {
+            return Some(Err(ProviderError::unsupported(
+                "OpenCode serve_bridge exited without confirming effective `permission: {\"*\": \"ask\"}` policy (legacy bridge?); failing closed without sending prompt",
+            )));
+        }
         (!self.interactive && self.saw_step_finish).then(|| Ok(self.final_outcome()))
     }
 
@@ -1474,6 +1716,8 @@ fn drive(
     opening: &[Value],
     exec: &TurnExecutionContext,
     limits: SessionLimits,
+    allowed_tools: Option<&[String]>,
+    cwd: Option<&Path>,
 ) -> Result<TurnOutcome, ProviderError> {
     let started = Instant::now();
     for frame in opening {
@@ -1499,6 +1743,7 @@ fn drive(
     let mut last_usage: Option<TokenUsage> = None;
     let mut done: Option<Result<Final, ProviderError>> = None;
     let mut interrupted_at: Option<Instant> = None;
+    let policy_deadline = started + limits.turn_timeout.min(Duration::from_secs(5));
 
     let attach_partial = |mut e: ProviderError,
                           codec: &dyn Codec,
@@ -1568,6 +1813,12 @@ fn drive(
                 ));
             }
         }
+        if codec.awaiting_policy_confirmation() && now >= policy_deadline {
+            peer.control.kill();
+            return Err(ProviderError::unsupported(
+                "OpenCode serve_bridge timed out before confirming effective `permission: {\"*\": \"ask\"}` policy (legacy bridge?); failing closed without sending prompt",
+            ));
+        }
         if exec.working_time(now, started) >= limits.turn_timeout {
             peer.control.kill();
             return Err(attach_partial(
@@ -1577,7 +1828,11 @@ fn drive(
                 native.as_deref(),
             ));
         }
-        if done.is_none() && interrupted_at.is_none() && peer.stdin.is_some() {
+        if done.is_none()
+            && interrupted_at.is_none()
+            && peer.stdin.is_some()
+            && !codec.awaiting_policy_confirmation()
+        {
             while let Some(steer) = exec.try_steer() {
                 if let Some(f) = codec.steer_frame(&steer) {
                     peer.send(&f);
@@ -1619,7 +1874,7 @@ fn drive(
                             "this transport cannot answer approvals; the harness applies its own non-interactive policy",
                         )
                     } else {
-                        exec.decide(&req)
+                        crate::tool_allowlist::decide(exec, allowed_tools, cwd, &req)
                     };
                     if let Some(f) = codec.approval_frame(&req, &decision) {
                         peer.send(&f);
@@ -1782,9 +2037,14 @@ pub struct PreparedTurn {
     codec: CodecKind,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum CodecKind {
-    OpenCode { interactive: bool },
+    OpenCode {
+        interactive: bool,
+        require_permission_policy: bool,
+        deferred_prompt: Option<String>,
+        expected_session: Option<String>,
+    },
     Pi,
     Cursor,
     Gemini,
@@ -1793,8 +2053,16 @@ enum CodecKind {
 impl CodecKind {
     fn build(self) -> Box<dyn Codec> {
         match self {
-            CodecKind::OpenCode { interactive } => Box::new(OpenCodeCodec {
+            CodecKind::OpenCode {
                 interactive,
+                require_permission_policy,
+                deferred_prompt,
+                expected_session,
+            } => Box::new(OpenCodeCodec {
+                interactive,
+                require_permission_policy,
+                deferred_prompt,
+                expected_session,
                 ..OpenCodeCodec::default()
             }),
             CodecKind::Pi => Box::new(PiCodec::default()),
@@ -1972,11 +2240,27 @@ impl ExtraHarnessDriver {
                     .as_deref()
                     .map(|t| safe_token("native thread id", t))
                     .transpose()?;
+                let transport = opencode_transport(config)?;
+                let mut overlay = Map::new();
                 if !servers.is_empty() {
-                    let overlay = opencode_mcp_config(&servers, &thread_slug(&req.workflow_id));
-                    env.push(("OPENCODE_CONFIG_CONTENT".to_owned(), overlay.to_string()));
+                    if let Value::Object(mcp_obj) =
+                        opencode_mcp_config(&servers, &thread_slug(&req.workflow_id))
+                    {
+                        overlay.extend(mcp_obj);
+                    }
                 }
-                match opencode_transport(config)? {
+                if req.allowed_tools.is_some() && transport == OpenCodeTransport::ServeBridge {
+                    // Ask Tamma before executing any tool so the shared allowlist / orchestrator
+                    // gate decides every call pre-execution.
+                    overlay.insert("permission".into(), json!({ "*": "ask" }));
+                }
+                if !overlay.is_empty() {
+                    env.push((
+                        "OPENCODE_CONFIG_CONTENT".to_owned(),
+                        Value::Object(overlay).to_string(),
+                    ));
+                }
+                match transport {
                     OpenCodeTransport::Run => {
                         let mut a: Vec<String> = vec!["run".into(), "--format=json".into()];
                         if let Some(model) = model {
@@ -1990,7 +2274,12 @@ impl ExtraHarnessDriver {
                             self.program(ctx),
                             a,
                             Vec::new(),
-                            CodecKind::OpenCode { interactive: false },
+                            CodecKind::OpenCode {
+                                interactive: false,
+                                require_permission_policy: false,
+                                deferred_prompt: None,
+                                expected_session: None,
+                            },
                         )
                     }
                     OpenCodeTransport::ServeBridge => {
@@ -2001,20 +2290,50 @@ impl ExtraHarnessDriver {
                                 )
                             },
                         )?;
-                        let start = json!({
-                            "type": "start",
-                            "protocol": 1,
-                            "opencodeBinary": self.program(ctx),
-                            "model": model,
-                            "session": resume,
-                            "text": prompt,
-                            "cwd": cwd.to_string_lossy(),
-                        });
+                        let require_permission_policy = req.allowed_tools.is_some();
+                        let (start, deferred_prompt) = if require_permission_policy {
+                            // Two-phase handshake: do NOT send the prompt in `start`. The bridge
+                            // must first confirm the effective `{"*": "ask"}` policy on the actual
+                            // server + session; only then does OpenCodeCodec send `type: "prompt"`.
+                            // Legacy bridges that ignore `requirePermissionPolicy` never receive
+                            // the prompt and fail closed.
+                            (
+                                json!({
+                                    "type": "start",
+                                    "protocol": 2,
+                                    "opencodeBinary": self.program(ctx),
+                                    "model": model,
+                                    "session": resume,
+                                    "cwd": cwd.to_string_lossy(),
+                                    "requirePermissionPolicy": { "*": "ask" },
+                                    "awaitPolicyConfirmation": true,
+                                }),
+                                Some(prompt),
+                            )
+                        } else {
+                            (
+                                json!({
+                                    "type": "start",
+                                    "protocol": 1,
+                                    "opencodeBinary": self.program(ctx),
+                                    "model": model,
+                                    "session": resume,
+                                    "text": prompt,
+                                    "cwd": cwd.to_string_lossy(),
+                                }),
+                                None,
+                            )
+                        };
                         (
                             bridge,
                             Vec::new(),
                             vec![start],
-                            CodecKind::OpenCode { interactive: true },
+                            CodecKind::OpenCode {
+                                interactive: true,
+                                require_permission_policy,
+                                deferred_prompt,
+                                expected_session: resume.map(str::to_owned),
+                            },
                         )
                     }
                 }
@@ -2170,16 +2489,19 @@ impl ProviderDriver for ExtraHarnessDriver {
         c.handoff_injection = true;
         c.cancellation = true;
         c.native_resume = true;
-        c.notes
-            .push("no per-turn tool allowlist / turn budget: restricted turns fail closed".into());
         match self.harness {
             ExtraHarness::OpenCode => match opencode_transport(&ctx.instance.config) {
-                Ok(OpenCodeTransport::Run) => c.notes.push(
-                    "transport: opencode run --format json (approvals follow OpenCode's non-interactive policy)".into(),
-                ),
-                Ok(OpenCodeTransport::ServeBridge) => c
-                    .notes
-                    .push("transport: opencode serve bridge (approvals reply `once`)".into()),
+                Ok(OpenCodeTransport::Run) => {
+                    c.notes.push(
+                        "transport: opencode run --format json (approvals follow OpenCode's non-interactive policy; tool-restricted turns fail closed)".into(),
+                    );
+                }
+                Ok(OpenCodeTransport::ServeBridge) => {
+                    c.enforces_tool_allowlist = true;
+                    c.notes.push(
+                        "transport: opencode serve bridge (approvals reply `once`; tool allowlist enforced via permission.asked)".into(),
+                    );
+                }
                 Err(e) => {
                     c.structured_turns = false;
                     c.streaming = false;
@@ -2189,18 +2511,18 @@ impl ProviderDriver for ExtraHarnessDriver {
             ExtraHarness::Pi => {
                 c.native_fork = true;
                 c.notes
-                    .push("transport: pi --mode rpc (session files back resume and fork)".into());
+                    .push("transport: pi --mode rpc (session files back resume and fork; built-in writes do not gate through confirm, so tool-restricted turns fail closed)".into());
                 if absolute_config_path(&ctx.instance.config, "mcp_extension").is_none() {
                     c.notes
                         .push("MCP injection: Tamma's built-in Pi bridge extension".into());
                 }
             }
             ExtraHarness::Cursor => c.notes.push(
-                "transport: cursor-agent stream-json (cancellation stops the process)".into(),
+                "transport: cursor-agent stream-json (cancellation stops the process; no approval channel, tool-restricted turns fail closed)".into(),
             ),
             ExtraHarness::Gemini => c
                 .notes
-                .push("transport: gemini stream-json (cancellation stops the process)".into()),
+                .push("transport: gemini stream-json (cancellation stops the process; no approval channel, tool-restricted turns fail closed)".into()),
         }
         c
     }
@@ -2243,10 +2565,10 @@ impl ProviderDriver for ExtraHarnessDriver {
                 .run_turn_streaming(ctx, req, exec);
         }
         let result = (|| {
-            // None of OpenCode (`run` / `serve`), Pi RPC, Cursor CLI or Gemini CLI exposes a
-            // per-turn tool allowlist plus agentic step budget through the transports Tamma
-            // drives, so a restricted turn fails closed before anything is spawned.
-            req.reject_restricted(self.harness.label())?;
+            crate::driver::validate_restrictions(req.allowed_tools.as_deref(), req.max_turns)?;
+            if !self.capabilities(ctx).enforces_tool_allowlist {
+                req.reject_restricted(self.harness.label())?;
+            }
             if exec.cancel.is_cancelled() {
                 return Err(ProviderError::new(
                     ErrorKind::Cancelled,
@@ -2260,7 +2582,15 @@ impl ProviderDriver for ExtraHarnessDriver {
             }
             let mut codec = prepared.codec.build();
             let launched = super::harness::optional_model(&req.model)?.map(str::to_owned);
-            let mut r = drive(peer, codec.as_mut(), &prepared.opening, exec, self.limits);
+            let mut r = drive(
+                peer,
+                codec.as_mut(),
+                &prepared.opening,
+                exec,
+                self.limits,
+                req.allowed_tools.as_deref(),
+                Some(&prepared.launch.cwd),
+            );
             match &mut r {
                 Ok(o) => {
                     if o.launched_model.is_none() {

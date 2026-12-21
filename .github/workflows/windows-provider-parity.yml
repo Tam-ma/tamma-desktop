@@ -61,7 +61,14 @@ jobs:
         if: matrix.install == 'npm'
         with:
           node-version: 22
+      # The toolchain step gives this job the same cache key as main's CI jobs.
+      - uses: dtolnay/rust-toolchain@stable
+      # Reads the cache that daemon-windows (ci-and-security.yml) saves on main: no run of this
+      # workflow would save one often enough to be there.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: daemon-windows
+          save-if: false
       - name: Build tammad and the parity test
         run: cargo test --locked -p tammad --test windows_provider_parity --no-run
       - name: Install Antigravity CLI (official PowerShell installer)

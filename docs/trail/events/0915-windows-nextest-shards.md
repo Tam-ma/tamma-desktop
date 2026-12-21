@@ -36,6 +36,26 @@ The six shards ran 8,551 tests in total. Build plus the slowest shard took 44 mi
 time, against 105 min for the single job. Shard 5's one failure was the visual_verify r6
 Windows flake that #948 fixes.
 
+Second measurement, run 50649645517 (head 9ed7883b0, with #948 merged, warm build cache):
+
+| Job | Wall time | Share of limit | Tests | nextest time |
+|---|---|---|---|---|
+| build | 15m07s | 25% | | |
+| doc tests | 3m48s | 6% | | |
+| shard 1/6 | 22m49s | 38% | 1,447 | 1,170 s |
+| shard 2/6 | 20m42s | 35% | 1,438 | 1,070 s |
+| shard 3/6 | 18m30s | 31% | 1,427 | 892 s |
+| shard 4/6 | 20m33s | 34% | 1,412 | 996 s |
+| shard 5/6 | 17m51s | 30% | 1,421 | 819 s |
+| shard 6/6 | 17m59s | 30% | 1,467 | 853 s |
+
+8,612 tests ran, and the build plus the slowest shard took 38 min. Shard 1's one failure was the
+Claude cancel flake (`stream_json_cancel_sends_interrupt_then_reports_cancelled`) that #927 fixes.
+
+#915 includes #927 (https://github.com/Tam-ma/tamma-desktop/pull/927) as reviewed: its branch is
+merged in at 5a24f0f9c with no change to its files, so the shards run with the fix and #915 does
+not wait for #927's own Windows run. Its event is `0927-claude-cancel-grace.md`.
+
 ## What we learned
 - The archive beats building in every shard. A test build on Windows takes about 15 min
   warm, so six shards that each built would spend 6 × 15 min of runner time compiling the
@@ -63,9 +83,12 @@ a shard has moved past 60% of its limit. If one has, add a shard (the matrix is 
 place the count is set) or fix the slowest tests.
 
 ## Open
-No one has measured a build with a cold cache. Warm builds take 18–26 min, which is at most 43%
-of the build job's limit. The build job and the doc-test job share one rust-cache key
-(`shared-key: rust-workspace-windows`), and only the build job saves it. Changing to that
-key makes the next run's build start cold once.
+The cold-cache build is unmeasured. Warm builds took 15-26 min (25-43% of the limit), so the
+60 min limit is 4x the fastest warm time. Check the build time when a cache eviction is seen:
+the repository's caches are over the 10 GB limit, so evictions do happen.
+
+Setting `shared-key: rust-workspace-windows` did not change the cache key. Without a shared key
+rust-cache uses the job's id, which is the same string, so run 50649645517 restored main's
+existing cache (about 411 MB, full match). To force a cold build, pick a key that is not the job id.
 
 The 15 slowest Windows tests are listed in #915's description. None of them is fixed here.
