@@ -10,6 +10,28 @@ async fn invoke(client: &DaemonClient, op: Value) -> Value {
     client.call(method, params).await.unwrap()
 }
 
+/// Runs `chat` to its end, trying `step` every 20 ms until it reports done. Returns the reply and
+/// whether `step` got done before the chat ended. No wall-clock budget of its own: the turn's own
+/// waits (the approval timeout, the scripted driver's steer wait) end every turn, so the chat
+/// always returns, and a busy runner only makes it slower.
+async fn while_chat_runs<F, Fut>(
+    chat: impl std::future::Future<Output = Value>,
+    mut step: F,
+) -> (Value, bool)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    tokio::pin!(chat);
+    let mut done = false;
+    loop {
+        tokio::select! {
+            reply = &mut chat => return (reply, done),
+            () = tokio::time::sleep(Duration::from_millis(20)), if !done => done = step().await,
+        }
+    }
+}
+
 /// How long the plan test waits for the run to reach a point. The daemon calls themselves only
 /// record a change (`wait: false`): driving the run inside one would race the client's 10 s
 /// call limit on a busy runner, where several daemons start at once.
@@ -171,35 +193,36 @@ async fn composer_reaches_model_and_running_driver_receives_answers_and_input() 
         &client,
         json!({"op":"orc_chat","project_id":"work","text":"Plan it"}),
     );
-    let interact = async {
-        loop {
-            let list = invoke(&client, json!({"op":"provider_turn_list"})).await;
-            if let Some(turn) = list["turns"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|t| t["pending_approvals"] == 1)
-            {
-                assert_eq!(turn["workflow_id"], "orc-work");
-                let id = &turn["turn_id"];
-                let page = invoke(&client, json!({"op":"provider_turn_events","turn_id":id})).await;
-                let request = &page["pending_approvals"][0]["request"]["request_id"];
-                invoke(&client, json!({"op":"provider_approval_respond","turn_id":id,"request_id":request,"decision":"allow_once"})).await;
-                invoke(
-                    &client,
-                    json!({"op":"provider_turn_steer","turn_id":id,"input":"Use cents"}),
-                )
-                .await;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    let (reply, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(chat, interact)
+    let polling = &client;
+    let (reply, answered) = while_chat_runs(chat, move || async move {
+        let client = polling;
+        let list = invoke(client, json!({"op":"provider_turn_list"})).await;
+        let Some(turn) = list["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["pending_approvals"] == 1)
+            .cloned()
+        else {
+            return false;
+        };
+        assert_eq!(turn["workflow_id"], "orc-work");
+        let id = &turn["turn_id"];
+        let page = invoke(client, json!({"op":"provider_turn_events","turn_id":id})).await;
+        let request = &page["pending_approvals"][0]["request"]["request_id"];
+        invoke(client, json!({"op":"provider_approval_respond","turn_id":id,"request_id":request,"decision":"allow_once"})).await;
+        invoke(
+            client,
+            json!({"op":"provider_turn_steer","turn_id":id,"input":"Use cents"}),
+        )
+        .await;
+        true
     })
-    .await
-    .unwrap();
+    .await;
+    assert!(
+        answered,
+        "the chat ended before its approval was answered: {reply}"
+    );
     assert!(reply["reply"].as_str().unwrap().contains("Model reply"));
     assert!(driver.decisions()[0].is_allow());
     assert_eq!(driver.steers(), ["Use cents"]);
@@ -214,38 +237,40 @@ async fn composer_reaches_model_and_running_driver_receives_answers_and_input() 
         &client,
         json!({"op":"orc_chat","project_id":"work","text":"Check progress"}),
     );
-    let stop = async {
-        loop {
-            let list = invoke(&client, json!({"op":"provider_turn_list"})).await;
-            if let Some(turn) = list["turns"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|t| t["workflow_id"] == "orc-work" && t["status"] == "running")
-            {
-                let id = &turn["turn_id"];
-                let page = invoke(&client, json!({"op":"provider_turn_events","turn_id":id})).await;
-                if page["events"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|e| e["event"]["text"] == "Looking at the request")
-                {
-                    assert_eq!(
-                        invoke(&client, json!({"op":"provider_turn_cancel","turn_id":id})).await
-                            ["cancelled"],
-                        true
-                    );
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    let polling = &client;
+    let (stopped, cancelled) = while_chat_runs(chat, move || async move {
+        let client = polling;
+        let list = invoke(client, json!({"op":"provider_turn_list"})).await;
+        let Some(turn) = list["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["workflow_id"] == "orc-work" && t["status"] == "running")
+            .cloned()
+        else {
+            return false;
+        };
+        let id = &turn["turn_id"];
+        let page = invoke(client, json!({"op":"provider_turn_events","turn_id":id})).await;
+        if !page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["event"]["text"] == "Looking at the request")
+        {
+            return false;
         }
-    };
-    let (stopped, ()) =
-        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(chat, stop) })
-            .await
-            .unwrap();
+        assert_eq!(
+            invoke(client, json!({"op":"provider_turn_cancel","turn_id":id})).await["cancelled"],
+            true
+        );
+        true
+    })
+    .await;
+    assert!(
+        cancelled,
+        "the chat ended before its turn was stopped: {stopped}"
+    );
     assert!(stopped["tool_results"].as_array().unwrap().is_empty());
     assert!(!stopped["reply"].as_str().unwrap().contains("unreachable"));
     let parent = client
