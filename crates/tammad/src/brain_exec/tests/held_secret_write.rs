@@ -151,6 +151,13 @@ async fn a_held_write_to_a_secret_file_is_refused_with_or_without_a_worktree() {
                 new.iter().all(|r| r["outcome"] == "refuse"),
                 "{at}: {new:?}"
             );
+            // Recorded as the secret it is, never as an edit outside the worktree.
+            if *category == ToolCategory::Write {
+                assert!(
+                    new.iter().all(|r| r["actionKey"] == "fs.read.secrets"),
+                    "{at}: {new:?}"
+                );
+            }
         }
     }
 }

@@ -2602,6 +2602,12 @@ fn decision_is_bounded(decision: &tamma_decide::decision::DecisionRequest, dial:
     entries_ok && additional_ok
 }
 
+/// Whether `action_id` reaches a secret file: `fs.read.secrets`, the catalog's one secret-file
+/// action, for a read and a write alike (a `Write` or `Edit` of `.env` is classed as it).
+fn is_secret(action_id: &str) -> bool {
+    action_id == "fs.read.secrets"
+}
+
 fn held_refusal_message(
     decision: &tamma_decide::decision::DecisionRequest,
     winning: &tamma_decide::decision::Decision,
@@ -2613,7 +2619,12 @@ fn held_refusal_message(
             winning.action_id,
         );
     }
-    if winning.action_id == "fs.read.secrets" || winning.action_id == "fs.write.secrets" {
+    if is_secret(&winning.action_id)
+        || decision
+            .action
+            .all_entries()
+            .any(|e| is_secret(&e.action_id))
+    {
         return "Refused: this targets a secret file. Continue without reading or writing secrets."
             .to_owned();
     }
@@ -2823,6 +2834,12 @@ fn decide_outside_allowlist_call(
                 (winning.action_id, Some(winning.level), title)
             } else {
                 let any_refused = classified.action.all_entries().any(|e| e.refused);
+                // A write to a secret file is refused as one (#1021), never put to a person as
+                // an edit outside the worktree.
+                let any_secret = classified
+                    .action
+                    .all_entries()
+                    .any(|e| is_secret(&e.action_id));
                 let any_floor = classified
                     .action
                     .additional
@@ -2833,7 +2850,7 @@ fn decide_outside_allowlist_call(
                     && is_write_tool
                     && !any_refused
                     && !any_floor
-                    && winning.action_id != "fs.write.secrets"
+                    && !any_secret
                 {
                     // Writing step with no managed worktree: never classify an edit to the
                     // person's original checkout as a worktree edit; route it as
@@ -2855,7 +2872,7 @@ fn decide_outside_allowlist_call(
                     });
                     let (act, lvl) = if !in_worktree && is_write_tool {
                         (
-                            if winning.action_id == "fs.write.secrets" {
+                            if any_secret {
                                 winning.action_id
                             } else {
                                 "fs.write.outside".to_owned()
