@@ -29,11 +29,15 @@ fn plan_directive() -> StepDirective {
             tier: ModelTier::Frontier,
             allowed_tools: tools(&["read", "grep", "glob"]),
             max_turns: Some(24),
+            skill: None,
         }],
         max_retries: 2,
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
     }
 }
 
@@ -280,6 +284,7 @@ async fn lite_plan_directive_selects_codex_only_account_end_to_end() {
         tier: ModelTier::Frontier,
         allowed_tools: tools(&["read_file", "search"]),
         max_turns: None,
+        skill: None,
     }];
     let cancel = tokio_util::sync::CancellationToken::new();
     let ctx = StepContext {
@@ -312,6 +317,7 @@ async fn brain_step_without_max_turns_forwards_none_so_no_turn_cap_is_passed() {
         tier: ModelTier::Frontier,
         allowed_tools: tools(&["read", "grep", "glob"]),
         max_turns: None,
+        skill: None,
     }];
     let cancel = tokio_util::sync::CancellationToken::new();
     let ctx = StepContext {
@@ -637,11 +643,31 @@ async fn held_edit_preserves_matrix_action_and_strictest_level_across_targets() 
     let _ = handler
         .policy
         .classify("", "", handler.scope.as_deref(), &src_req);
+    // An allow is answered first and its record written after; a refusal is written before it
+    // is answered. The writer is held, as on a slow runner, so the allow's record is still
+    // queued here; the test waits for it before the next call, so the audits below read back
+    // in call order.
+    w.wf.pause_held_records_for_tests(true);
     let (dec_src, _) = handler.decide_outside_allowlist(&src_req, &violation, &ApprovalGate::new());
     assert!(
         dec_src.is_allow(),
         "src edit at 25 <= dial 50 should allow on writing step: {dec_src:?}"
     );
+    assert_eq!(
+        w.wf.queued_held_records_for_tests(),
+        1,
+        "the allow's record waits for the writer"
+    );
+    w.wf.pause_held_records_for_tests(false);
+    let written_by = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while w.wf.queued_held_records_for_tests() > 0 {
+        assert!(
+            std::time::Instant::now() < written_by,
+            "the allow's record was never written"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(held_audit_payloads(&w).len(), 1);
 
     // 2) CI workflow edit -> `fs.write.ci` (70 > dial 50) -> NOT allowed at 25!
     let ci_req = tamma_providers::driver::ApprovalRequest {
@@ -1737,11 +1763,14 @@ async fn held_early_denials_are_written_before_they_are_answered() {
             },
         )
     };
-    let written =
-        |gate: &ApprovalGate| match w.wf.lookup_held_tool_decision(gate.decision_key()).unwrap() {
-            Some(HeldToolDecision::Deny { reason, .. }) => reason,
-            other => panic!("no terminal denial written: {other:?}"),
-        };
+    let written = |gate: &ApprovalGate| match w
+        .wf
+        .held_tool_decision_for_tests(gate.decision_key())
+        .unwrap()
+    {
+        Some(HeldToolDecision::Deny { reason, .. }) => reason,
+        other => panic!("no terminal denial written: {other:?}"),
+    };
 
     // A wake a workflow step may not schedule: refused, and written.
     let (req, violation) = call("ScheduleWakeup");
@@ -1797,4 +1826,157 @@ async fn held_early_denials_are_written_before_they_are_answered() {
     let gate = ApprovalGate::new();
     let _ = in_run(cancel).decide_outside_allowlist(&req, &violation, &gate);
     assert_eq!(held_denied_event(&w, gate.decision_key()).1, run_tags(&row));
+}
+
+/// D15-5 CT-5: `(architect, "network-architecture")` loads the registered skill prompt/schema
+/// into the turn input while model lookup stays strictly on canonical `architect` (ignoring
+/// `ModelTier`), and an unregistered or incompatible skill is explicitly rejected without
+/// calling the provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d15_5_skill_attaches_prompt_ignores_model_tier_and_rejects_unregistered_skill() {
+    let w = world().await;
+    // Add a second model (`haiku`) behind `opus` in `architect`'s D13 model order so we can
+    // verify #1 (`opus`) always wins regardless of `ModelTier::Fast` vs `ModelTier::Frontier`.
+    w.hub
+        .register(
+            serde_json::from_value(json!({
+                "instance_id": "fast-acct",
+                "driver": "claude",
+                "account_home": "isolated",
+                "models": ["haiku"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    w.hub
+        .set_roles(
+            serde_json::from_value(json!({
+                "roles": [
+                    {
+                        "role": "architect",
+                        "entries": [
+                            {"instance_id": "local", "model": "opus"},
+                            {"instance_id": "fast-acct", "model": "haiku"}
+                        ]
+                    },
+                    {"role": "reviewer", "entries": [{"instance_id": "local", "model": "opus"}]},
+                    {"role": "orchestrator", "entries": [{"instance_id": "local", "model": "opus"}]}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+    // 1. Registered skill `(architect, "network-architecture")` with `ModelTier::Fast`
+    //    still selects #1 in `architect`'s D13 order (`opus`) and injects the skill prompt.
+    w.account
+        .next_turn_from(|_| reply(r#"{"tasks":["Design VPC ingress"]}"#.to_owned()));
+    let exec = w.executor("acme/gridcalc#155");
+    let mut directive = plan_directive();
+    directive.role = Role::Architect;
+    directive.recommended_tier = ModelTier::Fast;
+    let call_fast = ExactCall::ProviderTurn {
+        role: Role::Architect,
+        tier: ModelTier::Fast,
+        allowed_tools: tools(&["read", "grep", "glob"]),
+        max_turns: Some(12),
+        skill: Some("network-architecture".into()),
+    };
+    directive.exact_calls = vec![call_fast.clone()];
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let ctx = StepContext {
+        run_id: "run-d15-5-fast",
+        depth: 0,
+        directive: &directive,
+        cancel: &cancel,
+    };
+    let outcome = tokio::task::block_in_place(|| exec.execute(&ctx, &call_fast));
+    assert_eq!(
+        (outcome.status, outcome.note.as_deref()),
+        (CallStatus::Succeeded, None)
+    );
+    assert_eq!(outcome.executed_role, Some(CanonicalRole::Architect));
+
+    // 2. Same role with `ModelTier::Frontier` also selects `opus`.
+    w.account
+        .next_turn_from(|_| reply(r#"{"tasks":["Design VPC ingress"]}"#.to_owned()));
+    let call_frontier = ExactCall::ProviderTurn {
+        role: Role::Architect,
+        tier: ModelTier::Frontier,
+        allowed_tools: tools(&["read", "grep", "glob"]),
+        max_turns: Some(12),
+        skill: Some("network-architecture".into()),
+    };
+    directive.recommended_tier = ModelTier::Frontier;
+    directive.exact_calls = vec![call_frontier.clone()];
+    let ctx_frontier = StepContext {
+        run_id: "run-d15-5-frontier",
+        depth: 0,
+        directive: &directive,
+        cancel: &cancel,
+    };
+    let outcome_frontier =
+        tokio::task::block_in_place(|| exec.execute(&ctx_frontier, &call_frontier));
+    assert_eq!(
+        (outcome_frontier.status, outcome_frontier.note.as_deref()),
+        (CallStatus::Succeeded, None)
+    );
+    assert_eq!(
+        outcome_frontier.executed_role,
+        Some(CanonicalRole::Architect)
+    );
+
+    let requests = w.account.requests();
+    assert_eq!(requests.len(), 2);
+    for req in &requests {
+        assert_eq!(req.model, "opus");
+        assert!(
+            req.input.contains("Attached skill: `network-architecture`"),
+            "skill prompt must be attached"
+        );
+        assert!(
+            req.input.contains("skill.network-architecture.v1"),
+            "skill output schema must be attached"
+        );
+    }
+
+    // 3. Unregistered skill is explicitly rejected BEFORE calling any provider.
+    let bad_call = ExactCall::ProviderTurn {
+        role: Role::Architect,
+        tier: ModelTier::Balanced,
+        allowed_tools: tools(&["read"]),
+        max_turns: Some(4),
+        skill: Some("unregistered-skill".into()),
+    };
+    directive.exact_calls = vec![bad_call.clone()];
+    let ctx_bad = StepContext {
+        run_id: "run-d15-5-bad",
+        depth: 0,
+        directive: &directive,
+        cancel: &cancel,
+    };
+    let blocked = tokio::task::block_in_place(|| exec.execute(&ctx_bad, &bad_call));
+    assert_eq!(blocked.status, CallStatus::Blocked);
+    assert_eq!(blocked.note.as_deref(), Some("provider_turn.unknown_skill"));
+    assert_eq!(
+        w.account.requests().len(),
+        2,
+        "unregistered skill must never dispatch a provider turn"
+    );
+
+    // 4. Role-incompatible skill (architect skill on developer) is also rejected explicitly.
+    let wrong_role_call = ExactCall::ProviderTurn {
+        role: Role::Developer,
+        tier: ModelTier::Balanced,
+        allowed_tools: tools(&["read"]),
+        max_turns: Some(4),
+        skill: Some("network-architecture".into()),
+    };
+    let blocked_role = tokio::task::block_in_place(|| exec.execute(&ctx_bad, &wrong_role_call));
+    assert_eq!(blocked_role.status, CallStatus::Blocked);
+    assert_eq!(
+        blocked_role.note.as_deref(),
+        Some("provider_turn.unknown_skill")
+    );
+    assert_eq!(w.account.requests().len(), 2);
 }

@@ -43,6 +43,21 @@ fn thread_time() -> Duration {
     START.get_or_init(std::time::Instant::now).elapsed()
 }
 
+/// Under nextest, a scaling check must run in the `scaling` test group, which
+/// `.config/nextest.toml` runs alone: beside other test processes the Windows wall clock times
+/// their load too. Plain `cargo test` sets no `NEXTEST`, and is not checked.
+fn assert_runs_alone() {
+    if std::env::var_os("NEXTEST").is_none() {
+        return;
+    }
+    let group = std::env::var("NEXTEST_TEST_GROUP").unwrap_or_default();
+    assert_eq!(
+        group, "scaling",
+        "this test binary uses the scaling harness but nextest ran it outside the `scaling` \
+         test group: add the binary to that override in .config/nextest.toml"
+    );
+}
+
 fn timed(repeats: u32, run: &mut dyn FnMut()) -> Duration {
     let t0 = thread_time();
     for _ in 0..repeats {
@@ -64,6 +79,7 @@ fn repeats_for(once: Duration) -> u32 {
 
 /// Panics if `run(GROWTH * n)` takes more than `MAX_RATIO` times as long as `run(n)`.
 pub fn assert_no_blowup(label: &str, n: usize, mut run: impl FnMut(usize)) {
+    assert_runs_alone();
     let large = n * GROWTH;
     // One untimed run warms caches and lazy statics; timed runs then size the samples. The small
     // run is timed twice and the faster kept: noise can only make it look slower, which would

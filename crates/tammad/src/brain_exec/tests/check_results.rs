@@ -26,6 +26,9 @@ fn rejected_calls_leave_no_approval_for_the_delivery_step() {
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
     };
     let cancel = CancellationToken::new();
     let ctx = StepContext {
@@ -39,6 +42,7 @@ fn rejected_calls_leave_no_approval_for_the_delivery_step() {
         tier: ModelTier::Balanced,
         allowed_tools: tools,
         max_turns,
+        skill: None,
     };
     let mcp = |tool: &str| ExactCall::McpTool {
         server: "github".into(),
@@ -237,6 +241,9 @@ fn coding_child(stage: &str) -> tamma_brain_client::protocol::SubWorkflowSpawn {
         directive_hash: String::new(),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
     };
     tamma_brain_client::protocol::SubWorkflowSpawn {
         child_run_id: "coding".into(),

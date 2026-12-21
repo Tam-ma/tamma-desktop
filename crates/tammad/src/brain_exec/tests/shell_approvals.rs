@@ -297,6 +297,7 @@ async fn a_tester_step_with_a_shell_starts_at_dial_75_without_a_gate() {
         tier: ModelTier::Balanced,
         allowed_tools: vec!["read_file".into(), "bash".into()],
         max_turns: Some(8),
+        skill: None,
     };
     let (outcome, gated) = tokio::task::block_in_place(|| {
         watching_gates(&w.wf, &row.workflow_id, &cancel, || {
@@ -326,6 +327,9 @@ fn directive(stage: &str, role: Role) -> StepDirective {
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
     }
 }
 
@@ -602,6 +606,7 @@ async fn an_editing_steps_confirmed_check_runs_through_execute_without_a_gate() 
         tier: ModelTier::Balanced,
         allowed_tools: vec!["read_file".into(), "edit_file".into(), "bash".into()],
         max_turns: Some(8),
+        skill: None,
     };
     let (_, gated) = tokio::task::block_in_place(|| {
         watching_gates(&w.wf, &row.workflow_id, &cancel, || {

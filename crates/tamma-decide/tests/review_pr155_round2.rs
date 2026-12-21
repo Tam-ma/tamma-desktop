@@ -13,6 +13,8 @@
 //!    `perl -pi`, `sed w`, `awk > "..."`).
 //! 9. `/proc/*/environ` as `fs.read.secrets` (101) and bounded classification time on huge/deep inputs.
 #![allow(clippy::disallowed_types)]
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 #[path = "support/scaling.rs"]
@@ -58,7 +60,7 @@ impl Drop for Tmp {
 }
 
 fn ctx() -> MatchContext {
-    MatchContext::for_run("/workspace/worktrees/run-1")
+    walk_budget::for_run("/workspace/worktrees/run-1")
         .with_project_root("/workspace")
         .with_scratch_root("/workspace/scratch/run-1")
         .with_home_dir("/home/dev")
@@ -367,7 +369,7 @@ fn symlink_dotdot_after_symlink_component_escapes_run() {
         std::fs::create_dir_all(&outside).expect("mkdir outside");
         std::fs::write(outside.join("secret.txt"), "s").expect("write secret");
         symlink(&outside, run.join("odocs")).expect("symlink odocs");
-        let real = MatchContext::for_run(&run)
+        let real = walk_budget::for_run(&run)
             .with_project_root(&run)
             .with_home_dir("/home/dev")
             .with_log_fallbacks(false);
@@ -443,7 +445,7 @@ fn classifier_never_executes_repo_fsmonitor_hook_or_blocks() {
         &["config", "core.fsmonitor", hook.to_str().unwrap()],
     );
 
-    let real = MatchContext::for_run(&repo)
+    let real = walk_budget::for_run(&repo)
         .with_project_root(&repo)
         .with_home_dir("/home/dev")
         .with_log_fallbacks(false);

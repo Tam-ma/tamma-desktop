@@ -211,6 +211,7 @@ cases! {
         => r#"{"instance_id":"acct","credit_id":"credit","window_id":"win","command_id":"<uuid>"}"#;
     BudgetStatus "budget_status" => "provider.budget.status", "{}";
     UsageTotals "usage_totals" => "provider.usage.totals", r#"{"run_id":"wf-1","group_by":["role","account"]}"#;
+    UsageWidget "usage_widget" => "provider.usage.widget", r#"{"refresh":true}"#;
     HandoffPlan "handoff_plan" => "provider.handoff.plan", r#"{"workflow_id":"wf-1","target_instance_id":"claude-max"}"#;
     GovernanceDialGet "governance_dial_get" => "governance.dial.get", "{}";
     GovernanceEnvironmentsList "governance_environments_list" => "governance.environments.list", "{}";
