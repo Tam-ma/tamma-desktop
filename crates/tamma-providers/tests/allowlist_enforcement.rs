@@ -2360,11 +2360,20 @@ fn http_api_tool_approval_timeout_preserves_partial_usage() {
 fn http_api_slow_error_body_respects_single_total_deadline() {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    // A slow 503 error body that drips chunks over 2 seconds must be terminated at the turn's
-    // single absolute deadline (~300 ms), NOT allowed to keep extending with a 10 s per-chunk timer.
+    // A 503 whose error body keeps dripping chunks must end at the turn's single deadline, not
+    // keep extending with each chunk. Shown by order, not by a bound on wall-clock time: the
+    // server holds the body open, dripping, until the test has its error back (or a cap far past
+    // the deadline), and records when it let the body end. The error must come back while the
+    // body is still held, and no earlier than the deadline.
+    const TURN_TIMEOUT: Duration = Duration::from_millis(300);
+    const HOLD_CAP: Duration = Duration::from_secs(30);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let released = Arc::new(AtomicBool::new(false));
+    let server_released = Arc::clone(&released);
     std::thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -2386,13 +2395,22 @@ fn http_api_slow_error_body_respects_single_total_deadline() {
                 b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
             );
             let _ = stream.flush();
-            for _ in 0..20 {
-                std::thread::sleep(Duration::from_millis(120));
-                if stream.write_all(b"5\r\nretry\r\n").is_err() {
-                    break;
+            // Drip a chunk every 120 ms until the test releases the body or the cap passes. Only
+            // that ends the hold: a client that hung up stops the drip, not the hold.
+            let start = Instant::now();
+            let mut open = true;
+            while start.elapsed() < HOLD_CAP {
+                match release_rx.recv_timeout(Duration::from_millis(120)) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if open && stream.write_all(b"5\r\nretry\r\n").is_err() {
+                            open = false;
+                        }
+                        let _ = stream.flush();
+                    }
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                let _ = stream.flush();
             }
+            server_released.store(true, Ordering::SeqCst);
             let _ = stream.write_all(b"0\r\n\r\n");
         }
     });
@@ -2410,25 +2428,31 @@ fn http_api_slow_error_body_respects_single_total_deadline() {
         .unwrap();
     ctx.env = LaunchEnv::build(&ctx.instance, &profile, &[], Some("sk-test"));
     let driver = HttpApiDriver::new(HttpApi::OpenAi).with_limits(HttpLimits {
-        turn_timeout: Duration::from_millis(300),
+        turn_timeout: TURN_TIMEOUT,
         idle_timeout: Duration::from_secs(5),
         ..HttpLimits::default()
     });
     let req = TurnRequest::new("wf-http-503", "a1", "gpt-5", "hi");
     let (_sink, exec) = allow_all_exec();
     let t0 = Instant::now();
-    let err = driver
-        .run_turn_streaming(&ctx, &req, &exec)
-        .expect_err("slow 503 body must respect total turn_timeout deadline");
+    let result = driver.run_turn_streaming(&ctx, &req, &exec);
     let elapsed = t0.elapsed();
+    let body_was_held = !released.load(Ordering::SeqCst);
+    let _ = release_tx.send(());
+    assert!(
+        body_was_held,
+        "the turn waited for the slow 503 body to end instead of stopping at its deadline \
+         (elapsed={elapsed:?})"
+    );
+    let err = result.expect_err("slow 503 body must respect the total turn deadline");
     assert_eq!(err.kind, ErrorKind::Unavailable);
     assert!(
         err.message.contains("timed out"),
         "expected timeout error, got {err:?}"
     );
     assert!(
-        elapsed < Duration::from_millis(750),
-        "slow 503 error body escaped the 300 ms deadline (elapsed={elapsed:?})"
+        elapsed >= TURN_TIMEOUT,
+        "the turn ended before its deadline (elapsed={elapsed:?})"
     );
 }
 
