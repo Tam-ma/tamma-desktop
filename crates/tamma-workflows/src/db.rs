@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 22;
+pub const SCHEMA_VERSION: i64 = 23;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -784,11 +784,11 @@ fn migrate_21(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
-/// Schema 22: the processes Tamma started for a project's runs (`processes.rs`), each with
+/// Schema 23 (22 is #980's): the processes Tamma started for a project's runs (`processes.rs`), each with
 /// its process id and the start time the OS gave it, so a later stop matches both and never
 /// a reused id, and the instance that recorded it (a start stops what an earlier instance
 /// left). Local only: no process id leaves this table.
-fn migrate_22(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+fn migrate_23(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS recorded_processes (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -837,7 +837,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (19, migrate_19),
     (20, migrate_20),
     (21, migrate_21),
-    (22, migrate_22),
+    (23, migrate_23),
 ];
 
 /// Opens (creating if needed) and migrates the database.
@@ -1008,7 +1008,7 @@ mod tests {
         assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
     }
 
-    /// A schema-21 file, made by the earlier steps themselves, gains the registry at 22.
+    /// A schema-21 file, made by the earlier steps themselves, gains the registry at 23.
     #[test]
     fn schema_21_gains_the_recorded_process_registry() {
         let dir = tempfile::tempdir().unwrap();

@@ -6460,7 +6460,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/db.rs",
-      "function": "migrate_22",
+      "function": "migrate_23",
       "kind": "durable_state",
       "site": "tx.execute_batch("
     },
