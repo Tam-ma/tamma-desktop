@@ -154,6 +154,8 @@ fn each_part_is_read_without_what_an_earlier_unset_removed() {
         "f() { unset GIT_CONFIG_GLOBAL; }; f; git fetch gl",
         "bash -c 'unset GIT_CONFIG_GLOBAL'; git fetch gl",
         "eval '(unset GIT_CONFIG_GLOBAL)'; git fetch gl",
+        "eval \"eval '(unset GIT_CONFIG_GLOBAL)'\"; git fetch gl",
+        "eval 'false || { unset GIT_CONFIG_GLOBAL; }'; git fetch gl",
     ] {
         assert_eq!(
             git_part_levels(&l, inherited(), command),
@@ -278,6 +280,8 @@ fn an_unset_that_may_not_reach_the_command_removes_nothing() {
         "eval 'if false; then unset GIT_CONFIG_GLOBAL; fi'; git fetch gl",
         "eval 'for i in 1; do unset GIT_CONFIG_GLOBAL; done'; git fetch gl",
         "eval 'f() { unset GIT_CONFIG_GLOBAL; }'; git fetch gl",
+        "eval \"eval '(unset GIT_CONFIG_GLOBAL)'\"; git fetch gl",
+        "eval 'false || { unset GIT_CONFIG_GLOBAL; }'; git fetch gl",
     ] {
         assert_eq!(level(&l, inherited(), command), 101, "{command}");
     }

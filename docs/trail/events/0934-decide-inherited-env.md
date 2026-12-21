@@ -108,7 +108,10 @@ Shepherd rulings on the re-review at `e1b77291a`:
     a remote to inside or local, never raises it to outside. TAM-133's fix adds it. The
     part-by-part pass reads each part without what an earlier `unset` surely removed, by the
     whole-command pass's rule; its repeat cache keys on that too. An `eval` of more than plain
-    commands (`eval '(unset X)'`) counts as a shell of its own for `unset`. The Codex read
+    commands counts as a shell of its own for `unset`. The part levels are read on their own
+    (the read lowering in `approvals`, `test_command`'s acceptance), so the parts are trusted
+    only for a line in the simple subset with no shell flattened into it: that invariant is the
+    guard. The Codex read
     check's no-live-policy fallback is built by `codex_read_fallback_policy`, and its test checks
     that policy instead of a read timed by the gate's 15 ms walk budget (#991). A held call whose decision could
     not be read or saved is denied with its denial written; when the store refuses that write
@@ -183,10 +186,11 @@ Shepherd rulings on the re-review at `e1b77291a`:
   whole-command pass and raised to 101 by its fetch part (`fs.write.outside`, matched by
   fallback). The old one-slot cache hid it by reusing the rules read without the variable. A
   per-command input must reach every pass that reads the command, not only the first.
-- Flattening drops structure: `eval '(unset X)'; git fetch gl` flattened to `unset X ; git fetch
-  gl`, and both passes took the `unset` as one that surely ran (85, an under-ask). Found while
+- Flattening drops structure: an `eval` of a compound script loses its brackets and keywords
+  once flattened, so the `unset` rule now treats such an `eval` as a nested shell. Found while
   asking whether a guard on the joined text could ever fire. A rule that reads flattened parts
-  must know what the flattening threw away.
+  must know what the flattening threw away, and "the parts only raise the level" was not true:
+  other code decides from the part levels.
 - A held `git commit` is refused by the rules (101) before the commit guard is asked, so a test
   that only sends one passes with the guard broken. `held_inherited_env` starts past the rules
   (an answer worked out beforehand, a recorded allow) and keeps a control that is allowed.

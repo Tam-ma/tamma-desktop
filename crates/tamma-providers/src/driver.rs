@@ -2523,9 +2523,6 @@ impl TurnExecutionContext {
         decision
     }
 
-    /// Runs Codex shell pure-read pre-classification (including live policy lookup) AND the
-    /// resulting in-allowlist or out-of-allowlist decision inside ONE bounded worker hand-off
-    /// under one absolute deadline from `gate_ctx.started_at`.
     /// The policy a Codex `shell` call on a read-only step is read with when the handler has no
     /// live one (every chat turn's): no worktree edits, and the environment this turn recorded
     /// for the agent's shell. The gate sets its walk budget when the call is read.
@@ -2541,6 +2538,9 @@ impl TurnExecutionContext {
         }
     }
 
+    /// Runs Codex shell pure-read pre-classification (including live policy lookup) AND the
+    /// resulting in-allowlist or out-of-allowlist decision inside ONE bounded worker hand-off
+    /// under one absolute deadline from `gate_ctx.started_at`.
     pub(crate) fn decide_codex_shell_allowlist(
         &self,
         req: &ApprovalRequest,
@@ -3321,6 +3321,67 @@ mod inherited_env_tests {
         assert!(recorded.process_env.0.get().is_none());
     }
 
+    /// A handler with no live read policy, as every chat turn's, that says which path the
+    /// allowlist gate sent a call down.
+    struct PathSeen;
+
+    impl ApprovalHandler for PathSeen {
+        fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
+            ApprovalDecision::deny("decide")
+        }
+        fn decide_judged_with_gate_ctx(
+            &self,
+            _req: &ApprovalRequest,
+            _gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
+        ) -> (ApprovalDecision, bool) {
+            (ApprovalDecision::deny("judged"), false)
+        }
+        fn decide_outside_allowlist_with_gate_ctx(
+            &self,
+            _req: &ApprovalRequest,
+            _violation: &crate::tool_allowlist::AllowlistViolation,
+            _gate: &ApprovalGate,
+            _gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
+        ) -> (ApprovalDecision, bool) {
+            (ApprovalDecision::deny("outside"), false)
+        }
+    }
+
+    /// Through the gate: it reads a Codex `shell` call with the turn's recorded environment, not
+    /// this process's. A name the line sets for itself is read as a local variable only when the
+    /// shell does not inherit it (`assignment_is_local`): with `tamma_gate_note` recorded,
+    /// `tamma_gate_note=README.md; cat "$tamma_gate_note"` may read what the account set, so the
+    /// call is not a pure read and goes to the outside-allowlist path. A missed walk budget fails
+    /// closed to the same path, so this never fails on correct code. A gate that read this
+    /// process's environment instead (no such name) would judge the call as a read of the
+    /// project's README whenever the read fits the gate's 15 ms walk budget, so that mistake is
+    /// caught on most runs, not all (#991). On Windows no PowerShell line is a pure read, so the
+    /// call goes outside either way.
+    #[test]
+    fn the_codex_read_gate_reads_the_turns_recorded_environment() {
+        assert_eq!(std::env::var_os("tamma_gate_note"), None);
+        let dir = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("README.md"), "hello").unwrap();
+        let req = ApprovalRequest {
+            request_id: "r1".into(),
+            tool_name: "shell".into(),
+            input: serde_json::json!({ "command": "tamma_gate_note=README.md; cat \"$tamma_gate_note\"" }),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Codex),
+        };
+        let exec = TurnExecutionContext::default().with_approvals(Arc::new(PathSeen));
+        assert!(exec.allowlist_read_policy(&req).is_none(), "no live policy");
+        *exec.inherited_env.lock().unwrap() =
+            Some(InheritedEnv::from_vars([("tamma_gate_note", "/etc/hosts")]));
+        let allowed = vec!["read".to_owned()];
+        assert_eq!(
+            crate::tool_allowlist::decide(&exec, Some(&allowed), Some(&root), &req),
+            ApprovalDecision::deny("outside")
+        );
+    }
+
     /// A handler with no live read policy, as every chat turn's.
     struct NoLivePolicy;
 
@@ -3331,10 +3392,9 @@ mod inherited_env_tests {
     }
 
     /// A handler with no live policy (every chat turn's) still reads a Codex `shell` call on a
-    /// read-only step with the turn's recorded environment: `cat "${T}README.md"` reads
-    /// `/etc/README.md` when the shell inherits `T=/etc/`. Checked on the policy the gate reads
-    /// the call with, not through a timed read: the gate's walk budget (15 ms from the call's
-    /// start) is wall-clock time (#991).
+    /// read-only step with the turn's recorded environment: the fallback policy carries exactly
+    /// what the turn recorded, and nothing before it records one. The gate's use of it is
+    /// `the_codex_read_gate_reads_the_turns_recorded_environment`.
     #[test]
     fn the_codex_read_check_without_a_live_policy_uses_the_turns_environment() {
         let req = ApprovalRequest {
