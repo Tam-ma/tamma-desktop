@@ -18,7 +18,7 @@ use crate::governance::{plain_english_about, ALWAYS_HUMAN, DIAL_DEFAULT, DIAL_MA
 use crate::governance_labels::{group_title, plain_label};
 use crate::shared_flows::{
     self, EngineAtLeast, FlowVersion, Primitive, SharedFlow, Trigger, ENGINE_API_VERSION,
-    PRIMITIVES, TRIGGERS,
+    PRIMITIVES, TRIGGERS, WORKTREE_PRIMITIVES,
 };
 
 /// The definition format the schema below describes.
@@ -294,8 +294,9 @@ fn matrix_entry(a: &MatrixAction) -> Value {
 /// not know.
 pub fn catalog() -> Value {
     let matrix = tamma_decide::matrix::shipped_matrix();
-    let steps: BTreeSet<&str> = PRIMITIVES
-        .iter()
+    let all_primitives = PRIMITIVES.iter().chain(&WORKTREE_PRIMITIVES);
+    let steps: BTreeSet<&str> = all_primitives
+        .clone()
         .map(matrix_action)
         .map(|a| a.id.as_str())
         .collect();
@@ -303,8 +304,7 @@ pub fn catalog() -> Value {
         .actions
         .iter()
         .filter(|a| !steps.contains(a.id.as_str()));
-    let actions: Vec<Value> = PRIMITIVES
-        .iter()
+    let actions: Vec<Value> = all_primitives
         .map(step_entry)
         .chain(others.map(matrix_entry))
         .collect();
@@ -1157,6 +1157,7 @@ mod tests {
     fn a_step_with_no_matrix_action_is_never_in_the_catalog() {
         matrix_action(&Primitive {
             id: "sample.step",
+            level: 0,
             action_key: "platform-task:no.such.action",
             mutating: false,
             title: "Sample",

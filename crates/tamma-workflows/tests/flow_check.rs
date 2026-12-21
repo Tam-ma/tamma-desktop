@@ -596,7 +596,10 @@ fn the_declared_engine_must_cover_every_feature_the_flow_uses() {
     let catalog = flow_tooling::catalog();
     let listed = catalog["engine"]["features"].as_object().unwrap();
     assert!(listed.contains_key("kind:action"));
-    for p in tamma_workflows::shared_flows::PRIMITIVES {
+    for p in tamma_workflows::shared_flows::PRIMITIVES
+        .iter()
+        .chain(&tamma_workflows::shared_flows::WORKTREE_PRIMITIVES)
+    {
         let v = listed[&format!("action:{}", p.id)].as_u64().unwrap();
         assert!(v >= 1 && v <= u64::from(ENGINE_API_VERSION));
     }
@@ -1238,6 +1241,7 @@ fn the_catalog_has_the_agreed_shape_and_its_inputs_match_the_actions() {
     assert_eq!(
         actions.len(),
         tamma_workflows::shared_flows::PRIMITIVES.len()
+            + tamma_workflows::shared_flows::WORKTREE_PRIMITIVES.len()
     );
     for a in &actions {
         assert_eq!(
@@ -1586,8 +1590,10 @@ fn the_catalog_lists_every_matrix_action_once() {
         .map(|a| a["matrix_action"].as_str().unwrap())
         .collect();
     for a in &matrix.actions {
-        // As its own entry or as a step's, never both.
-        let own = actions.iter().find(|e| e["id"] == a.id.as_str());
+        // As its own non-callable entry or as a step's, never both.
+        let own = actions
+            .iter()
+            .find(|e| e["callable"] == false && e["id"] == a.id.as_str());
         assert_ne!(own.is_some(), named.contains(a.id.as_str()), "{}", a.id);
         let Some(own) = own else { continue };
         assert_eq!(
@@ -1618,9 +1624,9 @@ fn the_catalog_lists_every_matrix_action_once() {
         assert_eq!(a["group"]["id"], action.traits.group.as_str(), "{key}");
         assert!(a["group"]["title"].is_string(), "{key}");
         let text = a["description"].as_str().unwrap();
-        // A step is one of PRIMITIVES; a worktree step's id is also a matrix action's.
         let step = tamma_workflows::shared_flows::PRIMITIVES
             .iter()
+            .chain(&tamma_workflows::shared_flows::WORKTREE_PRIMITIVES)
             .find(|p| a["callable"] == true && a["id"] == p.id);
         match step {
             Some(p) => assert_eq!(text, p.description),
@@ -1699,7 +1705,9 @@ fn an_action_no_step_does_is_refused_by_the_check_and_the_loader() {
     // Every entry but the steps.
     assert_eq!(
         refused,
-        actions.len() - tamma_workflows::shared_flows::PRIMITIVES.len()
+        actions.len()
+            - (tamma_workflows::shared_flows::PRIMITIVES.len()
+                + tamma_workflows::shared_flows::WORKTREE_PRIMITIVES.len())
     );
     let dir = tempfile::tempdir().unwrap();
     let mut doc = sample("sample.one", "1.0.0");

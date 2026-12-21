@@ -33,5 +33,10 @@ Changing one means a version bump, regenerating `tutorial-levels.json`, and runn
 Two flow steps can share one matrix action, so the matrix's description is not a step's
 description.
 
+After merging #954 (worktree steps), `flow_tooling::catalog()` also includes `WORKTREE_PRIMITIVES`
+as `callable: true` steps (matching `INPUTS`, `FEATURES`, and `shared_flows::primitive()`), and
+`flow-catalog.v1.json` plus `docs/spec/ACT-EVENTS-COVERAGE.md` were regenerated to include
+`worktree.status`, `worktree.reuse`, and `worktree.create`.
+
 ## Open
 - Actions and steps added by later pull requests: the file is regenerated when they merge.
