@@ -26,9 +26,16 @@ target.
 A second review found the classification route itself can't carry the secret. The override
 that lifts a call to `fs.read.secrets` skips one the rules already class at 101: a write outside
 the project, a patch whose other file is such a write (it depends on the order), or one under
-`.claude/`. The held path now refuses any call the secret guard knows (`reads_secret_file`)
-before anything else is weighed, whatever the classification says. The guard reads a
-multi-edit's own paths and follows a link to the file it opens.
+`.claude/`. The held path now refuses any call the secret check knows before anything else is
+weighed, whatever the classification says. The check reads a multi-edit's own paths.
+
+A third review found the check's view narrower than the matrix's. Its secret folders now come
+from the matrix's own lists (`tamma-sensitive-paths`: `~/.ssh/authorized_keys`, `.kube/config`
+and the rest), not a copy. It also judges each path where it lands
+(`reads_secret_file_in`). A relative path is joined onto the step's root and the call's `cwd`.
+The whole path is resolved, so a link to the secret file and a linked folder on the way to a
+secret folder both count. A link that points at nothing yet is followed to where a write
+through it would go. A step's own call is refused by the same check before the rules weigh it.
 
 ## What we learned
 - Match an action id only against the catalog. A comparison to an id that doesn't exist reads
@@ -36,7 +43,8 @@ multi-edit's own paths and follows a link to the file it opens.
 - A guard that checks only `additional` entries misses a primary entry. Check all entries.
 - A path check must read every place a tool's input names a path. A shape that lists its files
   (`changes[].path`, `move_path`) slips past a check written for one `file_path`.
-
+- A floor must see what the rules see. Take its lists from the same place, and judge the
+  path where it lands, not as it is written.
 - A safety floor belongs beside the classification, not inside it. A rule that only relabels
   the winning entry loses to any other entry that already wins.
 

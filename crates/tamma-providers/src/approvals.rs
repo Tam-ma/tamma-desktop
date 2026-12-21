@@ -7270,27 +7270,101 @@ pub const SECRET_FILE_READ_KEY: &str = "fs.read.secrets";
 /// are left to the matrix's own path and glob rules.
 pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
     let req = &*crate::tool_actions::canonical(req);
-    fn concrete_secret(p: &str) -> bool {
-        if p.contains(['*', '?', '[']) {
-            tamma_secrets::guard::glob_names_secret(p)
+    names_secret(req, &concrete_secret, &concrete_secret)
+}
+
+/// [`reads_secret_file`], each path the call names also judged where it lands (#1021), the
+/// secret floor of a step's call: a relative path is joined onto the turn's `root` and the
+/// call's `cwd`; links are followed through the whole path, a linked folder on the way included
+/// ([`landing`]); and the shared secret folders and their files
+/// ([`tamma_sensitive_paths::SECRET_DIRS`], [`tamma_sensitive_paths::SECRET_DIR_FILES`]) count
+/// as the matrix counts them ([`tamma_sensitive_paths::is_secret_path`]), on the path as
+/// written and on where it lands. A word of a shell command is judged by its folders only when
+/// it has a separator, and followed only then or when it names something that exists, so a
+/// word such as `.ssh` in a message is no path.
+pub fn reads_secret_file_in(root: Option<&Path>, req: &ApprovalRequest) -> bool {
+    let req = &*crate::tool_actions::canonical(req);
+    let base = root.map(|root| match req.input["cwd"].as_str() {
+        Some(cwd) => root.join(cwd),
+        None => root.to_path_buf(),
+    });
+    // Where `p` lands, judged when the call `named` it as a path or it exists.
+    let lands_secret = |p: &str, named: bool| -> bool {
+        let path = Path::new(p);
+        let full = if path.is_absolute() {
+            path.to_path_buf()
+        } else if let Some(base) = &base {
+            base.join(path)
         } else {
-            tamma_secrets::guard::is_secret_file(p) || links_to_secret(p)
+            return false;
+        };
+        (named || std::fs::symlink_metadata(&full).is_ok())
+            && landing(&full, LINK_HOPS).is_some_and(|real| secret_at(&real))
+    };
+    names_secret(
+        req,
+        &|p| concrete_secret(p) || secret_at(Path::new(p)) || lands_secret(p, true),
+        &|p| {
+            let has_folder = p.contains(['/', '\\']);
+            concrete_secret(p)
+                || (has_folder && secret_at(Path::new(p)))
+                || lands_secret(p, has_folder)
+        },
+    )
+}
+
+/// A path the secret guard knows by its name, or a glob aimed at secret material.
+fn concrete_secret(p: &str) -> bool {
+    if p.contains(['*', '?', '[']) {
+        tamma_secrets::guard::glob_names_secret(p)
+    } else {
+        tamma_secrets::guard::is_secret_file(p)
+    }
+}
+
+/// A secret file by the guard's names or the shared lists, its secret folders included.
+fn secret_at(path: &Path) -> bool {
+    tamma_secrets::guard::is_secret_file(&path.to_string_lossy())
+        || tamma_sensitive_paths::is_secret_path(path)
+}
+
+/// How many links [`landing`] follows that point nowhere yet, as the system's own limit.
+const LINK_HOPS: u8 = 40;
+
+/// The place a path opens: its longest part that exists, links resolved
+/// ([`tamma_core::paths::canonicalize`]), then the rest of it as written. A link that points
+/// at nothing yet is followed to where it points, at most `hops` times: a write through it
+/// makes that file. `None` for a path that ends in `..` past what exists.
+fn landing(path: &Path, hops: u8) -> Option<PathBuf> {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(real) = tamma_core::paths::canonicalize(at) {
+            return Some(rest.iter().rev().fold(real, |real, part| real.join(part)));
         }
+        if hops > 0 {
+            if let Ok(target) = std::fs::read_link(at) {
+                let landed = landing(&at.parent()?.join(target), hops - 1)?;
+                return Some(rest.iter().rev().fold(landed, |real, part| real.join(part)));
+            }
+        }
+        rest.push(at.file_name()?);
+        at = at.parent()?;
     }
-    /// A link whose file is a secret one (`link.txt` -> `.env`): what the path opens, as the
-    /// rules' path walk sees it. Only an absolute path that exists can be followed here: a
-    /// relative one has no folder to start from in the request alone.
-    fn links_to_secret(p: &str) -> bool {
-        let path = std::path::Path::new(p);
-        path.is_absolute()
-            && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-            && std::fs::canonicalize(path)
-                .is_ok_and(|target| tamma_secrets::guard::is_secret_file(&target.to_string_lossy()))
-    }
+}
+
+/// Whether a call names a secret: a path field, a patch's change or a multi-edit's edit that
+/// `secret_path` holds secret, a word of its command that `word` does, or the credential
+/// variables Tamma injected.
+fn names_secret(
+    req: &ApprovalRequest,
+    secret_path: &dyn Fn(&str) -> bool,
+    word: &dyn Fn(&str) -> bool,
+) -> bool {
     let path_fields = ["file_path", "path", "notebook_path"];
     if path_fields
         .iter()
-        .any(|k| req.input[*k].as_str().is_some_and(concrete_secret))
+        .any(|k| req.input[*k].as_str().is_some_and(secret_path))
     {
         return true;
     }
@@ -7299,10 +7373,10 @@ pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
     // no `changes` names no file here (there is no other field to read its paths from).
     if req.input["changes"].as_array().is_some_and(|changes| {
         changes.iter().any(|change| {
-            change["path"].as_str().is_some_and(concrete_secret)
+            change["path"].as_str().is_some_and(secret_path)
                 || ["move_path", "movePath"]
                     .iter()
-                    .any(|k| change["kind"][*k].as_str().is_some_and(concrete_secret))
+                    .any(|k| change["kind"][*k].as_str().is_some_and(secret_path))
         })
     }) {
         return true;
@@ -7312,7 +7386,7 @@ pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
         edits.iter().any(|edit| {
             ["file_path", "path"]
                 .iter()
-                .any(|k| edit[*k].as_str().is_some_and(concrete_secret))
+                .any(|k| edit[*k].as_str().is_some_and(secret_path))
         })
     }) {
         return true;
@@ -7333,7 +7407,7 @@ pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
         let c = c.as_ref();
         c.split(|ch: char| ch.is_whitespace() || "<>|;&()=$`'\",{}:".contains(ch))
             .filter(|t| !t.is_empty())
-            .any(concrete_secret)
+            .any(word)
             || tamma_secrets::guard::reads_secret_env(c)
             || unquoted_expansions.iter().any(|e| {
                 // Each expansion is one whole name: check it braced so a registered name only
@@ -9142,27 +9216,110 @@ mod tests {
             "edits": [{"old_string": "a", "new_string": "b"}]}))));
     }
 
-    /// #1021: a link to a secret file is that file, as the rules' path walk sees it.
-    #[cfg(unix)]
+    /// #1021: the floor's secret folders are the matrix's own lists, on the path as written.
     #[test]
-    fn a_write_through_a_link_to_a_secret_file_reaches_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
-        std::fs::write(root.join(".env"), "TOKEN=1\n").unwrap();
-        std::fs::write(root.join("notes.txt"), "a\n").unwrap();
-        std::os::unix::fs::symlink(root.join(".env"), root.join("link.txt")).unwrap();
-        std::os::unix::fs::symlink(root.join("notes.txt"), root.join("plain.txt")).unwrap();
-        let write = |name: &str| ApprovalRequest {
+    fn a_write_into_a_secret_folder_reaches_a_secret() {
+        let call = |tool: &str, input: serde_json::Value| ApprovalRequest {
             request_id: "r".into(),
-            tool_name: "Write".into(),
-            input: json!({"file_path": root.join(name).to_string_lossy(), "content": "x"}),
+            tool_name: tool.into(),
+            input,
             tool_use_id: None,
             suggestions: None,
             tool_set: None,
         };
-        assert!(reads_secret_file(&write("link.txt")));
-        assert!(!reads_secret_file(&write("plain.txt")));
-        assert!(!reads_secret_file(&write("notes.txt")));
+        let write = |path: &str| call("Write", json!({"file_path": path, "content": "x"}));
+        for path in [
+            "~/.ssh/authorized_keys",
+            "/home/a/.aws/credentials",
+            ".kube/config",
+            "~/.docker/config.json",
+            "~/.config/gcloud/application_default_credentials.json",
+            "~/.config/gh/hosts.yml",
+        ] {
+            assert!(reads_secret_file_in(None, &write(path)), "{path}");
+        }
+        for path in [
+            "~/.ssh/id_rsa.pub",
+            "src/config",
+            ".kube/notes.txt",
+            ".env.example",
+        ] {
+            assert!(!reads_secret_file_in(None, &write(path)), "{path}");
+        }
+        // A word of a command is a path by its folders only when it has a separator.
+        let bash = |command: &str| call("Bash", json!({"command": command}));
+        assert!(reads_secret_file_in(
+            None,
+            &bash("echo k >> ~/.ssh/authorized_keys")
+        ));
+        assert!(!reads_secret_file_in(
+            None,
+            &bash("git commit -m 'fix .ssh handling'")
+        ));
+    }
+
+    /// #1021: a link is the file it opens, whether the call names it whole or from the turn's
+    /// folder, and whether the link is the file or a folder on the way to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_through_a_link_reaches_where_it_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("home/.ssh")).unwrap();
+        std::fs::write(repo.join(".env"), "TOKEN=1\n").unwrap();
+        std::fs::write(repo.join("notes.txt"), "a\n").unwrap();
+        let link = |to: &str, name: &str| std::os::unix::fs::symlink(to, repo.join(name)).unwrap();
+        link(".env", "link.txt");
+        link("notes.txt", "plain.txt");
+        link("../home/.ssh", "keys");
+        // Links to what is not there yet: a write through one makes it.
+        link("id_ed25519", "ghost.txt");
+        link("loop.txt", "loop.txt");
+        let call = |tool: &str, input: serde_json::Value| ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: tool.into(),
+            input,
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: None,
+        };
+        let write = |input: serde_json::Value| call("Write", input);
+        let at = |name: &str| repo.join(name).to_string_lossy().into_owned();
+        let secret =
+            |input: serde_json::Value| reads_secret_file_in(Some(repo.as_path()), &write(input));
+        for name in ["link.txt", "keys/authorized_keys", "ghost.txt"] {
+            assert!(secret(json!({"file_path": name})), "{name}");
+            assert!(secret(json!({"file_path": at(name)})), "{name}");
+        }
+        assert!(secret(json!({"file_path": "../link.txt", "cwd": "src"})));
+        for name in [
+            "plain.txt",
+            "notes.txt",
+            "loop.txt",
+            "src/new.rs",
+            "missing/..",
+        ] {
+            assert!(!secret(json!({"file_path": name})), "{name}");
+        }
+        // With no folder to start from, a relative link is not followed.
+        assert!(!reads_secret_file_in(
+            None,
+            &write(json!({"file_path": "link.txt"}))
+        ));
+        // A word of a command is followed when it names something that is there.
+        let bash = |command: &str| {
+            reads_secret_file_in(
+                Some(repo.as_path()),
+                &call("Bash", json!({"command": command})),
+            )
+        };
+        assert!(bash("cat link.txt"));
+        assert!(bash("echo k >> keys/authorized_keys"));
+        assert!(!bash("cat plain.txt"));
+        // The guard's own check, with no folder, stays as it was.
+        assert!(!reads_secret_file(&write(json!({"file_path": "link.txt"}))));
     }
 
     #[test]

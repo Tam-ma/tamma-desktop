@@ -2608,7 +2608,7 @@ fn is_secret(action_id: &str) -> bool {
     action_id == tamma_providers::approvals::SECRET_FILE_READ_KEY
 }
 
-/// What a held call that reaches a secret file is told.
+/// What a step's call that reaches a secret file is told, held or its own.
 const SECRET_FILE_REFUSAL: &str =
     "Refused: this targets a secret file. Continue without reading or writing secrets.";
 
@@ -2722,10 +2722,10 @@ fn decide_outside_allowlist_call(
     let mut summary = None;
     let mut hard_refusal: Option<String> = None;
     let (action, level, title) = match canonical.tool_name.as_str() {
-        // A call that reaches a secret file Tamma's guard knows by name (or by the file a link
-        // points to) is refused before anything else is weighed (#1021): whatever the rules
-        // class it as, it is never put to a person nor allowed.
-        _ if tamma_providers::approvals::reads_secret_file(request) => {
+        // A call that reaches a secret file (by its name, its secret folder, or where its links
+        // land) is refused before anything else is weighed (#1021): whatever the rules class it
+        // as, it is never put to a person nor allowed.
+        _ if tamma_providers::approvals::reads_secret_file_in(scope, request) => {
             hard_refusal = Some(SECRET_FILE_REFUSAL.to_owned());
             (
                 tamma_providers::approvals::SECRET_FILE_READ_KEY.to_owned(),
@@ -2847,25 +2847,12 @@ fn decide_outside_allowlist_call(
                 (winning.action_id, Some(winning.level), title)
             } else {
                 let any_refused = classified.action.all_entries().any(|e| e.refused);
-                // A write to a secret file is refused as one (#1021), never put to a person as
-                // an edit outside the worktree, and recorded as the secret entry it is.
-                let secret_entry = classified
-                    .action
-                    .all_entries()
-                    .find(|e| is_secret(&e.action_id))
-                    .map(|e| e.action_id.clone());
-                let any_secret = secret_entry.is_some();
                 let any_floor = classified
                     .action
                     .additional
                     .iter()
                     .any(|e| e.refused || e.force_human);
-                if step_allows_writes
-                    && !in_worktree
-                    && is_write_tool
-                    && !any_refused
-                    && !any_floor
-                    && !any_secret
+                if step_allows_writes && !in_worktree && is_write_tool && !any_refused && !any_floor
                 {
                     // Writing step with no managed worktree: never classify an edit to the
                     // person's original checkout as a worktree edit; route it as
@@ -2887,7 +2874,7 @@ fn decide_outside_allowlist_call(
                     });
                     let (act, lvl) = if !in_worktree && is_write_tool {
                         (
-                            secret_entry.unwrap_or_else(|| "fs.write.outside".to_owned()),
+                            "fs.write.outside".to_owned(),
                             winning.level.max(tamma_decide::decision::ALWAYS_HUMAN),
                         )
                     } else {
@@ -3002,6 +2989,11 @@ fn decide_tool_call_with_preclassified(
     let refused = || ApprovalDecision::deny(refusal_reason(policy, scope, request));
     if cancel.is_cancelled() {
         return ApprovalDecision::deny("the step was cancelled");
+    }
+    // A call that reaches a secret file is refused as one before the rules weigh it, as a held
+    // call is (#1021): where a link lands counts, which the rules' classing may not see.
+    if tamma_providers::approvals::reads_secret_file_in(scope, request) {
+        return ApprovalDecision::deny(SECRET_FILE_REFUSAL);
     }
     // What the call is, whatever the harness names its tool: Claude Code's `Bash`, Codex's
     // `shell`, OpenCode's and Pi's `bash` and an ACP `execute` tool are all one shell shape.

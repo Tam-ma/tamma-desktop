@@ -1,8 +1,9 @@
 //! #1021: a step's call that writes a secret file is refused as one, held (outside the step's
 //! allowed tools) or the step's own, with or without a managed worktree: never put to a person
 //! as an ordinary edit, nor allowed as a worktree edit. That covers each write tool, a shell
-//! redirect and the patches (Codex's `apply_patch`, and the multi-file edits read as one). The
-//! catalog has one secret-file action, `fs.read.secrets`, for reads and writes alike.
+//! redirect and the patches (Codex's `apply_patch`, and the multi-file edits read as one), a
+//! file in a secret folder, and a link that lands on a secret. The catalog has one secret-file
+//! action, `fs.read.secrets`, for reads and writes alike.
 
 use super::shell_approvals::watching_gates;
 use super::triage_run::{world, World};
@@ -197,31 +198,72 @@ fn secret_writes(repo: &Path) -> Vec<(ApprovalRequest, ToolCategory)> {
             acp("delete: Remove file", json!({"path": path(".env")})),
             ToolCategory::Write,
         ),
-    ];
-    // A link to the secret file.
-    #[cfg(unix)]
-    calls.push((
-        request(
-            "Write",
-            json!({"file_path": path("link.txt"), "content": "TOKEN=2\n"}),
+        // A file in a secret folder, by the matrix's own lists: a home's keys, a cluster's
+        // config.
+        (
+            request(
+                "Write",
+                json!({"file_path": "~/.ssh/authorized_keys", "content": "ssh-ed25519 A\n"}),
+            ),
+            ToolCategory::Write,
         ),
-        ToolCategory::Write,
-    ));
+        (
+            request(
+                "Write",
+                json!({"file_path": path("../home/.ssh/authorized_keys"),
+                    "content": "ssh-ed25519 A\n"}),
+            ),
+            ToolCategory::Write,
+        ),
+        (
+            request(
+                "Write",
+                json!({"file_path": path("../home/.kube/config"), "content": "a\n"}),
+            ),
+            ToolCategory::Write,
+        ),
+        (
+            request(
+                "Write",
+                json!({"file_path": ".kube/config", "content": "a\n"}),
+            ),
+            ToolCategory::Write,
+        ),
+    ];
+    // Links: to the secret file, named whole or from the step's folder, and a linked folder on
+    // the way to a secret folder.
+    #[cfg(unix)]
+    for file in [
+        path("link.txt"),
+        "link.txt".to_owned(),
+        "keys/authorized_keys".to_owned(),
+    ] {
+        calls.push((
+            request("Write", json!({"file_path": file, "content": "TOKEN=2\n"})),
+            ToolCategory::Write,
+        ));
+    }
     calls
 }
 
 /// A repository with a secret file, a key, two ordinary files and (on Unix) a link to the
-/// secret file, beside a folder outside it with its own.
+/// secret file and one to a home's key folder, beside a folder outside it with its own and that
+/// home.
 fn repo_with_secrets() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
     let repo = root.join("repo");
     std::fs::create_dir_all(root.join("other")).unwrap();
+    std::fs::create_dir_all(root.join("home/.ssh")).unwrap();
+    std::fs::create_dir_all(root.join("home/.kube")).unwrap();
     std::fs::write(root.join("other/.env"), "TOKEN=1\n").unwrap();
     std::fs::create_dir_all(&repo).unwrap();
     std::fs::write(repo.join(".env"), "TOKEN=1\n").unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(repo.join(".env"), repo.join("link.txt")).unwrap();
+    {
+        std::os::unix::fs::symlink(".env", repo.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink("../home/.ssh", repo.join("keys")).unwrap();
+    }
     std::fs::write(repo.join("id_rsa"), "key\n").unwrap();
     std::fs::write(repo.join("notes.txt"), "a\n").unwrap();
     std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -293,10 +335,14 @@ async fn a_step_s_own_write_to_a_secret_file_is_refused_with_or_without_a_worktr
                 "{} {:?} (worktree: {in_worktree})",
                 call.tool_name, call.input
             );
-            // Refused, as a step's own call the rules put to a person always is: a step cannot
-            // ask one.
+            // Refused as a secret, before the rules weigh it: never put to a person.
             assert!(!gated, "{at}: a secret write was put to a person");
-            assert!(!decision.is_allow(), "{at}: a secret write was allowed");
+            match decision {
+                ApprovalDecision::Deny { reason } => {
+                    assert!(reason.contains("secret file"), "{at}: {reason}");
+                }
+                ApprovalDecision::AllowOnce => panic!("{at}: a secret write was allowed"),
+            }
         }
     }
 }
