@@ -9,9 +9,8 @@ it("every trigger in the engine's catalog is fired by Desktop or the daemon, and
   const path = resolve(process.cwd(), "../../crates/tamma-workflows/flows/flow-catalog.v1.json");
   const catalog = JSON.parse(readFileSync(path, "utf8")) as { triggers: { id: string }[] };
   const daemon = ["project-added"];
-  // An inline flow's checkout triggers are the engine's own: tamma-threads fires `thread-checkout`
-  // when it makes a thread's checkout; a run's checkout step fires `workflow-checkout` from #954b.
-  const engine = ["thread-checkout", "workflow-checkout"];
+  // Triggers fired by the engine or daemon directly (checkouts, status chat/overview requests).
+  const engine = ["chat-request", "overview-request", "thread-checkout", "workflow-checkout"];
   expect(catalog.triggers.map((t) => t.id).sort()).toEqual(
     [...daemon, ...engine, ...Object.values(FLOW_TRIGGER)].sort(),
   );
