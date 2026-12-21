@@ -2360,7 +2360,6 @@ fn http_api_tool_approval_timeout_preserves_partial_usage() {
 fn http_api_slow_error_body_respects_single_total_deadline() {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     // A 503 whose error body keeps dripping chunks must end at the turn's single deadline, not
     // keep extending with each chunk. Shown by order, not by a bound on wall-clock time: the
@@ -2374,6 +2373,8 @@ fn http_api_slow_error_body_respects_single_total_deadline() {
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let released = Arc::new(AtomicBool::new(false));
     let server_released = Arc::clone(&released);
+    let started = Arc::new(AtomicBool::new(false));
+    let server_started = Arc::clone(&started);
     std::thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -2394,7 +2395,10 @@ fn http_api_slow_error_body_respects_single_total_deadline() {
             let _ = stream.write_all(
                 b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
             );
+            let _ = stream.write_all(b"5\r\nretry\r\n");
             let _ = stream.flush();
+            // The client gets a 503 and the start of its body: the turn reaches the body read.
+            server_started.store(true, Ordering::SeqCst);
             // Drip a chunk every 120 ms until the test releases the body or the cap passes. Only
             // that ends the hold: a client that hung up stops the drip, not the hold.
             let start = Instant::now();
@@ -2438,7 +2442,13 @@ fn http_api_slow_error_body_respects_single_total_deadline() {
     let result = driver.run_turn_streaming(&ctx, &req, &exec);
     let elapsed = t0.elapsed();
     let body_was_held = !released.load(Ordering::SeqCst);
+    let body_started = started.load(Ordering::SeqCst);
     let _ = release_tx.send(());
+    assert!(
+        body_started,
+        "the turn ended before the server sent the 503 and the start of its body \
+         (elapsed={elapsed:?})"
+    );
     assert!(
         body_was_held,
         "the turn waited for the slow 503 body to end instead of stopping at its deadline \
