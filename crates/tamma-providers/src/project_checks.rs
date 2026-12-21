@@ -1324,9 +1324,16 @@ fn capture_checkout_baseline_until(
     );
     let status_refs: Vec<&str> = status_owned.iter().map(String::as_str).collect();
     let status_bytes = if let Some(dir) = &review_index {
+        let index_path = dir.path().join("index");
+        let git = tamma_git::Git::system().ok()?.with_deadline(deadline);
+        if tamma_git::nested::has_changes_in_index(&git, root, Some(&index_path), true)
+            .unwrap_or(true)
+        {
+            return None;
+        }
         let mut cmd = safe_git_command(root, &status_refs, raw_env)?;
-        cmd.args(["--no-renames", "--ignore-submodules=none"])
-            .env("GIT_INDEX_FILE", dir.path().join("index"));
+        cmd.args(["--no-renames", "--ignore-submodules=dirty"])
+            .env("GIT_INDEX_FILE", &index_path);
         let out = run_cmd_until(&mut cmd, deadline)?;
         if !out.status.success() {
             return None;

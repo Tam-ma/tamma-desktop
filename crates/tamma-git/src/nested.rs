@@ -141,7 +141,18 @@ const MAX_DEPTH: usize = 8;
 
 /// Whether a repository nested in `checkout` holds uncommitted changes (see [`changed`]).
 pub fn has_changes(git: &Git, checkout: &Path, untracked: bool) -> Result<bool> {
-    Ok(!changed(git, checkout, untracked)?.is_empty())
+    has_changes_in_index(git, checkout, None, untracked)
+}
+
+/// Like [`has_changes`], reading `checkout`'s gitlinks from `index` (`None`: the checkout's own
+/// index) without leaking `GIT_INDEX_FILE` into nested repositories.
+pub fn has_changes_in_index(
+    git: &Git,
+    checkout: &Path,
+    index: Option<&Path>,
+    untracked: bool,
+) -> Result<bool> {
+    Ok(!changed_at(git, checkout, index, untracked, 0)?.is_empty())
 }
 
 /// The names of what [`changed`] found, only for the person at this computer: never in an event,
@@ -167,11 +178,17 @@ pub fn names(changed: &[PathBuf]) -> String {
 /// changed. A nested repository whose commit changed shows in the checkout's own `git status`,
 /// not here.
 pub fn changed(git: &Git, checkout: &Path, untracked: bool) -> Result<Vec<PathBuf>> {
-    changed_at(git, checkout, untracked, 0)
+    changed_at(git, checkout, None, untracked, 0)
 }
 
-fn changed_at(git: &Git, checkout: &Path, untracked: bool, depth: usize) -> Result<Vec<PathBuf>> {
-    let mut paths = checked_out(git, checkout)?;
+fn changed_at(
+    git: &Git,
+    checkout: &Path,
+    index: Option<&Path>,
+    untracked: bool,
+    depth: usize,
+) -> Result<Vec<PathBuf>> {
+    let mut paths = checked_out(git, checkout, index)?;
     paths.retain(|path| {
         let nested = checkout.join(path);
         depth == MAX_DEPTH || is_changed(git, &nested, untracked, depth).unwrap_or(true)
@@ -181,8 +198,12 @@ fn changed_at(git: &Git, checkout: &Path, untracked: bool, depth: usize) -> Resu
 
 /// The repositories nested in `checkout` (paths in it) that are there. In one that is not,
 /// nothing can change and git starts nothing.
-fn checked_out(git: &Git, checkout: &Path) -> Result<Vec<PathBuf>> {
-    let index = git.cmd(checkout).args(LIST).run()?.stdout;
+fn checked_out(git: &Git, checkout: &Path, index: Option<&Path>) -> Result<Vec<PathBuf>> {
+    let mut cmd = git.cmd(checkout);
+    if let Some(index) = index {
+        cmd = cmd.index_file(index);
+    }
+    let index = cmd.args(LIST).run()?.stdout;
     let mut paths: Vec<PathBuf> = gitlinks(&index)?
         .iter()
         .map(|l| rel_path(&l.path))
@@ -221,7 +242,7 @@ pub(crate) fn check_merge(git: &Git, checkout: &Path, head: &str, target: &str) 
 /// Whether a plain `git status` of `checkout` could start a program that the own settings of a
 /// repository nested in it name, at any depth. One that can't be asked counts.
 fn status_starts_programs(git: &Git, checkout: &Path, depth: usize) -> Result<bool> {
-    Ok(checked_out(git, checkout)?.iter().any(|path| {
+    Ok(checked_out(git, checkout, None)?.iter().any(|path| {
         let nested = checkout.join(path);
         depth == MAX_DEPTH
             || crate::repo_guard::own_status_programs(git, &nested).unwrap_or(true)
@@ -266,7 +287,8 @@ fn is_changed(git: &Git, nested: &Path, untracked: bool, depth: usize) -> Result
             "--untracked-files=no"
         })
         .run()?;
-    Ok(!status.stdout.is_empty() || !changed_at(&git, nested, untracked, depth + 1)?.is_empty())
+    Ok(!status.stdout.is_empty()
+        || !changed_at(&git, nested, None, untracked, depth + 1)?.is_empty())
 }
 
 #[cfg(test)]

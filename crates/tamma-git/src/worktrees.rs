@@ -80,14 +80,20 @@ struct SavedIndex {
 
 impl SavedIndex {
     fn read(git: &Git, checkout: &Path) -> Result<Self> {
+        use std::io::Read;
         let path = git
             .cmd(checkout)
             .args(["rev-parse", "--path-format=absolute", "--git-path", "index"])
             .run()?
             .text();
         let path = PathBuf::from(path);
-        let file = match std::fs::read(&path) {
-            Ok(bytes) => Some((bytes, std::fs::metadata(&path)?)),
+        let file = match std::fs::File::open(&path) {
+            Ok(mut f) => {
+                let meta = f.metadata()?;
+                let mut bytes = Vec::new();
+                f.read_to_end(&mut bytes)?;
+                Some((bytes, meta))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
@@ -118,11 +124,29 @@ impl SavedIndex {
             Ok(true)
         })();
         drop(new);
+        let cleanup_lock = || {
+            #[cfg(windows)]
+            if let Ok(m) = std::fs::metadata(&lock) {
+                let mut p = m.permissions();
+                if p.readonly() {
+                    p.set_readonly(false);
+                    let _ = std::fs::set_permissions(&lock, p);
+                }
+            }
+            std::fs::remove_file(&lock)
+        };
         match replaced {
-            Ok(true) => std::fs::rename(&lock, &self.path),
-            other => {
-                std::fs::remove_file(&lock)?;
-                other.map(|_| ())
+            Ok(true) => match std::fs::rename(&lock, &self.path) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let _ = cleanup_lock();
+                    Err(e)
+                }
+            },
+            Ok(false) => cleanup_lock(),
+            Err(e) => {
+                let _ = cleanup_lock();
+                Err(e)
             }
         }
     }

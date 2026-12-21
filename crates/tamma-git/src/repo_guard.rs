@@ -198,8 +198,12 @@ pub fn own_filters(git: &Git, checkout: &Path) -> Result<bool> {
         .any(|k| k.starts_with("filter.")))
 }
 
-/// Whether the repository's or the worktree's own settings name a program `git status` starts.
+/// Whether the repository's or the worktree's own settings name a program `git status` starts
+/// (filter drivers, fsmonitor, or a partial-clone promisor that could lazy-fetch).
 pub(crate) fn own_status_programs(git: &Git, checkout: &Path) -> Result<bool> {
+    if partial_clone(git, checkout)? {
+        return Ok(true);
+    }
     Ok(own_settings(git, checkout)?
         .keys()
         .any(|k| k.starts_with("filter.") || k == "core.fsmonitor"))
@@ -535,6 +539,11 @@ fn checkout_overrides(listing: &[u8]) -> Result<CheckoutOverrides> {
                 "the repository's own settings name hooks".into(),
             ));
         }
+        if !persons && lower.starts_with("includeif.") {
+            return Err(GitError::Conflict(
+                "the repository's own settings name conditional includes".into(),
+            ));
+        }
         let Some(kind) = takeback(&lower) else {
             continue;
         };
@@ -596,6 +605,8 @@ const NO_HOOKS_ENV: &str = "TAMMA_GIT_NO_HOOKS";
 /// `global` settings. Not trusted: `local`, `worktree` and every file they include.
 pub fn for_checkout(git: &Git, checkout: &Path, no_hooks: &Path) -> Result<Git> {
     note_lazy_fetch_guard(git, checkout);
+    let (_, common_dir) = dirs(git, checkout)?;
+    check_grafts(&common_dir)?;
     refuse_partial_clone(git, checkout)?;
     let listing = git
         .cmd(checkout)
@@ -800,6 +811,26 @@ mod tests {
             "{}",
             out.stderr
         );
+
+        // Conditional includes (`includeIf`) in the repository's own settings can stay dormant
+        // during inspection in `repo` and activate inside the linked worktree; refuse them.
+        git.cmd(&repo)
+            .args([
+                "config",
+                "includeIf.gitdir:**/worktrees/**.path",
+                "extra.gitconfig",
+            ])
+            .run()
+            .unwrap();
+        let err = super::for_checkout(&git, &repo, &no_hooks).unwrap_err();
+        assert!(
+            matches!(err, crate::GitError::Conflict(ref msg) if msg.contains("conditional includes")),
+            "expected conditional-include refusal"
+        );
+        git.cmd(&repo)
+            .args(["config", "--unset", "includeIf.gitdir:**/worktrees/**.path"])
+            .run()
+            .unwrap();
 
         // Without the guard every one of them runs: the case above is a real one.
         git.cmd(&repo)

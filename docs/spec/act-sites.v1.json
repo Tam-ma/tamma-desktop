@@ -2678,7 +2678,15 @@
       "file": "crates/tamma-git/src/worktrees.rs",
       "function": "restore",
       "kind": "fs_write",
-      "site": "Ok(true) => std::fs::rename(&lock, &self.path),"
+      "site": "Ok(true) => match std::fs::rename(&lock, &self.path) {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-git/src/worktrees.rs",
+      "function": "restore",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::set_permissions(&lock, p);"
     },
     {
       "count": 1,
@@ -2702,7 +2710,7 @@
       "file": "crates/tamma-git/src/worktrees.rs",
       "function": "restore",
       "kind": "fs_write",
-      "site": "std::fs::remove_file(&lock)?;"
+      "site": "std::fs::remove_file(&lock)"
     },
     {
       "count": 1,

@@ -27,8 +27,9 @@ Every setting naming a program that the repository sets is taken back:
   - `core.sshCommand`, `core.askPass`;
   - the settings `git-lfs` reads to start programs: `lfs.customtransfer.<x>.{path,args}`, `lfs.standalonetransferagent`, `lfs.extension.<x>.{clean,smudge}`.
 - **Lists:** `credential.helper` and `credential.<url>.helper` are reset with an empty value, then given the person's own helpers again, in their order.
-- **Refused:** a repository that sets `hook.*`.
+- **Refused:** a repository that sets `hook.*` or `includeIf.*` (conditional includes can stay dormant in the main checkout and activate inside the linked worktree).
 - **Also set for the checkout:**
+  - graft/replace checks (`dirs` + `check_grafts`, matching `for_checks`);
   - hooks only from an empty folder Tamma owns (`core.hooksPath`);
   - `submodule.recurse=false`;
   - git's transports refused;
@@ -39,7 +40,7 @@ Every setting naming a program that the repository sets is taken back:
 
 The `git-lfs` finding is filed as #939 and fixed here. Partial clones are refused fail-closed (shepherd ruling); a safe path is tracked in #938. In a partial clone the auto-detected preview is not started, and the outcome says why in plain words.
 
-A repository nested in the checkout (`git init n && git add n`) was a second way in: a plain `diff`, `status` or `add` runs `git status` inside it, and so its own `filter.<x>.clean`. The runner now adds `--ignore-submodules=dirty` to every read; `nested::stage` keeps tracked nested repositories out of `git add` and stages their commit ids; `nested::changed` looks inside with their programs switched off where an edit there must count. A real merge over uncommitted tracked edits is refused (`nested::check_merge`) when a nested repository's own settings start programs, and the project check's status read stops at the run's deadline. A merge-back whose commit fails, errors, or cannot be taken back puts the saved index file back.
+A repository nested in the checkout (`git init n && git add n`) was a second way in: a plain `diff`, `status` or `add` runs `git status` inside it, and so its own `filter.<x>.clean`. The runner now adds `--ignore-submodules=dirty` to every read; `nested::stage` keeps tracked nested repositories out of `git add` and stages their commit ids; `nested::changed` looks inside with their programs switched off where an edit there must count (including `project_checks` private review indexes via `nested::has_changes_in_index`). A real merge over uncommitted tracked edits is refused (`nested::check_merge`) when a nested repository's own settings start programs or configure a partial clone, and the project check's status read stops at the run's deadline. A merge-back whose commit fails, errors, or cannot be taken back puts the saved index file back and removes `index.lock` even if the rename fails.
 
 ## What we learned
 - `-c diff.ignoreSubmodules` does not protect: the checkout's `.gitmodules` and `submodule.<n>.ignore` beat it. Only the command-line option does.
@@ -52,6 +53,7 @@ A repository nested in the checkout (`git init n && git add n`) was a second way
 - A run's stored output is not local: the completion check copies its message into an event, and `workflow.status` puts it in the Orchestrator's prompt and in MCP replies. A detail only the person should see needs its own Desktop-only read (`orc.start_proposal`, `workflow.nested_changes`).
 - `git merge` (non-fast-forward, over uncommitted tracked edits) runs `git stash create` to save its state whatever `--no-autostash` or `merge.autostash` say, and that stash enters nested repositories. Check what a command runs with `GIT_TRACE`, not from its options.
 - `git add` can exit 1 and still leave files staged (`add.ignoreErrors`). Put back the saved index file, not `HEAD`: an agent's staged version can be the only copy.
+- Tests setting `GIT_CONFIG_GLOBAL` must also set `GIT_CONFIG_NOSYSTEM=1` so runner `/etc/gitconfig` (such as Ubuntu's `filter.lfs.process`) does not shadow the test's global config.
 
 ## Keep doing
 - Prove a guard with a control run: every end-to-end test here also runs the unguarded command and asserts that the marker does appear.
