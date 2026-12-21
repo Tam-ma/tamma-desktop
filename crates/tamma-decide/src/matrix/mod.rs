@@ -10,6 +10,7 @@ pub mod env_facts;
 pub mod git_config_secrets;
 pub mod git_write;
 pub mod host_disk;
+mod inherited_env;
 pub mod local_hosts;
 mod matcher;
 mod normalize;
@@ -26,19 +27,27 @@ pub fn ports_served_in_background(command: &str) -> Vec<u16> {
 }
 
 /// Whether every `git ls-files` in the shell line `command`, run in `cwd`, lists what the index
-/// holds before the line runs: nothing before it may change git, files or programs.
-pub fn listing_unchanged_before(command: &str, cwd: Option<&std::path::Path>) -> bool {
-    normalize::listing_unchanged_before(command, cwd)
+/// holds before the line runs: nothing before it may change git, files or programs. `env` is the
+/// environment the agent's shell inherits.
+pub fn listing_unchanged_before(
+    command: &str,
+    cwd: Option<&std::path::Path>,
+    env: &InheritedEnv,
+) -> bool {
+    normalize::listing_unchanged_before(command, cwd, env)
 }
 
 /// The names `git ls-files` prints in `cwd`, read from the index without running git, when
 /// each is a plain tracked file that exists as one now (the reading #584 expands
 /// `$(git ls-files)` with). `None` when it cannot be read that way.
-pub fn tracked_listing(cwd: &std::path::Path) -> Option<Vec<String>> {
-    tracked::tracked_files(cwd)
+/// `env` is the environment the agent's shell inherits: a `GIT_…` variable in it may change what
+/// git lists.
+pub fn tracked_listing(cwd: &std::path::Path, env: &InheritedEnv) -> Option<Vec<String>> {
+    tracked::tracked_files(cwd, env)
 }
 
 pub use git_config_secrets::{git_config_entry_holds_secret, git_config_holds_secret};
+pub use inherited_env::InheritedEnv;
 pub use normalize::{session_folders_after, unknown_folder_words_ok, DataHeredocs, PlainStage};
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use read_meter::{measure_reads, Reads};

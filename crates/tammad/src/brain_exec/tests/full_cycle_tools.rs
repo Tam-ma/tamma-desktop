@@ -438,6 +438,7 @@ async fn held_write_without_worktree_never_allows_original_checkout_and_enforces
         scope: Some(repo_root.clone()),
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Default::default(),
     };
     let gate = ApprovalGate::new();
     let (dec, may_change) = planner_handler.decide_outside_allowlist(&req, &violation, &gate);
@@ -464,6 +465,7 @@ async fn held_write_without_worktree_never_allows_original_checkout_and_enforces
         scope: Some(repo_root),
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Default::default(),
     };
     let gate2 = ApprovalGate::new();
     let (dec2, may_change2) = impl_handler.decide_outside_allowlist(&req, &violation, &gate2);
@@ -538,6 +540,7 @@ async fn non_writing_steps_verify_and_self_review_deny_edits_even_in_worktree_at
             scope: Some(wt_root.clone()),
             cancel: tokio_util::sync::CancellationToken::new(),
             confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+            inherited_env: Default::default(),
         });
         let exec = TurnExecutionContext::default().with_approvals(handler);
 
@@ -622,6 +625,7 @@ async fn held_edit_preserves_matrix_action_and_strictest_level_across_targets() 
         scope: Some(wt_root),
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Default::default(),
     };
     let violation = AllowlistViolation {
         tool_name: "Edit".into(),
@@ -782,6 +786,7 @@ async fn held_tool_call_end_to_end_on_realistic_repo_reports_against_100ms_targe
         scope: Some(repo_root.clone()),
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Default::default(),
     });
     let exec = tamma_providers::driver::TurnExecutionContext::default().with_approvals(handler);
 
@@ -993,6 +998,7 @@ async fn driver_to_decision_on_15k_file_repo_reports_against_100ms_target() {
         scope: Some(repo_root.clone()),
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Default::default(),
     });
     let exec = tamma_providers::driver::TurnExecutionContext::default().with_approvals(handler);
 
@@ -1132,6 +1138,7 @@ async fn held_tool_call_sqlite_contention_never_delays_an_allow_and_refusals_sti
         scope: Some(repo_root.clone()),
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Default::default(),
     });
     let exec = TurnExecutionContext::default().with_approvals(handler);
     let empty_allowlist: Vec<String> = Vec::new();
@@ -1249,6 +1256,7 @@ async fn held_tool_call_slow_audit_insert_never_delays_an_automatic_allow() {
         scope: Some(repo_root.clone()),
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Default::default(),
     });
     let exec = TurnExecutionContext::default().with_approvals(handler);
     let empty_allowlist: Vec<String> = vec![];
@@ -1496,6 +1504,7 @@ async fn driver_to_decision_on_tracked_15k_repo_with_pinned_cargo_check_is_recor
             scope: Some(repo_root.clone()),
             cancel: tokio_util::sync::CancellationToken::new(),
             confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+            inherited_env: Default::default(),
         });
         let exec = TurnExecutionContext::default().with_approvals(handler);
 
@@ -1630,6 +1639,7 @@ async fn codex_shell_allowlist_bounds_live_policy_read_under_one_deadline() {
             scope: Some(repo_root.clone()),
             cancel: tokio_util::sync::CancellationToken::new(),
             confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+            inherited_env: Default::default(),
         });
         let exec = TurnExecutionContext::default()
             .with_approval_timeout(Duration::from_millis(75))
@@ -1745,6 +1755,7 @@ async fn held_early_denials_are_written_before_they_are_answered() {
         scope: None,
         cancel,
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Default::default(),
     };
     let call = |tool: &str| {
         (

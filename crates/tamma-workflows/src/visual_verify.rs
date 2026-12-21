@@ -2966,7 +2966,13 @@ fn list_repo_manifest_files_with_timeout(
                 if scan_start.elapsed() >= timeout {
                     return Err(deadline_err());
                 }
-                let out = git
+                // Each repository's own settings (which an agent can write) may name programs
+                // git starts or swap objects: list with filter drivers, the file-system monitor
+                // and replace objects switched off, and fail closed when the guard refuses the
+                // repository, e.g. for grafts (#937).
+                let guarded = tamma_git::repo_guard::for_checks(&git, &repo_dir, false)
+                    .map_err(|e| preview_git_refusal(&e))?;
+                let out = guarded
                     .cmd(&repo_dir)
                     .args([
                         "ls-files",
@@ -8278,6 +8284,22 @@ fn copy_ignored_env_files(
 
 const PREVIEW_DEPS_COPY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Why a preview step did not run when the guard refused the repository, in plain words.
+const PARTIAL_CLONE_PREVIEW_REASON: &str = "this checkout is a partial clone, so Tamma cannot read it safely before you approve the preview (reading it could fetch from its remote)";
+
+/// What a preview step says when [`tamma_git::repo_guard`] refuses a repository: plain words
+/// for a partial clone, the guard's own reason (which names no path) otherwise.
+fn preview_git_refusal(error: &tamma_git::GitError) -> String {
+    if tamma_git::repo_guard::refused_as_partial_clone(error) {
+        return PARTIAL_CLONE_PREVIEW_REASON.to_owned();
+    }
+    let reason = match error {
+        tamma_git::GitError::Conflict(reason) => reason.as_str(),
+        _ => "git could not read the repository",
+    };
+    format!("git settings in this repository cannot be used before approval: {reason}")
+}
+
 /// Isolated detached git worktree used while running `preview_command` so interactive UI tests
 /// that mutate local app data never dirty the implementation worktree.
 struct VisualPreviewWorktree {
@@ -8299,7 +8321,7 @@ impl VisualPreviewWorktree {
         commit: &str,
         allowed_env_files: &[String],
     ) -> std::result::Result<Self, String> {
-        let git = ws.git().clone();
+        let git = ws.git().with_env("GIT_NO_LAZY_FETCH", "1");
         sweep_stale_preview_worktrees(
             &git,
             repo,
@@ -8312,7 +8334,14 @@ impl VisualPreviewWorktree {
             .tempdir()
             .map_err(|e| format!("tempdir creation failed: {e}"))?;
         let path = parent.path().join("checkout");
-        let added = git
+        // The checkout runs before anyone approved the preview: the person's own filters (Git
+        // LFS) run, none the repository's settings name, and no hook (an empty hooks folder).
+        // A partial clone is refused: it would fetch missing blobs through its own settings.
+        let no_hooks = parent.path().join("no-hooks");
+        std::fs::create_dir_all(&no_hooks).map_err(|e| format!("tempdir creation failed: {e}"))?;
+        let checkout_git = tamma_git::repo_guard::for_checkout(&git, repo, &no_hooks)
+            .map_err(|e| preview_git_refusal(&e))?;
+        let added = checkout_git
             .cmd(repo)
             .args([
                 "worktree",
@@ -18629,6 +18658,54 @@ mod rr880_probes {
     use super::*;
     use std::path::Path;
 
+    /// #937: the manifest listing runs `git ls-files` in the checkout and in every nested
+    /// repository with the checks' guard (`repo_guard::for_checks`): filter drivers, the
+    /// file-system monitor and replace objects off. A repository the guard refuses (grafts),
+    /// at the top or nested, fails the listing closed.
+    #[test]
+    fn manifest_listing_runs_guarded_git_and_fails_closed_on_refused_repos() {
+        let git = tamma_git::Git::system().unwrap();
+        let init = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            git.cmd(dir)
+                .args(["init", "-q", "-b", "main"])
+                .run()
+                .unwrap();
+        };
+        let grafts = |dir: &Path| {
+            std::fs::write(
+                dir.join(".git/info/grafts"),
+                format!("{}\n", "1".repeat(40)),
+            )
+            .unwrap();
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap().join("repo");
+        init(&root);
+        w(&root, "package.json", r#"{"name":"a"}"#);
+        init(&root.join("nested"));
+        w(&root.join("nested"), "package.json", r#"{"name":"n"}"#);
+        let listed =
+            list_repo_manifest_files_with_timeout(&root, std::time::Duration::from_secs(10))
+                .unwrap();
+        assert!(listed.contains(&"package.json".to_owned()), "{listed:?}");
+        assert!(
+            listed.contains(&"nested/package.json".to_owned()),
+            "{listed:?}"
+        );
+
+        grafts(&root.join("nested"));
+        let err = list_repo_manifest_files_with_timeout(&root, std::time::Duration::from_secs(10))
+            .unwrap_err();
+        assert!(err.contains("cannot be used"), "{err}");
+        std::fs::remove_file(root.join("nested/.git/info/grafts")).unwrap();
+
+        grafts(&root);
+        let err = list_repo_manifest_files_with_timeout(&root, std::time::Duration::from_secs(10))
+            .unwrap_err();
+        assert!(err.contains("cannot be used"), "{err}");
+    }
+
     fn w(dir: &Path, rel: &str, content: &str) {
         let p = dir.join(rel);
         if let Some(parent) = p.parent() {
@@ -21006,6 +21083,246 @@ mod probes_r6 {
         assert_eq!(chat_fail.calls().len(), 2, "must retry at most once");
     }
 
+    /// #936 end to end: creating the isolated preview worktree (dependency sharing included)
+    /// at dial 100 must never start a filter driver named in the checkout's own settings. Before
+    /// the fix, `git status` in `deps::worktree_has_manifest_or_lockfile_diff` ran it.
+    #[cfg(unix)]
+    #[test]
+    fn preview_worktree_setup_never_runs_the_checkouts_filter_drivers() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        std::fs::write(repo.join("index.html"), "<button>Add</button>").unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+        std::fs::write(repo.join("yarn.lock"), "# lock\n").unwrap();
+        std::fs::write(repo.join(".gitattributes"), "*.lock filter=probe\n").unwrap();
+        let head = commit_all(&g);
+        let marker = tmp.path().join("filter-ran");
+        let script = tmp.path().join("clean.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Set after the commit, so the test's own `git add` does not run it.
+        g(&["config", "filter.probe.clean", &script.to_string_lossy()]);
+        drop(g);
+
+        let ws = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                .unwrap(),
+        );
+        let s = svc(tmp.path(), 100, Some(ws), None);
+        let row = insert(
+            &s,
+            "wf-936-filter",
+            json!({"brief": "Add a todo", "repo_path": repo}),
+            json!({"implement": {"head": head}}),
+        );
+        let _ = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        assert!(
+            !marker.exists(),
+            "the checkout's filter driver ran during preview worktree setup"
+        );
+    }
+    /// Creating the preview worktree checks files out of `head`. In a partial clone their blobs
+    /// may be missing, and `git worktree add` would fetch them through the clone's own
+    /// `core.sshCommand` before anyone approved the preview. It is refused instead, in plain
+    /// words, and no program of the repository runs.
+    #[cfg(unix)]
+    #[test]
+    fn preview_worktree_create_refuses_a_partial_clone_without_fetching() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        let g = git_repo(&origin);
+        g(&["init", "-b", "main"]);
+        g(&["config", "uploadpack.allowFilter", "true"]);
+        std::fs::write(origin.join("package.json"), r#"{"scripts":{"dev":"vite"}}"#).unwrap();
+        let head = commit_all(&g);
+
+        let clone = tmp.path().join("clone");
+        let url = format!("file://{}", origin.display());
+        let clone_arg = clone.to_string_lossy().into_owned();
+        git_repo(tmp.path())(&[
+            "clone",
+            "-q",
+            "--no-checkout",
+            "--filter=blob:none",
+            &url,
+            &clone_arg,
+        ]);
+        let c = git_repo(&clone);
+        let marker = tmp.path().join("ssh-ran");
+        c(&["remote", "set-url", "origin", "ssh://x/y"]);
+        c(&[
+            "config",
+            "core.sshCommand",
+            &format!("touch '{}'; false", marker.display()),
+        ]);
+        let ws = tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+            .unwrap();
+
+        let Err(reason) = VisualPreviewWorktree::create(&ws, &clone, None, &head, &[]) else {
+            panic!("a partial clone must be refused");
+        };
+        assert_eq!(reason, PARTIAL_CLONE_PREVIEW_REASON);
+        assert!(
+            !marker.exists(),
+            "worktree setup ran the clone's core.sshCommand"
+        );
+
+        // Without the refusal the checkout does fetch: the case above is a real one.
+        let plain = tamma_git::Git::system()
+            .unwrap()
+            .cmd(&clone)
+            .args([
+                "worktree",
+                "add",
+                "--detach",
+                &tmp.path().join("wt").to_string_lossy(),
+                &head,
+            ])
+            .run_allow_fail()
+            .unwrap();
+        assert!(!plain.success());
+        assert!(
+            marker.exists(),
+            "an unguarded checkout did not fetch; the case tests nothing"
+        );
+    }
+
+    /// The preview worktree is checked out before anyone approved the preview: no filter
+    /// driver or `post-checkout` hook from the repository's own settings may run.
+    #[cfg(unix)]
+    #[test]
+    fn preview_worktree_create_runs_no_repository_smudge_or_hook() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        std::fs::write(repo.join(".gitattributes"), "*.txt filter=probe\n").unwrap();
+        std::fs::write(repo.join("a.txt"), "plain\n").unwrap();
+        let head = commit_all(&g);
+        let markers = tmp.path().join("markers");
+        std::fs::create_dir_all(&markers).unwrap();
+        g(&[
+            "config",
+            "filter.probe.smudge",
+            &format!("touch '{}/smudge'; cat", markers.display()),
+        ]);
+        let hook = repo.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\ntouch '{}/hook'\n", markers.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        drop(g);
+        let ws = tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+            .unwrap();
+
+        let guard = VisualPreviewWorktree::create(&ws, &repo, None, &head, &[]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(guard.path.join("a.txt")).unwrap(),
+            "plain\n"
+        );
+        let ran: Vec<String> = std::fs::read_dir(&markers)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(ran.is_empty(), "repository programs ran: {ran:?}");
+    }
+
+    /// At dial 100 a partial clone's auto-detected preview is not started, and the outcome
+    /// says why in plain words. A bare `promisor` key (no value) is true to git.
+    #[test]
+    fn partial_clone_preview_is_skipped_with_a_plain_reason() {
+        for bare in [false, true] {
+            partial_clone_preview_is_skipped_with(bare);
+        }
+    }
+
+    fn partial_clone_preview_is_skipped_with(bare: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        std::fs::write(repo.join("index.html"), "<button>Add</button>").unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+        let head = commit_all(&g);
+        if bare {
+            let config = repo.join(".git/config");
+            let before = std::fs::read_to_string(&config).unwrap();
+            let bare = "[remote \"origin\"]\n\tpromisor\n";
+            std::fs::write(&config, before + bare).unwrap();
+        } else {
+            g(&["config", "remote.origin.promisor", "true"]);
+        }
+        drop(g);
+        let ws = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                .unwrap(),
+        );
+        let s = svc(tmp.path(), 100, Some(ws), None);
+        let row = insert(
+            &s,
+            "wf-partial-clone",
+            json!({"brief": "Add a todo", "repo_path": repo}),
+            json!({"implement": {"head": head}}),
+        );
+        let res = done(
+            s.run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+                .unwrap(),
+        );
+        assert!(res.skipped, "{res:?}");
+        assert!(
+            res.summary.contains(PARTIAL_CLONE_PREVIEW_REASON),
+            "{}",
+            res.summary
+        );
+    }
+
+    /// What the preview steps say when the guard refuses a repository: plain words for a
+    /// partial clone, the guard's own (path-free) reason otherwise.
+    #[test]
+    fn preview_git_refusal_wording() {
+        let partial = tamma_git::GitError::Conflict(
+            "a partial clone could fetch missing objects from its remote".into(),
+        );
+        assert!(tamma_git::repo_guard::refused_as_partial_clone(&partial));
+        assert_eq!(preview_git_refusal(&partial), PARTIAL_CLONE_PREVIEW_REASON);
+        let grafts =
+            tamma_git::GitError::Conflict("git grafts could affect repository history".into());
+        assert_eq!(
+            preview_git_refusal(&grafts),
+            "git settings in this repository cannot be used before approval: git grafts could affect repository history"
+        );
+        let other = tamma_git::GitError::NotFound("x".into());
+        assert_eq!(
+            preview_git_refusal(&other),
+            "git settings in this repository cannot be used before approval: git could not read the repository"
+        );
+    }
+
     /// R7-1 (MINOR): git-ignored config files existing only in the working copy (`.npmrc`,
     /// `.pnp.cjs` symlink) must NOT trigger a false `"checkout differs"` prompt at dial 100 when
     /// script bodies and all git-tracked files match `head`. Mutating a git-tracked `.npmrc`
@@ -22009,37 +22326,32 @@ mod probes_r6 {
         );
     }
 
-    /// A partial clone cannot be compared safely (reading it could fetch from its remote), so
-    /// dial 100 asks even when nothing differs, and the approval says why in plain words.
+    /// The run's own checkout says it is a partial clone (in its `config.worktree`) and the
+    /// project's does not, so the committed checkout to preview can be made. The two cannot be
+    /// compared safely (reading could fetch from the remote): dial 100 asks even when nothing
+    /// differs, and the approval says why in plain words. A project that is a partial clone
+    /// gets no such checkout ([`partial_clone_preview_is_skipped_with_a_plain_reason`]).
     #[test]
     fn partial_clone_asks_and_says_why() {
-        for bare in [false, true] {
-            partial_clone_asks_and_says_why_with(bare);
-        }
-    }
-
-    /// `bare`: the promisor key is written with no value (`promisor` alone), which git reads
-    /// as true.
-    fn partial_clone_asks_and_says_why_with(bare: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let (repo, head, ws) = vite_repo(tmp.path(), ".npmrc\n");
-        if bare {
-            let config = repo.join(".git/config");
-            let before = std::fs::read_to_string(&config).unwrap();
-            std::fs::write(
-                &config,
-                format!("{before}[remote \"origin\"]\n\tpromisor\n"),
-            )
+        let run = ws
+            .create(&tamma_git::CreateRequest {
+                repo_path: repo.clone(),
+                workflow_id: "wf-partial-clone".into(),
+                base_ref: "refs/heads/main".into(),
+                mode: tamma_git::CheckoutMode::Branch,
+                start_from_origin: false,
+            })
             .unwrap();
-        } else {
-            git_repo(&repo)(&["config", "remote.origin.promisor", "true"]);
-        }
+        git_repo(&repo)(&["config", "extensions.worktreeConfig", "true"]);
+        git_repo(&run.worktree_path)(&["config", "--worktree", "remote.origin.promisor", "true"]);
         let s = svc(tmp.path(), 100, Some(ws), None);
         let row = insert(
             &s,
             "wf-partial-clone",
-            json!({"brief": "Add a todo", "repo_path": repo}),
-            json!({"implement": {"head": head}}),
+            json!({"brief": "Add a todo", "repo_path": repo, "preview_command": ["npm", "run", "dev"]}),
+            json!({"implement": {"head": head, "worktree_id": run.worktree_id}}),
         );
         let (step, task) = run_at_100(&s, &row);
         assert!(
@@ -22052,10 +22364,7 @@ mod probes_r6 {
             json!(true)
         );
         let summary = task["summary"].as_str().unwrap_or_default();
-        assert!(
-            summary.starts_with(PARTIAL_CLONE_NOTICE),
-            "bare {bare}: {summary}"
-        );
+        assert!(summary.starts_with(PARTIAL_CLONE_NOTICE), "{summary}");
     }
 
     /// When git cannot read `head`, the auto-detected candidates are kept, so the isolated

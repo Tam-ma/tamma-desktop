@@ -9301,6 +9301,9 @@ impl ProviderHub {
                 }
                 if let Some(e) = exec {
                     e.record_xdg_config_home(ctx.env.get("XDG_CONFIG_HOME"));
+                    e.record_inherited_env(
+                        ctx.env.vars().iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                    );
                     e.record_claude_config_dir(ctx.env.get("CLAUDE_CONFIG_DIR"));
                 }
                 let driver = self.factory.driver(&inst);

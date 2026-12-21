@@ -22,6 +22,7 @@ fn every_blocked_root_update_names_the_reason_for_waiting() {
         NotOnBranch => ("not_on_branch", "target branch"),
         OperationInProgress => ("operation_in_progress", "in progress"),
         UncommittedChanges => ("uncommitted_changes", "uncommitted"),
+        NestedChanges => ("uncommitted_changes", "nested"),
         NotFastForward => ("not_fast_forward", "moved on"),
         UntrackedInTheWay => ("untracked_in_the_way", "overwritten"),
         SubmoduleOrTypeChange => ("submodule_or_type_change", "submodule"),
@@ -219,7 +220,9 @@ fn git_errors_keep_the_client_visibility_and_protocol_code_for_each_variant() {
         GitError::Conflict("stale".into()),
         GitError::Dirty {
             path: "folder".into(),
+            nested: false,
         },
+        GitError::ParentNested(vec!["folder".into()]),
         GitError::Unstable,
         GitError::RestoreRefused(RestoreRefusal::Conflicted),
         GitError::UnsafePath("path".into()),
@@ -249,6 +252,7 @@ fn git_errors_keep_the_client_visibility_and_protocol_code_for_each_variant() {
             GitError::NotFound(_) => (ErrorCode::NotFound, true),
             GitError::Conflict(_)
             | GitError::Dirty { .. }
+            | GitError::ParentNested(_)
             | GitError::Unstable
             | GitError::RestoreRefused(_)
             | GitError::SecretBlocked(_) => (ErrorCode::Conflict, true),

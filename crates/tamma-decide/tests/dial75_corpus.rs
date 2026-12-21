@@ -13,7 +13,6 @@ mod walk_budget;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use tamma_decide::matrix::host_disk::{hermetic_env, HermeticEnv};
 use tamma_decide::matrix::{
     classify_call, classify_call_with_map, shipped_matrix, ActionWhere, Classification, CommandMap,
     MatchContext, ShippedLevels, ToolCall, ACTION_MISSING, BUILTIN_COMMAND_MAP_TOML, SHELL_OPAQUE,
@@ -33,8 +32,6 @@ const RUN_PORTS: &[u16] = &[
 ];
 
 struct Run {
-    /// The test's own environment: none of this process's variables (`foreign_env`).
-    _env: HermeticEnv,
     _tmp: tempfile::TempDir,
     worktree: PathBuf,
     scratch: PathBuf,
@@ -183,7 +180,6 @@ fn run_for(cmds: &[String]) -> Run {
     git(&["add", "-A"]);
     git(&["commit", "-qm", "base"]);
     Run {
-        _env: hermetic_env(&[]),
         _tmp: tmp,
         worktree,
         scratch,

@@ -21,6 +21,7 @@ use tamma_connectors::{
     vault::Secret,
 };
 use tamma_core::CommandId;
+use tamma_decide::matrix::InheritedEnv;
 use tamma_decide::{
     point_context::UNTRUSTED_FIELD, ContextMode, DecisionEngine, DecisionMode, DecisionPoint,
     DecisionState, Evaluation, JevEngine, MODEL,
@@ -302,7 +303,13 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
         suggestions: None,
         tool_set: None,
     };
-    ApprovalReview::evaluate(jev.as_ref(), &bash_req, Disposition::Ask, 75);
+    ApprovalReview::evaluate(
+        jev.as_ref(),
+        &bash_req,
+        Disposition::Ask,
+        75,
+        &InheritedEnv::empty_known(),
+    );
 
     let mcp_req = ApprovalRequest {
         request_id: format!("req-mcp-{MARKER}"),
@@ -312,7 +319,13 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
         suggestions: None,
         tool_set: None,
     };
-    ApprovalReview::evaluate(jev.as_ref(), &mcp_req, Disposition::Ask, 75);
+    ApprovalReview::evaluate(
+        jev.as_ref(),
+        &mcp_req,
+        Disposition::Ask,
+        75,
+        &InheritedEnv::empty_known(),
+    );
 
     let custom_req = ApprovalRequest {
         request_id: format!("req-custom-{MARKER}"),
@@ -322,7 +335,13 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
         suggestions: None,
         tool_set: None,
     };
-    ApprovalReview::evaluate(jev.as_ref(), &custom_req, Disposition::Ask, 75);
+    ApprovalReview::evaluate(
+        jev.as_ref(),
+        &custom_req,
+        Disposition::Ask,
+        75,
+        &InheritedEnv::empty_known(),
+    );
     assert_eq!(
         wire.requests().len() - before_p3,
         3,

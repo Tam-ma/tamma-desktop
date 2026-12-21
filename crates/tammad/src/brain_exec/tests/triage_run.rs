@@ -165,7 +165,8 @@ async fn world_built(
     .unwrap();
     let account = factory.account("local");
 
-    let wf = Arc::new(Workflows::open(cfg.workflows, tamma_workflows::null_sink()).unwrap());
+    let wf =
+        Arc::new(Workflows::open(cfg.workflows, super::shell_approvals::gate_events()).unwrap());
     wf.set_kicker(Arc::new(|_| {}));
     wf.governance_dial_set(json!({"value": 100}), "desktop")
         .unwrap();
@@ -271,11 +272,24 @@ impl World {
     }
 
     pub(super) fn executor(&self, reference: &str) -> Arc<DaemonExecutor> {
+        self.executor_for(self.work(), reference)
+    }
+
+    /// [`Self::executor`] for a run that names a confirmed test command, so its steps may use
+    /// the shell (a step that may has a check to run).
+    pub(super) fn executor_with_a_confirmed_check(&self, reference: &str) -> Arc<DaemonExecutor> {
+        let mut row = self.work();
+        row.params["test_command"] = json!(["npm", "run", "test"]);
+        row.params["confirmed_commands"] = json!([["npm", "run", "test"]]);
+        self.executor_for(row, reference)
+    }
+
+    fn executor_for(&self, row: WorkflowRow, reference: &str) -> Arc<DaemonExecutor> {
         let exec = DaemonExecutor::new(
             Some(self.hub.clone()),
             Some(self.checkout.clone()),
             Arc::downgrade(&self.wf),
-            Some(self.work()),
+            Some(row),
             self.pids.clone(),
         )
         .with_triage_issue(PROJECT, IssueRef::parse(reference).unwrap());

@@ -13,12 +13,16 @@ use tamma_decide::matrix::MatchContext;
 /// The walk budget of every context here.
 pub const TEST_WALK_BUDGET: Duration = Duration::from_secs(600);
 
-/// [`MatchContext::for_run`], with [`TEST_WALK_BUDGET`].
+/// [`MatchContext::for_run`], with [`TEST_WALK_BUDGET`] and a known-empty inherited environment.
 pub fn for_run(run_root: impl Into<PathBuf>) -> MatchContext {
-    MatchContext::for_run(run_root).with_walk_budget(TEST_WALK_BUDGET)
+    MatchContext::for_run(run_root)
+        .with_walk_budget(TEST_WALK_BUDGET)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
 }
 
-/// [`MatchContext::default`], with [`TEST_WALK_BUDGET`].
+/// [`MatchContext::default`], with [`TEST_WALK_BUDGET`] and a known-empty inherited environment.
 pub fn default_ctx() -> MatchContext {
-    MatchContext::default().with_walk_budget(TEST_WALK_BUDGET)
+    MatchContext::default()
+        .with_walk_budget(TEST_WALK_BUDGET)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
 }

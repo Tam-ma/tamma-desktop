@@ -24,15 +24,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
-use tamma_decide::matrix::host_disk::{hermetic_env, HermeticEnv};
 use tamma_decide::matrix::{
     classify_call_with_map, shipped_matrix, ActionMatrix, Classification, CommandMap, MatchContext,
     OpaqueCause, PartDecision, ShippedLevels, ToolCall,
 };
 
 struct Run {
-    /// The test's own environment: none of this process's variables (`foreign_env`).
-    _env: HermeticEnv,
     _tmp: tempfile::TempDir,
     worktree: PathBuf,
     scratch: PathBuf,
@@ -41,7 +38,6 @@ struct Run {
 
 impl Run {
     fn new() -> Self {
-        let env = hermetic_env(&[]);
         let tmp = tempfile::tempdir().unwrap();
         let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let worktree = base.join("run/worktree");
@@ -54,7 +50,6 @@ impl Run {
             std::fs::write(worktree.join(f), "x\n").unwrap();
         }
         Run {
-            _env: env,
             _tmp: tmp,
             worktree,
             scratch,
@@ -886,7 +881,8 @@ fn a_line_break_in_a_sed_program_is_read_as_a_command_end() {
 }
 
 /// Every other test here reads the same with every single-letter name set in this process's
-/// environment, as a CI job's `env:` may set `T`.
+/// environment, as a CI job's `env:` may set `T`: the classifier reads only the environment
+/// a test gives it.
 #[test]
 fn the_tests_read_the_same_with_short_names_set() {
     foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");
