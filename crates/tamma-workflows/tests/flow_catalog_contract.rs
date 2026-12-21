@@ -1,11 +1,13 @@
-//! Story D15-4 contract tests (`CT-1a`, `CT-1b`, `CT-2`, `CT-4`) for `schemas/flow-catalog.v1.json`
-//! and the unified terminal-end / `RUN.REOPENED` event invariants.
+//! Story D15-4 & Wave 6 closing (`D15-24`) contract tests (`CT-1a`, `CT-1b`, `CT-2`, `CT-4`) for
+//! `schemas/flow-catalog.v1.json` proving 17/17 Local, 40/40 Lite, and 120/120 Full executable
+//! parity, exact canonical tier role sets (8 ⊂ 10 ⊂ 15), and unified terminal-end /
+//! `RUN.REOPENED` event invariants.
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeSet;
 
-use tamma_core::roles::{CanonicalRole, Tier};
+use tamma_core::roles::{is_legacy, CanonicalRole, Tier};
 use tamma_workflows::engine;
 use tamma_workflows::flow_catalog::{
     check_settings_roles_match, load_shipped, parse_catalog, validate_all, validate_ct1a,
@@ -47,13 +49,33 @@ fn ct1a_shipped_catalog_satisfies_planned_nesting_and_baseline_counts() {
 
     assert_eq!(catalog.schema_version, 1);
     assert_eq!(catalog.jobs.len(), 120);
+    let planned_counts = catalog.planned_counts();
+    let impl_counts = catalog.implemented_counts();
     assert_eq!(
-        catalog.planned_counts(),
+        planned_counts,
         TierCounts {
             local: 17,
             lite: 40,
             full: 120,
         }
+    );
+    // D15-24 Wave 6 closing gate: 17/17 Local, 40/40 Lite, 120/120 Full implemented (17 < 40 < 120)
+    // with zero unimplemented jobs remaining.
+    assert_eq!(impl_counts, planned_counts);
+    assert!(impl_counts.local < impl_counts.lite && impl_counts.lite < impl_counts.full);
+    let unimplemented: Vec<&str> = catalog
+        .jobs
+        .iter()
+        .filter(|j| {
+            let planned: BTreeSet<Tier> = j.planned_tiers.iter().copied().collect();
+            let implemented: BTreeSet<Tier> = j.implemented_tiers.iter().copied().collect();
+            implemented != planned
+        })
+        .map(|j| j.job_id.as_str())
+        .collect();
+    assert!(
+        unimplemented.is_empty(),
+        "D15-24 requires zero unimplemented jobs remaining, found: {unimplemented:?}"
     );
 
     // Every area's baseline counts match docs/spec/FLOW-CATALOG.md §5.
@@ -218,12 +240,33 @@ fn ct1b_shipped_local_implemented_jobs_resolve_to_executable_definitions() {
     validate_ct1b_local(&catalog).expect("CT-1b passes for shipped Local definitions");
 
     let impl_counts = catalog.implemented_counts();
-    assert_eq!(impl_counts.local, engine::catalog().len());
-    assert_eq!(impl_counts.local, 7);
-    assert_eq!(impl_counts.lite, 2);
-    assert_eq!(impl_counts.full, 7);
+    let engine_catalog = engine::catalog();
+    assert_eq!(impl_counts.local, engine_catalog.len());
+    assert_eq!(
+        impl_counts,
+        TierCounts {
+            local: 17,
+            lite: 40,
+            full: 120,
+        }
+    );
+    assert_eq!(impl_counts, catalog.planned_counts());
+    assert!(impl_counts.local < impl_counts.lite && impl_counts.lite < impl_counts.full);
 
-    // Explicitly verify every local-implemented job resolves via both catalog() and definition().
+    // Every catalog job must have full tier implementation parity (zero unimplemented jobs).
+    for job in &catalog.jobs {
+        let planned: BTreeSet<Tier> = job.planned_tiers.iter().copied().collect();
+        let implemented: BTreeSet<Tier> = job.implemented_tiers.iter().copied().collect();
+        assert_eq!(
+            implemented, planned,
+            "job `{}` has unimplemented planned tiers: planned={planned:?}, implemented={implemented:?}",
+            job.job_id
+        );
+    }
+
+    // Exact 17-for-17 bijection between catalog local_ids and engine::catalog() / engine::definition().
+    let engine_ids: BTreeSet<&str> = engine_catalog.iter().map(|d| d.id.as_str()).collect();
+    let mut catalog_local_ids = BTreeSet::new();
     for job in catalog
         .jobs
         .iter()
@@ -231,8 +274,45 @@ fn ct1b_shipped_local_implemented_jobs_resolve_to_executable_definitions() {
     {
         let local_id = job.local_id.as_deref().expect("local_id set");
         assert!(
-            engine::definition(local_id).is_some(),
-            "engine::definition({local_id}) must exist"
+            catalog_local_ids.insert(local_id),
+            "duplicate Local catalog local_id `{local_id}`"
+        );
+        assert!(
+            engine_ids.contains(local_id),
+            "Local job `{}` (`{local_id}`) missing from engine::catalog()",
+            job.job_id
+        );
+        let def = engine::definition(local_id).unwrap_or_else(|| {
+            panic!(
+                "engine::definition({local_id:?}) must resolve Local job `{}`",
+                job.job_id
+            )
+        });
+        assert_eq!(
+            def.id, local_id,
+            "engine::definition({local_id:?}) resolved to mismatched id `{}`",
+            def.id
+        );
+        assert!(
+            !def.stages.is_empty(),
+            "Local flow `{local_id}` must have executable stages"
+        );
+    }
+    assert_eq!(catalog_local_ids.len(), 17);
+    assert_eq!(catalog_local_ids, engine_ids);
+
+    // Verify all 3 adl.* aliases resolve cleanly to their canonical Local catalog IDs.
+    for (alias, canonical_id) in [
+        ("adl.git-commit-push", "git-commit-push"),
+        ("adl.repo-hygiene", "repo-hygiene"),
+        ("adl.status-answer", "status-answer"),
+    ] {
+        let def = engine::definition(alias)
+            .unwrap_or_else(|| panic!("alias engine::definition({alias:?}) must resolve"));
+        assert_eq!(
+            def.id, canonical_id,
+            "alias `{alias}` resolved to unexpected id `{}`",
+            def.id
         );
     }
 }
@@ -240,20 +320,17 @@ fn ct1b_shipped_local_implemented_jobs_resolve_to_executable_definitions() {
 #[test]
 fn ct1b_rejects_local_implemented_job_without_executable_definition() {
     let mut catalog = load_shipped().unwrap();
-    // Mark `bisect` (`adl.bisect`) as implemented locally even though engine::catalog() lacks it.
-    let bisect = catalog
-        .jobs
-        .iter_mut()
-        .find(|j| j.job_id == "bisect")
-        .unwrap();
-    bisect.implemented_tiers.push(Tier::Local);
+    // Mark a non-Local job (`adr`) as implemented locally with a nonexistent local_id.
+    let adr = catalog.jobs.iter_mut().find(|j| j.job_id == "adr").unwrap();
+    adr.local_id = Some("adl.adr-unimplemented".into());
+    adr.implemented_tiers.push(Tier::Local);
 
     let err = validate_ct1b_local(&catalog)
         .expect_err("CT-1b must fail when catalog claims an unimplemented local flow");
     assert!(
         err.iter().any(|v| v.gate == "CT-1b"
-            && v.subject == "bisect"
-            && v.message.contains("adl.bisect")),
+            && v.subject == "adr"
+            && v.message.contains("adl.adr-unimplemented")),
         "{err:?}"
     );
 }
@@ -293,21 +370,79 @@ fn ct2_shipped_catalog_derives_exact_canonical_tier_roles() {
     let planned_local = catalog.planned_ai_roles_for_tier(Tier::Local);
     let planned_lite = catalog.planned_ai_roles_for_tier(Tier::Lite);
     let planned_full = catalog.planned_ai_roles_for_tier(Tier::Full);
-    let all_15: BTreeSet<CanonicalRole> = CanonicalRole::ALL.into_iter().collect();
+    let impl_local_set = catalog.implemented_ai_roles_for_tier(Tier::Local);
+    let impl_lite_set = catalog.implemented_ai_roles_for_tier(Tier::Lite);
+    let impl_full_set = catalog.implemented_ai_roles_for_tier(Tier::Full);
 
-    assert_eq!(planned_local.len(), 8);
-    assert_eq!(planned_lite.len(), 10);
-    assert_eq!(planned_full, all_15);
-    assert!(planned_local.is_subset(&planned_lite));
-    assert!(planned_lite.is_subset(&planned_full));
-
-    // Incremental SettingsRoles(T) equality helper matches implemented roles and rejects drift.
-    let impl_local: Vec<CanonicalRole> = catalog
-        .implemented_ai_roles_for_tier(Tier::Local)
-        .into_iter()
+    let expected_local: BTreeSet<CanonicalRole> = [
+        CanonicalRole::Orchestrator,
+        CanonicalRole::ProductOwner,
+        CanonicalRole::Researcher,
+        CanonicalRole::Architect,
+        CanonicalRole::UxDesigner,
+        CanonicalRole::Developer,
+        CanonicalRole::Tester,
+        CanonicalRole::Reviewer,
+    ]
+    .into_iter()
+    .collect();
+    let expected_lite: BTreeSet<CanonicalRole> = expected_local
+        .iter()
+        .copied()
+        .chain([CanonicalRole::TechWriter, CanonicalRole::Dba])
         .collect();
+    let expected_full: BTreeSet<CanonicalRole> = CanonicalRole::ALL.into_iter().collect();
+
+    // Exact canonical role sets for both planned and implemented tiers: 8 ⊂ 10 ⊂ 15.
+    assert_eq!(planned_local, expected_local);
+    assert_eq!(planned_lite, expected_lite);
+    assert_eq!(planned_full, expected_full);
+    assert_eq!(impl_local_set, expected_local);
+    assert_eq!(impl_lite_set, expected_lite);
+    assert_eq!(impl_full_set, expected_full);
+    assert_eq!(impl_local_set.len(), 8);
+    assert_eq!(impl_lite_set.len(), 10);
+    assert_eq!(impl_full_set.len(), 15);
+    assert!(impl_local_set.is_subset(&impl_lite_set) && impl_local_set.len() < impl_lite_set.len());
+    assert!(impl_lite_set.is_subset(&impl_full_set) && impl_lite_set.len() < impl_full_set.len());
+
+    // Zero legacy role names anywhere in canonical_roles or any job's tier role lists.
+    for role in &catalog.canonical_roles {
+        assert!(!is_legacy(role), "legacy role `{role}` in canonical_roles");
+        assert!(
+            CanonicalRole::parse(role).is_some(),
+            "non-canonical role `{role}` in canonical_roles"
+        );
+    }
+    for job in &catalog.jobs {
+        for tier in Tier::ALL {
+            for role in job.ai_roles_by_tier.for_tier(tier) {
+                assert!(
+                    !is_legacy(role),
+                    "legacy role `{role}` in `{}` ({})",
+                    job.job_id,
+                    tier.as_str()
+                );
+                assert!(
+                    CanonicalRole::parse(role).is_some(),
+                    "non-canonical role `{role}` in `{}` ({})",
+                    job.job_id,
+                    tier.as_str()
+                );
+            }
+        }
+    }
+
+    // SettingsRoles(T) exact equality across Local (8), Lite (10), and Full (15).
+    let impl_local: Vec<CanonicalRole> = impl_local_set.into_iter().collect();
+    let impl_lite: Vec<CanonicalRole> = impl_lite_set.into_iter().collect();
+    let impl_full: Vec<CanonicalRole> = impl_full_set.into_iter().collect();
     check_settings_roles_match(&catalog, Tier::Local, &impl_local)
-        .expect("exact SettingsRoles(Local) passes");
+        .expect("exact SettingsRoles(Local) (8 roles) passes");
+    check_settings_roles_match(&catalog, Tier::Lite, &impl_lite)
+        .expect("exact SettingsRoles(Lite) (10 roles) passes");
+    check_settings_roles_match(&catalog, Tier::Full, &impl_full)
+        .expect("exact SettingsRoles(Full) (15 roles) passes");
 
     // Adding an unused role (e.g. `sre`) to Local settings must fail CT-2.
     let mut with_unused = impl_local.clone();
