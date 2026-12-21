@@ -5222,6 +5222,7 @@ mod tests {
     mod check_results;
     mod file_issue_run;
     mod full_cycle_tools;
+    mod held_secret_write;
     mod probe816;
     mod role_floor;
     mod sec816_gap;
