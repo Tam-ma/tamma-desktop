@@ -2638,7 +2638,7 @@ fn decision_is_bounded(decision: &tamma_decide::decision::DecisionRequest, dial:
             || entry.out_of_scope
             || entry.level.is_none()
             || entry.is_always_human()
-            || entry.action_id == "fs.read.secrets")
+            || is_secret(&entry.action_id))
     });
     // Also mirror `ReadPolicy::floor_holds` (`floor_asks`): any additional floor/outside entry
     // above the current dial holds the call outside bounds.
@@ -2649,6 +2649,16 @@ fn decision_is_bounded(decision: &tamma_decide::decision::DecisionRequest, dial:
         .all(|entry| entry.level.is_some_and(|lvl| lvl <= dial));
     entries_ok && additional_ok
 }
+
+/// Whether `action_id` reaches a secret file: `fs.read.secrets`, the catalog's one secret-file
+/// action, for a read and a write alike (a `Write` or `Edit` of `.env` is classed as it).
+fn is_secret(action_id: &str) -> bool {
+    action_id == tamma_providers::approvals::SECRET_FILE_READ_KEY
+}
+
+/// What a step's call that reaches a secret file is told, held or its own.
+const SECRET_FILE_REFUSAL: &str =
+    "Refused: this targets a secret file. Continue without reading or writing secrets.";
 
 fn held_refusal_message(
     decision: &tamma_decide::decision::DecisionRequest,
@@ -2661,9 +2671,12 @@ fn held_refusal_message(
             winning.action_id,
         );
     }
-    if winning.action_id == "fs.read.secrets" || winning.action_id == "fs.write.secrets" {
-        return "Refused: this targets a secret file. Continue without reading or writing secrets."
-            .to_owned();
+    if decision
+        .action
+        .all_entries()
+        .any(|e| is_secret(&e.action_id))
+    {
+        return SECRET_FILE_REFUSAL.to_owned();
     }
     if let Some(reason) = ask_reason {
         return format!(
@@ -2757,6 +2770,17 @@ fn decide_outside_allowlist_call(
     let mut summary = None;
     let mut hard_refusal: Option<String> = None;
     let (action, level, title) = match canonical.tool_name.as_str() {
+        // A call that reaches a secret file (by its name, its secret folder, or where its links
+        // land) is refused before anything else is weighed (#1021): whatever the rules class it
+        // as, it is never put to a person nor allowed.
+        _ if tamma_providers::approvals::reads_secret_file_in(scope, request) => {
+            hard_refusal = Some(SECRET_FILE_REFUSAL.to_owned());
+            (
+                tamma_providers::approvals::SECRET_FILE_READ_KEY.to_owned(),
+                Some(tamma_decide::decision::ALWAYS_HUMAN),
+                "Allow this step's tool call?",
+            )
+        }
         "Bash" | "shell" if shell_without_command(request) => {
             hard_refusal = Some(
                 "Refused: no command found in the call, so Tamma cannot tell what it would run. \
@@ -2876,12 +2900,7 @@ fn decide_outside_allowlist_call(
                     .additional
                     .iter()
                     .any(|e| e.refused || e.force_human);
-                if step_allows_writes
-                    && !in_worktree
-                    && is_write_tool
-                    && !any_refused
-                    && !any_floor
-                    && winning.action_id != "fs.write.secrets"
+                if step_allows_writes && !in_worktree && is_write_tool && !any_refused && !any_floor
                 {
                     // Writing step with no managed worktree: never classify an edit to the
                     // person's original checkout as a worktree edit; route it as
@@ -2903,11 +2922,7 @@ fn decide_outside_allowlist_call(
                     });
                     let (act, lvl) = if !in_worktree && is_write_tool {
                         (
-                            if winning.action_id == "fs.write.secrets" {
-                                winning.action_id
-                            } else {
-                                "fs.write.outside".to_owned()
-                            },
+                            "fs.write.outside".to_owned(),
                             winning.level.max(tamma_decide::decision::ALWAYS_HUMAN),
                         )
                     } else {
@@ -3022,6 +3037,11 @@ fn decide_tool_call_with_preclassified(
     let refused = || ApprovalDecision::deny(refusal_reason(policy, scope, request));
     if cancel.is_cancelled() {
         return ApprovalDecision::deny("the step was cancelled");
+    }
+    // A call that reaches a secret file is refused as one before the rules weigh it, as a held
+    // call is (#1021): where a link lands counts, which the rules' classing may not see.
+    if tamma_providers::approvals::reads_secret_file_in(scope, request) {
+        return ApprovalDecision::deny(SECRET_FILE_REFUSAL);
     }
     // What the call is, whatever the harness names its tool: Claude Code's `Bash`, Codex's
     // `shell`, OpenCode's and Pi's `bash` and an ACP `execute` tool are all one shell shape.
@@ -3714,7 +3734,7 @@ fn refusal_reason(
     }
     let classified = policy.classify_decision("", "", scope, request);
     let entries: Vec<_> = classified.action.all_entries().collect();
-    if entries.iter().any(|e| e.action_id == "fs.read.secrets") {
+    if entries.iter().any(|e| is_secret(&e.action_id)) {
         "Refused: this reads a secret file.".to_owned()
     } else if policy.refused(scope, request)
         || policy.floor_holds(scope, request)
@@ -5279,6 +5299,7 @@ mod tests {
     mod check_results;
     mod file_issue_run;
     mod full_cycle_tools;
+    mod held_secret_write;
     mod probe816;
     mod role_floor;
     mod sec816_gap;
