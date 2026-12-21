@@ -2087,6 +2087,126 @@
       "id": "verify.blocking.accept",
       "level": 101,
       "locked": false
+    },
+    {
+      "about": "Render a diagram file locally.",
+      "id": "diagram.render",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Approve the test coverage threshold CI will enforce.",
+      "id": "coverage.approve_threshold",
+      "level": 55,
+      "locked": false
+    },
+    {
+      "about": "Confirm a set of design principles.",
+      "id": "design_principles.confirm",
+      "level": 55,
+      "locked": false
+    },
+    {
+      "about": "Accept a project charter.",
+      "id": "charter.accept",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Accept each changed snapshot or golden file, one by one.",
+      "id": "golden.approve_each_file",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Restore a database backup into an isolated scratch instance.",
+      "id": "db.restore.scratch",
+      "level": 75,
+      "locked": false
+    },
+    {
+      "about": "Accept a project roadmap.",
+      "id": "roadmap.accept",
+      "level": 80,
+      "locked": false
+    },
+    {
+      "about": "Allow load or soak traffic against a target environment.",
+      "id": "load_test.env_gate",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Approve service reliability targets and an error-budget policy.",
+      "id": "slo.approve_policy",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Open or close a change-freeze window, recorded and announced.",
+      "id": "change_freeze.toggle",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Make a joint go or no-go decision for publishing several repositories in order.",
+      "id": "release_train.go_no_go",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Raise a feature flag rollout percentage.",
+      "id": "flag.ramp",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Approve an on-call schedule and paging escalation policy.",
+      "id": "oncall.approve_rotation",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Renew a TLS certificate.",
+      "id": "cert.renew",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Apply DNS record changes.",
+      "id": "dns.apply",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Rewrite shared Git history and force-push to purge a leaked secret.",
+      "id": "git.history.rewrite",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Patch production hosts.",
+      "id": "host.patch.production",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Apply infrastructure changes to production.",
+      "id": "infra.apply.production",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Run one step of an operational runbook.",
+      "id": "runbook.step_gate",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Acknowledge an incoming on-call shift handover.",
+      "id": "shift_handover.ack",
+      "level": 101,
+      "locked": false
     }
   ],
   "dial": {
@@ -2095,5 +2215,5 @@
     "min": 0,
     "never": 101
   },
-  "matrix_version": 4
+  "matrix_version": 5
 }

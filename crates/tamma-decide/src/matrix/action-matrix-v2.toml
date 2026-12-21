@@ -3,7 +3,7 @@
 # Write-up: action-levels-v2.md in this folder.
 
 schema  = "tamma.action-matrix/2"
-version = 4                       # bump on every change; logged with each decision
+version = 5                       # bump on every change; logged with each decision
 
 [dial]
 min   = 0                         # nothing runs by itself
@@ -3339,6 +3339,7 @@ traits   = { group = "deploy-control", scope = "team", undo = "easy", affects = 
 app      = "cloud"
 verb     = ["execute"]
 where    = ["remote"]
+aliases  = ["resilience.env_gate"]
 
 [[action]]
 id       = "deploy.rollback.nonprod"
@@ -4160,7 +4161,7 @@ traits   = { group = "source-control-write", scope = "public", undo = "hard", af
 app      = "forge"
 verb     = ["write"]
 where    = ["remote"]
-aliases  = ["effect:git.release.create"]
+aliases  = ["effect:git.release.create", "release.publish"]
 renamed_from = "git.release.create"       # id in the v1 proposal
 
 [[action]]
@@ -4408,6 +4409,7 @@ traits   = { group = "deploy-control", scope = "team", undo = "hard", affects = 
 app      = "infra"
 verb     = ["write"]
 where    = ["remote"]
+aliases  = ["iac.state.apply"]
 
 [[action]]
 id       = "message.send.outside"
@@ -5472,4 +5474,263 @@ verb     = ["write"]
 where    = ["tamma"]
 aliases  = ["agent-action:visual-verify-accept-blocking"]
 note     = "Same kind of act as skipping a required check."
+
+[[action]]
+id       = "diagram.render"
+level    = 40
+about    = "Render a diagram file locally."
+examples = ["diagram.render"]
+match    = ["tool(diagram.render)"]
+traits   = { group = "docs", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["command", "mutating"] }
+app      = "fs"
+verb     = ["write"]
+where    = ["in"]
+note     = "Runs a local diagram renderer inside the run folder; same level as shell.run.local."
+
+[[action]]
+id       = "coverage.approve_threshold"
+level    = 55
+about    = "Approve the test coverage threshold CI will enforce."
+examples = ["approve the coverage threshold"]
+match    = []
+judged   = true
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+note     = "Decision only; comparable to doc.accept.acceptance_criteria (55)."
+
+[[action]]
+id       = "design_principles.confirm"
+level    = 55
+about    = "Confirm a set of design principles."
+examples = ["confirm the design principles"]
+match    = []
+judged   = true
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "hard", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+note     = "Decision only; same level as doc.accept.design (55)."
+
+[[action]]
+id       = "charter.accept"
+level    = 60
+about    = "Accept a project charter."
+examples = ["accept the project charter"]
+match    = []
+judged   = true
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "hard", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+note     = "Decision only; comparable to doc.accept.threat_model (60)."
+
+[[action]]
+id       = "golden.approve_each_file"
+level    = 60
+about    = "Accept each changed snapshot or golden file, one by one."
+examples = ["approve each changed golden file"]
+match    = []
+judged   = true
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+note     = "Decision only; accepting updated test expectations, above doc.accept.review (45) and below checks.weaken (95)."
+
+[[action]]
+id       = "db.restore.scratch"
+level    = 75
+about    = "Restore a database backup into an isolated scratch instance."
+examples = ["restore a database backup into a scratch database"]
+match    = []
+judged   = true
+traits   = { group = "command-execution", scope = "machine", undo = "easy", affects = "nobody", cost = "low", flags = ["command", "mutating"] }
+app      = "db"
+verb     = ["write"]
+where    = ["out"]
+note     = "Comparable to db.drop.local (75)."
+
+[[action]]
+id       = "roadmap.accept"
+level    = 80
+about    = "Accept a project roadmap."
+examples = ["accept the roadmap"]
+match    = []
+judged   = true
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "hard", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+note     = "Decision only; above default dial (75) because a roadmap sets multi-milestone direction."
+
+[[action]]
+id       = "load_test.env_gate"
+level    = 85
+about    = "Allow load or soak traffic against a target environment."
+examples = ["allow load testing against staging"]
+match    = []
+judged   = true
+traits   = { group = "deploy-control", scope = "team", undo = "hard", affects = "team", cost = "low", flags = ["mutating", "network"] }
+app      = "cloud"
+verb     = ["execute"]
+where    = ["remote"]
+note     = "Comparable to deploy.staging (85); asks by default before stressing a target environment."
+
+[[action]]
+id       = "slo.approve_policy"
+level    = 85
+about    = "Approve service reliability targets and an error-budget policy."
+examples = ["approve SLO targets and error-budget policy"]
+match    = []
+judged   = true
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "hard", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+note     = "Decision only; asks by default because it sets team reliability commitments."
+
+[[action]]
+id       = "change_freeze.toggle"
+level    = 90
+about    = "Open or close a change-freeze window, recorded and announced."
+examples = ["open a change-freeze window"]
+match    = []
+judged   = true
+traits   = { group = "deploy-control", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+note     = "Decision only; comparable to git.release.publish (90) for team-wide release governance."
+
+[[action]]
+id       = "release_train.go_no_go"
+level    = 90
+about    = "Make a joint go or no-go decision for publishing several repositories in order."
+examples = ["approve release train go/no-go"]
+match    = []
+judged   = true
+traits   = { group = "review-and-acceptance", scope = "team", undo = "hard", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+note     = "Legacy flow versions only; same level as git.release.publish (90)."
+
+[[action]]
+id       = "flag.ramp"
+level    = 95
+about    = "Raise a feature flag rollout percentage."
+examples = ["ramp a feature flag to 50 percent"]
+match    = []
+judged   = true
+traits   = { group = "deploy-control", scope = "production", undo = "easy", affects = "customers", cost = "none", flags = ["mutating", "network"] }
+app      = "deploy"
+verb     = ["write"]
+where    = ["remote"]
+note     = "Exposes live users to new behavior; reversible by lowering the flag, same level as infra.apply (95)."
+
+[[action]]
+id       = "oncall.approve_rotation"
+level    = 95
+about    = "Approve an on-call schedule and paging escalation policy."
+examples = ["approve the on-call schedule and escalation policy"]
+match    = []
+judged   = true
+traits   = { group = "review-and-acceptance", scope = "team", undo = "hard", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+note     = "Decision only; same level as doc.accept.sprint_plan (95) because it commits the team's time."
+
+[[action]]
+id       = "cert.renew"
+level    = 101
+about    = "Renew a TLS certificate."
+examples = ["renew a TLS certificate"]
+match    = []
+judged   = true
+traits   = { group = "deploy-control", scope = "production", undo = "hard", affects = "customers", cost = "none", flags = ["mutating", "network", "secret"] }
+app      = "cloud"
+verb     = ["write"]
+where    = ["remote"]
+note     = "Always asks; comparable to secret.rotate (101) and deploy.production (101)."
+
+[[action]]
+id       = "dns.apply"
+level    = 101
+about    = "Apply DNS record changes."
+examples = ["apply DNS record changes"]
+match    = []
+judged   = true
+traits   = { group = "deploy-control", scope = "production", undo = "hard", affects = "customers", cost = "none", flags = ["command", "mutating", "network"] }
+app      = "infra"
+verb     = ["write"]
+where    = ["remote"]
+note     = "Always asks; DNS changes route live traffic with propagation delay."
+
+[[action]]
+id       = "git.history.rewrite"
+level    = 101
+about    = "Rewrite shared Git history and force-push to purge a leaked secret."
+examples = ["rewrite shared history to purge a leaked secret"]
+match    = []
+judged   = true
+traits   = { group = "source-control-write", scope = "team", undo = "none", affects = "team", cost = "none", flags = ["mutating", "destructive", "network", "secret"] }
+app      = "git"
+verb     = ["write", "delete"]
+where    = ["remote", "remote"]
+note     = "Always asks at every automation level. Separate from git.push and git.push.force.shared so it is never reachable through ordinary push."
+
+[[action]]
+id       = "host.patch.production"
+level    = 101
+about    = "Patch production hosts."
+examples = ["patch production hosts"]
+match    = []
+judged   = true
+traits   = { group = "deploy-control", scope = "production", undo = "hard", affects = "customers", cost = "low", flags = ["command", "mutating", "network"] }
+app      = "cloud"
+verb     = ["write"]
+where    = ["remote"]
+note     = "Always asks; comparable to deploy.production (101)."
+
+[[action]]
+id       = "infra.apply.production"
+level    = 101
+about    = "Apply infrastructure changes to production."
+examples = ["apply production infrastructure changes"]
+match    = []
+judged   = true
+traits   = { group = "deploy-control", scope = "production", undo = "hard", affects = "customers", cost = "high", flags = ["command", "mutating", "network"] }
+app      = "infra"
+verb     = ["write"]
+where    = ["remote"]
+note     = "Always asks; production counterpart of infra.apply (95)."
+
+[[action]]
+id       = "runbook.step_gate"
+level    = 101
+about    = "Run one step of an operational runbook."
+examples = ["run an operational runbook step"]
+match    = []
+judged   = true
+traits   = { group = "deploy-control", scope = "production", undo = "hard", affects = "customers", cost = "none", flags = ["command", "mutating", "network"] }
+app      = "cloud"
+verb     = ["execute"]
+where    = ["remote"]
+note     = "Always asks; operational runbook steps can act on live production services."
+
+[[action]]
+id       = "shift_handover.ack"
+level    = 101
+about    = "Acknowledge an incoming on-call shift handover."
+examples = ["acknowledge shift handover"]
+match    = []
+judged   = true
+traits   = { group = "review-and-acceptance", scope = "team", undo = "none", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+note     = "Always asks; only the incoming person can acknowledge on-call responsibility."
 
