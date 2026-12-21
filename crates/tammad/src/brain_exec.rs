@@ -2608,6 +2608,10 @@ fn is_secret(action_id: &str) -> bool {
     action_id == tamma_providers::approvals::SECRET_FILE_READ_KEY
 }
 
+/// What a held call that reaches a secret file is told.
+const SECRET_FILE_REFUSAL: &str =
+    "Refused: this targets a secret file. Continue without reading or writing secrets.";
+
 fn held_refusal_message(
     decision: &tamma_decide::decision::DecisionRequest,
     winning: &tamma_decide::decision::Decision,
@@ -2619,14 +2623,12 @@ fn held_refusal_message(
             winning.action_id,
         );
     }
-    if is_secret(&winning.action_id)
-        || decision
-            .action
-            .all_entries()
-            .any(|e| is_secret(&e.action_id))
+    if decision
+        .action
+        .all_entries()
+        .any(|e| is_secret(&e.action_id))
     {
-        return "Refused: this targets a secret file. Continue without reading or writing secrets."
-            .to_owned();
+        return SECRET_FILE_REFUSAL.to_owned();
     }
     if let Some(reason) = ask_reason {
         return format!(
@@ -2720,6 +2722,17 @@ fn decide_outside_allowlist_call(
     let mut summary = None;
     let mut hard_refusal: Option<String> = None;
     let (action, level, title) = match canonical.tool_name.as_str() {
+        // A call that reaches a secret file Tamma's guard knows by name (or by the file a link
+        // points to) is refused before anything else is weighed (#1021): whatever the rules
+        // class it as, it is never put to a person nor allowed.
+        _ if tamma_providers::approvals::reads_secret_file(request) => {
+            hard_refusal = Some(SECRET_FILE_REFUSAL.to_owned());
+            (
+                tamma_providers::approvals::SECRET_FILE_READ_KEY.to_owned(),
+                Some(tamma_decide::decision::ALWAYS_HUMAN),
+                "Allow this step's tool call?",
+            )
+        }
         "Bash" | "shell" if shell_without_command(request) => {
             hard_refusal = Some(
                 "Refused: no command found in the call, so Tamma cannot tell what it would run. \
@@ -3681,7 +3694,7 @@ fn refusal_reason(
     }
     let classified = policy.classify_decision("", "", scope, request);
     let entries: Vec<_> = classified.action.all_entries().collect();
-    if entries.iter().any(|e| e.action_id == "fs.read.secrets") {
+    if entries.iter().any(|e| is_secret(&e.action_id)) {
         "Refused: this reads a secret file.".to_owned()
     } else if policy.refused(scope, request)
         || policy.floor_holds(scope, request)

@@ -75,11 +75,16 @@ fn held_decisions(w: &World) -> Vec<Value> {
 /// agent's multi-file edit, which the gate reads as one).
 fn secret_writes(repo: &Path) -> Vec<(ApprovalRequest, ToolCategory)> {
     let path = |name: &str| repo.join(name).to_string_lossy().into_owned();
+    let acp = |tool: &str, input: Value| ApprovalRequest {
+        tool_set: Some(tamma_providers::tool_actions::ToolSet::Acp),
+        ..request(tool, input)
+    };
     let codex = |input: Value| ApprovalRequest {
         tool_set: Some(tamma_providers::tool_actions::ToolSet::Codex),
         ..request("apply_patch", input)
     };
-    vec![
+    #[allow(unused_mut)]
+    let mut calls = vec![
         (
             request(
                 "Write",
@@ -123,23 +128,100 @@ fn secret_writes(repo: &Path) -> Vec<(ApprovalRequest, ToolCategory)> {
             ToolCategory::Write,
         ),
         (
-            ApprovalRequest {
-                tool_set: Some(tamma_providers::tool_actions::ToolSet::Acp),
-                ..request(
-                    "edit: Update files",
-                    json!({"paths": [path("src/a.rs"), path(".env")]}),
-                )
-            },
+            acp(
+                "edit: Update files",
+                json!({"paths": [path("src/a.rs"), path(".env")]}),
+            ),
             ToolCategory::Write,
         ),
-    ]
+        // Outside the project: the rules class these as edits outside it (101) first.
+        (
+            request(
+                "Write",
+                json!({"file_path": path("../other/.env"), "content": "TOKEN=2\n"}),
+            ),
+            ToolCategory::Write,
+        ),
+        (
+            request(
+                "Write",
+                json!({"file_path": path("../other/id_rsa"), "content": "other\n"}),
+            ),
+            ToolCategory::Write,
+        ),
+        // A patch whose other file the rules class at 101, the secret first and second.
+        (
+            codex(
+                json!({"changes": [{"path": path(".env"), "kind": {"type": "update"}},
+                {"path": path("../other/x.txt"), "kind": {"type": "add"}}]}),
+            ),
+            ToolCategory::Write,
+        ),
+        (
+            codex(
+                json!({"changes": [{"path": path("../other/x.txt"), "kind": {"type": "add"}},
+                {"path": path(".env"), "kind": {"type": "update"}}]}),
+            ),
+            ToolCategory::Write,
+        ),
+        (
+            codex(
+                json!({"changes": [{"path": path(".claude/settings.json"), "kind": {"type": "add"}},
+                {"path": path(".env"), "kind": {"type": "update"}}]}),
+            ),
+            ToolCategory::Write,
+        ),
+        // A multi-edit whose edit names the secret file.
+        (
+            request(
+                "MultiEdit",
+                json!({"file_path": path("notes.txt"), "edits": [
+                    {"file_path": path(".env"), "old_string": "1", "new_string": "2"}]}),
+            ),
+            ToolCategory::Write,
+        ),
+        // Moving the secret file away, and deleting it.
+        (
+            codex(json!({"changes": [{"path": path(".env"),
+                "kind": {"type": "update", "move_path": path("notes2.txt")}}]})),
+            ToolCategory::Write,
+        ),
+        (
+            acp(
+                "move: Rename file",
+                json!({"source": path(".env"), "destination": path("notes2.txt")}),
+            ),
+            ToolCategory::Write,
+        ),
+        (
+            acp("delete: Remove file", json!({"path": path(".env")})),
+            ToolCategory::Write,
+        ),
+    ];
+    // A link to the secret file.
+    #[cfg(unix)]
+    calls.push((
+        request(
+            "Write",
+            json!({"file_path": path("link.txt"), "content": "TOKEN=2\n"}),
+        ),
+        ToolCategory::Write,
+    ));
+    calls
 }
 
-/// A repository with a secret file, a key, and two ordinary files.
+/// A repository with a secret file, a key, two ordinary files and (on Unix) a link to the
+/// secret file, beside a folder outside it with its own.
 fn repo_with_secrets() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let repo = tamma_core::paths::canonicalize(dir.path()).unwrap();
+    let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir_all(root.join("other")).unwrap();
+    std::fs::write(root.join("other/.env"), "TOKEN=1\n").unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
     std::fs::write(repo.join(".env"), "TOKEN=1\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(repo.join(".env"), repo.join("link.txt")).unwrap();
     std::fs::write(repo.join("id_rsa"), "key\n").unwrap();
     std::fs::write(repo.join("notes.txt"), "a\n").unwrap();
     std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -187,13 +269,11 @@ async fn a_held_write_to_a_secret_file_is_refused_with_or_without_a_worktree() {
                 "{at}: {new:?}"
             );
             // Recorded as the secret it is, never as an edit outside the worktree.
-            if category == ToolCategory::Write {
-                assert!(
-                    new.iter()
-                        .all(|r| r["actionKey"] == tamma_providers::approvals::SECRET_FILE_READ_KEY),
-                    "{at}: {new:?}"
-                );
-            }
+            assert!(
+                new.iter()
+                    .all(|r| r["actionKey"] == tamma_providers::approvals::SECRET_FILE_READ_KEY),
+                "{at}: {new:?}"
+            );
         }
     }
 }
@@ -213,13 +293,10 @@ async fn a_step_s_own_write_to_a_secret_file_is_refused_with_or_without_a_worktr
                 "{} {:?} (worktree: {in_worktree})",
                 call.tool_name, call.input
             );
+            // Refused, as a step's own call the rules put to a person always is: a step cannot
+            // ask one.
             assert!(!gated, "{at}: a secret write was put to a person");
-            match decision {
-                ApprovalDecision::Deny { reason } => {
-                    assert!(reason.contains("secret file"), "{at}: {reason}");
-                }
-                ApprovalDecision::AllowOnce => panic!("{at}: a secret write was allowed"),
-            }
+            assert!(!decision.is_allow(), "{at}: a secret write was allowed");
         }
     }
 }

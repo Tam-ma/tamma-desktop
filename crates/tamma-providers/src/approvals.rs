@@ -7274,8 +7274,18 @@ pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
         if p.contains(['*', '?', '[']) {
             tamma_secrets::guard::glob_names_secret(p)
         } else {
-            tamma_secrets::guard::is_secret_file(p)
+            tamma_secrets::guard::is_secret_file(p) || links_to_secret(p)
         }
+    }
+    /// A link whose file is a secret one (`link.txt` -> `.env`): what the path opens, as the
+    /// rules' path walk sees it. Only an absolute path that exists can be followed here: a
+    /// relative one has no folder to start from in the request alone.
+    fn links_to_secret(p: &str) -> bool {
+        let path = std::path::Path::new(p);
+        path.is_absolute()
+            && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+            && std::fs::canonicalize(path)
+                .is_ok_and(|target| tamma_secrets::guard::is_secret_file(&target.to_string_lossy()))
     }
     let path_fields = ["file_path", "path", "notebook_path"];
     if path_fields
@@ -7285,13 +7295,24 @@ pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
         return true;
     }
     // A patch writes each change's path and any path it moves one to (#1021): Codex's
-    // `apply_patch`, and the multi-file edits of other harnesses rewritten to it.
+    // `apply_patch`, and the multi-file edits of other harnesses rewritten to it. A patch with
+    // no `changes` names no file here (there is no other field to read its paths from).
     if req.input["changes"].as_array().is_some_and(|changes| {
         changes.iter().any(|change| {
             change["path"].as_str().is_some_and(concrete_secret)
                 || ["move_path", "movePath"]
                     .iter()
                     .any(|k| change["kind"][*k].as_str().is_some_and(concrete_secret))
+        })
+    }) {
+        return true;
+    }
+    // Each edit of a multi-edit may name its own file, as the classifier reads it.
+    if req.input["edits"].as_array().is_some_and(|edits| {
+        edits.iter().any(|edit| {
+            ["file_path", "path"]
+                .iter()
+                .any(|k| edit[*k].as_str().is_some_and(concrete_secret))
         })
     }) {
         return true;
@@ -9103,6 +9124,45 @@ mod tests {
         ] {
             assert!(!reads_secret_file(&patch(&input)), "{input}");
         }
+        // A multi-edit's edits may each name a file.
+        let multi = |input: serde_json::Value| ApprovalRequest {
+            tool_name: "MultiEdit".into(),
+            input,
+            ..patch(&json!({}))
+        };
+        for key in ["file_path", "path"] {
+            let mut edit = json!({"old_string": "a", "new_string": "b"});
+            edit[key] = json!(".env");
+            assert!(
+                reads_secret_file(&multi(json!({"file_path": "notes.txt", "edits": [edit]}))),
+                "{key}"
+            );
+        }
+        assert!(!reads_secret_file(&multi(json!({"file_path": "notes.txt",
+            "edits": [{"old_string": "a", "new_string": "b"}]}))));
+    }
+
+    /// #1021: a link to a secret file is that file, as the rules' path walk sees it.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_through_a_link_to_a_secret_file_reaches_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join(".env"), "TOKEN=1\n").unwrap();
+        std::fs::write(root.join("notes.txt"), "a\n").unwrap();
+        std::os::unix::fs::symlink(root.join(".env"), root.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(root.join("notes.txt"), root.join("plain.txt")).unwrap();
+        let write = |name: &str| ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: "Write".into(),
+            input: json!({"file_path": root.join(name).to_string_lossy(), "content": "x"}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: None,
+        };
+        assert!(reads_secret_file(&write("link.txt")));
+        assert!(!reads_secret_file(&write("plain.txt")));
+        assert!(!reads_secret_file(&write("notes.txt")));
     }
 
     #[test]
