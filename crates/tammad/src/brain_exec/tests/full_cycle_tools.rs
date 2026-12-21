@@ -1757,11 +1757,14 @@ async fn held_early_denials_are_written_before_they_are_answered() {
             },
         )
     };
-    let written =
-        |gate: &ApprovalGate| match w.wf.lookup_held_tool_decision(gate.decision_key()).unwrap() {
-            Some(HeldToolDecision::Deny { reason, .. }) => reason,
-            other => panic!("no terminal denial written: {other:?}"),
-        };
+    let written = |gate: &ApprovalGate| match w
+        .wf
+        .held_tool_decision_for_tests(gate.decision_key())
+        .unwrap()
+    {
+        Some(HeldToolDecision::Deny { reason, .. }) => reason,
+        other => panic!("no terminal denial written: {other:?}"),
+    };
 
     // A wake a workflow step may not schedule: refused, and written.
     let (req, violation) = call("ScheduleWakeup");
