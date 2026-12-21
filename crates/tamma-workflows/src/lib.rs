@@ -82,6 +82,7 @@ pub(crate) mod ux_design;
 mod ux_markup;
 pub mod visual_verify;
 pub mod watch;
+pub mod worktree_flow;
 
 pub use error::{Result, WorkflowError};
 pub use events::{null_sink, store_sink, EventSink, WorkflowEvent};

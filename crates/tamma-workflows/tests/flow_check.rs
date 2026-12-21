@@ -597,7 +597,8 @@ fn an_unknown_triggers_outcomes_are_not_looked_at_so_its_name_is_never_shown() {
 
 #[test]
 fn a_well_formed_trigger_nothing_fires_is_refused_by_both() {
-    let known = "one of project-added, project-opened, person-request";
+    let known =
+        "one of project-added, project-opened, person-request, workflow-checkout, thread-checkout";
     for name in ["project-opend", "chat-request"] {
         let mut bad = sample("sample.one", "1.0.0");
         bad["triggers"] = json!({"person-request": {}, name: {}});
@@ -623,7 +624,13 @@ fn a_well_formed_trigger_nothing_fires_is_refused_by_both() {
         .collect();
     assert_eq!(
         listed,
-        ["project-added", "project-opened", "person-request"]
+        [
+            "project-added",
+            "project-opened",
+            "person-request",
+            "workflow-checkout",
+            "thread-checkout"
+        ]
     );
 }
 

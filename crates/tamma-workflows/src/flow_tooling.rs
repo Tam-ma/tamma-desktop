@@ -48,6 +48,9 @@ const FEATURES: &[(&str, u32)] = &[
     ("action:repos.find", 1),
     ("action:repos.record", 1),
     ("action:repos.report", 1),
+    ("action:worktree.status", 1),
+    ("action:worktree.reuse", 1),
+    ("action:worktree.create", 1),
 ];
 
 /// A code floor on one parameter: a flow may ask for at most `max`.
@@ -88,6 +91,9 @@ const INPUTS: &[(&str, Inputs)] = &[
     ("repos.find", find_inputs),
     ("repos.record", record_inputs),
     ("repos.report", report_inputs),
+    ("worktree.status", status_inputs),
+    ("worktree.reuse", reuse_inputs),
+    ("worktree.create", create_inputs),
 ];
 
 fn find_inputs() -> Value {
@@ -122,6 +128,32 @@ fn record_inputs() -> Value {
 
 fn report_inputs() -> Value {
     json!({"type": "object", "additionalProperties": false})
+}
+
+fn status_inputs() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["child_repos"],
+        "properties": {"child_repos": {"enum": ["parent", "project"]}},
+    })
+}
+
+fn reuse_inputs() -> Value {
+    json!({"type": "object", "additionalProperties": false})
+}
+
+fn create_inputs() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["base_ref", "start_from_origin", "setup_from"],
+        "properties": {
+            "base_ref": {"type": "string"},
+            "start_from_origin": {"enum": ["setting", "always", "never"]},
+            "setup_from": {"enum": ["project_folder", "repository", "source"]},
+        },
+    })
 }
 
 /// The definition format's JSON Schema.

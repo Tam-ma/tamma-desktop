@@ -1,0 +1,40 @@
+{
+  "id": "sample.worktrees.make",
+  "version": "1.0.0",
+  "requires": {
+    "engine": ">=1"
+  },
+  "runs": "inline",
+  "title": "Sample: make a checkout",
+  "description": "A made-up flow for tests: find the checkout made for this work, use it, or make one.",
+  "triggers": {
+    "workflow-checkout": {},
+    "thread-checkout": {}
+  },
+  "stages": [
+    {
+      "kind": "action",
+      "stage_id": "look",
+      "action": "worktree.status",
+      "params": {
+        "child_repos": "project"
+      }
+    },
+    {
+      "kind": "action",
+      "stage_id": "use",
+      "action": "worktree.reuse",
+      "params": {}
+    },
+    {
+      "kind": "action",
+      "stage_id": "make",
+      "action": "worktree.create",
+      "params": {
+        "base_ref": "HEAD",
+        "start_from_origin": "setting",
+        "setup_from": "project_folder"
+      }
+    }
+  ]
+}

@@ -26,6 +26,13 @@ could not be corrected, because versions are never changed. The loader, the chec
 `workflow.shared.run` now take only the names some call site fires, and each name is one constant
 that the call site uses too.
 
+Merging main after #954 (worktree steps for a shared flow) was not textual: #954 extended the
+old loader, which this PR had replaced with the shared check. The merge absorbs #954's list
+entries: the worktree actions' inputs schemas and engine features, and the trigger names
+`workflow-checkout` and `thread-checkout`. #954's step rules (each step's action fits how the flow
+runs, its matrix level, no action twice, steps in order, an inline flow names every worktree step)
+run in the loader after the shared check, with #954's messages.
+
 ## What we learned
 A JSON Schema validator's message quotes the value that failed, and its instance path holds the
 author's own keys. Both can carry a secret into a public CI log, so a finding is a code and a
@@ -50,6 +57,8 @@ CI starts by itself only for pull requests into `main`. A stacked one needs
 `gh workflow run ci-and-security.yml --ref <branch>`.
 
 ## Open
+- `tamma flow check` runs #954's step rules too, through the loader's one function, and the
+  catalog's `actions` lists the worktree actions: the multi-repo follow-up.
 - The store reader (#962 W0, second PR).
 - Resolving and pinning a `requires.flows` range when a run starts: with the first action that takes
   a `flow` parameter.

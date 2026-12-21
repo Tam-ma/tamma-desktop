@@ -336,6 +336,33 @@ fn a_shared_flow_never_starts_through_a_plain_workflow_start() {
 }
 
 #[test]
+fn a_flow_that_runs_inside_a_checkout_is_never_started_by_itself() {
+    let h = harness();
+    let wf = plain(&h);
+    for trigger in ["workflow-checkout", "thread-checkout"] {
+        let refused = wf
+            .shared_flow_run(
+                json!({"flow_id": "sample.worktrees.make", "project_id": "proj", "trigger": trigger}),
+                "local:test",
+            )
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("runs inside a checkout"),
+            "{refused}"
+        );
+    }
+    let listed = wf.workflow_list(json!({})).unwrap();
+    assert!(listed["workflows"].as_array().unwrap().is_empty());
+    // Nor is it offered as a workflow; a flow that runs as its own run is.
+    let offered = |id: &str| {
+        let all = listed["definitions"].as_array().unwrap();
+        all.iter().any(|d| d["id"] == id)
+    };
+    assert!(offered(SAMPLE));
+    assert!(!offered("sample.worktrees.make"));
+}
+
+#[test]
 fn a_version_this_engine_cannot_run_turns_the_flow_off_and_says_which() {
     let h = harness();
     let wf = plain(&h);
@@ -399,6 +426,26 @@ fn a_flow_whose_definition_did_not_load_is_off_and_says_why() {
         .contains("does not parse"));
     assert_eq!(off[1]["flowId"], "other.flow");
     assert_eq!(off[1]["flowVersion"], "3.0.0");
+}
+
+#[test]
+fn the_format_schema_refuses_a_parameter_the_reuse_step_does_not_take() {
+    let read = |path: &Path| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let schema = read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("flows/shared-flow.schema.json"));
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let mut flow = read(&samples().join("sample.worktrees.make/1.0.0.json"));
+    assert!(validator.is_valid(&flow));
+    let reuse = flow["stages"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s["action"] == "worktree.reuse")
+        .unwrap();
+    // An older definition's `registered` is refused, never silently ignored.
+    reuse["params"] = json!({"registered": "adopt"});
+    assert!(!validator.is_valid(&flow));
 }
 
 #[test]
