@@ -3727,6 +3727,7 @@ dependencies = [
  "hex",
  "junction",
  "nix 0.28.0",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -3997,6 +3998,7 @@ dependencies = [
 name = "tamma-workflows"
 version = "0.1.68"
 dependencies = [
+ "base64 0.22.1",
  "hex",
  "jsonschema",
  "nix 0.28.0",

@@ -34,9 +34,9 @@ use crate::engine::StageDef;
 use crate::shared_flows::{load, Runs, SharedFlow};
 
 /// The trigger of a run's checkout.
-pub const WORKFLOW_CHECKOUT: &str = "workflow-checkout";
+pub const WORKFLOW_CHECKOUT: &str = crate::shared_flows::trigger::WORKFLOW_CHECKOUT;
 /// The trigger of a thread's checkout.
-pub const THREAD_CHECKOUT: &str = "thread-checkout";
+pub const THREAD_CHECKOUT: &str = crate::shared_flows::trigger::THREAD_CHECKOUT;
 
 /// Which repositories a child thread may work in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,8 +364,13 @@ mod tests {
         // `worktree.reuse` takes no parameter: it always adopts the work's own checkout.
         let mut flow = sample_json();
         flow["stages"][1]["params"] = json!({"registered": "adopt"});
+        // The format schema refuses it at the step's parameters; a reason never names a key the
+        // format does not declare.
         let why = plan_of(&flow).unwrap_err();
-        assert!(why.contains("registered"), "{why}");
+        assert_eq!(
+            why, "it does not match the definition format, at /stages/1/params",
+            "{why}"
+        );
     }
 
     #[test]
@@ -499,7 +504,10 @@ mod tests {
         assert!(plan_of(&flow).unwrap_err().contains("worktree.reuse"));
         let mut flow = sample_json();
         flow["stages"][2]["params"]["start_from_origin"] = json!("sometimes");
-        assert!(plan_of(&flow).unwrap_err().contains("worktree.create"));
+        assert_eq!(
+            plan_of(&flow).unwrap_err(),
+            "a step's parameters are not what its action takes, at /stages/2/params/start_from_origin"
+        );
     }
 
     fn git_in(dir: &Path, args: &[&str]) -> String {

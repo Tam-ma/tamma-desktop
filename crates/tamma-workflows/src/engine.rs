@@ -312,7 +312,6 @@ pub enum StageDef {
     Action {
         stage_id: String,
         action: String,
-        #[serde(default)]
         params: Value,
     },
 }
@@ -2193,8 +2192,8 @@ pub fn run_origin(wf: &WorkflowRow) -> &'static str {
         return "orchestrator";
     }
     match wf.params["input"]["trigger"].as_str() {
-        Some("project-added") => "project_added",
-        Some("project-opened") => "project_opened",
+        Some(crate::shared_flows::trigger::PROJECT_ADDED) => "project_added",
+        Some(crate::shared_flows::trigger::PROJECT_OPENED) => "project_opened",
         Some(trigger) if crate::git_commit_push::TRIGGERS.contains(&trigger) => "agent",
         _ => "direct",
     }

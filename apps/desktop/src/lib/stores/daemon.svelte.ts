@@ -50,6 +50,7 @@ import { normalizeValidation } from "../config/layers";
 import { modelChoices, type ModelChoice } from "../config/settings-routing";
 import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
 import { arr, b, n, nOrNull, obj, s, sOrNull, type ChatModelPick, type DaemonOp, type SettingsEntry, type TurnOptions } from "../ipc/daemon-ops";
+import { FLOW_TRIGGER, type FlowTrigger } from "../ipc/flow-triggers";
 import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisions";
 import { providerLabel } from "../usage/model";
 import { accountLabel, catalogFromAccounts, type CatalogAccount } from "../chat/model-picker";
@@ -566,14 +567,14 @@ export class DaemonStore {
   async discoverRepositories(projectId: string): Promise<void> {
     const project = this.state.projects.find((p) => p.id === projectId);
     if (!project?.registered || project.scratch) return;
-    await this.searchRepositories(projectId, "project-opened");
+    await this.searchRepositories(projectId, FLOW_TRIGGER.projectOpened);
   }
 
   /**
    * Starts the search and keeps what its answer says: the run it names, or why this computer
    * cannot search. A search that is off answers `null`; any other error is the caller's.
    */
-  async searchRepositories(projectId: string, trigger: "project-opened" | "person-request"): Promise<Record<string, unknown> | null> {
+  async searchRepositories(projectId: string, trigger: FlowTrigger): Promise<Record<string, unknown> | null> {
     try {
       const reply = obj(await this.call({ op: "project_repos_discover", project_id: projectId, trigger }));
       recordRepoDiscovery(this.state, projectId, reply);
