@@ -39,6 +39,7 @@ fn rejected_calls_leave_no_approval_for_the_delivery_step() {
         tier: ModelTier::Balanced,
         allowed_tools: tools,
         max_turns,
+        skill: None,
     };
     let mcp = |tool: &str| ExactCall::McpTool {
         server: "github".into(),

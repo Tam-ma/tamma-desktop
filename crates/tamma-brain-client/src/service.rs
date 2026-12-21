@@ -1520,6 +1520,7 @@ impl BrainService {
             run_context: context,
             capabilities: None,
             follow_up_of: None,
+            client_facts: None,
         };
         let req = StartRunRequest {
             capabilities: crate::protocol::capabilities_for(req.protocol_version.as_deref()),

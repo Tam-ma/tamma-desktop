@@ -39,6 +39,7 @@ pub fn start_request(context: RunContext, client_request_id: &str) -> StartRunRe
             crate::protocol::CAPABILITY_OPTIONAL_MAX_TURNS.to_owned()
         ]),
         follow_up_of: None,
+        client_facts: None,
     }
 }
 

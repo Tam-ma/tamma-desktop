@@ -1400,12 +1400,36 @@ impl ExactCallExecutor for DaemonExecutor {
                 role,
                 allowed_tools,
                 max_turns,
+                skill,
                 ..
             } => match turn_restriction_gap(allowed_tools, *max_turns) {
                 Some(reason) => CallOutcome::blocked(reason),
-                None => {
-                    self.provider_turn(ctx, *role, allowed_tools, *max_turns, &mut delivery, None)
-                }
+                None => match skill
+                    .as_deref()
+                    .map(|id| tamma_workflows::skills::resolve(role.canonical(), id))
+                    .transpose()
+                {
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            role = role.canonical().as_str(),
+                            "rejected provider_turn skill"
+                        );
+                        CallOutcome::blocked("provider_turn.unknown_skill")
+                    }
+                    Ok(skill_spec) => {
+                        let skill_section =
+                            skill_spec.map(tamma_workflows::skills::format_skill_section);
+                        self.provider_turn(
+                            ctx,
+                            *role,
+                            allowed_tools,
+                            *max_turns,
+                            &mut delivery,
+                            skill_section.as_deref(),
+                        )
+                    }
+                },
             },
             ExactCall::VerifyGate {
                 required_checks, ..
