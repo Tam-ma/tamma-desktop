@@ -722,11 +722,20 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
         crate::git_commit_push::definition(),
         crate::status_answer::definition(),
     ]
+    .into_iter()
+    .chain(crate::local_catalog::definitions())
+    .collect()
 }
 
 pub fn definition(id: &str) -> Option<WorkflowDefinition> {
     if id == crate::status_answer::DEFINITION_ALIAS {
         return Some(crate::status_answer::definition());
+    }
+    if id == "adl.repo-hygiene" {
+        return Some(crate::repo_hygiene::definition());
+    }
+    if id == "adl.git-commit-push" {
+        return Some(crate::git_commit_push::definition());
     }
     if let Some(playbook @ ("issue-to-pr" | "bugfix-fast" | "parallel-feature")) =
         id.strip_prefix("tamma-ai.")
