@@ -364,9 +364,16 @@ other writes back the same whole lines, dropping only unreadable ones (logged at
 their count).
 
 Tamma's own act, outside any turn: `workflowId`, `turnId` and `toolCallId` are `null`, and it
-carries no tag. Writes of one file with one status are foldable: a burst is one event per window
-with `coalesced: n` (the hub saves after every change, and a park the disk keeps refusing is
-retried every 250 ms). A failure never folds into a success.
+carries no tag. What folds into a count (one event per window with `coalesced: n`) depends on the
+kind of write:
+
+- **Held-decision appends** fold writes of one file with one status, failures included (a park
+  the disk keeps refusing is retried every 250 ms).
+- **Whole-file writes** (`persist.rs`, the flow store) fold only successful writes of one file
+  (the hub saves after every change). A failed write is never folded: each failure is its own
+  event.
+
+Either way, a failure never folds into a success.
 
 | field | meaning |
 |---|---|
