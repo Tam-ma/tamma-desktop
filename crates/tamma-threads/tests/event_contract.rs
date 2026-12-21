@@ -70,6 +70,23 @@ fn every_emitted_event_is_accepted_by_the_store() {
             json!({"repo_path": repo, "path": "governance.min_autonomy", "value": -1})
         )
         .is_err());
+    // A project's repository list, changed by the person (PROJECT.REPOS.RECORDED).
+    let visible = tempfile::Builder::new()
+        .prefix("tamma-test")
+        .tempdir()
+        .unwrap();
+    let shop = tamma_core::paths::canonicalize(visible.path())
+        .unwrap()
+        .join("shop");
+    std::fs::create_dir_all(shop.join("web")).unwrap();
+    common::git(&shop.join("web"), &["init", "-q"]);
+    let project = ok(&t, "project.add", json!({"path": shop}))["project_id"].clone();
+    ok(
+        &t,
+        "project.repos.add",
+        json!({"project_id": project, "path": shop.join("web")}),
+    );
+
     let root = ok(
         &t,
         "thread.create",
@@ -234,6 +251,7 @@ fn every_emitted_event_is_accepted_by_the_store() {
         "SUBTHREAD.OUTPUT.APPENDED",
         "SUBTHREAD.STEER.SUBMITTED",
         "SUBTHREAD.STEER.REPLIED",
+        "PROJECT.REPOS.RECORDED",
     ] {
         assert!(
             types.contains(expected),
