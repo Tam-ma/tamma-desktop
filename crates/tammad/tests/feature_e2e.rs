@@ -125,6 +125,36 @@ async fn settled(c: &mut Client, workflow_id: &str) -> Value {
     }
 }
 
+/// Every `STEP.WORKTREE.CHANGED` event recorded for `workflow_id`: what a read-only step
+/// changed in the run's folder.
+async fn worktree_changes(c: &mut Client, workflow_id: &str) -> Vec<Value> {
+    let mut after = json!("0");
+    let mut found = Vec::new();
+    loop {
+        let page = call(
+            c,
+            "events.replay",
+            json!({"after_seq": after, "limit": 128}),
+        )
+        .await;
+        found.extend(
+            page["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| {
+                    e["type"] == "STEP.WORKTREE.CHANGED"
+                        && e["payload"]["workflowId"] == workflow_id
+                })
+                .cloned(),
+        );
+        if page["has_more"] != true {
+            return found;
+        }
+        after = page["next_after_seq"].clone();
+    }
+}
+
 /// The first live or recent turn `ready` accepts.
 async fn wait_turn(c: &mut Client, ready: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -395,8 +425,8 @@ async fn pipeline(command: &'static str, outcome: Outcome) {
     );
     assert_ne!(turn_cwd, repo.canonicalize().unwrap(), "{command}");
     assert!(turn_cwd.components().any(|c| c.as_os_str() == "worktrees"));
-    let marker = std::fs::read_to_string(turn_cwd.join("approved.txt")).ok();
     if outcome == Outcome::Runs {
+        let marker = std::fs::read_to_string(turn_cwd.join("approved.txt")).ok();
         assert_eq!(page["status"], "completed", "{command}: {page}");
         assert_eq!(
             marker.as_deref(),
@@ -454,7 +484,16 @@ async fn pipeline(command: &'static str, outcome: Outcome) {
             "{changed}"
         );
     } else {
-        assert_eq!(marker, None, "{command}: the refused call must not run");
+        // The refused turn fails the step, and a failed run's checkout is archived and removed
+        // by design. Wait for the failure, then read what the product recorded, never the run
+        // folder itself: a read-only step's change to it is recorded before the step fails.
+        let failed = settled(&mut c, &id).await;
+        assert_eq!(failed["status"], "failed", "{command}: {failed}");
+        let changes = worktree_changes(&mut c, &id).await;
+        assert!(
+            changes.is_empty(),
+            "{command}: the refused call changed the run folder: {changes:?}"
+        );
         let decisions = call(
             &mut c,
             "activity.list",
@@ -472,7 +511,12 @@ async fn pipeline(command: &'static str, outcome: Outcome) {
             .count();
         assert_eq!(refused, 1, "{command}: {decisions}");
     }
-    for dir in [&repo, &turn_cwd] {
+    // The person's checkout always; the run folder only while the run still has it.
+    let dirs = match outcome {
+        Outcome::Runs => vec![&repo, &turn_cwd],
+        Outcome::Refused => vec![&repo],
+    };
+    for dir in dirs {
         assert!(!dir.join("out").exists(), "{command}");
         assert_eq!(
             std::fs::read_to_string(dir.join("x")).unwrap(),
@@ -1163,7 +1207,7 @@ fn sync_playbook(
                 "write".into(),
                 "bash".into(),
             ],
-            max_turns: 40,
+            max_turns: Some(40),
         }
     };
     vec![
@@ -1180,7 +1224,7 @@ fn sync_playbook(
                         "edit_file".into(),
                         "run_tests".into(),
                     ],
-                    max_turns: 60,
+                    max_turns: Some(60),
                 },
                 ExactCall::GitAction {
                     action_key: "commit".into(),
@@ -1203,7 +1247,7 @@ fn sync_playbook(
                 role: Role::Reviewer,
                 tier: ModelTier::Frontier,
                 allowed_tools: vec!["read_file".into(), "search".into()],
-                max_turns: 30,
+                max_turns: Some(30),
             }],
         ),
     ]

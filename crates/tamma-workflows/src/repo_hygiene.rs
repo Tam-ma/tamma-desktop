@@ -909,7 +909,7 @@ impl Workflows {
         Ok(out)
     }
 
-    fn secs_since(&self, at: &str) -> i64 {
+    pub(crate) fn secs_since(&self, at: &str) -> i64 {
         use time::{format_description::well_known::Rfc3339, OffsetDateTime};
         match (
             OffsetDateTime::parse(&self.now(), &Rfc3339),
