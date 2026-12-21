@@ -920,3 +920,45 @@ fn each_notice_is_said_once_until_a_flow_can_run_again() {
         }
     }
 }
+
+/// Flows loaded one by one from the signed store are still checked together for `load.leftovers`
+/// cycles when `FlowStore::choose()` assembles the loaded set.
+#[test]
+fn a_cycle_between_two_flows_from_the_signed_store_is_refused() {
+    let check_starting = |id: &str, target: &str| {
+        let mut def = common::sample_check();
+        def["id"] = json!(id);
+        def["requires"]["flows"] = json!({ target: "^1.0" });
+        def["stages"][2]["params"]["flow"] = json!(target);
+        def
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut p = Publisher::new();
+    let req = json!({"engine": ">=2"});
+    p.add(ONE, "1.0.0", &check_starting(ONE, TWO), req.clone());
+    p.add(TWO, "1.0.0", &check_starting(TWO, ONE), req);
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = fetch(&store, &p);
+    assert!(
+        chosen.loaded.flows.is_empty(),
+        "cyclic flows must not load: {:?}",
+        chosen
+            .loaded
+            .flows
+            .iter()
+            .map(|f| &f.id)
+            .collect::<Vec<_>>()
+    );
+    for id in [ONE, TWO] {
+        let broken = chosen
+            .loaded
+            .broken(id)
+            .unwrap_or_else(|| panic!("{id} should be refused as a cycle"));
+        assert!(
+            broken.reason.contains("cycle"),
+            "{id} unexpected reason: {}",
+            broken.reason
+        );
+    }
+}

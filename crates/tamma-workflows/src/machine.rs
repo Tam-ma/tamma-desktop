@@ -560,35 +560,34 @@ pub struct LeftoverParams {
 }
 
 /// Refuses a definition whose `load.leftovers` starts the flow itself or a workflow built into
-/// Tamma, starts a flow it does not declare (`requires.flows`), or stops on a trigger the flow
-/// never starts on (a typo would silently never stop). A cycle through other flows is refused
-/// once they are all loaded ([`leftovers_flow`]).
+/// Tamma, or stops on a trigger the flow never starts on (a typo would silently never stop).
+/// (`requires.flows` declaration is already enforced by `flow_tooling::read_definition`.) A cycle
+/// through other flows is refused once they are all loaded ([`leftovers_flow`]).
 pub(crate) fn check_leftovers(flow: &SharedFlow) -> std::result::Result<(), String> {
-    let Some(ask) = stage_params::<LeftoverParams>(&flow.stages, LEFTOVERS.id) else {
+    let Some((stage_idx, ask)) = flow.stages.iter().enumerate().find_map(|(i, s)| match s {
+        crate::engine::StageDef::Action { action, params, .. } if action == LEFTOVERS.id => {
+            serde_json::from_value::<LeftoverParams>(params.clone())
+                .ok()
+                .map(|p| (i, p))
+        }
+        _ => None,
+    }) else {
         return Ok(());
     };
     if ask.flow == flow.id {
         return Err("load.leftovers starts itself".into());
     }
     if crate::engine::definition(&ask.flow).is_some() {
-        return Err(format!(
-            "load.leftovers starts {}, a workflow built into Tamma",
-            ask.flow
-        ));
-    }
-    if !flow.requires.flows.contains_key(&ask.flow) {
-        return Err(format!(
-            "load.leftovers starts {}, which requires.flows does not name",
-            ask.flow
-        ));
+        return Err("load.leftovers starts a workflow built into Tamma".into());
     }
     match ask
         .stop_on
         .iter()
-        .find(|t| *t != trigger::HEAVY_HOLD && !flow.triggers.contains_key(*t))
+        .enumerate()
+        .find(|(_, t)| *t != trigger::HEAVY_HOLD && !flow.triggers.contains_key(*t))
     {
-        Some(unknown) => Err(format!(
-            "load.leftovers stops on {unknown}, which is neither {} nor a trigger of the flow",
+        Some((idx, _)) => Err(format!(
+            "load.leftovers at /stages/{stage_idx}/params/stop_on/{idx} is neither {} nor a trigger of the flow",
             trigger::HEAVY_HOLD
         )),
         None => Ok(()),
@@ -1116,8 +1115,9 @@ struct FlowLimits {
 /// Why the gate has no flow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Off {
-    /// No definition is provided.
-    Missing,
+    /// No definition is provided, with the absent reason (`flow_unavailable`,
+    /// `flows_not_fetched`, or `flow_downloading`).
+    Missing(&'static str),
     /// The definition did not load, for this reason.
     Broken(String),
 }
@@ -1157,7 +1157,7 @@ impl StopFlow {
         if flows.broken(&self.id).is_some() {
             return Err(DISABLED);
         }
-        let flow = flows.flow(&self.id).ok_or(UNAVAILABLE)?;
+        let flow = flows.flow(&self.id).ok_or_else(|| flows.absent(&self.id))?;
         if !self.range.matches(flow.version) {
             return Err(OUT_OF_RANGE);
         }
@@ -1183,7 +1183,7 @@ impl LoadGate {
             return Policy::Off(Off::Broken(broken.reason.clone()));
         }
         let Some(flow) = flows.flow(CHECK_FLOW) else {
-            return Policy::Off(Off::Missing);
+            return Policy::Off(Off::Missing(flows.absent(CHECK_FLOW)));
         };
         match (
             stage_params::<ReadParams>(&flow.stages, READ.id),
@@ -1536,8 +1536,8 @@ impl Workflows {
         match &policy {
             Policy::Flow(_) => gate.said_off.store(false, Ordering::SeqCst),
             Policy::Off(_) if gate.said_off.swap(true, Ordering::SeqCst) => {}
-            Policy::Off(Off::Missing) => {
-                self.say_flow_unavailable(CHECK_FLOW, None, HEAVY_STEP, UNAVAILABLE)?;
+            Policy::Off(Off::Missing(reason)) => {
+                self.say_flow_unavailable(CHECK_FLOW, None, HEAVY_STEP, reason)?;
             }
             Policy::Off(Off::Broken(reason)) => self.tx(|tx| {
                 ev(

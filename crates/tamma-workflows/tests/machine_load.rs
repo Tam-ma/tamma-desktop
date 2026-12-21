@@ -1808,11 +1808,17 @@ fn a_check_missing_a_step_or_out_of_order_is_refused() {
     );
 }
 
-/// Names are checked when the definition loads: a typo never becomes a silent default.
+/// Names are checked when the definition loads: a typo never becomes a silent default, and the
+/// refusal points at the field position without quoting author text.
 #[test]
 fn a_name_the_code_does_not_know_is_refused_at_load() {
-    let stop_on = refused_after(|d| d["stages"][2]["params"]["stop_on"] = json!(["person-requst"]));
-    assert!(stop_on.contains("person-requst"), "{stop_on}");
+    let sentinel = "person-requst-SENTINEL-NEVER-ECHO";
+    let stop_on = refused_after(|d| d["stages"][2]["params"]["stop_on"] = json!([sentinel]));
+    assert!(stop_on.contains("/stages/2/params/stop_on/0"), "{stop_on}");
+    assert!(
+        !stop_on.contains(sentinel),
+        "loader reason must never quote definition text: {stop_on}"
+    );
     let unknown = refused_after(|d| d["stages"][1]["params"]["on_unknown"]["dsk"] = json!("hold"));
     assert!(unknown.contains("/stages/1/params/on_unknown"), "{unknown}");
     let family = refused_after(|d| d["stages"][1]["params"]["checks"]["lnt"] = json!("build"));

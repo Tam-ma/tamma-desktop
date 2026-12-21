@@ -55,6 +55,15 @@ pub const DISABLED_EVENT: &str = "SHARED_FLOW.DEFINITION.DISABLED";
 pub const UNAVAILABLE_EVENT: &str = "SHARED_FLOW.DEFINITION.UNAVAILABLE";
 /// Why a start of a flow with no definition ran nothing.
 pub const UNAVAILABLE: &str = "flow_unavailable";
+/// Why a start ran nothing when no flow index has been fetched yet.
+pub const NOT_FETCHED: &str = "flows_not_fetched";
+/// Why a start ran nothing while the flow's chosen version is still downloading.
+pub const DOWNLOADING: &str = "flow_downloading";
+
+/// Whether `reason` is one of [`Loaded::absent`]'s "no definition available yet" reasons.
+pub(crate) fn is_absent_reason(reason: &str) -> bool {
+    matches!(reason, UNAVAILABLE | NOT_FETCHED | DOWNLOADING)
+}
 
 /// Where a run's input keeps the flow version it started with.
 pub const PINNED_VERSION: &str = "flow_version";
@@ -529,13 +538,13 @@ impl Loaded {
     }
 
     /// Why there is no flow `id`, as a start answers it.
-    fn absent(&self, id: &str) -> &'static str {
+    pub(crate) fn absent(&self, id: &str) -> &'static str {
         if self.downloading.contains(id) {
-            "flow_downloading"
+            DOWNLOADING
         } else if self.no_index {
-            "flows_not_fetched"
+            NOT_FETCHED
         } else {
-            "flow_unavailable"
+            UNAVAILABLE
         }
     }
 
@@ -641,7 +650,7 @@ pub fn load_dir(dir: &Path) -> Loaded {
 /// Sets aside each flow whose `load.leftovers` start leads, through other loaded flows, back
 /// to itself: flows that start each other would never end. (A flow starting itself is refused
 /// by its own check.)
-fn refuse_cycles(loaded: &mut Loaded) {
+pub(crate) fn refuse_cycles(loaded: &mut Loaded) {
     let starts: Vec<(String, String)> = loaded
         .flows
         .iter()
@@ -1232,13 +1241,14 @@ impl Workflows {
     /// ships none, so until the host provides them every start says the flow is unavailable.
     /// Flows that come after [`Self::recover`] also start what it could not: the stop of what
     /// ended runs left, once.
-    pub fn set_shared_flows(&self, flows: Loaded) {
+    pub fn set_shared_flows(&self, mut flows: Loaded) {
+        refuse_cycles(&mut flows);
         *crate::service::lock(&self.shared_flows) = Arc::new(flows);
         self.stop_left_processes_when_provided();
     }
 
-    /// Records that the engine would have used `flow_id`, and why it cannot (`reason`: mostly
-    /// that no definition of it is provided).
+    /// Records that the engine would have used `flow_id`, and why it cannot (`reason`: one of
+    /// [`Loaded::absent`]'s values, or why a referenced stop flow could not be used).
     pub(crate) fn say_flow_unavailable(
         &self,
         flow_id: &str,

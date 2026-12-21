@@ -5,11 +5,13 @@ import { FLOW_TRIGGER } from "./flow-triggers";
 
 // What fires each one is tested where it happens: `project-repos.test.ts` (opening a project and
 // "Scan again") and tammad's `adding_a_project_fires_the_project_added_trigger`.
-it("every trigger in the engine's catalog is fired by Desktop or the daemon, and no other is", () => {
+it("every trigger in the engine's catalog is accounted for by Desktop, the daemon, or the engine", () => {
   const path = resolve(process.cwd(), "../../crates/tamma-workflows/flows/flow-catalog.v1.json");
   const catalog = JSON.parse(readFileSync(path, "utf8")) as { triggers: { id: string }[] };
   const daemon = ["project-added"];
-  // Triggers fired by the engine directly (checkouts, run-ended leftovers, and machine load checks).
+  // Engine triggers (`thread-checkout`, `run-ended`, `load-leftovers`), `stop_on` values
+  // (`heavy-hold`), or triggers reserved for follow-up wiring (`workflow-checkout` waits for
+  // #954b; `status-request` waits for #966b).
   const engine = [
     "heavy-hold",
     "load-leftovers",
