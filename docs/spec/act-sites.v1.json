@@ -2675,6 +2675,38 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-git/src/worktrees.rs",
+      "function": "restore",
+      "kind": "fs_write",
+      "site": "Ok(true) => std::fs::rename(&lock, &self.path),"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-git/src/worktrees.rs",
+      "function": "restore",
+      "kind": "fs_write",
+      "site": "let mut new = std::fs::OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-git/src/worktrees.rs",
+      "function": "restore",
+      "kind": "fs_write",
+      "site": "return match std::fs::remove_file(&self.path) {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-git/src/worktrees.rs",
+      "function": "restore",
+      "kind": "fs_write",
+      "site": "std::fs::remove_file(&lock)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-jev-eval/src/main.rs",
       "function": "write",
       "kind": "fs_write",
@@ -5906,6 +5938,36 @@
       "site": "tx.execute("
     },
     {
+      "count": 4,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-threads/src/project_repos.rs",
+      "function": "project_repos_add",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-threads/src/project_repos.rs",
+      "function": "project_repos_remove",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 5,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-threads/src/project_repos.rs",
+      "function": "record_in",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
       "count": 1,
       "events": [
         "PROJECT.REGISTRATION.RECORDED",
@@ -7689,7 +7751,8 @@
       "events": [
         "SUBTHREAD.SPAWN.RECORDED",
         "WORKFLOW.DEFINITION.UNKNOWN",
-        "WORKFLOW.RUN.STARTED"
+        "WORKFLOW.RUN.STARTED",
+        "WORKFLOW.SHARED_FLOW.START"
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "start_workflow",
@@ -9114,6 +9177,26 @@
     {
       "count": 1,
       "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/shared_flows.rs",
+      "function": "repos_find",
+      "kind": "durable_state",
+      "site": "ins.execute(params!["
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/shared_flows.rs",
+      "function": "repos_find",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
         "ORC.MESSAGE.APPENDED"
       ],
       "file": "crates/tamma-workflows/src/status_answer.rs",
@@ -9348,6 +9431,14 @@
       "function": "capture_and_save",
       "kind": "fs_write",
       "site": "std::fs::write(&full_path, &shot.png_bytes).map_err(|e| {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/visual_verify.rs",
+      "function": "create",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(&no_hooks).map_err(|e| format!(\"tempdir creation failed: {e}\"))?;"
     },
     {
       "count": 1,

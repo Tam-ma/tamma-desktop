@@ -382,7 +382,10 @@ fn a_nested_repository_that_cannot_be_asked_blocks_removal_landing_and_merging()
     let tip = git(wt, &["rev-parse", "HEAD"]);
     std::fs::write(child.worktree_path.join("c.txt"), "c\n").unwrap();
     let err = fx.ws.merge_back(&child.worktree_id, wt, None).unwrap_err();
-    assert!(matches!(err, GitError::ParentNested(_)), "{err:?}");
+    assert!(
+        matches!(err, GitError::ParentNested(_)),
+        "expected ParentNested error"
+    );
     generic(&err.to_string());
     assert_eq!(err.nested().as_deref(), Some("\"n\""));
     assert_eq!(git(wt, &["rev-parse", "HEAD"]), tip);
@@ -394,7 +397,7 @@ fn a_nested_repository_that_cannot_be_asked_blocks_removal_landing_and_merging()
         .unwrap_err();
     assert!(
         matches!(err, GitError::Dirty { nested: true, .. }),
-        "{err:?}"
+        "expected Dirty(nested: true) error"
     );
     generic(&err.to_string());
     assert_eq!(
@@ -455,7 +458,10 @@ fn a_failed_add_is_never_followed_by_a_commit_of_what_it_staged() {
             .ws
             .merge_back(&rec.worktree_id, &fx.repo, Some("refs/heads/main"))
             .unwrap_err();
-        assert!(matches!(err, GitError::Command { .. }), "{err:?}");
+        assert!(
+            matches!(err, GitError::Command { .. }),
+            "expected Command error"
+        );
         assert_eq!(git(wt, &["rev-parse", "HEAD"]), head, "nothing committed");
         assert_eq!(git(&fx.repo, &["rev-parse", "main"]), main);
         assert_eq!(git(wt, &["ls-files", "--stage"]), staged);
@@ -466,7 +472,10 @@ fn a_failed_add_is_never_followed_by_a_commit_of_what_it_staged() {
 
         let refs = git(&fx.repo, &["for-each-ref"]);
         let err = fx.ws.snapshot(wt).unwrap_err();
-        assert!(matches!(err, GitError::Command { .. }), "{err:?}");
+        assert!(
+            matches!(err, GitError::Command { .. }),
+            "expected Command error"
+        );
         assert_eq!(git(&fx.repo, &["for-each-ref"]), refs, "no snapshot kept");
         assert_eq!(git(wt, &["ls-files", "--stage"]), staged);
         assert_eq!(git(wt, &["show", ":a.txt"]), "staged");
@@ -615,8 +624,14 @@ fn a_merge_never_stashes_for_the_repositorys_settings() {
     let integrate = |mode| fx.ws.integrate(&cp.checkpoint_id, "main", mode);
     let refused = |e: GitError| {
         let reason = e.to_string();
-        assert!(reason.contains("commit the changes"), "{reason}");
-        assert!(!reason.contains("\"n\""), "{reason}");
+        assert!(
+            reason.contains("commit the changes"),
+            "expected dirty-checkout refusal message"
+        );
+        assert!(
+            !reason.contains("\"n\""),
+            "refusal message must not name the nested folder"
+        );
     };
     let head = git(wt, &["rev-parse", "HEAD"]);
 

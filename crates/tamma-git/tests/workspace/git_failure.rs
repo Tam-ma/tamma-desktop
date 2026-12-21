@@ -128,7 +128,7 @@ fn a_commit_that_cannot_be_taken_back_still_gets_the_index_back() {
     // The undo's error is returned, not the failed commit's.
     assert!(
         matches!(&err, GitError::Command { stderr, .. } if stderr.contains("fixture: no undo")),
-        "{err:?}"
+        "expected undo failure Command error"
     );
     // The commit stays, the index is as before: nothing of the commit is left staged.
     let made = std::fs::read_to_string(fx.base.join("committed")).unwrap();
@@ -157,7 +157,10 @@ fn a_git_that_cannot_start_after_the_commit_still_gets_the_index_back() {
     let err = ws
         .merge_back(&rec.worktree_id, &fx.repo, Some("refs/heads/main"))
         .unwrap_err();
-    assert!(matches!(err, GitError::GitUnavailable(_)), "{err:?}");
+    assert!(
+        matches!(err, GitError::GitUnavailable(_)),
+        "expected GitUnavailable error"
+    );
     assert!(fx.base.join("fixture-git.gone").exists());
     // With no git to run, the commit stays; the index is put back by file.
     assert_ne!(

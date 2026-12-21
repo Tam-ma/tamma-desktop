@@ -690,6 +690,7 @@ mod tests {
         .unwrap();
         let git = Git::system()
             .unwrap()
+            .with_env("GIT_CONFIG_NOSYSTEM", "1")
             .with_env("GIT_CONFIG_GLOBAL", &global);
         let run = |args: &[&str]| {
             let out = git.cmd(&repo).args(args).run().unwrap();
@@ -1026,6 +1027,7 @@ mod tests {
         .unwrap();
         let git = Git::system()
             .unwrap()
+            .with_env("GIT_CONFIG_NOSYSTEM", "1")
             .with_env("GIT_CONFIG_GLOBAL", &global);
         let run = |args: &[&str]| {
             git.cmd(&repo).args(args).run().unwrap();
