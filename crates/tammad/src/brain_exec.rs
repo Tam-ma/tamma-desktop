@@ -2614,12 +2614,7 @@ fn held_refusal_message(
             winning.action_id,
         );
     }
-    if is_secret(&winning.action_id)
-        || decision
-            .action
-            .all_entries()
-            .any(|e| is_secret(&e.action_id))
-    {
+    if is_secret(&winning.action_id) || action_has_secret(&decision.action) {
         return "Refused: this targets a secret file. Continue without reading or writing secrets."
             .to_owned();
     }
@@ -3032,7 +3027,14 @@ fn decide_tool_call_with_preclassified(
                     ));
                     (action, Some(level), "Run this project command?")
                 }
-                None => return refused(&classified),
+                None => {
+                    return ApprovalDecision::deny(refusal_reason(
+                        &shell_policy,
+                        scope,
+                        request,
+                        &classified,
+                    ))
+                }
             }
         }
         tool => {
@@ -3713,7 +3715,19 @@ fn refusal(
         reason,
         out_of_time: None,
     };
-    if let Some(review) = policy.check_review(scope, request) {
+    // Attribution checks must not inherit an already-expired classification walk deadline:
+    // otherwise a timed-out pinned check reads as "project files changed" (unreadable) and a
+    // timed-out evidence read drops its floor_roots and reads as "Refused by Tamma's rules".
+    let attribution_policy = if policy.walk_deadline.is_some() || policy.walk_cap.is_some() {
+        std::borrow::Cow::Owned(tamma_providers::approvals::ReadPolicy {
+            walk_cap: None,
+            walk_deadline: None,
+            ..policy.clone()
+        })
+    } else {
+        std::borrow::Cow::Borrowed(policy)
+    };
+    if let Some(review) = attribution_policy.check_review(scope, request) {
         let mut changed: Vec<String> = review
             .changes
             .iter()
@@ -3730,7 +3744,7 @@ fn refusal(
         ));
     }
     let entries: Vec<_> = classified.request.action.all_entries().collect();
-    if entries.iter().any(|e| is_secret(&e.action_id)) {
+    if action_has_secret(&classified.request.action) {
         // The catalog has one secret-file action for reads and writes alike: the call's tool
         // says which it is.
         let reaches = match tamma_providers::tool_actions::canonical(request)
@@ -3743,8 +3757,8 @@ fn refusal(
         };
         return not_time(format!("Refused: this {reaches} a secret file."));
     }
-    if policy.refused(scope, request)
-        || policy.floor_holds(scope, request)
+    if attribution_policy.refused(scope, request)
+        || attribution_policy.floor_holds(scope, request)
         || entries.iter().any(|e| e.refused)
     {
         return not_time(
@@ -3802,6 +3816,12 @@ fn time_is_why(
 /// action, for a read and a write alike (a `Write` to `.env` is classed as it).
 fn is_secret(action_id: &str) -> bool {
     action_id == "fs.read.secrets"
+}
+
+/// Whether any entry or compound shell part in `action` reaches a secret file.
+fn action_has_secret(action: &tamma_decide::decision::ActionRef) -> bool {
+    action.all_entries().any(|e| is_secret(&e.action_id))
+        || action.parts.iter().any(|p| is_secret(&p.action_id))
 }
 
 /// The refusal of a call one of whose checks stopped at its time budget (`check`) and that

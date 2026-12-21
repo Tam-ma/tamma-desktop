@@ -28,10 +28,14 @@ refused. Part 1 of #1008.
   still make their own checks; only the out-of-time verdict is sure to be the decision's.)
 - Report a time-out only where the clock is why a check stopped: inferring it afterwards from
   "failed closed and the deadline has passed" blames time for real refusals.
-
 - Time is the reason only when nothing else refuses the call (no secret, changed check, rule,
   floor or refused entry). Checking time first hid real refusals and told the agent to try a
   secret read again.
+- A compound command whose earlier segment times out (`unknown`, 101) before a secret read
+  (`fs.read.secrets`, 101) must still break the tie in favour of `fs.read.secrets` and check
+  `action.parts` in `refusal()` / `held_refusal_message()`, and `refusal()` clears an expired
+  `walk_deadline` / `walk_cap` before `check_review` and `floor_holds` so a timed-out pinned
+  check or evidence read is not misreported as changed files or a rules floor refusal.
 - A zero cap fires only a check's entry test. A loop's own time-out needs a deadline that
   passes at a chosen check (`with_walk_deadline_after_checks`, test fixtures only); with it,
   the index scan's extension loop turned out to report time as a possible secret.
