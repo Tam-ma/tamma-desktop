@@ -70,6 +70,9 @@ A reply carries counts and a scrubbed deliverable, never a step's raw output. Wh
 changes shape, search for its readers by the caller's name for it (`searchRepositories`), not only
 by the op name.
 
+Before asserting something is absent from a reply, assert it was there to leave out: the secret
+test's question read no thread notes, so it passed without ever holding the secret.
+
 ## Open
 - The switch: callers, the old ids' starts, a coded error for a skipped start, the question length
   (every limit read from one place). It waits for the definitions to reach the app.
