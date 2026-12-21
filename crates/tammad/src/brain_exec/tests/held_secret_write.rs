@@ -74,7 +74,7 @@ fn held_decisions(w: &World) -> Vec<Value> {
 /// The calls that write a secret file in `repo`, each with the category its tool has:
 /// each write tool, a shell redirect, and the patches (Codex's `apply_patch`, and an ACP
 /// agent's multi-file edit, which the gate reads as one).
-fn secret_writes(repo: &Path) -> Vec<(ApprovalRequest, ToolCategory)> {
+fn guarded_writes(repo: &Path) -> Vec<(ApprovalRequest, ToolCategory)> {
     let path = |name: &str| repo.join(name).to_string_lossy().into_owned();
     let acp = |tool: &str, input: Value| ApprovalRequest {
         tool_set: Some(tamma_providers::tool_actions::ToolSet::Acp),
@@ -249,7 +249,7 @@ fn secret_writes(repo: &Path) -> Vec<(ApprovalRequest, ToolCategory)> {
 /// A repository with a secret file, a key, two ordinary files and (on Unix) a link to the
 /// secret file and one to a home's key folder, beside a folder outside it with its own and that
 /// home.
-fn repo_with_secrets() -> (tempfile::TempDir, PathBuf) {
+fn repo_with_guarded_files() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
     let repo = root.join("repo");
@@ -274,10 +274,10 @@ fn repo_with_secrets() -> (tempfile::TempDir, PathBuf) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_write_to_a_secret_file_is_refused_with_or_without_a_worktree() {
     let w = world().await;
-    let (_dir, repo) = repo_with_secrets();
+    let (_dir, repo) = repo_with_guarded_files();
     let row = run(&w);
     for in_worktree in [false, true] {
-        for (call, category) in secret_writes(&repo) {
+        for (case, (call, category)) in guarded_writes(&repo).into_iter().enumerate() {
             let step = writing_step(&w, &repo, row.clone(), in_worktree);
             let violation = AllowlistViolation {
                 tool_name: call.tool_name.clone(),
@@ -292,29 +292,33 @@ async fn a_held_write_to_a_secret_file_is_refused_with_or_without_a_worktree() {
                     step.decide_outside_allowlist(&call, &violation, &gate)
                 })
             });
-            let at = format!(
-                "{} {:?} (worktree: {in_worktree})",
-                call.tool_name, call.input
-            );
+            // Named by its place in `guarded_writes`, never by its input: a case's paths and
+            // contents stay out of the test's output.
+            let at = format!("case {case} (worktree: {in_worktree})");
             assert!(!gated, "{at}: a secret write was put to a person");
             match decision {
                 ApprovalDecision::Deny { reason } => {
-                    assert!(reason.contains("secret file"), "{at}: {reason}");
+                    assert!(
+                        reason.contains("secret file"),
+                        "{at}: refused, but not as a secret file"
+                    );
                 }
                 ApprovalDecision::AllowOnce => panic!("{at}: a secret write was allowed"),
             }
             let rows = held_decisions(&w);
             let new = &rows[before..];
             assert!(!new.is_empty(), "{at}: the refusal was not recorded");
+            let outcomes: Vec<&Value> = new.iter().map(|r| &r["outcome"]).collect();
             assert!(
-                new.iter().all(|r| r["outcome"] == "refuse"),
-                "{at}: {new:?}"
+                outcomes.iter().all(|o| **o == "refuse"),
+                "{at}: {outcomes:?}"
             );
             // Recorded as the secret it is, never as an edit outside the worktree.
+            let keys: Vec<&Value> = new.iter().map(|r| &r["actionKey"]).collect();
             assert!(
-                new.iter()
-                    .all(|r| r["actionKey"] == tamma_providers::approvals::SECRET_FILE_READ_KEY),
-                "{at}: {new:?}"
+                keys.iter()
+                    .all(|k| **k == tamma_providers::approvals::SECRET_FILE_READ_KEY),
+                "{at}: {keys:?}"
             );
         }
     }
@@ -323,23 +327,25 @@ async fn a_held_write_to_a_secret_file_is_refused_with_or_without_a_worktree() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_step_s_own_write_to_a_secret_file_is_refused_with_or_without_a_worktree() {
     let w = world().await;
-    let (_dir, repo) = repo_with_secrets();
+    let (_dir, repo) = repo_with_guarded_files();
     let row = run(&w);
     for in_worktree in [false, true] {
-        for (call, _) in secret_writes(&repo) {
+        for (case, (call, _)) in guarded_writes(&repo).into_iter().enumerate() {
             let step = writing_step(&w, &repo, row.clone(), in_worktree);
             let (decision, gated) = tokio::task::block_in_place(|| {
                 watching_gates(&w.wf, &row.workflow_id, &step.cancel, || step.decide(&call))
             });
-            let at = format!(
-                "{} {:?} (worktree: {in_worktree})",
-                call.tool_name, call.input
-            );
+            // Named by its place in `guarded_writes`, never by its input: a case's paths and
+            // contents stay out of the test's output.
+            let at = format!("case {case} (worktree: {in_worktree})");
             // Refused as a secret, before the rules weigh it: never put to a person.
             assert!(!gated, "{at}: a secret write was put to a person");
             match decision {
                 ApprovalDecision::Deny { reason } => {
-                    assert!(reason.contains("secret file"), "{at}: {reason}");
+                    assert!(
+                        reason.contains("secret file"),
+                        "{at}: refused, but not as a secret file"
+                    );
                 }
                 ApprovalDecision::AllowOnce => panic!("{at}: a secret write was allowed"),
             }
@@ -352,7 +358,7 @@ async fn a_step_s_own_write_to_a_secret_file_is_refused_with_or_without_a_worktr
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_write_to_an_example_env_file_is_still_put_to_a_person() {
     let w = world().await;
-    let (_dir, repo) = repo_with_secrets();
+    let (_dir, repo) = repo_with_guarded_files();
     let row = run(&w);
     let step = writing_step(&w, &repo, row.clone(), false);
     let call = request(
