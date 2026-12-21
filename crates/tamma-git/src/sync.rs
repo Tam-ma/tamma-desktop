@@ -301,7 +301,8 @@ impl Workspace {
             });
         }
         let refspec = format!("+refs/heads/{remote_branch}:refs/remotes/{remote}/{remote_branch}");
-        let repo = crate::repo_lock::RepoIdentity::discover(&self.git, wt)?;
+        // The repository this fetch writes to, as `git` sees it (pinned, when it is).
+        let repo = crate::repo_lock::RepoIdentity::discover(git, wt)?;
         let _fetching = self.fetch_locks.lock(&repo);
         git.cmd(wt)
             .args(["fetch", "--no-tags", "--", remote, &refspec])
