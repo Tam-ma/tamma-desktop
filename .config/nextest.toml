@@ -1,4 +1,4 @@
-# cargo-nextest settings. The Windows full-workspace CI job runs the suite with the `ci`
+# cargo-nextest settings. The Linux and Windows full-workspace CI jobs run the suite with the `ci`
 # profile so a test that hangs fails on its own after a few minutes instead of stopping the
 # whole job at its time limit, and every other test still runs and reports.
 
@@ -44,3 +44,13 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 filter = 'package(tamma-store) & binary(perf_gates)'
 threads-required = "num-test-threads"
 success-output = "final"
+
+# The Windows full-workspace job builds once into an archive and runs it in shards. Besides the
+# test and workspace binaries the archive needs the uniffi cdylib (the job builds it, since a
+# test build leaves it only in debug/deps), which
+# crates/tamma-saqr-ffi/tests/bindings.rs looks for under the build root marked by CACHEDIR.TAG.
+[profile.ci.archive]
+include = [
+    { path = "debug/tamma_saqr_ffi.dll", relative-to = "target", on-missing = "error" },
+    { path = "CACHEDIR.TAG", relative-to = "target", on-missing = "warn" },
+]

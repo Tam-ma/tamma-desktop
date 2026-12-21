@@ -149,7 +149,7 @@ mod tests {
     #[test]
     fn saves_of_two_files_fold_per_file_even_when_both_show_redacted() {
         let _lock = tamma_core::act_own::test_lock();
-        let (sink, seen) = tamma_core::act_own::collect();
+        let (sink, seen) = tamma_core::act_own::collect_with_levels(matrix_level);
         let dir = tempfile::tempdir().unwrap();
         let (a, b) = (dir.path().join("a.json"), dir.path().join("b.json"));
         for _ in 0..12 {
@@ -161,6 +161,23 @@ mod tests {
         let events = seen.lock().unwrap().clone();
         assert_eq!(acts_by_status(&events, 7001), (12, 0), "{events:?}");
         assert_eq!(acts_by_status(&events, 7002), (12, 0), "{events:?}");
+        // Folded at `fs.write`'s real level: a burst, then a count, per file.
+        let burst = tamma_core::act_own::BURST as usize + 1;
+        assert!(events_of_size(&events, 7001) <= burst, "{events:?}");
+        assert!(events_of_size(&events, 7002) <= burst, "{events:?}");
+    }
+
+    /// The shipped matrix's level, as the daemon's sink gives it: `fs.write` is above
+    /// `COALESCE_MAX_LEVEL`, so only an act marked foldable folds.
+    fn matrix_level(action_id: &str) -> Option<u8> {
+        tamma_decide::matrix::effective_level(action_id).map(|(level, _)| level)
+    }
+
+    fn events_of_size(events: &[tamma_core::act_own::OwnEvent], bytes: u64) -> usize {
+        events
+            .iter()
+            .filter(|e| e.event_type == act::STATE_WRITTEN && e.payload["bytes"] == bytes)
+            .count()
     }
 
     /// A failed write is never folded into a later success: after ten saves, ten that fail
@@ -171,7 +188,7 @@ mod tests {
     fn a_failed_save_is_reported_failed_even_inside_a_burst() {
         use std::os::unix::fs::PermissionsExt;
         let _lock = tamma_core::act_own::test_lock();
-        let (sink, seen) = tamma_core::act_own::collect();
+        let (sink, seen) = tamma_core::act_own::collect_with_levels(matrix_level);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
         let content = padded(7003);
@@ -189,6 +206,12 @@ mod tests {
         drop(sink);
         let events = seen.lock().unwrap().clone();
         assert_eq!(acts_by_status(&events, 7003), (11, 10), "{events:?}");
+        // A failed save is not marked foldable: at `fs.write`'s real level each is its own event.
+        let failed = events
+            .iter()
+            .filter(|e| e.payload["bytes"] == 7003 && e.payload["status"] == "failed")
+            .count();
+        assert_eq!(failed, 10, "{events:?}");
     }
 
     /// A rename that fails, leaving a temporary file that cannot be removed, reports both:
