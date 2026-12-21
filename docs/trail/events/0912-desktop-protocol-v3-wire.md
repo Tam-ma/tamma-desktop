@@ -94,6 +94,13 @@ keeps both main's local-only `executed_role` and #912's flattened `v3` facts.
   `labels.write` and `split.create` would have run their own action for a v3-only call. The
   executor now refuses v3-only calls before it looks at the stage (shepherd ruling: a call that
   asks for one thing must never run another).
+- The full deliberate-break run (#931) made 98 mutations, and every one ended up caught by a
+  named test. Two survived at first because the tests could not tell them apart from the
+  correct code. Skipping the driver's start check went unseen because no test sent a v3 start
+  with an unresolved `workflow_id`. Taking a v2 requirements start's directive without
+  checking its decision went unseen because the refused fixture sent a `halt` with no
+  directive. Pass a decision and a directive that disagree, so a shortcut has something wrong
+  to pick.
 
 ## Keep doing
 Run coverage on the added lines and a mutation pass on the key behaviours before calling
