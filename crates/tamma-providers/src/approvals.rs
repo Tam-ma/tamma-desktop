@@ -7284,6 +7284,18 @@ pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
     {
         return true;
     }
+    // A patch writes each change's path and any path it moves one to (#1021): Codex's
+    // `apply_patch`, and the multi-file edits of other harnesses rewritten to it.
+    if req.input["changes"].as_array().is_some_and(|changes| {
+        changes.iter().any(|change| {
+            change["path"].as_str().is_some_and(concrete_secret)
+                || ["move_path", "movePath"]
+                    .iter()
+                    .any(|k| change["kind"][*k].as_str().is_some_and(concrete_secret))
+        })
+    }) {
+        return true;
+    }
     // Env dumps (`printenv`, `$GLM_API_KEY` …) read credential variables Tamma injected. A
     // quoted heredoc body that is only data (#353) is file content, not something the shell runs;
     // unquoted heredoc delimiters (`<<EOF`, `<<-EOF`) still expand `$VAR`/`${VAR}`, so their
@@ -9063,6 +9075,33 @@ mod tests {
             ("Grep", json!({"pattern": "process.env", "path": "src"})),
         ] {
             assert!(!reads_secret_file(&req(tool, &input)), "{input}");
+        }
+    }
+
+    /// #1021: a patch names its files in `changes`, and may move one onto another path.
+    #[test]
+    fn a_patch_that_writes_or_moves_onto_a_secret_file_reaches_one() {
+        let patch = |input: &serde_json::Value| ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: "apply_patch".into(),
+            input: input.clone(),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: None,
+        };
+        for input in [
+            json!({"changes": [{"path": ".env", "kind": {"type": "add"}}]}),
+            json!({"changes": [{"path": "notes.txt", "kind": {"type": "update", "move_path": ".env"}}]}),
+            json!({"changes": [{"path": "notes.txt", "kind": {"type": "update", "movePath": ".env"}}]}),
+            json!({"changes": [{"path": "src/a.rs"}, {"path": ".env"}]}),
+        ] {
+            assert!(reads_secret_file(&patch(&input)), "{input}");
+        }
+        for input in [
+            json!({"changes": [{"path": "src/a.rs", "kind": {"type": "add"}}]}),
+            json!({"changes": [{"path": ".env.example"}]}),
+        ] {
+            assert!(!reads_secret_file(&patch(&input)), "{input}");
         }
     }
 

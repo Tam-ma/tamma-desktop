@@ -2590,7 +2590,7 @@ fn decision_is_bounded(decision: &tamma_decide::decision::DecisionRequest, dial:
             || entry.out_of_scope
             || entry.level.is_none()
             || entry.is_always_human()
-            || entry.action_id == "fs.read.secrets")
+            || is_secret(&entry.action_id))
     });
     // Also mirror `ReadPolicy::floor_holds` (`floor_asks`): any additional floor/outside entry
     // above the current dial holds the call outside bounds.
@@ -2605,7 +2605,7 @@ fn decision_is_bounded(decision: &tamma_decide::decision::DecisionRequest, dial:
 /// Whether `action_id` reaches a secret file: `fs.read.secrets`, the catalog's one secret-file
 /// action, for a read and a write alike (a `Write` or `Edit` of `.env` is classed as it).
 fn is_secret(action_id: &str) -> bool {
-    action_id == "fs.read.secrets"
+    action_id == tamma_providers::approvals::SECRET_FILE_READ_KEY
 }
 
 fn held_refusal_message(
@@ -2835,11 +2835,13 @@ fn decide_outside_allowlist_call(
             } else {
                 let any_refused = classified.action.all_entries().any(|e| e.refused);
                 // A write to a secret file is refused as one (#1021), never put to a person as
-                // an edit outside the worktree.
-                let any_secret = classified
+                // an edit outside the worktree, and recorded as the secret entry it is.
+                let secret_entry = classified
                     .action
                     .all_entries()
-                    .any(|e| is_secret(&e.action_id));
+                    .find(|e| is_secret(&e.action_id))
+                    .map(|e| e.action_id.clone());
+                let any_secret = secret_entry.is_some();
                 let any_floor = classified
                     .action
                     .additional
@@ -2872,11 +2874,7 @@ fn decide_outside_allowlist_call(
                     });
                     let (act, lvl) = if !in_worktree && is_write_tool {
                         (
-                            if any_secret {
-                                winning.action_id
-                            } else {
-                                "fs.write.outside".to_owned()
-                            },
+                            secret_entry.unwrap_or_else(|| "fs.write.outside".to_owned()),
                             winning.level.max(tamma_decide::decision::ALWAYS_HUMAN),
                         )
                     } else {

@@ -17,10 +17,18 @@ the action to `fs.write.secrets`, which the catalog doesn't have: a write to `.e
 was the primary one. The held path now checks every entry for a secret file, the same test its
 refusal message uses. Introduced with #860.
 
+The security review found a wider route. A patch (Codex's `apply_patch`, and the multi-file
+edits of other harnesses rewritten to it) names its files in `changes`, and the secret-file
+check read only top-level paths. So a patch adding `.env` was an ordinary `fs.write.env` (85),
+asked for or allowed as a worktree edit. The check now reads every change's path and move
+target.
+
 ## What we learned
 - Match an action id only against the catalog. A comparison to an id that doesn't exist reads
   like a guard and protects nothing.
 - A guard that checks only `additional` entries misses a primary entry. Check all entries.
+- A path check must read every place a tool's input names a path. A shape that lists its files
+  (`changes[].path`, `move_path`) slips past a check written for one `file_path`.
 
 ## Keep doing
 Cover each branch of a held-call decision (with and without a worktree, each write tool and the

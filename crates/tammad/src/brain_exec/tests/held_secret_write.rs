@@ -1,7 +1,8 @@
-//! #1021: a held call (outside the step's allowed tools) that writes a secret file is refused as
-//! one, with or without a managed worktree, never put to a person as an ordinary edit outside
-//! the worktree. The catalog has one secret-file action, `fs.read.secrets`, for reads and
-//! writes alike.
+//! #1021: a step's call that writes a secret file is refused as one, held (outside the step's
+//! allowed tools) or the step's own, with or without a managed worktree: never put to a person
+//! as an ordinary edit, nor allowed as a worktree edit. That covers each write tool, a shell
+//! redirect and the patches (Codex's `apply_patch`, and the multi-file edits read as one). The
+//! catalog has one secret-file action, `fs.read.secrets`, for reads and writes alike.
 
 use super::shell_approvals::watching_gates;
 use super::triage_run::{world, World};
@@ -69,15 +70,16 @@ fn held_decisions(w: &World) -> Vec<Value> {
     .collect()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_held_write_to_a_secret_file_is_refused_with_or_without_a_worktree() {
-    let w = world().await;
-    let repo = tempfile::tempdir().unwrap();
-    let repo = tamma_core::paths::canonicalize(repo.path()).unwrap();
-    std::fs::write(repo.join(".env"), "TOKEN=1\n").unwrap();
-    std::fs::write(repo.join("id_rsa"), "key\n").unwrap();
+/// The calls that write a secret file in `repo`, each with the category its tool has:
+/// each write tool, a shell redirect, and the patches (Codex's `apply_patch`, and an ACP
+/// agent's multi-file edit, which the gate reads as one).
+fn secret_writes(repo: &Path) -> Vec<(ApprovalRequest, ToolCategory)> {
     let path = |name: &str| repo.join(name).to_string_lossy().into_owned();
-    let calls = [
+    let codex = |input: Value| ApprovalRequest {
+        tool_set: Some(tamma_providers::tool_actions::ToolSet::Codex),
+        ..request("apply_patch", input)
+    };
+    vec![
         (
             request(
                 "Write",
@@ -103,23 +105,56 @@ async fn a_held_write_to_a_secret_file_is_refused_with_or_without_a_worktree() {
             request("Bash", json!({"command": "echo TOKEN=2 > .env"})),
             ToolCategory::Shell,
         ),
-    ];
+        (
+            codex(json!({"changes": [{"path": path(".env"), "kind": {"type": "add"}}]})),
+            ToolCategory::Write,
+        ),
+        (
+            codex(json!({"changes": [{"path": path("notes.txt"),
+                "kind": {"type": "update", "move_path": path(".env")}}]})),
+            ToolCategory::Write,
+        ),
+        // The secret is one of two files: never only the winning entry's to see.
+        (
+            codex(
+                json!({"changes": [{"path": path("src/a.rs"), "kind": {"type": "update"}},
+                {"path": path(".env"), "kind": {"type": "update"}}]}),
+            ),
+            ToolCategory::Write,
+        ),
+        (
+            ApprovalRequest {
+                tool_set: Some(tamma_providers::tool_actions::ToolSet::Acp),
+                ..request(
+                    "edit: Update files",
+                    json!({"paths": [path("src/a.rs"), path(".env")]}),
+                )
+            },
+            ToolCategory::Write,
+        ),
+    ]
+}
+
+/// A repository with a secret file, a key, and two ordinary files.
+fn repo_with_secrets() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = tamma_core::paths::canonicalize(dir.path()).unwrap();
+    std::fs::write(repo.join(".env"), "TOKEN=1\n").unwrap();
+    std::fs::write(repo.join("id_rsa"), "key\n").unwrap();
+    std::fs::write(repo.join("notes.txt"), "a\n").unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+    (dir, repo)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_write_to_a_secret_file_is_refused_with_or_without_a_worktree() {
+    let w = world().await;
+    let (_dir, repo) = repo_with_secrets();
     let row = run(&w);
     for in_worktree in [false, true] {
-        for (call, category) in &calls {
+        for (call, category) in secret_writes(&repo) {
             let step = writing_step(&w, &repo, row.clone(), in_worktree);
-            // The rules class it as a secret file: what the refusal reads.
-            let classified = step.policy.classify("", "", Some(&repo), call);
-            assert!(
-                classified
-                    .request
-                    .action
-                    .all_entries()
-                    .any(|e| e.action_id == "fs.read.secrets"),
-                "{:?} is not a secret file to the rules: {:?}",
-                call.input,
-                classified.request.action
-            );
             let violation = AllowlistViolation {
                 tool_name: call.tool_name.clone(),
                 category: category.clone(),
@@ -130,7 +165,7 @@ async fn a_held_write_to_a_secret_file_is_refused_with_or_without_a_worktree() {
 
             let ((decision, _), gated) = tokio::task::block_in_place(|| {
                 watching_gates(&w.wf, &row.workflow_id, &step.cancel, || {
-                    step.decide_outside_allowlist(call, &violation, &gate)
+                    step.decide_outside_allowlist(&call, &violation, &gate)
                 })
             });
             let at = format!(
@@ -152,12 +187,77 @@ async fn a_held_write_to_a_secret_file_is_refused_with_or_without_a_worktree() {
                 "{at}: {new:?}"
             );
             // Recorded as the secret it is, never as an edit outside the worktree.
-            if *category == ToolCategory::Write {
+            if category == ToolCategory::Write {
                 assert!(
-                    new.iter().all(|r| r["actionKey"] == "fs.read.secrets"),
+                    new.iter()
+                        .all(|r| r["actionKey"] == tamma_providers::approvals::SECRET_FILE_READ_KEY),
                     "{at}: {new:?}"
                 );
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_s_own_write_to_a_secret_file_is_refused_with_or_without_a_worktree() {
+    let w = world().await;
+    let (_dir, repo) = repo_with_secrets();
+    let row = run(&w);
+    for in_worktree in [false, true] {
+        for (call, _) in secret_writes(&repo) {
+            let step = writing_step(&w, &repo, row.clone(), in_worktree);
+            let (decision, gated) = tokio::task::block_in_place(|| {
+                watching_gates(&w.wf, &row.workflow_id, &step.cancel, || step.decide(&call))
+            });
+            let at = format!(
+                "{} {:?} (worktree: {in_worktree})",
+                call.tool_name, call.input
+            );
+            assert!(!gated, "{at}: a secret write was put to a person");
+            match decision {
+                ApprovalDecision::Deny { reason } => {
+                    assert!(reason.contains("secret file"), "{at}: {reason}");
+                }
+                ApprovalDecision::AllowOnce => panic!("{at}: a secret write was allowed"),
+            }
+        }
+    }
+}
+
+/// The control: a held write to a file that only looks like a secret's name is an ordinary
+/// edit outside the worktree, put to a person.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_write_to_an_example_env_file_is_still_put_to_a_person() {
+    let w = world().await;
+    let (_dir, repo) = repo_with_secrets();
+    let row = run(&w);
+    let step = writing_step(&w, &repo, row.clone(), false);
+    let call = request(
+        "Write",
+        json!({"file_path": repo.join(".env.example").to_string_lossy(), "content": "TOKEN=\n"}),
+    );
+    let violation = AllowlistViolation {
+        tool_name: "Write".into(),
+        category: ToolCategory::Write,
+        allowed_tools: vec!["Read".into()],
+    };
+    let gate = ApprovalGate::new();
+    let ((decision, _), gated) = tokio::task::block_in_place(|| {
+        watching_gates(&w.wf, &row.workflow_id, &step.cancel, || {
+            step.decide_outside_allowlist(&call, &violation, &gate)
+        })
+    });
+    assert!(gated, "an ordinary outside edit was not put to a person");
+    assert!(!decision.is_allow(), "it ran with no one's answer");
+    let cards =
+        w.wf.task_inbox(json!({"workflow_id": row.workflow_id, "state": "all"}))
+            .unwrap();
+    assert!(
+        cards["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["title"] == "Edit a file outside a managed worktree?"),
+        "{cards}"
+    );
 }
