@@ -1691,3 +1691,105 @@ fn tied_equal_length_insteadof_rules_catch_outside_in_both_orders() {
         );
     }
 }
+
+/// When the run root itself has a padded (> 4 KiB) `.git` file or `commondir` (with `.env`
+/// staged), `RequiresCleanIndex` and `RequiresSameRepo` must fail closed instead of treating
+/// `Unknown` as `None` (clean / same repo) and admitting `git status -v`, `git diff --cached`,
+/// or `git blame` as `git.read`.
+#[test]
+fn padded_run_root_dot_git_or_commondir_with_staged_env_fails_closed_on_read_guards() {
+    let git = |dir: &Path, args: &[&str]| {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?}");
+    };
+
+    // Case 1: Run root has a padded `.git` file pointing to a real gitdir with `.env` staged.
+    {
+        let f = Fixture::new("padded-run-root-gitfile");
+        std::fs::write(f.repo.join("README.md"), "hello\n").unwrap();
+        git(&f.repo, &["add", "README.md"]);
+        git(
+            &f.repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
+        std::fs::write(f.repo.join(".env"), "SECRET=top-secret\n").unwrap();
+        git(&f.repo, &["add", "-f", ".env"]);
+
+        // Move `.git/` into a separate directory and replace it with a > 4 KiB `.git` file.
+        let moved_gitdir = f.repo.parent().unwrap().join("real-gitdir");
+        std::fs::rename(f.repo.join(".git"), &moved_gitdir).unwrap();
+        let padded = format!("gitdir: {}\n{}", slashed(&moved_gitdir), "\n".repeat(5000));
+        assert!(padded.len() > 4096);
+        std::fs::write(f.repo.join(".git"), padded).unwrap();
+
+        let ctx = f.ctx();
+        for cmd in ["git status -v", "git diff --cached", "git blame README.md"] {
+            let (id, lv) = level(&ctx, cmd);
+            assert!(
+                lv >= 85,
+                "padded run-root .git file must fail closed on `{cmd}`: got {id} ({lv})"
+            );
+        }
+    }
+
+    // Case 2: Run root is a linked worktree whose `commondir` is padded > 4 KiB, with `.env` staged.
+    {
+        let f = Fixture::new("padded-run-root-commondir");
+        std::fs::write(f.repo.join("README.md"), "hello\n").unwrap();
+        git(&f.repo, &["add", "README.md"]);
+        git(
+            &f.repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
+        let wt = f.repo.parent().unwrap().join("wt-run");
+        git(
+            &f.repo,
+            &["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()],
+        );
+        std::fs::write(wt.join(".env"), "SECRET=top-secret\n").unwrap();
+        git(&wt, &["add", "-f", ".env"]);
+
+        let commondir_path = f.repo.join(".git/worktrees/wt-run/commondir");
+        let orig = std::fs::read_to_string(&commondir_path).unwrap();
+        let padded = format!("{}\n{}", orig.trim(), "\n".repeat(5000));
+        assert!(padded.len() > 4096);
+        std::fs::write(&commondir_path, padded).unwrap();
+
+        let ctx = MatchContext::for_run(&wt)
+            .with_project_root(&wt)
+            .with_cwd(&wt)
+            .with_home_dir(&f.home)
+            .with_inherited_env(f.ctx().inherited_env.clone());
+        for cmd in ["git status -v", "git diff --cached", "git blame README.md"] {
+            let (id, lv) = level(&ctx, cmd);
+            assert!(
+                lv >= 85,
+                "padded run-root commondir must fail closed on `{cmd}`: got {id} ({lv})"
+            );
+        }
+    }
+}

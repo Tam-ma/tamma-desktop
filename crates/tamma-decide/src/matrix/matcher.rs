@@ -15188,17 +15188,17 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 if !super::host_disk::exists(run_root) {
                     return true;
                 }
-                let run_repo = resolve_git_repo_for_dir(run_root, self.eff_ctx);
+                let run_repo = resolve_git_repo_lookup_for_dir(run_root, self.eff_ctx);
                 let eff_dir = self.eff_ctx.cwd.as_deref().unwrap_or(run_root);
-                let eff_repo = resolve_git_repo_for_dir(eff_dir, self.eff_ctx);
+                let eff_repo = resolve_git_repo_lookup_for_dir(eff_dir, self.eff_ctx);
                 match (&run_repo, &eff_repo) {
-                    (Some(rr), Some(er)) => {
+                    (GitRepoLookup::Found(rr), GitRepoLookup::Found(er)) => {
                         rr.git_dir == er.git_dir
                             || (read_only
                                 && read_root_for_dir(eff_dir, self.eff_ctx).is_some()
                                 && rr.common_dir == er.common_dir)
                     }
-                    (None, None) => true,
+                    (GitRepoLookup::None, GitRepoLookup::None) => true,
                     _ => false,
                 }
             }
@@ -15210,10 +15210,12 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     return true;
                 }
                 let eff_dir = self.eff_ctx.cwd.as_deref().unwrap_or(run_root);
-                if let Some(repo) = resolve_git_repo_for_dir(eff_dir, self.eff_ctx) {
-                    repo_index_check_sensitive(&repo, self.eff_ctx) == IndexCheckOutcome::Clean
-                } else {
-                    true
+                match resolve_git_repo_lookup_for_dir(eff_dir, self.eff_ctx) {
+                    GitRepoLookup::Found(repo) => {
+                        repo_index_check_sensitive(&repo, self.eff_ctx) == IndexCheckOutcome::Clean
+                    }
+                    GitRepoLookup::None => true,
+                    GitRepoLookup::Unknown => false,
                 }
             }
             FormGuard::RejectRecursiveSymlinkEscape => {
@@ -18226,9 +18228,9 @@ fn named_gitfile_target(file: &Path, ctx: &MatchContext) -> Option<PathBuf> {
 }
 
 /// The git dir a `.git` file met on the folder walk names (`gitdir: <path>`, a relative path
-/// read from the file's folder), resolved. `None` when it can't be read or names none. Looser
-/// than git ([`named_gitfile_target`]): made strict, the walk would go on past a broken `.git`
-/// file to a repo above it, which git never uses.
+/// read from the file's folder), resolved. `None` when oversized (> [`MAX_GITFILE_BYTES`]),
+/// non-regular, unreadable, or missing a `gitdir:` line, which makes the caller return
+/// [`GitRepoLookup::Unknown`] (fail closed) rather than climb to a parent repo.
 fn gitfile_target(file: &Path, ctx: &MatchContext) -> Option<PathBuf> {
     let meta = super::host_disk::metadata(file).ok()?;
     if !meta.is_file() || meta.len() > MAX_GITFILE_BYTES {
@@ -18361,6 +18363,9 @@ fn resolve_git_repo_lookup_for_dir_uncached(
                 let gd = ctx
                     .cached_canonicalize(&dot_git)
                     .unwrap_or_else(|| normalize_path(&dot_git));
+                let Some(common_dir) = git_common_dir_of(&gd, ctx) else {
+                    return GitRepoLookup::Unknown;
+                };
                 let written_git_dir = raw_cur
                     .as_deref()
                     .map(|r| normalize_path(&r.join(".git")))
@@ -18369,7 +18374,7 @@ fn resolve_git_repo_lookup_for_dir_uncached(
                             && ctx.cached_canonicalize(raw_gd).as_deref() == Some(gd.as_path())
                     });
                 return GitRepoLookup::Found(GitRepoInfo {
-                    common_dir: gd.clone(),
+                    common_dir,
                     git_dir: gd,
                     written_git_dir,
                 });
@@ -18394,11 +18399,14 @@ fn resolve_git_repo_lookup_for_dir_uncached(
         }
         // Bare repository markers (`HEAD` + `objects/` + `refs/`).
         if cur.join("HEAD").is_file() && cur.join("objects").is_dir() && cur.join("refs").is_dir() {
+            let Some(common_dir) = git_common_dir_of(&cur, ctx) else {
+                return GitRepoLookup::Unknown;
+            };
             let written_git_dir = raw_cur.as_deref().map(normalize_path).filter(|raw_gd| {
                 raw_gd != &cur && ctx.cached_canonicalize(raw_gd).as_deref() == Some(cur.as_path())
             });
             return GitRepoLookup::Found(GitRepoInfo {
-                common_dir: cur.clone(),
+                common_dir,
                 git_dir: cur,
                 written_git_dir,
             });
@@ -20823,7 +20831,11 @@ fn is_unambiguous_existing_worktree_path(arg: &str, ctx: &MatchContext) -> bool 
         return false;
     }
     let base = ctx.cwd.as_deref().unwrap_or(run_root);
-    let repo = resolve_git_repo_for_dir(base, ctx);
+    let repo = match resolve_git_repo_lookup_for_dir(base, ctx) {
+        GitRepoLookup::Found(r) => Some(r),
+        GitRepoLookup::None => None,
+        GitRepoLookup::Unknown => return false,
+    };
     if is_revision_like_or_ref(arg, repo.as_ref(), ctx) {
         return false;
     }
