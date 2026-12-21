@@ -1677,7 +1677,7 @@ fn is_wildcard_glob(text: &str) -> bool {
     // are not treated as globs.
     stem.bytes().any(|b| b.is_ascii_alphanumeric())
         && match stem.as_bytes() {
-            [.., prev, sep] if matches!(sep, b'.' | b'/' | b':' | b'_' | b'-') => {
+            [.., prev, b'.' | b'/' | b':' | b'_' | b'-'] => {
                 prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-')
             }
             _ => false,
