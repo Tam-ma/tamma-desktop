@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrome_test_group::assert_in_chrome_test_group;
-use tamma_computer_use::browser::backend::TabTarget;
+use tamma_computer_use::browser::backend::{NetworkEntry, TabTarget};
 use tamma_computer_use::browser::{
     find_chromium_binary, BrowserBackend, HeadlessChromiumBackend, ProfileHandle, ProfileKind,
 };
@@ -314,11 +314,102 @@ fn later_documents_of_an_origin_do_not_wait_for_an_icon_chrome_remembers() {
     backend.close_tab(&tab);
 }
 
+/// Whether Windows refused Chrome a socket for the icon of the document at `doc_url`
+/// (`WSAENOBUFS`), so the request never reached the server. That is the machine's state, not
+/// the backend's wait. Any other failure, or no request at all, is not this.
+fn icon_lost_to_no_buffer_space(network: &[NetworkEntry], doc_url: &str) -> bool {
+    let Some(loader) = network
+        .iter()
+        .find(|n| n.url == doc_url)
+        .and_then(|n| n.loader_id.as_deref())
+    else {
+        return false;
+    };
+    network.iter().any(|n| {
+        n.url == "failed:net::ERR_NO_BUFFER_SPACE"
+            && n.resource_type == "other"
+            && n.initiator_type.as_deref() == Some("other")
+            && n.loader_id.as_deref() == Some(loader)
+    })
+}
+
+#[test]
+fn only_an_icon_request_refused_for_buffer_space_repeats_the_visit() {
+    let entry = |url: &str, resource_type: &str, initiator: &str, loader: &str| NetworkEntry {
+        method: "GET".into(),
+        url: url.into(),
+        status: 0,
+        status_text: None,
+        resource_type: resource_type.into(),
+        request_headers: Vec::new(),
+        request_id: None,
+        initiator_type: Some(initiator.into()),
+        loader_id: Some(loader.into()),
+    };
+    let doc = "http://127.0.0.1:1/slow";
+    let page = || entry(doc, "document", "script", "slow");
+    let lost = |url, resource_type, initiator, loader| {
+        let network = [page(), entry(url, resource_type, initiator, loader)];
+        icon_lost_to_no_buffer_space(&network, doc)
+    };
+    const NO_BUFFER: &str = "failed:net::ERR_NO_BUFFER_SPACE";
+    assert!(lost(NO_BUFFER, "other", "other", "slow"));
+    for other_error in [
+        "failed:net::ERR_FAILED",
+        "failed:net::ERR_CONNECTION_REFUSED",
+    ] {
+        assert!(!lost(other_error, "other", "other", "slow"));
+    }
+    assert!(!lost(NO_BUFFER, "script", "other", "slow"), "not an icon");
+    assert!(
+        !lost(NO_BUFFER, "other", "script", "slow"),
+        "a request the page's script made"
+    );
+    assert!(
+        !lost(NO_BUFFER, "other", "other", "start"),
+        "another document's"
+    );
+    assert!(!icon_lost_to_no_buffer_space(&[page()], doc));
+}
+
+/// Visits to the slow page before the test gives up on a machine without socket buffers.
+const MAX_VISITS: usize = 3;
+
 #[test]
 fn a_click_navigation_that_commits_after_the_settle_still_waits_for_its_icon() {
     let Some((backend, tab, _dir)) = browser() else {
         return;
     };
+    // Kept until the test ends. Dropping a site connects to it to end its thread, which can hang
+    // without socket buffers, and a site still listening keeps its port from being used again.
+    let mut sites = Vec::new();
+    for visit in 1..=MAX_VISITS {
+        // A new origin each time, so Chrome remembers nothing of an earlier visit's icon.
+        sites.push(slow_site());
+        let site = &sites[visit - 1];
+        backend.navigate(&tab, &site.url("/")).unwrap();
+
+        click_link(&backend, &tab, "Go slow");
+        assert_eq!(
+            pathname(&backend, &tab),
+            "/slow",
+            "the click must wait for the navigation to commit"
+        );
+        let network = backend.network(&tab).unwrap();
+        let icon_url = site.url("/slow-icon.png");
+        if network.iter().any(|n| n.url == icon_url && n.status == 404) {
+            break;
+        }
+        assert!(
+            visit < MAX_VISITS && icon_lost_to_no_buffer_space(&network, &site.url("/slow")),
+            "the click must wait for the new document's icon 404 (visit {visit}): {network:?}"
+        );
+        eprintln!("visit {visit}: no socket buffers for the icon request; visiting again");
+    }
+    backend.close_tab(&tab);
+}
+
+fn slow_site() -> Site {
     let mut slow = page(
         "/slow",
         // The blocking script holds parsing, so for a while after the commit the icon is not
@@ -345,31 +436,12 @@ fn a_click_navigation_that_commits_after_the_settle_still_waits_for_its_icon() {
         delay: Duration::from_millis(1000),
         location: None,
     };
-    let site = Site::start(vec![
+    Site::start(vec![
         page("/", "", "<h1>Start</h1><a href=\"/slow\">Go slow</a>"),
         slow,
         slow_script,
         slow_icon,
-    ]);
-    backend.navigate(&tab, &site.url("/")).unwrap();
-
-    click_link(&backend, &tab, "Go slow");
-    assert_eq!(
-        pathname(&backend, &tab),
-        "/slow",
-        "the click must wait for the navigation to commit"
-    );
-    let icon_logged = backend
-        .network(&tab)
-        .unwrap()
-        .iter()
-        .any(|n| n.url.ends_with("/slow-icon.png") && n.status == 404);
-    assert!(
-        icon_logged,
-        "the click must wait for the new document's icon 404: {:?}",
-        backend.network(&tab).unwrap()
-    );
-    backend.close_tab(&tab);
+    ])
 }
 
 /// Longer than the 1.5 s settle cap, so only the favicon wait can see these icons' 404s.

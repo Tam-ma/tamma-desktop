@@ -1,6 +1,8 @@
 //! Round-3 security regression tests, hypothesis probes, and safe-command baselines for the
 //! action levels v2 matcher.
 #![allow(clippy::disallowed_types)]
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
 use tamma_decide::matrix::{
     classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
@@ -21,7 +23,7 @@ fn classify_fixture(
 }
 
 fn ctx() -> MatchContext {
-    MatchContext::for_run("/workspace/worktrees/run-1")
+    walk_budget::for_run("/workspace/worktrees/run-1")
         .with_project_root("/workspace")
         .with_scratch_root("/workspace/scratch/run-1")
         .with_home_dir("/home/dev")

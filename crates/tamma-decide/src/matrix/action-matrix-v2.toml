@@ -1249,6 +1249,20 @@ where    = ["in"]
 aliases  = ["effect:worktree.create"]
 
 [[action]]
+id       = "worktree.status"
+level    = 0
+about    = "Look up the checkout Tamma already registered for a run or a thread, before making one."
+examples = ["the run.worktrees.prepare flow finds the checkout an earlier attempt made"]
+match    = []
+judged   = true                 # picked by the shared flow run.worktrees.prepare
+traits   = { group = "code-write", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "git"
+verb     = ["read"]
+where    = ["tamma"]
+aliases  = ["platform-task:worktree.status"]
+note     = "New. A read of Tamma's own worktree list: level 0."
+
+[[action]]
 id       = "agent.implement"
 level    = 25
 about    = "Start writing code for an accepted plan."
@@ -1368,6 +1382,34 @@ verb     = ["write"]
 where    = ["in"]
 aliases  = ["tool:git.init"]
 note     = "New. Tamma never makes a repository on its own; this is the person's request (the project_create `git` option, New project's checkbox, Make this a Git repo). In a shell, only a plain `git init` in the run's own folder (no template, separate git dir or bare repository) is this action, through the command map."
+
+[[action]]
+id       = "project.repos.find"
+level    = 0
+about    = "Look for the Git repositories in a project's folder and its subfolders: folder names, default branch and remote only, no file opened."
+examples = ["the project.repos.discover flow finds web and api under the project folder"]
+match    = []
+judged   = true                 # picked by the shared flow project.repos.discover
+traits   = { group = "platform-automation", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "tamma"
+verb     = ["read"]
+where    = ["in"]
+aliases  = ["platform-task:project.repos.find"]
+note     = "New. A read: level 0. The search keeps its own floors (depth, entry and time caps, no links followed, never outside the project folder) whatever the flow asks."
+
+[[action]]
+id       = "project.repos.record"
+level    = 0
+about    = "Record in Tamma's own list which Git repositories a project holds, as the project.repos.discover flow found them. No file or repository changes."
+examples = ["the project.repos.discover flow records web and api as the project's repositories"]
+match    = []
+judged   = true                 # picked by the shared flow project.repos.discover
+traits   = { group = "platform-automation", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+aliases  = ["effect:project.repos.record"]
+note     = "New. Tamma's own bookkeeping, like the repository check's records: level 0, so it never asks, before the tutorial or after (owner ruling on #947). It changes only Tamma's list, never a file; a repository the person took out stays out. The person's own add and remove are person-only requests, not this action."
 
 [[action]]
 id       = "watch.cancel"

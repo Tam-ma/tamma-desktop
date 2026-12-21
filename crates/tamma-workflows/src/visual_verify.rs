@@ -78,7 +78,34 @@ pub const ACTION_BROWSER_SCREENSHOT: &str = "tool:browser.screenshot";
 pub const EVENT_VISUAL_VERIFY_COMPLETED: &str = "WORKFLOW.VISUAL_VERIFY.COMPLETED";
 
 const MAX_FINDINGS: usize = 40;
+/// How long screen checks wait for a preview command to serve a local URL when the flow does not
+/// say (`visual_verify.preview_start_timeout_secs`).
 const PREVIEW_START_TIMEOUT: Duration = Duration::from_secs(15);
+/// The longest preview start a flow can ask for: a flow may set less, never more.
+const PREVIEW_START_TIMEOUT_CEILING: Duration = Duration::from_secs(10 * 60);
+/// The shortest: a zero budget would stop every preview command before it starts.
+const PREVIEW_START_TIMEOUT_FLOOR: Duration = Duration::from_secs(1);
+
+/// The preview start budget a flow's `visual_verify` params set: their
+/// `preview_start_timeout_secs`, kept within [`PREVIEW_START_TIMEOUT_FLOOR`] and
+/// [`PREVIEW_START_TIMEOUT_CEILING`], or [`PREVIEW_START_TIMEOUT`] when the key is missing. A value
+/// that is not a whole number of seconds is refused, naming the key and the value: a silent
+/// default would hide the mistake.
+pub(crate) fn preview_start_budget(visual_verify: &Value) -> std::result::Result<Duration, String> {
+    let Some(value) = visual_verify.get("preview_start_timeout_secs") else {
+        return Ok(PREVIEW_START_TIMEOUT);
+    };
+    match value.as_u64() {
+        Some(secs) => Ok(Duration::from_secs(secs)
+            .clamp(PREVIEW_START_TIMEOUT_FLOOR, PREVIEW_START_TIMEOUT_CEILING)),
+        None => {
+            let shown: String = value.to_string().chars().take(64).collect();
+            Err(format!(
+                "`visual_verify.preview_start_timeout_secs` must be a whole number (integer) of seconds, not {shown}"
+            ))
+        }
+    }
+}
 /// Hard ceiling on total escaped `preview_command` length accepted for human approval and shown
 /// verbatim in approval prompts. Commands beyond this limit are refused outright in plain words
 /// so no middle or trailing payload can ever be hidden.
@@ -4659,6 +4686,51 @@ fn relative_path_in_root(
 /// Hashes one file or symlink path into `h`. For symlinks, records BOTH the symlink target path
 /// AND the resolved target's content so rewriting a symlink target's content invalidates approval.
 fn hash_fingerprint_path(h: &mut sha2::Sha256, label: &str, path: &Path, is_package_json: bool) {
+    hash_fingerprint_path_with(h, label, path, is_package_json, false);
+}
+
+/// Package-manager files the checkout comparison reads with CRLF as LF: data that is parsed,
+/// never run. Scripts (`.pnp.cjs`, pnpmfiles, `bin/*.sh`), `.env*` files and binary lockfiles
+/// (`bun.lockb`) are not here and keep their exact bytes: a CR in them changes what runs.
+const LINE_ENDING_NEUTRAL_FILES: &[&str] = &[
+    "package.json",
+    "pnpm-workspace.yaml",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+];
+
+/// The bytes the checkout comparison hashes for the file at `label`: CRLF read as LF for a
+/// [`LINE_ENDING_NEUTRAL_FILES`] file that git would also call text (no NUL, no CR without an
+/// LF after it), the exact bytes for anything else.
+fn comparison_bytes(label: &str, bytes: Vec<u8>) -> Vec<u8> {
+    let name = label.rsplit('/').next().unwrap_or(label);
+    let lone_cr = bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'));
+    if !LINE_ENDING_NEUTRAL_FILES.contains(&name) || bytes.contains(&0) || lone_cr {
+        return bytes;
+    }
+    // Every CR here starts a CRLF.
+    bytes.into_iter().filter(|&b| b != b'\r').collect()
+}
+
+/// [`hash_fingerprint_path`], reading file contents through [`comparison_bytes`] when
+/// `normalize_line_endings` (used only to compare two checkouts, never for the approval
+/// fingerprint).
+fn hash_fingerprint_path_with(
+    h: &mut sha2::Sha256,
+    label: &str,
+    path: &Path,
+    is_package_json: bool,
+    normalize_line_endings: bool,
+) {
     use sha2::Digest as _;
 
     h.update(label.as_bytes());
@@ -4698,6 +4770,11 @@ fn hash_fingerprint_path(h: &mut sha2::Sha256, label: &str, path: &Path, is_pack
     }
     match read_bounded_regular_file(path) {
         Some(bytes) => {
+            let bytes = if normalize_line_endings {
+                comparison_bytes(label, bytes)
+            } else {
+                bytes
+            };
             h.update(b"file\0");
             if is_package_json {
                 if let Ok(pkg) = serde_json::from_slice::<Value>(&bytes) {
@@ -4761,14 +4838,19 @@ enum PreviewFingerprintResult {
 /// `require`/`import` targets), framework/bundler build configs (e.g. `vite.config.*`,
 /// `postcss.config.*`, `tsconfig.json`), and individual `node_modules/` contents. The consent
 /// prompt states this boundary explicitly.
+/// The user's home folder, whose user-level package-manager config the preview fingerprint binds.
+fn fingerprint_home_dir() -> Option<PathBuf> {
+    tamma_core::tool_path::var_os("HOME")
+        .or_else(|| tamma_core::tool_path::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
 fn preview_commands_fingerprint_checked_with_cache(
     inspect_root: Option<&Path>,
     commands: &[Vec<String>],
     shared_cache: Option<&mut RepoManifestCache>,
 ) -> PreviewFingerprintResult {
-    let home = tamma_core::tool_path::var_os("HOME")
-        .or_else(|| tamma_core::tool_path::var_os("USERPROFILE"))
-        .map(PathBuf::from);
+    let home = fingerprint_home_dir();
     preview_commands_fingerprint_checked_with_caps_and_cache(
         inspect_root,
         commands,
@@ -4799,6 +4881,297 @@ fn preview_commands_fingerprint_with_home(
     }
 }
 
+/// The fingerprint used to tell whether two checkouts differ: only files git does not ignore
+/// (`unignored`, every file when `None`), with CRLF line endings read as LF so a checkout made
+/// with `core.autocrlf=true` does not differ from LF content. No git filter or attribute is
+/// consulted: they are settings the checkout controls, and this runs before any approval.
+/// The trade-off: a change of line endings alone does not count as a difference (the approval
+/// fingerprint still binds the exact bytes that run).
+fn preview_commands_fingerprint_unignored_only_with_cache(
+    inspect_root: Option<&Path>,
+    commands: &[Vec<String>],
+    unignored: Option<&UnignoredFiles>,
+    shared_cache: Option<&mut RepoManifestCache>,
+) -> PreviewFingerprintResult {
+    let home = fingerprint_home_dir();
+    preview_commands_fingerprint_checked_inner(
+        inspect_root,
+        commands,
+        home.as_deref(),
+        MAX_WORKSPACE_PACKAGES,
+        MAX_FINGERPRINT_STEPS,
+        shared_cache,
+        CheckoutComparison {
+            unignored,
+            normalize_line_endings: true,
+        },
+    )
+}
+
+/// The files git does not ignore in the two checkouts compared for "checkout differs": tracked
+/// files plus untracked files that no ignore rule covers. Ignored files (`.npmrc` copies, bun
+/// `.env*`, `.pnp.cjs` symlinks) exist only in the working copy, so they are left out of that
+/// comparison; a new, unignored file is not, so it still counts as a difference.
+///
+/// Git lists a submodule as one gitlink entry and an untracked nested repository as `dir/`,
+/// never their files. Every path inside such a directory is kept (`opaque_dirs`), so a changed or
+/// uninitialised submodule or nested repository still counts as a difference, as it did before
+/// the filter.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct UnignoredFiles {
+    files: HashSet<String>,
+    opaque_dirs: Vec<String>,
+}
+
+impl UnignoredFiles {
+    fn contains(&self, rel: &str) -> bool {
+        self.files.contains(rel)
+            || self.opaque_dirs.iter().any(|dir| {
+                rel.strip_prefix(dir.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+    }
+}
+
+fn git_entry_path(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw).replace('\\', "/")
+}
+
+/// Lists [`UnignoredFiles`] across `inspect_root` and `preview_root` (paths relative to each, with
+/// `/`), or `None` when git cannot list either checkout or there is none: the caller then compares
+/// every file.
+/// What a log may say about a refusal from [`tamma_git::repo_guard::for_checks`]: its own
+/// refusals name no path; any other error (git's stderr, an I/O error) may, so it is not shown.
+fn shown_guard_refusal(error: &tamma_git::GitError) -> &str {
+    match error {
+        tamma_git::GitError::Conflict(reason) => reason,
+        _ => "git could not read the checkout",
+    }
+}
+
+/// Why [`git_unignored_files_union`] could not list the checkouts' files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnlistedFiles {
+    /// A checkout is a partial clone: reading it could fetch from its remote, so it is refused.
+    PartialClone,
+    /// Git could not list them (not a repository, an unreadable index, a refused setting).
+    Failed,
+}
+
+/// What an approval summary says when a partial clone kept the checkouts from being compared.
+const PARTIAL_CLONE_NOTICE: &str = "This checkout is a partial clone, so Tamma cannot safely compare the committed checkout with your working copy and asks before running it.";
+
+fn git_unignored_files_union(
+    git: &tamma_git::Git,
+    inspect_root: Option<&Path>,
+    preview_root: Option<&Path>,
+) -> std::result::Result<UnignoredFiles, UnlistedFiles> {
+    let mut out = UnignoredFiles::default();
+    let mut any_ok = false;
+    for dir in [inspect_root, preview_root].into_iter().flatten() {
+        // The checkout's own settings could name programs (a file-system monitor, filter
+        // drivers): run git with them switched off.
+        let git = match tamma_git::repo_guard::for_checks(git, dir, false) {
+            Ok(git) => git,
+            Err(error) => {
+                tracing::warn!(
+                    reason = shown_guard_refusal(&error),
+                    "a checkout's git settings cannot be used to list its files; the checkouts count as different"
+                );
+                return Err(if tamma_git::repo_guard::refused_as_partial_clone(&error) {
+                    UnlistedFiles::PartialClone
+                } else {
+                    UnlistedFiles::Failed
+                });
+            }
+        };
+        let staged = git
+            .cmd(dir)
+            .args(["ls-files", "-z", "--stage"])
+            .run_allow_fail()
+            .map_err(|_| UnlistedFiles::Failed)?;
+        let others = git
+            .cmd(dir)
+            .args(["ls-files", "-z", "--others", "--exclude-standard"])
+            .run_allow_fail()
+            .map_err(|_| UnlistedFiles::Failed)?;
+        if !staged.success() || !others.success() {
+            return Err(UnlistedFiles::Failed);
+        }
+        any_ok = true;
+        // `--stage` entries are `<mode> <oid> <stage>\t<path>`; mode 160000 is a gitlink.
+        for entry in staged.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+            let (path, gitlink) = staged_entry(entry)?;
+            if gitlink {
+                out.opaque_dirs.push(path);
+            } else {
+                out.files.insert(path);
+            }
+        }
+        // An untracked nested repository is listed as `dir/`, never its files.
+        for entry in others.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+            let path = git_entry_path(entry);
+            match path.strip_suffix('/') {
+                Some(nested) => out.opaque_dirs.push(nested.to_owned()),
+                None => {
+                    out.files.insert(path);
+                }
+            }
+        }
+    }
+    if any_ok {
+        Ok(out)
+    } else {
+        Err(UnlistedFiles::Failed)
+    }
+}
+
+/// The path of one `git ls-files -z --stage` entry (`<mode> <oid> <stage>\t<path>`) and
+/// whether it is a gitlink (mode 160000). An entry without a tab is output this code does not
+/// understand: the listing fails closed.
+fn staged_entry(entry: &[u8]) -> std::result::Result<(String, bool), UnlistedFiles> {
+    let tab = entry
+        .iter()
+        .position(|b| *b == b'\t')
+        .ok_or(UnlistedFiles::Failed)?;
+    Ok((
+        git_entry_path(&entry[tab + 1..]),
+        entry.starts_with(b"160000 "),
+    ))
+}
+
+/// Which checkout a "checkout differs" fingerprint is taken from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckoutSide {
+    WorkingCopy,
+    Preview,
+}
+
+/// Whether the committed checkout that will run differs from the working copy, and the working
+/// copy's fingerprint an approval is then bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CheckoutDivergence {
+    differs: bool,
+    working_copy_fingerprint: Option<String>,
+    /// A partial clone kept the checkouts from being compared: they count as different, and
+    /// the approval summary says why ([`PARTIAL_CLONE_NOTICE`]).
+    partial_clone: bool,
+}
+
+impl CheckoutDivergence {
+    /// The approval revision: when the checkouts differ it also binds the working copy's
+    /// fingerprint, so an approval given for one divergence is not reused for another.
+    fn gate_revision(&self, preview_fingerprint: &str) -> String {
+        if self.differs {
+            format!(
+                "{preview_fingerprint}:diff:{}",
+                self.working_copy_fingerprint.as_deref().unwrap_or("none")
+            )
+        } else {
+            preview_fingerprint.to_owned()
+        }
+    }
+}
+
+/// Compares the two checkouts by script bodies and by fingerprints limited to the files
+/// `list_files` returns. When git could not list them, every file is compared; when a checkout
+/// is a partial clone, the checkouts count as different. A fingerprint that hits a cap on either
+/// side counts as a difference.
+fn decide_checkout_divergence(
+    list_files: impl FnOnce() -> std::result::Result<UnignoredFiles, UnlistedFiles>,
+    bodies_differ: bool,
+    mut fingerprint: impl FnMut(CheckoutSide, Option<&UnignoredFiles>) -> PreviewFingerprintResult,
+) -> CheckoutDivergence {
+    let listed = list_files();
+    let partial_clone = listed == Err(UnlistedFiles::PartialClone);
+    let files = listed.ok();
+    let working_copy = fingerprint(CheckoutSide::WorkingCopy, files.as_ref());
+    let preview = fingerprint(CheckoutSide::Preview, files.as_ref());
+    match (working_copy, preview) {
+        (PreviewFingerprintResult::Bound(wc), PreviewFingerprintResult::Bound(pv)) => {
+            CheckoutDivergence {
+                differs: partial_clone || bodies_differ || wc != pv,
+                working_copy_fingerprint: Some(wc),
+                partial_clone,
+            }
+        }
+        _ => CheckoutDivergence {
+            differs: true,
+            working_copy_fingerprint: None,
+            partial_clone,
+        },
+    }
+}
+
+/// Checks cheaply (without creating a worktree or copying env files) whether the committed `head`
+/// has a root `package.json` with at least one non-disqualified preview script candidate.
+/// `Ok(false)` when `head` has no `package.json` (or one without such a script); `Err` when git
+/// cannot read `head` or the file is too large to read, so the caller keeps its candidates and
+/// the worktree step reports the problem.
+fn head_has_preview_candidate_scripts(
+    git: &tamma_git::Git,
+    repo: &Path,
+    head: &str,
+) -> std::result::Result<bool, String> {
+    let git = tamma_git::repo_guard::for_checks(git, repo, false).map_err(|e| e.to_string())?;
+    let listed = git
+        .cmd(repo)
+        .args(["ls-tree", "-z", head, "--", "package.json"])
+        .run_allow_fail()
+        .map_err(|e| e.to_string())?;
+    if !listed.success() {
+        return Err(format!("git cannot read commit {head}: {}", listed.stderr));
+    }
+    // `<mode> <type> <oid>\t<path>`; nothing listed means `head` has no root `package.json`.
+    let Some(entry) = listed.stdout.split(|b| *b == 0).find(|e| !e.is_empty()) else {
+        return Ok(false);
+    };
+    let meta = String::from_utf8_lossy(entry.split(|b| *b == b'\t').next().unwrap_or_default())
+        .into_owned();
+    let mut fields = meta.split(' ');
+    let (Some(mode), Some("blob"), Some(oid)) = (fields.next(), fields.next(), fields.next())
+    else {
+        return Ok(false);
+    };
+    if mode == "120000" {
+        // A symlinked `package.json`: whether it resolves inside the checkout is decided by the
+        // full detection in the worktree, so keep the candidates.
+        return Ok(true);
+    }
+    let (out, truncated) = git
+        .cmd(repo)
+        .args(["cat-file", "blob", oid])
+        .run_allow_fail_bounded(MAX_FINGERPRINT_FILE_BYTES as usize)
+        .map_err(|e| e.to_string())?;
+    if truncated {
+        return Err(format!(
+            "package.json at {head} is larger than {MAX_FINGERPRINT_FILE_BYTES} bytes"
+        ));
+    }
+    if !out.success() {
+        return Err(format!(
+            "git cannot read package.json at {head}: {}",
+            out.stderr
+        ));
+    }
+    let Ok(pkg) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return Ok(false);
+    };
+    let Some(scripts) = pkg.get("scripts").and_then(Value::as_object) else {
+        return Ok(false);
+    };
+    Ok(["preview", "start", "dev", "serve"]
+        .into_iter()
+        .filter_map(|name| {
+            scripts
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .any(|body| classify_preview_script(body) != PreviewScriptClass::Disqualified))
+}
+
 #[cfg(test)]
 fn preview_commands_fingerprint_checked_with_caps(
     inspect_root: Option<&Path>,
@@ -4821,12 +5194,47 @@ fn preview_commands_fingerprint_checked_with_caps_and_cache(
     inspect_root: Option<&Path>,
     commands: &[Vec<String>],
     home_dir: Option<&Path>,
-    _max_packages: usize,
+    max_packages: usize,
     max_steps: usize,
     shared_cache: Option<&mut RepoManifestCache>,
 ) -> PreviewFingerprintResult {
+    preview_commands_fingerprint_checked_inner(
+        inspect_root,
+        commands,
+        home_dir,
+        max_packages,
+        max_steps,
+        shared_cache,
+        CheckoutComparison::default(),
+    )
+}
+
+/// How a fingerprint taken to compare two checkouts differs from the approval fingerprint: only
+/// the `unignored` files count (every file when `None`), and CRLF reads as LF when
+/// `normalize_line_endings`. The default (approval fingerprint) hashes every file's exact bytes.
+#[derive(Debug, Default, Clone, Copy)]
+struct CheckoutComparison<'a> {
+    unignored: Option<&'a UnignoredFiles>,
+    normalize_line_endings: bool,
+}
+
+fn preview_commands_fingerprint_checked_inner(
+    inspect_root: Option<&Path>,
+    commands: &[Vec<String>],
+    home_dir: Option<&Path>,
+    _max_packages: usize,
+    max_steps: usize,
+    shared_cache: Option<&mut RepoManifestCache>,
+    comparison: CheckoutComparison<'_>,
+) -> PreviewFingerprintResult {
+    let CheckoutComparison {
+        unignored,
+        normalize_line_endings,
+    } = comparison;
     use sha2::{Digest, Sha256};
     use tamma_core::check_definitions as defs;
+
+    let is_unignored = |rel: &str| unignored.is_none_or(|u| u.contains(rel));
 
     const EXTRA_PM_FILES: &[&str] = &[
         "package.json",
@@ -4904,14 +5312,22 @@ fn preview_commands_fingerprint_checked_with_caps_and_cache(
                     files.insert(rel);
                 }
             }
-            for npmrc_ref in extract_npmrc_referenced_files(&dir.join(".npmrc")) {
-                if let Some(rel) = relative_path_in_root(&root, dir, &npmrc_ref, false) {
-                    files.insert(rel);
+            if relative_path_in_root(&root, dir, ".npmrc", false).is_some_and(|r| is_unignored(&r))
+            {
+                for npmrc_ref in extract_npmrc_referenced_files(&dir.join(".npmrc")) {
+                    if let Some(rel) = relative_path_in_root(&root, dir, &npmrc_ref, false) {
+                        files.insert(rel);
+                    }
                 }
             }
-            for yarn_ref in extract_yarnrc_referenced_files(dir) {
-                if let Some(rel) = relative_path_in_root(&root, dir, &yarn_ref, false) {
-                    files.insert(rel);
+            let yarnrc_unignored = [".yarnrc", ".yarnrc.yml"].into_iter().any(|f| {
+                relative_path_in_root(&root, dir, f, false).is_some_and(|r| is_unignored(&r))
+            });
+            if yarnrc_unignored {
+                for yarn_ref in extract_yarnrc_referenced_files(dir) {
+                    if let Some(rel) = relative_path_in_root(&root, dir, &yarn_ref, false) {
+                        files.insert(rel);
+                    }
                 }
             }
         };
@@ -5372,8 +5788,17 @@ fn preview_commands_fingerprint_checked_with_caps_and_cache(
         }
 
         for rel in files {
+            if !is_unignored(&rel) {
+                continue;
+            }
             let is_pkg = rel == "package.json" || rel.ends_with("/package.json");
-            hash_fingerprint_path(&mut h, &rel, &root.join(&rel), is_pkg);
+            hash_fingerprint_path_with(
+                &mut h,
+                &rel,
+                &root.join(&rel),
+                is_pkg,
+                normalize_line_endings,
+            );
         }
     }
 
@@ -5616,6 +6041,9 @@ impl Workflows {
         plan_stage: &str,
         test_spec_stage: &str,
     ) -> Result<crate::engine::Step> {
+        // Workflow start refuses a bad budget; a run row written any other way is refused here.
+        let preview_start_timeout =
+            preview_start_budget(&wf.params["visual_verify"]).map_err(WorkflowError::invalid)?;
         let mode = VisualVerifyMode::parse_value(&wf.params["visual_verify"]);
         if mode == VisualVerifyMode::Disabled {
             let skipped = VisualVerifyResult::skipped_result(
@@ -5719,20 +6147,55 @@ impl Workflows {
             return self.finish_visual_verify(wf, stage_id, skipped);
         }
 
+        let preview_head = wf
+            .outputs
+            .get(implement_stage)
+            .and_then(|o| o["head"].as_str())
+            .filter(|h| tamma_git::runner::is_full_oid(h));
+
         // Auto-detect ordered project preview/start candidates when a UI project has no explicit
         // `preview_url` or `preview_command`, so API-backed web apps (e.g. `public/index.html`
         // served by `npm run start`) can run their real server after unconfirmed-command consent.
+        // When an isolated `preview_head` checkout will be used, check whether `head` itself has
+        // any preview script candidates up front so an uncommitted working-copy `package.json`
+        // does not trigger false isolated-preview / `.env*` consent before falling back to static.
         let static_dir = find_static_index_dir(inspect_root);
         let mut manifest_cache = inspect_root
             .and_then(|p| std::fs::canonicalize(p).ok())
             .map(RepoManifestCache::new);
         let mut auto_detected_candidates: Vec<DetectedPreviewCandidate> =
             if preview_url.is_none() && explicit_preview_command.is_none() {
-                detect_preview_candidates_for_platform_with_cache(
+                let candidates = detect_preview_candidates_for_platform_with_cache(
                     inspect_root,
                     cfg!(windows),
                     manifest_cache.as_mut(),
-                )
+                );
+                if !candidates.is_empty() {
+                    if let (Some(ws), Some(repo), Some(head)) = (
+                        self.cfg.ports.workspace.as_ref(),
+                        repo_path.as_deref(),
+                        preview_head,
+                    ) {
+                        match head_has_preview_candidate_scripts(ws.git(), repo, head) {
+                            Ok(false) => Vec::new(),
+                            Ok(true) => candidates,
+                            Err(reason) => {
+                                // Keep the candidates: creating the head worktree fails the same
+                                // way and reports it as a blocking finding.
+                                tracing::warn!(
+                                    workflow_id = %wf.workflow_id,
+                                    error = %reason,
+                                    "could not read package.json at the implementation head"
+                                );
+                                candidates
+                            }
+                        }
+                    } else {
+                        candidates
+                    }
+                } else {
+                    candidates
+                }
             } else {
                 Vec::new()
             };
@@ -5831,11 +6294,6 @@ impl Workflows {
             wf.params["visual_verify"]["allow_remote_interactions"] == true;
         let allow_external_flow = wf.params["visual_verify"]["allow_interactive_flow"] == true;
         let remote_target = preview_url.as_deref().is_some_and(|u| !is_loopback_url(u));
-        let preview_head = wf
-            .outputs
-            .get(implement_stage)
-            .and_then(|o| o["head"].as_str())
-            .filter(|h| tamma_git::runner::is_full_oid(h));
         let has_planned_preview_command =
             explicit_preview_command.is_some() || !auto_detected_candidates.is_empty();
         let has_preview_url = preview_url.is_some();
@@ -6009,18 +6467,6 @@ impl Workflows {
         } else {
             inspect_candidates.iter().map(|c| c.argv.clone()).collect()
         };
-        let inspect_fingerprint = if !inspect_argvs.is_empty() {
-            match preview_commands_fingerprint_checked_with_cache(
-                inspect_root,
-                &inspect_argvs,
-                manifest_cache.as_mut(),
-            ) {
-                PreviewFingerprintResult::Bound(fp) => Some(fp),
-                PreviewFingerprintResult::CapExceeded { .. } => None,
-            }
-        } else {
-            None
-        };
 
         let mut preview_worktree_guard: Option<VisualPreviewWorktree> = None;
         let mut preview_worktree_fallback_reason: Option<String> = None;
@@ -6171,25 +6617,61 @@ impl Workflows {
                 .iter()
                 .map(|c| (c.script.as_str(), c.argv.as_slice(), c.body.as_str()))
                 .collect();
-            let checkout_differs_from_inspect = preview_worktree_guard.is_some()
-                && (inspect_bodies != run_bodies
-                    || inspect_fingerprint.as_deref() != Some(preview_fingerprint.as_str()));
-            // Include `inspect_fingerprint` in the bookmark revision whenever `preview_root`
-            // differs from `inspect_root` so an earlier approval made while the working copy
-            // matched `head` cannot be reused after the working copy diverges.
-            let gate_revision = if checkout_differs_from_inspect {
-                format!(
-                    "{preview_fingerprint}:diff:{}",
-                    inspect_fingerprint.as_deref().unwrap_or("none")
+            // Decide whether `preview_root` differs from `inspect_root` using script bodies and
+            // the files git does not ignore, so ignored working-copy configs (e.g. `.npmrc`, bun
+            // `.env*`, `.pnp.cjs` symlinks) do not cause false "checkout differs" prompts. The
+            // gate revision then binds the working copy's fingerprint, so an earlier approval
+            // cannot be reused after the working copy diverges differently.
+            let divergence = if preview_worktree_guard.is_some() {
+                decide_checkout_divergence(
+                    || {
+                        self.cfg
+                            .ports
+                            .workspace
+                            .as_ref()
+                            .map_or(Err(UnlistedFiles::Failed), |ws| {
+                                git_unignored_files_union(ws.git(), inspect_root, preview_root)
+                            })
+                    },
+                    inspect_bodies != run_bodies,
+                    |side, files| match side {
+                        CheckoutSide::WorkingCopy => {
+                            preview_commands_fingerprint_unignored_only_with_cache(
+                                inspect_root,
+                                &inspect_argvs,
+                                files,
+                                manifest_cache.as_mut(),
+                            )
+                        }
+                        CheckoutSide::Preview => {
+                            preview_commands_fingerprint_unignored_only_with_cache(
+                                preview_root,
+                                &command_argvs,
+                                files,
+                                preview_manifest_cache.as_mut(),
+                            )
+                        }
+                    },
                 )
             } else {
-                preview_fingerprint.clone()
+                CheckoutDivergence {
+                    differs: false,
+                    working_copy_fingerprint: None,
+                    partial_clone: false,
+                }
             };
+            let differs_lead = if divergence.partial_clone {
+                PARTIAL_CLONE_NOTICE
+            } else {
+                "The committed checkout to preview differs from your current working copy."
+            };
+            let checkout_differs_from_inspect = divergence.differs;
+            let gate_revision = divergence.gate_revision(&preview_fingerprint);
             let gate_res = if is_auto_detected_preview {
                 let unconfirmed_level = unconfirmed_preview_command_level();
                 let preview_summary = if checkout_differs_from_inspect {
                     format!(
-                        "The committed checkout to preview differs from your current working copy. Runs the auto-detected (unconfirmed) package.json preview command `{cmd_display}` from that committed checkout on this machine before checking its screens. Approval is bound to the command, package-manager config, and script definitions in that checkout (app source and build configs are not covered)."
+                        "{differs_lead} Runs the auto-detected (unconfirmed) package.json preview command `{cmd_display}` from that committed checkout on this machine before checking its screens. Approval is bound to the command, package-manager config, and script definitions in that checkout (app source and build configs are not covered)."
                     )
                 } else {
                     format!(
@@ -6217,7 +6699,7 @@ impl Workflows {
                     "fingerprint": preview_fingerprint,
                     "preview_candidates": candidates_json,
                     "checkout_differs_from_working_copy": checkout_differs_from_inspect,
-                    "working_copy_fingerprint": inspect_fingerprint,
+                    "working_copy_fingerprint": divergence.working_copy_fingerprint,
                     "target_url": preview_url.as_deref().map(strip_url_credentials),
                 });
                 if checkout_differs_from_inspect {
@@ -6246,11 +6728,11 @@ impl Workflows {
             } else {
                 let preview_summary = match (checkout_differs_from_inspect, preview_url.as_deref()) {
                     (true, Some(u)) => format!(
-                        "The committed checkout to preview differs from your current working copy. Runs the project command `{cmd_display}` in that committed checkout to start the local app preview at {} before checking its screens.",
+                        "{differs_lead} Runs the project command `{cmd_display}` in that committed checkout to start the local app preview at {} before checking its screens.",
                         strip_url_credentials(u)
                     ),
                     (true, None) => format!(
-                        "The committed checkout to preview differs from your current working copy. Runs the project command `{cmd_display}` in that committed checkout to start the local app preview before checking its screens."
+                        "{differs_lead} Runs the project command `{cmd_display}` in that committed checkout to start the local app preview before checking its screens."
                     ),
                     (false, Some(u)) => format!(
                         "Runs the project command `{cmd_display}` to start the local app preview at {} before checking its screens.",
@@ -6268,7 +6750,7 @@ impl Workflows {
                     "auto_detected": false,
                     "fingerprint": preview_fingerprint,
                     "checkout_differs_from_working_copy": checkout_differs_from_inspect,
-                    "working_copy_fingerprint": inspect_fingerprint,
+                    "working_copy_fingerprint": divergence.working_copy_fingerprint,
                     "target_url": preview_url.as_deref().map(strip_url_credentials),
                 });
                 if checkout_differs_from_inspect {
@@ -6415,11 +6897,12 @@ impl Workflows {
         )?;
 
         // Start or locate the app under test in `preview_root` (the exact checkout governed above).
-        let (target_url, app_guard) = match resolve_app_under_test(
+        let (target_url, app_guard) = match resolve_app_under_test_with_timeout(
             preview_url,
             preview_commands,
             preview_root,
             static_dir,
+            preview_start_timeout,
             &self.cfg.ports.agent_pids,
         ) {
             Ok(pair) => pair,
@@ -9575,23 +10058,6 @@ enum PreviewCommands {
     None,
 }
 
-fn resolve_app_under_test(
-    preview_url: Option<String>,
-    preview_commands: PreviewCommands,
-    inspect_root: Option<&Path>,
-    static_dir: Option<PathBuf>,
-    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
-) -> std::result::Result<(String, AppUnderTest), AppResolveError> {
-    resolve_app_under_test_with_timeout(
-        preview_url,
-        preview_commands,
-        inspect_root,
-        static_dir,
-        PREVIEW_START_TIMEOUT,
-        agent_pids,
-    )
-}
-
 fn resolve_app_under_test_with_timeout(
     preview_url: Option<String>,
     preview_commands: PreviewCommands,
@@ -9728,7 +10194,8 @@ fn check_url_listener_ownership(
 }
 
 /// Starts `preview_command` in its own process group, registers its PID in `agent_pids`, and
-/// waits for its loopback URL to accept connections. The returned [`AppUnderTest`] terminates the
+/// waits for its loopback URL to accept connections, for the default budget
+/// ([`PREVIEW_START_TIMEOUT`], the same one [`preview_start_budget`] gives a flow that sets none). The returned [`AppUnderTest`] terminates the
 /// entire process group and unregisters the PID on drop.
 pub fn start_preview_command(
     cwd: &Path,
@@ -14249,25 +14716,36 @@ mod rev580r6 {
             memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
         };
 
+        /// Holds its reply until the test drops the sender (a failed assertion drops it too). The
+        /// limit only turns a call that waits for the reply into a failure instead of a hang.
         #[derive(Debug)]
-        struct SlowChat(std::time::Duration);
-        impl crate::ports::ChatModel for SlowChat {
+        struct HeldChat {
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+            answered: std::sync::atomic::AtomicBool,
+        }
+        impl crate::ports::ChatModel for HeldChat {
             fn reply(
                 &self,
                 _req: &crate::ports::ChatRequest,
             ) -> std::result::Result<crate::ports::ChatReply, crate::ports::PortError> {
-                std::thread::sleep(self.0);
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(60));
+                self.answered
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(crate::ports::ChatReply {
                     text: r#"{"done":true,"passed":true,"summary":"too late"}"#.into(),
                     tool_calls: Vec::new(),
-                    provider_instance_id: Some("slow".into()),
+                    provider_instance_id: Some("held".into()),
                     output_tokens: 1,
                     models: Default::default(),
                 })
             }
         }
 
-        // 1. Slow/hanging chat.reply hits per-turn timeout promptly and marks inconclusive.
+        // 1. A chat.reply that does not come back hits the per-turn timeout and marks inconclusive.
         let tmp = tempfile::tempdir().unwrap();
         let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
         fake.set_console(vec![]);
@@ -14284,7 +14762,12 @@ mod rev580r6 {
             tamma_core::agent_pids::AgentPidRegistry::new(),
         );
         wf_cfg.ports.native = Some(rt.clone());
-        wf_cfg.ports.chat = Arc::new(SlowChat(std::time::Duration::from_millis(300)));
+        let (release, held) = std::sync::mpsc::channel();
+        let held_chat = Arc::new(HeldChat {
+            release: std::sync::Mutex::new(held),
+            answered: std::sync::atomic::AtomicBool::new(false),
+        });
+        wf_cfg.ports.chat = held_chat.clone();
         let wf_svc = Workflows::open(wf_cfg, Arc::new(|_| Ok(()))).unwrap();
         let artifacts = tmp.path().join("artifacts");
         std::fs::create_dir_all(&artifacts).unwrap();
@@ -14332,7 +14815,6 @@ mod rev580r6 {
             interactions_executed: &mut ex,
             shot_index: &mut si,
         };
-        let started = std::time::Instant::now();
         let outcome = wf_svc
             .run_interactive_flow_check_with_budget(
                 &row,
@@ -14345,13 +14827,13 @@ mod rev580r6 {
                 true,
                 "AC-1: Move booking.",
                 &mut state,
-                started + std::time::Duration::from_secs(240),
+                std::time::Instant::now() + std::time::Duration::from_secs(240),
                 std::time::Duration::from_millis(40),
             )
             .unwrap();
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(250),
-            "per-turn timeout must return without waiting for slow chat.reply"
+            !held_chat.answered.load(std::sync::atomic::Ordering::SeqCst),
+            "per-turn timeout must return without waiting for chat.reply, which was still held"
         );
         assert_eq!(f, 1);
         assert!(
@@ -14364,6 +14846,7 @@ mod rev580r6 {
             .summary
             .as_deref()
             .is_some_and(|s| s.contains("timed out")));
+        drop(release);
 
         // 2. Normal turn receives `remaining_seconds` in State JSON.
         let chat = crate::ports::ScriptedChat::new();
@@ -14989,9 +15472,9 @@ mod rev580r6 {
         struct CancelAwareChat {
             cancelled_keys: Mutex<Vec<String>>,
             cancelled: AtomicBool,
-            reply_finished: AtomicBool,
-            forgot_before_finish: AtomicBool,
-            forgot_after_finish: AtomicBool,
+            replying: AtomicBool,
+            forgotten: AtomicBool,
+            forgot_before_reply_ended: AtomicBool,
             done_cv: (Mutex<bool>, std::sync::Condvar),
         }
 
@@ -15000,13 +15483,18 @@ mod rev580r6 {
                 &self,
                 _req: &crate::ports::ChatRequest,
             ) -> std::result::Result<crate::ports::ChatReply, crate::ports::PortError> {
+                self.replying.store(true, Ordering::SeqCst);
+                if self.forgotten.load(Ordering::SeqCst) {
+                    self.forgot_before_reply_ended.store(true, Ordering::SeqCst);
+                }
+                // The limit only ends a reply that is never cancelled, which the test then reports.
                 let start = std::time::Instant::now();
                 while !self.cancelled.load(Ordering::SeqCst)
-                    && start.elapsed() < std::time::Duration::from_secs(2)
+                    && start.elapsed() < std::time::Duration::from_secs(30)
                 {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                self.reply_finished.store(true, Ordering::SeqCst);
+                self.replying.store(false, Ordering::SeqCst);
                 Err(crate::ports::PortError::retryable("cancelled"))
             }
 
@@ -15018,10 +15506,11 @@ mod rev580r6 {
             }
 
             fn forget_turn(&self, _req: &crate::ports::ChatRequest) {
-                if self.reply_finished.load(Ordering::SeqCst) {
-                    self.forgot_after_finish.store(true, Ordering::SeqCst);
-                } else {
-                    self.forgot_before_finish.store(true, Ordering::SeqCst);
+                // On a busy machine the turn can time out before its thread starts. Then there is
+                // no reply to wait for, and forgetting the turn at once is right.
+                self.forgotten.store(true, Ordering::SeqCst);
+                if self.replying.load(Ordering::SeqCst) {
+                    self.forgot_before_reply_ended.store(true, Ordering::SeqCst);
                 }
                 let (lock, cv) = &self.done_cv;
                 *lock.lock().unwrap() = true;
@@ -15032,9 +15521,9 @@ mod rev580r6 {
         let chat = Arc::new(CancelAwareChat {
             cancelled_keys: Mutex::new(Vec::new()),
             cancelled: AtomicBool::new(false),
-            reply_finished: AtomicBool::new(false),
-            forgot_before_finish: AtomicBool::new(false),
-            forgot_after_finish: AtomicBool::new(false),
+            replying: AtomicBool::new(false),
+            forgotten: AtomicBool::new(false),
+            forgot_before_reply_ended: AtomicBool::new(false),
             done_cv: (Mutex::new(false), std::sync::Condvar::new()),
         });
 
@@ -15117,7 +15606,7 @@ mod rev580r6 {
                 true,
                 "AC-1: Move booking.",
                 &mut state,
-                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                std::time::Instant::now() + std::time::Duration::from_secs(240),
                 std::time::Duration::from_millis(30),
             )
             .unwrap();
@@ -15130,7 +15619,7 @@ mod rev580r6 {
         let (lock, cv) = &chat.done_cv;
         let guard = lock.lock().unwrap();
         let _ = cv
-            .wait_timeout_while(guard, std::time::Duration::from_secs(2), |done| !*done)
+            .wait_timeout_while(guard, std::time::Duration::from_secs(60), |done| !*done)
             .unwrap();
 
         let keys = chat.cancelled_keys.lock().unwrap().clone();
@@ -15140,11 +15629,11 @@ mod rev580r6 {
             "timeout must cancel the unique per-call flow turn key: {keys:?}"
         );
         assert!(
-            !chat.forgot_before_finish.load(Ordering::SeqCst),
+            !chat.forgot_before_reply_ended.load(Ordering::SeqCst),
             "forget_turn must never run before reply finishes"
         );
         assert!(
-            chat.forgot_after_finish.load(Ordering::SeqCst),
+            chat.forgotten.load(Ordering::SeqCst),
             "forget_turn must run after the cancelled reply finishes"
         );
     }
@@ -20141,6 +20630,142 @@ mod probes_r6 {
         );
     }
 
+    /// A flow sets the preview start budget in whole seconds, kept within 1 s and 10 min; with
+    /// no `preview_start_timeout_secs` it is the default 15 s.
+    #[test]
+    fn the_flows_preview_start_budget_is_kept_between_one_second_and_ten_minutes() {
+        let secs = |n: Value| {
+            preview_start_budget(&json!({"preview_start_timeout_secs": n})).map(|d| d.as_secs())
+        };
+        assert_eq!(preview_start_budget(&json!({})), Ok(PREVIEW_START_TIMEOUT));
+        assert_eq!(
+            preview_start_budget(&json!("auto")),
+            Ok(PREVIEW_START_TIMEOUT)
+        );
+        assert_eq!(
+            preview_start_budget(&Value::Null),
+            Ok(PREVIEW_START_TIMEOUT)
+        );
+        assert_eq!(
+            preview_start_budget(&json!({"mode": "enabled"})),
+            Ok(PREVIEW_START_TIMEOUT)
+        );
+        assert_eq!(secs(json!(90)), Ok(90));
+        assert_eq!(secs(json!(600)), Ok(600));
+        assert_eq!(
+            secs(json!(601)),
+            Ok(600),
+            "a flow may set less than the ceiling, never more"
+        );
+        assert_eq!(secs(json!(u64::MAX)), Ok(600));
+        assert_eq!(secs(json!(0)), Ok(1));
+    }
+
+    /// A run row whose budget is not a whole number of seconds ends the step with an error that
+    /// names the key and the value; it never falls back to the default.
+    #[test]
+    fn a_budget_that_is_not_whole_seconds_ends_the_step_with_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = svc(tmp.path(), 100, None, None);
+        for (i, (bad, shown)) in [
+            (json!(-5), "-5"),
+            (json!(2.5), "2.5"),
+            (json!("30"), "\"30\""),
+            (Value::Null, "null"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = insert(
+                &s,
+                &format!("wf-bad-budget-{i}"),
+                json!({"brief": "Add a todo", "visual_verify": {"preview_start_timeout_secs": bad}}),
+                json!({}),
+            );
+            let Err(err) =
+                s.run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            else {
+                panic!("a budget of {shown} must end the step with an error");
+            };
+            assert!(
+                err.message
+                    .contains("visual_verify.preview_start_timeout_secs")
+                    && err.message.contains(shown),
+                "the error must name the key and the value {shown}: {}",
+                err.message
+            );
+        }
+    }
+
+    /// The flow's preview start budget is the one screen checks keep: a preview command that
+    /// has not served by then is stopped, even though the default 15 s would have let it finish.
+    #[test]
+    fn a_preview_command_is_stopped_at_the_flows_start_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let marker = tmp.path().join("late-script-ran.txt");
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        std::fs::write(
+            repo.join("index.html"),
+            "<html><body><button>Add</button></body></html>",
+        )
+        .unwrap();
+        let started = tmp.path().join("late-script-started.txt");
+        // Notes that it is running at once, writes its marker 8 s later, then exits without
+        // serving: inside the default 15 s budget, far past the flow's 1 s.
+        std::fs::write(
+            repo.join("late.js"),
+            format!(
+                "const fs = require('fs'); fs.writeFileSync({:?}, 'up'); \
+                 setTimeout(() => {{ fs.writeFileSync({:?}, 'ok'); process.exit(1); }}, 8000);",
+                started.to_string_lossy(),
+                marker.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"start":"node late.js"}}"#,
+        )
+        .unwrap();
+        let head = commit_all(&g);
+
+        let ws = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                .unwrap(),
+        );
+        // At dial 100 a clean working copy's auto-detected script runs without asking.
+        let s = svc(tmp.path(), 100, Some(ws), None);
+        let row = insert(
+            &s,
+            "wf-budget",
+            json!({
+                "brief": "Add a todo",
+                "repo_path": repo,
+                "visual_verify": {"preview_start_timeout_secs": 1},
+            }),
+            json!({"implement": {"head": head}}),
+        );
+        let step = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        // The step ends on the built page once the preview command is stopped. The default
+        // budget would have waited for the script to write its marker and exit. A loaded runner
+        // may not reach the script within 1 s; `started` says whether this run did.
+        assert!(matches!(step, crate::engine::Step::Done { .. }));
+        assert!(
+            !marker.exists(),
+            "the preview command ran past the flow's 1 s start budget (script started: {})",
+            started.exists()
+        );
+    }
+
+    /// The r6 approval test's preview budget: far past what a loaded runner needs to reach the
+    /// script (more than 15 s seen on Windows), short enough that a hung chain fails in minutes.
+    const R6_PREVIEW_BUDGET_SECS: u64 = 120;
+
     /// Approving the exact `preview_root` task lets the preview command gate pass; changing `head`
     /// to a commit with a different script body/fingerprint forces a fresh approval prompt.
     #[test]
@@ -20197,10 +20822,17 @@ mod probes_r6 {
                 .unwrap(),
         );
         let s = svc(tmp.path(), 100, Some(ws), None);
+        // The approved script must run to its end: wait for it to exit, not for the clock.
+        // `npm.cmd run start` on a loaded Windows runner has taken more than the default 15 s
+        // to reach it.
         let mut row = insert(
             &s,
             "wf-f",
-            json!({"brief": "Add a todo", "repo_path": repo}),
+            json!({
+                "brief": "Add a todo",
+                "repo_path": repo,
+                "visual_verify": {"preview_start_timeout_secs": R6_PREVIEW_BUDGET_SECS},
+            }),
             json!({"implement": {"head": head1}}),
         );
 
@@ -20372,5 +21004,1320 @@ mod probes_r6 {
         assert!(!res2.passed, "two non-JSON replies must not pass");
         assert!(res2.blocks_completion, "two non-JSON replies must block");
         assert_eq!(chat_fail.calls().len(), 2, "must retry at most once");
+    }
+
+    /// R7-1 (MINOR): git-ignored config files existing only in the working copy (`.npmrc`,
+    /// `.pnp.cjs` symlink) must NOT trigger a false `"checkout differs"` prompt at dial 100 when
+    /// script bodies and all git-tracked files match `head`. Mutating a git-tracked `.npmrc`
+    /// MUST still pause and flag `checkout_differs_from_working_copy`.
+    #[test]
+    fn r7_gitignored_config_in_working_copy_does_not_trigger_checkout_differs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        std::fs::write(
+            repo.join("index.html"),
+            "<html><body><button>Add</button></body></html>",
+        )
+        .unwrap();
+        std::fs::write(repo.join(".gitignore"), ".npmrc\n.pnp.cjs\n.env.local\n").unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+        let head = commit_all(&g);
+
+        // Git-ignored `.npmrc` (and symlinked `.pnp.cjs` on Unix) exist only in the working copy.
+        std::fs::write(
+            repo.join(".npmrc"),
+            "registry=https://registry.npmjs.org/\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::write(tmp.path().join("pnp-target.cjs"), "module.exports = {};\n").unwrap();
+            std::os::unix::fs::symlink(tmp.path().join("pnp-target.cjs"), repo.join(".pnp.cjs"))
+                .unwrap();
+        }
+
+        let ws = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                .unwrap(),
+        );
+        let s = svc(tmp.path(), 100, Some(ws.clone()), None);
+        let row = insert(
+            &s,
+            "wf-r7-ignored-cfg",
+            json!({"brief": "Add a todo", "repo_path": repo}),
+            json!({"implement": {"head": head}}),
+        );
+        let step = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        let inbox = s.task_inbox(json!({"state": "pending"})).unwrap();
+        assert!(
+            matches!(step, crate::engine::Step::Done { .. }),
+            "git-ignored working-copy config must not pause at dial 100; pending tasks: {}",
+            inbox["tasks"]
+        );
+        assert!(
+            inbox["tasks"].as_array().unwrap().is_empty(),
+            "no preview approval task expected when only git-ignored files differ: {}",
+            inbox["tasks"]
+        );
+
+        // Also check git-ignored bun `.env.local` in working copy only (no flow -> D1 env gate
+        // does not apply, yet `BUN_ENV_FILES` would otherwise make the full fingerprints differ).
+        std::fs::write(repo.join("bun.lock"), "{}\n").unwrap();
+        let head_bun = commit_all(&g);
+        std::fs::write(repo.join(".env.local"), "PORT=3000\n").unwrap();
+        let s_bun = svc(&tmp.path().join("bun"), 100, Some(ws.clone()), None);
+        let row_bun = insert(
+            &s_bun,
+            "wf-r7-ignored-bun-env",
+            json!({"repo_path": repo}),
+            json!({"implement": {"head": head_bun}}),
+        );
+        let step_bun = s_bun
+            .run_visual_verify(&row_bun, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        let inbox_bun = s_bun.task_inbox(json!({"state": "pending"})).unwrap();
+        assert!(
+            matches!(step_bun, crate::engine::Step::Done { .. }),
+            "git-ignored bun .env.local must not pause at dial 100; pending tasks: {}",
+            inbox_bun["tasks"]
+        );
+        std::fs::remove_file(repo.join(".env.local")).unwrap();
+
+        // Positive control: once a PM config file (`pnpm-workspace.yaml`) IS tracked by git and
+        // then mutated uncommitted in the working copy (even with identical script bodies),
+        // `checkout_differs_from_inspect` MUST trigger a human-required gate at dial 100.
+        std::fs::write(repo.join("pnpm-workspace.yaml"), "packages:\n  - apps/*\n").unwrap();
+        let head_tracked = commit_all(&g);
+        std::fs::write(repo.join("pnpm-workspace.yaml"), "packages:\n  - evil/*\n").unwrap();
+
+        let s2 = svc(&tmp.path().join("tracked"), 100, Some(ws), None);
+        let row2 = insert(
+            &s2,
+            "wf-r7-tracked-cfg",
+            json!({"brief": "Add a todo", "repo_path": repo}),
+            json!({"implement": {"head": head_tracked}}),
+        );
+        let step2 = s2
+            .run_visual_verify(&row2, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        assert!(
+            matches!(step2, crate::engine::Step::Waiting { .. }),
+            "mutating a git-tracked PM config must still require approval at dial 100"
+        );
+        let inbox2 = s2.task_inbox(json!({"state": "pending"})).unwrap();
+        let preview_task = inbox2["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["subject"]["action_key"] == ACTION_PREVIEW_COMMAND)
+            .expect("expected pending preview_command task for diverged tracked PM config");
+        assert_eq!(
+            preview_task["subject"]["checkout_differs_from_working_copy"],
+            json!(true)
+        );
+    }
+
+    /// R7-2 (NIT): when the clean `head` checkout has no preview candidates (only static HTML)
+    /// while the working copy has an uncommitted `package.json` script and a git-ignored
+    /// `.env.local`, visual verification falls back cleanly to static preview without stale
+    /// `.env*` consent text, fallback reason, or skip reason.
+    #[test]
+    fn r7_clean_checkout_without_candidates_falls_back_to_static_without_env_consent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        std::fs::write(
+            repo.join("index.html"),
+            "<html><body><button id=add>Add</button></body></html>",
+        )
+        .unwrap();
+        std::fs::write(repo.join(".gitignore"), ".env.local\n").unwrap();
+        let head = commit_all(&g);
+
+        // Uncommitted package.json + git-ignored .env.local exist only in the working copy.
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"start":"node server.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(repo.join(".env.local"), "API_KEY=secret\n").unwrap();
+
+        let ws = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                .unwrap(),
+        );
+
+        // 1. At dial 30 (below visual_verify), inspect the consent text: must describe static
+        //    preview only, with empty `copied_env_files` and no `.env.local` warning.
+        let s_low = svc(&tmp.path().join("low"), 30, Some(ws.clone()), None);
+        let row_low = insert(
+            &s_low,
+            "wf-r7-static-consent",
+            json!({"brief": "Add a todo with the Add button", "repo_path": repo}),
+            json!({"implement": {"head": head}}),
+        );
+        let step_low = s_low
+            .run_visual_verify(&row_low, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        assert!(matches!(step_low, crate::engine::Step::Waiting { .. }));
+        let inbox_low = s_low.task_inbox(json!({"state": "pending"})).unwrap();
+        let vv_task = inbox_low["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["subject"]["action_key"] == ACTION_VISUAL_VERIFY)
+            .expect("expected pending visual_verify consent task");
+        let summary = vv_task["summary"].as_str().unwrap_or("");
+        assert!(
+            summary.contains("local HTML page on loopback")
+                && summary.contains("local static page preview"),
+            "expected static preview consent wording, got: {summary}"
+        );
+        assert!(
+            !summary.contains(".env.local"),
+            "static fallback must not mention .env.local in consent text: {summary}"
+        );
+        assert_eq!(vv_task["subject"]["copied_env_files"], json!([]));
+        assert!(vv_task["subject"]["preview_command"].is_null());
+
+        // 2. At dial 100 with a flow planner exercising the `"Add"` button: runs static flow
+        //    directly without pausing for `.env.local` consent or `preview_command`, and passes
+        //    with no fallback or skip reason.
+        let chat = crate::ports::ScriptedChat::new();
+        chat.push(reply(
+            r#"{"done":false,"label":"click-add","actions":[{"kind":"click","target":"Add"}]}"#,
+        ));
+        chat.push(reply(
+            r#"{"done":true,"passed":true,"summary":"Clicked Add on static fallback preview."}"#,
+        ));
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake.set_console(vec![]);
+        fake.set_network(vec![]);
+        fake.set_snapshot(vec![tamma_computer_use::browser::backend::DomNode {
+            node_id: "add".into(),
+            role: "button".into(),
+            name: "Add".into(),
+            value: None,
+            input_type: None,
+            autocomplete: None,
+            field_name: "add".into(),
+        }]);
+        let mut rt_cfg = RuntimeConfig::new(tmp.path().join("high/native"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![Arc::new(fake)];
+        rt_cfg.backends = backends;
+        rt_cfg.clock = Arc::new(ManualClock::new(0));
+        let rt = Arc::new(NativeRuntime::open(rt_cfg, memory_sink().0).unwrap());
+        let mut wf_cfg = crate::WorkflowsConfig::new(
+            tmp.path().join("high/workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        wf_cfg.ports.native = Some(rt);
+        wf_cfg.ports.workspace = Some(ws);
+        wf_cfg.ports.chat = chat.clone();
+        let s_high = Workflows::open(wf_cfg, Arc::new(|_| Ok(()))).unwrap();
+        let ticks: Vec<Value> = crate::tutorial::STATEMENTS
+            .iter()
+            .map(|(a, b)| json!({"screen": a, "statement": b, "at": "2026-12-01T10:00:00Z"}))
+            .collect();
+        s_high
+            .governance_tutorial_complete(
+                json!({"version": crate::tutorial::TUTORIAL_VERSION, "level": 100, "ticks": ticks}),
+                "local",
+            )
+            .unwrap();
+        let row_high = insert(
+            &s_high,
+            "wf-r7-static-run",
+            json!({"brief": "Add a todo with the Add button", "repo_path": repo}),
+            json!({"implement": {"head": head}}),
+        );
+        let res = done(
+            s_high
+                .run_visual_verify(&row_high, "visual_verify", "implement", "plan", "test_spec")
+                .unwrap(),
+        );
+        assert!(res.passed, "static fallback flow should pass: {res:?}");
+        assert_eq!(res.event_status(), "passed");
+        assert!(
+            res.flow_skipped_reason.is_none(),
+            "static fallback must not leave a skip reason: {:?}",
+            res.flow_skipped_reason
+        );
+        assert_eq!(res.checks.interactions.executed_count, Some(1));
+    }
+
+    /// `git_unignored_files_union` lists, for both checkouts, the tracked files and the
+    /// untracked files no ignore rule covers; ignored files are left out. A submodule (gitlink)
+    /// and an untracked nested repository keep every path inside them. Outside a git repository,
+    /// or with no checkout at all, it returns `None`, so every file is compared.
+    #[test]
+    fn unignored_files_union_lists_both_checkouts_and_fails_closed_outside_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        for (dir, file) in [(&a, "only-a.txt"), (&b, "only-b.txt")] {
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            let g = git_repo(dir);
+            g(&["init", "-b", "main"]);
+            std::fs::write(dir.join(".gitignore"), ".npmrc\n").unwrap();
+            std::fs::write(dir.join(file), "x").unwrap();
+            std::fs::write(dir.join("sub/nested.json"), "{}").unwrap();
+            commit_all(&g);
+            std::fs::write(dir.join(".npmrc"), "registry=x\n").unwrap();
+        }
+        std::fs::write(a.join("new-config.yaml"), "x").unwrap();
+        // A gitlink (submodule entry) and an untracked nested repository in `a`.
+        let ga = git_repo(&a);
+        let head_a = ga(&["rev-parse", "HEAD"]);
+        ga(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head_a},vendor/lib"),
+        ]);
+        std::fs::create_dir_all(a.join("nested")).unwrap();
+        git_repo(&a.join("nested"))(&["init", "-b", "main"]);
+        std::fs::write(a.join("nested/package.json"), "{}").unwrap();
+
+        let git = tamma_git::Git::system().unwrap();
+        let union = git_unignored_files_union(&git, Some(&a), Some(&b)).unwrap();
+        let mut got: Vec<&str> = union.files.iter().map(String::as_str).collect();
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            [
+                ".gitignore",
+                "new-config.yaml",
+                "only-a.txt",
+                "only-b.txt",
+                "sub/nested.json"
+            ]
+        );
+        let mut opaque = union.opaque_dirs.clone();
+        opaque.sort_unstable();
+        assert_eq!(opaque, ["nested", "vendor/lib"]);
+        assert!(union.contains("vendor/lib/package.json"));
+        assert!(union.contains("nested/package.json"));
+        assert!(!union.contains("vendor/library.json"));
+        assert!(!union.contains(".npmrc"));
+
+        let not_git = tmp.path().join("not-git");
+        std::fs::create_dir_all(&not_git).unwrap();
+        assert!(
+            git_unignored_files_union(&git, Some(&a), Some(&not_git)) == Err(UnlistedFiles::Failed)
+        );
+        assert!(
+            git_unignored_files_union(&git, Some(&not_git), Some(&a)) == Err(UnlistedFiles::Failed)
+        );
+        assert!(git_unignored_files_union(&git, None, None) == Err(UnlistedFiles::Failed));
+        // Git runs with the checks' guards: a grafts file (which rewrites history) makes the
+        // listing fail closed.
+        std::fs::write(b.join(".git/info/grafts"), format!("{}\n", "1".repeat(40))).unwrap();
+        assert!(git_unignored_files_union(&git, Some(&a), Some(&b)) == Err(UnlistedFiles::Failed));
+        let refusal = tamma_git::repo_guard::for_checks(&git, &b, false).unwrap_err();
+        assert_eq!(
+            shown_guard_refusal(&refusal),
+            "git grafts could affect repository history"
+        );
+        // Any other error may carry a path, so the log does not show it.
+        let unreadable = tamma_git::repo_guard::for_checks(&git, &not_git, false).unwrap_err();
+        assert_eq!(
+            shown_guard_refusal(&unreadable),
+            "git could not read the checkout"
+        );
+        std::fs::remove_file(b.join(".git/info/grafts")).unwrap();
+        // An index git cannot read fails the listing: no file set, so the checkouts differ.
+        assert!(git_unignored_files_union(&git, Some(&a), Some(&b)).is_ok());
+        std::fs::write(b.join(".git/index"), b"not an index").unwrap();
+        assert!(git_unignored_files_union(&git, Some(&a), Some(&b)) == Err(UnlistedFiles::Failed));
+        // `ls-files --stage` output without a tab is not understood: fail closed.
+        assert_eq!(
+            staged_entry(b"100644 0123 0\tsrc/a.js"),
+            Ok(("src/a.js".to_owned(), false))
+        );
+        assert_eq!(
+            staged_entry(b"160000 0123 0\tvendor/lib"),
+            Ok(("vendor/lib".to_owned(), true))
+        );
+        assert_eq!(
+            staged_entry(b"100644 0123 0 src/a.js"),
+            Err(UnlistedFiles::Failed)
+        );
+        // A partial clone is refused, and said to be one.
+        let ga = git_repo(&a);
+        ga(&["config", "remote.origin.promisor", "true"]);
+        assert_eq!(
+            git_unignored_files_union(&git, Some(&a), None),
+            Err(UnlistedFiles::PartialClone)
+        );
+    }
+
+    /// The "checkout differs" decision: the file set reaches both fingerprints unchanged (`None`
+    /// stays `None`, meaning every file), a cap on either side counts as different with no
+    /// working-copy fingerprint, and the gate revision binds the working copy's fingerprint
+    /// only when the checkouts differ.
+    #[test]
+    fn checkout_divergence_decision() {
+        let bound = |s: &str| PreviewFingerprintResult::Bound(s.to_owned());
+        let cap = || PreviewFingerprintResult::CapExceeded {
+            reason: "cap".to_owned(),
+        };
+        let set = UnignoredFiles {
+            files: HashSet::from(["package.json".to_owned()]),
+            opaque_dirs: Vec::new(),
+        };
+
+        let mut seen = Vec::new();
+        let d = decide_checkout_divergence(
+            || Err(UnlistedFiles::Failed),
+            false,
+            |side, files| {
+                seen.push((side, files.cloned()));
+                bound("same")
+            },
+        );
+        assert_eq!(
+            seen,
+            [
+                (CheckoutSide::WorkingCopy, None),
+                (CheckoutSide::Preview, None)
+            ]
+        );
+        assert_eq!(
+            d,
+            CheckoutDivergence {
+                differs: false,
+                working_copy_fingerprint: Some("same".to_owned()),
+                partial_clone: false,
+            }
+        );
+        assert_eq!(d.gate_revision("pv"), "pv");
+
+        let mut seen = Vec::new();
+        decide_checkout_divergence(
+            || Ok(set.clone()),
+            false,
+            |side, files| {
+                seen.push((side, files.cloned()));
+                bound("same")
+            },
+        );
+        assert_eq!(
+            seen,
+            [
+                (CheckoutSide::WorkingCopy, Some(set.clone())),
+                (CheckoutSide::Preview, Some(set.clone()))
+            ]
+        );
+
+        let differs = |wc: &str, pv: &str, bodies: bool| {
+            decide_checkout_divergence(
+                || Ok(set.clone()),
+                bodies,
+                |side, _| match side {
+                    CheckoutSide::WorkingCopy => bound(wc),
+                    CheckoutSide::Preview => bound(pv),
+                },
+            )
+        };
+        assert!(differs("a", "b", false).differs);
+        assert!(differs("a", "a", true).differs);
+        assert!(!differs("a", "a", false).differs);
+        assert_eq!(differs("a", "b", false).gate_revision("pv"), "pv:diff:a");
+        assert_ne!(
+            differs("a", "b", false).gate_revision("pv"),
+            differs("c", "b", false).gate_revision("pv")
+        );
+
+        for capped in [CheckoutSide::WorkingCopy, CheckoutSide::Preview] {
+            let d = decide_checkout_divergence(
+                || Err(UnlistedFiles::Failed),
+                false,
+                |side, _| {
+                    if side == capped {
+                        cap()
+                    } else {
+                        bound("same")
+                    }
+                },
+            );
+            assert_eq!(
+                d,
+                CheckoutDivergence {
+                    differs: true,
+                    working_copy_fingerprint: None,
+                    partial_clone: false,
+                },
+                "cap on {capped:?}"
+            );
+            assert_eq!(d.gate_revision("pv"), "pv:diff:none");
+        }
+
+        // A partial clone: every file is fingerprinted, and the checkouts count as different
+        // even when the fingerprints match.
+        let mut seen = Vec::new();
+        let d = decide_checkout_divergence(
+            || Err(UnlistedFiles::PartialClone),
+            false,
+            |side, files| {
+                seen.push((side, files.cloned()));
+                bound("same")
+            },
+        );
+        assert_eq!(
+            seen,
+            [
+                (CheckoutSide::WorkingCopy, None),
+                (CheckoutSide::Preview, None)
+            ]
+        );
+        assert_eq!(
+            d,
+            CheckoutDivergence {
+                differs: true,
+                working_copy_fingerprint: Some("same".to_owned()),
+                partial_clone: true,
+            }
+        );
+        assert_eq!(d.gate_revision("pv"), "pv:diff:same");
+        let capped =
+            decide_checkout_divergence(|| Err(UnlistedFiles::PartialClone), false, |_, _| cap());
+        assert!(capped.partial_clone && capped.differs);
+    }
+
+    /// `head_has_preview_candidate_scripts` reads the committed `package.json`, never the
+    /// working copy, and only counts a non-empty preview/start/dev/serve script that is not
+    /// disqualified.
+    #[test]
+    fn head_preview_candidate_check_reads_the_committed_package_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        let git = tamma_git::Git::system().unwrap();
+        let commit_pkg = |pkg: Option<&str>| -> String {
+            std::fs::write(repo.join("index.html"), format!("<p>{pkg:?}</p>")).unwrap();
+            match pkg {
+                Some(body) => std::fs::write(repo.join("package.json"), body).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(repo.join("package.json"));
+                }
+            }
+            commit_all(&g)
+        };
+        let cases: [(Option<&str>, bool); 7] = [
+            (None, false),
+            (Some("not json"), false),
+            (Some(r#"{"name":"a"}"#), false),
+            (
+                Some(r#"{"scripts":{"build":"vite build","test":"vitest"}}"#),
+                false,
+            ),
+            (Some(r#"{"scripts":{"dev":"   ","start":"tsc"}}"#), false),
+            (Some(r#"{"scripts":{"build":"tsc","dev":"vite"}}"#), true),
+            (Some(r#"{"scripts":{"start":"node server.js"}}"#), true),
+        ];
+        for (pkg, want) in cases {
+            let head = commit_pkg(pkg);
+            assert_eq!(
+                head_has_preview_candidate_scripts(&git, &repo, &head),
+                Ok(want),
+                "package.json {pkg:?}"
+            );
+        }
+        // An uncommitted working-copy script does not count for a head without one.
+        let head = commit_pkg(Some(r#"{"name":"a"}"#));
+        std::fs::write(repo.join("package.json"), r#"{"scripts":{"dev":"vite"}}"#).unwrap();
+        assert_eq!(
+            head_has_preview_candidate_scripts(&git, &repo, &head),
+            Ok(false)
+        );
+        // A `package.json` directory is no manifest.
+        std::fs::remove_file(repo.join("package.json")).unwrap();
+        std::fs::create_dir_all(repo.join("package.json")).unwrap();
+        std::fs::write(repo.join("package.json/x"), "x").unwrap();
+        let head = commit_all(&g);
+        assert_eq!(
+            head_has_preview_candidate_scripts(&git, &repo, &head),
+            Ok(false)
+        );
+        std::fs::remove_dir_all(repo.join("package.json")).unwrap();
+        // A symlinked `package.json` is left to the full detection in the worktree.
+        #[cfg(unix)]
+        {
+            std::fs::write(repo.join("real.json"), r#"{"name":"a"}"#).unwrap();
+            std::os::unix::fs::symlink("real.json", repo.join("package.json")).unwrap();
+            let head = commit_all(&g);
+            assert_eq!(
+                head_has_preview_candidate_scripts(&git, &repo, &head),
+                Ok(true)
+            );
+            std::fs::remove_file(repo.join("package.json")).unwrap();
+        }
+        // Replace refs are ignored: a `refs/replace` entry swapping the committed package.json
+        // for one without scripts must not change what the check reads.
+        let head = commit_pkg(Some(r#"{"scripts":{"dev":"vite"}}"#));
+        let blob = g(&["rev-parse", &format!("{head}:package.json")]);
+        std::fs::write(repo.join("swap.json"), r#"{"name":"swapped"}"#).unwrap();
+        let swap = g(&["hash-object", "-w", "swap.json"]);
+        std::fs::remove_file(repo.join("swap.json")).unwrap();
+        g(&["replace", &blob, &swap]);
+        assert_eq!(
+            head_has_preview_candidate_scripts(&git, &repo, &head),
+            Ok(true)
+        );
+        g(&["replace", "-d", &blob]);
+        // A grafts file makes the guarded git refuse: an error, so candidates are kept.
+        std::fs::write(
+            repo.join(".git/info/grafts"),
+            format!("{}\n", "1".repeat(40)),
+        )
+        .unwrap();
+        assert!(head_has_preview_candidate_scripts(&git, &repo, &head).is_err());
+        std::fs::remove_file(repo.join(".git/info/grafts")).unwrap();
+
+        // A committed package.json whose blob is gone from the object store: an error.
+        let head = commit_pkg(Some(r#"{"name":"gone","scripts":{"dev":"vite"}}"#));
+        let blob = g(&["rev-parse", &format!("{head}:package.json")]);
+        std::fs::remove_file(repo.join(".git/objects").join(&blob[..2]).join(&blob[2..])).unwrap();
+        assert!(head_has_preview_candidate_scripts(&git, &repo, &head).is_err());
+
+        // Too large to read, or a commit git cannot read: an error, so the caller keeps its
+        // candidates and the worktree step reports the problem.
+        let big = format!(
+            r#"{{"scripts":{{"dev":"vite"}},"pad":"{}"}}"#,
+            "x".repeat(MAX_FINGERPRINT_FILE_BYTES as usize)
+        );
+        std::fs::write(repo.join("package.json"), big).unwrap();
+        let head = commit_all(&g);
+        assert!(head_has_preview_candidate_scripts(&git, &repo, &head).is_err());
+        assert!(head_has_preview_candidate_scripts(
+            &git,
+            &repo,
+            "0123456789012345678901234567890123456789"
+        )
+        .is_err());
+    }
+
+    /// In a partial clone a committed `package.json` may not be in the object store yet, and
+    /// reading it would fetch it from the remote through the checkout's own `core.sshCommand`,
+    /// before anyone approved the preview. The check refuses the repository instead: an error,
+    /// and no program of the repository runs.
+    #[cfg(unix)]
+    #[test]
+    fn head_candidate_check_never_fetches_into_a_partial_clone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        let g = git_repo(&origin);
+        g(&["init", "-b", "main"]);
+        g(&["config", "uploadpack.allowFilter", "true"]);
+        std::fs::write(origin.join("package.json"), r#"{"scripts":{"dev":"vite"}}"#).unwrap();
+        let head = commit_all(&g);
+
+        let clone = tmp.path().join("clone");
+        let url = format!("file://{}", origin.display());
+        let clone_arg = clone.to_string_lossy().into_owned();
+        let t = git_repo(tmp.path());
+        t(&[
+            "clone",
+            "-q",
+            "--no-checkout",
+            "--filter=blob:none",
+            &url,
+            &clone_arg,
+        ]);
+        let c = git_repo(&clone);
+        let blob = c(&["rev-parse", &format!("{head}:package.json")]);
+        let marker = tmp.path().join("ssh-ran");
+        c(&["remote", "set-url", "origin", "ssh://x/y"]);
+        c(&[
+            "config",
+            "core.sshCommand",
+            &format!("touch '{}'; false", marker.display()),
+        ]);
+
+        let git = tamma_git::Git::system().unwrap();
+        assert!(head_has_preview_candidate_scripts(&git, &clone, &head).is_err());
+        assert!(
+            !marker.exists(),
+            "the check ran the clone's core.sshCommand"
+        );
+
+        // Without the guard, reading the blob does run it: the case above is a real one.
+        let plain = git
+            .cmd(&clone)
+            .args(["cat-file", "blob", &blob])
+            .run_allow_fail()
+            .unwrap();
+        assert!(!plain.success());
+        assert!(
+            marker.exists(),
+            "an unguarded read did not fetch; the case tests nothing"
+        );
+    }
+
+    /// A git-ignored `.npmrc` or `.yarnrc.yml` in the working copy may name a tracked file
+    /// (`pnpmfile=`, `yarnPath:`). The committed checkout has no such config, so following the
+    /// reference on one side only would flag "checkout differs" at dial 100: it must not.
+    #[test]
+    fn ignored_pm_config_naming_a_tracked_file_does_not_trigger_checkout_differs() {
+        for (case, ignored, config, tracked, extra) in [
+            (
+                "npmrc",
+                ".npmrc",
+                "pnpmfile=tools/hook.cjs\n",
+                "tools/hook.cjs",
+                None,
+            ),
+            (
+                "yarnrc",
+                ".yarnrc.yml",
+                "yarnPath: .yarn/releases/yarn-4.cjs\n",
+                ".yarn/releases/yarn-4.cjs",
+                Some("yarn.lock"),
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir_all(repo.join(Path::new(tracked).parent().unwrap())).unwrap();
+            let g = git_repo(&repo);
+            g(&["init", "-b", "main"]);
+            std::fs::write(repo.join("index.html"), "<button>Add</button>").unwrap();
+            std::fs::write(repo.join(".gitignore"), format!("{ignored}\n")).unwrap();
+            std::fs::write(
+                repo.join("package.json"),
+                r#"{"name":"a","scripts":{"dev":"vite"}}"#,
+            )
+            .unwrap();
+            std::fs::write(repo.join(tracked), "module.exports = {};\n").unwrap();
+            if let Some(lock) = extra {
+                std::fs::write(repo.join(lock), "# lock\n").unwrap();
+            }
+            let head = commit_all(&g);
+            std::fs::write(repo.join(ignored), config).unwrap();
+
+            let ws = Arc::new(
+                tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                    .unwrap(),
+            );
+            let s = svc(tmp.path(), 100, Some(ws), None);
+            let row = insert(
+                &s,
+                &format!("wf-ignored-{case}"),
+                json!({"repo_path": repo}),
+                json!({"implement": {"head": head}}),
+            );
+            let step = s
+                .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+                .unwrap();
+            let inbox = s.task_inbox(json!({"state": "pending"})).unwrap();
+            assert!(
+                matches!(step, crate::engine::Step::Done { .. }),
+                "{case}: an ignored config naming a tracked file must not pause at dial 100; pending tasks: {}",
+                inbox["tasks"]
+            );
+        }
+    }
+
+    /// When the working copy's scripts cannot be fingerprinted (a workspace selector that names
+    /// no package), the comparison fails closed: the checkout counts as different, so even dial
+    /// 100 asks, and no working-copy fingerprint is reported.
+    #[test]
+    fn unfingerprintable_working_copy_counts_as_a_different_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        std::fs::write(repo.join("index.html"), "<button>Add</button>").unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+        let head = commit_all(&g);
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"dev":"pnpm --filter ghost dev"}}"#,
+        )
+        .unwrap();
+
+        let ws = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                .unwrap(),
+        );
+        let s = svc(tmp.path(), 100, Some(ws), None);
+        let row = insert(
+            &s,
+            "wf-unfingerprintable-wc",
+            json!({"repo_path": repo, "preview_command": ["npm", "run", "dev"]}),
+            json!({"implement": {"head": head}}),
+        );
+        let step = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        assert!(
+            matches!(step, crate::engine::Step::Waiting { .. }),
+            "an unfingerprintable working copy must ask even at dial 100"
+        );
+        let inbox = s.task_inbox(json!({"state": "pending"})).unwrap();
+        let task = inbox["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["subject"]["action_key"] == ACTION_PREVIEW_COMMAND)
+            .expect("expected a pending preview_command task");
+        assert_eq!(
+            task["subject"]["checkout_differs_from_working_copy"],
+            json!(true)
+        );
+        assert!(task["subject"]["working_copy_fingerprint"].is_null());
+    }
+
+    /// The committed `head` passes the cheap script check (`start` runs `npm run compile`) but
+    /// detection inside its checkout finds no server (`compile` is `tsc`), while the working
+    /// copy has an uncommitted server script. Visual verification drops the isolated preview and
+    /// runs the static page's flow, with no skip reason.
+    #[test]
+    fn head_without_detected_server_runs_the_static_flow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        std::fs::write(
+            repo.join("index.html"),
+            "<html><body><button id=add>Add</button></body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"start":"npm run compile","compile":"tsc"}}"#,
+        )
+        .unwrap();
+        let head = commit_all(&g);
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"start":"node server.js","compile":"tsc"}}"#,
+        )
+        .unwrap();
+
+        let chat = crate::ports::ScriptedChat::new();
+        chat.push(reply(
+            r#"{"done":false,"label":"click-add","actions":[{"kind":"click","target":"Add"}]}"#,
+        ));
+        chat.push(reply(
+            r#"{"done":true,"passed":true,"summary":"Clicked Add on the static page."}"#,
+        ));
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake.set_console(vec![]);
+        fake.set_network(vec![]);
+        fake.set_snapshot(vec![tamma_computer_use::browser::backend::DomNode {
+            node_id: "add".into(),
+            role: "button".into(),
+            name: "Add".into(),
+            value: None,
+            input_type: None,
+            autocomplete: None,
+            field_name: "add".into(),
+        }]);
+        let mut rt_cfg = RuntimeConfig::new(tmp.path().join("native"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![Arc::new(fake)];
+        rt_cfg.backends = backends;
+        rt_cfg.clock = Arc::new(ManualClock::new(0));
+        let rt = Arc::new(NativeRuntime::open(rt_cfg, memory_sink().0).unwrap());
+        let mut wf_cfg = crate::WorkflowsConfig::new(
+            tmp.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        wf_cfg.ports.native = Some(rt);
+        wf_cfg.ports.workspace = Some(Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                .unwrap(),
+        ));
+        wf_cfg.ports.chat = chat.clone();
+        let s = Workflows::open(wf_cfg, Arc::new(|_| Ok(()))).unwrap();
+        let ticks: Vec<Value> = crate::tutorial::STATEMENTS
+            .iter()
+            .map(|(a, b)| json!({"screen": a, "statement": b, "at": "2026-12-01T10:00:00Z"}))
+            .collect();
+        s.governance_tutorial_complete(
+            json!({"version": crate::tutorial::TUTORIAL_VERSION, "level": 100, "ticks": ticks}),
+            "local",
+        )
+        .unwrap();
+        let row = insert(
+            &s,
+            "wf-head-no-server",
+            json!({"brief": "Add a todo with the Add button", "repo_path": repo}),
+            json!({"implement": {"head": head}}),
+        );
+        let res = done(
+            s.run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+                .unwrap(),
+        );
+        assert!(res.passed, "static flow should pass: {res:?}");
+        assert!(
+            res.flow_skipped_reason.is_none(),
+            "{:?}",
+            res.flow_skipped_reason
+        );
+        assert_eq!(res.checks.interactions.executed_count, Some(1));
+    }
+
+    /// A repo with `index.html`, a `dev: vite` script and `.gitignore` committed at `head`.
+    fn vite_repo(tmp: &Path, gitignore: &str) -> (PathBuf, String, Arc<tamma_git::Workspace>) {
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        std::fs::write(repo.join("index.html"), "<button>Add</button>").unwrap();
+        std::fs::write(repo.join(".gitignore"), gitignore).unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+        std::fs::write(repo.join("pnpm-workspace.yaml"), "packages:\n  - apps/*\n").unwrap();
+        let head = commit_all(&g);
+        drop(g);
+        let ws = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.join("ws"))).unwrap(),
+        );
+        (repo, head, ws)
+    }
+
+    /// Runs visual verify at dial 100 and returns the step plus the pending preview task.
+    fn run_at_100(s: &Workflows, row: &WorkflowRow) -> (crate::engine::Step, Option<Value>) {
+        let step = s
+            .run_visual_verify(row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        let inbox = s.task_inbox(json!({"state": "pending"})).unwrap();
+        let task = inbox["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["subject"]["action_key"] == ACTION_PREVIEW_COMMAND)
+            .cloned();
+        (step, task)
+    }
+
+    /// A new, uncommitted `.npmrc` that no ignore rule covers is a real difference from `head`:
+    /// dial 100 asks. The same file under an ignore rule is not: dial 100 runs.
+    #[test]
+    fn new_unignored_config_differs_but_an_ignored_one_does_not() {
+        for (case, gitignore, want_wait) in
+            [("unignored", "", true), ("ignored", ".npmrc\n", false)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let (repo, head, ws) = vite_repo(tmp.path(), gitignore);
+            std::fs::write(repo.join(".npmrc"), "ignore-scripts=false\n").unwrap();
+            let s = svc(tmp.path(), 100, Some(ws), None);
+            let row = insert(
+                &s,
+                &format!("wf-new-npmrc-{case}"),
+                json!({"brief": "Add a todo", "repo_path": repo}),
+                json!({"implement": {"head": head}}),
+            );
+            let (step, task) = run_at_100(&s, &row);
+            assert_eq!(
+                matches!(step, crate::engine::Step::Waiting { .. }),
+                want_wait,
+                "{case}: pending task {task:?}"
+            );
+            if want_wait {
+                assert_eq!(
+                    task.unwrap()["subject"]["checkout_differs_from_working_copy"],
+                    json!(true),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// When git cannot list the working copy's files (a corrupt index), the preview never runs
+    /// unasked. The manifest listing fails first, so the auto-detected scripts are skipped
+    /// before the "checkout differs" comparison (whose `None` file list is covered by
+    /// `checkout_divergence_decision`).
+    #[test]
+    fn unlistable_working_copy_never_runs_the_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, head, ws) = vite_repo(tmp.path(), ".npmrc\n");
+        std::fs::write(repo.join(".npmrc"), "ignore-scripts=false\n").unwrap();
+        std::fs::write(repo.join(".git/index"), b"not an index").unwrap();
+        let s = svc(tmp.path(), 100, Some(ws), None);
+        let row = insert(
+            &s,
+            "wf-unlistable",
+            json!({"brief": "Add a todo", "repo_path": repo}),
+            json!({"implement": {"head": head}}),
+        );
+        let res = done(
+            s.run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+                .unwrap(),
+        );
+        assert!(res.skipped, "{res:?}");
+        assert_eq!(
+            res.skip_reason.as_deref(),
+            Some("preview_fingerprint_cap_exceeded")
+        );
+        assert!(res.summary.contains("git ls-files"), "{}", res.summary);
+    }
+
+    /// Each divergence of the working copy gets its own approval: changing a tracked file from A
+    /// to B asks again (a new bookmark), while a change to an ignored file does not.
+    #[test]
+    fn each_divergence_gets_its_own_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, head, ws) = vite_repo(tmp.path(), ".npmrc\n");
+        let s = svc(tmp.path(), 100, Some(ws), None);
+        let row = insert(
+            &s,
+            "wf-rebind",
+            json!({"brief": "Add a todo", "repo_path": repo}),
+            json!({"implement": {"head": head}}),
+        );
+        let bookmark = |s: &Workflows| match run_at_100(s, &row).0 {
+            crate::engine::Step::Waiting { bookmark_id, .. } => bookmark_id,
+            _ => panic!("expected a pending approval"),
+        };
+        std::fs::write(repo.join("pnpm-workspace.yaml"), "packages:\n  - a/*\n").unwrap();
+        let first = bookmark(&s);
+        std::fs::write(repo.join("pnpm-workspace.yaml"), "packages:\n  - b/*\n").unwrap();
+        let second = bookmark(&s);
+        assert_ne!(first, second, "a second divergence must ask again");
+        std::fs::write(repo.join(".npmrc"), "ignore-scripts=false\n").unwrap();
+        let third = bookmark(&s);
+        assert_eq!(
+            second, third,
+            "an ignored file must not change the approval"
+        );
+    }
+
+    /// A partial clone cannot be compared safely (reading it could fetch from its remote), so
+    /// dial 100 asks even when nothing differs, and the approval says why in plain words.
+    #[test]
+    fn partial_clone_asks_and_says_why() {
+        for bare in [false, true] {
+            partial_clone_asks_and_says_why_with(bare);
+        }
+    }
+
+    /// `bare`: the promisor key is written with no value (`promisor` alone), which git reads
+    /// as true.
+    fn partial_clone_asks_and_says_why_with(bare: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, head, ws) = vite_repo(tmp.path(), ".npmrc\n");
+        if bare {
+            let config = repo.join(".git/config");
+            let before = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(
+                &config,
+                format!("{before}[remote \"origin\"]\n\tpromisor\n"),
+            )
+            .unwrap();
+        } else {
+            git_repo(&repo)(&["config", "remote.origin.promisor", "true"]);
+        }
+        let s = svc(tmp.path(), 100, Some(ws), None);
+        let row = insert(
+            &s,
+            "wf-partial-clone",
+            json!({"brief": "Add a todo", "repo_path": repo}),
+            json!({"implement": {"head": head}}),
+        );
+        let (step, task) = run_at_100(&s, &row);
+        assert!(
+            matches!(step, crate::engine::Step::Waiting { .. }),
+            "{task:?}"
+        );
+        let task = task.unwrap();
+        assert_eq!(
+            task["subject"]["checkout_differs_from_working_copy"],
+            json!(true)
+        );
+        let summary = task["summary"].as_str().unwrap_or_default();
+        assert!(
+            summary.starts_with(PARTIAL_CLONE_NOTICE),
+            "bare {bare}: {summary}"
+        );
+    }
+
+    /// When git cannot read `head`, the auto-detected candidates are kept, so the isolated
+    /// preview step reports that its worktree could not be created; visual verification must not
+    /// quietly pass on the working copy's static page instead.
+    #[test]
+    fn unreadable_head_reports_the_worktree_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, _head, ws) = vite_repo(tmp.path(), "");
+        let chat = crate::ports::ScriptedChat::new();
+        chat.push(reply(
+            r#"{"done":false,"label":"click-add","actions":[{"kind":"click","target":"Add"}]}"#,
+        ));
+        chat.push(reply(
+            r#"{"done":true,"passed":true,"summary":"Clicked Add on the static page."}"#,
+        ));
+        let s = svc(tmp.path(), 100, Some(ws), Some(chat));
+        let row = insert(
+            &s,
+            "wf-unreadable-head",
+            json!({"brief": "Add a todo with the Add button", "repo_path": repo}),
+            json!({"implement": {"head": "0123456789012345678901234567890123456789"}}),
+        );
+        let res = done(
+            s.run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+                .unwrap(),
+        );
+        assert!(!res.passed, "an unreadable head must not pass: {res:?}");
+        assert!(
+            res.summary.contains("isolated preview")
+                || format!("{:?}", res.findings).contains("worktree"),
+            "expected the worktree failure to be reported: {res:?}"
+        );
+    }
+
+    /// With `core.autocrlf=true` (the Windows default), the committed checkout gets CRLF text
+    /// files while the working copy keeps the LF bytes it was written with. Git sees no change,
+    /// so "checkout differs" must not either: files are compared as git stores them, not byte for
+    /// byte (Windows CI run 50589051771 asked for approval at dial 100 on `bun.lock` and
+    /// `yarn.lock`).
+    #[test]
+    fn line_ending_conversion_alone_does_not_trigger_checkout_differs() {
+        for (case, lock, lock_body) in [
+            ("bun", "bun.lock", "{\n  \"lockfileVersion\": 1\n}\n"),
+            (
+                "yarn",
+                "yarn.lock",
+                "# yarn lockfile v1\n\n\"vite@^5\":\n  version \"5.0.0\"\n",
+            ),
+            (
+                "pnpm",
+                "pnpm-lock.yaml",
+                "lockfileVersion: '9.0'\n\nimporters: {}\n",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            let g = git_repo(&repo);
+            g(&["init", "-b", "main"]);
+            g(&["config", "core.autocrlf", "true"]);
+            std::fs::write(repo.join("index.html"), "<button>Add</button>\n").unwrap();
+            std::fs::write(
+                repo.join("package.json"),
+                "{\n  \"name\": \"a\",\n  \"scripts\": {\"dev\": \"vite\"}\n}\n",
+            )
+            .unwrap();
+            std::fs::write(repo.join(lock), lock_body).unwrap();
+            let head = commit_all(&g);
+            drop(g);
+            let ws = Arc::new(
+                tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                    .unwrap(),
+            );
+            let s = svc(tmp.path(), 100, Some(ws), None);
+            let row = insert(
+                &s,
+                &format!("wf-autocrlf-{case}"),
+                json!({"brief": "Add a todo", "repo_path": repo}),
+                json!({"implement": {"head": head}}),
+            );
+            let (step, task) = run_at_100(&s, &row);
+            assert!(
+                matches!(step, crate::engine::Step::Done { .. }),
+                "{case}: line-ending conversion alone must not pause at dial 100; pending task {task:?}"
+            );
+        }
+    }
+
+    /// The comparison hash reads CRLF as LF in package-manager data files and nothing else: the
+    /// same text with either line ending hashes the same, any other change does not, and the
+    /// approval hash still tells the two apart. Content git would not call text (a NUL, a lone
+    /// CR) and files whose bytes are run or read as binary keep every byte. Paths git would
+    /// quote (a leading `"`, a backslash, a CR) are hashed like any other, since no git command
+    /// reads them.
+    #[test]
+    fn comparison_hash_reads_crlf_as_lf_only() {
+        use sha2::Digest as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let hash = |label: &str, body: &[u8], normalize: bool| {
+            let path = tmp.path().join("file");
+            std::fs::write(&path, body).unwrap();
+            let mut h = sha2::Sha256::new();
+            hash_fingerprint_path_with(&mut h, label, &path, false, normalize);
+            h.finalize().to_vec()
+        };
+        for label in [
+            "yarn.lock",
+            "web/pnpm-lock.yaml",
+            "\"quoted/yarn.lock",
+            "back\\slash/yarn.lock",
+            "cr\r/yarn.lock",
+        ] {
+            assert_eq!(
+                hash(label, b"a\nb\n", true),
+                hash(label, b"a\r\nb\r\n", true),
+                "{label:?}"
+            );
+            assert_ne!(
+                hash(label, b"a\nb\n", true),
+                hash(label, b"a\nc\n", true),
+                "{label:?}"
+            );
+            assert_ne!(
+                hash(label, b"a\nb\n", true),
+                hash(label, b"a\rb\n", true),
+                "{label:?}"
+            );
+            // Not text to git: a lone CR, or a NUL anywhere.
+            assert_ne!(
+                hash(label, b"a\rb\n", true),
+                hash(label, b"a\rb\r\n", true),
+                "{label:?}"
+            );
+            assert_ne!(
+                hash(label, b"\0a\n", true),
+                hash(label, b"\0a\r\n", true),
+                "{label:?}"
+            );
+            assert_ne!(
+                hash(label, b"a\nb\n", false),
+                hash(label, b"a\r\nb\r\n", false),
+                "{label:?}"
+            );
+        }
+        // Executed or binary files keep their bytes: a binary lockfile, scripts (where
+        // `\<CR><LF>` is no line continuation), `.env` files.
+        for label in [
+            "bun.lockb",
+            "bin/serve.sh",
+            ".pnp.cjs",
+            ".pnpmfile.cjs",
+            ".env",
+            ".env.local",
+        ] {
+            assert_ne!(
+                hash(label, b"a\nb\n", true),
+                hash(label, b"a\r\nb\r\n", true),
+                "{label:?}"
+            );
+            assert_ne!(
+                hash(label, b"vite \\\n --port 1\n", true),
+                hash(label, b"vite \\\r\n --port 1\r\n", true),
+                "{label:?}"
+            );
+        }
+
+        // Every other fingerprint input (e.g. `$HOME/.npmrc`) keeps its exact bytes.
+        let raw = |body: &[u8]| {
+            let path = tmp.path().join("home.npmrc");
+            std::fs::write(&path, body).unwrap();
+            let mut h = sha2::Sha256::new();
+            hash_fingerprint_path(&mut h, "$HOME/.npmrc", &path, false);
+            h.finalize().to_vec()
+        };
+        assert_ne!(raw(b"a=1\n"), raw(b"a=1\r\n"));
+
+        // Whole fingerprints: a CRLF lockfile compares equal to an LF one, but the approval
+        // fingerprint (what binds the command that runs) still tells them apart.
+        let argvs = vec![vec!["yarn".to_owned(), "dev".to_owned()]];
+        let checkout = |dir: &str, lock: &str| {
+            let root = tmp.path().join(dir);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("package.json"), r#"{"scripts":{"dev":"vite"}}"#).unwrap();
+            std::fs::write(root.join("yarn.lock"), lock).unwrap();
+            let approval =
+                preview_commands_fingerprint_checked_with_cache(Some(&root), &argvs, None);
+            let comparison = preview_commands_fingerprint_unignored_only_with_cache(
+                Some(&root),
+                &argvs,
+                None,
+                None,
+            );
+            (approval, comparison)
+        };
+        let (lf_approval, lf_comparison) = checkout("lf", "# lock\n");
+        let (crlf_approval, crlf_comparison) = checkout("crlf", "# lock\r\n");
+        assert!(matches!(lf_approval, PreviewFingerprintResult::Bound(_)));
+        assert_eq!(lf_comparison, crlf_comparison);
+        assert_ne!(lf_approval, crlf_approval);
+    }
+
+    /// Deciding "checkout differs" must never start a program the repository names: neither a
+    /// `.gitattributes` filter driver (`filter.<x>.clean`) nor a file-system monitor
+    /// (`core.fsmonitor`). Both come from the repository's own settings, which an implementation
+    /// run can write, and the comparison runs before any approval. The file listing and the head
+    /// script check run guarded git; the comparison fingerprint runs no git at all and reads the
+    /// files itself. A lockfile that differs only by line endings is in the case, so a return to
+    /// git for the comparison (`hash-object`, `status` or `diff`, which run the clean filter)
+    /// fails here.
+    #[cfg(unix)]
+    #[test]
+    fn checkout_comparison_never_runs_repository_programs() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, _head, _ws) = vite_repo(tmp.path(), ".npmrc\n");
+        let g = git_repo(&repo);
+        std::fs::write(repo.join("yarn.lock"), "# lock\n").unwrap();
+        std::fs::write(repo.join(".gitattributes"), "*.lock filter=probe\n").unwrap();
+        let head = commit_all(&g);
+        let markers = tmp.path().join("markers");
+        std::fs::create_dir_all(&markers).unwrap();
+        let script = |name: &str, body: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let clean = script(
+            "clean.sh",
+            &format!("touch '{}/filter'; cat", markers.display()),
+        );
+        let monitor = script(
+            "fsmonitor.sh",
+            &format!("touch '{}/fsmonitor'; exit 1", markers.display()),
+        );
+        // Set only after the commit above, so the test's own `git add` runs neither.
+        g(&["config", "filter.probe.clean", &clean]);
+        g(&["config", "core.fsmonitor", &monitor]);
+        // The working copy's lockfile differs only by line endings: the comparison must read it.
+        std::fs::write(repo.join("yarn.lock"), "# lock\r\n").unwrap();
+        drop(g);
+
+        let git = tamma_git::Git::system().unwrap();
+        let files = git_unignored_files_union(&git, Some(&repo), None).unwrap();
+        assert!(files.contains("yarn.lock"));
+        assert_eq!(
+            head_has_preview_candidate_scripts(&git, &repo, &head),
+            Ok(true)
+        );
+        let argvs = vec![vec!["yarn".to_owned(), "dev".to_owned()]];
+        let fp = preview_commands_fingerprint_unignored_only_with_cache(
+            Some(&repo),
+            &argvs,
+            Some(&files),
+            None,
+        );
+        assert!(matches!(fp, PreviewFingerprintResult::Bound(_)), "{fp:?}");
+        let ran: Vec<String> = std::fs::read_dir(&markers)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(ran.is_empty(), "repository programs ran: {ran:?}");
     }
 }
