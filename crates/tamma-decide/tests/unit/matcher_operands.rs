@@ -100,11 +100,19 @@ fn repository_fetch_and_push_urls_are_read_into_separate_ordered_lists() {
         }
         assert_eq!(
             fetch,
-            [("sample:".to_owned(), "https://example.org/".to_owned())]
+            [super::GitUrlRewrite {
+                prefix: "sample:".to_owned(),
+                base: "https://example.org/".to_owned(),
+                unconditional: true,
+            }]
         );
         assert_eq!(
             push,
-            [("publish:".to_owned(), "https://example.org/".to_owned())]
+            [super::GitUrlRewrite {
+                prefix: "publish:".to_owned(),
+                base: "https://example.org/".to_owned(),
+                unconditional: true,
+            }]
         );
     }
 }
@@ -283,10 +291,10 @@ fn git_config_sources_contribute_fetch_and_push_aliases_in_order() {
     .collect();
     let rules = load_global_git_url_rules(&vars, &test_repo(), &ctx);
     assert!(!rules.failed_closed);
-    let pairs = |entries: Vec<(String, String)>| {
+    let pairs = |entries: Vec<super::GitUrlRewrite>| {
         entries
             .into_iter()
-            .map(|(from, to)| format!("{from} {to}"))
+            .map(|r| format!("{} {}", r.prefix, r.base))
             .collect::<Vec<_>>()
     };
     assert_eq!(
@@ -640,7 +648,11 @@ fn interrupted_git_metadata_cache_still_reads_refs_remotes_and_the_index() {
     assert!(!rules.failed_closed);
     assert_eq!(
         rules.instead_of,
-        [("team:".into(), "https://example.invalid/team/".into())]
+        [super::GitUrlRewrite {
+            prefix: "team:".into(),
+            base: "https://example.invalid/team/".into(),
+            unconditional: true,
+        }]
     );
     for context in [
         &ctx,
@@ -1058,7 +1070,11 @@ fn project_tools_find_the_same_home_configuration_when_only_userprofile_is_set()
     assert!(!rules.failed_closed);
     assert_eq!(
         rules.instead_of,
-        [("team:".into(), "https://example.invalid/team/".into())]
+        [super::GitUrlRewrite {
+            prefix: "team:".into(),
+            base: "https://example.invalid/team/".into(),
+            unconditional: true,
+        }]
     );
 }
 
@@ -1426,19 +1442,20 @@ fn git_include_conditions_follow_git_or_fail_closed() {
     let inc = super::GitConfigIncludes::new(vec![git_dir.clone()], Some(home.as_path()), later);
     let cfg = Path::new("/h/.gitconfig");
     let cond = |c: &str| super::git_config_include_condition(c, cfg, &inc);
+    use super::IncludeCondition;
     assert_eq!(cond("hasconfig:remote.*.url:https://x/**"), None);
     assert_eq!(cond("gitdir:~someone/work/"), None, "~user can't be placed");
-    assert_eq!(cond("gitdir:~/work/"), Some(true));
-    assert_eq!(cond("gitdir:~/other/"), Some(false));
+    assert_eq!(cond("gitdir:~/work/"), Some(IncludeCondition::Always));
+    assert_eq!(cond("gitdir:~/other/"), Some(IncludeCondition::No));
     assert_eq!(
         cond("gitdir:work/repo/.git"),
-        Some(true),
+        Some(IncludeCondition::Always),
         "**/ before a relative pattern"
     );
-    assert_eq!(cond("onbranch:release/"), Some(true));
+    assert_eq!(cond("onbranch:release/"), Some(IncludeCondition::OnBranch));
     assert_eq!(cond("unknownkind:x"), None, "a kind a later git may know");
-    assert_eq!(cond("gitdir/i:~/WORK/"), Some(true));
-    assert_eq!(cond("gitdir:~/WORK/"), Some(false));
+    assert_eq!(cond("gitdir/i:~/WORK/"), Some(IncludeCondition::Always));
+    assert_eq!(cond("gitdir:~/WORK/"), Some(IncludeCondition::No));
 
     let no_home = super::GitConfigIncludes::new(vec![git_dir.clone()], None, later);
     assert_eq!(
@@ -1510,18 +1527,19 @@ fn gitdir_dot_slash_is_relative_to_the_including_file() {
         let inc = super::GitConfigIncludes::new(vec![base.join(git_dir)], None, later);
         super::git_config_include_condition(cond, &base.join(cfg), &inc)
     };
+    use super::IncludeCondition;
     assert_eq!(
         at("cfg/repo/.git", "cfg/x.gitconfig", "gitdir:./repo/"),
-        Some(true)
+        Some(IncludeCondition::Always)
     );
     assert_eq!(
         at("cfg/repo/.git", "cfg/x.gitconfig", "gitdir:./other/"),
-        Some(false)
+        Some(IncludeCondition::No)
     );
     // `[ab]` in the including folder's name is literal, not a set matching `cag`.
     assert_eq!(
         at("cag/repo/.git", "c[ab]g/x.gitconfig", "gitdir:./repo/"),
-        Some(false)
+        Some(IncludeCondition::No)
     );
     // A git dir shorter than the including folder can't match it.
     assert_eq!(
@@ -1530,7 +1548,7 @@ fn gitdir_dot_slash_is_relative_to_the_including_file() {
             "cfg/a/b/c/d/e/f/x.gitconfig",
             "gitdir:./**"
         ),
-        Some(false)
+        Some(IncludeCondition::No)
     );
     // An including file that can't be resolved fails closed.
     assert_eq!(
@@ -2249,10 +2267,11 @@ fn a_value_only_the_desktop_has_is_weighed_with_its_absence() {
             .with_inherited_env(env);
         super::load_global_git_url_rules(&no_system, &test_repo(), &ctx).push_instead_of
     };
-    let rewrite = [(
-        "team:".to_owned(),
-        "https://example.invalid/team/".to_owned(),
-    )];
+    let rewrite = [super::GitUrlRewrite {
+        prefix: "team:".to_owned(),
+        base: "https://example.invalid/team/".to_owned(),
+        unconditional: true,
+    }];
     assert_eq!(
         rules(super::InheritedEnv::launched(
             [("HOME", home.as_os_str())],

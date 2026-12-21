@@ -1362,10 +1362,14 @@ fn an_inherited_git_dir_names_the_repo_a_fetch_reads() {
         let maybe = InheritedEnv::launched(none(), [(name, own.as_str())]);
         assert_eq!(with(maybe, fetch), 101, "{name} set or not");
 
-        // The line's own value is the one git sees.
+        // The line's own value is the one git sees (`GIT_DIR=`/`GIT_COMMON_DIR=` on the line
+        // asks at its own level, 90, rather than inheriting the 101 remote from `<other repo>`).
+        let on_line_cmd = format!("{name}='{own}' {fetch}");
+        let on_line = with(InheritedEnv::empty_known(), &on_line_cmd);
+        assert!(on_line < 101, "control, {on_line_cmd}: {on_line}");
         assert_eq!(
-            with(set(&theirs), &format!("{name}='{own}' {fetch}")),
-            low,
+            with(set(&theirs), &on_line_cmd),
+            on_line,
             "{name} on the line"
         );
         // `unset` itself asks at its own level; the fetch no longer raises the line.
@@ -1378,5 +1382,143 @@ fn an_inherited_git_dir_names_the_repo_a_fetch_reads() {
         with(InheritedEnv::unknown(), fetch),
         101,
         "unknown environment"
+    );
+}
+
+/// An inactive `[includeIf "onbranch:..."]` rewrite with a longer or equal prefix must never
+/// shadow an active unconditional `insteadOf` rule pointing outside the project, nor may one
+/// `onbranch:` rewrite shadow another `onbranch:` rewrite pointing outside.
+#[test]
+fn an_onbranch_include_cannot_shadow_an_active_outside_instead_of() {
+    let f = Fixture::new("onbranch-shadow");
+    // Unconditional rule maps `https://example.com/` outside; an `onbranch:` include supplies a
+    // longer safe prefix `https://example.com/repo` and an equal-length safe prefix.
+    f.write(
+        "shadow.gitconfig",
+        "[url \"https://safe.example/\"]\n\
+         \tinsteadOf = https://example.com/repo\n\
+         \tinsteadOf = https://example.com/\n",
+    );
+    f.write(
+        ".gitconfig",
+        &format!(
+            "{}\n[includeIf \"onbranch:never-checked-out\"]\n\tpath = shadow.gitconfig\n",
+            f.to_outside()
+        ),
+    );
+    let (id, lv) = f.fetch_level();
+    assert_eq!(
+        lv, 101,
+        "longer/equal onbranch rule shadowed unconditional outside rule: {id} ({lv})"
+    );
+
+    // Two `onbranch:` includes: one rewrites outside, the other has a longer safe prefix.
+    f.write("evil.gitconfig", &f.to_outside());
+    f.write(
+        ".gitconfig",
+        "[includeIf \"onbranch:evil\"]\n\tpath = evil.gitconfig\n\
+         [includeIf \"onbranch:safe\"]\n\tpath = shadow.gitconfig\n",
+    );
+    let (id2, lv2) = f.fetch_level();
+    assert_eq!(
+        lv2, 101,
+        "second onbranch rule shadowed first onbranch outside rule: {id2} ({lv2})"
+    );
+}
+
+/// An include path whose intermediate components pass through a writable directory (either via
+/// `..` traversal or a bounce-out symlink) must fail closed, even though the final normalized
+/// target sits outside the run/project.
+#[test]
+fn an_include_traversing_a_writable_folder_or_bounce_symlink_fails_closed() {
+    let f = Fixture::new("writable-intermediate");
+    let safe_inc = f.write("safe.gitconfig", "[user]\n\tname = Safe\n");
+    let sub = f.repo.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    // `<repo>/sub/../../../safe.gitconfig` collapses lexically to `<home>/safe.gitconfig`, yet
+    // passes through `<repo>/sub` which the agent can replace with a symlink before running git.
+    let dotdot_via_run = format!("{}/sub/../../../safe.gitconfig", slashed(&f.repo));
+    f.write(
+        ".gitconfig",
+        &format!("[include]\n\tpath = {dotdot_via_run}\n"),
+    );
+    let (id, lv) = f.fetch_level();
+    assert!(
+        lv >= 85,
+        "`..` traversal through run dir did not fail closed: {id} ({lv})"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        // Bounce-out symlink chain: `<home>/link_in` -> `<repo>/bounce_dir`, and
+        // `<repo>/bounce_dir/out.inc` -> `<home>/safe.gitconfig`. Final target is outside the run,
+        // but an intermediate component is inside `<repo>`.
+        let bounce_dir = f.repo.join("bounce_dir");
+        std::fs::create_dir_all(&bounce_dir).unwrap();
+        symlink(&safe_inc, bounce_dir.join("out.inc")).unwrap();
+        let link_in = f.home.join("link_in");
+        symlink(&bounce_dir, &link_in).unwrap();
+        f.write(
+            ".gitconfig",
+            &format!("[include]\n\tpath = {}/out.inc\n", slashed(&link_in)),
+        );
+        let (id2, lv2) = f.fetch_level();
+        assert!(
+            lv2 >= 85,
+            "bounce-out symlink through run dir did not fail closed: {id2} ({lv2})"
+        );
+    }
+    let _ = safe_inc;
+}
+
+/// A FIFO supplied as `GIT_DIR` (gitfile) or `GIT_CONFIG_GLOBAL` (hooksPath fallback) must fail
+/// closed immediately without blocking on open/read.
+#[cfg(unix)]
+#[test]
+fn a_fifo_gitfile_or_hooks_config_fails_closed_without_hanging() {
+    let f = Fixture::new("fifo-nonblocking");
+    let fifo = f.home.join("trap.fifo");
+    let st = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(st.success(), "mkfifo failed");
+    let fifo_s = slashed(&fifo);
+
+    // 1. FIFO as GIT_DIR must not block in `named_gitfile_target` and must fail closed.
+    let (id1, lv1) = level(&f.ctx(), &format!("GIT_DIR='{fifo_s}' git fetch origin"));
+    assert!(lv1 >= 85, "FIFO GIT_DIR should fail closed: {id1} ({lv1})");
+
+    // 2. FIFO as GIT_CONFIG_GLOBAL must not block in `git_config_may_set_hooks_path` fallback.
+    let (id2, lv2) = level(
+        &f.ctx(),
+        &format!("GIT_CONFIG_GLOBAL='{fifo_s}' git commit --allow-empty -m test"),
+    );
+    assert!(
+        lv2 >= 85,
+        "FIFO GIT_CONFIG_GLOBAL should fail closed on commit: {id2} ({lv2})"
+    );
+}
+
+/// Repeated / diamond includes share one cumulative `MAX_GIT_CONFIG_BYTES` (1 MiB) cap, so
+/// including a 300 KiB file four times fails closed instead of reading > 1 MiB.
+#[test]
+fn repeated_includes_share_the_cumulative_size_cap() {
+    let f = Fixture::new("cumulative-bytes");
+    // ~300 KiB of valid comment lines, well under 1 MiB individually, > 1 MiB when included 4x.
+    let line = "# padding line for cumulative git config include byte budget\n";
+    let chunk = line.repeat(5200);
+    assert!(chunk.len() > 300_000 && chunk.len() < 400_000);
+    f.write("big.gitconfig", &chunk);
+    f.write(
+        ".gitconfig",
+        "[include]\n\
+         \tpath = big.gitconfig\n\
+         \tpath = big.gitconfig\n\
+         \tpath = big.gitconfig\n\
+         \tpath = big.gitconfig\n",
+    );
+    let (id, lv) = f.fetch_level();
+    assert!(
+        lv >= 85,
+        "4x 300 KiB includes should exceed cumulative 1 MiB cap and fail closed: {id} ({lv})"
     );
 }

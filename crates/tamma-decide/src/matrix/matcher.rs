@@ -78,25 +78,37 @@ enum SymlinkWalkOutcome {
     Sensitive,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitUrlRewrite {
+    prefix: String,
+    base: String,
+    /// False when loaded from inside an `[includeIf "onbranch:..."]` include (or any nested
+    /// include within one). Because branch state is mutable, a conditional rewrite can ADD a
+    /// candidate URL to evaluate, but must NEVER shadow an unconditional rewrite (or another
+    /// conditional rewrite).
+    unconditional: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 struct GitConfigRemotes {
     /// Configured `[remote "<name>"]` entries mapped to `(urls, pushurls)`.
     remotes: BTreeMap<String, (Vec<String>, Vec<String>)>,
-    /// `(prefix_to_replace, replacement_base)` from `[url "<base>"] insteadOf = <prefix>`.
-    instead_of: Vec<(String, String)>,
-    /// `(prefix_to_replace, replacement_base)` from `[url "<base>"] pushInsteadOf = <prefix>`.
-    push_instead_of: Vec<(String, String)>,
+    /// Rewrite rules from `[url "<base>"] insteadOf = <prefix>`.
+    instead_of: Vec<GitUrlRewrite>,
+    /// Rewrite rules from `[url "<base>"] pushInsteadOf = <prefix>`.
+    push_instead_of: Vec<GitUrlRewrite>,
     /// L3/L4: Set when a config file, or a file it includes, could not be read/parsed cleanly or
     /// followed (a cycle, more than 10 levels, `hasconfig:`), exceeded `MAX_GIT_CONFIG_BYTES`
-    /// (1 MiB) or `MAX_GIT_CONFIG_ENTRIES` (10k remotes, rewrite rules and include paths),
-    /// or hit the 150ms walk deadline -> fail closed to 85.
+    /// (1 MiB cumulative across the config and its includes) or `MAX_GIT_CONFIG_ENTRIES`
+    /// (10k remotes, rewrite rules and include paths), or hit the 150ms walk deadline -> fail
+    /// closed to 85.
     failed_closed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 struct GitGlobalUrlRules {
-    instead_of: Vec<(String, String)>,
-    push_instead_of: Vec<(String, String)>,
+    instead_of: Vec<GitUrlRewrite>,
+    push_instead_of: Vec<GitUrlRewrite>,
     failed_closed: bool,
 }
 
@@ -7689,6 +7701,7 @@ fn git_config_may_set_hooks_path(
 ) -> bool {
     let mut includes = GitConfigIncludes::for_repo(repo, ctx, walk_deadline);
     includes.home = home;
+    includes.track_hooks_path = true;
     let failed = parse_git_config_into(
         path,
         false,
@@ -7699,18 +7712,31 @@ fn git_config_may_set_hooks_path(
         walk_deadline,
         &mut includes,
     );
-    let says_hooks = |f: &Path, or_include: bool| match super::host_disk::read(f) {
+    if !failed && !git_config_includes_writable(&includes, ctx) {
+        return includes.saw_hooks_path;
+    }
+    if std::time::Instant::now() >= walk_deadline {
+        return true;
+    }
+    let meta = match super::host_disk::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return !super::host_disk::is_dir(path),
+        Ok(m) => m,
+    };
+    if meta.is_dir() {
+        return false;
+    }
+    if !meta.is_file() || meta.len() > MAX_GIT_CONFIG_BYTES {
+        return true;
+    }
+    match super::host_disk::read(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => !super::host_disk::is_dir(f),
+        Err(_) => true,
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-            text.contains("hookspath") || (or_include && text.contains("include"))
+            text.contains("hookspath") || text.contains("include")
         }
-    };
-    if failed || git_config_includes_writable(&includes, ctx) {
-        return says_hooks(path, true);
     }
-    includes.read.iter().any(|f| says_hooks(f, false))
 }
 
 /// Actions a shell part reaches the network with: package installs (which also run install
@@ -17893,7 +17919,8 @@ const MAX_GITFILE_BYTES: u64 = 4096;
 /// otherwise, and the remote check fails closed ([`CommandGitDirs::unusable`]). Unlike git it
 /// doesn't check that the folder is a repo (`is_git_directory`): #946.
 fn named_gitfile_target(file: &Path, ctx: &MatchContext) -> Option<PathBuf> {
-    if super::host_disk::metadata(file).ok()?.len() > MAX_GITFILE_BYTES {
+    let meta = super::host_disk::metadata(file).ok()?;
+    if !meta.is_file() || meta.len() > MAX_GITFILE_BYTES {
         return None;
     }
     let content = super::host_disk::read_to_string(file).ok()?;
@@ -17923,6 +17950,10 @@ fn named_gitfile_target(file: &Path, ctx: &MatchContext) -> Option<PathBuf> {
 /// than git ([`named_gitfile_target`]): made strict, the walk would go on past a broken `.git`
 /// file to a repo above it, which git never uses.
 fn gitfile_target(file: &Path, ctx: &MatchContext) -> Option<PathBuf> {
+    let meta = super::host_disk::metadata(file).ok()?;
+    if !meta.is_file() || meta.len() > MAX_GITFILE_BYTES {
+        return None;
+    }
     let content = super::host_disk::read_to_string(file).ok()?;
     let raw = content
         .lines()
@@ -17941,7 +17972,14 @@ fn gitfile_target(file: &Path, ctx: &MatchContext) -> Option<PathBuf> {
 
 /// The common dir of git dir `gd`: what its `commondir` file names, else `gd` itself.
 fn git_common_dir_of(gd: &Path, ctx: &MatchContext) -> PathBuf {
-    super::host_disk::read_to_string(gd.join("commondir"))
+    let commondir = gd.join("commondir");
+    let ok_file = super::host_disk::metadata(&commondir)
+        .ok()
+        .is_some_and(|m| m.is_file() && m.len() <= MAX_GITFILE_BYTES);
+    if !ok_file {
+        return gd.to_path_buf();
+    }
+    super::host_disk::read_to_string(&commondir)
         .ok()
         .and_then(|c| {
             let t = c.trim();
@@ -18260,8 +18298,8 @@ fn parse_git_config_into(
     collect_remotes: bool,
     require_exists: bool,
     remotes: &mut BTreeMap<String, (Vec<String>, Vec<String>)>,
-    instead_of: &mut Vec<(String, String)>,
-    push_instead_of: &mut Vec<(String, String)>,
+    instead_of: &mut Vec<GitUrlRewrite>,
+    push_instead_of: &mut Vec<GitUrlRewrite>,
     walk_deadline: std::time::Instant,
     includes: &mut GitConfigIncludes<'_>,
 ) -> bool {
@@ -18323,8 +18361,17 @@ struct GitConfigIncludes<'a> {
     /// Include paths met so far, counted toward `MAX_GIT_CONFIG_ENTRIES` so the number of files
     /// one config can reach stays bounded without the deadline.
     count: usize,
-    /// Every file read, the top one and each include followed.
-    read: Vec<PathBuf>,
+    /// Cumulative bytes read across the top config and every included file, capped by
+    /// `MAX_GIT_CONFIG_BYTES` so diamond or repeated includes cannot amplify memory/I/O.
+    bytes_read: u64,
+    /// Nesting depth inside `[includeIf "onbranch:..."]` includes: rules read at depth > 0 are
+    /// conditional and must never shadow unconditional rules.
+    onbranch_depth: usize,
+    /// When true, `parse_git_config_file` records whether any read file mentions `hookspath`.
+    track_hooks_path: bool,
+    /// Set during `parse_git_config_file` when `track_hooks_path` is true and any read file
+    /// contains `hookspath` (case-insensitively, before or after line continuation).
+    saw_hooks_path: bool,
 }
 
 impl<'a> GitConfigIncludes<'a> {
@@ -18340,7 +18387,10 @@ impl<'a> GitConfigIncludes<'a> {
             targets: Vec::new(),
             stack: Vec::new(),
             count: 0,
-            read: Vec::new(),
+            bytes_read: 0,
+            onbranch_depth: 0,
+            track_hooks_path: false,
+            saw_hooks_path: false,
         }
     }
 
@@ -18405,20 +18455,138 @@ fn git_config_includes_writable(includes: &GitConfigIncludes<'_>, ctx: &MatchCon
         .iter()
         .filter_map(|r| git_config_resolved_location(r))
         .collect();
-    let inside = |p: &Path, roots: &[PathBuf]| roots.iter().any(|r| super::plat_path::within(p, r));
-    includes.targets.iter().any(|t| {
-        if std::time::Instant::now() >= includes.walk_deadline {
+    includes
+        .targets
+        .iter()
+        .any(|t| path_touches_writable_root(t, &given, &resolved_roots, includes.walk_deadline))
+}
+
+/// Walks `target` component-by-component, following symlinks as the kernel does, and returns
+/// `true` if ANY traversed intermediate path or the final resolved location lies inside a
+/// writable root (`given` or `resolved_roots`), or if resolution fails/times out/loops.
+/// This catches both `..` traversals through a writable directory (`/run/sub/../../home/x`)
+/// and bounce-out symlinks that pass through a writable directory (`/ext/link_to_run/out`).
+fn path_touches_writable_root(
+    target: &Path,
+    given: &[PathBuf],
+    resolved_roots: &[PathBuf],
+    walk_deadline: std::time::Instant,
+) -> bool {
+    const MAX_SYMLINK_HOPS: usize = 40;
+    enum Step {
+        Prefix(std::ffi::OsString),
+        Root,
+        Cur,
+        Parent,
+        Normal(std::ffi::OsString),
+    }
+    fn push_front(queue: &mut std::collections::VecDeque<Step>, path: &Path) {
+        let steps: Vec<Step> = path
+            .components()
+            .map(|c| match c {
+                std::path::Component::Prefix(p) => Step::Prefix(p.as_os_str().to_os_string()),
+                std::path::Component::RootDir => Step::Root,
+                std::path::Component::CurDir => Step::Cur,
+                std::path::Component::ParentDir => Step::Parent,
+                std::path::Component::Normal(s) => Step::Normal(s.to_os_string()),
+            })
+            .collect();
+        for s in steps.into_iter().rev() {
+            queue.push_front(s);
+        }
+    }
+
+    let inside = |p: &Path| {
+        given.iter().any(|r| super::plat_path::within(p, r))
+            || resolved_roots
+                .iter()
+                .any(|r| super::plat_path::within(p, r))
+    };
+
+    if std::time::Instant::now() >= walk_deadline {
+        return true;
+    }
+    let written = normalize_path(target);
+    if inside(&written) {
+        return true;
+    }
+
+    let mut queue = std::collections::VecDeque::new();
+    push_front(&mut queue, target);
+    let mut cur = PathBuf::new();
+    let mut hops = 0usize;
+
+    while let Some(step) = queue.pop_front() {
+        if std::time::Instant::now() >= walk_deadline {
             return true;
         }
-        let written = normalize_path(t);
-        if inside(&written, &given) || inside(&written, &resolved_roots) {
-            return true;
+        match step {
+            Step::Prefix(p) => {
+                cur = PathBuf::from(p);
+            }
+            Step::Root => {
+                cur.push(std::path::Component::RootDir.as_os_str());
+            }
+            Step::Cur => {}
+            Step::Parent => {
+                cur.pop();
+                if !cur.as_os_str().is_empty() && inside(&cur) {
+                    return true;
+                }
+            }
+            Step::Normal(seg) => {
+                cur.push(&seg);
+                if inside(&cur) {
+                    return true;
+                }
+                match super::host_disk::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return true;
+                        }
+                        let Ok(link_target) = super::host_disk::read_link(&cur) else {
+                            return true;
+                        };
+                        let restarts_root = link_target.components().next().is_some_and(|c| {
+                            matches!(
+                                c,
+                                std::path::Component::Prefix(_) | std::path::Component::RootDir
+                            )
+                        });
+                        if restarts_root {
+                            cur.clear();
+                        } else {
+                            cur.pop();
+                        }
+                        push_front(&mut queue, &link_target);
+                    }
+                    Ok(_) => {
+                        if let Ok(real) = super::host_disk::canonicalize(&cur) {
+                            if inside(&real) {
+                                return true;
+                            }
+                            cur = real;
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(_) => return true,
+                }
+            }
         }
-        match git_config_resolved_location(t) {
-            Some(real) => inside(&real, &resolved_roots),
-            None => true,
-        }
-    })
+    }
+
+    if !cur.as_os_str().is_empty() && inside(&cur) {
+        return true;
+    }
+    match git_config_resolved_location(target) {
+        Some(real) => inside(&real),
+        None => true,
+    }
 }
 
 /// Where `path` is on disk: its nearest existing folder resolved through links, with the rest
@@ -18471,6 +18639,16 @@ fn git_config_slashed(p: &Path) -> Option<String> {
     })
 }
 
+/// Outcome of evaluating `[includeIf "<cond>"]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncludeCondition {
+    No,
+    Always,
+    /// `onbranch:` depends on mutable branch state: rules inside it may or may not apply, so
+    /// they must add possible URLs/risk without ever shadowing unconditional rules.
+    OnBranch,
+}
+
 /// Whether `[includeIf "<cond>"]` applies, as git decides it. `None` when Tamma cannot tell
 /// (`hasconfig:`, a pattern it cannot place or match), which fails the config closed. A kind of
 /// condition Tamma doesn't know fails closed too, on purpose unlike the git Tamma was written
@@ -18479,16 +18657,16 @@ fn git_config_include_condition(
     cond: &str,
     including: &Path,
     includes: &GitConfigIncludes<'_>,
-) -> Option<bool> {
+) -> Option<IncludeCondition> {
     let (pattern, icase) = if let Some(p) = cond.strip_prefix("gitdir:") {
         (p, false)
     } else if let Some(p) = cond.strip_prefix("gitdir/i:") {
         (p, true)
     } else if cond.starts_with("onbranch:") {
         // The branch is state the same command can change (`git checkout -b x && git fetch`),
-        // so the branch checked out now says nothing about the one git will see: the include
-        // applies whatever the branch.
-        return Some(true);
+        // so the branch checked out now says nothing about the one git will see: follow the
+        // include conditionally so it can add risk without shadowing unconditional rewrites.
+        return Some(IncludeCondition::OnBranch);
     } else {
         // `hasconfig:`, and any kind of condition a later git may add.
         return None;
@@ -18534,7 +18712,11 @@ fn git_config_include_condition(
             matched |= git_wildmatch(rest, tail, icase, includes.walk_deadline)?;
         }
     }
-    Some(matched)
+    Some(if matched {
+        IncludeCondition::Always
+    } else {
+        IncludeCondition::No
+    })
 }
 
 /// A `gitdir:./<rest>` pattern read from the config at `real_including` (resolved through
@@ -18777,8 +18959,8 @@ fn parse_git_config_file(
     collect_remotes: bool,
     require_exists: bool,
     remotes: &mut BTreeMap<String, (Vec<String>, Vec<String>)>,
-    instead_of: &mut Vec<(String, String)>,
-    push_instead_of: &mut Vec<(String, String)>,
+    instead_of: &mut Vec<GitUrlRewrite>,
+    push_instead_of: &mut Vec<GitUrlRewrite>,
     walk_deadline: std::time::Instant,
     includes: &mut GitConfigIncludes<'_>,
 ) -> bool {
@@ -18789,7 +18971,10 @@ fn parse_git_config_file(
         Remote(String),
         Url(String),
         /// `[include]`, or an `[includeIf]` whose condition holds: its `path` keys are read.
-        Include,
+        /// `onbranch` is true for `[includeIf "onbranch:..."]`.
+        Include {
+            onbranch: bool,
+        },
     }
     let included = includes.stack.len() > 1;
 
@@ -18810,13 +18995,19 @@ fn parse_git_config_file(
     if meta.is_dir() && !require_exists && !included {
         return false;
     }
-    if !meta.is_file() || meta.len() > MAX_GIT_CONFIG_BYTES {
+    if !meta.is_file()
+        || meta.len() > MAX_GIT_CONFIG_BYTES
+        || includes.bytes_read.saturating_add(meta.len()) > MAX_GIT_CONFIG_BYTES
+    {
         return true;
     }
     let Ok(raw_content) = super::read_meter::read_to_string(path) else {
         return true;
     };
-    includes.read.push(path.to_path_buf());
+    includes.bytes_read = includes.bytes_read.saturating_add(raw_content.len() as u64);
+    if includes.bytes_read > MAX_GIT_CONFIG_BYTES {
+        return true;
+    }
     // L5: Strip leading UTF-8 BOM (`\u{feff}`) before parsing.
     let content = raw_content.strip_prefix('\u{feff}').unwrap_or(&raw_content);
 
@@ -18861,6 +19052,15 @@ fn parse_git_config_file(
     if continuing {
         // Dangling trailing backslash at EOF -> fail closed.
         return true;
+    }
+    if includes.track_hooks_path
+        && !includes.saw_hooks_path
+        && (content.to_ascii_lowercase().contains("hookspath")
+            || logical_lines
+                .iter()
+                .any(|l| l.to_ascii_lowercase().contains("hookspath")))
+    {
+        includes.saw_hooks_path = true;
     }
 
     let mut section = Section::None;
@@ -18910,13 +19110,18 @@ fn parse_git_config_file(
                 };
                 if sec_head.eq_ignore_ascii_case("include") {
                     if subsection.is_none() {
-                        section = Section::Include;
+                        section = Section::Include { onbranch: false };
                     }
                 } else if sec_head.eq_ignore_ascii_case("includeif") {
                     if let Some(cond) = subsection.as_deref() {
                         match git_config_include_condition(cond, path, includes) {
-                            Some(true) => section = Section::Include,
-                            Some(false) => {}
+                            Some(IncludeCondition::Always) => {
+                                section = Section::Include { onbranch: false }
+                            }
+                            Some(IncludeCondition::OnBranch) => {
+                                section = Section::Include { onbranch: true }
+                            }
+                            Some(IncludeCondition::No) => {}
                             None => return true,
                         }
                     }
@@ -18956,13 +19161,22 @@ fn parse_git_config_file(
                             }
                         }
                         Section::Url(base) => {
+                            let unconditional = includes.onbranch_depth == 0;
                             if key.eq_ignore_ascii_case("insteadof") {
-                                instead_of.push((val, base.clone()));
+                                instead_of.push(GitUrlRewrite {
+                                    prefix: val,
+                                    base: base.clone(),
+                                    unconditional,
+                                });
                             } else if key.eq_ignore_ascii_case("pushinsteadof") {
-                                push_instead_of.push((val, base.clone()));
+                                push_instead_of.push(GitUrlRewrite {
+                                    prefix: val,
+                                    base: base.clone(),
+                                    unconditional,
+                                });
                             }
                         }
-                        Section::Include if key.eq_ignore_ascii_case("path") => {
+                        Section::Include { onbranch } if key.eq_ignore_ascii_case("path") => {
                             includes.count += 1;
                             if remotes.len()
                                 + instead_of.len()
@@ -18977,7 +19191,10 @@ fn parse_git_config_file(
                                 return true;
                             };
                             includes.targets.push(target.clone());
-                            if parse_git_config_into(
+                            if *onbranch {
+                                includes.onbranch_depth += 1;
+                            }
+                            let child_failed = parse_git_config_into(
                                 &target,
                                 collect_remotes,
                                 false,
@@ -18986,11 +19203,15 @@ fn parse_git_config_file(
                                 push_instead_of,
                                 walk_deadline,
                                 includes,
-                            ) {
+                            );
+                            if *onbranch {
+                                includes.onbranch_depth -= 1;
+                            }
+                            if child_failed {
                                 return true;
                             }
                         }
-                        Section::Include | Section::None => {}
+                        Section::Include { .. } | Section::None => {}
                     }
                     if remotes.len() + instead_of.len() + push_instead_of.len() + includes.count
                         > MAX_GIT_CONFIG_ENTRIES
@@ -19222,10 +19443,18 @@ fn git_config_env_rules(
         if kl.starts_with("url.") && !val.is_empty() {
             if kl.ends_with(".insteadof") && key.len() > "url..insteadof".len() {
                 let base = &key[4..key.len() - ".insteadof".len()];
-                rules.instead_of.push((val, base.to_owned()));
+                rules.instead_of.push(GitUrlRewrite {
+                    prefix: val,
+                    base: base.to_owned(),
+                    unconditional: true,
+                });
             } else if kl.ends_with(".pushinsteadof") && key.len() > "url..pushinsteadof".len() {
                 let base = &key[4..key.len() - ".pushinsteadof".len()];
-                rules.push_instead_of.push((val, base.to_owned()));
+                rules.push_instead_of.push(GitUrlRewrite {
+                    prefix: val,
+                    base: base.to_owned(),
+                    unconditional: true,
+                });
             }
         }
     }
@@ -19400,34 +19629,65 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
 
 /// Applies longest-prefix `url.<base>.insteadOf` (and `pushInsteadOf` when `is_push`) rewrites
 /// across both repo config and global/XDG gitconfig rules (L3).
-fn rewrite_git_remote_url(
+///
+/// Returns every URL git may produce across branch states: the unconditional longest-prefix
+/// rewrite PLUS every matching conditional (`onbranch:`) rewrite whose prefix is at least as
+/// long as the unconditional best, so an inactive `onbranch:` rule can never shadow an active
+/// rule (nor can one `onbranch:` rule shadow another). Returns `None` if candidate expansion
+/// exceeds `MAX_GIT_CONFIG_ENTRIES`, signalling the caller to fail closed.
+fn rewrite_git_remote_urls(
     raw_url: &str,
     repo_cfg: &GitConfigRemotes,
     global_rules: &GitGlobalUrlRules,
     is_push: bool,
-) -> String {
-    let apply_tables = |u: &str, a: &[(String, String)], b: &[(String, String)]| -> String {
-        let best = a
+) -> Option<Vec<String>> {
+    let apply_tables = |u: &str, a: &[GitUrlRewrite], b: &[GitUrlRewrite]| -> Option<Vec<String>> {
+        let uncond_best = a
             .iter()
             .chain(b.iter())
-            .filter(|(prefix, _)| !prefix.is_empty() && u.starts_with(prefix.as_str()))
-            .max_by_key(|(prefix, _)| prefix.len());
-        if let Some((prefix, base)) = best {
-            format!("{base}{}", &u[prefix.len()..])
+            .filter(|r| r.unconditional && !r.prefix.is_empty() && u.starts_with(r.prefix.as_str()))
+            .max_by_key(|r| r.prefix.len());
+        let mut out = Vec::new();
+        let min_cond_len = if let Some(best) = uncond_best {
+            out.push(format!("{}{}", best.base, &u[best.prefix.len()..]));
+            best.prefix.len()
         } else {
-            u.to_owned()
+            out.push(u.to_owned());
+            0
+        };
+        for r in a.iter().chain(b.iter()) {
+            if !r.unconditional
+                && !r.prefix.is_empty()
+                && r.prefix.len() >= min_cond_len
+                && u.starts_with(r.prefix.as_str())
+            {
+                let cand = format!("{}{}", r.base, &u[r.prefix.len()..]);
+                if !out.contains(&cand) {
+                    if out.len() >= MAX_GIT_CONFIG_ENTRIES {
+                        return None;
+                    }
+                    out.push(cand);
+                }
+            }
         }
+        Some(out)
     };
-    let rewritten = apply_tables(raw_url, &repo_cfg.instead_of, &global_rules.instead_of);
-    if is_push {
-        apply_tables(
-            &rewritten,
-            &repo_cfg.push_instead_of,
-            &global_rules.push_instead_of,
-        )
-    } else {
-        rewritten
+    let stage1 = apply_tables(raw_url, &repo_cfg.instead_of, &global_rules.instead_of)?;
+    if !is_push {
+        return Some(stage1);
     }
+    let mut stage2 = Vec::new();
+    for u in &stage1 {
+        for cand in apply_tables(u, &repo_cfg.push_instead_of, &global_rules.push_instead_of)? {
+            if !stage2.contains(&cand) {
+                if stage2.len() >= MAX_GIT_CONFIG_ENTRIES {
+                    return None;
+                }
+                stage2.push(cand);
+            }
+        }
+    }
+    Some(stage2)
 }
 
 /// L1 + L3 + L4: Evaluates the resolved `url` (and `pushurl` when `is_push`) of one configured
@@ -19462,14 +19722,13 @@ fn evaluate_configured_remote_url_risk(
     // Relative remote URLs in `.git/config` resolve relative to the repo root (`run_root`).
     let base_dir = ctx.run_root.as_deref().or(ctx.cwd.as_deref());
 
-    let check_url = |raw_url: &str| -> RemoteUrlRisk {
-        let resolved_url = rewrite_git_remote_url(raw_url, &cfg, &global_rules, is_push);
+    let check_resolved_url = |resolved_url: &str| -> RemoteUrlRisk {
         if resolved_url.starts_with("ext::") {
             return RemoteUrlRisk::InsideProjectOrLocal;
         }
-        let local_path = git_remote_as_local_path(&resolved_url).or_else(|| {
+        let local_path = git_remote_as_local_path(resolved_url).or_else(|| {
             if !resolved_url.contains("://") && !resolved_url.contains(':') {
-                Some(resolved_url.as_str())
+                Some(resolved_url)
             } else {
                 None
             }
@@ -19483,6 +19742,21 @@ fn evaluate_configured_remote_url_risk(
         } else {
             RemoteUrlRisk::SafeNetwork
         }
+    };
+
+    let check_url = |raw_url: &str| -> RemoteUrlRisk {
+        let Some(candidates) = rewrite_git_remote_urls(raw_url, &cfg, &global_rules, is_push)
+        else {
+            return RemoteUrlRisk::OutsideProject;
+        };
+        let mut risk = RemoteUrlRisk::SafeNetwork;
+        for resolved_url in &candidates {
+            risk = worse_remote_url_risk(risk, check_resolved_url(resolved_url));
+            if risk == RemoteUrlRisk::OutsideProject {
+                return risk;
+            }
+        }
+        risk
     };
 
     if let Some(name) = remote_opt {
