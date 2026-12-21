@@ -1615,9 +1615,11 @@ async fn read_error_body(
 ) -> Result<String, ProviderError> {
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::new();
-    // RED-RUN MUTATION (reverted next commit): wait for the whole body.
-    let read_cap = tokio::time::Instant::now() + Duration::from_secs(3600);
+    let read_cap = (tokio::time::Instant::now() + Duration::from_secs(10)).min(deadline);
     loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+        }
         let next = tokio::select! {
             n = stream.next() => n,
             () = wait_cancelled(control) => return Err(cancelled_error(false)),
