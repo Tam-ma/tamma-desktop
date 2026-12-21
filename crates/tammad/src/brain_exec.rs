@@ -309,10 +309,13 @@ impl DaemonExecutor {
             return CallOutcome::blocked("provider_turn.no_provider_hub");
         };
         let d = ctx.directive;
+        let is_triage = tamma_brain_client::is_desktop_triage_stage(&d.stage_id);
+        let is_review_vote = d.is_review_vote()
+            || tamma_brain_client::triage::is_desktop_triage_review_stage(&d.stage_id);
+        let is_review = d.is_review_operation(role);
         // A triage turn decides labels, not work: it never records a plan for the run.
-        let plans = role.canonical() == CanonicalRole::Architect
-            && d.stage_id != "clarify"
-            && !tamma_brain_client::is_desktop_triage_stage(&d.stage_id);
+        let plans =
+            role.canonical() == CanonicalRole::Architect && d.stage_id != "clarify" && !is_triage;
         // A planning step: the run's tasks are verified against the plan it saves. Recorded
         // before it runs, so a plan that is then missing is never taken for a playbook
         // without one.
@@ -330,16 +333,15 @@ impl DaemonExecutor {
             input.push_str("\n\n");
             input.push_str(extra);
         }
-        // The change under work, read before an implementing step starts a new one: the
-        // reviewer reviews it and the repairer repairs it.
-        let diff = match role {
-            Role::Reviewer | Role::Repairer if delivery.change.is_some() => {
-                match self.review_diff(ctx, delivery) {
-                    Ok(d) => Some(Zeroizing::new(String::from_utf8_lossy(&d).into_owned())),
-                    Err(()) => return CallOutcome::blocked("git_action.failed"),
-                }
+        // The change under work, read before an implementing step starts a new one: a review
+        // operation reviews it and the repairer repairs it.
+        let diff = if (is_review || role == Role::Repairer) && delivery.change.is_some() {
+            match self.review_diff(ctx, delivery) {
+                Ok(d) => Some(Zeroizing::new(String::from_utf8_lossy(&d).into_owned())),
+                Err(()) => return CallOutcome::blocked("git_action.failed"),
             }
-            _ => None,
+        } else {
+            None
         };
         // The request, the person's answers, the approved requirements and the earlier steps'
         // outputs never went to the server (it has hashes only): the step reads them here,
@@ -356,7 +358,7 @@ impl DaemonExecutor {
                     step_seq: d.step_seq,
                     run_id: &run_id,
                     diff: diff.as_deref().map(String::as_str),
-                    checks: matches!(role, Role::Reviewer | Role::Repairer)
+                    checks: (is_review || role == Role::Repairer)
                         .then_some(checks)
                         .flatten(),
                     live_turn_id: Some(live_turn_id.as_str()),
@@ -379,7 +381,9 @@ impl DaemonExecutor {
                 input.push('\n');
             }
         }
-        if permissions.write || role.canonical() == CanonicalRole::Developer {
+        if permissions.write
+            || (role.canonical() == CanonicalRole::Developer && !is_review && !is_triage)
+        {
             delivery.change = None;
             delivery.approved = false;
             delivery.verified = false;
@@ -393,12 +397,14 @@ impl DaemonExecutor {
                 input.push_str("\nLocal verification output:\n");
                 input.push_str(&delivery.check_output);
             }
-            if let (Role::Reviewer, Some(diff)) = (role, &diff) {
-                input.push_str("\nLocal diff to review:\n");
-                input.push_str(diff);
+            if is_review {
+                if let Some(diff) = &diff {
+                    input.push_str("\nLocal diff to review:\n");
+                    input.push_str(diff);
+                }
             }
         }
-        if role == Role::Reviewer {
+        if is_review {
             delivery.approved = false;
             input.push_str(
                 r#"
@@ -453,7 +459,7 @@ Return a JSON object with:
         }
         let mut workflow_id = format!("brain-{}", ctx.run_id);
         workflow_id.truncate(128);
-        let review_authors = if role == Role::Reviewer {
+        let review_authors = if is_review && !is_triage {
             tamma_providers::model_kinds::author_lists(&delivery.authors)
         } else {
             Default::default()
@@ -577,7 +583,7 @@ Return a JSON object with:
                         .map(str::to_owned);
                     // Every step that produced content (a plan, a spec, a change, a test) is an
                     // author: a later review must not be one of them, nor resume their session.
-                    if role != Role::Reviewer {
+                    if !is_review && !is_triage {
                         if let Some(author) = &provider {
                             record_author(
                                 &mut delivery.authors,
@@ -588,8 +594,7 @@ Return a JSON object with:
                             );
                         }
                     }
-                    let review_details =
-                        (role == Role::Reviewer).then(|| reviewer_verdict_details(&output));
+                    let review_details = is_review.then(|| reviewer_verdict_details(&output));
                     let verdict = review_details
                         .as_ref()
                         .map(|d| d.as_ref().map(|(approved, _)| *approved));
@@ -611,7 +616,7 @@ Return a JSON object with:
                             d.step_seq,
                             &String::from_utf8_lossy(&output),
                         );
-                        if role == Role::Reviewer {
+                        if is_review && !is_triage {
                             let _ = w.record_cloud_review(wf, delivery.approved, &open_issues);
                         } else if role == Role::Repairer {
                             // Items the repairer found already met, with why: the next pre-merge
@@ -645,19 +650,38 @@ Return a JSON object with:
                             }
                         }
                     }
+                    let (status, review_approved, note) = if plan_unsaved {
+                        (CallStatus::Failed, None, Some("step.failed".into()))
+                    } else if is_review_vote {
+                        // D15-2: on review-vote stages, a valid reject vote reports `succeeded`
+                        // with `review_approved: false` (so Brain counts it as a reject vote
+                        // rather than a step failure); a malformed/missing verdict returns
+                        // `needs_revision` with `review_approved: None` so Brain retries cleanly
+                        // without corrupting the vote tally.
+                        match verdict {
+                            Some(Some(approved)) => (CallStatus::Succeeded, Some(approved), None),
+                            Some(None) => (
+                                CallStatus::NeedsRevision,
+                                None,
+                                Some("review.missing_verdict".into()),
+                            ),
+                            None => (CallStatus::Succeeded, None, None),
+                        }
+                    } else {
+                        (
+                            match verdict {
+                                Some(None) => CallStatus::Blocked,
+                                Some(Some(false)) => CallStatus::NeedsRevision,
+                                _ => CallStatus::Succeeded,
+                            },
+                            verdict.map(|v| v.unwrap_or(false)),
+                            (verdict == Some(None)).then(|| "review.missing_verdict".into()),
+                        )
+                    };
                     CallOutcome {
-                        review_approved: verdict.map(|v| v.unwrap_or(false)),
-                        status: match verdict {
-                            _ if plan_unsaved => CallStatus::Failed,
-                            Some(None) => CallStatus::Blocked,
-                            Some(Some(false)) => CallStatus::NeedsRevision,
-                            _ => CallStatus::Succeeded,
-                        },
-                        note: if plan_unsaved {
-                            Some("step.failed".into())
-                        } else {
-                            (verdict == Some(None)).then(|| "review.missing_verdict".into())
-                        },
+                        review_approved,
+                        status,
+                        note,
                         artifacts: vec![Artifact {
                             kind: if role == Role::Planner && d.stage_id == "clarify" {
                                 DocumentKind::Summary
@@ -1400,12 +1424,36 @@ impl ExactCallExecutor for DaemonExecutor {
                 role,
                 allowed_tools,
                 max_turns,
+                skill,
                 ..
             } => match turn_restriction_gap(allowed_tools, *max_turns) {
                 Some(reason) => CallOutcome::blocked(reason),
-                None => {
-                    self.provider_turn(ctx, *role, allowed_tools, *max_turns, &mut delivery, None)
-                }
+                None => match skill
+                    .as_deref()
+                    .map(|id| tamma_workflows::skills::resolve(role.canonical(), id))
+                    .transpose()
+                {
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            role = role.canonical().as_str(),
+                            "rejected provider_turn skill"
+                        );
+                        CallOutcome::blocked("provider_turn.unknown_skill")
+                    }
+                    Ok(skill_spec) => {
+                        let skill_section =
+                            skill_spec.map(tamma_workflows::skills::format_skill_section);
+                        self.provider_turn(
+                            ctx,
+                            *role,
+                            allowed_tools,
+                            *max_turns,
+                            &mut delivery,
+                            skill_section.as_deref(),
+                        )
+                    }
+                },
             },
             ExactCall::VerifyGate {
                 required_checks, ..
@@ -2590,7 +2638,7 @@ fn decision_is_bounded(decision: &tamma_decide::decision::DecisionRequest, dial:
             || entry.out_of_scope
             || entry.level.is_none()
             || entry.is_always_human()
-            || entry.action_id == "fs.read.secrets")
+            || is_secret(&entry.action_id))
     });
     // Also mirror `ReadPolicy::floor_holds` (`floor_asks`): any additional floor/outside entry
     // above the current dial holds the call outside bounds.
@@ -2601,6 +2649,16 @@ fn decision_is_bounded(decision: &tamma_decide::decision::DecisionRequest, dial:
         .all(|entry| entry.level.is_some_and(|lvl| lvl <= dial));
     entries_ok && additional_ok
 }
+
+/// Whether `action_id` reaches a secret file: `fs.read.secrets`, the catalog's one secret-file
+/// action, for a read and a write alike (a `Write` or `Edit` of `.env` is classed as it).
+fn is_secret(action_id: &str) -> bool {
+    action_id == tamma_providers::approvals::SECRET_FILE_READ_KEY
+}
+
+/// What a step's call that reaches a secret file is told, held or its own.
+const SECRET_FILE_REFUSAL: &str =
+    "Refused: this targets a secret file. Continue without reading or writing secrets.";
 
 fn held_refusal_message(
     decision: &tamma_decide::decision::DecisionRequest,
@@ -2613,9 +2671,12 @@ fn held_refusal_message(
             winning.action_id,
         );
     }
-    if winning.action_id == "fs.read.secrets" || winning.action_id == "fs.write.secrets" {
-        return "Refused: this targets a secret file. Continue without reading or writing secrets."
-            .to_owned();
+    if decision
+        .action
+        .all_entries()
+        .any(|e| is_secret(&e.action_id))
+    {
+        return SECRET_FILE_REFUSAL.to_owned();
     }
     if let Some(reason) = ask_reason {
         return format!(
@@ -2709,6 +2770,17 @@ fn decide_outside_allowlist_call(
     let mut summary = None;
     let mut hard_refusal: Option<String> = None;
     let (action, level, title) = match canonical.tool_name.as_str() {
+        // A call that reaches a secret file (by its name, its secret folder, or where its links
+        // land) is refused before anything else is weighed (#1021): whatever the rules class it
+        // as, it is never put to a person nor allowed.
+        _ if tamma_providers::approvals::reads_secret_file_in(scope, request) => {
+            hard_refusal = Some(SECRET_FILE_REFUSAL.to_owned());
+            (
+                tamma_providers::approvals::SECRET_FILE_READ_KEY.to_owned(),
+                Some(tamma_decide::decision::ALWAYS_HUMAN),
+                "Allow this step's tool call?",
+            )
+        }
         "Bash" | "shell" if shell_without_command(request) => {
             hard_refusal = Some(
                 "Refused: no command found in the call, so Tamma cannot tell what it would run. \
@@ -2828,12 +2900,7 @@ fn decide_outside_allowlist_call(
                     .additional
                     .iter()
                     .any(|e| e.refused || e.force_human);
-                if step_allows_writes
-                    && !in_worktree
-                    && is_write_tool
-                    && !any_refused
-                    && !any_floor
-                    && winning.action_id != "fs.write.secrets"
+                if step_allows_writes && !in_worktree && is_write_tool && !any_refused && !any_floor
                 {
                     // Writing step with no managed worktree: never classify an edit to the
                     // person's original checkout as a worktree edit; route it as
@@ -2855,11 +2922,7 @@ fn decide_outside_allowlist_call(
                     });
                     let (act, lvl) = if !in_worktree && is_write_tool {
                         (
-                            if winning.action_id == "fs.write.secrets" {
-                                winning.action_id
-                            } else {
-                                "fs.write.outside".to_owned()
-                            },
+                            "fs.write.outside".to_owned(),
                             winning.level.max(tamma_decide::decision::ALWAYS_HUMAN),
                         )
                     } else {
@@ -2974,6 +3037,11 @@ fn decide_tool_call_with_preclassified(
     let refused = || ApprovalDecision::deny(refusal_reason(policy, scope, request));
     if cancel.is_cancelled() {
         return ApprovalDecision::deny("the step was cancelled");
+    }
+    // A call that reaches a secret file is refused as one before the rules weigh it, as a held
+    // call is (#1021): where a link lands counts, which the rules' classing may not see.
+    if tamma_providers::approvals::reads_secret_file_in(scope, request) {
+        return ApprovalDecision::deny(SECRET_FILE_REFUSAL);
     }
     // What the call is, whatever the harness names its tool: Claude Code's `Bash`, Codex's
     // `shell`, OpenCode's and Pi's `bash` and an ACP `execute` tool are all one shell shape.
@@ -3666,7 +3734,7 @@ fn refusal_reason(
     }
     let classified = policy.classify_decision("", "", scope, request);
     let entries: Vec<_> = classified.action.all_entries().collect();
-    if entries.iter().any(|e| e.action_id == "fs.read.secrets") {
+    if entries.iter().any(|e| is_secret(&e.action_id)) {
         "Refused: this reads a secret file.".to_owned()
     } else if policy.refused(scope, request)
         || policy.floor_holds(scope, request)
@@ -4372,6 +4440,9 @@ mod tests {
             directive_hash: "0".repeat(64),
             expires_at_ms: 0,
             watermark_id: String::new(),
+            review_vote: None,
+            output_schema: None,
+            labels: Vec::new(),
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -4440,6 +4511,9 @@ mod tests {
             directive_hash: "0".repeat(64),
             expires_at_ms: 0,
             watermark_id: String::new(),
+            review_vote: None,
+            output_schema: None,
+            labels: Vec::new(),
         }
     }
 
@@ -4696,6 +4770,9 @@ mod tests {
             directive_hash: "0".repeat(64),
             expires_at_ms: 0,
             watermark_id: String::new(),
+            review_vote: None,
+            output_schema: None,
+            labels: Vec::new(),
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -5222,6 +5299,7 @@ mod tests {
     mod check_results;
     mod file_issue_run;
     mod full_cycle_tools;
+    mod held_secret_write;
     mod probe816;
     mod role_floor;
     mod sec816_gap;

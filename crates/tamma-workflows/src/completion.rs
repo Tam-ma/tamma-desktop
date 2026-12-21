@@ -11482,6 +11482,7 @@ mod tests {
                 subject: None,
                 refs: Default::default(),
                 settle: None,
+                skill: None,
             }),
             review_of: None,
         });

@@ -53,6 +53,7 @@ pub(crate) fn stage() -> StageDef {
             subject: None,
             refs: ReferenceSets::default(),
             settle: None,
+            skill: None,
         }),
         review_of: None,
     }

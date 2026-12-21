@@ -765,6 +765,11 @@ pub enum DaemonOp {
         #[serde(default)]
         group_by: Vec<String>,
     },
+    /// Compact content-free widget snapshot (`provider.usage.widget`).
+    UsageWidget {
+        #[serde(default)]
+        refresh: bool,
+    },
     /// D6-4 manual switch: plan a `ContextHandoff` to the target account (receipted).
     HandoffPlan {
         workflow_id: String,
@@ -3456,6 +3461,12 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 m.insert("group_by".into(), json!(group_by));
             }
             "provider.usage.totals"
+        }
+        DaemonOp::UsageWidget { refresh } => {
+            if *refresh {
+                m.insert("refresh".into(), json!(true));
+            }
+            "provider.usage.widget"
         }
         DaemonOp::HandoffPlan {
             workflow_id,

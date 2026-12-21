@@ -4750,6 +4750,38 @@
     },
     {
       "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/widget_snapshot.rs",
+      "function": "write_widget_snapshot_atomic",
+      "kind": "fs_write",
+      "site": "fs::create_dir_all(state_root)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/widget_snapshot.rs",
+      "function": "write_widget_snapshot_atomic",
+      "kind": "fs_write",
+      "site": "if let Err(e) = fs::rename(&tmp, &target) {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/widget_snapshot.rs",
+      "function": "write_widget_snapshot_atomic",
+      "kind": "fs_write",
+      "site": "let _ = fs::remove_file(&tmp);"
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-providers/src/widget_snapshot.rs",
+      "function": "write_widget_snapshot_atomic",
+      "kind": "fs_write",
+      "site": "let mut f = fs::OpenOptions::new()"
+    },
+    {
+      "count": 1,
       "events": [
         "(event via helper)"
       ],
@@ -8702,6 +8734,106 @@
       "function": "finish_side_quest",
       "kind": "durable_state",
       "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "ORC.DIAGRAM.RENDER_STARTED"
+      ],
+      "file": "crates/tamma-workflows/src/orch_tools/diagram.rs",
+      "function": "run_diagram_render",
+      "kind": "fs_write",
+      "site": "if let Err(e) = std::fs::write(&in_file, args.source.as_bytes()) {"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/orch_tools/escalation.rs",
+      "function": "run_escalation_raise",
+      "kind": "fs_write",
+      "site": "let mut f = OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/orch_tools/escalation.rs",
+      "function": "run_escalation_raise",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(parent).map_err(|e| {"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/orch_tools/escalation.rs",
+      "function": "run_escalation_resolve",
+      "kind": "fs_write",
+      "site": "let mut f = OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [
+        "ORC.LOGBOOK.APPENDED"
+      ],
+      "file": "crates/tamma-workflows/src/orch_tools/logbook.rs",
+      "function": "run_log_append",
+      "kind": "fs_write",
+      "site": "let mut file = OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [
+        "ORC.LOGBOOK.APPENDED"
+      ],
+      "file": "crates/tamma-workflows/src/orch_tools/logbook.rs",
+      "function": "run_log_append",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(parent).map_err(|e| {"
+    },
+    {
+      "count": 1,
+      "events": [
+        "ORC.ALERT.ACKNOWLEDGED"
+      ],
+      "file": "crates/tamma-workflows/src/orch_tools/ops_cloud.rs",
+      "function": "run_alert_ack",
+      "kind": "fs_write",
+      "site": "let mut f = OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [
+        "ORC.ALERT.ACKNOWLEDGED"
+      ],
+      "file": "crates/tamma-workflows/src/orch_tools/ops_cloud.rs",
+      "function": "run_alert_ack",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(parent).map_err(|e| {"
+    },
+    {
+      "count": 1,
+      "events": [
+        "ORC.DECISION.RECORDED"
+      ],
+      "file": "crates/tamma-workflows/src/orch_tools/text_tools.rs",
+      "function": "run_record_decision",
+      "kind": "fs_write",
+      "site": "let mut f = OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [
+        "ORC.DECISION.RECORDED"
+      ],
+      "file": "crates/tamma-workflows/src/orch_tools/text_tools.rs",
+      "function": "run_record_decision",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(parent).map_err(|e| {"
     },
     {
       "count": 1,

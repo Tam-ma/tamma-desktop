@@ -1208,6 +1208,7 @@ fn sync_playbook(
                 "bash".into(),
             ],
             max_turns: Some(40),
+            skill: None,
         }
     };
     vec![
@@ -1225,6 +1226,7 @@ fn sync_playbook(
                         "run_tests".into(),
                     ],
                     max_turns: Some(60),
+                    skill: None,
                 },
                 ExactCall::GitAction {
                     action_key: "commit".into(),
@@ -1248,6 +1250,7 @@ fn sync_playbook(
                 tier: ModelTier::Frontier,
                 allowed_tools: vec!["read_file".into(), "search".into()],
                 max_turns: Some(30),
+                skill: None,
             }],
         ),
     ]
