@@ -1663,6 +1663,9 @@ fn quoted(text: &str, any_shape: bool) -> Vec<String> {
 /// multiplication expressions (`amount * rate`) are not globs.
 fn is_wildcard_glob(text: &str) -> bool {
     let t = text.trim();
+    if t.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
     if let Some(ext) = t.strip_prefix("*.") {
         return !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric());
     }
@@ -1670,12 +1673,15 @@ fn is_wildcard_glob(text: &str) -> bool {
         return false;
     };
     // A separator right before the `*`, after a word character: `notify.*`, `/api/*`, `room-*`.
-    match stem.as_bytes() {
-        [.., prev, sep] if matches!(sep, b'.' | b'/' | b':' | b'_' | b'-') => {
-            prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-')
+    // Require at least one ASCII alphanumeric in `stem` so punctuation-only forms like `--*`
+    // are not treated as globs.
+    stem.bytes().any(|b| b.is_ascii_alphanumeric())
+        && match stem.as_bytes() {
+            [.., prev, sep] if matches!(sep, b'.' | b'/' | b':' | b'_' | b'-') => {
+                prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-')
+            }
+            _ => false,
         }
-        _ => false,
-    }
 }
 
 /// Whether `text` is a pattern for many strings, not one: an ellipsis ("…" or "...") after a
@@ -5202,8 +5208,12 @@ mod tests {
         assert!(!is_pattern("*."));
         assert!(!is_pattern("*.c-s"));
         assert!(!is_pattern("-*"));
+        assert!(!is_pattern("--*"));
+        assert!(!is_pattern("__*"));
         assert!(!is_pattern("a.-*"));
         assert!(!is_pattern("a*b"));
+        assert!(!is_pattern("Prices exclude VAT.*"));
+        assert!(!is_pattern("Required field:*"));
         // Each path shape and each near miss.
         assert!(is_repo_file_path("src/App.TSX"));
         assert!(is_repo_file_path("node_modules/@scope/pkg.json"));
