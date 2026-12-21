@@ -3234,10 +3234,15 @@ impl Workflows {
             }
             // The shared flows the host provided are listed too, each once, at the version a
             // start runs; a plain start refuses them.
+            // One that runs inside a checkout is not a run, so it is left out.
             let shared = self.shared_flows();
+            let as_runs = shared
+                .all_startable()
+                .into_iter()
+                .filter(|f| f.runs == crate::shared_flows::Runs::Workflow);
             let definitions: Vec<Value> = catalog()
                 .into_iter()
-                .chain(shared.all_startable().into_iter().map(crate::shared_flows::SharedFlow::definition))
+                .chain(as_runs.map(crate::shared_flows::SharedFlow::definition))
                 .map(|d| json!({"id": d.id, "version": d.version, "title": d.title, "description": d.description, "stages": d.stages.iter().map(StageDef::id).collect::<Vec<_>>()}))
                 .collect();
             Ok(json!({"workflows": rows, "definitions": definitions}))
