@@ -41,12 +41,9 @@ pub const MAX_INDEX_BYTES: usize = 1 << 20;
 
 const SCHEMA_TEXT: &str = include_str!("../flows/shared-flow.schema.json");
 
-/// The engine version that introduced each feature a definition can use: `kind:<stage kind>`
-/// and `action:<primitive>` here, `trigger:<name>` in [`TRIGGERS`]. A definition must declare at
-/// least the highest one it uses.
-///
-/// Every feature is at 1 today, so `engine_too_low` needs a higher number to show: the `flow`
-/// parameter (a step that starts a flow, #966) is the first that will have its own.
+/// The engine version that introduced each feature a definition can use: `kind:<stage kind>`,
+/// `action:<primitive>`, `field:<name>`, and `trigger_option:<name>` here, `trigger:<name>` in
+/// [`TRIGGERS`]. A definition must declare at least the highest one it uses.
 const FEATURES: &[(&str, u32)] = &[
     ("kind:action", 1),
     ("action:repos.find", 1),
@@ -299,7 +296,7 @@ pub fn min_engine_with(features: &BTreeMap<String, u32>, doc: &Value) -> u32 {
         .as_object()
         .into_iter()
         .flat_map(|t| t.values())
-        .filter(|rule| rule["each_start_runs"].as_bool() == Some(true))
+        .filter(|rule| rule.get("each_start_runs").is_some())
         .map(|_| "trigger_option:each_start_runs".to_owned());
     stages
         .iter()
@@ -537,8 +534,10 @@ impl Bump {
 }
 
 /// The bump going from `old` to `new` needs. Major: a step id gone, a kept step's action
-/// changed, kept steps reordered, or a trigger gone. Minor: a step or trigger added, a higher
-/// engine, or a change to the flows it starts. Anything else: patch.
+/// changed, kept steps reordered, a trigger gone, `deliverable` changed or removed,
+/// `needs_project_folder` tightened (`false` -> `true`), or `each_start_runs` changed on a kept
+/// trigger. Minor: a step or trigger added, `deliverable` added, `needs_project_folder` relaxed
+/// (`true` -> `false`), a higher engine, or a change to the flows it starts. Anything else: patch.
 pub fn needed_bump(old: &SharedFlow, new: &SharedFlow) -> Bump {
     let steps = |f: &SharedFlow| -> Vec<(String, String)> {
         f.stages
@@ -563,11 +562,29 @@ pub fn needed_bump(old: &SharedFlow, new: &SharedFlow) -> Bump {
         .filter(|(id, _)| was_ids.contains(id.as_str()))
         .collect();
     let trigger_gone = old.triggers.keys().any(|t| !new.triggers.contains_key(t));
-    if kept_was.len() < was.len() || kept_was != kept_now || trigger_gone {
+    let deliverable_changed_or_removed =
+        old.deliverable.is_some() && old.deliverable != new.deliverable;
+    let folder_tightened = !old.needs_project_folder && new.needs_project_folder;
+    let each_start_runs_changed = old.triggers.iter().any(|(name, old_rule)| {
+        new.triggers
+            .get(name)
+            .is_some_and(|new_rule| old_rule.each_start_runs != new_rule.each_start_runs)
+    });
+    if kept_was.len() < was.len()
+        || kept_was != kept_now
+        || trigger_gone
+        || deliverable_changed_or_removed
+        || folder_tightened
+        || each_start_runs_changed
+    {
         return Bump::Major;
     }
     let added = now.len() > was.len() || new.triggers.len() > old.triggers.len();
+    let deliverable_added = old.deliverable.is_none() && new.deliverable.is_some();
+    let folder_relaxed = old.needs_project_folder && !new.needs_project_folder;
     if added
+        || deliverable_added
+        || folder_relaxed
         || new.requires.engine.0 > old.requires.engine.0
         || new.requires.flows != old.requires.flows
     {
