@@ -23795,12 +23795,14 @@ mod out_of_time_tests {
     fn with_time(root: &Path) -> MatchContext {
         MatchContext::for_run(root)
             .with_cwd(root)
+            .with_inherited_env(InheritedEnv::empty_known())
             .prepare_for_classification()
     }
 
     fn late(root: &Path) -> MatchContext {
         MatchContext::for_run(root)
             .with_cwd(root)
+            .with_inherited_env(InheritedEnv::empty_known())
             .with_walk_cap(std::time::Duration::ZERO)
             .prepare_for_classification()
     }
@@ -23875,6 +23877,7 @@ mod out_of_time_tests {
     fn tripping_after(root: &Path, checks: usize) -> MatchContext {
         MatchContext::for_run(root)
             .with_cwd(root)
+            .with_inherited_env(InheritedEnv::empty_known())
             .with_walk_deadline_after_checks(checks)
             .prepare_for_classification()
     }
