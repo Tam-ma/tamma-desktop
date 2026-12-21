@@ -8,7 +8,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::*;
 use serde_json::{json, Value};
@@ -143,18 +143,196 @@ async fn all_events(c: &mut Client) -> String {
     out
 }
 
+/// The longest a chain wait may go on while the daemon keeps working. Only a livelock (a
+/// writer that never stops) reaches it: a stall ends the wait within [`WAIT`] of its last step.
+const CEILING: Duration = Duration::from_secs(WAIT.as_secs() * 12);
+
+/// What a chain wait does next, from [`StallClock::observe`].
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Moving,
+    /// Nothing new for `WAIT`, or the daemon did not answer the read within `WAIT`.
+    Stalled,
+    /// Still not done after [`CEILING`].
+    Ceiling,
+}
+
+/// When a chain wait gives up, from what the daemon has done so far and the time it was seen.
+/// Kept free of the daemon and of the clock so both bounds are tested directly.
+struct StallClock {
+    mark: Option<Vec<Value>>,
+    moved: Instant,
+    started: Instant,
+}
+
+impl StallClock {
+    fn new(now: Instant) -> Self {
+        Self {
+            mark: None,
+            moved: now,
+            started: now,
+        }
+    }
+
+    /// `mark` is what the daemon has done so far, or `None` when reading it did not answer.
+    fn observe(&mut self, mark: Option<Vec<Value>>, now: Instant) -> Verdict {
+        if now.duration_since(self.started) >= CEILING {
+            return Verdict::Ceiling;
+        }
+        let Some(mark) = mark else {
+            return Verdict::Stalled;
+        };
+        if self.mark.as_ref() != Some(&mark) {
+            self.mark = Some(mark);
+            self.moved = now;
+        }
+        if now.duration_since(self.moved) >= WAIT {
+            Verdict::Stalled
+        } else {
+            Verdict::Moving
+        }
+    }
+}
+
+/// Tells a stalled daemon from a slow one, for waits on a chain of daemon steps (a proposal
+/// approved, a workflow run, a child provider turn). Such a wait gives up when nothing new has
+/// happened for [`WAIT`], never on a total time for the whole chain: on a loaded CI runner
+/// every step is slower and the chain can take several times `WAIT`, while a broken chain
+/// stops and still fails within `WAIT` of its last step. "Something new" is the event store's
+/// head moving, or a counter the caller adds for steps that write no event (a mock Brain's
+/// requests, a scripted child's turns).
+struct Progress {
+    clock: StallClock,
+    head: Value,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Self {
+            clock: StallClock::new(Instant::now()),
+            head: json!("0"),
+        }
+    }
+
+    async fn check(&mut self, c: &mut Client, extra: &[usize]) -> Verdict {
+        // From the last head seen: the page carries the store's head and no events.
+        let read = c.call("events.replay", json!({"after_seq": self.head, "limit": 1}));
+        let mark = bounded(read).await.map(|page| {
+            self.head = page.unwrap()["head"].clone();
+            let mut mark = vec![self.head.clone()];
+            mark.extend(extra.iter().map(|n| json!(n)));
+            mark
+        });
+        self.clock.observe(mark, Instant::now())
+    }
+
+    /// Panics, naming `what` the test was waiting for, once the wait should give up.
+    async fn ensure_moving(&mut self, c: &mut Client, extra: &[usize], what: &str) {
+        match self.check(c, extra).await {
+            Verdict::Moving => {}
+            Verdict::Stalled => panic!("{what}: nothing new happened for {WAIT:?}"),
+            Verdict::Ceiling => {
+                panic!("{what}: not done after {CEILING:?} although the daemon kept working")
+            }
+        }
+    }
+}
+
+/// One daemon call in a wait, bounded by [`WAIT`]: `Client::call` has no timeout of its own,
+/// so a call the daemon never answers would otherwise hang the test.
+async fn bounded<T>(call: impl std::future::Future<Output = T>) -> Option<T> {
+    tokio::time::timeout(WAIT, call).await.ok()
+}
+
+/// [`bounded`] for a call whose answer the wait needs: a call that never answers fails it.
+async fn poll(c: &mut Client, method: &str, params: Value) -> Value {
+    bounded(c.call(method, params))
+        .await
+        .unwrap_or_else(|| panic!("`{method}` did not answer within {WAIT:?}"))
+        .unwrap()
+}
+
+#[test]
+fn a_chain_wait_gives_up_after_wait_without_progress() {
+    let t0 = Instant::now();
+    let mut clock = StallClock::new(t0);
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let wait_ms = u64::try_from(WAIT.as_millis()).unwrap();
+    assert_eq!(clock.observe(Some(vec![json!(1)]), at(0)), Verdict::Moving);
+    assert_eq!(
+        clock.observe(Some(vec![json!(1)]), at(wait_ms - 1)),
+        Verdict::Moving
+    );
+    // Progress just in time restarts the window.
+    assert_eq!(
+        clock.observe(Some(vec![json!(2)]), at(wait_ms - 1)),
+        Verdict::Moving
+    );
+    assert_eq!(
+        clock.observe(Some(vec![json!(2)]), at(2 * wait_ms - 2)),
+        Verdict::Moving
+    );
+    assert_eq!(
+        clock.observe(Some(vec![json!(2)]), at(2 * wait_ms - 1)),
+        Verdict::Stalled
+    );
+}
+
+#[test]
+fn a_read_the_daemon_never_answers_counts_as_a_stall() {
+    let t0 = Instant::now();
+    let mut clock = StallClock::new(t0);
+    assert_eq!(clock.observe(Some(vec![json!(1)]), t0), Verdict::Moving);
+    assert_eq!(clock.observe(None, t0 + WAIT), Verdict::Stalled);
+}
+
+#[test]
+fn a_writer_that_never_stops_is_bounded_by_the_ceiling() {
+    let t0 = Instant::now();
+    let mut clock = StallClock::new(t0);
+    let step = Duration::from_millis(100);
+    let mut now = t0;
+    let mut seq = 0_u64;
+    let verdict = loop {
+        seq += 1;
+        let v = clock.observe(Some(vec![json!(seq)]), now);
+        if v != Verdict::Moving {
+            break v;
+        }
+        assert!(now - t0 < CEILING, "kept going past the ceiling");
+        now += step;
+    };
+    assert_eq!(verdict, Verdict::Ceiling);
+    assert_eq!(now - t0, CEILING);
+}
+
+#[tokio::test]
+async fn a_call_that_never_answers_is_bounded_by_wait() {
+    // Real time, as the daemon calls use: WAIT is the whole cost of this test.
+    let t0 = Instant::now();
+    assert!(bounded(std::future::pending::<()>()).await.is_none());
+    let took = t0.elapsed();
+    assert!(took >= WAIT && took < WAIT * 2, "gave up after {took:?}");
+}
+
 /// Waits until the journal contains `needle`. Workflow events reach the store from the
 /// outbox only after their transaction commits, so a terminal `workflow.status` can be
 /// read a moment before the event that explains it lands: sampling the journal once races
 /// that flush.
 async fn wait_for_events(c: &mut Client, needle: &str) {
-    tokio::time::timeout(WAIT, async {
-        while !all_events(c).await.contains(needle) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut progress = Progress::new();
+    loop {
+        let events = bounded(all_events(c))
+            .await
+            .unwrap_or_else(|| panic!("`events.replay` did not answer within {WAIT:?}"));
+        if events.contains(needle) {
+            break;
         }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("`{needle}` never reached the event store"));
+        progress
+            .ensure_moving(c, &[], &format!("`{needle}` never reached the event store"))
+            .await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 fn start_params(wait: bool) -> Value {
@@ -940,19 +1118,9 @@ async fn chat_approval_starts_a_cloud_playbook_in_the_project_dock() {
     let approval = json!({"project_id":"shop","proposal_id":proposal["proposal_id"]});
     let run = c.call("orc.approve_start", approval.clone()).await.unwrap();
     let query = json!({"workflow_id":run["workflow_id"]});
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let s = c.call("workflow.status", query.clone()).await.unwrap();
-            if s["status"] != "running" {
-                assert_eq!(s["completion_check"]["verdict"], "not_finished");
-                common::assert_ended(&s);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let s = terminal(&mut c, query.clone()).await;
+    assert_eq!(s["completion_check"]["verdict"], "not_finished");
+    common::assert_ended(&s);
     assert_eq!(
         c.call("orc.approve_start", approval).await.unwrap()["workflow_id"],
         run["workflow_id"]
@@ -1046,17 +1214,17 @@ async fn approved(c: &mut Client, proposal: &Value) -> Value {
 }
 
 async fn terminal(c: &mut Client, query: Value) -> Value {
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let s = c.call("workflow.status", query.clone()).await.unwrap();
-            if s["status"] != "running" {
-                return s;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut progress = Progress::new();
+    loop {
+        let s = poll(c, "workflow.status", query.clone()).await;
+        if s["status"] != "running" {
+            return s;
         }
-    })
-    .await
-    .unwrap()
+        progress
+            .ensure_moving(c, &[], "the workflow never ended")
+            .await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1173,22 +1341,26 @@ async fn cloud_implementation_requires_its_own_policy_approval() {
         .await
         .unwrap();
     let q = approved(&mut c, &p).await;
-    let task = tokio::time::timeout(WAIT, async {
-        loop {
-            let inbox = c.call("task.inbox", q.clone()).await.unwrap();
-            if let Some(t) = inbox["tasks"].as_array().unwrap().first() {
-                break t.clone();
-            }
-            let s = c.call("workflow.status", q.clone()).await.unwrap();
-            assert_eq!(
-                s["status"], "running",
-                "implementation ran without an approval"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut progress = Progress::new();
+    let task = loop {
+        let inbox = poll(&mut c, "task.inbox", q.clone()).await;
+        if let Some(t) = inbox["tasks"].as_array().unwrap().first() {
+            break t.clone();
         }
-    })
-    .await
-    .unwrap();
+        let s = poll(&mut c, "workflow.status", q.clone()).await;
+        assert_eq!(
+            s["status"], "running",
+            "implementation ran without an approval"
+        );
+        progress
+            .ensure_moving(
+                &mut c,
+                &[mock.requests().len()],
+                "no approval task appeared",
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     assert_eq!(task["action_key"], "agent-action:implement-task");
     assert!(mock.receipts().is_empty());
     c.call("task.respond",json!({"task_id":task["task_id"],"expected_revision":task["revision"],"response":"reject","command_id":"reject-cloud-action"})).await.unwrap();
@@ -1232,33 +1404,65 @@ async fn cloud_cancel_stops_active_child_provider_turn() {
         .await
         .unwrap();
     let q = approved(&mut c, &p).await;
-    let started = tokio::time::timeout(WAIT, async {
-        while factory.account("child").requests().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    // The chain from approval to the child's turn is several daemon steps; on a loaded runner
+    // it can outlast any fixed budget. This gives up only when the workflow has ended without
+    // the child, or nothing new happens for `WAIT`: no event, no request to the mock Brain and
+    // no child turn (the Brain steps and the child's start write no event of their own).
+    let child = factory.account("child");
+    let mut progress = Progress::new();
+    let not_started = loop {
+        if !child.requests().is_empty() {
+            break None;
         }
-    })
-    .await;
+        let s = poll(&mut c, "workflow.status", q.clone()).await;
+        // `waiting` and `escalated` are live: a run can wait for a limit, a backoff or a
+        // sub-task and go on. Only an end means the child will never start.
+        if matches!(
+            s["status"].as_str(),
+            Some("completed" | "failed" | "cancelled")
+        ) && child.requests().is_empty()
+        {
+            break Some(format!("the workflow ended first: {s}"));
+        }
+        match progress
+            .check(&mut c, &[mock.requests().len(), child.requests().len()])
+            .await
+        {
+            Verdict::Moving => {}
+            Verdict::Stalled => break Some(format!("nothing new happened for {WAIT:?}")),
+            Verdict::Ceiling => break Some(format!("still not started after {CEILING:?}")),
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     // The scripted child waits for steering; a non-interactive turn would already have exited.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let cancelled = c.call("workflow.cancel", q).await;
-    assert!(started.is_ok(), "child never started");
-    cancelled.unwrap();
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let runs = c.call("brain.run.list", json!({})).await.unwrap();
-            if runs["runs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|r| r["depth"] == 0 && r["status"] == "cancelled" && r["active"] == false)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let cancelled = bounded(c.call("workflow.cancel", q)).await;
+    if let Some(why) = not_started {
+        panic!("child never started: {why}");
+    }
+    cancelled
+        .unwrap_or_else(|| panic!("`workflow.cancel` did not answer within {WAIT:?}"))
+        .unwrap();
+    let mut progress = Progress::new();
+    loop {
+        let runs = poll(&mut c, "brain.run.list", json!({})).await;
+        if runs["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["depth"] == 0 && r["status"] == "cancelled" && r["active"] == false)
+        {
+            break;
         }
-    })
-    .await
-    .unwrap();
+        progress
+            .ensure_moving(
+                &mut c,
+                &[mock.requests().len()],
+                "the run never ended cancelled",
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(
         mock.count("/v1/workflows/next-step"),
         1,
@@ -1821,13 +2025,17 @@ async fn a_standalone_run_asks_for_the_test_command_once_and_starts_once_the_per
         .await
         .unwrap();
     assert_eq!(project["value"]["test_command"], candidates[0], "{project}");
-    tokio::time::timeout(WAIT, async {
-        while starts(&mock) < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the waiting runs never started");
+    let mut progress = Progress::new();
+    while starts(&mock) < 2 {
+        progress
+            .ensure_moving(
+                &mut c,
+                &[mock.requests().len()],
+                "the waiting runs never started",
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     // Never asked again: the next run starts at once.
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
@@ -1851,16 +2059,23 @@ async fn an_edited_test_command_is_stored_and_a_waiting_run_goes_on() {
             .await
             .unwrap()
     });
-    let card = tokio::time::timeout(WAIT, async {
-        loop {
-            if let Some(card) = test_command_cards(&mut c).await.pop() {
-                break card;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut progress = Progress::new();
+    let card = loop {
+        let cards = bounded(test_command_cards(&mut c))
+            .await
+            .unwrap_or_else(|| panic!("the test-command cards did not answer within {WAIT:?}"));
+        if let Some(card) = cards.into_iter().last() {
+            break card;
         }
-    })
-    .await
-    .unwrap();
+        progress
+            .ensure_moving(
+                &mut c,
+                &[mock.requests().len()],
+                "no test-command card appeared",
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(starts(&mock), 0);
     let r = respond(
         &mut c,
