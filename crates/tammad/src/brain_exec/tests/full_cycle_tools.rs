@@ -29,11 +29,13 @@ fn plan_directive() -> StepDirective {
             tier: ModelTier::Frontier,
             allowed_tools: tools(&["read", "grep", "glob"]),
             max_turns: Some(24),
+            timeout_ms: None,
         }],
         max_retries: 2,
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        v3: Default::default(),
     }
 }
 
@@ -280,6 +282,7 @@ async fn lite_plan_directive_selects_codex_only_account_end_to_end() {
         tier: ModelTier::Frontier,
         allowed_tools: tools(&["read_file", "search"]),
         max_turns: None,
+        timeout_ms: None,
     }];
     let cancel = tokio_util::sync::CancellationToken::new();
     let ctx = StepContext {
@@ -312,6 +315,7 @@ async fn brain_step_without_max_turns_forwards_none_so_no_turn_cap_is_passed() {
         tier: ModelTier::Frontier,
         allowed_tools: tools(&["read", "grep", "glob"]),
         max_turns: None,
+        timeout_ms: None,
     }];
     let cancel = tokio_util::sync::CancellationToken::new();
     let ctx = StepContext {

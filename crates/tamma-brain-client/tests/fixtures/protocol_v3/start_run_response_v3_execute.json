@@ -1,0 +1,127 @@
+{
+  "protocol_version": "v3",
+  "run_id": "run-1",
+  "workflow_id": "desktop-issue-cycle",
+  "pack_version": "cells@2026.12",
+  "workflow_version": "desktop-issue-cycle@3",
+  "run_token": "v1.tok",
+  "directive": {
+    "step_id": "step-1",
+    "step_seq": 1,
+    "stage_id": "verify",
+    "pack_version": "cells@2026.12",
+    "workflow_version": "desktop-issue-cycle@3",
+    "role": "tester",
+    "recommended_tier": "balanced",
+    "compiled_brief": "Run the pinned checks.",
+    "acceptance_checks": [
+      "tests"
+    ],
+    "exact_calls": [
+      {
+        "type": "verify_gate",
+        "gate_id": "g1",
+        "required_checks": [
+          "tests"
+        ],
+        "checks": [
+          {
+            "check_id": "tests",
+            "source": "manifest_discovered",
+            "required": true,
+            "timeout_ms": 600000
+          }
+        ]
+      }
+    ],
+    "max_retries": 1,
+    "directive_hash": "4f2a",
+    "expires_at_ms": 1766000600000,
+    "watermark_id": "wm-1",
+    "step_kind": "verify_gate",
+    "narration": {
+      "label": "Repository hygiene",
+      "message": "Checking what the repository tracks.",
+      "why": "Secrets must never be pushed.",
+      "importance": "important"
+    },
+    "timeout_ms": 900000,
+    "poll_interval_ms": 2000,
+    "retry_policy": {
+      "max_retries": 2,
+      "backoff_base_ms": 1000,
+      "backoff_max_ms": 30000,
+      "max_turn_resumes": 1
+    },
+    "approval_policy": {
+      "mode": "auto",
+      "action_id": "test.run",
+      "action_level": 30
+    },
+    "output_schema": "check_results.v1"
+  },
+  "decision": {
+    "kind": "execute",
+    "body": {
+      "step_id": "step-1",
+      "step_seq": 1,
+      "stage_id": "verify",
+      "pack_version": "cells@2026.12",
+      "workflow_version": "desktop-issue-cycle@3",
+      "role": "tester",
+      "recommended_tier": "balanced",
+      "compiled_brief": "Run the pinned checks.",
+      "acceptance_checks": [
+        "tests"
+      ],
+      "exact_calls": [
+        {
+          "type": "verify_gate",
+          "gate_id": "g1",
+          "required_checks": [
+            "tests"
+          ],
+          "checks": [
+            {
+              "check_id": "tests",
+              "source": "manifest_discovered",
+              "required": true,
+              "timeout_ms": 600000
+            }
+          ]
+        }
+      ],
+      "max_retries": 1,
+      "directive_hash": "4f2a",
+      "expires_at_ms": 1766000600000,
+      "watermark_id": "wm-1",
+      "step_kind": "verify_gate",
+      "narration": {
+        "label": "Repository hygiene",
+        "message": "Checking what the repository tracks.",
+        "why": "Secrets must never be pushed.",
+        "importance": "important"
+      },
+      "timeout_ms": 900000,
+      "poll_interval_ms": 2000,
+      "retry_policy": {
+        "max_retries": 2,
+        "backoff_base_ms": 1000,
+        "backoff_max_ms": 30000,
+        "max_turn_resumes": 1
+      },
+      "approval_policy": {
+        "mode": "auto",
+        "action_id": "test.run",
+        "action_level": 30
+      },
+      "output_schema": "check_results.v1"
+    }
+  },
+  "narration": {
+    "label": "Repository hygiene",
+    "message": "Checking what the repository tracks.",
+    "why": "Secrets must never be pushed.",
+    "importance": "important"
+  }
+}

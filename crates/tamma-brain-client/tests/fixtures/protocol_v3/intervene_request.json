@@ -1,0 +1,6 @@
+{
+  "run_token": "v1.tok3",
+  "kind": "skip_step",
+  "instruction": "Skip the lint step for now.",
+  "client_request_id": "0193f6f0-7c2e-7a51-9d3e-3c1b2a4d5e72"
+}

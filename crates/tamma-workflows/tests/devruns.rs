@@ -2647,6 +2647,36 @@ fn codes_and_ids_from_tamma_ai_reach_events_only_when_they_are_closed_values() {
     assert_no_leaks(&f.h, &["/home/dev", "secret.rs", "Bad "]);
 }
 
+/// A coding child whose later step its backend halts as `unsupported_step` (a step this
+/// computer cannot run as asked) is not an ordinary halt: the issue cycle gets
+/// `DEVRUN.CHILD.UNSUPPORTED_STEP`, so it fails instead of going on.
+#[test]
+fn a_coding_child_halted_on_an_unsupported_later_step_fails_its_cycle() {
+    use tamma_workflows::devruns::DevDecision;
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let err = spawn_child(
+        &f,
+        &wf,
+        &brains[1],
+        "run-1-coding-2",
+        Inject::decide(DevDecision::Halt {
+            code: tamma_core::error::UNSUPPORTED_STEP_HALT.into(),
+            message: "m".into(),
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.stable_code(),
+        Some(tamma_core::error::CHILD_UNSUPPORTED_STEP)
+    );
+    assert_eq!(
+        child_run(&wf, "run-1-coding-2")["outcome_code"],
+        tamma_core::error::UNSUPPORTED_STEP_HALT
+    );
+}
+
 #[test]
 fn a_child_spawned_at_an_unknown_stage_or_after_its_cycle_stopped_never_starts() {
     use tamma_workflows::devruns::DevChild;

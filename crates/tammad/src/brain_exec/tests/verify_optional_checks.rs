@@ -49,6 +49,7 @@ async fn verify(params: Value, checks: &[&str]) -> (CallOutcome, bool, String) {
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        v3: Default::default(),
     };
     let cancel = CancellationToken::new();
     let ctx = StepContext {
@@ -60,6 +61,7 @@ async fn verify(params: Value, checks: &[&str]) -> (CallOutcome, bool, String) {
     let call = ExactCall::VerifyGate {
         gate_id: "verify".into(),
         required_checks: checks.iter().map(|s| (*s).to_owned()).collect(),
+        checks: Vec::new(),
     };
     let outcome = tokio::task::block_in_place(|| exec.execute(&ctx, &call));
     let report = outcome

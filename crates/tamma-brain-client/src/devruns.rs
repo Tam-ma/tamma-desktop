@@ -10,7 +10,7 @@ use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
     ActiveRunsRequest, ActiveRunsResponse, AnsweredBy, CancelRunRequest, DocumentSummary,
     IssueContext, NextStepRequest, NextStepResponse, RespondRequest, RunContext, StartRunRequest,
-    StartRunResponse, PROTOCOL_VERSION_V2,
+    StartRunResponse, StepDirective, PROTOCOL_VERSION_V2,
 };
 use crate::service::BrainService;
 use crate::triage::ALLOWED_KINDS;
@@ -74,6 +74,7 @@ pub fn start_request(
         run_context: Some(context),
         capabilities: crate::protocol::capabilities_for(Some(PROTOCOL_VERSION_V2)),
         follow_up_of: None,
+        client_facts: None,
     }
 }
 
@@ -373,14 +374,15 @@ impl BrainService {
     }
 
     /// `POST /v1/workflows/start` for `desktop-debug` or `desktop-coding`. `client_request_id`
-    /// makes a retry return the same run.
+    /// makes a retry return the same run. Returns the response with its first step: these
+    /// starts are v2 and must open on one ([`crate::driver::check_v2_start`]).
     pub async fn devrun_start(
         &self,
         workflow_id: &str,
         context: RunContext,
         labels: &[String],
         client_request_id: &str,
-    ) -> BrainResult<StartRunResponse> {
+    ) -> BrainResult<(StartRunResponse, StepDirective)> {
         self.check_can_run()?;
         if !is_dev_workflow(workflow_id) {
             return Err(BrainClientError::Invalid(
@@ -392,14 +394,10 @@ impl BrainService {
                 "the run context has an empty or overlong id".into(),
             ));
         }
-        self.client()?
-            .start_run(&start_request(
-                workflow_id,
-                context,
-                labels,
-                client_request_id,
-            ))
-            .await
+        let req = start_request(workflow_id, context, labels, client_request_id);
+        let started = self.client()?.start_run(&req).await?;
+        let first = crate::driver::check_v2_start(&req, &started)?;
+        Ok((started, first))
     }
 
     /// `POST /v1/workflows/next-step` with a stage's receipt. A receipt part with a value
@@ -460,6 +458,7 @@ impl BrainService {
         self.client()?
             .cancel_run(&CancelRunRequest {
                 run_token: run_token.to_owned(),
+                stopped_hygiene_seq: None,
             })
             .await
     }

@@ -106,9 +106,19 @@ pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
 }
 
 /// The server's decision in the runtime's terms. A directive's brief goes to the runtime,
-/// which keeps it in memory only.
+/// which keeps it in memory only. A step this computer cannot run as asked halts the run
+/// here as `unsupported_step`, on every step of a debug or coding run (an issue cycle's
+/// coding child included; see `brain_exec::runtime_cannot_run`). The runtime only takes the
+/// brief, so the step would otherwise run without what it asked for.
 pub(crate) fn decision(d: Decision) -> DevDecision {
     match d {
+        Decision::Execute(step) if crate::brain_exec::runtime_cannot_run(&step) => {
+            DevDecision::Halt {
+                code: tamma_core::error::UNSUPPORTED_STEP_HALT.into(),
+                message: "Tamma AI asked for a step this version of Tamma Desktop can't run yet."
+                    .into(),
+            }
+        }
         Decision::Execute(step) => DevDecision::Execute {
             stage_id: step.stage_id.clone(),
             step_seq: step.step_seq,
@@ -240,7 +250,9 @@ impl DevBackend for BrainDev {
         _: i64,
     ) -> Result<DevAdvance> {
         let ctx = self.wire_context(ctx)?;
-        let started = self
+        // A dev-run start is v2 (it does not negotiate v3 yet): the service refuses one that
+        // does not open on a step.
+        let (started, first) = self
             .block(
                 self.service
                     .devrun_start(self.workflow_id(), ctx, &spec.labels, run_id),
@@ -248,7 +260,7 @@ impl DevBackend for BrainDev {
             .map_err(remote_error)?;
         Ok(DevAdvance {
             token: started.run_token,
-            decision: decision(Decision::Execute(started.directive)),
+            decision: decision(Decision::Execute(first)),
             remote_run_id: Some(started.run_id),
             stale: false,
         })
@@ -595,6 +607,43 @@ mod tests {
         assert_eq!(body["fix"]["byte_len"], 4);
     }
 
+    /// A step the runtime would run without a v3 limit, policy or call field halts as
+    /// `unsupported_step`: the runtime takes only the brief. A plain step still runs.
+    #[test]
+    fn a_step_with_v3_fields_the_runtime_would_drop_halts_as_unsupported() {
+        use crate::brain_exec::test_step;
+        let push = |base_ref: Option<&str>| ExactCall::GitAction {
+            action_key: "push".into(),
+            allow_detached: None,
+            base_ref: base_ref.map(str::to_owned),
+        };
+        let mut limited = test_step("implement", vec![]);
+        limited.v3.timeout_ms = Some(60_000);
+        let v3_only: Vec<ExactCall> = serde_json::from_value(json!([
+            {"type": "project_probe", "probes": ["git_status"]},
+            {"type": "hygiene_action", "action": "propose"},
+            {"type": "done_facts", "checks": ["tests"]},
+            {"type": "tracker_action", "action": "close_issue"},
+        ]))
+        .unwrap();
+        let mut refused = vec![
+            limited,
+            test_step("implement", vec![push(Some("origin/release"))]),
+        ];
+        refused.extend(v3_only.into_iter().map(|c| test_step("implement", vec![c])));
+        assert_eq!(refused.len(), 6);
+        for step in refused {
+            assert_eq!(
+                named(&decision(Decision::Execute(step))),
+                format!("halt:{}", tamma_core::error::UNSUPPORTED_STEP_HALT)
+            );
+        }
+        assert!(matches!(
+            decision(Decision::Execute(test_step("implement", vec![push(None)]))),
+            DevDecision::Execute { .. }
+        ));
+    }
+
     #[test]
     fn a_cancel_of_a_finished_run_or_from_a_gateway_without_child_cancel_counts_as_done() {
         for code in [ErrorCode::InstanceFinished, ErrorCode::NotARoot] {
@@ -904,6 +953,186 @@ mod tests {
         fn active(&self, _: &str, state: &str) -> serde_json::Value {
             json!({"stage_id": state, "round": 0})
         }
+    }
+
+    /// A coding cell whose second step carries a v3 step time limit.
+    #[derive(Debug)]
+    struct SecondStepLimited;
+
+    impl tamma_brain_client::mock::DevPolicy for SecondStepLimited {
+        fn start(&self, _: &str, _: &[String], _: u64) -> (String, serde_json::Value) {
+            (
+                "design".into(),
+                json!({"kind": "execute", "stage_id": "design", "step_seq": 1, "brief": "Design."}),
+            )
+        }
+        fn next_step(
+            &self,
+            _: &str,
+            _: &str,
+            _: u32,
+            _: &str,
+            _: &serde_json::Value,
+            _: u64,
+        ) -> Option<(String, serde_json::Value)> {
+            Some((
+                "implement".into(),
+                json!({"kind": "execute", "stage_id": "implement", "step_seq": 2,
+                       "brief": "Implement.", "timeout_ms": 60_000}),
+            ))
+        }
+        fn respond(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: u64,
+        ) -> (String, serde_json::Value) {
+            // The cell asks no question; an answer would end the run.
+            (
+                "done".into(),
+                json!({"kind": "halt", "body": {"code": "cancelled", "message": "stopped"}}),
+            )
+        }
+        fn active(&self, _: &str, state: &str) -> serde_json::Value {
+            json!({"stage_id": state, "round": 0})
+        }
+    }
+
+    /// Every step of a coding run (a coding child's included) is checked, not only the first:
+    /// a second step with a v3 time limit halts the run here as `unsupported_step` instead of
+    /// running without its limit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_coding_runs_second_step_with_a_v3_time_limit_halts_as_unsupported() {
+        let (_dir, exec, service) = connected(End::Cancel).await;
+        exec.mock.set_dev_policy(Arc::new(SecondStepLimited));
+        let backend = BrainDev {
+            kind: Kind::Coding,
+            service,
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let ctx = RunContext {
+            device_id: String::new(),
+            thread_id: "thread-limited".into(),
+            project_id: Some("billing".into()),
+            request_id: None,
+            origin: "chat".into(),
+        };
+        let run = backend
+            .start("run-limited", &ctx, &StartSpec::default(), 0)
+            .unwrap();
+        assert!(
+            matches!(run.decision, DevDecision::Execute { .. }),
+            "{:?}",
+            run.decision
+        );
+        let next = backend
+            .next_step(
+                &run.token,
+                1,
+                "design",
+                &StepReceipt::with_status(Status::Succeeded),
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            named(&next.decision),
+            format!("halt:{}", tamma_core::error::UNSUPPORTED_STEP_HALT)
+        );
+    }
+
+    /// A coding cell whose start opens on a question instead of a step.
+    #[derive(Debug)]
+    struct AskFirst;
+
+    impl tamma_brain_client::mock::DevPolicy for AskFirst {
+        fn start(&self, _: &str, _: &[String], now_ms: u64) -> (String, serde_json::Value) {
+            (
+                "preflight".into(),
+                json!({"kind": "await_human", "body": {
+                    "wait_id": "preflight-1", "step_seq": 0, "stage_id": "preflight",
+                    "kind": "question", "question": "Which part first?",
+                    "options": [{"id": "api", "label": "The API"}, {"id": "ui", "label": "The UI"}],
+                    "expires_at_ms": now_ms + 60_000}}),
+            )
+        }
+        fn next_step(
+            &self,
+            _: &str,
+            _: &str,
+            _: u32,
+            _: &str,
+            _: &serde_json::Value,
+            _: u64,
+        ) -> Option<(String, serde_json::Value)> {
+            None
+        }
+        fn respond(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: u64,
+        ) -> (String, serde_json::Value) {
+            (
+                "done".into(),
+                json!({"kind": "halt", "body": {"code": "cancelled", "message": "stopped"}}),
+            )
+        }
+        fn active(&self, _: &str, state: &str) -> serde_json::Value {
+            json!({"stage_id": state, "round": 0})
+        }
+    }
+
+    /// A dev-run start stays v2 (it does not negotiate v3 yet), so the service's
+    /// `check_v2_start` refuses a start answered with a well-formed question `decision`
+    /// instead of a step: nothing runs and no step is reported.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn check_v2_start_refuses_a_dev_start_answered_with_a_question() {
+        let (_dir, exec, service) = connected(End::Cancel).await;
+        exec.mock.set_dev_policy(Arc::new(AskFirst));
+        exec.mock.send_v2_start_decisions();
+        let backend = BrainDev {
+            kind: Kind::Coding,
+            service,
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let ctx = RunContext {
+            device_id: String::new(),
+            thread_id: "thread-ask".into(),
+            project_id: Some("billing".into()),
+            request_id: None,
+            origin: "chat".into(),
+        };
+        let refused = backend
+            .start("run-ask", &ctx, &StartSpec::default(), 0)
+            .expect_err("a v2 start must open on a step");
+        assert_eq!(
+            refused.stable_code(),
+            Some("TAMMA_AI.PROTOCOL"),
+            "{refused}"
+        );
+        // The person sees a general message; the refusal under it is `check_v2_start`'s.
+        let under = backend
+            .service
+            .devrun_start(
+                backend.workflow_id(),
+                backend.wire_context(&ctx).unwrap(),
+                &[],
+                "run-ask-again",
+            )
+            .await
+            .err();
+        assert!(
+            matches!(&under, Some(BrainClientError::Protocol(m)) if m.contains("must open on a step")),
+            "{under:?}"
+        );
+        assert!(exec.mock.count("/v1/workflows/start") >= 2);
+        assert_eq!(exec.mock.count("/v1/workflows/next-step"), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

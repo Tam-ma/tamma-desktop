@@ -174,6 +174,15 @@ struct State {
     /// Workflows configured to spawn a `desktop-coding` child after `plan` and run `review`
     /// (`Role::Reviewer`) after `fan-in`.
     coding_child_workflows: HashSet<String>,
+    /// A v3 step `timeout_ms` every spawned child opens with (see
+    /// [`MockBrain::set_child_step_timeout`]).
+    child_step_timeout_ms: Option<u64>,
+    /// v2 dev and requirements starts answer with a non-step `decision`, as a misbehaving
+    /// server would (see [`MockBrain::send_v2_start_decisions`]).
+    v2_start_decisions: bool,
+    /// v3 starts answer with the unresolved `workflow_id` `auto`, as a misbehaving server
+    /// would (see [`MockBrain::send_unresolved_v3_starts`]).
+    unresolved_v3_starts: bool,
 }
 
 /// How the cell's compiled workflow leaves the playbook's straight path, as far as the mock
@@ -1012,6 +1021,7 @@ fn directive(
         directive_hash: "0".repeat(64),
         expires_at_ms: now_ms() + 600_000,
         watermark_id: format!("wm-{marker}"),
+        v3: Default::default(),
     }
 }
 
@@ -1085,6 +1095,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             "run_context",
             "capabilities",
             "follow_up_of",
+            "client_facts",
         ]
     };
     if body
@@ -1096,7 +1107,9 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
     let Some(workflow) = body["workflow_id"].as_str() else {
         return err(400, ErrorCode::BadRequest, "workflow_id");
     };
-    let v2_body = body["protocol_version"] == PROTOCOL_VERSION_V2;
+    // v3 (full Brain, `full_v3`) keeps every v2 feature.
+    let v3_body = body["protocol_version"] == crate::protocol::PROTOCOL_VERSION_V3 && !st.v1_only;
+    let v2_body = body["protocol_version"] == PROTOCOL_VERSION_V2 || v3_body;
     if body.get("run_context").is_some() && !v2_body {
         return err(400, ErrorCode::BadRequest, "run_context needs v2");
     }
@@ -1173,6 +1186,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             tier: ModelTier::Balanced,
             allowed_tools: vec!["read".into()],
             max_turns: Some(3),
+            timeout_ms: None,
         }]
     } else if full {
         vec![
@@ -1181,13 +1195,17 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
                 tier: ModelTier::Balanced,
                 allowed_tools: vec!["read".into()],
                 max_turns: Some(4),
+                timeout_ms: None,
             },
             ExactCall::VerifyGate {
                 gate_id: "g1".into(),
                 required_checks: vec!["tests".into(), "lint".into()],
+                checks: Vec::new(),
             },
             ExactCall::GitAction {
                 action_key: "commit".into(),
+                allow_detached: None,
+                base_ref: None,
             },
             ExactCall::McpTool {
                 server: "tamma".into(),
@@ -1201,6 +1219,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             tier: ModelTier::Balanced,
             allowed_tools: vec![],
             max_turns: Some(2),
+            timeout_ms: None,
         }]
     } else if workflow == "provider_turn.v1" {
         vec![ExactCall::ProviderTurn {
@@ -1208,11 +1227,19 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             tier: ModelTier::Balanced,
             allowed_tools: vec!["read".into()],
             max_turns: Some(3),
+            timeout_ms: None,
         }]
     } else {
         Vec::new()
     };
-    let d = first.unwrap_or_else(|| directive(&ctx.marker, 1, "plan", Role::Planner, calls));
+    let mut d = first.unwrap_or_else(|| directive(&ctx.marker, 1, "plan", Role::Planner, calls));
+    if workflow == V3_STEP_LIMITS_WORKFLOW {
+        // A step with no calls (its default turn) and a v3 step time limit.
+        d.v3.timeout_ms = Some(60_000);
+    }
+    if v3_body {
+        return v3_start(ctx, st, &run_id, workflow, token, d);
+    }
     (
         200,
         json!({
@@ -1220,6 +1247,76 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             "workflow_version": d.workflow_version, "run_token": token, "directive": d,
         }),
     )
+}
+
+/// A workflow whose first step carries a v3 step `timeout_ms` and no calls.
+pub const V3_STEP_LIMITS_WORKFLOW: &str = "v3-step-limits.v1";
+
+/// The workflow the mock resolves `auto` to on a v3 start.
+pub const V3_AUTO_RESOLVED: &str = "desktop-issue-cycle";
+
+/// A v3 start: the resolved `workflow_id`, and `auto` opens on a preflight `await_human`
+/// (`wait-1`, no directive) as the cell does when it needs an answer before step 1.
+fn v3_start(
+    ctx: &Ctx,
+    st: &mut State,
+    run_id: &str,
+    workflow: &str,
+    token: String,
+    d: StepDirective,
+) -> (u16, Value) {
+    let resolved = if st.unresolved_v3_starts {
+        "auto"
+    } else if workflow == "auto" {
+        V3_AUTO_RESOLVED
+    } else {
+        workflow
+    };
+    let mut body = json!({
+        "protocol_version": crate::protocol::PROTOCOL_VERSION_V3, "run_id": run_id,
+        "workflow_id": resolved, "pack_version": d.pack_version,
+        "workflow_version": d.workflow_version, "run_token": token,
+    });
+    if workflow != "auto" {
+        body["directive"] = json!(d);
+        body["decision"] = json!(Decision::Execute(d));
+        return (200, body);
+    }
+    let wait_id = "wait-1".to_owned();
+    let expires_at_ms = now_ms() + 600_000;
+    if let Some(r) = st.runs.get_mut(run_id) {
+        r.waiting = Some((wait_id.clone(), expires_at_ms));
+        r.event(json!({"kind": "run.awaiting_human", "stage_id": "preflight", "wait_id": wait_id}));
+    }
+    let wait = AwaitHumanDirective {
+        wait_id,
+        step_seq: 0,
+        stage_id: "preflight".into(),
+        kind: HumanWaitKind::Question,
+        reason_code: Some("preflight.test_command".into()),
+        question: format!("Which test command? {}", ctx.marker),
+        options: vec![
+            WaitOption {
+                id: "approve".into(),
+                label: "Use it".into(),
+            },
+            WaitOption {
+                id: "reject".into(),
+                label: "Stop".into(),
+            },
+        ],
+        action_key: None,
+        assumed: None,
+        assumption_reason: None,
+        expires_at_ms,
+        questions: Vec::new(),
+        v3: crate::protocol::WaitV3 {
+            answer_stays_local: true,
+            ..Default::default()
+        },
+    };
+    body["decision"] = json!(Decision::AwaitHuman(wait));
+    (200, body)
 }
 
 fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
@@ -1257,8 +1354,12 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         // to the local merge; a denied merge ends the run not delivered).
         // A failed delivery step escalates to the person, as the cell does once the stage's
         // retries are spent (`on_exhausted`).
+        // A blocked delivery that reports no outcome (refused as `unsupported`, say) takes no
+        // fallback either: it escalates as a failure does, so no later stage delivers it.
         if r.protocol_v2 && matches!(req.stage_id.as_str(), "push" | "open_pr" | "merge_local") {
-            let mut failed = req.receipt.status == ReceiptStatus::Failed;
+            let mut failed = req.receipt.status == ReceiptStatus::Failed
+                || (req.receipt.status == ReceiptStatus::Blocked
+                    && req.receipt.action_outcome.is_none());
             // A change that failed its done checks goes back to where its verify stage sends a
             // failure, then on through verify to delivery again, while the run's loops are
             // under `max_loops`; after that it asks the person (`done_checks_failed`). With no
@@ -1316,6 +1417,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         assumption_reason: None,
                         expires_at_ms,
                         questions: Vec::new(),
+                        v3: Default::default(),
                     });
                     return (
                         200,
@@ -1366,6 +1468,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         assumption_reason: None,
                         expires_at_ms,
                         questions: Vec::new(),
+                        v3: Default::default(),
                     });
                     return (
                         200,
@@ -1415,6 +1518,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 assumption_reason: None,
                 expires_at_ms,
                 questions: Vec::new(),
+                v3: Default::default(),
             });
             return (
                 200,
@@ -1443,6 +1547,8 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             fix: None,
             regression_test: None,
             coding: None,
+            assumption_reason: None,
+            narration: None,
         });
         if let Some(r) = st.runs.get_mut(run_id) {
             r.ended = serde_json::to_value(&d).ok();
@@ -1475,9 +1581,12 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                                     "run_tests".into(),
                                 ],
                                 max_turns: Some(40),
+                                timeout_ms: None,
                             },
                             ExactCall::GitAction {
                                 action_key: "commit".into(),
+                                allow_detached: None,
+                                base_ref: None,
                             },
                         ],
                     );
@@ -1583,10 +1692,11 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         };
         let wire = dev_wire(ctx, c, &child_id, decision);
         let child_token = dev_mint(c, &child_id);
-        let Ok(child_directive) = serde_json::from_value::<StepDirective>(wire["body"].clone())
+        let Ok(mut child_directive) = serde_json::from_value::<StepDirective>(wire["body"].clone())
         else {
             return err(500, ErrorCode::Internal, "child directive");
         };
+        child_directive.v3.timeout_ms = st.child_step_timeout_ms;
         if let Some(r) = st.runs.get_mut(&run_id) {
             r.children.push(child_id.clone());
             r.phase = 1;
@@ -1646,24 +1756,27 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 } else {
                     "child-impl"
                 };
+                let mut child_directive = directive(
+                    &ctx.marker,
+                    1,
+                    child_stage,
+                    Role::Implementer,
+                    vec![ExactCall::ProviderTurn {
+                        role: Role::Implementer,
+                        tier: ModelTier::Fast,
+                        allowed_tools: vec![],
+                        max_turns: Some(2),
+                        timeout_ms: None,
+                    }],
+                );
+                child_directive.v3.timeout_ms = st.child_step_timeout_ms;
                 children.push(SubWorkflowSpawn {
                     child_run_id: child_id.clone(),
                     child_run_token: token,
                     workflow_id: "implement.child.v1".into(),
                     role: Role::Implementer,
                     depth: 1,
-                    directive: directive(
-                        &ctx.marker,
-                        1,
-                        child_stage,
-                        Role::Implementer,
-                        vec![ExactCall::ProviderTurn {
-                            role: Role::Implementer,
-                            tier: ModelTier::Fast,
-                            allowed_tools: vec![],
-                            max_turns: Some(2),
-                        }],
-                    ),
+                    directive: child_directive,
                 });
                 if let Some(r) = st.runs.get_mut(&run_id) {
                     r.children.push(child_id);
@@ -1756,6 +1869,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         tier: ModelTier::Balanced,
                         allowed_tools: vec!["read".into()],
                         max_turns: Some(2),
+                        timeout_ms: None,
                     }],
                 ));
                 return (
@@ -2030,6 +2144,14 @@ fn requirements_start(ctx: &Ctx, st: &mut State, body: &Value, v2: bool) -> (u16
     let token = req_mint(&mut r, &run_id);
     st.req_runs.insert(run_id.clone(), r);
     let d = directive(&ctx.marker, 1, "assess", Role::Planner, vec![]);
+    if st.v2_start_decisions {
+        return (
+            200,
+            json!({"protocol_version": PROTOCOL_VERSION_V2, "run_id": run_id, "pack_version": d.pack_version,
+                   "workflow_version": d.workflow_version, "run_token": token, "directive": d,
+                   "decision": {"kind": "halt", "body": {"code": "cancelled", "message": "stopped"}}}),
+        );
+    }
     (
         200,
         json!({"protocol_version": PROTOCOL_VERSION_V2, "run_id": run_id, "pack_version": d.pack_version,
@@ -2188,6 +2310,8 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
                 fix: None,
                 regression_test: None,
                 coding: None,
+                assumption_reason: None,
+                narration: None,
             });
             r.ended = Some(json!(d));
             req_ok(token, json!(d))
@@ -2361,6 +2485,32 @@ impl MockBrain {
         }
     }
 
+    /// Every child a fan-out spawns (the issue cycle's `desktop-coding` child and the generic
+    /// `implement.child.v1` children) opens on a step with this v3 `timeout_ms`.
+    pub fn set_child_step_timeout(&self, ms: u64) {
+        if let Ok(mut st) = self.state.lock() {
+            st.child_step_timeout_ms = Some(ms);
+        }
+    }
+
+    /// From now on a v2 start answers with a well-formed `decision` that is not a step (and
+    /// no `directive`), which a v2 client must refuse: a dev start whose policy opens on a
+    /// question (or any other non-step) sends that decision, and a requirements start sends
+    /// a `halt` once its run exists, beside a first directive the `halt` overrides.
+    pub fn send_v2_start_decisions(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.v2_start_decisions = true;
+        }
+    }
+
+    /// From now on a v3 start answers with the unresolved `workflow_id` `auto` (and a first
+    /// step), which the client must refuse before it records the run.
+    pub fn send_unresolved_v3_starts(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.unresolved_v3_starts = true;
+        }
+    }
+
     /// The current token of an issue-cycle run (a test cancels it as Desktop would).
     pub fn cycle_token(&self, run_id: &str) -> Option<String> {
         let st = self.state.lock().ok()?;
@@ -2433,6 +2583,8 @@ fn dev_wire(ctx: &Ctx, r: &mut DevRun, run_id: &str, d: Value) -> Value {
                 },
             };
             let mut dir = directive(&ctx.marker, seq, stage, role, vec![]);
+            // A policy may give a step a v3 step time limit.
+            dir.v3.timeout_ms = d["timeout_ms"].as_u64();
             dir.compiled_brief = format!(
                 "{}\n(brief {})",
                 d["brief"].as_str().unwrap_or_default(),
@@ -2548,6 +2700,13 @@ fn dev_start(ctx: &Ctx, st: &mut State, body: &Value, workflow: &str, v2: bool) 
     };
     let wire = dev_wire(ctx, r, &run_id, decision);
     let token = dev_mint(r, &run_id);
+    if st.v2_start_decisions && wire["kind"] != "execute" {
+        return (
+            200,
+            json!({"protocol_version": PROTOCOL_VERSION_V2, "run_id": run_id, "pack_version": "core@2026.11",
+                   "workflow_version": "1", "run_token": token, "decision": wire}),
+        );
+    }
     (
         200,
         json!({"protocol_version": PROTOCOL_VERSION_V2, "run_id": run_id, "pack_version": "core@2026.11",

@@ -468,6 +468,17 @@ async fn a_triage_turn_without_the_runs_worktree_never_runs() {
 
 /// Runs one `desktop-triage` stage's default call through the executor, as the driver does.
 fn step(exec: &DaemonExecutor, run_id: &str, stage: &str, role: Role) -> CallOutcome {
+    step_calling(exec, run_id, stage, role, None)
+}
+
+/// [`step`] with `call` instead of the stage's default call.
+fn step_calling(
+    exec: &DaemonExecutor,
+    run_id: &str,
+    stage: &str,
+    role: Role,
+    call: Option<ExactCall>,
+) -> CallOutcome {
     use tamma_brain_client::protocol::{ModelTier, StepDirective};
     let directive = StepDirective {
         step_id: stage.into(),
@@ -484,6 +495,7 @@ fn step(exec: &DaemonExecutor, run_id: &str, stage: &str, role: Role) -> CallOut
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        v3: Default::default(),
     };
     let cancel = tokio_util::sync::CancellationToken::new();
     let ctx = StepContext {
@@ -492,7 +504,7 @@ fn step(exec: &DaemonExecutor, run_id: &str, stage: &str, role: Role) -> CallOut
         directive: &directive,
         cancel: &cancel,
     };
-    let call = tamma_brain_client::driver::default_turn(&directive);
+    let call = call.unwrap_or_else(|| tamma_brain_client::driver::default_turn(&directive));
     tokio::task::block_in_place(|| exec.execute(&ctx, &call))
 }
 
@@ -844,4 +856,95 @@ async fn a_turn_reports_the_role_it_was_admitted_as_and_bookkeeping_reports_none
     assert_eq!(wrote.status, CallStatus::Succeeded, "{wrote:?}");
     assert_eq!(wrote.executed_role, None);
     assert_eq!(turns(), 2, "a bookkeeping step called a provider");
+}
+
+/// Each v3-only call on `stage` is refused as `unsupported`, writes nothing to the tracker,
+/// withdraws the change's approval and is logged with the call and the stage. The stage's
+/// normal v2 call on the same executor then still runs.
+fn assert_v3_only_calls_are_refused(
+    w: &World,
+    exec: &DaemonExecutor,
+    reference: &str,
+    stage: &str,
+) {
+    let written = || {
+        (
+            w.issues.issue(reference).unwrap().labels,
+            w.issues.updates().len(),
+            w.issues.creates().len(),
+        )
+    };
+    let before = written();
+    let calls: Vec<ExactCall> = serde_json::from_value(json!([
+        {"type": "project_probe", "probes": ["git_status"]},
+        {"type": "hygiene_action", "action": "propose"},
+        {"type": "done_facts", "checks": ["tests"]},
+        {"type": "tracker_action", "action": "close_issue"},
+    ]))
+    .unwrap();
+    for call in calls {
+        let kind = call.kind();
+        exec.delivery.lock().unwrap().approved = true;
+        let (outcome, logs) = super::sec816_gap::warn_logs(|| {
+            step_calling(exec, "triage-run-v3", stage, Role::Orchestrator, Some(call))
+        });
+        assert_eq!(outcome.status, CallStatus::Blocked, "{stage}: {kind}");
+        assert_eq!(
+            outcome.note.as_deref(),
+            Some("unsupported"),
+            "{stage}: {kind}"
+        );
+        assert_eq!(written(), before, "{stage}: {kind} wrote to the tracker");
+        assert!(!exec.delivery.lock().unwrap().approved, "{stage}: {kind}");
+        assert!(logs.contains(kind) && logs.contains(stage), "{logs}");
+    }
+    let normal = step(exec, "triage-run-v3", stage, Role::Orchestrator);
+    assert_eq!(normal.status, CallStatus::Succeeded, "{stage}: {normal:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn triage_mark_refuses_a_v3_only_call_and_still_marks_on_its_own_call() {
+    let w = world().await;
+    w.issues.add(issue("acme/ledger#41", &["bug"]));
+    let exec = w.executor("acme/ledger#41");
+    assert_v3_only_calls_are_refused(&w, &exec, "acme/ledger#41", "triage.mark");
+    assert!(w.issues.issue("acme/ledger#41").unwrap().triaging);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn triage_unmark_refuses_a_v3_only_call_and_still_unmarks_on_its_own_call() {
+    let w = world().await;
+    w.issues.add(issue("acme/ledger#42", &["bug"]));
+    let exec = w.executor("acme/ledger#42");
+    let mark = step(&exec, "triage-run-v3", "triage.mark", Role::Orchestrator);
+    assert_eq!(mark.status, CallStatus::Succeeded, "{mark:?}");
+    // The helper checks the marker is still there after each refusal.
+    assert_v3_only_calls_are_refused(&w, &exec, "acme/ledger#42", "triage.unmark");
+    let labels = w.issues.issue("acme/ledger#42").unwrap().labels;
+    assert_eq!(labels, vec!["bug"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn labels_write_refuses_a_v3_only_call_and_still_labels_on_its_own_call() {
+    let w = world().await;
+    w.issues.add(issue("acme/ledger#43", &["bug"]));
+    let exec = w.executor("acme/ledger#43");
+    assert_v3_only_calls_are_refused(&w, &exec, "acme/ledger#43", "labels.write");
+    // No decision was reached, so the stage's own call writes the error label.
+    let labels = w.issues.issue("acme/ledger#43").unwrap().labels;
+    assert_eq!(labels, vec!["bug", "tamma:error"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_create_refuses_a_v3_only_call_and_still_files_on_its_own_call() {
+    let w = world().await;
+    w.issues.add(issue("acme/ledger#44", &["bug"]));
+    let exec = w.executor("acme/ledger#44");
+    w.account.next_turn_from(|_| {
+        reply(json!({"children": [{"title": "Part 0", "body": "Do it."}]}).to_string())
+    });
+    let split = step(&exec, "triage-run-v3", "split.decompose", Role::Planner);
+    assert_eq!(split.status, CallStatus::Succeeded, "{split:?}");
+    assert_v3_only_calls_are_refused(&w, &exec, "acme/ledger#44", "split.create");
+    assert_eq!(w.issues.creates().len(), 1);
 }

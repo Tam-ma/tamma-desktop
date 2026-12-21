@@ -1,0 +1,12 @@
+{
+  "trigger": "queued_work_ready",
+  "run_context": {
+    "device_id": "dev-7f3a",
+    "thread_id": "thr-91c2",
+    "project_id": "prj-04be",
+    "origin": "chat"
+  },
+  "trigger_fire_id": "tf-9",
+  "queue_id": "q-3",
+  "client_request_id": "0193f6f0-7c2e-7a51-9d3e-3c1b2a4d5e71"
+}

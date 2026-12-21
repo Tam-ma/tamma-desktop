@@ -134,6 +134,18 @@ impl CallOutcome {
 pub trait ExactCallExecutor: Send + Sync + 'static {
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome;
 
+    /// A whole step was refused as `unsupported` before any of its calls ran (it carries a
+    /// v3 limit or policy). The run ends here; an executor that holds an approval for the
+    /// change withdraws it, as it does for a call that does not succeed.
+    fn step_refused(&self) {}
+
+    /// Whether a child this executor takes ([`Self::takes_child`]) carries a first step it
+    /// cannot run as asked (calls it would drop). Every child of a fan-out is checked, with
+    /// the step-level v3 fields, before any child starts.
+    fn refuses_child(&self, _child: &SubWorkflowSpawn) -> bool {
+        false
+    }
+
     /// Whether this executor drives a whole child run of `workflow_id` itself
     /// (`desktop-coding` under an issue cycle: Desktop measures what the flow trusts).
     fn takes_child(&self, _workflow_id: &str) -> bool {
@@ -160,11 +172,88 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
     }
 }
 
+/// Why the run ends here once a step's receipt is sent (see `execute_step`).
+#[derive(Debug)]
+struct StepStops {
+    /// A turn's allowed tools or turn limit could not be enforced.
+    restrictions_unenforced: bool,
+    /// The step needs a project folder and has none.
+    no_workspace: bool,
+    /// The step was refused as `unsupported`: it carries a v3 step limit or policy (whatever
+    /// its calls), or it asks for a delivery action and was refused.
+    unsupported: bool,
+}
+
 /// How a child run an executor drove ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildRun {
     pub outcome: ChildOutcome,
     pub completion_proof: String,
+}
+
+/// A start response the driver can run for the start `req` that was sent: a first decision,
+/// and a resolved workflow id (never `auto`, never blank, bounded, no control character)
+/// whenever one is sent, and always when `req` asked for `auto` or for v3. Returns that first
+/// decision (v1/v2: the directive; v3: any decision, a preflight wait included). The server's
+/// text is never echoed into the error.
+pub fn check_start_response(
+    req: &StartRunRequest,
+    resp: &StartRunResponse,
+) -> BrainResult<Decision> {
+    let Some(first) = resp.first_decision() else {
+        return Err(BrainClientError::Protocol(
+            "start response carries no directive or decision".into(),
+        ));
+    };
+    let needs_resolved = req.workflow_id == "auto"
+        || req.protocol_version.as_deref() == Some(crate::protocol::PROTOCOL_VERSION_V3);
+    if needs_resolved && resp.workflow_id.is_none() {
+        return Err(BrainClientError::Protocol(
+            "start response carries no resolved workflow_id".into(),
+        ));
+    }
+    if let Some(id) = resp.workflow_id.as_deref() {
+        let ok = !id.is_empty()
+            && id != "auto"
+            && id.len() <= crate::protocol::limits::MAX_ID_CHARS
+            && !id.chars().any(char::is_control);
+        if !ok {
+            return Err(BrainClientError::Protocol(
+                "start response carries an unresolved workflow_id".into(),
+            ));
+        }
+    }
+    Ok(first)
+}
+
+/// A v1/v2 start, as every dev-run and requirements start is (they do not negotiate v3 yet):
+/// [`check_start_response`], and it must open on a step. Returns that step's directive; a
+/// start that opens on any other decision is refused.
+pub fn check_v2_start(
+    req: &StartRunRequest,
+    resp: &StartRunResponse,
+) -> BrainResult<StepDirective> {
+    match check_start_response(req, resp)? {
+        Decision::Execute(first) => Ok(first),
+        _ => Err(BrainClientError::Protocol(
+            "a v1/v2 start must open on a step".into(),
+        )),
+    }
+}
+
+/// Whether a step's directive carries a v3 step field this client does not honour yet
+/// (D14-6): a step `timeout_ms`, a `poll_interval_ms`, a `retry_policy`, an `approval_policy`
+/// or an `output_schema`. Such a step is not run, not even its default turn: it reports
+/// `blocked` with the note `unsupported` rather than run without its limit or policy.
+/// `step_kind` and `narration` only describe the step, so they never refuse it. A child run
+/// the executor takes itself is checked in `fan_out` instead: with such a first step it is
+/// never handed over, and the parent fails with `BRAIN.UNSUPPORTED_STEP`.
+pub fn step_has_unhonoured_v3_fields(v3: &crate::protocol::DirectiveV3) -> bool {
+    v3.timeout_ms.is_some()
+        || v3.poll_interval_ms.is_some()
+        || v3.retry_policy.is_some()
+        || v3.approval_policy.is_some()
+        || v3.output_schema.is_some()
 }
 
 /// The call executed when a directive carries no `exact_calls`: one role turn.
@@ -174,6 +263,7 @@ pub fn default_turn(d: &StepDirective) -> ExactCall {
         tier: d.recommended_tier,
         allowed_tools: Vec::new(),
         max_turns: None,
+        timeout_ms: None,
     }
 }
 
@@ -199,13 +289,16 @@ fn or_flag(acc: Option<bool>, next: Option<bool>) -> Option<bool> {
 
 /// The outcome a delivery action reports when its executor did not set one: ran → `done`,
 /// waiting for approval → `needs_approval`, refused → `denied`. A failed or unfinished action
-/// reports none (the receipt status says it failed).
+/// reports none (the receipt status says it failed), and so does an action this client cannot
+/// run as asked (`unsupported`, e.g. a v3 `base_ref` it does not honour): that fails closed,
+/// never `denied`, which would let the run's local-merge fallback deliver it another way.
 pub fn derive_action_outcome(o: &CallOutcome) -> Option<ActionOutcome> {
     if let Some(a) = o.action_outcome {
         return Some(a);
     }
     match o.status {
         CallStatus::Succeeded => Some(ActionOutcome::Done),
+        CallStatus::Blocked if o.note.as_deref() == Some("unsupported") => None,
         CallStatus::Blocked
             if o.note.as_deref().and_then(crate::protocol::receipt_reason)
                 == Some("git_action.requires_approval") =>
@@ -293,6 +386,7 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         review_issues: None,
         filed_issue,
         executed_role,
+        v3: Default::default(),
     }
 }
 
@@ -620,6 +714,39 @@ pub struct RemoteRunDriver {
     retry: RetryPolicy,
     waits: HumanWaits,
     event_poll: Duration,
+    /// Rollout gate of protocol v3 (`full_v3`): off by default, so every start stays on v2.
+    full_v3: bool,
+}
+
+/// The environment switch of the v3 rollout gate (`1` turns it on). Off by default: v3 starts
+/// wait until both the Desktop executor and the Elsa policies are ready (D14-7).
+pub const FULL_V3_ROLLOUT_ENV: &str = "TAMMA_BRAIN_FULL_V3";
+
+/// Whether the v3 rollout gate is on in this process ([`FULL_V3_ROLLOUT_ENV`] is `1`).
+pub fn full_v3_rollout_enabled() -> bool {
+    std::env::var(FULL_V3_ROLLOUT_ENV).is_ok_and(|v| v == "1")
+}
+
+/// The start body to send on `route`: a v2 start on the full Brain is upgraded to v3 with the
+/// `full_v3` capability when the rollout gate is on. Lite routes, v1 starts and a closed gate
+/// keep the request unchanged (Lite never speaks v3).
+pub fn negotiate_start(
+    route: crate::engine::Route,
+    full_v3: bool,
+    req: &StartRunRequest,
+) -> std::borrow::Cow<'_, StartRunRequest> {
+    if !full_v3
+        || route != crate::engine::Route::Full
+        || req.protocol_version.as_deref() != Some(crate::protocol::PROTOCOL_VERSION_V2)
+    {
+        return std::borrow::Cow::Borrowed(req);
+    }
+    let v3 = crate::protocol::PROTOCOL_VERSION_V3;
+    std::borrow::Cow::Owned(StartRunRequest {
+        protocol_version: Some(v3.to_owned()),
+        capabilities: crate::protocol::capabilities_for(Some(v3)),
+        ..req.clone()
+    })
 }
 
 impl std::fmt::Debug for RemoteRunDriver {
@@ -645,7 +772,14 @@ impl RemoteRunDriver {
             retry: RetryPolicy::default(),
             waits: HumanWaits::default(),
             event_poll: DEFAULT_EVENT_POLL,
+            full_v3: false,
         }
+    }
+
+    /// Turns the v3 rollout gate on or off for this driver's starts.
+    pub fn with_full_v3(mut self, on: bool) -> Self {
+        self.full_v3 = on;
+        self
     }
 
     /// Shares the registry the daemon reads pending questions from and answers them through.
@@ -665,12 +799,15 @@ impl RemoteRunDriver {
         self
     }
 
-    /// `POST /v1/workflows/start` and the root metadata row. The returned directive is the
-    /// caller's to hand straight to [`RemoteRunDriver::drive`].
-    pub async fn start(&self, req: &StartRunRequest) -> BrainResult<(StartRunResponse, bool)> {
+    /// `POST /v1/workflows/start` and the root metadata row. The returned first decision is
+    /// the caller's to hand straight to [`RemoteRunDriver::drive_from`].
+    pub async fn start(
+        &self,
+        req: &StartRunRequest,
+    ) -> BrainResult<(StartRunResponse, Decision, bool)> {
         self.start_routed(req)
             .await
-            .map(|(resp, inserted, _)| (resp, inserted))
+            .map(|(resp, first, inserted, _)| (resp, first, inserted))
     }
 
     /// [`Self::start`], also naming the route the start took (decided once, so every retry
@@ -678,11 +815,11 @@ impl RemoteRunDriver {
     pub async fn start_routed(
         &self,
         req: &StartRunRequest,
-    ) -> BrainResult<(StartRunResponse, bool, crate::engine::Route)> {
+    ) -> BrainResult<(StartRunResponse, Decision, bool, crate::engine::Route)> {
         let route = self.brain.route().await?;
         self.start_on(route, req)
             .await
-            .map(|(resp, inserted)| (resp, inserted, route))
+            .map(|(resp, first, inserted)| (resp, first, inserted, route))
     }
 
     /// [`Self::start`] on `route` whatever the seat's choice (a hand-off from a full-Brain
@@ -691,22 +828,26 @@ impl RemoteRunDriver {
         &self,
         route: crate::engine::Route,
         req: &StartRunRequest,
-    ) -> BrainResult<(StartRunResponse, bool)> {
+    ) -> BrainResult<(StartRunResponse, Decision, bool)> {
+        let req = negotiate_start(route, self.full_v3, req);
         let resp = self
-            .with_retries(|| self.brain.start_run_on(route, req))
+            .with_retries(|| self.brain.start_run_on(route, &req))
             .await?;
+        let first = check_start_response(&req, &resp)?;
+        let (stage_id, step_seq) = resp.first_position();
         let inserted = self.store.insert_run(&NewRun {
             run_id: &resp.run_id,
             parent_run_id: None,
             depth: 0,
-            workflow_id: &req.workflow_id,
+            // v3: the workflow Brain resolved (`auto` never reaches the store).
+            workflow_id: resp.resolved_workflow_id(&req.workflow_id),
             pack_version: &resp.pack_version,
             workflow_version: &resp.workflow_version,
-            stage_id: &resp.directive.stage_id,
-            step_seq: resp.directive.step_seq,
+            stage_id,
+            step_seq,
             run_token: &resp.run_token,
         })?;
-        Ok((resp, inserted))
+        Ok((resp, first, inserted))
     }
 
     /// Drives a run (root or child) to a terminal outcome and records it.
@@ -717,8 +858,20 @@ impl RemoteRunDriver {
         directive: StepDirective,
         depth: u8,
     ) -> BoxFut<'_, RunOutcome> {
+        self.drive_from(run_id, run_token, Decision::Execute(directive), depth)
+    }
+
+    /// [`Self::drive`] from any first decision: a v3 start may open on a preflight
+    /// `await_human` (the run waits at once, with no dummy step), a `halt` or a `complete`.
+    pub fn drive_from(
+        &self,
+        run_id: String,
+        run_token: String,
+        first: Decision,
+        depth: u8,
+    ) -> BoxFut<'_, RunOutcome> {
         Box::pin(async move {
-            let result = self.drive_inner(&run_id, run_token, directive, depth).await;
+            let result = self.drive_inner(&run_id, run_token, first, depth).await;
             match result {
                 Ok(outcome) => outcome,
                 Err(e) => {
@@ -747,14 +900,14 @@ impl RemoteRunDriver {
         &self,
         run_id: &str,
         mut run_token: String,
-        first: StepDirective,
+        first: Decision,
         depth: u8,
     ) -> BrainResult<RunOutcome> {
         let is_triage = self
             .store
             .run(run_id)?
             .is_some_and(|r| r.workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID);
-        let mut decision = Decision::Execute(first);
+        let mut decision = first;
         loop {
             if self.cancel.is_cancelled() {
                 return Err(BrainClientError::Cancelled);
@@ -773,7 +926,7 @@ impl RemoteRunDriver {
                         },
                     )?;
                     // `directive` is moved in and dropped inside; only the receipt returns.
-                    let (receipt, unsupported, no_workspace) = self
+                    let (receipt, stops) = self
                         .execute_step(run_id, depth, is_triage, directive)
                         .await?;
                     let resp = self
@@ -784,10 +937,16 @@ impl RemoteRunDriver {
                             receipt,
                         })
                         .await?;
-                    if unsupported {
+                    if stops.restrictions_unenforced {
                         return Err(BrainClientError::RestrictionsUnenforced);
                     }
-                    if no_workspace {
+                    // Fail closed: whatever the Brain answers, the run does not go on past a
+                    // step this client refused as unsupported (the remote run is not
+                    // cancelled, as with `RestrictionsUnenforced`).
+                    if stops.unsupported {
+                        return Err(BrainClientError::UnsupportedStep);
+                    }
+                    if stops.no_workspace {
                         return Err(BrainClientError::NoWorkspace);
                     }
                     run_token = resp.run_token;
@@ -839,6 +998,7 @@ impl RemoteRunDriver {
                         None => Decision::Halt(HaltReason {
                             code: HaltCode::WaitExpired,
                             message: "Nobody answered before the wait expired.".into(),
+                            remaining_stages: Vec::new(),
                         }),
                     }
                 }
@@ -907,8 +1067,23 @@ impl RemoteRunDriver {
                 limits::MAX_CHILD_SUMMARIES
             )));
         }
+        // Which children the executor runs itself, asked once per child.
+        let taken: Vec<bool> = spawn
+            .children
+            .iter()
+            .map(|c| self.exec.takes_child(&c.workflow_id))
+            .collect();
+        // A child the executor runs itself never passes through `execute_step`, so its first
+        // step's v3 limits, and any call the executor would drop, are refused here, before any
+        // child starts. As for a step refused whole, the executor withdraws its approval.
+        if spawn.children.iter().zip(&taken).any(|(c, &own)| {
+            own && (step_has_unhonoured_v3_fields(&c.directive.v3) || self.exec.refuses_child(c))
+        }) {
+            self.exec.step_refused();
+            return Err(BrainClientError::UnsupportedStep);
+        }
         let mut summaries = Vec::with_capacity(spawn.children.len());
-        for child in spawn.children {
+        for (child, taken) in spawn.children.into_iter().zip(taken) {
             if child.depth > limits::MAX_WORKFLOW_DEPTH || child.depth != depth.saturating_add(1) {
                 return Err(BrainClientError::Protocol(format!(
                     "child depth {} is not allowed under depth {depth} (max {})",
@@ -928,7 +1103,7 @@ impl RemoteRunDriver {
                 run_token: &child.child_run_token,
             })?;
             let child_id = child.child_run_id.clone();
-            if self.exec.takes_child(&child.workflow_id) {
+            if taken {
                 let exec = self.exec.clone();
                 let cancel = self.cancel.clone();
                 let parent = parent_id.to_owned();
@@ -981,6 +1156,9 @@ impl RemoteRunDriver {
                     if code == BrainClientError::WaitExpired.stable_code() {
                         return Err(BrainClientError::WaitExpired);
                     }
+                    if code == BrainClientError::UnsupportedStep.stable_code() {
+                        return Err(BrainClientError::UnsupportedStep);
+                    }
                     return Err(BrainClientError::Protocol(format!(
                         "child run failed ({code})"
                     )));
@@ -1018,26 +1196,34 @@ impl RemoteRunDriver {
             review_issues: None,
             filed_issue: None,
             executed_role: None,
+            v3: Default::default(),
         })
     }
 
     /// Executes one directive's calls on a blocking thread. The directive is moved into that
     /// task and dropped there; the returned receipt carries digests only (and for
-    /// `desktop-triage`, only closed stage/label fields).
+    /// `desktop-triage`, only closed stage/label fields), with the reasons, if any, the run
+    /// ends here once that receipt is sent.
     async fn execute_step(
         &self,
         run_id: &str,
         depth: u8,
         is_triage: bool,
         directive: StepDirective,
-    ) -> BrainResult<(StepReceipt, bool, bool)> {
+    ) -> BrainResult<(StepReceipt, StepStops)> {
         let exec = self.exec.clone();
         let cancel = self.cancel.clone();
         let run_id = run_id.to_owned();
         let task = tokio::task::spawn_blocking(move || {
             let directive = directive;
             let stage_id = directive.stage_id.clone();
-            let calls: Vec<ExactCall> = if directive.exact_calls.is_empty() {
+            let unhonoured_step = step_has_unhonoured_v3_fields(&directive.v3);
+            let asks_delivery = directive.exact_calls.iter().any(|c| {
+                matches!(c, ExactCall::GitAction { action_key, .. } if is_delivery_action(action_key))
+            });
+            let calls: Vec<ExactCall> = if unhonoured_step {
+                Vec::new()
+            } else if directive.exact_calls.is_empty() {
                 vec![default_turn(&directive)]
             } else {
                 directive
@@ -1053,7 +1239,12 @@ impl RemoteRunDriver {
                 directive: &directive,
                 cancel: &cancel,
             };
-            let mut outcomes = Vec::with_capacity(calls.len());
+            let mut outcomes = Vec::with_capacity(calls.len().max(1));
+            if unhonoured_step {
+                // None of the step's calls run (see `step_has_unhonoured_v3_fields`).
+                exec.step_refused();
+                outcomes.push(CallOutcome::blocked("unsupported"));
+            }
             let mut action: Option<(String, ActionOutcome)> = None;
             for call in &calls {
                 if cancel.is_cancelled() {
@@ -1063,7 +1254,7 @@ impl RemoteRunDriver {
                 // One delivery action per stage: a `git_action` naming it, or an executor that
                 // reported an outcome on a stage named after it.
                 let key = match call {
-                    ExactCall::GitAction { action_key } if is_delivery_action(action_key) => {
+                    ExactCall::GitAction { action_key, .. } if is_delivery_action(action_key) => {
                         Some(action_key.as_str())
                     }
                     _ if o.action_outcome.is_some() && is_delivery_action(&stage_id) => {
@@ -1095,10 +1286,17 @@ impl RemoteRunDriver {
                     o.note.as_deref().and_then(crate::protocol::receipt_reason) == Some(code)
                 })
             };
-            let unsupported = has_outcome_note("provider_turn.restrictions_unenforced");
-            let no_workspace = has_outcome_note("provider_turn.no_workspace")
-                || has_outcome_note("verify_gate.no_workspace")
-                || has_outcome_note("git_action.no_workspace");
+            let stops = StepStops {
+                restrictions_unenforced: has_outcome_note("provider_turn.restrictions_unenforced"),
+                no_workspace: has_outcome_note("provider_turn.no_workspace")
+                    || has_outcome_note("verify_gate.no_workspace")
+                    || has_outcome_note("git_action.no_workspace"),
+                unsupported: unhonoured_step
+                    || (asks_delivery
+                        && outcomes
+                            .iter()
+                            .any(|o| o.note.as_deref() == Some("unsupported"))),
+            };
             let mut receipt = if is_triage || is_desktop_triage_stage(&stage_id) {
                 build_desktop_triage_receipt(&stage_id, outcomes)
             } else {
@@ -1112,15 +1310,15 @@ impl RemoteRunDriver {
             if is_sync && receipt.changed.is_none() {
                 receipt.changed = Some(false);
             }
-            (receipt, unsupported, no_workspace, cancel.is_cancelled())
+            (receipt, stops, cancel.is_cancelled())
         });
-        let (receipt, unsupported, no_workspace, cancelled) = task
+        let (receipt, stops, cancelled) = task
             .await
             .map_err(|_| BrainClientError::Local("step executor task failed".into()))?;
         if cancelled {
             return Err(BrainClientError::Cancelled);
         }
-        Ok((receipt, unsupported, no_workspace))
+        Ok((receipt, stops))
     }
 
     async fn next(&self, req: NextStepRequest) -> BrainResult<NextStepResponse> {
@@ -1141,6 +1339,8 @@ impl RemoteRunDriver {
             ));
         }
         let note = self.exec.wait_note(&wait);
+        // v3: the person's free text stays on this machine; only the choice is sent.
+        let answer_stays_local = wait.v3.answer_stays_local;
         let pending = PendingHuman::from_directive(run_id, wait).with_local_note(note.as_deref());
         let wait_id = pending.wait_id.clone();
         // `expires_at_ms == 0` means no deadline; human waits never expire locally.
@@ -1161,7 +1361,7 @@ impl RemoteRunDriver {
                     let Ok((answer, delivered)) = got else {
                         return Err(BrainClientError::Local("the wait was closed".into()));
                     };
-                    let res = self.send_answer(run_id, run_token, answer).await;
+                    let res = self.send_answer(run_id, run_token, answer, answer_stays_local).await;
                     let _ = delivered.send(res.as_ref().map(|_| ()).map_err(Clone::clone));
                     return res.map(Some);
                 }
@@ -1175,11 +1375,13 @@ impl RemoteRunDriver {
     }
 
     /// `POST /v1/workflows/respond` with the answer; its text is wiped from memory afterwards.
+    /// When the wait says `answer_stays_local`, the free text is never put on the wire.
     async fn send_answer(
         &self,
         run_id: &str,
         run_token: &str,
         answer: HumanAnswer,
+        answer_stays_local: bool,
     ) -> BrainResult<NextStepResponse> {
         // Retries of the same answer replay instead of answering twice.
         let cid = sha256_hex(format!("respond\0{run_id}\0{}", answer.wait_id).as_bytes());
@@ -1187,7 +1389,11 @@ impl RemoteRunDriver {
             run_token: run_token.to_owned(),
             wait_id: Some(answer.wait_id.clone()),
             choice: Some(answer.choice.clone()),
-            answer: answer.answer.as_ref().map(|a| a.as_str().to_owned()),
+            answer: if answer_stays_local {
+                None
+            } else {
+                answer.answer.as_ref().map(|a| a.as_str().to_owned())
+            },
             answered_by: Some(answer.answered_by),
             resume_state: None,
             client_request_id: Some(format!("respond-{}", &cid[..32])),
@@ -1386,6 +1592,11 @@ mod tests {
             derive_action_outcome(&CallOutcome::failed("git_action.failed")),
             None
         );
+        // Unsupported fails closed: no `denied`, so no fallback delivery.
+        assert_eq!(
+            derive_action_outcome(&CallOutcome::blocked("unsupported")),
+            None
+        );
         let explicit = CallOutcome {
             action_outcome: Some(ActionOutcome::Denied),
             ..Default::default()
@@ -1413,6 +1624,7 @@ mod tests {
             assumption_reason: None,
             expires_at_ms: 0,
             questions: Vec::new(),
+            v3: Default::default(),
         };
         let pending = PendingHuman::from_directive("run-1", wait())
             .with_local_note(Some("Failed checks:\n- acceptance\u{7}"));
@@ -1466,6 +1678,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 1,
                 questions: Vec::new(),
+                v3: Default::default(),
             },
         );
         assert_eq!(pending.question, "Merge?");
@@ -1571,6 +1784,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
+                v3: Default::default(),
             },
         );
         let timed = PendingHuman::from_directive(
@@ -1591,6 +1805,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 1_900_000_000_000,
                 questions: Vec::new(),
+                v3: Default::default(),
             },
         );
         assert_eq!(no_deadline.expires_at_ms, 0);

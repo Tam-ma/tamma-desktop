@@ -366,6 +366,14 @@ impl RemoteWorkflowBrain {
         route: Route,
         req: &StartRunRequest,
     ) -> BrainResult<StartRunResponse> {
+        // Lite (a free seat or a chosen Lite) speaks v2 only: a v3 start never goes there.
+        if route != Route::Full
+            && req.protocol_version.as_deref() == Some(crate::protocol::PROTOCOL_VERSION_V3)
+        {
+            return Err(BrainClientError::Invalid(
+                "Tamma AI Lite does not speak protocol v3".into(),
+            ));
+        }
         let path = route.start_path();
         if req.workflow_id == crate::triage::DESKTOP_TRIAGE_WORKFLOW_ID {
             let safe = StartRunRequest {
@@ -376,6 +384,7 @@ impl RemoteWorkflowBrain {
                 run_context: req.run_context.clone(),
                 capabilities: req.capabilities.clone(),
                 follow_up_of: None,
+                client_facts: None,
             };
             validate_start(&safe)?;
             return self.post(path, &safe, None).await;
@@ -389,6 +398,15 @@ impl RemoteWorkflowBrain {
     /// For `desktop-triage` stages, receipts are filtered through the field and label allowlist
     /// as defense in depth before leaving this machine.
     pub async fn next_step(&self, req: &NextStepRequest) -> BrainResult<NextStepResponse> {
+        validate_receipt(&req.receipt)?;
+        if req.receipt.v3.hygiene_count_out_of_range() {
+            // Never clamped: the step reports a plain `failed` and the reason stays local.
+            let safe = NextStepRequest {
+                receipt: req.receipt.clone().bound_hygiene(),
+                ..req.clone()
+            };
+            return self.post(paths::NEXT_STEP, &safe, None).await;
+        }
         if crate::triage::is_desktop_triage_stage(&req.stage_id) {
             let safe = NextStepRequest {
                 run_token: req.run_token.clone(),
@@ -427,8 +445,20 @@ impl RemoteWorkflowBrain {
         self.post(paths::CANCEL, req, None).await
     }
 
-    /// `POST /v1/workflows/evaluate`.
+    /// `POST /v1/workflows/evaluate`. Its receipt is checked and bounded like a
+    /// [`Self::next_step`] receipt: validated first, and a hygiene count over the bound is sent
+    /// as a plain `failed` (never clamped).
     pub async fn evaluate(&self, req: &EvaluateRequest) -> BrainResult<EvaluateResponse> {
+        if let Some(receipt) = &req.receipt {
+            validate_receipt(receipt)?;
+            if receipt.v3.hygiene_count_out_of_range() {
+                let safe = EvaluateRequest {
+                    receipt: Some(receipt.clone().bound_hygiene()),
+                    ..req.clone()
+                };
+                return self.post(paths::EVALUATE, &safe, None).await;
+            }
+        }
         self.post(paths::EVALUATE, req, None).await
     }
 
@@ -522,11 +552,12 @@ impl RemoteWorkflowBrain {
             req = req.header(DPOP_AUTHORIZER_HEADER, v);
         }
         if path == paths::START || path == paths::LITE_START {
-            // Ask for protocol v2 and advertise `optional_max_turns` in headers only: a v1-only
-            // server ignores unknown headers whereas it rejects unknown start-body fields
-            // (Lite serves v2 only).
+            // Ask for protocol v2 and advertise `optional_max_turns` in headers: a v1-only server
+            // ignores unknown headers whereas it rejects unknown start-body fields (Lite serves
+            // v2 only). A v3 start body (full Brain, rollout gate on) asks for v3 here too, and
+            // still advertises the capability: v3 does not imply it.
             req = req
-                .header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2)
+                .header(PROTOCOL_VERSION_HEADER, start_header_version(payload))
                 .header(CLIENT_CAPABILITIES_HEADER, CAPABILITY_OPTIONAL_MAX_TURNS);
         }
         let resp = req
@@ -843,18 +874,67 @@ pub fn validate_start(req: &StartRunRequest) -> BrainResult<()> {
                 limits::MAX_RUN_CONTEXT_FIELD_CHARS
             )));
         }
-        if req.protocol_version.as_deref() != Some(PROTOCOL_VERSION_V2) {
+        if !crate::protocol::is_v2_or_higher(req.protocol_version.as_deref()) {
             return Err(BrainClientError::Invalid(
-                "a run_context needs protocol_version v2".into(),
+                "a run_context needs protocol_version v2 or v3".into(),
             ));
         }
     }
+    crate::protocol::check_capabilities(req.capabilities.as_deref())
+        .map_err(|e| BrainClientError::Invalid(e.into()))?;
+    if let Some(facts) = &req.client_facts {
+        facts
+            .validate()
+            .map_err(|e| BrainClientError::Invalid(e.into()))?;
+    }
     Ok(())
+}
+
+/// The version a start asks for in [`PROTOCOL_VERSION_HEADER`]: v3 when the body negotiates
+/// v3, else v2.
+fn start_header_version(payload: &[u8]) -> &'static str {
+    #[derive(serde::Deserialize)]
+    struct Version<'a> {
+        #[serde(borrow, default)]
+        protocol_version: Option<&'a str>,
+    }
+    match serde_json::from_slice::<Version<'_>>(payload) {
+        Ok(Version {
+            protocol_version: Some(crate::protocol::PROTOCOL_VERSION_V3),
+        }) => crate::protocol::PROTOCOL_VERSION_V3,
+        _ => PROTOCOL_VERSION_V2,
+    }
+}
+
+/// The checks the gateway runs on a receipt's v3 facts: `autonomy_dial` is `0..=100` and is
+/// never clamped (a dial over 100 is an error, not a 100).
+pub fn validate_receipt(receipt: &crate::protocol::StepReceipt) -> BrainResult<()> {
+    receipt
+        .v3
+        .validate()
+        .map_err(|e| BrainClientError::Invalid(e.into()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_asks_for_v3_in_the_header_only_when_its_body_does() {
+        let body = |v: serde_json::Value| serde_json::to_vec(&v).unwrap();
+        assert_eq!(
+            start_header_version(&body(serde_json::json!({"protocol_version": "v3"}))),
+            crate::protocol::PROTOCOL_VERSION_V3
+        );
+        for other in [
+            serde_json::json!({"protocol_version": "v2"}),
+            serde_json::json!({"protocol_version": null}),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(start_header_version(&body(other)), PROTOCOL_VERSION_V2);
+        }
+        assert_eq!(start_header_version(b"not json"), PROTOCOL_VERSION_V2);
+    }
 
     #[test]
     fn every_signed_proof_is_a_valid_sensitive_header() {

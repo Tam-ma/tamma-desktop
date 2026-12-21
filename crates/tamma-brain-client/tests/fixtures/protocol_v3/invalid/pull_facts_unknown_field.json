@@ -1,0 +1,26 @@
+{
+  "trigger": "repo_pulled",
+  "run_context": {
+    "device_id": "dev-7f3a",
+    "thread_id": "thr-91c2",
+    "project_id": "prj-04be",
+    "origin": "chat"
+  },
+  "pull_facts": {
+    "source": "live_pull",
+    "commits_received": 3,
+    "files_changed": 17,
+    "ignore_files_changed": true,
+    "hygiene_relevant_files_changed": false,
+    "tracked_files_added": true,
+    "hygiene_seq": 42,
+    "head_oid": "1a2b3c"
+  },
+  "client_request_id": "0193f6f0-7c2e-7a51-9d3e-3c1b2a4d5e70",
+  "capabilities": [
+    "full_v3"
+  ],
+  "client_facts": {
+    "autonomy_dial": 0
+  }
+}

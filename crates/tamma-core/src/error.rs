@@ -2,6 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The halt code a Tamma AI run records when it stops on a step this computer cannot run as
+/// asked (protocol v3 fields or call kinds its runtime would drop). Desktop's Brain backends
+/// write it; the devruns runtime reads it.
+pub const UNSUPPORTED_STEP_HALT: &str = "unsupported_step";
+
+/// The error an issue cycle's coding child returns when it halted with
+/// [`UNSUPPORTED_STEP_HALT`], so its parent fails instead of reading an ordinary halt.
+pub const CHILD_UNSUPPORTED_STEP: &str = "DEVRUN.CHILD.UNSUPPORTED_STEP";
+
 /// Stable JSON-RPC 2.0 error codes used across the daemon protocol.
 ///
 /// The `-32700..=-32600` range is reserved by JSON-RPC itself; Tamma application errors live in

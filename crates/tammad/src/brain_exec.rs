@@ -1262,6 +1262,27 @@ impl DaemonExecutor {
             .filter(|argv| confirmed.contains(argv))
     }
 
+    /// What a coding child that did not finish here tells its parent. A child halted on a
+    /// later step it could not run as asked (`DEVRUN.CHILD.UNSUPPORTED_STEP`) fails the parent
+    /// as `UnsupportedStep` and withdraws the change's approval; anything else is a protocol
+    /// failure under the child's code.
+    fn child_failed(
+        &self,
+        e: &tamma_workflows::WorkflowError,
+    ) -> tamma_brain_client::BrainClientError {
+        use tamma_brain_client::BrainClientError;
+        match e.stable_code() {
+            Some(tamma_core::error::CHILD_UNSUPPORTED_STEP) => {
+                self.step_refused();
+                BrainClientError::UnsupportedStep
+            }
+            code => BrainClientError::Protocol(format!(
+                "coding child: {}",
+                code.unwrap_or("DEVRUN.CHILD.FAILED")
+            )),
+        }
+    }
+
     /// Drives an issue cycle's `desktop-coding` child through the coding driver here.
     fn run_coding_child(
         &self,
@@ -1336,12 +1357,7 @@ impl DaemonExecutor {
             h.abort();
         }
         drop(directive);
-        let (status, token) = ran.map_err(|e| {
-            BrainClientError::Protocol(format!(
-                "coding child: {}",
-                e.stable_code().unwrap_or("DEVRUN.CHILD.FAILED")
-            ))
-        })?;
+        let (status, token) = ran.map_err(|e| self.child_failed(&e))?;
         let outcome = match status.as_str() {
             "completed" => ChildOutcome::Completed,
             "escalated" => ChildOutcome::Escalated,
@@ -1368,6 +1384,21 @@ impl ExactCallExecutor for DaemonExecutor {
         delivery.done_checks.as_ref().map(|n| n.to_string())
     }
 
+    /// A coding child whose first step the child runtime cannot run as asked (see
+    /// [`runtime_cannot_run`]); the driver checks every child before any starts.
+    fn refuses_child(&self, child: &tamma_brain_client::protocol::SubWorkflowSpawn) -> bool {
+        runtime_cannot_run(&child.directive)
+    }
+
+    /// A step refused whole (v3 limits) withdraws the change's approval, as a call refused
+    /// as `unsupported` does.
+    fn step_refused(&self) {
+        self.delivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .approved = false;
+    }
+
     fn takes_child(&self, workflow_id: &str) -> bool {
         workflow_id == tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID
             && self.workflows.upgrade().is_some_and(|w| w.devruns_ready())
@@ -1389,7 +1420,29 @@ impl ExactCallExecutor for DaemonExecutor {
             return CallOutcome::failed("cancelled");
         }
         let mut delivery = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
+        if carries_unhonoured_v3_fields(call) {
+            // Fail closed, as any call that does not succeed: the approval is withdrawn, so
+            // no later delivery in this run ships the change this call could not deliver.
+            delivery.approved = false;
+            return CallOutcome::blocked("unsupported");
+        }
         let outcome = match call {
+            // v3 typed steps (D14-6) are not executed yet. They are only sent on a v3 run,
+            // which stays behind the off-by-default `full_v3` rollout gate. Refused before any
+            // stage is looked at: a stage that acts on its name (`triage.mark`,
+            // `labels.write`, ...) must never run its own action for a call that asks for
+            // another.
+            ExactCall::ProjectProbe { .. }
+            | ExactCall::HygieneAction { .. }
+            | ExactCall::DoneFacts { .. }
+            | ExactCall::TrackerAction { .. } => {
+                tracing::warn!(
+                    call = call.kind(),
+                    stage = %ctx.directive.stage_id,
+                    "refused a Tamma AI call this version can't run yet"
+                );
+                CallOutcome::blocked("unsupported")
+            }
             _ if tamma_brain_client::is_desktop_triage_stage(&ctx.directive.stage_id) => {
                 self.triage_call(ctx, call, &mut delivery)
             }
@@ -1410,7 +1463,9 @@ impl ExactCallExecutor for DaemonExecutor {
             ExactCall::VerifyGate {
                 required_checks, ..
             } => self.verify_gate(ctx, required_checks, &mut delivery),
-            ExactCall::GitAction { action_key } => self.git_action(ctx, action_key, &mut delivery),
+            ExactCall::GitAction { action_key, .. } => {
+                self.git_action(ctx, action_key, &mut delivery)
+            }
             ExactCall::McpTool { server, tool, .. }
                 if server == "github" && tool == "get_pull_request_diff" =>
             {
@@ -1919,6 +1974,74 @@ fn run_check_confined(
     }
 }
 
+/// Whether `call` carries a v3 call field this executor does not honour yet (D14-6): a
+/// provider turn's `timeout_ms`, a git action's `base_ref` or `allow_detached`, a verify gate's
+/// `checks`. Such a call is refused as `unsupported`, never run without its limit or source.
+/// It fails closed: it withdraws the change's approval (no later delivery in this executor
+/// ships it), an `unsupported` delivery action reports no outcome (never `denied`, so no
+/// fallback delivery), and the driver ends the run once it has sent that receipt
+/// (`BRAIN.UNSUPPORTED_STEP`). The step-level v3 fields (`timeout_ms`, `poll_interval_ms`,
+/// `retry_policy`, `approval_policy`, `output_schema`) are refused one level up, by the driver,
+/// before any call runs (`tamma_brain_client::driver::step_has_unhonoured_v3_fields`). Only a
+/// v3 run sends these fields, and v3 stays behind the off-by-default rollout gate.
+pub(crate) fn carries_unhonoured_v3_fields(call: &ExactCall) -> bool {
+    match call {
+        ExactCall::ProviderTurn { timeout_ms, .. } => timeout_ms.is_some(),
+        ExactCall::GitAction {
+            base_ref,
+            allow_detached,
+            ..
+        } => base_ref.is_some() || allow_detached.is_some(),
+        ExactCall::VerifyGate { checks, .. } => !checks.is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether the devruns runtime (debug and coding runs, an issue cycle's coding child
+/// included, and the requirements runtime) cannot run `step` as asked. That runtime takes
+/// only a step's brief and drops its exact calls, so it refuses a step with a v3 step limit or
+/// policy, a call with a v3 call field, or a v3-only call kind (`project_probe`,
+/// `hygiene_action`, `done_facts`, `tracker_action`). Such a step halts its run as
+/// `unsupported_step` rather than run without them.
+pub(crate) fn runtime_cannot_run(step: &tamma_brain_client::protocol::StepDirective) -> bool {
+    tamma_brain_client::driver::step_has_unhonoured_v3_fields(&step.v3)
+        || step.exact_calls.iter().any(|c| {
+            carries_unhonoured_v3_fields(c)
+                || matches!(
+                    c,
+                    ExactCall::ProjectProbe { .. }
+                        | ExactCall::HygieneAction { .. }
+                        | ExactCall::DoneFacts { .. }
+                        | ExactCall::TrackerAction { .. }
+                )
+        })
+}
+
+/// A directive for tests: one step of `stage` with `calls`.
+#[cfg(test)]
+pub(crate) fn test_step(
+    stage: &str,
+    calls: Vec<ExactCall>,
+) -> tamma_brain_client::protocol::StepDirective {
+    tamma_brain_client::protocol::StepDirective {
+        step_id: format!("{stage}-1"),
+        step_seq: 1,
+        stage_id: stage.into(),
+        pack_version: "p@1".into(),
+        workflow_version: "1".into(),
+        role: Role::Implementer,
+        recommended_tier: tamma_brain_client::protocol::ModelTier::Balanced,
+        compiled_brief: format!("Run {stage}."),
+        acceptance_checks: vec![],
+        exact_calls: calls,
+        max_retries: 0,
+        directive_hash: "0".repeat(64),
+        expires_at_ms: 0,
+        watermark_id: String::new(),
+        v3: Default::default(),
+    }
+}
+
 /// The reason a ProviderTurn is malformed, if any. `allowed_tools` (empty = no tools) is a
 /// hard allowlist restriction; `max_turns` is optional (`None` = no limit, `Some(0)` invalid).
 fn turn_restriction_gap(allowed_tools: &[String], max_turns: Option<u16>) -> Option<&'static str> {
@@ -2056,6 +2179,9 @@ fn workflow_error_code(code: &str) -> tamma_workflows::WorkflowError {
             tamma_brain_client::BrainClientError::RestrictionsUnenforced.to_string()
         }
         "BRAIN.NO_WORKSPACE" => tamma_brain_client::BrainClientError::NoWorkspace.to_string(),
+        "BRAIN.UNSUPPORTED_STEP" => {
+            tamma_brain_client::BrainClientError::UnsupportedStep.to_string()
+        }
         _ => "Tamma AI".to_owned(),
     };
     workflow_error_with_message(code, &message)
@@ -4372,6 +4498,7 @@ mod tests {
             directive_hash: "0".repeat(64),
             expires_at_ms: 0,
             watermark_id: String::new(),
+            v3: Default::default(),
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -4383,6 +4510,8 @@ mod tests {
             &ctx,
             &ExactCall::GitAction {
                 action_key: "sync".into(),
+                allow_detached: None,
+                base_ref: None,
             },
         );
         assert_eq!(outcome.status, CallStatus::Blocked);
@@ -4399,6 +4528,8 @@ mod tests {
         assert!(!exec.takes_child(tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID));
         let status = ExactCall::GitAction {
             action_key: "status".into(),
+            allow_detached: None,
+            base_ref: None,
         };
         assert_eq!(
             exec.execute(&ctx, &status).note.as_deref(),
@@ -4415,13 +4546,175 @@ mod tests {
                 exec.execute(
                     &ctx,
                     &ExactCall::GitAction {
-                        action_key: key.into()
+                        action_key: key.into(),
+                        allow_detached: None,
+                        base_ref: None,
                     }
                 )
                 .status,
                 CallStatus::Succeeded
             );
         }
+    }
+
+    /// The v3 typed calls (D14-6) are refused as `unsupported` before anything runs, even in
+    /// a workspace: they only arrive on a v3 run, which the off-by-default gate keeps away.
+    #[test]
+    fn v3_typed_calls_are_blocked_as_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let wf = Arc::new(
+            tamma_workflows::Workflows::open(
+                tamma_workflows::WorkflowsConfig::new(
+                    dir.path().into(),
+                    tamma_core::agent_pids::AgentPidRegistry::new(),
+                ),
+                Arc::new(|_| Ok(())),
+            )
+            .unwrap(),
+        );
+        let repo = tempfile::tempdir().unwrap();
+        let exec = DaemonExecutor::new(
+            None,
+            Some(repo.path().into()),
+            Arc::downgrade(&wf),
+            None,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let directive = lone_step("preflight");
+        let ctx = StepContext {
+            run_id: "run-1",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        let calls: Vec<ExactCall> = serde_json::from_value(serde_json::json!([
+            {"type": "project_probe", "probes": ["git_status"]},
+            {"type": "hygiene_action", "action": "propose"},
+            {"type": "done_facts", "checks": ["tests"]},
+            {"type": "tracker_action", "action": "close_issue"},
+        ]))
+        .unwrap();
+        assert_eq!(calls.len(), 4);
+        for call in &calls {
+            let outcome = exec.execute(&ctx, call);
+            assert_eq!(outcome.status, CallStatus::Blocked, "{}", call.kind());
+            assert_eq!(
+                outcome.note.as_deref(),
+                Some("unsupported"),
+                "{}",
+                call.kind()
+            );
+            assert_eq!(outcome.changed, None, "{}", call.kind());
+        }
+    }
+
+    /// A v2 call that carries a v3-only field (a turn time limit, a base ref, a detached-head
+    /// choice, check sources) is refused before it runs: it would run without that limit or
+    /// source. The same call without the field runs as before.
+    #[test]
+    fn calls_with_v3_only_fields_are_blocked_as_unsupported() {
+        use tamma_brain_client::protocol::ModelTier;
+        let dir = tempfile::tempdir().unwrap();
+        let wf = Arc::new(
+            tamma_workflows::Workflows::open(
+                tamma_workflows::WorkflowsConfig::new(
+                    dir.path().into(),
+                    tamma_core::agent_pids::AgentPidRegistry::new(),
+                ),
+                Arc::new(|_| Ok(())),
+            )
+            .unwrap(),
+        );
+        let exec = DaemonExecutor::new(
+            None,
+            None,
+            Arc::downgrade(&wf),
+            None,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let directive = lone_step("implement");
+        let ctx = StepContext {
+            run_id: "run-1",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        let check: tamma_brain_client::protocol::CheckSpec =
+            serde_json::from_value(serde_json::json!({
+                "check_id": "tests", "source": "manifest_discovered", "required": true,
+            }))
+            .unwrap();
+        let v3_calls = [
+            ExactCall::ProviderTurn {
+                role: Role::Implementer,
+                tier: ModelTier::Balanced,
+                allowed_tools: vec!["read_file".into()],
+                max_turns: Some(4),
+                timeout_ms: Some(60_000),
+            },
+            ExactCall::GitAction {
+                action_key: "status".into(),
+                allow_detached: None,
+                base_ref: Some("origin/main".into()),
+            },
+            ExactCall::GitAction {
+                action_key: "status".into(),
+                allow_detached: Some(false),
+                base_ref: None,
+            },
+            ExactCall::VerifyGate {
+                gate_id: "g1".into(),
+                required_checks: vec!["tests".into()],
+                checks: vec![check],
+            },
+        ];
+        for call in &v3_calls {
+            let outcome = exec.execute(&ctx, call);
+            assert_eq!(outcome.status, CallStatus::Blocked, "{call:?}");
+            assert_eq!(outcome.note.as_deref(), Some("unsupported"), "{call:?}");
+        }
+        // A delivery action asked for a base this client cannot honour fails closed: no
+        // `denied`, so the run's local-merge fallback never delivers it another way.
+        for key in ["open_pull_request", "push", "merge"] {
+            let delivery = ExactCall::GitAction {
+                action_key: key.into(),
+                allow_detached: None,
+                base_ref: Some("origin/release".into()),
+            };
+            let outcome = exec.execute(&ctx, &delivery);
+            assert_eq!(outcome.note.as_deref(), Some("unsupported"), "{key}");
+            assert_eq!(
+                tamma_brain_client::derive_action_outcome(&outcome),
+                None,
+                "{key}"
+            );
+        }
+        // Without the v3 field each call is a v2 call again.
+        let plain = [
+            ExactCall::ProviderTurn {
+                role: Role::Implementer,
+                tier: ModelTier::Balanced,
+                allowed_tools: vec!["read_file".into()],
+                max_turns: Some(4),
+                timeout_ms: None,
+            },
+            ExactCall::GitAction {
+                action_key: "status".into(),
+                allow_detached: None,
+                base_ref: None,
+            },
+            ExactCall::VerifyGate {
+                gate_id: "g1".into(),
+                required_checks: vec!["tests".into()],
+                checks: Vec::new(),
+            },
+        ];
+        for call in &plain {
+            assert!(!carries_unhonoured_v3_fields(call), "{call:?}");
+        }
+        assert!(v3_calls.iter().all(carries_unhonoured_v3_fields));
     }
 
     fn lone_step(stage: &str) -> tamma_brain_client::protocol::StepDirective {
@@ -4440,6 +4733,7 @@ mod tests {
             directive_hash: "0".repeat(64),
             expires_at_ms: 0,
             watermark_id: String::new(),
+            v3: Default::default(),
         }
     }
 
@@ -4469,6 +4763,7 @@ mod tests {
             assumption_reason: None,
             expires_at_ms: 0,
             questions: vec![],
+            v3: Default::default(),
         };
         let cancel = tokio_util::sync::CancellationToken::new();
         for key in ["push", "merge", "open_pull_request"] {
@@ -4498,6 +4793,8 @@ mod tests {
                 &ctx,
                 &ExactCall::GitAction {
                     action_key: key.into(),
+                    allow_detached: None,
+                    base_ref: None,
                 },
             );
             assert_eq!(exec.wait_note(&wait("done_checks_failed")), None, "{key}");
@@ -4530,6 +4827,7 @@ mod tests {
             &ExactCall::VerifyGate {
                 gate_id: "g1".into(),
                 required_checks: vec!["tests".into()],
+                checks: Vec::new(),
             },
         );
         assert_eq!(outcome.status, CallStatus::Blocked);
@@ -4696,6 +4994,7 @@ mod tests {
             directive_hash: "0".repeat(64),
             expires_at_ms: 0,
             watermark_id: String::new(),
+            v3: Default::default(),
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -4705,6 +5004,8 @@ mod tests {
         };
         let call = |key: &str| ExactCall::GitAction {
             action_key: key.into(),
+            allow_detached: None,
+            base_ref: None,
         };
         let repo_json = |p: &Path| serde_json::json!(p.to_str().unwrap());
 
@@ -4754,6 +5055,41 @@ mod tests {
         assert_eq!(out.status, CallStatus::Blocked);
         assert_eq!(out.note.as_deref(), Some("git_action.no_remote"));
         assert_eq!(out.action_outcome, Some(ActionOutcome::Denied));
+
+        // A delivery refused as `unsupported` (a base this client cannot honour) withdraws a
+        // verified, approved change's approval: in the same executor, no later push, pull
+        // request or merge delivers it.
+        for key in ["push", "open_pull_request", "merge"] {
+            let exec = exec_for(repo_json(with_remote.path()));
+            {
+                let mut d = exec.delivery.lock().unwrap();
+                d.verified = true;
+                d.approved = true;
+            }
+            let refused = exec.execute(
+                &ctx,
+                &ExactCall::GitAction {
+                    action_key: key.into(),
+                    allow_detached: None,
+                    base_ref: Some("origin/release".into()),
+                },
+            );
+            assert_eq!(refused.note.as_deref(), Some("unsupported"), "{key}");
+            assert!(!exec.delivery.lock().unwrap().approved, "{key}");
+            // A whole step refused for its v3 limits withdraws the approval the same way.
+            exec.delivery.lock().unwrap().approved = true;
+            exec.step_refused();
+            assert!(!exec.delivery.lock().unwrap().approved, "{key}");
+            for follow_up in ["push", "open_pull_request", "merge"] {
+                let out = exec.execute(&ctx, &call(follow_up));
+                assert_eq!(out.status, CallStatus::Blocked, "{key} then {follow_up}");
+                assert_eq!(
+                    out.note.as_deref(),
+                    Some("git_action.requires_approval"),
+                    "{key} then {follow_up}"
+                );
+            }
+        }
     }
 
     #[test]

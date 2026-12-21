@@ -1,0 +1,7 @@
+{
+  "kind": "deferred",
+  "body": {
+    "retry_after_ms": 30000,
+    "reason_code": "pull.coalescing"
+  }
+}

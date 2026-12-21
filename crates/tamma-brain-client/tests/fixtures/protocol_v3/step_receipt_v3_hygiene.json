@@ -1,0 +1,11 @@
+{
+  "status": "succeeded",
+  "outcome": "applied",
+  "counts": {
+    "secret": 0,
+    "generated": 12,
+    "local": 3
+  },
+  "rules_added": 4,
+  "files_untracked": 15
+}

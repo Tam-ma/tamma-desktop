@@ -133,6 +133,7 @@ fn mixed_version_provider_turn_decodes_both_old_and_new_gateways() {
             tier: ModelTier::Frontier,
             allowed_tools: vec!["read".into(), "grep".into(), "glob".into()],
             max_turns: Some(24),
+            timeout_ms: None,
         }
     );
 
@@ -151,6 +152,7 @@ fn mixed_version_provider_turn_decodes_both_old_and_new_gateways() {
             tier: ModelTier::Frontier,
             allowed_tools: vec!["read".into(), "grep".into(), "glob".into()],
             max_turns: None,
+            timeout_ms: None,
         }
     );
 }

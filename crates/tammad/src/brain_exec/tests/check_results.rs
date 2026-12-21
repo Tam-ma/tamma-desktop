@@ -26,6 +26,7 @@ fn rejected_calls_leave_no_approval_for_the_delivery_step() {
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        v3: Default::default(),
     };
     let cancel = CancellationToken::new();
     let ctx = StepContext {
@@ -39,6 +40,7 @@ fn rejected_calls_leave_no_approval_for_the_delivery_step() {
         tier: ModelTier::Balanced,
         allowed_tools: tools,
         max_turns,
+        timeout_ms: None,
     };
     let mcp = |tool: &str| ExactCall::McpTool {
         server: "github".into(),
@@ -55,12 +57,15 @@ fn rejected_calls_leave_no_approval_for_the_delivery_step() {
             ExactCall::VerifyGate {
                 gate_id: "checks".into(),
                 required_checks: vec![],
+                checks: Vec::new(),
             },
             "governance.denied",
         ),
         (
             ExactCall::GitAction {
                 action_key: "sync".into(),
+                allow_detached: None,
+                base_ref: None,
             },
             "governance.denied",
         ),
@@ -150,6 +155,71 @@ fn an_unattached_executor_cannot_supply_a_coding_child_completion_proof() {
     assert_eq!(shown.stable_code(), Some("TAMMA_AI.NO_WORKSPACE"));
 }
 
+/// A coding child whose first step carries a v3 call field the child runtime would drop is
+/// refused (the driver asks before any child starts). A child halted on a later step it
+/// cannot run fails its parent as `UnsupportedStep` and withdraws the change's approval; any
+/// other child failure stays a protocol error. A run that stopped as unsupported shows why.
+#[test]
+fn coding_children_the_runtime_cannot_run_are_refused_and_the_stop_is_explained() {
+    let exec = DaemonExecutor::new(
+        None,
+        None,
+        Weak::new(),
+        None,
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    let plain = coding_child("implement");
+    assert!(!exec.refuses_child(&plain));
+    // A v3 call field, a v3-only call kind, or a v3 step limit: each alone refuses the child.
+    let mut based = plain.clone();
+    based.directive.exact_calls = vec![ExactCall::GitAction {
+        action_key: "push".into(),
+        allow_detached: None,
+        base_ref: Some("origin/release".into()),
+    }];
+    let mut probing = plain.clone();
+    probing.directive.exact_calls = vec![serde_json::from_value(
+        serde_json::json!({"type": "project_probe", "probes": ["git_status"]}),
+    )
+    .unwrap()];
+    let mut limited = plain;
+    limited.directive.v3.timeout_ms = Some(60_000);
+    for child in [&based, &probing, &limited] {
+        assert!(exec.refuses_child(child), "{:?}", child.directive);
+    }
+
+    exec.delivery.lock().unwrap().approved = true;
+    let later = tamma_workflows::WorkflowError::coded(
+        tamma_core::ErrorCode::InvalidRequest,
+        tamma_core::error::CHILD_UNSUPPORTED_STEP,
+        "m",
+    );
+    assert!(matches!(
+        exec.child_failed(&later),
+        tamma_brain_client::BrainClientError::UnsupportedStep
+    ));
+    assert!(!exec.delivery.lock().unwrap().approved);
+    exec.delivery.lock().unwrap().approved = true;
+    let lost = tamma_workflows::WorkflowError::coded(
+        tamma_core::ErrorCode::Conflict,
+        "DEVRUN.CHILD.LOST",
+        "m",
+    );
+    assert!(matches!(
+        exec.child_failed(&lost),
+        tamma_brain_client::BrainClientError::Protocol(ref m) if m.contains("DEVRUN.CHILD.LOST")
+    ));
+    assert!(exec.delivery.lock().unwrap().approved);
+
+    // A run that ended as unsupported is shown with that reason, not as plain "Tamma AI".
+    let shown = workflow_error_code("BRAIN.UNSUPPORTED_STEP");
+    assert_eq!(shown.stable_code(), Some("TAMMA_AI.UNSUPPORTED_STEP"));
+    assert_eq!(
+        shown.to_string(),
+        tamma_brain_client::BrainClientError::UnsupportedStep.to_string()
+    );
+}
+
 #[test]
 fn a_fresh_seat_keeps_unknown_runs_local_and_validates_planning_input() {
     use tamma_workflows::devruns::{DevBackend, Kind};
@@ -237,6 +307,7 @@ fn coding_child(stage: &str) -> tamma_brain_client::protocol::SubWorkflowSpawn {
         directive_hash: String::new(),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        v3: Default::default(),
     };
     tamma_brain_client::protocol::SubWorkflowSpawn {
         child_run_id: "coding".into(),

@@ -9,7 +9,7 @@ use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
     ActiveRunsRequest, ActiveRunsResponse, AnsweredBy, CancelRunRequest, IssueContext,
     NextStepRequest, NextStepResponse, RespondRequest, RunContext, StartRunRequest,
-    StartRunResponse, PROTOCOL_VERSION_V2,
+    StartRunResponse, StepDirective, PROTOCOL_VERSION_V2,
 };
 use crate::service::BrainService;
 
@@ -39,6 +39,7 @@ pub fn start_request(context: RunContext, client_request_id: &str) -> StartRunRe
             crate::protocol::CAPABILITY_OPTIONAL_MAX_TURNS.to_owned()
         ]),
         follow_up_of: None,
+        client_facts: None,
     }
 }
 
@@ -67,12 +68,13 @@ impl BrainService {
     }
 
     /// `POST /v1/workflows/start` for `desktop-requirements`. `client_request_id` makes a
-    /// retry return the same run.
+    /// retry return the same run. Returns the response with its first step: these
+    /// starts are v2 and must open on one ([`crate::driver::check_v2_start`]).
     pub async fn requirements_start(
         &self,
         context: RunContext,
         client_request_id: &str,
-    ) -> BrainResult<StartRunResponse> {
+    ) -> BrainResult<(StartRunResponse, StepDirective)> {
         self.check_can_use(Engine::Full)?;
         if !context.is_bounded() {
             return Err(BrainClientError::Invalid(
@@ -87,16 +89,16 @@ impl BrainService {
                     .into(),
             ));
         }
-        let started = client
-            .start_run_on(route, &start_request(context, client_request_id))
-            .await?;
+        let req = start_request(context, client_request_id);
+        let started = client.start_run_on(route, &req).await?;
         self.report_engine(
             DESKTOP_REQUIREMENTS_WORKFLOW_ID,
             route,
             &started.run_id,
             &started.run_token,
         );
-        Ok(started)
+        let first = crate::driver::check_v2_start(&req, &started)?;
+        Ok((started, first))
     }
 
     /// `POST /v1/workflows/next-step` with a stage's receipt.
@@ -137,6 +139,7 @@ impl BrainService {
         self.client()?
             .cancel_run(&CancelRunRequest {
                 run_token: run_token.to_owned(),
+                stopped_hygiene_seq: None,
             })
             .await
     }

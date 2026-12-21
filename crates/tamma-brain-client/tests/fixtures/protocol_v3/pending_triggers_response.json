@@ -1,0 +1,30 @@
+{
+  "protocol_version": "v3",
+  "due": [
+    {
+      "kind": "queued_work",
+      "trigger_fire_id": "tf-9",
+      "project_id": "prj-04be",
+      "workflow_id": "desktop-work",
+      "queue_id": "q-3",
+      "narration": {
+        "label": "Queued",
+        "message": "Waiting for a free slot.",
+        "importance": "normal"
+      }
+    },
+    {
+      "kind": "pull_hygiene_follow_up",
+      "trigger_fire_id": "tf-10",
+      "project_id": "prj-11aa",
+      "workflow_id": "repo-hygiene",
+      "narration": {
+        "label": "Repository hygiene",
+        "message": "Checking what the repository tracks.",
+        "why": "Secrets must never be pushed.",
+        "importance": "important"
+      }
+    }
+  ],
+  "next_poll_ms": 60000
+}

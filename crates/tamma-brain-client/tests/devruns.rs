@@ -219,11 +219,16 @@ async fn a_debug_run_starts_with_a_fixed_title_and_sends_only_closed_values() {
         "customer:acme".to_owned(),
         "tamma:cause-unknown".to_owned(),
     ];
-    let started = svc
+    let (started, _) = svc
         .devrun_start(DESKTOP_DEBUG_WORKFLOW_ID, context(), &labels, "req-1")
         .await
         .unwrap();
-    assert!(started.directive.compiled_brief.contains(MARKER));
+    assert!(started
+        .directive
+        .as_ref()
+        .unwrap()
+        .compiled_brief
+        .contains(MARKER));
     let (_, body) = mock
         .requests()
         .into_iter()
@@ -235,7 +240,7 @@ async fn a_debug_run_starts_with_a_fixed_title_and_sends_only_closed_values() {
     assert_eq!(body["issue"]["labels"], json!(["tamma:backend-bug"]));
     assert_eq!(body["run_context"]["thread_id"], "t-abc");
     // The same request id returns the same run.
-    let again = svc
+    let (again, _) = svc
         .devrun_start(DESKTOP_DEBUG_WORKFLOW_ID, context(), &labels, "req-1")
         .await
         .unwrap();
@@ -300,7 +305,7 @@ async fn the_needs_debug_retry_answers_with_a_root_cause_hash_only() {
     mock.set_dev_policy(Arc::new(Policy));
     let dir = tempfile::tempdir().unwrap();
     let svc = paid(dir.path(), &mock, Arc::new(Exec::default())).await;
-    let started = svc
+    let (started, _) = svc
         .devrun_start(
             DESKTOP_CODING_WORKFLOW_ID,
             context(),
@@ -397,6 +402,40 @@ async fn an_issue_cycles_coding_child_is_driven_by_the_executor() {
         std::slice::from_ref(child_id)
     );
     assert!(mock.fan_in_verified());
+}
+
+/// A `desktop-coding` child the executor would run itself never passes through the driver's
+/// step check, so its first step's v3 limits are refused before it is handed over: the child
+/// never starts and the issue cycle fails as unsupported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_coding_child_with_v3_step_limits_is_refused_before_the_executor_takes_it() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    mock.set_dev_policy(Arc::new(Policy));
+    mock.set_child_step_timeout(60_000);
+    let dir = tempfile::tempdir().unwrap();
+    let exec = Arc::new(Exec::default());
+    let svc = paid(dir.path(), &mock, exec.clone()).await;
+    let params: RunStartParams = serde_json::from_value(json!({
+        "workflow_id": "coding-child.v1",
+        "issue": {"title": "Greet the admin", "labels": ["tamma:revision"]},
+        "wait": true,
+    }))
+    .unwrap();
+    let v = svc.run_start(params).await.unwrap();
+    let saved = svc
+        .run_status(tamma_brain_client::RunIdParams {
+            run_id: v["run_id"].as_str().unwrap().to_owned(),
+        })
+        .unwrap();
+    assert_eq!(saved["status"], "failed", "{saved}");
+    assert_eq!(
+        saved["last_error_code"], "BRAIN.UNSUPPORTED_STEP",
+        "{saved}"
+    );
+    assert!(exec.children.lock().unwrap().is_empty());
+    let runs = mock.dev_runs();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].3, None, "{runs:?}");
 }
 
 /// How a [`CancelExec`] ends the `desktop-coding` child it is handed.
@@ -632,10 +671,10 @@ async fn active_runs_preserve_request_identity_and_filter_each_workflow_by_threa
     for id in ["first", "second"] {
         let mut ctx = context();
         ctx.thread_id = id.to_owned();
-        let req = svc.requirements_start(ctx.clone(), id).await.unwrap();
-        let retry = svc.requirements_start(ctx.clone(), id).await.unwrap();
+        let (req, _) = svc.requirements_start(ctx.clone(), id).await.unwrap();
+        let (retry, _) = svc.requirements_start(ctx.clone(), id).await.unwrap();
         assert!(retry.run_id == req.run_id);
-        let dev = svc
+        let (dev, _) = svc
             .devrun_start(DESKTOP_DEBUG_WORKFLOW_ID, ctx, &[], id)
             .await
             .unwrap();

@@ -162,7 +162,7 @@ async fn a_paid_seat_on_the_full_brain_uses_the_ordinary_paths() {
         let v = s.svc.run_start(start("feature.v1")).await.unwrap();
         assert_eq!(v["status"], "completed", "{v}");
         assert!(s.svc.requirements_available());
-        let req = s.svc.requirements_start(context(), "req-1").await.unwrap();
+        let (req, _) = s.svc.requirements_start(context(), "req-1").await.unwrap();
 
         assert_eq!(s.mock.count("/v1/devices/register"), 1);
         assert_eq!(s.mock.count("/v1/workflows/start"), 2);
@@ -177,6 +177,33 @@ async fn a_paid_seat_on_the_full_brain_uses_the_ordinary_paths() {
         assert_eq!(used[1].workflow_id, "desktop-requirements");
         assert_eq!(used[1].run_id, req.run_id);
     }
+}
+
+/// The run exists on the Brain once a requirements start is answered, so its engine is
+/// reported before the answer is checked: a start refused for opening on a `halt` instead of
+/// a step is still reported, once. The `halt` decides even beside a first directive, so the
+/// start is refused rather than run from that directive.
+#[tokio::test]
+async fn a_requirements_start_refused_after_the_answer_still_reports_its_engine() {
+    let s = seat("pro", Engine::Full).await;
+    s.svc
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    s.mock.send_v2_start_decisions();
+    let refused = s.svc.requirements_start(context(), "req-1").await.err();
+    assert!(
+        matches!(
+            refused,
+            Some(tamma_brain_client::BrainClientError::Protocol(_))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(s.mock.count("/v1/workflows/start"), 1);
+    let used = s.used.lock().unwrap().clone();
+    assert_eq!(used.len(), 1);
+    assert_eq!(used[0].workflow_id, "desktop-requirements");
+    assert_eq!(used[0].engine, Engine::Full);
 }
 
 #[tokio::test]
@@ -303,7 +330,7 @@ async fn reconciling_lists_full_brain_runs_after_choosing_lite() {
         .register_device(RegisterParams::default())
         .await
         .unwrap();
-    let started = s.svc.requirements_start(context(), "req-1").await.unwrap();
+    let (started, _) = s.svc.requirements_start(context(), "req-1").await.unwrap();
     s.svc
         .configure_and_register(configure(Some(Engine::Lite)))
         .await
@@ -387,7 +414,7 @@ async fn a_repeat_requirements_cancel_answers_halt_again_with_either_token() {
         .register_device(RegisterParams::default())
         .await
         .unwrap();
-    let started = s.svc.requirements_start(context(), "req-c").await.unwrap();
+    let (started, _) = s.svc.requirements_start(context(), "req-c").await.unwrap();
     let first = s.svc.requirements_cancel(&started.run_token).await.unwrap();
     assert!(matches!(first.decision, Decision::Halt(_)));
     // A repeat, with the new token or with the one whose answer was lost: the same end.
@@ -641,7 +668,7 @@ async fn requirements_question_is_answered_on_the_wait_that_produced_it() {
         .register_device(RegisterParams::default())
         .await
         .unwrap();
-    let started = s
+    let (started, _) = s
         .svc
         .requirements_start(context(), "retry-assess")
         .await
@@ -655,8 +682,8 @@ async fn requirements_question_is_answered_on_the_wait_that_produced_it() {
         .svc
         .requirements_next_step(&NextStepRequest {
             run_token: started.run_token,
-            step_seq: started.directive.step_seq,
-            stage_id: started.directive.stage_id,
+            step_seq: started.directive.as_ref().unwrap().step_seq,
+            stage_id: started.directive.as_ref().unwrap().stage_id.clone(),
             receipt: serde_json::from_value(json!({"status":"succeeded","requirements":{}}))
                 .unwrap(),
         })
@@ -740,12 +767,12 @@ async fn approving_requirements_hands_the_same_document_to_the_next_workflow() {
         .register_device(RegisterParams::default())
         .await
         .unwrap();
-    let started = s
+    let (started, _) = s
         .svc
         .requirements_start(context(), "publish-approval")
         .await
         .unwrap();
-    let assessed=s.svc.requirements_next_step(&NextStepRequest{run_token:started.run_token,step_seq:started.directive.step_seq,stage_id:started.directive.stage_id,receipt:serde_json::from_value(json!({"status":"succeeded","requirements":{"verdict":"proceed","cause_unknown":true}})).unwrap()}).await.unwrap();
+    let assessed=s.svc.requirements_next_step(&NextStepRequest{run_token:started.run_token,step_seq:started.directive.as_ref().unwrap().step_seq,stage_id:started.directive.as_ref().unwrap().stage_id.clone(),receipt:serde_json::from_value(json!({"status":"succeeded","requirements":{"verdict":"proceed","cause_unknown":true}})).unwrap()}).await.unwrap();
     let Decision::Execute(write) = assessed.decision else {
         panic!("write step missing")
     };
@@ -871,13 +898,13 @@ async fn mock_brain_records_user_skipped_only_when_user_chooses_proceed() {
         ),
         ("proceed-none", None, "skipped_not_by_person"),
     ] {
-        let started = s.svc.requirements_start(context(), cid).await.unwrap();
+        let (started, _) = s.svc.requirements_start(context(), cid).await.unwrap();
         let assessed = s
             .svc
             .requirements_next_step(&NextStepRequest {
                 run_token: started.run_token,
-                step_seq: started.directive.step_seq,
-                stage_id: started.directive.stage_id,
+                step_seq: started.directive.as_ref().unwrap().step_seq,
+                stage_id: started.directive.as_ref().unwrap().stage_id.clone(),
                 receipt: serde_json::from_value(
                     json!({"status":"succeeded","requirements":{"verdict":"clarify"}}),
                 )

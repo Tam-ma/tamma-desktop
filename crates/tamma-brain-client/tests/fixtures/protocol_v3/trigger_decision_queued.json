@@ -1,0 +1,13 @@
+{
+  "kind": "queued",
+  "body": {
+    "queue_id": "q-3",
+    "workflow_id": "desktop-work",
+    "position": 2,
+    "narration": {
+      "label": "Queued",
+      "message": "Waiting for a free slot.",
+      "importance": "normal"
+    }
+  }
+}

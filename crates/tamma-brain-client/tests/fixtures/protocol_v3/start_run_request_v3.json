@@ -1,0 +1,89 @@
+{
+  "workflow_id": "auto",
+  "issue": {
+    "title": "Add retry to the sync",
+    "summary": "Backoff never resets",
+    "labels": [
+      "bug"
+    ]
+  },
+  "client_request_id": "0193f6f0-7c2e-7a51-9d3e-3c1b2a4d5e6f",
+  "protocol_version": "v3",
+  "run_context": {
+    "device_id": "dev-7f3a",
+    "thread_id": "thr-91c2",
+    "project_id": "prj-04be",
+    "origin": "chat"
+  },
+  "capabilities": [
+    "file_issue",
+    "full_v3",
+    "narration"
+  ],
+  "client_facts": {
+    "caller_kind": "person",
+    "tutorial_completed": true,
+    "autonomy_dial": 75,
+    "request_held_locally": true,
+    "request_char_len": 412,
+    "chat_settled_count": 3,
+    "provider_offers": [
+      {
+        "provider": "anthropic",
+        "healthy": true,
+        "models": [
+          {
+            "model_id": "claude-opus-5-5",
+            "tier": "frontier",
+            "cost_weight": 0.5
+          },
+          {
+            "model_id": "claude-haiku-5-5",
+            "tier": "fast"
+          }
+        ]
+      }
+    ],
+    "supported_tools": [
+      "read",
+      "edit",
+      "shell"
+    ],
+    "project_facts": {
+      "project_type": "code_single",
+      "is_git_repo": true,
+      "has_remote": true,
+      "default_branch_present": true,
+      "head_detached": false,
+      "has_agent_instructions": true,
+      "instruction_kinds": [
+        "agents_md"
+      ],
+      "languages": [
+        "rust",
+        "typescript"
+      ]
+    },
+    "check_facts": {
+      "has_confirmed_test": false,
+      "test_candidate_count": 1,
+      "test_unambiguous": true,
+      "test_pin_eligible": true,
+      "has_confirmed_lint": true,
+      "lint_candidate_count": 1,
+      "lint_unambiguous": true,
+      "lint_pin_eligible": true,
+      "pin_intact": true
+    },
+    "active_runs_on_project": 1,
+    "active_runs_total": 2,
+    "open_interruptions": [
+      {
+        "workflow_id": "repo-hygiene",
+        "stage_id": "apply",
+        "action": "stopped",
+        "occurred_at_ms": 1766000000000
+      }
+    ]
+  }
+}

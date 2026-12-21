@@ -1,0 +1,6 @@
+{
+  "kind": "no_op",
+  "body": {
+    "reason_code": "pull.irrelevant"
+  }
+}

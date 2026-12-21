@@ -186,6 +186,7 @@ pub(crate) fn wire_receipt(r: &ReqReceipt) -> StepReceipt {
         debug: None,
         coding: None,
         review_issues: None,
+        v3: Default::default(),
     }
 }
 
@@ -265,9 +266,20 @@ fn active_wait(a: &ActiveWait) -> ReqWait {
     }
 }
 
-/// The server's decision in the runtime's terms.
+/// The server's decision in the runtime's terms. Like a dev run's, the requirements runtime
+/// takes only a step's stage and role, so a step it cannot run as asked halts the remote run
+/// here as `unsupported_step` (see `brain_exec::runtime_cannot_run`). The requirements runtime
+/// then falls back to the local engine, as it does for any remote halt: nothing unsupported
+/// runs, and the requirements are still gathered on this computer.
 pub(crate) fn decision(d: Decision) -> ReqDecision {
     match d {
+        Decision::Execute(step) if crate::brain_exec::runtime_cannot_run(&step) => {
+            ReqDecision::Halt {
+                code: tamma_core::error::UNSUPPORTED_STEP_HALT.into(),
+                message: "Tamma AI asked for a step this version of Tamma Desktop can't run yet."
+                    .into(),
+            }
+        }
         Decision::Execute(step) => ReqDecision::Execute {
             stage_id: step.stage_id.clone(),
             step_seq: step.step_seq,
@@ -345,16 +357,14 @@ impl RequirementsBackend for BrainRequirements {
     fn start(&self, run_id: &str, ctx: &RunContext, _max_rounds: u32, _: i64) -> Result<Advance> {
         // The round cap of a server run is the server workflow's own setting.
         let ctx = self.wire_context(ctx)?;
-        let started = self
+        // A requirements start is v2 (it does not negotiate v3 yet): the service refuses one
+        // that does not open on a step.
+        let (started, first) = self
             .block(self.service.requirements_start(ctx, run_id))
             .map_err(remote_error)?;
         Ok(Advance {
             token: started.run_token,
-            decision: ReqDecision::Execute {
-                stage_id: started.directive.stage_id.clone(),
-                step_seq: started.directive.step_seq,
-                brain_role: Some(started.directive.role.as_str().to_owned()),
-            },
+            decision: decision(Decision::Execute(first)),
             remote_run_id: Some(started.run_id),
         })
     }
@@ -526,6 +536,38 @@ mod tests {
                 "requirements": {"verdict": "clarify", "cause_unknown": true,
                     "questions": [{"id": "r1q1", "text": "q-0123", "options": ["option 1"]}]}})
         );
+    }
+
+    /// A requirements step with a v3 limit, a v3 call field or a v3-only call halts as
+    /// `unsupported_step`; a plain step runs.
+    #[test]
+    fn a_requirements_step_the_runtime_cannot_run_halts_as_unsupported() {
+        use crate::brain_exec::test_step;
+        use tamma_brain_client::protocol::ExactCall;
+        let unsupported = |d: ReqDecision| matches!(d, ReqDecision::Halt { ref code, .. } if code == tamma_core::error::UNSUPPORTED_STEP_HALT);
+        let mut limited = test_step("assess", vec![]);
+        limited.v3.poll_interval_ms = Some(1_000);
+        let probe: ExactCall =
+            serde_json::from_value(json!({"type": "project_probe", "probes": ["git_status"]}))
+                .unwrap();
+        let based = ExactCall::GitAction {
+            action_key: "status".into(),
+            allow_detached: Some(true),
+            base_ref: None,
+        };
+        assert!(unsupported(decision(Decision::Execute(limited))));
+        assert!(unsupported(decision(Decision::Execute(test_step(
+            "assess",
+            vec![probe]
+        )))));
+        assert!(unsupported(decision(Decision::Execute(test_step(
+            "assess",
+            vec![based]
+        )))));
+        assert!(matches!(
+            decision(Decision::Execute(test_step("assess", vec![]))),
+            ReqDecision::Execute { .. }
+        ));
     }
 
     #[test]
