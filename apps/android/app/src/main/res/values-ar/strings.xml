@@ -52,6 +52,14 @@
     <string name="quotas_limits">الحدود</string>
     <string name="quotas_spend">الإنفاق</string>
     <string name="quotas_unknown">غير معروف</string>
+    <string name="usage_widget_title">الاستخدام والحدود</string>
+    <string name="usage_widget_description">عرض السعة المتبقية لمزوّدي الذكاء الاصطناعي ومواعيد التجديد والتكلفة المكافئة دون محتوى حساس.</string>
+    <string name="usage_widget_empty">افتح تطبيق تمّا لمزامنة حدود المزوّدين من حاسوبك.</string>
+    <string name="usage_widget_today">اليوم</string>
+    <string name="usage_widget_seven_day">٧ أيام</string>
+    <string name="usage_widget_exhausted">مستنفد</string>
+    <string name="usage_widget_stale">قديم</string>
+    <string name="usage_widget_offline">غير متصل</string>
     <string name="quotas_offline_limits">اتصل بحاسوبك لعرض حدود الاستخدام.</string>
     <string name="quotas_offline_usage">اتصل بحاسوبك لعرض الاستخدام والإنفاق.</string>
     <string name="quota_recovered_badge">عادت الحصة للعمل</string>

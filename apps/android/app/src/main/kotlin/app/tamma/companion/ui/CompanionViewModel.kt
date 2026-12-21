@@ -59,6 +59,10 @@ import app.tamma.companion.platform.CompanionStorage
 import app.tamma.companion.platform.LanMdnsDiscovery
 import app.tamma.companion.platform.OkHttpSaqrWebSocketFactory
 import app.tamma.companion.platform.SaqrBridgeProvider
+import app.tamma.companion.widget.UsageGlanceWidget
+import app.tamma.companion.widget.UsageWidgetSnapshotStore
+import androidx.glance.appwidget.updateAll
+import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -837,6 +841,16 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
         val res = supervisor.call("quota.read", "{}")
         if (res is RpcCallResult.Ok) {
             val parsed = DaemonProjections.parseQuotas(res.result)
+            try {
+                val widgetObj = JSONObject(res.result).optJSONObject("widget")
+                if (widgetObj != null) {
+                    val ctx = getApplication<Application>()
+                    UsageWidgetSnapshotStore.writeRawJson(ctx, widgetObj.toString())
+                    UsageGlanceWidget().updateAll(ctx)
+                }
+            } catch (_: Throwable) {
+                // Best-effort widget update; never disrupt quota screen refresh.
+            }
             withContext(Dispatchers.Main) {
                 quotaProjection = parsed
                 version++
