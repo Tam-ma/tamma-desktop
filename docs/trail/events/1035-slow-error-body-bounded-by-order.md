@@ -18,6 +18,9 @@ body, the new check failed after the 30 s cap (run 50713039152, job 156487752069
 
 ## What we learned
 - A lower bound (at least the deadline) is safe on any runner; an upper bound only measures it.
+- A check that the test reached the path it means to prove (`body_started`) is itself timed
+  against the deadline; the turn deadline went from 300 ms to 2 s so only a 2 s server stall
+  could fail it. The order proof doesn't depend on the deadline's size.
 - The hold must end only on the test's signal or the cap: a write failing because the client
   hung up would otherwise end it and race the test's check.
 

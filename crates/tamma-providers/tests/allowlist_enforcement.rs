@@ -2366,7 +2366,10 @@ fn http_api_slow_error_body_respects_single_total_deadline() {
     // server holds the body open, dripping, until the test has its error back (or a cap far past
     // the deadline), and records when it let the body end. The error must come back while the
     // body is still held, and no earlier than the deadline.
-    const TURN_TIMEOUT: Duration = Duration::from_millis(300);
+    // Long enough that a stalled server thread still answers before it: the order proof doesn't
+    // depend on its size (the body is held until the test releases it), but the check that the
+    // turn reached the body would fail if the server couldn't send the 503 within the deadline.
+    const TURN_TIMEOUT: Duration = Duration::from_secs(2);
     const HOLD_CAP: Duration = Duration::from_secs(30);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
