@@ -1072,8 +1072,10 @@ mod tests {
         // person added (list, call, start): those are level 0 because the tool call they carry
         // is decided on its own, as `mcp__<server>__<tool>`. The repository search of the shared
         // flow `project.repos.discover` is a read, and its record is Tamma's own bookkeeping
-        // (owner ruling on #947): both level 0. So are the list and the stop of what Tamma
-        // itself recorded (owner's dial: stopping Tamma's own recorded things never asks).
+        // (owner ruling on #947): both level 0. Finding the checkout already made for a run or a
+        // thread (`worktree.status`, the worktree flow's first step) is a read too. So are the
+        // list and the stop of what Tamma itself recorded (owner's dial: stopping Tamma's own
+        // recorded things never asks).
         let mut reads = Vec::new();
         for desc in &cat.descriptors {
             let r = resolve_threshold(cat, &policy, &desc.key, 0);
@@ -1098,7 +1100,8 @@ mod tests {
                 "process.stop.recorded",
                 "project.processes.list",
                 "project.repos.find",
-                "project.repos.record"
+                "project.repos.record",
+                "worktree.status"
             ]
         );
         // Off-the-dial plumbing runs even at dial 0.

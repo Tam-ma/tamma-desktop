@@ -13,7 +13,7 @@
 //! * Cancellation fences the whole subtree in one transaction, then settles checkouts:
 //!   dirty or foreign content is preserved and every cleanup outcome stays inspectable.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::Deserialize;
@@ -517,6 +517,9 @@ fn complete(tx: &Transaction<'_>, row: &mut ThreadRow) -> Result<()> {
     Ok(())
 }
 
+/// Stops `row` as failed with `error`: its queued and active messages fail with it. Messages an
+/// agent left `pending` for its next turn stay pending: nothing runs the thread again by itself,
+/// and they are delivered if a person runs it again.
 pub(crate) fn fail(
     tx: &Transaction<'_>,
     row: &mut ThreadRow,
@@ -691,9 +694,19 @@ impl Threads {
         conn: &Connection,
         repo: Option<&str>,
     ) -> Result<Resolved> {
-        let repo_root = repo.map(PathBuf::from);
-        let key = crate::catalog::project_key(repo_root.as_deref());
+        let key = crate::catalog::project_key(repo.map(Path::new));
         let runtime = crate::catalog::runtime_overrides(conn, &key)?;
+        self.resolve_with(repo, runtime)
+    }
+
+    /// The config for `repo` with the runtime overrides `runtime` (read by the caller): reads
+    /// the layers' files, so callers keep it out of a transaction where they can.
+    pub(crate) fn resolve_with(
+        &self,
+        repo: Option<&str>,
+        runtime: Vec<(String, Value)>,
+    ) -> Result<Resolved> {
+        let repo_root = repo.map(PathBuf::from);
         let resolved = config::resolve(&config::Inputs {
             global_dir: self.cfg.global_dir.clone(),
             repo_root,
@@ -1142,10 +1155,12 @@ impl Threads {
         if requested == "restart" {
             return self.interrupt(&p.thread_id, Some(text), "restart", receipt);
         }
+        // What agent messaging is for the sender, worked out before the transaction.
+        let view = self.sender_view(p.agent_token.as_ref())?;
         let mut acknowledgement = None;
         let mut out = self.delivery_tx(receipt, |tx| {
             let mut row = load_thread(tx, &p.thread_id)?;
-            let sender = self.message_sender(tx, p.agent_token.as_ref(), &row)?;
+            let sender = self.message_sender(tx, p.agent_token.as_ref(), &row, view.as_ref())?;
             guard_live(&row)?;
             let mode = match requested {
                 "auto" if row.work_state == "working" => "steer",
@@ -1839,9 +1854,41 @@ impl Threads {
 
     /// Commits an attempt intent (or settles a drained queue). `None` = nothing to run.
     fn begin_attempt(&self, thread_id: &str) -> Result<Option<AttemptIntent>> {
-        let resolved = {
-            let repo = self.read(|c| load_thread(c, thread_id))?.repo_path;
-            self.resolve_for(repo.as_deref())?
+        let (resolved, targets, view) = {
+            let row = self.read(|c| load_thread(c, thread_id))?;
+            // The rules of every other repository it works under apply too. One that was taken
+            // off the project's list, or whose folder is gone or now a link, stops the thread
+            // below, when it has a message to handle.
+            let ids = crate::delegation::rules_repos_of(&row);
+            let resolved = self.resolve_for(row.repo_path.as_deref())?;
+            // So does a project that is gone, or a project folder that is (a thread that works
+            // under no other repository included).
+            let folder_gone = row
+                .repo_path
+                .as_deref()
+                .is_some_and(|folder| !Path::new(folder).is_dir());
+            let targets = match self.repo_rules(&row.project_id, &ids) {
+                Ok(_) if folder_gone => Err("the project folder is not there".to_owned()),
+                Ok(targets) => Ok(targets),
+                Err(e) if matches!(e.stable_code(), Some(codes::SCOPE | codes::PROJECT_GONE)) => {
+                    Err(e.message)
+                }
+                Err(e) => return Err(e),
+            };
+            // Agent messaging, worked out before the transaction, from the config above; if
+            // it cannot be (the database, or a project folder that is gone), the turn gets no
+            // token.
+            let view = match self.messaging_view(&row, Some(&resolved)) {
+                Ok(view) => Some(view),
+                Err(e) => {
+                    tracing::warn!(
+                        code = e.stable_code().unwrap_or("uncoded"),
+                        "agent messaging could not be worked out; the turn gets no messaging token"
+                    );
+                    None
+                }
+            };
+            (resolved, targets, view)
         };
         // A turn started by another agent's message is work nobody asked for: it waits until
         // the automation tutorial is finished. A person's own message always runs.
@@ -1894,7 +1941,33 @@ impl Threads {
                 settle_drained(tx, &mut row)?;
                 return Ok(None);
             };
-            let max_turns = resolved.role(&row.role_id).and_then(|r| r["max_turns"].as_i64()).unwrap_or(80);
+            let targets = match &targets {
+                Ok(targets) => targets,
+                Err(why) => {
+                    fail(
+                        tx,
+                        &mut row,
+                        &format!("the repository it works in changed and needs a look first: {why}"),
+                        crate::failure::FailureCode::ResumeBlocked,
+                    )?;
+                    return Ok(None);
+                }
+            };
+            // A role a repository now defines differently from the project does not run.
+            if !crate::delegation::same_role_everywhere(&resolved, targets, &row.role_id) {
+                fail(
+                    tx,
+                    &mut row,
+                    "the project and the repository it works in define its role differently",
+                    crate::failure::FailureCode::ResumeBlocked,
+                )?;
+                return Ok(None);
+            }
+            // Every rule set defines the role the same way (checked above), so one budget.
+            let max_turns = resolved
+                .role(&row.role_id)
+                .and_then(|r| r["max_turns"].as_i64())
+                .unwrap_or(80);
             if row.turns >= max_turns {
                 fail(
                     tx,
@@ -2029,7 +2102,7 @@ impl Threads {
             .tag("threadId", &row.thread_id)
             .tag("projectId", &row.project_id)
             .emit(tx)?;
-            let agent_token = if resolved.value["agents"]["messaging"]["enabled"] == true { Some(crate::messaging::AgentToken::mint(tx,&row,&attempt_id)?) } else { None };
+            let agent_token = if self.messaging_off(tx, &row, view.as_ref(), "enabled")?.is_none() { Some(crate::messaging::AgentToken::mint(tx,&row,&attempt_id)?) } else { None };
             let execution=self.steer_execution(&row.thread_id,&attempt_id);
             // Where this one turn starts in the role's ranking: a person's live switch (used
             // once, then cleared), or a review panel member's model family. Never a pin.
