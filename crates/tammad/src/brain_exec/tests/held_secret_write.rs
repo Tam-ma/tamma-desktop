@@ -309,7 +309,7 @@ async fn a_held_write_to_a_secret_file_is_refused_with_or_without_a_worktree() {
             let gate = ApprovalGate::new();
 
             let ((decision, _), gated) = tokio::task::block_in_place(|| {
-                watching_gates(&w.wf, &row.workflow_id, &step.cancel, || {
+                watching_gates(&row.workflow_id, &step.cancel, || {
                     step.decide_outside_allowlist(&call, &violation, &gate)
                 })
             });
@@ -354,7 +354,7 @@ async fn a_step_s_own_write_to_a_secret_file_is_refused_with_or_without_a_worktr
         for (case, (call, _)) in guarded_writes(&repo).into_iter().enumerate() {
             let step = writing_step(&w, &repo, row.clone(), in_worktree);
             let (decision, gated) = tokio::task::block_in_place(|| {
-                watching_gates(&w.wf, &row.workflow_id, &step.cancel, || step.decide(&call))
+                watching_gates(&row.workflow_id, &step.cancel, || step.decide(&call))
             });
             // Named by its place in `guarded_writes`, never by its input: a case's paths and
             // contents stay out of the test's output.
@@ -393,7 +393,7 @@ async fn a_held_write_to_an_example_env_file_is_still_put_to_a_person() {
     };
     let gate = ApprovalGate::new();
     let ((decision, _), gated) = tokio::task::block_in_place(|| {
-        watching_gates(&w.wf, &row.workflow_id, &step.cancel, || {
+        watching_gates(&row.workflow_id, &step.cancel, || {
             step.decide_outside_allowlist(&call, &violation, &gate)
         })
     });
@@ -444,7 +444,7 @@ async fn a_general_glob_is_not_taken_for_a_secret() {
             let before = held_decisions(&w).len();
             let gate = ApprovalGate::new();
             let ((held, _), _) = tokio::task::block_in_place(|| {
-                watching_gates(&w.wf, &row.workflow_id, &step.cancel, || {
+                watching_gates(&row.workflow_id, &step.cancel, || {
                     step.decide_outside_allowlist(&call, &violation, &gate)
                 })
             });
@@ -458,7 +458,7 @@ async fn a_general_glob_is_not_taken_for_a_secret() {
             );
             let step = writing_step(&w, &repo, row.clone(), in_worktree);
             let (own, _) = tokio::task::block_in_place(|| {
-                watching_gates(&w.wf, &row.workflow_id, &step.cancel, || step.decide(&call))
+                watching_gates(&row.workflow_id, &step.cancel, || step.decide(&call))
             });
             assert!(
                 not_secret(own),
