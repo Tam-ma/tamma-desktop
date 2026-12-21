@@ -243,11 +243,17 @@ class TestFlowReviewPublishContract(unittest.TestCase):
                     captured_seen += 1
                     self.assertIsInstance(entry["trace"], dict)
                     self.assertTrue(entry["trace"]["is_captured"])
-                    # Captured Elsa runner traces come from expected/brain/ and have genuine scenario counts
-                    self.assertIn("expected/brain/", entry["source"])
-                    self.assertGreaterEqual(entry["trace"]["captured_variants_count"], 30)
-                    tc, _, term_ok, errs = FRP.validate_trace_entry(entry)
-                    self.assertTrue(tc, f"{key} should be marked captured")
+                    # Captured Elsa runner traces from expected/brain/ have genuine scenario counts;
+                    # external Local/Lite/Full runner captures do not require expected/brain/ origin.
+                    if ts == "captured_elsa_runner" and "expected/brain/" in entry.get("source", ""):
+                        self.assertGreaterEqual(entry["trace"]["captured_variants_count"], 30)
+                    tc, _, term_ok, errs = FRP.validate_trace_entry(
+                        entry,
+                        expected_job_id=job["job_id"],
+                        expected_tier=tier,
+                        expected_definition_id=job[id_field],
+                    )
+                    self.assertTrue(tc, f"{key} should be marked captured: {errs}")
                     self.assertTrue(term_ok, f"{key} captured terminal validation failed: {errs}")
                 else:
                     pending_seen += 1
@@ -570,6 +576,59 @@ class TestFlowReviewPublishContract(unittest.TestCase):
         self.assertEqual(state["changes_requested_count"], expected_chg)
         self.assertEqual(state["pending_count"], 120 - expected_done - expected_chg)
         self.assertEqual(state["epic_exit_ready"], expected_done == 120)
+
+    def test_10_missing_receipt_or_terminal_marker_is_never_fabricated(self) -> None:
+        job = next(j for j in self.catalog["jobs"] if j["full_id"] == "repo-hygiene")
+        brain_doc = {"name": "Repo Hygiene", "description": "test"}
+        truncated_expected = {
+            "directives": {
+                "d1": {
+                    "kind": "step",
+                    "body": {
+                        "stage_id": "hygiene-check",
+                        "role": "developer",
+                        "exact_calls": [{"type": "provider_turn", "allowed_tools": ["read_file"]}],
+                        "brief": "Scan repo",
+                    },
+                }
+            },
+            "receipts": {},
+            "runs": {
+                "v3, pass": ["d1"],  # No `-> r1` receipt and no `finished: ...` terminal marker
+            },
+        }
+        entry = FRP.build_full_entry_from_expected(
+            job, brain_doc, truncated_expected, ["desktop", "saas"], "abc1234", self.matrix
+        )
+        trace = entry["trace"]
+        self.assertEqual(len(trace["directives"]), 1)
+        self.assertEqual(len(trace["receipts"]), 0)
+        self.assertIsNone(trace["terminal_end"])
+        self.assertFalse(any(ev.get("terminal") is True for ev in trace["events"]))
+        _, roles_ok, term_ok, errs = FRP.validate_trace_entry(
+            entry,
+            expected_job_id=job["job_id"],
+            expected_tier="full",
+            expected_definition_id=job["full_id"],
+        )
+        self.assertFalse(roles_ok, f"Missing receipt must fail role validation: {errs}")
+        self.assertFalse(term_ok, f"Missing terminal marker must fail terminal validation: {errs}")
+
+    def test_11_reusing_single_trace_across_entries_is_rejected(self) -> None:
+        cloned = copy.deepcopy(self.captured_fixture)
+        donor = copy.deepcopy(cloned["entries"]["local:adl.triage"]["trace"])
+        for key, entry in cloned["entries"].items():
+            entry["trace_source"] = "captured_local_runner"
+            entry["trace"] = copy.deepcopy(donor)
+        all_120 = [_verified_lawh_approval(j["job_id"]) for j in self.catalog["jobs"]]
+        state = FRP.sync_review_status(self.catalog, cloned, [all_120])
+        self.assertFalse(state["epic_exit_ready"])
+        self.assertEqual(state["approved_count"], 0)
+        for jid, row in state["jobs"].items():
+            self.assertFalse(row["traces_captured"], f"Reused trace must fail traces_captured for {jid}")
+            self.assertNotEqual(row["status"], "done", f"Reused trace must not mark {jid} done")
+            self.assertEqual(row["status"], "blocked_invalid_evidence")
+
 
 
 if __name__ == "__main__":

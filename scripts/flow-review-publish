@@ -806,15 +806,29 @@ def build_lite_entry(
     }
 
 
-def _map_runner_terminal(last_line: str) -> str:
-    lower = last_line.strip().lower()
-    if "complete" in lower:
+def _map_runner_terminal(last_line: str) -> str | None:
+    """Map an explicit Tamma.FlowRunner terminal marker to a canonical terminal end.
+
+    Returns `None` when `last_line` is missing or not an explicit runner terminal line
+    (never synthesizes a terminal end for incomplete/truncated runs).
+    """
+    raw = last_line.strip()
+    if not raw or raw.startswith("<-") or raw.startswith("->"):
+        return None
+    lower = raw.lower()
+    prefix, sep, rest = lower.partition(":")
+    if not sep or prefix.strip() not in ("finished", "ended", "terminal"):
+        return None
+    val = rest.strip()
+    if "complete" in val:
         return "completed"
-    if "cancel" in lower:
+    if "cancel" in val:
         return "cancelled"
-    if "halt" in lower or "escalat" in lower or "abort" in lower:
+    if "halt" in val or "escalat" in val or "abort" in val:
         return "halted"
-    return "failed"
+    if "fail" in val or "error" in val:
+        return "failed"
+    return None
 
 
 def build_full_entry_from_expected(
@@ -934,7 +948,8 @@ def build_full_entry_from_expected(
             }
         )
 
-        # Read the real captured receipt verbatim (never fabricate executed_role)
+        # Read the real captured receipt verbatim (never fabricate missing receipts or executed_role)
+        has_real_receipt = False
         receipt_status = None
         receipt_outcome = None
         receipt_exec_role = None
@@ -942,27 +957,11 @@ def build_full_entry_from_expected(
             rkey = v3_run[idx].strip()[2:].strip()
             rval = all_receipts.get(rkey)
             if isinstance(rval, dict):
+                has_real_receipt = True
                 receipt_status = rval.get("status")
                 receipt_outcome = rval.get("outcome") or rval.get("action_outcome") or receipt_status
                 receipt_exec_role = rval.get("executed_role")
-            else:
-                receipt_status = rkey
-                receipt_outcome = rkey
-
-        if isinstance(receipt_exec_role, str) and receipt_exec_role:
-            recorded_executed_roles.add(receipt_exec_role)
-
-        receipts_out.append(
-            {
-                "stage_id": sid,
-                "status": receipt_status,
-                "executed_role": receipt_exec_role,
-                "directive_role": st_obj["role"],
-                "raw_role": raw_alias,
-                "proof_kind": "elsa_captured_receipt",
-                "outcome": receipt_outcome,
-            }
-        )
+                idx += 1
 
         events_out.append(
             {
@@ -977,34 +976,50 @@ def build_full_entry_from_expected(
                 "terminal": False,
             }
         )
+
+        if has_real_receipt:
+            if isinstance(receipt_exec_role, str) and receipt_exec_role:
+                recorded_executed_roles.add(receipt_exec_role)
+            receipts_out.append(
+                {
+                    "stage_id": sid,
+                    "status": receipt_status,
+                    "executed_role": receipt_exec_role,
+                    "directive_role": st_obj["role"],
+                    "raw_role": raw_alias,
+                    "proof_kind": "elsa_captured_receipt",
+                    "outcome": receipt_outcome,
+                }
+            )
+            events_out.append(
+                {
+                    "definitionId": job["full_id"],
+                    "runId": run_id,
+                    "generation": 1,
+                    "eventType": "STAGE.COMPLETED",
+                    "stageId": sid,
+                    "role": st_obj["role"],
+                    "status": "running",
+                    "outcome": str(receipt_status or "unknown"),
+                    "terminal": False,
+                }
+            )
+
+    last_line = str(v3_run[-1]) if v3_run else ""
+    terminal_end = _map_runner_terminal(last_line)
+    if terminal_end is not None:
         events_out.append(
             {
                 "definitionId": job["full_id"],
                 "runId": run_id,
                 "generation": 1,
-                "eventType": "STAGE.COMPLETED",
-                "stageId": sid,
-                "role": st_obj["role"],
-                "status": "running",
-                "outcome": str(receipt_status or "unknown"),
-                "terminal": False,
+                "eventType": f"RUN.{terminal_end.upper()}",
+                "status": terminal_end,
+                "outcome": terminal_end,
+                "terminal": True,
+                "reasonCode": terminal_end,
             }
         )
-
-    last_line = str(v3_run[-1]) if v3_run else ""
-    terminal_end = _map_runner_terminal(last_line)
-    events_out.append(
-        {
-            "definitionId": job["full_id"],
-            "runId": run_id,
-            "generation": 1,
-            "eventType": f"RUN.{terminal_end.upper()}",
-            "status": terminal_end,
-            "outcome": terminal_end,
-            "terminal": True,
-            "reasonCode": terminal_end,
-        }
-    )
 
     return {
         "tier": "full",
@@ -1189,13 +1204,22 @@ def capture_trace_bundle(
     }
 
 
-def validate_trace_entry(entry: dict[str, Any]) -> tuple[bool, bool, bool, list[str]]:
-    """Strictly validate one tier entry's real trace evidence.
+def validate_trace_entry(
+    entry: dict[str, Any],
+    *,
+    expected_job_id: str | None = None,
+    expected_tier: str | None = None,
+    expected_definition_id: str | None = None,
+) -> tuple[bool, bool, bool, list[str]]:
+    """Strictly validate one tier entry's real trace evidence and its binding to the definition.
 
     Returns `(traces_captured, executed_roles_valid, terminal_ends_valid, errors)`.
     """
     errors: list[str] = []
-    tag = f"{entry.get('tier')}:{entry.get('definition_id')}"
+    entry_tier = entry.get("tier")
+    entry_def = entry.get("definition_id")
+    entry_job = entry.get("job_id")
+    tag = f"{entry_tier}:{entry_def}"
     trace_source = entry.get("trace_source")
     trace = entry.get("trace")
 
@@ -1207,27 +1231,72 @@ def validate_trace_entry(entry: dict[str, Any]) -> tuple[bool, bool, bool, list[
     receipts = trace.get("receipts") or []
     roles_valid = True
     term_valid = True
+    identity_valid = True
+
+    # Strict binding of evidence to its catalog entry & definition (blocks trace reuse across entries)
+    if expected_job_id is not None and entry_job != expected_job_id:
+        identity_valid = False
+        errors.append(f"{tag}: entry job_id {entry_job!r} != expected {expected_job_id!r}")
+    if expected_tier is not None and entry_tier != expected_tier:
+        identity_valid = False
+        errors.append(f"{tag}: entry tier {entry_tier!r} != expected {expected_tier!r}")
+    if expected_definition_id is not None and entry_def != expected_definition_id:
+        identity_valid = False
+        errors.append(f"{tag}: entry definition_id {entry_def!r} != expected {expected_definition_id!r}")
+
+    trace_def = trace.get("definition_id")
+    if not isinstance(trace_def, str) or not trace_def or trace_def != entry_def:
+        identity_valid = False
+        errors.append(f"{tag}: trace definition_id {trace_def!r} does not match entry {entry_def!r}")
+    if trace.get("tier") is not None and trace.get("tier") != entry_tier:
+        identity_valid = False
+        errors.append(f"{tag}: trace tier {trace.get('tier')!r} does not match entry {entry_tier!r}")
+    if trace.get("job_id") is not None and trace.get("job_id") != entry_job:
+        identity_valid = False
+        errors.append(f"{tag}: trace job_id {trace.get('job_id')!r} does not match entry {entry_job!r}")
+    run_id = trace.get("run_id")
+    if not isinstance(run_id, str) or not run_id.strip():
+        identity_valid = False
+        errors.append(f"{tag}: missing trace run_id")
+
+    declared_stage_ids = {
+        st.get("stage_id")
+        for st in (entry.get("stages") or [])
+        if isinstance(st, dict) and isinstance(st.get("stage_id"), str) and st.get("stage_id")
+    }
 
     if not directives:
         roles_valid = False
         errors.append(f"{tag}: empty directives")
     if not receipts or len(receipts) != len(directives):
         roles_valid = False
-        errors.append(f"{tag}: receipts count does not match directives")
+        errors.append(f"{tag}: receipts count ({len(receipts)}) does not match directives ({len(directives)})")
 
     seen_exec_roles: set[str] = set()
     for d, r in zip(directives, receipts):
+        if not isinstance(d, dict) or not isinstance(r, dict):
+            roles_valid = False
+            errors.append(f"{tag}: non-object directive or receipt")
+            continue
+        d_sid = d.get("stage_id")
+        r_sid = r.get("stage_id")
+        if not d_sid or d_sid != r_sid:
+            identity_valid = False
+            errors.append(f"{tag}: directive stage_id {d_sid!r} != receipt stage_id {r_sid!r}")
+        if declared_stage_ids and d_sid not in declared_stage_ids:
+            identity_valid = False
+            errors.append(f"{tag}: trace stage_id {d_sid!r} is not declared on {entry_def!r}")
         if d.get("is_ai_turn"):
             er = r.get("executed_role")
             if not er or er not in CANONICAL_ROLE_SET:
                 roles_valid = False
-                errors.append(f"{tag}/{d.get('stage_id')}: missing or non-canonical executed_role {er!r}")
+                errors.append(f"{tag}/{d_sid}: missing or non-canonical executed_role {er!r}")
             else:
                 seen_exec_roles.add(er)
         else:
             if r.get("executed_role") is not None:
                 roles_valid = False
-                errors.append(f"{tag}/{d.get('stage_id')}: bookkeeping step must omit executed_role")
+                errors.append(f"{tag}/{d_sid}: bookkeeping step must omit executed_role")
 
     declared_exec = trace.get("executed_roles")
     if not isinstance(declared_exec, list) or any(er not in CANONICAL_ROLE_SET for er in declared_exec):
@@ -1241,6 +1310,7 @@ def validate_trace_entry(entry: dict[str, Any]) -> tuple[bool, bool, bool, list[
     # (a) final event has terminal == True
     # (b) max 1 terminal event per generation
     # (c) summary terminal_end strictly matches final terminal event status AND outcome
+    # (d) every event's definitionId matches entry definition_id
     term = trace.get("terminal_end")
     if term not in TERMINAL_END_SET:
         term_valid = False
@@ -1262,6 +1332,10 @@ def validate_trace_entry(entry: dict[str, Any]) -> tuple[bool, bool, bool, list[
                 term_valid = False
                 errors.append(f"{tag}: non-object event")
                 continue
+            ev_def = ev.get("definitionId")
+            if ev_def != entry_def:
+                identity_valid = False
+                errors.append(f"{tag}: event definitionId {ev_def!r} != entry {entry_def!r}")
             if ev.get("terminal") is True:
                 gen = ev.get("generation")
                 if not isinstance(gen, int) or isinstance(gen, bool) or gen < 1:
@@ -1297,7 +1371,7 @@ def validate_trace_entry(entry: dict[str, Any]) -> tuple[bool, bool, bool, list[
                     f"{tag}: summary terminal_end {term!r} contradicts final event ({final_ev.get('status')!r}/{final_ev.get('outcome')!r})"
                 )
 
-    return True, roles_valid, term_valid, errors
+    return identity_valid, (identity_valid and roles_valid), (identity_valid and term_valid), errors
 
 
 # ---------------------------------------------------------------------------
@@ -2135,15 +2209,44 @@ def load_review_status_yaml(path: Path) -> dict[str, Any]:
 
 
 def init_review_status(catalog: dict[str, Any], bundle: dict[str, Any]) -> dict[str, Any]:
+    entries = bundle.get("entries") or {}
+    # Count run_id usage across the entire bundle to reject trace reuse across distinct tier entries
+    run_id_owners: dict[str, set[str]] = {}
+    for ekey, entry in entries.items():
+        if isinstance(entry, dict) and isinstance(entry.get("trace"), dict):
+            rid = entry["trace"].get("run_id")
+            if isinstance(rid, str) and rid.strip():
+                run_id_owners.setdefault(rid.strip(), set()).add(ekey)
+    reused_run_ids = {rid for rid, owners in run_id_owners.items() if len(owners) > 1}
+
     jobs_map: dict[str, dict[str, Any]] = {}
     for job in catalog["jobs"]:
         jid = job["job_id"]
-        tier_entries = _tier_entries_for_job(job, bundle)
-        captured_ok = bool(tier_entries)
-        roles_ok = bool(tier_entries)
-        terms_ok = bool(tier_entries)
-        for te in tier_entries:
-            tc, rv, tv, _ = validate_trace_entry(te)
+        expected_pairs: list[tuple[str, str]] = []
+        if "local" in job["implemented_tiers"] and job.get("local_id"):
+            expected_pairs.append(("local", job["local_id"]))
+        if "lite" in job["implemented_tiers"] and job.get("lite_id"):
+            expected_pairs.append(("lite", job["lite_id"]))
+        if "full" in job["implemented_tiers"] and job.get("full_id"):
+            expected_pairs.append(("full", job["full_id"]))
+
+        captured_ok = bool(expected_pairs)
+        roles_ok = bool(expected_pairs)
+        terms_ok = bool(expected_pairs)
+        for tier, def_id in expected_pairs:
+            te = entries.get(f"{tier}:{def_id}")
+            if not isinstance(te, dict):
+                captured_ok = roles_ok = terms_ok = False
+                continue
+            tc, rv, tv, _ = validate_trace_entry(
+                te,
+                expected_job_id=jid,
+                expected_tier=tier,
+                expected_definition_id=def_id,
+            )
+            rid = (te.get("trace") or {}).get("run_id") if isinstance(te.get("trace"), dict) else None
+            if isinstance(rid, str) and rid.strip() in reused_run_ids:
+                tc = rv = tv = False
             captured_ok = captured_ok and tc
             roles_ok = roles_ok and rv
             terms_ok = terms_ok and tv
