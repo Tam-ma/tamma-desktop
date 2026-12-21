@@ -2396,11 +2396,22 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         // can never be booked: the page says "…""): that string is the bug as it is now, not
         // an ask. An imperative or a modal after the colon still asks ("…: show `…`").
         // Similarly, bullets under a failure-describing lead-in ("… goes wrong …:") or
-        // diagnostic observation lines ("What we checked: …; the logs show `…`") quote current
-        // symptoms rather than asked outputs unless governed by an asking modal.
+        // diagnostic observation lines/lead-ins ("What we checked: …; the logs show `…`") quote
+        // current symptoms rather than asked outputs unless the string's clause asks for output
+        // (an asking modal, "instead", or an imperative output verb).
+        let clause_before = &text[from..at];
+        let clause_after = &text[end..to];
         if reports_the_failure(&text[start..at])
-            || lead.is_some_and(|l| lead_reports_failure(l, &text[start..at]))
-            || is_diagnostic_observation(text, &text[start..at])
+            || lead.is_some_and(|l| {
+                lead_reports_failure(l, &text[start..at], clause_before, clause_after)
+            })
+            || is_diagnostic_observation(
+                lead,
+                observation_scope(text, at),
+                &text[start..at],
+                clause_before,
+                clause_after,
+            )
         {
             continue;
         }
@@ -2657,28 +2668,72 @@ const SYMPTOM_ASKING: &[&str] = &[
     "must", "should", "shall", "will", "needs", "need", "please", "instead",
 ];
 
+/// Whether the string's clause asks for output rather than reporting a current symptom:
+/// an asking modal/adverb in `head`, `"instead"` in the clause after the quote, or an
+/// imperative output verb starting the string's own clause (`"show \"…\""`).
+fn symptom_clause_asks(head: &str, clause_before: &str, clause_after: &str) -> bool {
+    let head_ws = lower_words(head);
+    if head_ws.iter().any(|w| SYMPTOM_ASKING.contains(&w.as_str())) {
+        return true;
+    }
+    let after_ws = lower_words(clause_after);
+    if after_ws.iter().any(|w| w == "instead") {
+        return true;
+    }
+    let before_ws = lower_words(clause_before);
+    before_ws.first().is_some_and(|w| output_word(w))
+}
+
 /// Whether `lead` introduces a list of bug symptoms ("… goes wrong a few times a week:",
-/// "What breaks:", "Current failures:") and the item's `head` before the quote does not ask
-/// for new output with a modal ("must", "should", "please", "instead").
-fn lead_reports_failure(lead: &str, head: &str) -> bool {
+/// "What breaks:", "Current failures:") rather than a conditional specification ("When
+/// validation fails:", "On failure:"), and the item's clause does not ask for new output.
+fn lead_reports_failure(lead: &str, head: &str, clause_before: &str, clause_after: &str) -> bool {
     const FAILURE_WORDS: &[&str] = &[
         "wrong", "broken", "breaks", "fails", "failed", "failing", "failure", "failures", "bug",
         "bugs", "symptoms",
     ];
+    const CONDITION_LEADS: &[&str] = &["when", "if", "whenever", "unless", "on"];
     let lead_ws = lower_words(lead);
+    if lead_ws
+        .first()
+        .is_some_and(|w| CONDITION_LEADS.contains(&w.as_str()))
+    {
+        return false;
+    }
     if asks_output(&lead_ws, true) || lead_ws.iter().any(|w| SYMPTOM_ASKING.contains(&w.as_str())) {
         return false;
     }
     if !lead_ws.iter().any(|w| FAILURE_WORDS.contains(&w.as_str())) {
         return false;
     }
-    let head_ws = lower_words(head);
-    !head_ws.iter().any(|w| SYMPTOM_ASKING.contains(&w.as_str()))
+    !symptom_clause_asks(head, clause_before, clause_after)
 }
 
-/// Whether `text` is a diagnostic observation ("What we checked: …; the logs show `…`") rather
-/// than an output ask, and `head` before the quote does not ask for output with a modal.
-fn is_diagnostic_observation(text: &str, head: &str) -> bool {
+/// Slice from the start of the period/newline-delimited sentence containing byte index `at`
+/// (keeping `;` within the same observation so `"What we checked: …; the logs show …"` stays
+/// in scope while a following sentence after `.` or `\n` does not).
+fn observation_scope(text: &str, at: usize) -> &str {
+    let mut start = 0;
+    let chars: Vec<(usize, char)> = text[..at].char_indices().collect();
+    for (k, &(i, c)) in chars.iter().enumerate() {
+        match c {
+            '\n' => start = i + 1,
+            '.' | '!' | '?' => {
+                let mut n = k + 1;
+                while chars.get(n).is_some_and(|&(_, ch)| "\"'”’`)]".contains(ch)) {
+                    n += 1;
+                }
+                if chars.get(n).is_some_and(|&(_, ch)| ch.is_whitespace()) {
+                    start = chars[n].0;
+                }
+            }
+            _ => {}
+        }
+    }
+    &text[start..]
+}
+
+fn has_diagnostic_prefix(text: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "what we checked:",
         "we checked:",
@@ -2692,11 +2747,23 @@ fn is_diagnostic_observation(text: &str, head: &str) -> bool {
         "diagnosis:",
     ];
     let lower = text.trim_start().to_ascii_lowercase();
-    if !PREFIXES.iter().any(|p| lower.starts_with(p)) {
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+/// Whether `scope` (the current period/newline sentence) or `lead` is a diagnostic
+/// observation ("What we checked: …; the logs show `…`") rather than an output ask, and the
+/// item's clause does not ask for output.
+fn is_diagnostic_observation(
+    lead: Option<&str>,
+    scope: &str,
+    head: &str,
+    clause_before: &str,
+    clause_after: &str,
+) -> bool {
+    if !has_diagnostic_prefix(scope) && !lead.is_some_and(has_diagnostic_prefix) {
         return false;
     }
-    let head_ws = lower_words(head);
-    !head_ws.iter().any(|w| SYMPTOM_ASKING.contains(&w.as_str()))
+    !symptom_clause_asks(head, clause_before, clause_after)
 }
 
 /// The byte index of the last ": " in `text` that is outside a quoted string: `"…"`, `“…”`,
@@ -5199,5 +5266,50 @@ mod tests {
             asked.contains(&"room_id,room_name,week".to_owned()),
             "{asked:?}"
         );
+
+        // Conditional failure lead-ins, imperative bullets, trailing "instead", sentence-scoped
+        // diagnostic lines, and diagnostic lead-ins with bulleted symptoms.
+        let edge_msg = concat!(
+            "When validation fails:\n",
+            "- the form says \"Required field\".\n",
+            "\n",
+            "On failure:\n",
+            "- the banner displays \"Try again\".\n",
+            "\n",
+            "What breaks:\n",
+            "- cancelling again says \"stale slot\" and breaks.\n",
+            "- show \"Booking removed\".\n",
+            "- the page says \"Slot cleared\" instead.\n",
+            "\n",
+            "What we checked: the logs show `disk.slow`. The status badge shows \"Healthy\".\n",
+            "\n",
+            "What we saw:\n",
+            "- the worker logs `queue.stalled`.\n",
+            "- print \"Queue recovered\".\n",
+        );
+        let edge_ledger = build(&[message("m2", edge_msg)]);
+        let edge_asked: Vec<String> = exact_to_show(&edge_ledger, None)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        for dropped in ["stale slot", "disk.slow", "queue.stalled"] {
+            assert!(
+                !edge_asked.contains(&dropped.to_owned()),
+                "{dropped}: {edge_asked:?}"
+            );
+        }
+        for kept in [
+            "Required field",
+            "Try again",
+            "Booking removed",
+            "Slot cleared",
+            "Healthy",
+            "Queue recovered",
+        ] {
+            assert!(
+                edge_asked.contains(&kept.to_owned()),
+                "{kept}: {edge_asked:?}"
+            );
+        }
     }
 }
