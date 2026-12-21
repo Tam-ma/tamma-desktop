@@ -5906,6 +5906,36 @@
       "site": "tx.execute("
     },
     {
+      "count": 4,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-threads/src/project_repos.rs",
+      "function": "project_repos_add",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-threads/src/project_repos.rs",
+      "function": "project_repos_remove",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 5,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-threads/src/project_repos.rs",
+      "function": "record_in",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
       "count": 1,
       "events": [
         "PROJECT.REGISTRATION.RECORDED",
@@ -7697,7 +7727,8 @@
       "events": [
         "SUBTHREAD.SPAWN.RECORDED",
         "WORKFLOW.DEFINITION.UNKNOWN",
-        "WORKFLOW.RUN.STARTED"
+        "WORKFLOW.RUN.STARTED",
+        "WORKFLOW.SHARED_FLOW.START"
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "start_workflow",
@@ -7736,7 +7767,7 @@
         "WORKFLOW.STATE.TERMINAL"
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "workflow_resume",
+      "function": "workflow_resume_written",
       "kind": "durable_state",
       "site": "let changed = tx.execute("
     },
@@ -7749,7 +7780,7 @@
         "WORKFLOW.STATE.TERMINAL"
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "workflow_resume",
+      "function": "workflow_resume_written",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -7762,7 +7793,7 @@
         "WORKFLOW.STATE.TERMINAL"
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "workflow_resume",
+      "function": "workflow_resume_written",
       "kind": "durable_state",
       "site": "tx.execute(sql, params![wf.workflow_id, now])?;"
     },
@@ -8437,7 +8468,7 @@
         "ORC.MESSAGE.SUBMITTED"
       ],
       "file": "crates/tamma-workflows/src/orc.rs",
-      "function": "orc_project_chat_from",
+      "function": "orc_project_chat_written",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -8447,7 +8478,7 @@
         "ORC.MESSAGE.SUBMITTED"
       ],
       "file": "crates/tamma-workflows/src/orc.rs",
-      "function": "orc_project_chat_from",
+      "function": "orc_project_chat_written",
       "kind": "durable_state",
       "site": "tx.execute(\"UPDATE orc_messages SET state = 'handled' WHERE message_id = ?1\", [&id])?;"
     },
@@ -8663,7 +8694,7 @@
     {
       "count": 1,
       "events": [
-        "(event via helper)"
+        "CHAT.QUEUE.COMMAND_REUSED"
       ],
       "file": "crates/tamma-workflows/src/orc/queue.rs",
       "function": "orc_queue_enqueue",
@@ -8698,7 +8729,7 @@
       "file": "crates/tamma-workflows/src/orc/queue.rs",
       "function": "unpause",
       "kind": "durable_state",
-      "site": "tx.execute("
+      "site": "let lifted = tx.execute("
     },
     {
       "count": 1,
@@ -9186,6 +9217,26 @@
       "events": [],
       "file": "crates/tamma-workflows/src/service.rs",
       "function": "receipt_store",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/shared_flows.rs",
+      "function": "repos_find",
+      "kind": "durable_state",
+      "site": "ins.execute(params!["
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/shared_flows.rs",
+      "function": "repos_find",
       "kind": "durable_state",
       "site": "tx.execute("
     },
