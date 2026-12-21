@@ -2238,3 +2238,135 @@ fn every_step_gives_an_outcome_its_primitive_declares() {
         .collect();
     assert_eq!(seen, declared);
 }
+
+/// A machine whose first read takes a whole look of the harness clock: the clock moves while
+/// it is read. Later reads are instant. Low on memory for its first two reads, calm after.
+#[derive(Debug)]
+struct SlowFirstRead {
+    clock: Arc<tamma_providers::clock::ManualClock>,
+    count: std::sync::atomic::AtomicU32,
+    told: Mutex<Sender<u32>>,
+}
+
+impl LoadSource for SlowFirstRead {
+    fn read(&self, volumes: &[(VolumeRole, PathBuf)], _processes: ProcessAsk) -> LoadReading {
+        let n = self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if n == 1 {
+            self.clock.advance(LOOK);
+        }
+        let mut r = if n <= 2 { low_memory() } else { calm() };
+        r.volumes = volumes
+            .iter()
+            .map(|(role, _)| (*role, Ok(roomy())))
+            .collect();
+        let _ = self.told.lock().unwrap().send(n);
+        r
+    }
+}
+
+/// How long a test waits for the gate before it says the gate is stuck. A bound, not a pause:
+/// each wait ends at the event it waits for.
+const STUCK: Duration = Duration::from_secs(20);
+
+/// #966 delta review: a reading is as old as when it was taken. A read during which the clock
+/// moves a whole look is stale at the next look, so the held step reads the machine again
+/// (stamped when the read ended, it stayed fresh and the step never looked again).
+#[test]
+fn a_reading_is_as_old_as_when_it_was_taken() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let (told, reads) = channel();
+    wf.set_load_gate(Arc::new(SlowFirstRead {
+        clock: h.clock.clone(),
+        count: std::sync::atomic::AtomicU32::new(0),
+        told: Mutex::new(told),
+    }));
+    let (ended, done) = channel();
+    {
+        let wf = wf.clone();
+        std::thread::spawn(move || {
+            let _ = ended.send(wf.heavy_step(None, HeavyKind::TestRun, || 1));
+        });
+    }
+    assert_eq!(reads.recv_timeout(STUCK).unwrap(), 1);
+    wait_for(&h, "held");
+    assert_eq!(
+        reads.recv_timeout(STUCK).ok(),
+        Some(2),
+        "the held step never read the machine again"
+    );
+    // The machine is calm by the next look: the step goes on.
+    later(&h, &wf, LOOK);
+    assert_eq!(done.recv_timeout(STUCK).unwrap().unwrap(), 1);
+}
+
+/// #966 delta review: the clock is the wall clock, and it can be set back. A reading from
+/// "after" now is stale, not fresh for as long as the clock takes to catch up, and the step's
+/// wait is not stretched by the time the clock went back.
+#[test]
+fn a_clock_set_back_neither_freezes_the_reading_nor_stretches_the_wait() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let machine = Machine::new(low_memory());
+    gate(&wf, machine.clone(), flows());
+    let (ended, done) = channel();
+    {
+        let wf = wf.clone();
+        std::thread::spawn(move || {
+            let _ = ended.send(wf.heavy_step(None, HeavyKind::TestRun, || 1));
+        });
+    }
+    wait_for(&h, "held");
+    let reads = machine.on_read();
+    later(&h, &wf, -60_000);
+    assert!(
+        reads.recv_timeout(STUCK).is_ok(),
+        "a reading from after now was taken as fresh"
+    );
+    // The flow's whole wait from here, not the minute the clock went back on top of it.
+    later(&h, &wf, WAIT);
+    assert!(
+        done.recv_timeout(STUCK).is_ok(),
+        "the wait was stretched by the clock going back"
+    );
+    let out = wait_for(&h, "waited_out");
+    assert_eq!(out["over"], json!(["memory"]));
+}
+
+/// #966 delta review: the `load.read` step clamps what its flow asks, as the gate does: a flow
+/// naming no volume still reads Tamma's own, and more busy processes than the ceiling get the
+/// ceiling.
+#[test]
+fn the_load_read_step_gets_tammas_own_volume_and_the_ceilings() {
+    let h = Harness::new();
+    let wf = open(&h);
+    let mut reading = calm();
+    let many = u32::try_from(CEILINGS.top_processes).unwrap() + 10;
+    reading.busiest = Ok((0..many).map(|i| busy(STRANGER + 100 + i)).collect());
+    gate(
+        &wf,
+        Machine::new(reading),
+        flows_with(|s| {
+            s[0]["params"]["volumes"] = json!([]);
+            s[0]["params"]["top_processes"] = json!(CEILINGS.top_processes + 10);
+        }),
+    );
+    let run = check(&wf, "status-request");
+    let read = &run["outputs"]["read"];
+    assert_eq!(
+        read["applied"]["top_processes"], CEILINGS.top_processes,
+        "{read}"
+    );
+    assert_eq!(
+        read["busiest"].as_array().map(Vec::len),
+        Some(CEILINGS.top_processes),
+        "{read}"
+    );
+    let roles: Vec<&Value> = read["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| &v["role"])
+        .collect();
+    assert!(roles.contains(&&json!("tamma_home")), "{read}");
+}
