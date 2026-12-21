@@ -4,6 +4,7 @@ import { ui } from "../stores/ui.svelte";
 
 /** `cancel`: the person closed the quit prompt without quitting. */
 export async function requestQuit(choice?: "quit" | "background" | "cancel"): Promise<void> {
+  ui.flushDrafts();
   try {
     await daemon.request("quit_ui", choice ? { choice } : {});
   } catch (e) {

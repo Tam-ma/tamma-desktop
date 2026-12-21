@@ -590,7 +590,10 @@ pub(crate) fn open_questions(events: &[StoredEvent]) -> Vec<model::InboxItem> {
             continue;
         };
         match e.event_type.as_str() {
-            "ORC.MESSAGE.SUBMITTED" => {
+            // One written before the question was asked leaves it open.
+            "ORC.MESSAGE.SUBMITTED"
+                if e.payload.get("beforeQuestion") != Some(&Value::Bool(true)) =>
+            {
                 last.insert(project, None);
             }
             "ORC.MESSAGE.APPENDED" if e.payload.get("asks") == Some(&Value::Bool(true)) => {
@@ -989,6 +992,10 @@ mod tests {
             open.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
             ["m2"]
         );
+        // A message that waited since before the question is no answer to it.
+        let mut early = reply(2, "p");
+        early.payload["beforeQuestion"] = json!(true);
+        assert_eq!(open_questions(&[asked(1, "p"), early]).len(), 1);
         // A note that is not a question opens nothing.
         assert!(open_questions(&[reply(1, "p"), note(2, "p")]).is_empty());
     }

@@ -918,6 +918,7 @@ impl Workflows {
                 cloud_enabled: false,
                 original_request: None,
                 asked_from: None,
+                queued: None,
             };
             let r = self.orc_tool(&orc_id, project, &call, &chat, start, root.as_ref());
             let status = match r["status"].as_str() {

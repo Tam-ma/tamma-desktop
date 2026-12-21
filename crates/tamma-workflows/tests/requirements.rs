@@ -2073,6 +2073,314 @@ fn start_from_chat(h: &Harness, wf: &Workflows, text: &str, mut tools: Vec<ToolC
     run_of(wf, &work)["run_id"].as_str().unwrap().to_owned()
 }
 
+/// Starts a requirements run on the project's main chat thread (`orc:proj`), where the
+/// project chat queue (`orc.queue.enqueue`) drains. Since D15-6b (#1046), new `workflow.start`
+/// runs default to their own flow sub-thread (`wf-...`), while `RequirementsGate.thread_id`
+/// still supports runs placed on `orc:proj` (including legacy open runs).
+fn start_on_project_thread(wf: &Workflows, request: &str) -> String {
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "title": "Move booking",
+                "brief": request,
+                "input": {"original_request": request},
+                "requirements": {
+                    "origin": "chat",
+                    "request_id": "msg-1",
+                    "thread_id": "orc:proj",
+                },
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let work = s["workflow_id"].as_str().unwrap().to_owned();
+    run_of(wf, &work)["run_id"].as_str().unwrap().to_owned()
+}
+
+/// The person's message as it waits in the chat queue, read only when the test drains it.
+fn queue_message(wf: &Workflows, text: &str) -> String {
+    wf.set_chat_queue_runner(Arc::new(|_| {}));
+    wf.orc_queue_enqueue(
+        json!({"text": text, "project_id": "proj"}),
+        "local:test",
+        None,
+        true,
+    )
+    .unwrap()["queue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// #980 review: an "ok" that waited in the queue must not approve a document posted after it
+/// was written. The person never saw that document.
+#[test]
+fn a_waiting_ok_never_approves_a_document_posted_after_it_was_written() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    let run = start_on_project_thread(&wf, "Move a booking instead of cancelling and re-booking");
+    assert_eq!(get(&wf, &run)["stage"], "ask");
+    set_dial(&wf, 50);
+
+    queue_message(&wf, "ok");
+    let edited = queue_message(&wf, "hm");
+    answer_all(&wf, &run, "Only that meeting moves");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    // Opened for editing after the document was posted: the person's words about it.
+    wf.orc_queue_edit(
+        json!({"project_id": "proj", "queue_id": edited, "text": "Looks good", "seen": seen_now(&wf)}),
+        true,
+    )
+    .unwrap();
+
+    wf.orc_queue_drain("proj").unwrap();
+    let held = held_of(&wf, &run);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0]["text"], "ok");
+    assert_eq!(events(&h, "REQUIREMENTS.ROUTE.ASKED").len(), 1);
+    // The one written with the document in view did approve it.
+    assert_eq!(get(&wf, &run)["status"], "completed");
+}
+
+/// What the person could see now, as the queue tells it to an edit box that opens.
+fn seen_now(wf: &Workflows) -> Value {
+    wf.orc_queue_list(json!({"project_id": "proj"})).unwrap()["seen"].clone()
+}
+
+/// A run whose questions are answered: it posts its document and waits for approval.
+fn document_posted(wf: &Workflows, model: &Arc<Model>, _h: &Harness) -> String {
+    set_dial(wf, 100);
+    model.push("assess", vague());
+    let run = start_on_project_thread(wf, "Move a booking instead of cancelling and re-booking");
+    set_dial(wf, 50);
+    answer_all(wf, &run, "Only that meeting moves");
+    let r = get(wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    run
+}
+
+/// Reads the queue: the document stays unapproved, and `text` is held for the person.
+fn held_not_approved(wf: &Workflows, run: &str, text: &str) {
+    wf.orc_queue_drain("proj").unwrap();
+    let held = held_of(wf, run);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0]["text"], text);
+    let r = get(wf, run);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["stage"], "approve", "{r}");
+}
+
+/// #980 second review: Send again repeats old words. It approves nothing posted since.
+#[test]
+fn sending_again_never_approves_what_was_posted_after_the_message() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    h.chat.push_failure();
+    let failed = queue_message(&wf, "ok");
+    wf.orc_queue_drain("proj").unwrap();
+    let run = document_posted(&wf, &model, &h);
+    wf.orc_queue_send_again(json!({"project_id": "proj", "queue_id": failed}), true)
+        .unwrap();
+    held_not_approved(&wf, &run, "ok");
+}
+
+/// An edit answers what was on screen when its box opened, not what came while the person typed;
+/// one that does not say what that was is as old as the message.
+#[test]
+fn an_edit_never_approves_what_was_posted_while_it_was_typed() {
+    for says_what_it_saw in [true, false] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        let queued = queue_message(&wf, "hm");
+        let opened = seen_now(&wf);
+        let run = document_posted(&wf, &model, &h);
+        let mut edit = json!({"project_id": "proj", "queue_id": queued, "text": "Looks good"});
+        if says_what_it_saw {
+            edit["seen"] = opened;
+        }
+        wf.orc_queue_edit(edit, true).unwrap();
+        held_not_approved(&wf, &run, "Looks good");
+    }
+}
+
+/// The Orchestrator asks the person about a held approval in chat, and its model tries to
+/// approve with the "yes" it reads next. Only one written with the question in view may; one
+/// that was already waiting leaves the card to the person.
+#[test]
+fn a_waiting_yes_never_approves_through_the_orchestrator_what_it_was_asked_later() {
+    for written_before_the_question in [true, false] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        set_dial(&wf, 50);
+        if written_before_the_question {
+            queue_message(&wf, "yes");
+        }
+        let (work, run) = held_approval(&h, &model, &wf, &[]);
+        set_dial(&wf, 100);
+        tamma_says(&h, "", vec![ask("Approve these requirements?")]);
+        let (wake, _) = ask_wakes(&h).remove(0);
+        wf.orc_wake("proj", &wake).unwrap();
+        if !written_before_the_question {
+            queue_message(&wf, "yes");
+        }
+
+        tamma_says(
+            &h,
+            "Approving.",
+            vec![ToolCall {
+                tool: "workflow.answer".into(),
+                args: json!({"workflow_id": work, "choice": "approve"}),
+            }],
+        );
+        tamma_says(&h, "Done.", vec![]);
+        wf.orc_queue_drain("proj").unwrap();
+        let prompts: Vec<String> = h.chat.calls().into_iter().map(|c| c.prompt).collect();
+        let refused = prompts.iter().any(|p| p.contains("before that question"));
+        let r = get(&wf, &run);
+        assert_eq!(refused, written_before_the_question, "{r}");
+        if written_before_the_question {
+            assert_eq!(r["status"], "active", "{r}");
+            assert_eq!(r["stage"], "approve", "{r}");
+            assert_eq!(r["waiting_for_you"], true, "the card is the person's: {r}");
+        } else {
+            assert_eq!(r["status"], "completed", "{r}\n{prompts:#?}");
+        }
+    }
+}
+
+/// The question is in view when the "yes" is written, but the Orchestrator asks it again in chat
+/// before that "yes" is read: the last time it was asked counts, and the waiting "yes" was
+/// written before it.
+#[test]
+fn a_waiting_yes_never_approves_a_question_the_orchestrator_asked_again_after_it() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 50);
+    let (work, run) = held_approval(&h, &model, &wf, &[]);
+    set_dial(&wf, 100);
+    tamma_says(&h, "", vec![ask("Approve these requirements?")]);
+    let (wake, _) = ask_wakes(&h).remove(0);
+    wf.orc_wake("proj", &wake).unwrap();
+    queue_message(&wf, "yes");
+    tamma_says(
+        &h,
+        "",
+        vec![ask("Approve these requirements, with CSV only?")],
+    );
+    person_says(&wf, "Only CSV, please.");
+
+    tamma_says(
+        &h,
+        "Approving.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "approve"}),
+        }],
+    );
+    tamma_says(&h, "Done.", vec![]);
+    wf.orc_queue_drain("proj").unwrap();
+    let prompts: Vec<String> = h.chat.calls().into_iter().map(|c| c.prompt).collect();
+    let r = get(&wf, &run);
+    assert!(
+        prompts.iter().any(|p| p.contains("before that question")),
+        "{r}\n{prompts:#?}"
+    );
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["stage"], "approve", "{r}");
+}
+
+/// What the Orchestrator may answer by itself it still may, whatever message its turn reads:
+/// nobody has asked the person about it.
+#[test]
+fn the_orchestrator_still_answers_by_itself_on_a_turn_for_an_older_message() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 50);
+    queue_message(&wf, "How is it going?");
+    let (work, run) = held_approval(&h, &model, &wf, &[]);
+    set_dial(&wf, 100);
+    tamma_says(
+        &h,
+        "Approving.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "approve"}),
+        }],
+    );
+    tamma_says(&h, "It goes on.", vec![]);
+    wf.orc_queue_drain("proj").unwrap();
+    let r = get(&wf, &run);
+    let prompts: Vec<String> = h.chat.calls().into_iter().map(|c| c.prompt).collect();
+    assert_eq!(r["status"], "completed", "{r}\n{prompts:#?}");
+}
+
+/// The same for the run's questions: only a message written while they were open answers them.
+#[test]
+fn a_waiting_message_answers_only_questions_that_were_open_when_it_was_written() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    queue_message(&wf, "Make it blue");
+    model.push("assess", vague());
+    let run = start_on_project_thread(&wf, "Move a booking instead of cancelling and re-booking");
+    queue_message(&wf, "Only admins, CSV is enough.");
+    wf.orc_queue_drain("proj").unwrap();
+    let held = held_of(&wf, &run);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0]["text"], "Make it blue");
+    let read = model.last_prompt("incorporate");
+    assert!(read.contains("Only admins, CSV is enough."), "{read}");
+    assert!(!read.contains("Make it blue"), "{read}");
+}
+
+/// And for a question Tamma asked itself: a message written before it is no reply to it, and
+/// leaves it open for the person's real reply.
+#[test]
+fn a_waiting_message_is_no_reply_to_a_question_tamma_asked_after_it_was_written() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 100);
+    queue_message(&wf, "yes");
+    tamma_says(&h, "Starting.", vec![ask("Use the staging database?")]);
+    person_says(&wf, "Move a booking instead of cancelling and re-booking");
+    model.push("assess", vague());
+    let run = start_on_project_thread(&wf, "Move a booking instead of cancelling and re-booking");
+    brain.offline.store(true, Ordering::SeqCst);
+    answer_all(&wf, &run, "Only that meeting moves");
+    assert_eq!(get(&wf, &run)["phase"], "respond");
+
+    let calls = h.chat.calls().len();
+    wf.orc_queue_drain("proj").unwrap();
+    assert_eq!(
+        h.chat.calls().len(),
+        calls,
+        "Tamma did not take it as a reply"
+    );
+    assert_eq!(held_of(&wf, &run).len(), 1);
+
+    tamma_says(&h, "Thanks.", vec![]);
+    queue_message(&wf, "Yes, use it");
+    wf.orc_queue_drain("proj").unwrap();
+    assert_eq!(h.chat.calls().last().unwrap().text, "Yes, use it");
+    assert_eq!(held_of(&wf, &run).len(), 1);
+}
+
 /// The benchmark (v0.1.43, roombook-move): Tamma asks to confirm the checks and starts the work;
 /// the requirements questionnaire opens; the person answers it on its card; while the run adds
 /// those answers, the person confirms the checks in chat. The confirmation is the reply to
@@ -4960,7 +5268,14 @@ fn the_orchestrator_answers_the_requirements_questions_and_approves_them() {
 }
 
 /// Requirements written on an assumption wait for approval, held for the Orchestrator.
-fn held_approval(h: &Harness, model: &Arc<Model>, wf: &Workflows) -> (String, String) {
+/// Requirements held for the Orchestrator's approval. Ones that state `assumptions` only the
+/// person may approve.
+fn held_approval(
+    h: &Harness,
+    model: &Arc<Model>,
+    wf: &Workflows,
+    assumptions: &[&str],
+) -> (String, String) {
     let woken: Arc<Mutex<Vec<String>>> = Arc::default();
     let sink = woken.clone();
     wf.set_waker(Arc::new(move |_project: String, message: String| {
@@ -4970,7 +5285,7 @@ fn held_approval(h: &Harness, model: &Arc<Model>, wf: &Workflows) -> (String, St
         "write",
         json!({"issueId": "local", "criteria": [
             {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
-            "summary": "Invoice export.", "outOfScope": [], "assumptions": ["Totals round half up to the cent."]}),
+            "summary": "Invoice export.", "outOfScope": [], "assumptions": assumptions}),
     );
     let (work, run) = start(
         wf,
@@ -5077,7 +5392,7 @@ fn the_persons_message_while_a_question_is_held_goes_to_the_orchestrator_not_the
     let model = Model::new();
     let wf = open(&h, &model, None, 3);
     set_dial(&wf, 100);
-    let (_, run) = held_approval(&h, &model, &wf);
+    let (_, run) = held_approval(&h, &model, &wf, &["Totals round half up to the cent."]);
     // The person writes while the Orchestrator holds the approval: it is a chat turn for the
     // Orchestrator, never an unseen answer to the run.
     tamma_says(&h, "I am looking at the requirements now.", vec![]);

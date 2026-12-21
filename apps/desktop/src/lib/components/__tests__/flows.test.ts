@@ -33,32 +33,40 @@ describe("Global views & interactive panes", () => {
     vi.restoreAllMocks();
   });
 
-  it("shows the first request and partial reply while delivery is pending", async () => {
+  it("shows the first request (in the queue, being read) and the partial reply while it is answered", async () => {
     await renderShell();
     daemon.state.threads["tamma-desktop"] = [];
-    let finish!: () => void;
+    let stored = false;
     const request = daemon.request.bind(daemon);
-    vi.spyOn(daemon, "request").mockImplementation((method, params) =>
-      params && "op" in params && params.op.op === "brain_status"
-        ? request(method, params)
-        : new Promise(resolve => { finish = () => resolve({reply:"Working on it."}); }));
+    vi.spyOn(daemon, "request").mockImplementation((method, params) => {
+      const op = params && "op" in params ? params.op.op : null;
+      if (op === "brain_status") return request(method, params);
+      if (op === "orc_queue_enqueue") {
+        stored = true;
+        return Promise.resolve({queue_id: "q-1", state: "waiting"});
+      }
+      if (op === "orc_queue_list") {
+        return Promise.resolve({items: stored ? [{queue_id: "q-1", text: "Fix pageCount", state: "picked"}] : []});
+      }
+      return new Promise(() => {});
+    });
     const box = screen.getByRole("textbox", {name:"Message Tamma"});
     await fireEvent.input(box, {target:{value:"Fix pageCount"}});
     await fireEvent.click(screen.getByRole("button", {name:"Send"}));
     await waitFor(() => expect(box).toHaveValue(""));
     expect(await screen.findByText("Fix pageCount")).toBeVisible();
+    expect(screen.getByTestId("chat-queue-item")).toHaveTextContent("Being read");
     daemon.chatStreams["tamma-desktop"] = {turn:"one",after:1,text:"Working"};
     expect(await screen.findByText("Working")).toBeVisible();
     daemon.chatStreams["tamma-desktop"] = {turn:"one",after:2,text:"Working on it."};
     expect(await screen.findByText("Working on it.")).toBeVisible();
-    finish();
     daemon.chatStreams = {};
   });
 
   it("shows the project’s Git setup instructions and preserves the unsent draft", async () => {
     await renderShell();
     const fix = 'Set your name and email for git first: git config --global user.name "Your Name" and git config --global user.email you@example.com';
-    vi.spyOn(daemon, "sendOrc").mockRejectedValue({code: "PROJECT.GIT_IDENTITY_MISSING", message: fix});
+    vi.spyOn(daemon, "enqueueChat").mockRejectedValue({code: "PROJECT.GIT_IDENTITY_MISSING", message: fix});
     const box = screen.getByRole("textbox", {name: "Message Tamma"});
     await fireEvent.input(box, {target: {value: "Fix pageCount"}});
     await fireEvent.click(screen.getByRole("button", {name: "Send"}));

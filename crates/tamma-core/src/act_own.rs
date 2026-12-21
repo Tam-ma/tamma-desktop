@@ -103,6 +103,85 @@ pub struct OwnAct {
     pub fold: bool,
 }
 
+/// How one request Tamma itself sent ended, for [`OwnAct::web_requested`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WebOutcome {
+    /// `ok`, `unchanged` (a conditional request, and nothing new), `failed` or `cut_off`.
+    pub status: &'static str,
+    /// The answer's HTTP status, when one came.
+    pub http_status: Option<u16>,
+    /// Why it failed: a fixed code, never the client's own text, which holds the address.
+    pub reason: Option<&'static str>,
+    /// How many bytes were taken.
+    pub bytes: Option<usize>,
+}
+
+impl OwnAct {
+    /// [`act::STATE_WRITTEN`]: one write of one of Tamma's own state files, all or nothing.
+    /// Repeated successful writes of one file fold into a count. A failed one is never folded
+    /// into a success: it has its own key, and it is not marked foldable, so at its level in
+    /// the shipped matrix each failure is its own event.
+    pub fn state_written(path: &std::path::Path, bytes: usize, ok: bool) -> OwnAct {
+        let mut act = OwnAct::on_state_file(act::STATE_WRITTEN, "fs.write", path, ok);
+        act.body.insert("bytes".into(), json!(bytes));
+        act.fold = ok;
+        act
+    }
+
+    /// [`act::STATE_REMOVED`]: one of Tamma's own state files removed, or not.
+    pub fn state_removed(path: &std::path::Path, ok: bool) -> OwnAct {
+        OwnAct::on_state_file(act::STATE_REMOVED, "fs.delete", path, ok)
+    }
+
+    fn on_state_file(
+        event_type: &'static str,
+        action_id: &'static str,
+        path: &std::path::Path,
+        ok: bool,
+    ) -> OwnAct {
+        let path = path.to_string_lossy();
+        let status = if ok { "ok" } else { "failed" };
+        let mut body = Map::new();
+        body.insert("path".into(), json!(act::shown_path(&path, None)));
+        body.insert("status".into(), json!(status));
+        OwnAct {
+            event_type,
+            action_id,
+            // Per file and status: the key stays in memory, never in the event.
+            key: format!("{path}\0{status}"),
+            body,
+            fold: false,
+        }
+    }
+
+    /// [`act::WEB_REQUESTED`]: one request Tamma itself sent to `host`, recorded when it is
+    /// over. `purpose` is a fixed code for what was asked. No path, query or header: an address
+    /// can hold a secret. Requests with the same end fold once they come in a burst; a new end
+    /// is never folded into another.
+    pub fn web_requested(host: &str, purpose: &'static str, end: WebOutcome) -> OwnAct {
+        let mut body = Map::new();
+        body.insert("host".into(), json!(act::clip(host, act::MAX_NAME_CHARS)));
+        body.insert("purpose".into(), json!(purpose));
+        body.insert("status".into(), json!(end.status));
+        body.insert("httpStatus".into(), json!(end.http_status));
+        body.insert("reason".into(), json!(end.reason));
+        body.insert("bytes".into(), json!(end.bytes));
+        let WebOutcome {
+            status,
+            http_status,
+            reason,
+            ..
+        } = end;
+        OwnAct {
+            event_type: act::WEB_REQUESTED,
+            action_id: "web.fetch",
+            key: format!("{host}\0{purpose}\0{status}\0{http_status:?}\0{reason:?}"),
+            body,
+            fold: true,
+        }
+    }
+}
+
 struct Installed {
     id: u64,
     sink: Sink,
@@ -640,6 +719,79 @@ fn collect_installing(levels: Levels) -> (SinkGuard, Arc<Mutex<Vec<OwnEvent>>>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_state_file_and_a_web_request_are_stored_small_and_without_an_address() {
+        let levels: Levels = |id| match id {
+            "fs.write" => Some(25),
+            "web.fetch" | "fs.delete" => Some(30),
+            _ => None,
+        };
+        let file = std::path::Path::new("state/index.json");
+        for (act, ty, stored) in [
+            (
+                OwnAct::state_written(file, 7, true),
+                act::STATE_WRITTEN,
+                json!({"actionId": "fs.write", "level": 25, "path": "state/index.json",
+                       "bytes": 7, "status": "ok"}),
+            ),
+            (
+                OwnAct::state_removed(file, false),
+                act::STATE_REMOVED,
+                json!({"actionId": "fs.delete", "level": 30, "path": "state/index.json",
+                       "status": "failed"}),
+            ),
+            (
+                OwnAct::web_requested(
+                    "flows.example",
+                    "flows.index",
+                    WebOutcome {
+                        status: "unchanged",
+                        http_status: Some(304),
+                        ..Default::default()
+                    },
+                ),
+                act::WEB_REQUESTED,
+                json!({"actionId": "web.fetch", "level": 30, "host": "flows.example",
+                       "purpose": "flows.index", "status": "unchanged", "httpStatus": 304}),
+            ),
+        ] {
+            let event = finish(act, levels, 0);
+            assert_eq!((event.event_type, &event.payload), (ty, &stored));
+            let full = act::full(ty, &event.payload);
+            assert_eq!(full["actor"], "tamma");
+            assert_eq!(full["decidedBy"], "tamma");
+            assert!(act::missing_fields(ty, &full).is_empty());
+            assert!(act::content_keys(&event.payload).is_empty());
+        }
+    }
+
+    #[test]
+    fn only_the_same_end_of_the_same_request_or_write_folds() {
+        let none: Levels = |_| Some(30);
+        let end = |status, reason| WebOutcome {
+            status,
+            reason,
+            ..Default::default()
+        };
+        let asked = |host: &str, purpose, end| OwnAct::web_requested(host, purpose, end);
+        let one = asked("a", "x", end("failed", Some("dns")));
+        assert!(coalescable(&one, none));
+        assert_eq!(one.key, asked("a", "x", end("failed", Some("dns"))).key);
+        for other in [
+            asked("b", "x", end("failed", Some("dns"))),
+            asked("a", "y", end("failed", Some("dns"))),
+            asked("a", "x", end("failed", Some("tls"))),
+            asked("a", "x", end("ok", None)),
+        ] {
+            assert_ne!(one.key, other.key);
+        }
+        let file = std::path::Path::new("state/index.json");
+        let written = |ok| OwnAct::state_written(file, 1, ok);
+        assert!(coalescable(&written(true), none) && !coalescable(&written(false), none));
+        assert_ne!(written(true).key, written(false).key);
+        assert!(!coalescable(&OwnAct::state_removed(file, true), none));
+    }
 
     /// A test that collects only its own acts never sees another's, though both are recorded
     /// while its sink is in.

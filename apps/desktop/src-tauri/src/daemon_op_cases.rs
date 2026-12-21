@@ -138,6 +138,14 @@ cases! {
     WorkflowStatusAnswer "workflow_status_answer" => "workflow.status_answer", r#"{"project_id":"p1"}"#;
     WorkflowResume "workflow_resume" => "workflow.resume", r#"{"workflow_id":"wf-1","force_retest":true,"wait":false}"#;
     OrcChat "orc_chat" => "orc.chat", r#"{"project_id":"p","text":"message","command_id":"web-id"}"#;
+    OrcQueueEnqueue "orc_queue_enqueue" => "orc.queue.enqueue", r#"{"project_id":"p","text":" message ","model":{"instance_id":"claude-1","model":"opus"}}"#
+        => r#"{"project_id":"p","text":"message","command_id":"<uuid>","model":{"instance_id":"claude-1","model":"opus"}}"#;
+    OrcQueueEdit "orc_queue_edit" => "orc.queue.edit", r#"{"project_id":"p","queue_id":"q1","text":" again ","seen":"{}"}"#
+        => r#"{"project_id":"p","queue_id":"q1","text":"again","seen":"{}"}"#;
+    OrcQueueRemove "orc_queue_remove" => "orc.queue.remove", r#"{"project_id":"p","queue_id":"q1"}"#;
+    OrcQueueSendAgain "orc_queue_send_again" => "orc.queue.send_again", r#"{"project_id":"p","queue_id":"q1"}"#;
+    OrcQueueResume "orc_queue_resume" => "orc.queue.resume", r#"{"project_id":"p"}"#;
+    OrcQueueList "orc_queue_list" => "orc.queue.list", r#"{"project_id":"p"}"#;
     OrcPeerSend "orc_peer_send" => "orc.peer.send", r#"{"from_project_id":"p1","to_project_id":"p2","text":"hi","message_id":"sent-id"}"#;
     OrcPeerStatus "orc_peer_status" => "orc.peer.status", r#"{"project_id":"p1","message_id":"m1"}"#;
     OrcPeerMessages "orc_peer_messages" => "orc.peer.messages", r#"{"project_id":"p1"}"#;

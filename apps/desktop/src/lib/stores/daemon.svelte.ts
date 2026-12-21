@@ -55,7 +55,7 @@ import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisi
 import { providerLabel } from "../usage/model";
 import { accountLabel, catalogFromAccounts, type CatalogAccount } from "../chat/model-picker";
 import type { DraftAttachment } from "../chat/pasted-attachments";
-import type { ChatAttachmentInput, MessageAttachment } from "../ipc/types";
+import type { MessageAttachment } from "../ipc/types";
 import {
   AUTONOMY_MAX,
   AUTONOMY_MIN,
@@ -81,6 +81,45 @@ import { applyBatch, initialDaemonState, recordRepoDiscovery, recordRepoHygiene,
 import { lawhAccess } from "../lawh/access.svelte";
 
 export type ConnectionPhase = "idle" | "connecting" | "connected" | "error";
+
+/** One message in a project's chat queue (`orc.queue.list`). */
+export interface QueuedMessage {
+  queueId: string;
+  commandId: string | null;
+  text: string;
+  attachments: string[];
+  state: "waiting" | "picked" | "failed" | "interrupted";
+  /** Why it was not answered, as the daemon's code. */
+  failure: string | null;
+  /** The reply that did not finish started a run that is still open. */
+  started: boolean;
+}
+
+/** Why the waiting messages of a queue wait, and whether they go on without the person. */
+export interface QueuePause {
+  failure: string;
+  resumesItself: boolean;
+}
+
+const QUEUE_STATES: readonly QueuedMessage["state"][] = ["waiting", "picked", "failed", "interrupted"];
+
+export function parseQueue(raw: Record<string, unknown>): QueuedMessage[] {
+  return arr(raw["items"]).flatMap((value): QueuedMessage[] => {
+    const item = obj(value);
+    const queueId = sOrNull(item["queue_id"]);
+    const state = QUEUE_STATES.find((st) => st === item["state"]);
+    if (!queueId || !state) return [];
+    return [{
+      queueId,
+      commandId: sOrNull(item["command_id"]),
+      text: s(item["text"]),
+      attachments: arr(item["attachments"]).filter((n): n is string => typeof n === "string"),
+      state,
+      failure: sOrNull(item["failure"]),
+      started: item["started"] === true,
+    }];
+  });
+}
 
 export interface ConnectionState {
   phase: ConnectionPhase;
@@ -1123,37 +1162,14 @@ export class DaemonStore {
     return result;
   }
 
-  /**
-   * Sends one chat message. `pick` is the account, model and options chosen in the message box
-   * for this turn; without it the project's own default model answers.
-   */
-  async sendOrc(
-    text: string,
-    commandId?: string,
-    pick?: ChatModelPick | null,
-    attachments?: readonly DraftAttachment[] | null,
-    targetAskId?: string | null,
-  ): Promise<string | null> {
+  /** Sends one chat message straight to the project's Tamma, on the project's own model. */
+  async sendOrc(text: string, commandId?: string, targetAskId?: string | null): Promise<string | null> {
     const project_id = this.chatProjectId;
     if (!project_id) throw new Error(i18n.t("chat.select"));
     const now = Date.now();
     const replyToAskId = commandId
       ? attachOpenAskAnswer(this.state, project_id, commandId, text, now, targetAskId)
       : null;
-    const staged = attachments && attachments.length > 0 ? attachments : null;
-    const echoAttachments: MessageAttachment[] | undefined = staged?.map((a) => ({
-      id: a.id,
-      name: a.name,
-      sizeBytes: a.sizeBytes,
-      lineCount: a.lineCount,
-      preview: a.preview,
-      content: a.content,
-    }));
-    const payloadAttachments: ChatAttachmentInput[] | undefined = staged?.map((a) => ({
-      name: a.name,
-      content: a.content,
-      mime_type: a.mimeType,
-    }));
     if (commandId) {
       pushThread(this.state, project_id, {
         kind: "message",
@@ -1164,7 +1180,6 @@ export class DaemonStore {
         streaming: false,
         text,
         ...(replyToAskId ? { replyToAskId } : {}),
-        ...(echoAttachments ? { attachments: echoAttachments } : {}),
       });
     }
     const echo = commandId ? this.state.threads[project_id]?.find(item => item.id === commandId) : undefined;
@@ -1172,15 +1187,12 @@ export class DaemonStore {
     this.wakeWatch?.();
     let result;
     try {
-      const options = pickOptions(pick);
       result = obj(await this.request("daemon_call", {
         op: {
           op: "orc_chat",
           project_id,
           text,
-          ...(payloadAttachments ? { attachments: payloadAttachments } : {}),
           ...(commandId ? { command_id: commandId } : {}),
-          ...(pick ? { model: { instance_id: pick.instance_id, model: pick.model }, ...(options ? { options } : {}) } : {}),
         },
       }));
     } catch (error) {
@@ -1196,6 +1208,95 @@ export class DaemonStore {
       }
     }
     return typeof result["reply"] === "string" ? result["reply"] : null;
+  }
+
+  /** Each project's chat queue as the daemon has it: waiting, being read, or not read. */
+  chatQueues = $state<Record<string, QueuedMessage[]>>({});
+
+  /** Projects whose queue is paused. */
+  chatPauses = $state<Record<string, QueuePause>>({});
+
+  /** What there was to see in each project's chat when its queue was last read, for an edit that begins. */
+  queueSeen: Record<string, string> = {};
+
+  /** Reads `projectId`'s queue again (after a send, or an `ORC.QUEUE.CHANGED` event). */
+  async loadQueue(projectId: string): Promise<void> {
+    const raw = obj(await this.call({ op: "orc_queue_list", project_id: projectId }));
+    this.chatQueues[projectId] = parseQueue(raw);
+    const failure = sOrNull(raw["paused"]);
+    if (failure) this.chatPauses[projectId] = { failure, resumesItself: raw["resumes_itself"] === true };
+    else delete this.chatPauses[projectId];
+    const seen = sOrNull(raw["seen"]);
+    if (seen) this.queueSeen[projectId] = seen;
+    else delete this.queueSeen[projectId];
+  }
+
+  /**
+   * Stores one chat message in a project's queue (the open one, unless given) at once; Tamma
+   * reads it after those sent before it. `pick` is the account, model and options chosen in
+   * the message box.
+   */
+  async enqueueChat(
+    text: string,
+    commandId: string,
+    pick?: ChatModelPick | null,
+    attachments?: readonly DraftAttachment[] | null,
+    project_id: string | null = this.chatProjectId,
+  ): Promise<void> {
+    if (!project_id) throw new Error(i18n.t("chat.select"));
+    const staged = attachments && attachments.length > 0 ? attachments : null;
+    const options = pickOptions(pick);
+    if (staged) {
+      this.state.sentFiles[commandId] = staged.map(({ id, name, sizeBytes, lineCount, preview, content }) => ({
+        id, name, sizeBytes, lineCount, preview, content,
+      }));
+    }
+    await this.call({
+      op: "orc_queue_enqueue",
+      project_id,
+      text,
+      command_id: commandId,
+      ...(staged ? { attachments: staged.map((a) => ({ name: a.name, content: a.content, mime_type: a.mimeType })) } : {}),
+      ...(pick ? { model: { instance_id: pick.instance_id, model: pick.model }, ...(options ? { options } : {}) } : {}),
+    });
+    this.wakeWatch?.();
+    await this.loadQueue(project_id).catch(() => {});
+  }
+
+  /**
+   * Changes a message still waiting; refused once Tamma has picked it up. `seen` is
+   * {@link queueSeen} when the person began to change it.
+   */
+  async editQueued(projectId: string, queueId: string, text: string, seen?: string): Promise<void> {
+    await this.call({ op: "orc_queue_edit", project_id: projectId, queue_id: queueId, text, ...(seen ? { seen } : {}) });
+    await this.loadQueue(projectId).catch(() => {});
+  }
+
+  /** Takes back a message still waiting, or dismisses one Tamma could not read. */
+  async removeQueued(projectId: string, queueId: string): Promise<void> {
+    await this.call({ op: "orc_queue_remove", project_id: projectId, queue_id: queueId });
+    const sent = this.chatQueues[projectId]?.find((m) => m.queueId === queueId)?.commandId;
+    if (sent) delete this.state.sentFiles[sent];
+    await this.loadQueue(projectId).catch(() => {});
+  }
+
+  /** A message Tamma could not read waits again, as the person chose. */
+  async sendQueuedAgain(projectId: string, queueId: string): Promise<void> {
+    await this.call({ op: "orc_queue_send_again", project_id: projectId, queue_id: queueId });
+    this.wakeWatch?.();
+    await this.loadQueue(projectId).catch(() => {});
+  }
+
+  /** The person has a paused queue read on now. */
+  async resumeQueue(projectId: string): Promise<void> {
+    await this.call({ op: "orc_queue_resume", project_id: projectId });
+    this.wakeWatch?.();
+    await this.loadQueue(projectId).catch(() => {});
+  }
+
+  /** A reply is on its way in `projectId`: a direct send, or a queued message being read. */
+  private chatBusy(projectId: string): boolean {
+    return Boolean(this.chatInFlight[projectId]) || (this.chatQueues[projectId]?.some((m) => m.state === "picked") ?? false);
   }
 
   private async liveTurns() {
@@ -1262,7 +1363,8 @@ export class DaemonStore {
     const schedule = () => {
       if (stopped) return;
       clearTimeout(timer);
-      const activeChat = Object.keys(this.chatSessions).length > 0 || Object.keys(this.chatInFlight).length > 0;
+      const activeChat = Object.keys(this.chatSessions).length > 0 || Object.keys(this.chatInFlight).length > 0
+        || Object.keys(this.chatQueues).some((project) => this.chatBusy(project));
       timer = setTimeout(() => void refresh(), Math.min(activeChat ? 40 : 500, nextApprovalCheck));
     };
     const refresh = async () => {
@@ -1282,7 +1384,7 @@ export class DaemonStore {
           if (!prev) continue;
           const activeTurn = this.chatSessions[project];
           if (activeTurn !== prev.turn) {
-            if (this.chatInFlight[project]) {
+            if (this.chatBusy(project)) {
               if (!drainedTurns.has(prev.turn)) {
                 drainedTurns.add(prev.turn);
                 drainTurns.push({ project, turn: prev.turn, after: prev.after });
