@@ -14,6 +14,7 @@ fn flow_decision_and_action_keys_exist_with_expected_levels_and_groups() {
         ("design_principles.confirm", 55, "review-and-acceptance"),
         ("charter.accept", 60, "review-and-acceptance"),
         ("golden.approve_each_file", 60, "review-and-acceptance"),
+        ("db.drop.scratch", 75, "command-execution"),
         ("db.restore.scratch", 75, "command-execution"),
         ("roadmap.accept", 80, "review-and-acceptance"),
         ("load_test.env_gate", 85, "deploy-control"),

@@ -5540,6 +5540,19 @@ where    = ["tamma"]
 note     = "Decision only; accepting updated test expectations, above doc.accept.review (45) and below checks.weaken (95)."
 
 [[action]]
+id       = "db.drop.scratch"
+level    = 75
+about    = "Drop a scratch database instance created by a scratch restore."
+examples = ["drop the scratch restore database"]
+match    = []
+judged   = true
+traits   = { group = "command-execution", scope = "machine", undo = "none", affects = "nobody", cost = "none", flags = ["command", "mutating", "destructive"] }
+app      = "db"
+verb     = ["delete"]
+where    = ["out"]
+note     = "Same level as db.drop.local (75) and db.restore.scratch (75); destructive only to the isolated scratch copy."
+
+[[action]]
 id       = "db.restore.scratch"
 level    = 75
 about    = "Restore a database backup into an isolated scratch instance."

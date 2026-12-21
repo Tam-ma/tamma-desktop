@@ -393,6 +393,7 @@ pub fn plain_label(key: &str) -> Option<&'static str> {
         "design_principles.confirm" => "Confirm design principles",
         "charter.accept" => "Accept a project charter",
         "golden.approve_each_file" => "Approve a changed snapshot file",
+        "db.drop.scratch" => "Drop a scratch database instance",
         "db.restore.scratch" => "Restore a database backup into a scratch instance",
         "roadmap.accept" => "Accept a roadmap",
         "load_test.env_gate" => "Allow load testing against a target environment",

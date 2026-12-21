@@ -4444,6 +4444,18 @@
     },
     {
       "callable": false,
+      "description": "Drop a scratch database instance created by a scratch restore.",
+      "group": {
+        "id": "command-execution",
+        "title": "Commands, databases and other tools"
+      },
+      "id": "db.drop.scratch",
+      "level": 75,
+      "mutating": true,
+      "title": "Drop a scratch database instance"
+    },
+    {
+      "callable": false,
       "description": "Restore a database backup into an isolated scratch instance.",
       "group": {
         "id": "command-execution",

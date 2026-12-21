@@ -2119,6 +2119,12 @@
       "locked": false
     },
     {
+      "about": "Drop a scratch database instance created by a scratch restore.",
+      "id": "db.drop.scratch",
+      "level": 75,
+      "locked": false
+    },
+    {
       "about": "Restore a database backup into an isolated scratch instance.",
       "id": "db.restore.scratch",
       "level": 75,
