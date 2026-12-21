@@ -1284,6 +1284,88 @@ fn without_a_stop_flow_nothing_is_stopped_and_that_is_said() {
     assert_eq!(row_end(&h, id), None, "kept for when the flow is there");
 }
 
+/// First start with no fetched flow index (`flows_not_fetched`) and while the stop flow is still
+/// downloading (`flow_downloading`) must both emit `SHARED_FLOW.DEFINITION.UNAVAILABLE` with the
+/// actual absent reason — for both the start sweep and a run ending — and keep the stop owed.
+#[test]
+fn missing_index_and_downloading_stop_flow_emit_unavailable_event_with_actual_reason() {
+    use tamma_workflows::shared_flows::{Loaded, DOWNLOADING, NOT_FETCHED};
+
+    for (label, loaded, expected_reason) in [
+        (
+            "no_index",
+            Loaded {
+                no_index: true,
+                ..Default::default()
+            },
+            NOT_FETCHED,
+        ),
+        (
+            "downloading",
+            Loaded {
+                downloading: [STOP_FLOW.to_owned()].into_iter().collect(),
+                ..Default::default()
+            },
+            DOWNLOADING,
+        ),
+    ] {
+        // 1. Start sweep (`recover()`).
+        let (h, _repo) = Harness::new().with_git();
+        let before = open(&h);
+        let os = Os::with(&[(4242, Seen::Alive(111))]);
+        before.set_process_control(os.clone());
+        let id = left_behind(&h, &before, "proj", 4242);
+        drop(before);
+
+        let wf = open(&h);
+        wf.set_shared_flows(loaded.clone());
+        wf.set_process_control(os.clone());
+        wf.recover().unwrap();
+        assert_eq!(
+            h.events_of(UNAVAILABLE_EVENT),
+            [json!({
+                "flowId": STOP_FLOW,
+                "projectId": "proj",
+                "trigger": "run-ended",
+                "reason": expected_reason,
+            })],
+            "start sweep ({label})"
+        );
+        assert!(os.sent().is_empty(), "start sweep ({label})");
+        assert_eq!(row_end(&h, id), None, "start sweep ({label})");
+
+        // Providing the stop flow after start still runs the owed sweep.
+        wf.set_shared_flows(common::sample_flows(&[(STOP_FLOW, &sample())]));
+        settle_stops(&h, &wf);
+        assert_eq!(
+            row_end(&h, id).as_deref(),
+            Some("stopped"),
+            "start sweep settled ({label})"
+        );
+
+        // 2. Run ending while the stop flow is absent.
+        let h2 = Harness::new();
+        let wf2 = open(&h2);
+        wf2.set_shared_flows(loaded);
+        let os2 = Os::with(&[(4343, Seen::Alive(111))]);
+        wf2.set_process_control(os2.clone());
+        let id2 = left_behind(&h2, &wf2, "proj", 4343);
+        wf2.drive("run-gone").unwrap_err();
+        assert_eq!(
+            h2.events_of(UNAVAILABLE_EVENT),
+            [json!({
+                "flowId": STOP_FLOW,
+                "projectId": "proj",
+                "trigger": "run-ended",
+                "reason": expected_reason,
+            })],
+            "run ending ({label})"
+        );
+        assert!(os2.sent().is_empty(), "run ending ({label})");
+        assert_eq!(row_end(&h2, id2), None, "run ending ({label})");
+    }
+}
+
 #[test]
 fn a_run_that_ends_with_nothing_left_open_starts_no_stop() {
     let (h, _repo) = Harness::new().with_git();

@@ -1792,8 +1792,14 @@ impl Workflows {
         crate::service::lock(&self.stop_reruns).drop_one(trigger);
         let mut going = false;
         let driven = started.and_then(|reply| match reply["workflow_id"].as_str() {
-            _ if reply["reason"] == crate::shared_flows::UNAVAILABLE => {
-                self.say_flow_unavailable(STOP_FLOW, project, trigger::RUN_ENDED)
+            _ if reply["reason"]
+                .as_str()
+                .is_some_and(crate::shared_flows::is_absent_reason) =>
+            {
+                let reason = reply["reason"]
+                    .as_str()
+                    .unwrap_or(crate::shared_flows::UNAVAILABLE);
+                self.say_flow_unavailable(STOP_FLOW, project, trigger::RUN_ENDED, reason)
             }
             Some(id) if reply["skipped"] == false => {
                 // The start asked the host's driver to run it. Without one it runs on a thread

@@ -44,9 +44,6 @@ const SCHEMA_TEXT: &str = include_str!("../flows/shared-flow.schema.json");
 /// The engine version that introduced each feature a definition can use: `kind:<stage kind>`
 /// and `action:<primitive>` here, `trigger:<name>` in [`TRIGGERS`]. A definition must declare at
 /// least the highest one it uses.
-///
-/// Every feature is at 1 today, so `engine_too_low` needs a higher number to show: the `flow`
-/// parameter (a step that starts a flow, #966) is the first that will have its own.
 const FEATURES: &[(&str, u32)] = &[
     ("kind:action", 1),
     ("action:repos.find", 1),
