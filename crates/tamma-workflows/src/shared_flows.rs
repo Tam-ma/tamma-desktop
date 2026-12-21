@@ -646,12 +646,14 @@ pub(crate) fn takes(action: &str, params: &Value) -> bool {
 /// can call, at its level in the shipped matrix; no primitive is a step twice; the steps run in
 /// their primitives' order; and an inline flow names every worktree step.
 fn steps_fit(runs: Runs, doc: &Value) -> std::result::Result<(), String> {
-    let stages = doc["stages"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    // The format schema requires each of these, so a missing one is a bug here, not a bad flow.
+    let read = "read_definition read every step's stage_id and action";
+    let stages = doc["stages"].as_array().expect(read);
     let mut named = std::collections::BTreeSet::new();
     let mut last: Option<(usize, &Primitive)> = None;
     for stage in stages {
-        let stage_id = stage["stage_id"].as_str().unwrap_or_default();
-        let action = stage["action"].as_str().unwrap_or_default();
+        let stage_id = stage["stage_id"].as_str().expect(read);
+        let action = stage["action"].as_str().expect(read);
         let (at, p) = check_params(runs, action, &stage["params"])
             .map_err(|e| format!("step {stage_id}: {e}"))?;
         in_the_matrix(p).map_err(|e| format!("step {stage_id}: {e}"))?;
@@ -680,8 +682,8 @@ fn steps_fit(runs: Runs, doc: &Value) -> std::result::Result<(), String> {
 
 /// Whether `params` are what the primitive `action` takes, in a flow that runs as `runs`. A
 /// worktree primitive runs only inside a checkout (an inline flow); the others only in a run.
-/// Gives the primitive and the step's place in its flow: a flow's steps run in this order (find, record,
-/// report; status, reuse, create).
+/// Gives the primitive and the step's place in its flow: a flow's steps run in this order
+/// (find, record, report; status, reuse, create).
 fn check_params(runs: Runs, action: &str, params: &Value) -> Result<(usize, &'static Primitive)> {
     use crate::worktree_flow as wt;
     match (runs, action) {
