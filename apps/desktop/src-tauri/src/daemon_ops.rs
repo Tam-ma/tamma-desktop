@@ -2296,11 +2296,22 @@ fn text(field: &str, v: &str, max: usize) -> Result<String, CommandError> {
     Ok(v.to_owned())
 }
 
-/// A chat message's text: 0 to 8000 characters, no NUL.
-fn message_or_empty(input: &str) -> Result<String, CommandError> {
+/// Generous transport-safety cap for chat text; the daemon owns the character limit and
+/// returns `CHAT.TEXT.TOO_LONG` with its authoritative `limit` so the UI never disagrees.
+const MAX_CHAT_TEXT_TRANSPORT_BYTES: usize = 1 << 20;
+
+/// A chat message's text (`orc.chat`, `orc.queue.enqueue`, `orc.queue.edit`): no NUL, empty
+/// only when `allow_empty` is true, and bounded only by a transport ceiling so the daemon can
+/// enforce its own character floor and send `CHAT.TEXT.TOO_LONG` with `limit`.
+fn chat_text(input: &str, allow_empty: bool) -> Result<String, CommandError> {
     let trimmed = input.trim();
-    if trimmed.chars().count() > 8000 || trimmed.contains('\0') {
-        return Err(bad("Message must contain 0 to 8000 characters"));
+    if (!allow_empty && trimmed.is_empty()) || trimmed.contains('\0') {
+        return Err(bad("Message must be non-empty text without NUL bytes"));
+    }
+    if trimmed.len() > MAX_CHAT_TEXT_TRANSPORT_BYTES {
+        return Err(bad(format!(
+            "Message exceeds transport limit ({MAX_CHAT_TEXT_TRANSPORT_BYTES} bytes)"
+        )));
     }
     Ok(trimmed.to_owned())
 }
@@ -2318,11 +2329,10 @@ fn chat_message(
 ) -> Result<(), CommandError> {
     m.insert("project_id".into(), json!(id("project_id", project_id)?));
     let validated_attachments = chat_attachments(attachments)?;
-    if validated_attachments.is_some() {
-        m.insert("text".into(), json!(message_or_empty(text)?));
-    } else {
-        m.insert("text".into(), message(text)?);
-    }
+    m.insert(
+        "text".into(),
+        json!(chat_text(text, validated_attachments.is_some())?),
+    );
     put(m, "attachments", validated_attachments);
     m.insert(
         "command_id".into(),
@@ -2657,7 +2667,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             m.insert("queue_id".into(), json!(id("queue_id", queue_id)?));
             // A message with files may be left without text; the daemon checks which it is.
-            m.insert("text".into(), json!(message_or_empty(text)?));
+            m.insert("text".into(), json!(chat_text(text, true)?));
             if let Some(seen) = seen {
                 m.insert("seen".into(), json!(seen));
             }
@@ -7155,6 +7165,26 @@ mod tests {
         }
         let err = refused(json!({"code": "CHAT.QUEUE.READ", "limit": 50}));
         assert_eq!(err.details, None);
+    }
+
+    #[test]
+    fn chat_ops_forward_over_limit_text_to_daemon_for_coded_refusal() {
+        let over_limit = "a".repeat(8001);
+        for payload in [
+            json!({"op": "orc_chat", "project_id": "p", "text": over_limit}),
+            json!({"op": "orc_queue_enqueue", "project_id": "p", "text": over_limit}),
+            json!({"op": "orc_queue_edit", "project_id": "p", "queue_id": "q1", "text": over_limit}),
+        ] {
+            let (_method, params) = plan(&op(payload).unwrap()).expect(
+                "daemon_ops must forward >8000-char chat text so tammad returns CHAT.TEXT.TOO_LONG",
+            );
+            assert_eq!(params["text"].as_str().unwrap().len(), 8001);
+        }
+        assert!(
+            plan(&op(json!({"op": "orc_chat", "project_id": "p", "text": "   "})).unwrap())
+                .is_err()
+        );
+        assert!(plan(&op(json!({"op": "orc_queue_edit", "project_id": "p", "queue_id": "q1", "text": "ok\0bad"})).unwrap()).is_err());
     }
 
     #[test]

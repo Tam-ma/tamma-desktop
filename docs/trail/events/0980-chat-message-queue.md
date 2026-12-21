@@ -80,7 +80,10 @@ Nine of twelve UI and draft tests failed with main's `Composer.svelte` and `ui.s
   query, the expression gets that column's affinity and SQLite scans the whole index; a unary `+`
   on the column keeps it a seek. Assert `SEARCH … (<expr>=?)`, not just the index name.
 - A limit that appears in UI text belongs to the daemon: send it with the refusal, so the two
-  never disagree.
+  never disagree. Cross-model review found `daemon_ops.rs` still enforced 8,000 chars locally
+  with `DAEMON_OP.INVALID`, making `CHAT.TEXT.TOO_LONG` unreachable from Desktop; chat ops now
+  forward up to a transport ceiling so `tammad` returns `CHAT.TEXT.TOO_LONG` with `limit`, and
+  `act-sites.v1.json` / `ACT-SITES.md` were re-blessed after the `*_written` refactors.
 - A stamp of what the person saw must come from the screen they acted on. Reading it after the
   click can include a question that arrived in between.
 - A test that counts calls to a shared hook races the daemon's startup recovery, which calls the
