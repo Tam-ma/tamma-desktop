@@ -573,6 +573,10 @@ fn held_tool_call_storage_error_stops_automatic_approvals_until_a_write_succeeds
     };
     let notes = |kind: &str| notes_in(kind, &row.workflow_id);
 
+    // The failed record must be tried until the store recovers, however long the asks below
+    // take: the writer parks a record after 20 failed tries (about 5 s), which a slow runner
+    // reaches before recovery (#1033). Parking has its own tests.
+    wf.set_held_record_attempts_for_tests(u32::MAX);
     wf.fail_held_records_for_tests(true);
     // The allow the rules already gave stands; its record's write fails afterwards.
     let res = wf
