@@ -85,6 +85,9 @@ pub struct DaemonConfig {
     /// Hosted Lawh app origin (`TAMMA_LAWH_URL`, https; loopback http for tests). `None`: no
     /// hosted mirror, signed-in people use this computer's Lawh only.
     pub lawh_hosted_origin: Option<String>,
+    /// Where the published flow definitions come from ([`crate::flow_store`]). `None` in test
+    /// binaries, so no test asks the live store: no flows unless the test provides them.
+    pub flow_store: Option<crate::flow_store::FlowStoreConfig>,
     /// Tamma Saqr settings (default `TAMMA_HOME/saqr`). Authorized remote commands commit
     /// to the event store under the device's remote principal.
     pub saqr: tamma_saqr::SaqrConfig,
@@ -346,6 +349,11 @@ impl DaemonConfig {
             },
             lawh_sign_in_required: !test_harness,
             lawh_hosted_origin: crate::ipc::lawh_hosted::configured_origin(),
+            flow_store: (!test_harness).then(|| {
+                crate::flow_store::FlowStoreConfig::from_env(
+                    std::env::var(crate::flow_store::ADDRESS_ENV).ok(),
+                )
+            }),
             saqr: tamma_saqr::SaqrConfig::new(state_root.path().join("saqr")),
             native: tamma_computer_use::RuntimeConfig::new(state_root.path().join("native")),
             native_consent_executable: None,
@@ -993,10 +1001,15 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     if let Some(host) = &state.saqr {
         let _ = host.state.set(Arc::downgrade(&state));
     }
-    let workflow_background = state
-        .workflows
-        .clone()
-        .map(|wf| start_workflow_background(wf, config.schedule_tick, shutdown.clone()));
+    let workflow_background = match state.workflows.clone() {
+        Some(wf) => {
+            let saved = config.state_root.path().join("flows");
+            let store = config.flow_store.as_ref().map(|store| (store, saved));
+            let stop = shutdown.clone();
+            Some(start_workflow_background(wf, store, config.schedule_tick, stop).await)
+        }
+        None => None,
+    };
     // GitHub App updates run with the other background work (bindings and the event poll; no
     // network at all until the person connects GitHub).
     if let (Some(github), Some(_)) = (&state.github, config.schedule_tick) {
@@ -1763,16 +1776,23 @@ async fn open_threads(
     }
 }
 
-/// Restart recovery (outbox redelivery, resident orc boot, unknown schedule claims, acceptance
-/// redelivery, resuming interrupted workflows) and the schedule ticker, both off the request
-/// path. The returned task ends once recovery is done and, after shutdown, the ticker has
-/// stopped: the drain waits for it, so nothing of this daemon still works on the state root
-/// (or sends a run's cancel again) after the lock is released.
-fn start_workflow_background(
+/// The saved flows and the checks of their `store` (with the folder they are saved in), then
+/// restart recovery (outbox redelivery, resident orc boot, unknown schedule claims, acceptance
+/// redelivery, resuming interrupted workflows) and the schedule ticker, all off the request
+/// path. The returned task ends once recovery is done and, after shutdown, the ticker and the
+/// flow checks have stopped: the drain waits for it, so nothing of this daemon still works on the
+/// state root (or sends a run's cancel again) after the lock is released.
+pub(crate) async fn start_workflow_background(
     wf: Arc<tamma_workflows::Workflows>,
+    store: Option<(&crate::flow_store::FlowStoreConfig, PathBuf)>,
     tick: Option<Duration>,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
+    // The saved flows are in place before the workflows recover: a recovery may start one.
+    let flows = match store {
+        Some((store, saved)) => crate::flow_store::Flows::open(store, saved, wf.clone()).await,
+        None => None,
+    };
     let recovering = wf.clone();
     let recovery = tokio::task::spawn_blocking(move || match recovering.recover() {
         Ok(report) => tracing::info!(%report, "workflow runtime recovered"),
@@ -1783,7 +1803,8 @@ fn start_workflow_background(
             let _ = recovery.await;
         });
     };
-    tokio::spawn(async move {
+    let checks = flows.map(|flows| flows.start(shutdown.clone()));
+    let ticks = async move {
         let _ = recovery.await;
         // A shutdown that came while recovery ran stops here: no tick after it.
         if shutdown.is_cancelled() {
@@ -1818,6 +1839,12 @@ fn start_workflow_background(
                     .await;
                 }
             }
+        }
+    };
+    tokio::spawn(async move {
+        ticks.await;
+        if let Some(checks) = checks {
+            let _ = checks.await;
         }
     })
 }
@@ -2124,8 +2151,8 @@ async fn serve(
     // sign-in still waiting.
     let mcp = state.mcp_servers.clone();
     let _ = tokio::task::spawn_blocking(move || mcp.shutdown()).await;
-    // Restart recovery and the schedule ticker finish first (the ticker stops at shutdown), so
-    // they neither write the stores nor call out once this daemon has stopped.
+    // Restart recovery, the schedule ticker and the flow checks finish first (the last two stop
+    // at shutdown), so they neither write the stores nor call out once this daemon has stopped.
     if let Some(mut background) = workflow_background {
         if tokio::time::timeout(config.drain_timeout, &mut background)
             .await
@@ -2134,7 +2161,9 @@ async fn serve(
             // Abort rather than detach: the task must not go on into the ticker once the
             // stores are closed (a blocking step already running can't be stopped).
             background.abort();
-            tracing::warn!("workflow recovery or a schedule tick still running at shutdown");
+            tracing::warn!(
+                "workflow recovery, a schedule tick or a flow check still running at shutdown"
+            );
         }
     }
     // Deliver any committed workflow events before the store closes (the rest redeliver at

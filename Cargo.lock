@@ -3999,6 +3999,7 @@ name = "tamma-workflows"
 version = "0.1.68"
 dependencies = [
  "base64 0.22.1",
+ "ed25519-dalek",
  "hex",
  "jsonschema",
  "nix 0.28.0",
@@ -4039,6 +4040,7 @@ dependencies = [
 name = "tammad"
 version = "0.1.68"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "core-foundation 0.10.1",
  "ed25519-dalek",
@@ -4054,6 +4056,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "rustix",
+ "rustls",
  "security-framework 3.7.0",
  "security-framework-sys",
  "serde",

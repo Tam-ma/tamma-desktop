@@ -52,6 +52,8 @@ pub const DISABLED_EVENT: &str = "SHARED_FLOW.DEFINITION.DISABLED";
 
 /// Where a run's input keeps the flow version it started with.
 pub const PINNED_VERSION: &str = "flow_version";
+/// Where a run's input keeps the sha256 of that version's file.
+pub const PINNED_SHA256: &str = "flow_sha256";
 
 /// The engine API version: it rises whenever the engine adds or changes an action, a node
 /// kind, an event shape or the definition schema. A definition names the lowest it needs
@@ -234,6 +236,9 @@ pub struct SharedFlow {
     pub description: String,
     pub triggers: BTreeMap<String, TriggerRule>,
     pub stages: Vec<StageDef>,
+    /// The sha256 of the file it was loaded from, kept with each run.
+    #[serde(skip)]
+    pub sha256: String,
 }
 
 impl SharedFlow {
@@ -464,6 +469,10 @@ pub struct Broken {
 pub struct Loaded {
     pub flows: Vec<SharedFlow>,
     pub broken: Vec<Broken>,
+    /// Flows whose chosen version is not on this computer yet.
+    pub downloading: std::collections::BTreeSet<String>,
+    /// No flow index was ever taken on this computer: every flow is missing, not one.
+    pub no_index: bool,
 }
 
 impl Loaded {
@@ -473,6 +482,17 @@ impl Loaded {
             .iter()
             .filter(|f| f.id == id)
             .max_by_key(|f| f.version)
+    }
+
+    /// Why there is no flow `id`, as a start answers it.
+    fn absent(&self, id: &str) -> &'static str {
+        if self.downloading.contains(id) {
+            "flow_downloading"
+        } else if self.no_index {
+            "flows_not_fetched"
+        } else {
+            "flow_unavailable"
+        }
     }
 
     pub fn broken(&self, id: &str) -> Option<&Broken> {
@@ -579,7 +599,10 @@ pub fn load(files: &[(&str, &str)]) -> Loaded {
     let mut loaded = Loaded::default();
     for (id, text) in files {
         match check(id, text) {
-            Ok(flow) => loaded.flows.push(flow),
+            Ok(mut flow) => {
+                flow.sha256 = flow_tooling::hex_sha256(text.as_bytes());
+                loaded.flows.push(flow);
+            }
             Err(reason) => loaded.broken.push(Broken {
                 id: (*id).to_owned(),
                 version: serde_json::from_str(text)
@@ -1058,6 +1081,20 @@ impl Workflows {
         *crate::service::lock(&self.shared_flows) = Arc::new(flows);
     }
 
+    /// The flow versions unfinished runs started with, as `(id, version)`.
+    pub fn flow_versions_in_use(&self) -> Result<std::collections::BTreeSet<(String, String)>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT definition_id, json_extract(params, '$.input.{PINNED_VERSION}')
+                 FROM workflows
+                 WHERE status IN ('running', 'waiting', 'escalated')
+                   AND json_extract(params, '$.input.{PINNED_VERSION}') IS NOT NULL"
+            ))?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// The shared flow definitions the host provided.
     pub fn shared_flows(&self) -> Arc<Loaded> {
         crate::service::lock(&self.shared_flows).clone()
@@ -1169,7 +1206,8 @@ impl Workflows {
                         "project_id": project_id,
                         "repo_path": folder.to_string_lossy(),
                         // The run pins the version it starts with.
-                        "input": {"trigger": trigger, PINNED_VERSION: flow.version.to_string()},
+                        "input": {"trigger": trigger, PINNED_VERSION: flow.version.to_string(),
+                                  PINNED_SHA256: flow.sha256},
                         // Driven below, outside the lock, so a trigger arriving meanwhile sees it.
                         "wait": false,
                     }),
@@ -1195,7 +1233,7 @@ impl Workflows {
             return Ok(json!({
                 "flow_id": flow_id,
                 "skipped": true,
-                "reason": "flow_unavailable",
+                "reason": flows.absent(flow_id),
                 "workflow_id": null,
             }));
         };

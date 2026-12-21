@@ -1,0 +1,14 @@
+{
+  "keys": [
+    {
+      "key_id": "flows-2026-12-a",
+      "public_key": "TQg9y1XYHoBiKWKuxum9g3ovFEMS80cTDcwdbcf9MSs",
+      "use": "current"
+    },
+    {
+      "key_id": "flows-2026-12-b",
+      "public_key": "7-QwBtdhQY_d6PTLmHY9NhNA62BAFLf7vkT6wJKbD7U",
+      "use": "next"
+    }
+  ]
+}

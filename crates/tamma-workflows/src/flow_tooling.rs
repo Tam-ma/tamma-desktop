@@ -373,7 +373,7 @@ pub fn needed_bump(old: &SharedFlow, new: &SharedFlow) -> Bump {
     Bump::Patch
 }
 
-fn hex_sha256(bytes: &[u8]) -> String {
+pub(crate) fn hex_sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
@@ -535,7 +535,7 @@ fn read_dir_sorted(dir: &Path) -> Result<Vec<std::fs::DirEntry>, CheckError> {
 }
 
 /// Whether `id` is a flow id, by the format schema's own rule.
-fn is_flow_id(id: &str) -> bool {
+pub(crate) fn is_flow_id(id: &str) -> bool {
     static V: OnceLock<jsonschema::Validator> = OnceLock::new();
     V.get_or_init(|| {
         jsonschema::validator_for(&schema_validator().0["properties"]["id"])
@@ -579,10 +579,7 @@ fn walk(
                 .strip_suffix(".json")
                 .and_then(|v| FlowVersion::try_from(v.to_owned()).ok());
             match version {
-                // A linked version file is not one: do not follow symlinks outside the checked folder.
-                Some(v) if file.file_type().is_ok_and(|t| t.is_file()) => {
-                    found.push((name.clone(), v, file.path()))
-                }
+                Some(v) if file.path().is_file() => found.push((name.clone(), v, file.path())),
                 _ => stray(format!("{name}/{file_name}")),
             }
         }
@@ -595,17 +592,12 @@ fn walk(
 }
 
 fn read_capped(path: &Path, cap: usize) -> Result<Option<Vec<u8>>, CheckError> {
-    use std::io::Read as _;
     let err = |e: std::io::Error| CheckError(format!("cannot read {}: {e}", path.display()));
-    let file = std::fs::File::open(path).map_err(err)?;
-    let mut buf = Vec::new();
-    file.take((cap as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(err)?;
-    if buf.len() > cap {
+    let len = std::fs::metadata(path).map_err(err)?.len();
+    if len > cap as u64 {
         return Ok(None);
     }
-    Ok(Some(buf))
+    std::fs::read(path).map(Some).map_err(err)
 }
 
 /// Checks the definitions in `folders` (merged) against what `against` says was published.
@@ -898,8 +890,8 @@ fn published(against: &[Against]) -> Result<BTreeMap<(String, FlowVersion), Stri
                 }
                 let mut map = BTreeMap::new();
                 for (id, version, path) in found {
-                    let bytes = read_capped(&path, MAX_VERSION_BYTES)?
-                        .ok_or_else(|| CheckError(format!("{} is too large", path.display())))?;
+                    let bytes = std::fs::read(&path)
+                        .map_err(|e| CheckError(format!("cannot read {}: {e}", path.display())))?;
                     map.insert((id, version), hex_sha256(&bytes));
                 }
                 map
