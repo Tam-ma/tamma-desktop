@@ -3,6 +3,8 @@
 #![allow(clippy::disallowed_types)]
 #[path = "support/foreign_env.rs"]
 mod foreign_env;
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,7 +32,7 @@ fn classify_fixture(
 }
 
 fn ctx() -> MatchContext {
-    MatchContext::for_run("/workspace/worktrees/run-1")
+    walk_budget::for_run("/workspace/worktrees/run-1")
         .with_project_root("/workspace")
         .with_scratch_root("/workspace/scratch/run-1")
         .with_home_dir("/home/dev")
@@ -344,7 +346,7 @@ fn h9_globs_bash32_dot_wildcards_zsh_groups_extglob_and_qualifiers() {
     std::fs::write(run.join("src/x.rs"), "fn main() {}\n").unwrap();
     symlink(home.join(".zshrc"), run.join("src/a/zrc")).unwrap();
 
-    let c = MatchContext::for_run(&run)
+    let c = walk_budget::for_run(&run)
         .with_project_root(&proj)
         .with_home_dir(&home)
         .with_log_fallbacks(false);
