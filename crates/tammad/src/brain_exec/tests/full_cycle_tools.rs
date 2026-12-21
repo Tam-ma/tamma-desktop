@@ -29,11 +29,15 @@ fn plan_directive() -> StepDirective {
             tier: ModelTier::Frontier,
             allowed_tools: tools(&["read", "grep", "glob"]),
             max_turns: Some(24),
+            skill: None,
         }],
         max_retries: 2,
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
     }
 }
 
@@ -280,6 +284,7 @@ async fn lite_plan_directive_selects_codex_only_account_end_to_end() {
         tier: ModelTier::Frontier,
         allowed_tools: tools(&["read_file", "search"]),
         max_turns: None,
+        skill: None,
     }];
     let cancel = tokio_util::sync::CancellationToken::new();
     let ctx = StepContext {
@@ -312,6 +317,7 @@ async fn brain_step_without_max_turns_forwards_none_so_no_turn_cap_is_passed() {
         tier: ModelTier::Frontier,
         allowed_tools: tools(&["read", "grep", "glob"]),
         max_turns: None,
+        skill: None,
     }];
     let cancel = tokio_util::sync::CancellationToken::new();
     let ctx = StepContext {
@@ -637,11 +643,31 @@ async fn held_edit_preserves_matrix_action_and_strictest_level_across_targets() 
     let _ = handler
         .policy
         .classify("", "", handler.scope.as_deref(), &src_req);
+    // An allow is answered first and its record written after; a refusal is written before it
+    // is answered. The writer is held, as on a slow runner, so the allow's record is still
+    // queued here; the test waits for it before the next call, so the audits below read back
+    // in call order.
+    w.wf.pause_held_records_for_tests(true);
     let (dec_src, _) = handler.decide_outside_allowlist(&src_req, &violation, &ApprovalGate::new());
     assert!(
         dec_src.is_allow(),
         "src edit at 25 <= dial 50 should allow on writing step: {dec_src:?}"
     );
+    assert_eq!(
+        w.wf.queued_held_records_for_tests(),
+        1,
+        "the allow's record waits for the writer"
+    );
+    w.wf.pause_held_records_for_tests(false);
+    let written_by = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while w.wf.queued_held_records_for_tests() > 0 {
+        assert!(
+            std::time::Instant::now() < written_by,
+            "the allow's record was never written"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(held_audit_payloads(&w).len(), 1);
 
     // 2) CI workflow edit -> `fs.write.ci` (70 > dial 50) -> NOT allowed at 25!
     let ci_req = tamma_providers::driver::ApprovalRequest {
@@ -1537,20 +1563,28 @@ async fn driver_to_decision_on_tracked_15k_repo_with_pinned_cargo_check_is_recor
 }
 
 /// R6-P1-5: `tool_allowlist::decide` for a Codex `shell` call MUST NOT block synchronously on
-/// `allowlist_read_policy` before the timed worker starts: both an unrelated 1,250 ms writer
-/// commit AND a slow `allowlist_read_policy` implementation stay bounded by `approval_timeout`.
+/// `allowlist_read_policy` before the timed worker starts: both an unrelated writer holding the
+/// database AND a slow `allowlist_read_policy` implementation stay bounded by `approval_timeout`.
+/// "Bounded" is shown by order, not by a clock: each stall is held until `decide` has answered,
+/// and is checked to be still held then. A `decide` that waited for one could not answer first
+/// (the holds end after 60 s only so such a regression fails instead of hanging).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_shell_allowlist_bounds_live_policy_read_under_one_deadline() {
-    use std::sync::Barrier;
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::{mpsc, Barrier, Mutex};
+    use std::time::Duration;
     use tamma_providers::driver::{
         ApprovalDecision, ApprovalHandler, ApprovalRequest, TurnExecutionContext,
     };
     use tamma_providers::tool_actions::ToolSet;
     use tamma_providers::tool_allowlist;
+    const HOLD: Duration = Duration::from_secs(60);
 
-    // 1) Real `BrainStepApprovals` with an unrelated writer holding `workflows.sqlite` for 1,250 ms
-    //    and a 75 ms `approval_timeout`: must NOT wait 1.30 s behind the writer.
+    // 1) Real `BrainStepApprovals` with an unrelated writer holding `workflows.sqlite` until
+    //    `decide` has answered, and a 75 ms `approval_timeout`: must NOT wait behind the writer.
+    //    The live-policy read itself goes through the store's dedicated WAL `read_conn`, which
+    //    the writer never blocks: this hold guards `decide`'s writer paths only. Part 2 holds
+    //    the policy read.
     {
         let w = world().await;
         w.wf.governance_dial_set(json!({"value": 75}), "local:test")
@@ -1561,11 +1595,15 @@ async fn codex_shell_allowlist_bounds_live_policy_read_under_one_deadline() {
         let db_path = w.workflows_db.clone();
         let acquired = Arc::new(Barrier::new(2));
         let acq_c = Arc::clone(&acquired);
+        let (release, held) = mpsc::channel::<()>();
+        let writer_released = Arc::new(AtomicBool::new(false));
+        let released_c = Arc::clone(&writer_released);
         let ext_writer = std::thread::spawn(move || {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
             acq_c.wait();
-            std::thread::sleep(Duration::from_millis(1250));
+            let _ = held.recv_timeout(HOLD);
+            released_c.store(true, SeqCst);
             conn.execute_batch("ROLLBACK;").unwrap();
         });
         acquired.wait();
@@ -1605,22 +1643,25 @@ async fn codex_shell_allowlist_bounds_live_policy_read_under_one_deadline() {
             tool_set: Some(ToolSet::Codex),
         };
         let read_only = tools(&["Read", "Grep", "Glob"]);
-        let t0 = Instant::now();
         let dec = tool_allowlist::decide(&exec, Some(&read_only), Some(&repo_root), &req);
-        let wall = t0.elapsed();
-        assert!(!dec.is_allow(), "expected Deny, got {dec:?}");
         assert!(
-            wall < Duration::from_millis(300),
-            "Codex shell allowlist must NOT wait 1.25 s behind an unrelated writer (took {wall:?})"
+            !writer_released.load(SeqCst),
+            "Codex shell allowlist waited behind an unrelated writer"
         );
+        assert!(!dec.is_allow(), "expected Deny, got {dec:?}");
+        drop(release);
         ext_writer.join().unwrap();
         inproc_writer.join().unwrap();
     }
 
-    // 2) Handler whose `allowlist_read_policy` itself stalls 1,250 ms: bounded by `approval_timeout`
-    //    from gate entry, discarding the late result!
+    // 2) Handler whose `allowlist_read_policy` itself stalls until `decide` has answered: bounded
+    //    by `approval_timeout` from gate entry, discarding the late result!
     {
-        struct SlowPolicyHandler;
+        struct SlowPolicyHandler {
+            started: Mutex<mpsc::Sender<()>>,
+            held: Mutex<mpsc::Receiver<()>>,
+            finished: Arc<AtomicBool>,
+        }
         impl ApprovalHandler for SlowPolicyHandler {
             fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
                 ApprovalDecision::AllowOnce
@@ -1629,13 +1670,30 @@ async fn codex_shell_allowlist_bounds_live_policy_read_under_one_deadline() {
                 &self,
                 _req: &ApprovalRequest,
             ) -> Option<(tamma_providers::approvals::ReadPolicy, Option<PathBuf>)> {
-                std::thread::sleep(Duration::from_millis(1250));
+                let _ = self
+                    .started
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .send(());
+                let _ = self
+                    .held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv_timeout(HOLD);
+                self.finished.store(true, SeqCst);
                 Some((tamma_providers::approvals::ReadPolicy::default(), None))
             }
         }
+        let (release, held) = mpsc::channel::<()>();
+        let (started, read_started) = mpsc::channel::<()>();
+        let read_finished = Arc::new(AtomicBool::new(false));
         let exec = TurnExecutionContext::default()
             .with_approval_timeout(Duration::from_millis(75))
-            .with_approvals(Arc::new(SlowPolicyHandler));
+            .with_approvals(Arc::new(SlowPolicyHandler {
+                started: Mutex::new(started),
+                held: Mutex::new(held),
+                finished: Arc::clone(&read_finished),
+            }));
         let req = ApprovalRequest {
             request_id: "r-codex-slow-policy".into(),
             tool_name: "shell".into(),
@@ -1645,17 +1703,21 @@ async fn codex_shell_allowlist_bounds_live_policy_read_under_one_deadline() {
             tool_set: Some(ToolSet::Codex),
         };
         let read_only = tools(&["Read", "Grep", "Glob"]);
-        let t0 = Instant::now();
         let dec = tool_allowlist::decide(&exec, Some(&read_only), None, &req);
-        let wall = t0.elapsed();
+        assert!(
+            !read_finished.load(SeqCst),
+            "decide waited for the slow allowlist_read_policy"
+        );
         assert!(
             !dec.is_allow(),
             "timed-out slow allowlist_read_policy must deny: {dec:?}"
         );
-        assert!(
-            wall < Duration::from_millis(300),
-            "slow allowlist_read_policy must be bounded by 75 ms timeout (took {wall:?})"
-        );
+        // The read did begin (on the timed worker): a `decide` that skipped it would also
+        // answer before it finished, and prove nothing.
+        read_started
+            .recv_timeout(HOLD)
+            .expect("decide never started the slow allowlist_read_policy");
+        drop(release);
     }
 }
 
@@ -1701,11 +1763,14 @@ async fn held_early_denials_are_written_before_they_are_answered() {
             },
         )
     };
-    let written =
-        |gate: &ApprovalGate| match w.wf.lookup_held_tool_decision(gate.decision_key()).unwrap() {
-            Some(HeldToolDecision::Deny { reason, .. }) => reason,
-            other => panic!("no terminal denial written: {other:?}"),
-        };
+    let written = |gate: &ApprovalGate| match w
+        .wf
+        .held_tool_decision_for_tests(gate.decision_key())
+        .unwrap()
+    {
+        Some(HeldToolDecision::Deny { reason, .. }) => reason,
+        other => panic!("no terminal denial written: {other:?}"),
+    };
 
     // A wake a workflow step may not schedule: refused, and written.
     let (req, violation) = call("ScheduleWakeup");
@@ -1761,4 +1826,157 @@ async fn held_early_denials_are_written_before_they_are_answered() {
     let gate = ApprovalGate::new();
     let _ = in_run(cancel).decide_outside_allowlist(&req, &violation, &gate);
     assert_eq!(held_denied_event(&w, gate.decision_key()).1, run_tags(&row));
+}
+
+/// D15-5 CT-5: `(architect, "network-architecture")` loads the registered skill prompt/schema
+/// into the turn input while model lookup stays strictly on canonical `architect` (ignoring
+/// `ModelTier`), and an unregistered or incompatible skill is explicitly rejected without
+/// calling the provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d15_5_skill_attaches_prompt_ignores_model_tier_and_rejects_unregistered_skill() {
+    let w = world().await;
+    // Add a second model (`haiku`) behind `opus` in `architect`'s D13 model order so we can
+    // verify #1 (`opus`) always wins regardless of `ModelTier::Fast` vs `ModelTier::Frontier`.
+    w.hub
+        .register(
+            serde_json::from_value(json!({
+                "instance_id": "fast-acct",
+                "driver": "claude",
+                "account_home": "isolated",
+                "models": ["haiku"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    w.hub
+        .set_roles(
+            serde_json::from_value(json!({
+                "roles": [
+                    {
+                        "role": "architect",
+                        "entries": [
+                            {"instance_id": "local", "model": "opus"},
+                            {"instance_id": "fast-acct", "model": "haiku"}
+                        ]
+                    },
+                    {"role": "reviewer", "entries": [{"instance_id": "local", "model": "opus"}]},
+                    {"role": "orchestrator", "entries": [{"instance_id": "local", "model": "opus"}]}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+    // 1. Registered skill `(architect, "network-architecture")` with `ModelTier::Fast`
+    //    still selects #1 in `architect`'s D13 order (`opus`) and injects the skill prompt.
+    w.account
+        .next_turn_from(|_| reply(r#"{"tasks":["Design VPC ingress"]}"#.to_owned()));
+    let exec = w.executor("acme/gridcalc#155");
+    let mut directive = plan_directive();
+    directive.role = Role::Architect;
+    directive.recommended_tier = ModelTier::Fast;
+    let call_fast = ExactCall::ProviderTurn {
+        role: Role::Architect,
+        tier: ModelTier::Fast,
+        allowed_tools: tools(&["read", "grep", "glob"]),
+        max_turns: Some(12),
+        skill: Some("network-architecture".into()),
+    };
+    directive.exact_calls = vec![call_fast.clone()];
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let ctx = StepContext {
+        run_id: "run-d15-5-fast",
+        depth: 0,
+        directive: &directive,
+        cancel: &cancel,
+    };
+    let outcome = tokio::task::block_in_place(|| exec.execute(&ctx, &call_fast));
+    assert_eq!(
+        (outcome.status, outcome.note.as_deref()),
+        (CallStatus::Succeeded, None)
+    );
+    assert_eq!(outcome.executed_role, Some(CanonicalRole::Architect));
+
+    // 2. Same role with `ModelTier::Frontier` also selects `opus`.
+    w.account
+        .next_turn_from(|_| reply(r#"{"tasks":["Design VPC ingress"]}"#.to_owned()));
+    let call_frontier = ExactCall::ProviderTurn {
+        role: Role::Architect,
+        tier: ModelTier::Frontier,
+        allowed_tools: tools(&["read", "grep", "glob"]),
+        max_turns: Some(12),
+        skill: Some("network-architecture".into()),
+    };
+    directive.recommended_tier = ModelTier::Frontier;
+    directive.exact_calls = vec![call_frontier.clone()];
+    let ctx_frontier = StepContext {
+        run_id: "run-d15-5-frontier",
+        depth: 0,
+        directive: &directive,
+        cancel: &cancel,
+    };
+    let outcome_frontier =
+        tokio::task::block_in_place(|| exec.execute(&ctx_frontier, &call_frontier));
+    assert_eq!(
+        (outcome_frontier.status, outcome_frontier.note.as_deref()),
+        (CallStatus::Succeeded, None)
+    );
+    assert_eq!(
+        outcome_frontier.executed_role,
+        Some(CanonicalRole::Architect)
+    );
+
+    let requests = w.account.requests();
+    assert_eq!(requests.len(), 2);
+    for req in &requests {
+        assert_eq!(req.model, "opus");
+        assert!(
+            req.input.contains("Attached skill: `network-architecture`"),
+            "skill prompt must be attached"
+        );
+        assert!(
+            req.input.contains("skill.network-architecture.v1"),
+            "skill output schema must be attached"
+        );
+    }
+
+    // 3. Unregistered skill is explicitly rejected BEFORE calling any provider.
+    let bad_call = ExactCall::ProviderTurn {
+        role: Role::Architect,
+        tier: ModelTier::Balanced,
+        allowed_tools: tools(&["read"]),
+        max_turns: Some(4),
+        skill: Some("unregistered-skill".into()),
+    };
+    directive.exact_calls = vec![bad_call.clone()];
+    let ctx_bad = StepContext {
+        run_id: "run-d15-5-bad",
+        depth: 0,
+        directive: &directive,
+        cancel: &cancel,
+    };
+    let blocked = tokio::task::block_in_place(|| exec.execute(&ctx_bad, &bad_call));
+    assert_eq!(blocked.status, CallStatus::Blocked);
+    assert_eq!(blocked.note.as_deref(), Some("provider_turn.unknown_skill"));
+    assert_eq!(
+        w.account.requests().len(),
+        2,
+        "unregistered skill must never dispatch a provider turn"
+    );
+
+    // 4. Role-incompatible skill (architect skill on developer) is also rejected explicitly.
+    let wrong_role_call = ExactCall::ProviderTurn {
+        role: Role::Developer,
+        tier: ModelTier::Balanced,
+        allowed_tools: tools(&["read"]),
+        max_turns: Some(4),
+        skill: Some("network-architecture".into()),
+    };
+    let blocked_role = tokio::task::block_in_place(|| exec.execute(&ctx_bad, &wrong_role_call));
+    assert_eq!(blocked_role.status, CallStatus::Blocked);
+    assert_eq!(
+        blocked_role.note.as_deref(),
+        Some("provider_turn.unknown_skill")
+    );
+    assert_eq!(w.account.requests().len(), 2);
 }

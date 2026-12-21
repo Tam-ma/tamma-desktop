@@ -771,7 +771,6 @@ impl Workflows {
         caller: &ToolCaller,
         issue: &IssueRef,
         claim: Option<&str>,
-        unless_open_on: Option<&str>,
     ) -> Result<Value> {
         let project_id = caller.project_id().to_owned();
         let asked = issue.display();
@@ -1029,7 +1028,7 @@ impl Workflows {
                     "wait": false,
                     "command_id": format!("{}-{}", row.intake_id, row.attempt),
                 });
-                // The issue gathers its requirements before planning, in the project's thread.
+                // The issue gathers its requirements before planning, in its own flow sub-thread.
                 if self.requirements_gate_enabled() {
                     let origin = if tracker == "linear" {
                         "connector"
@@ -1038,16 +1037,7 @@ impl Workflows {
                     };
                     start["requirements"] = json!({"origin": origin, "request_id": format!("{}-{}", row.intake_id, row.attempt)});
                 }
-                match unless_open_on {
-                    // A Tamma turn's own start: refused in its transaction while the thread's
-                    // requirements run is open (#529).
-                    Some(thread) => self.workflow_start_unless_requirements_open(
-                        start,
-                        &caller.principal(),
-                        thread,
-                    ),
-                    None => self.workflow_start(start, &caller.principal()),
-                }
+                self.workflow_start(start, &caller.principal())
             } else {
                 Err(WorkflowError::invalid("Starting work needs your OK."))
             };
@@ -1094,13 +1084,6 @@ impl Workflows {
                         "intake_id": row.intake_id, "state": "running", "verdict": v.kind,
                         "headline": v.headline, "workflow_id": workflow_id, "comment": comment,
                     }))
-                }
-                // Nothing started; the claim is let go below and the turn reads the refusal.
-                Err(e)
-                    if e.stable_code()
-                        == Some(crate::requirements::driver::REQUIREMENTS_OPEN_CODE) =>
-                {
-                    Err(e)
                 }
                 Err(e) => {
                     self.tx(|tx| {

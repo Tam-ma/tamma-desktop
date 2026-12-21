@@ -91,7 +91,8 @@ fn nothing_runs_by_itself_until_the_tutorial_is_finished() {
             "mcp.servers.call",
             "mcp.servers.read",
             "project.repos.find",
-            "project.repos.record"
+            "project.repos.record",
+            "worktree.status"
         ]
     );
     // Actions that can wait for a person wait (pause), rather than failing.

@@ -9,7 +9,6 @@
 
 #[cfg(test)]
 mod env_tests;
-mod model_size;
 #[cfg(test)]
 #[cfg(unix)]
 mod quiet_check_tests;
@@ -308,7 +307,6 @@ struct Inner {
     /// them signed in clears the entry. The only source of [`ProviderHub::known_signed_in`],
     /// read by the Roles append, which never runs a vendor's CLI itself.
     seen_signed_in: BTreeMap<String, (u64, String)>,
-    pending_model_hints: BTreeMap<String, model_size::Hint>,
 }
 
 /// Credential supplied at registration or replacement. Secret values are never echoed.
@@ -1378,23 +1376,6 @@ impl Episode {
             Outcome::Kept { selection, .. } => Some(selection),
             Outcome::Switched(s) => s.to.as_ref(),
             Outcome::Suspended { .. } => None,
-        }
-    }
-
-    fn explain_model(&self, events: &mut Vec<ProviderEvent>, payload: Value) {
-        if let Some(ev) = events
-            .iter_mut()
-            .find(|ev| ev.event_type == ev::ROUTING_SELECTED)
-        {
-            if let (Some(target), Value::Object(fields)) = (ev.payload.as_object_mut(), payload) {
-                target.extend(fields);
-            }
-        } else if let Some(selected) = self.selection() {
-            events.push(
-                ProviderEvent::new(ev::ROUTING_SELECTED, payload)
-                    .tag(ev::TAG_WORKFLOW, &self.workflow_id)
-                    .tag(ev::TAG_INSTANCE, &selected.instance_id),
-            );
         }
     }
 
@@ -4670,7 +4651,6 @@ struct Dispatch {
     driver: Arc<dyn crate::driver::ProviderDriver>,
     request: TurnRequest,
     fence: crate::lease::AttemptFence,
-    model_explanation: Option<Value>,
     selection: Selection,
     credential_generation: u64,
     /// Taken from durable state before a Claude resume and used only on verified success.
@@ -4792,7 +4772,6 @@ impl ProviderHub {
                 catalog_locks: BTreeMap::new(),
                 observed_cli_auth: BTreeMap::new(),
                 seen_signed_in: BTreeMap::new(),
-                pending_model_hints: BTreeMap::new(),
             }),
             layout,
             state_path,
@@ -8676,7 +8655,6 @@ impl ProviderHub {
         let route = inner.state.routes.remove(workflow_id);
         let lineage = inner.state.lineages.remove(workflow_id);
         let switch = inner.state.pending_switches.remove(workflow_id);
-        inner.pending_model_hints.remove(workflow_id);
         if route.is_none() && lineage.is_none() && switch.is_none() {
             return Ok(());
         }
@@ -8696,11 +8674,6 @@ impl ProviderHub {
             return Err(e);
         }
         let fallback = self.default_chain(&req);
-        let hint = if spec.target_instance_id.is_none() && spec.target_model.is_none() {
-            self.model_hint(&wf, &req, spec.task.as_deref().unwrap_or(""), true)
-        } else {
-            None
-        };
         let now = self.now();
         let mut inner = self.lock();
         let inner = &mut *inner;
@@ -8710,7 +8683,7 @@ impl ProviderHub {
             )));
         }
         let none = BTreeSet::new();
-        let mut e = inner.state.episode(
+        let e = inner.state.episode(
             now,
             &EpisodeInput {
                 review_authors: &[],
@@ -8735,22 +8708,9 @@ impl ProviderHub {
                 strict: false,
             },
         )?;
-        inner.pending_model_hints.remove(&wf);
-        let explanation = hint.as_ref().and_then(|h| h.apply(&mut e, &inner.state));
         self.save(inner)?;
-        if let Some(hint) = hint {
-            // Cache at most one selection per workflow and bound abandoned previews.
-            if inner.pending_model_hints.len() >= 256 {
-                inner.pending_model_hints.pop_first();
-            }
-            inner.pending_model_hints.insert(wf, hint);
-        }
-        let mut events = inner.state.episode_events(&e, now, false);
-        let mut view = e.view();
-        if let Some(payload) = explanation {
-            view["why_this_model"] = payload["why_this_model"].clone();
-            e.explain_model(&mut events, payload);
-        }
+        let events = inner.state.episode_events(&e, now, false);
+        let view = e.view();
         self.emit(events);
         Ok(view)
     }
@@ -8953,18 +8913,6 @@ impl ProviderHub {
         );
         let offer = self.offers_switch(&spec);
         let strict = spec.strict_pin && spec.model.is_some();
-        // A fast decision's model sizing never swaps a reviewer back onto the author's model,
-        // nor a pinned turn off the model it was pinned to.
-        let hint = if ranking_error.is_some()
-            || is_review(&spec)
-            || spec.strict_pin
-            || spec.model.is_some()
-            || pending.is_some()
-        {
-            None
-        } else {
-            self.model_hint(&spec.workflow_id, &req, &task, false)
-        };
         let mut budget_excluded: BTreeSet<String> = spec
             .exclude_accounts
             .iter()
@@ -9093,7 +9041,7 @@ impl ProviderHub {
                 // A review left with no reviewer is a failed turn, not a suspension: the route
                 // goes back to how it stood before this round.
                 let route_before = inner.state.routes.get(&spec.workflow_id).cloned();
-                let (mut e, dispatched_switch) = match inner.state.episode(
+                let (e, dispatched_switch) = match inner.state.episode(
                     now,
                     &episode_input!(switched_pin
                         .or_else(|| pin.as_ref().map(|(i, m)| (i.as_str(), m.as_str())))),
@@ -9115,12 +9063,6 @@ impl ProviderHub {
                     }
                     Err(err) => return Err(err),
                 };
-                let explanation = hint.as_ref().and_then(|h| h.apply(&mut e, &inner.state));
-                if let (Some(h), Some(payload)) = (&hint, &explanation) {
-                    if h.changed_outcome(payload) {
-                        h.report_change(self.decisions.as_ref());
-                    }
-                }
                 if !dispatched_switch && pin.is_none() {
                     if let Some(route) = inner.state.routes.get_mut(&spec.workflow_id) {
                         route.stage_id.clone_from(&spec.stage_id);
@@ -9485,9 +9427,6 @@ impl ProviderHub {
                         .tag(ev::TAG_INSTANCE, inst.instance_id.as_str()),
                     );
                 }
-                if let Some(payload) = &explanation {
-                    e.explain_model(&mut events, payload.clone());
-                }
                 let local_server = self.local_test_server_enabled();
                 let tools_enabled = spec.allowed_tools.as_deref() != Some(&[]);
                 let launched_model = inst
@@ -9596,7 +9535,6 @@ impl ProviderHub {
                     selection,
                     credential_generation: inst.credential_generation,
                     prior_watermark,
-                    model_explanation: explanation,
                     started_at_ms: self.now(),
                     started: std::time::Instant::now(),
                     person_wait_ms: 0,
@@ -9799,11 +9737,7 @@ impl ProviderHub {
                         },
                         now,
                     );
-                    let v = self.settle_success(inner, &spec, &dispatch, outcome, now)?;
-                    let mut v = v;
-                    if let Some(payload) = dispatch.model_explanation {
-                        v["why_this_model"] = payload["why_this_model"].clone();
-                    }
+                    let mut v = self.settle_success(inner, &spec, &dispatch, outcome, now)?;
                     attempts.push(json!({"instance_id": dispatch.selection.instance_id, "outcome": "completed"}));
                     if let Some(o) = v.as_object_mut() {
                         o.insert("attempts".into(), json!(attempts));
@@ -10163,10 +10097,6 @@ impl ProviderHub {
             )
             .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
             .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
-        if let Some(payload) = &d.model_explanation {
-            completed.payload["why_this_model"] = payload["why_this_model"].clone();
-            completed.payload["operation_id"] = payload["operation_id"].clone();
-        }
         let models = attach_finish_cost_and_models(&mut completed.payload, &record, d, &inst);
         let review = inner.state.review_check(
             &inst,

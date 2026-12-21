@@ -4,6 +4,8 @@
 
 #[path = "support/foreign_env.rs"]
 mod foreign_env;
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use std::path::PathBuf;
 use tamma_decide::matrix::host_disk::{hermetic_env, HermeticEnv};
 use tamma_decide::matrix::{
@@ -47,7 +49,7 @@ impl Fixture {
     }
 
     fn ctx(&self, sandbox_verified: bool, private_tmp_mounted: bool) -> MatchContext {
-        MatchContext::for_run(&self.wt)
+        walk_budget::for_run(&self.wt)
             .with_scratch_root(&self.scratch)
             .with_state_root(&self.state_root)
             .with_test_commands(vec![
@@ -713,7 +715,7 @@ fn state_root_carveout_accepts_managed_worktree_only() {
         (setup_logs.clone(), setup_logs.join("wt.log")),
         (dotdot_wt, f.wt.join("index.js")),
     ] {
-        let bad_ctx = MatchContext::for_run(&bad_root)
+        let bad_ctx = walk_budget::for_run(&bad_root)
             .with_state_root(&f.state_root)
             .with_log_fallbacks(false);
         assert_eq!(
@@ -731,7 +733,7 @@ fn state_root_carveout_accepts_managed_worktree_only() {
     {
         let wt_alias = worktrees_dir.join("wt-alias");
         std::os::unix::fs::symlink(&f.wt, &wt_alias).unwrap();
-        let alias_run_ctx = MatchContext::for_run(&wt_alias)
+        let alias_run_ctx = walk_budget::for_run(&wt_alias)
             .with_state_root(&f.state_root)
             .with_log_fallbacks(false);
         assert_eq!(
@@ -742,7 +744,7 @@ fn state_root_carveout_accepts_managed_worktree_only() {
 
         let scratch_alias = worktrees_dir.join("scratch").join("scratch-alias");
         std::os::unix::fs::symlink(&f.scratch, &scratch_alias).unwrap();
-        let alias_scratch_ctx = MatchContext::for_run(&f.wt)
+        let alias_scratch_ctx = walk_budget::for_run(&f.wt)
             .with_scratch_root(&scratch_alias)
             .with_state_root(&f.state_root)
             .with_log_fallbacks(false);
@@ -767,7 +769,7 @@ fn state_root_carveout_accepts_managed_worktree_only() {
             .any(|c| matches!(c, std::path::Component::ParentDir)),
         "dotdot_scratch must preserve `..` component on all platforms"
     );
-    let dotdot_scratch_ctx = MatchContext::for_run(&f.wt)
+    let dotdot_scratch_ctx = walk_budget::for_run(&f.wt)
         .with_scratch_root(&dotdot_scratch)
         .with_state_root(&f.state_root)
         .with_log_fallbacks(false);
@@ -789,7 +791,7 @@ fn state_root_carveout_accepts_managed_worktree_only() {
     let ev_file = evidence_dir.join("checks.txt");
     std::fs::write(&ev_file, "ok\n").unwrap();
     let ev_file_simplified = tamma_core::paths::simplified(&ev_file).to_path_buf();
-    let ev_ctx = MatchContext::for_run(&f.wt)
+    let ev_ctx = walk_budget::for_run(&f.wt)
         .with_state_root(&f.state_root)
         .with_read_roots([evidence_dir.clone()])
         .with_log_fallbacks(false);
@@ -836,7 +838,7 @@ fn state_root_carveout_accepts_managed_worktree_only() {
     );
 
     // Non-evidence read_root under `state_root` and `..` evidence spelling must NOT get `fs.read` (1).
-    let bad_workflows_rr = MatchContext::for_run(&f.wt)
+    let bad_workflows_rr = walk_budget::for_run(&f.wt)
         .with_state_root(&f.state_root)
         .with_read_roots([workflows_dir.clone()])
         .with_log_fallbacks(false);
@@ -861,7 +863,7 @@ fn state_root_carveout_accepts_managed_worktree_only() {
             .any(|c| matches!(c, std::path::Component::ParentDir)),
         "dotdot_ev must preserve `..` component on all platforms"
     );
-    let dotdot_ev_ctx = MatchContext::for_run(&f.wt)
+    let dotdot_ev_ctx = walk_budget::for_run(&f.wt)
         .with_state_root(&f.state_root)
         .with_read_roots([dotdot_ev])
         .with_log_fallbacks(false);
@@ -875,7 +877,7 @@ fn state_root_carveout_accepts_managed_worktree_only() {
     {
         let ev_alias = workflows_dir.join("runs").join("run-1").join("ev-alias");
         std::os::unix::fs::symlink(&evidence_dir, &ev_alias).unwrap();
-        let alias_ev_ctx = MatchContext::for_run(&f.wt)
+        let alias_ev_ctx = walk_budget::for_run(&f.wt)
             .with_state_root(&f.state_root)
             .with_read_roots([ev_alias])
             .with_log_fallbacks(false);
@@ -1035,7 +1037,7 @@ fn managed_chat_attachments_read_root_allows_reads_only_and_rejects_escapes() {
     std::fs::write(&att_file, "long pasted log\n").unwrap();
     let att_file_simplified = tamma_core::paths::simplified(&att_file);
 
-    let ctx = MatchContext::for_run(&f.wt)
+    let ctx = walk_budget::for_run(&f.wt)
         .with_state_root(&f.state_root)
         .with_read_roots([att_dir.clone()])
         .with_log_fallbacks(false);
@@ -1061,7 +1063,7 @@ fn managed_chat_attachments_read_root_allows_reads_only_and_rejects_escapes() {
     );
 
     // Parent `attachments` dir (without project segment) and `..` spelling must NOT get fs.read.
-    let bad_parent_ctx = MatchContext::for_run(&f.wt)
+    let bad_parent_ctx = walk_budget::for_run(&f.wt)
         .with_state_root(&f.state_root)
         .with_read_roots([workflows_dir.join("attachments")])
         .with_log_fallbacks(false);
@@ -1076,7 +1078,7 @@ fn managed_chat_attachments_read_root_allows_reads_only_and_rejects_escapes() {
         .join("proj-1")
         .join("..")
         .join("proj-1");
-    let dotdot_ctx = MatchContext::for_run(&f.wt)
+    let dotdot_ctx = walk_budget::for_run(&f.wt)
         .with_state_root(&f.state_root)
         .with_read_roots([dotdot_att])
         .with_log_fallbacks(false);
@@ -1090,7 +1092,7 @@ fn managed_chat_attachments_read_root_allows_reads_only_and_rejects_escapes() {
     {
         let alias = workflows_dir.join("attachments").join("proj-alias");
         std::os::unix::fs::symlink(&att_dir, &alias).unwrap();
-        let alias_ctx = MatchContext::for_run(&f.wt)
+        let alias_ctx = walk_budget::for_run(&f.wt)
             .with_state_root(&f.state_root)
             .with_read_roots([alias])
             .with_log_fallbacks(false);
