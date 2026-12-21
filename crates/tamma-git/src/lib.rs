@@ -66,8 +66,8 @@ pub use runner::{Git, ResolvedRef};
 pub use setup::{port_base, SetupNotifier, SetupPlan, SetupResolver, SetupStatus};
 pub use sync::BranchSyncOutcome;
 pub use worktrees::{
-    dir_size_excluding_git, ready_to_merge_message, CreateRequest, Landing, MergeBack,
-    RemoveOptions, RemoveOutcome, RootBlock, RootUpdate, WorktreeSize, WorktreeStatus,
+    dir_size_excluding_git, ready_to_merge_message, CreateOptions, CreateRequest, Landing,
+    MergeBack, RemoveOptions, RemoveOutcome, RootBlock, RootUpdate, WorktreeSize, WorktreeStatus,
     MAX_SIZE_WALK_ENTRIES,
 };
 
@@ -79,6 +79,16 @@ use registry::{Layout, Manifest};
 pub enum FailPoint {
     /// Return right after `git worktree add` succeeded, before the registry is finalized.
     AfterWorktreeAdd,
+}
+
+/// A callback a test runs at one moment of a checkout (see [`WorkspaceConfig`]).
+#[derive(Clone)]
+pub struct TestHook(pub std::sync::Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for TestHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestHook")
+    }
 }
 
 /// Workspace limits and location.
@@ -96,6 +106,18 @@ pub struct WorkspaceConfig {
     pub max_diff_rows_per_file: usize,
     #[doc(hidden)]
     pub fail_point: Option<FailPoint>,
+    /// Tests only: runs after the first inside-the-folder check (and the origin fetch), just
+    /// before the repository lock and the check made again under it.
+    #[doc(hidden)]
+    pub before_locked_inside_check: Option<TestHook>,
+    /// Tests only: runs after the first inside-the-folder check, just before the origin fetch
+    /// is decided (checkouts made with `inside` only).
+    #[doc(hidden)]
+    pub before_origin_fetch: Option<TestHook>,
+    /// Tests only: runs under the lock, after every check, just before `git worktree add`
+    /// (checkouts made with `inside` only).
+    #[doc(hidden)]
+    pub before_worktree_add: Option<TestHook>,
 }
 
 impl WorkspaceConfig {
@@ -107,6 +129,9 @@ impl WorkspaceConfig {
             max_diff_file_bytes: 2 * 1024 * 1024,
             max_diff_rows_per_file: 50_000,
             fail_point: None,
+            before_locked_inside_check: None,
+            before_origin_fetch: None,
+            before_worktree_add: None,
         }
     }
 
