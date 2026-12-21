@@ -100,10 +100,11 @@ const TOTAL_SLACK: Duration = Duration::from_secs(5);
 /// An append this long or longer is a stall the canary may excuse. Under the p95 limit (1.5 s),
 /// so every append the storm checks could count is looked at.
 const STALL: Duration = Duration::from_secs(1);
-/// How long the canary waits between its inserts. Short, so that a host stall of a second shows
-/// as a gap a hundred times its usual one; not shorter, so that its flushes (at most about a
-/// hundred a second) add little to the disk the store writes to.
-const CANARY_PAUSE: Duration = Duration::from_millis(10);
+/// How long the canary waits between its inserts. Short enough that a host stall of a second
+/// shows as a gap many times its usual one. Not shorter: at 10 ms its flushes (about 70 a second)
+/// slowed the store's appends on Windows runners, with the second longest up to 2.4 s in scratch
+/// run 50706312954, against at most 534 ms in the 11 runs without a canary before it.
+const CANARY_PAUSE: Duration = Duration::from_millis(50);
 /// A stall is the host's when the canary finished nothing for at least this share (in percent)
 /// of it. A host that stops stops the canary for about as long as the append; a stall of the
 /// store's own leaves the canary finishing an insert every [`CANARY_PAUSE`] or so. Half leaves
