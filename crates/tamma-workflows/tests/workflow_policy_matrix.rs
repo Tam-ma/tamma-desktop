@@ -507,6 +507,15 @@ fn each_catalog_stage_can_only_read_outputs_from_preceding_stages_of_the_right_t
                         | StatusFixStale => false,
                     },
                 ),
+                // A shared local flow's step: each primitive says here whether it mutates.
+                StageDef::Action { action, .. } => (
+                    None,
+                    match action.as_str() {
+                        "repos.record" => true,
+                        "repos.find" | "repos.report" => false,
+                        other => panic!("say whether the primitive {other} mutates"),
+                    },
+                ),
             };
             assert_eq!(stage.mutating(), mutating, "{}", stage.id());
             assert!(previous.insert(stage.id(), document).is_none());

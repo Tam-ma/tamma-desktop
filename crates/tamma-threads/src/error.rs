@@ -38,6 +38,9 @@ pub mod codes {
     pub const NOT_REPO_ROOT: &str = "PROJECT.NOT_REPO_ROOT";
     pub const FOLDER_REFUSED: &str = "PROJECT.FOLDER_REFUSED";
     pub const GIT_UNREADABLE: &str = "PROJECT.GIT_UNREADABLE";
+    pub const REPO_OUTSIDE_PROJECT: &str = "PROJECT.REPO_OUTSIDE";
+    /// The project, or its folder, is no longer there.
+    pub const PROJECT_GONE: &str = "PROJECT.GONE";
     pub const NOT_MERGEABLE: &str = "THREAD.NOT_MERGEABLE";
     pub const APPROVAL_STATE: &str = "THREAD.APPROVAL_NOT_PENDING";
     pub const CONCURRENCY: &str = "THREAD.ROLE_CONCURRENCY";

@@ -1,0 +1,3695 @@
+{
+  "schema_version": 1,
+  "canonical_roles": [
+    "orchestrator",
+    "product_owner",
+    "developer",
+    "devops",
+    "sre",
+    "tester",
+    "architect",
+    "reviewer",
+    "pentester",
+    "tech_writer",
+    "ux_designer",
+    "researcher",
+    "dba",
+    "scrum_master",
+    "support"
+  ],
+  "terminal_ends": [
+    "completed",
+    "failed",
+    "cancelled",
+    "halted"
+  ],
+  "event_vocabulary": {
+    "schema_version": 1,
+    "required_envelope_fields": [
+      "definitionId",
+      "runId",
+      "generation",
+      "status",
+      "outcome",
+      "terminal"
+    ],
+    "optional_envelope_fields": [
+      "turnId",
+      "stageId",
+      "role",
+      "reasonCode"
+    ],
+    "non_terminal_statuses": [
+      "running",
+      "paused"
+    ],
+    "reason_codes": [
+      "completed",
+      "user_cancelled",
+      "user_stopped",
+      "failed",
+      "halted_safety",
+      "halted_budget",
+      "halted_policy",
+      "awaiting_human",
+      "awaiting_escalation",
+      "reopened_by_user",
+      "reopened_remediation"
+    ],
+    "events": {
+      "RUN.STARTED": {
+        "terminal": false,
+        "status": "running",
+        "requires_role": false,
+        "increments_generation": false
+      },
+      "STAGE.STARTED": {
+        "terminal": false,
+        "status": "running",
+        "requires_role": true,
+        "increments_generation": false
+      },
+      "STAGE.COMPLETED": {
+        "terminal": false,
+        "status": "running",
+        "requires_role": false,
+        "increments_generation": false
+      },
+      "RUN.PAUSED": {
+        "terminal": false,
+        "status": "paused",
+        "requires_role": false,
+        "increments_generation": false
+      },
+      "RUN.REOPENED": {
+        "terminal": false,
+        "status": "running",
+        "requires_role": false,
+        "increments_generation": true
+      },
+      "RUN.COMPLETED": {
+        "terminal": true,
+        "status": "completed",
+        "requires_role": false,
+        "increments_generation": false
+      },
+      "RUN.FAILED": {
+        "terminal": true,
+        "status": "failed",
+        "requires_role": false,
+        "increments_generation": false
+      },
+      "RUN.CANCELLED": {
+        "terminal": true,
+        "status": "cancelled",
+        "requires_role": false,
+        "increments_generation": false
+      },
+      "RUN.HALTED": {
+        "terminal": true,
+        "status": "halted",
+        "requires_role": false,
+        "increments_generation": false
+      }
+    },
+    "invariants": {
+      "max_terminal_events_per_generation": 1,
+      "reopen_requires_prior_terminal": true,
+      "reopen_increments_generation": true,
+      "stage_started_requires_canonical_role": true,
+      "paused_is_non_terminal": true
+    }
+  },
+  "jobs": [
+    {
+      "job_id": "triage",
+      "area": "understand_and_design",
+      "title": "Issue triage",
+      "local_id": "adl.triage",
+      "lite_id": "lite-triage",
+      "full_id": "desktop-triage",
+      "planned_tiers": [
+        "local",
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [
+        "local",
+        "full"
+      ],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [
+          "orchestrator"
+        ],
+        "lite": [
+          "product_owner"
+        ],
+        "full": [
+          "orchestrator",
+          "product_owner",
+          "developer",
+          "devops",
+          "tester",
+          "pentester"
+        ]
+      }
+    },
+    {
+      "job_id": "requirements",
+      "area": "understand_and_design",
+      "title": "Requirements authoring",
+      "local_id": "adl.requirements",
+      "lite_id": "lite-requirements",
+      "full_id": "desktop-requirements",
+      "planned_tiers": [
+        "local",
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [
+        "full"
+      ],
+      "reach": [
+        "O",
+        "M",
+        "D"
+      ],
+      "pool": "Desktop",
+      "ai_roles_by_tier": {
+        "local": [
+          "orchestrator",
+          "product_owner"
+        ],
+        "lite": [
+          "orchestrator",
+          "product_owner"
+        ],
+        "full": [
+          "orchestrator",
+          "product_owner"
+        ]
+      }
+    },
+    {
+      "job_id": "research",
+      "area": "understand_and_design",
+      "title": "Codebase and docs research",
+      "local_id": "adl.research",
+      "lite_id": "lite-research",
+      "full_id": "research",
+      "planned_tiers": [
+        "local",
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [
+          "researcher"
+        ],
+        "lite": [
+          "product_owner",
+          "researcher"
+        ],
+        "full": [
+          "product_owner",
+          "researcher"
+        ]
+      }
+    },
+    {
+      "job_id": "plan",
+      "area": "understand_and_design",
+      "title": "Implementation planning",
+      "local_id": "adl.plan",
+      "lite_id": "lite-plan",
+      "full_id": "plan",
+      "planned_tiers": [
+        "local",
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [
+        "local"
+      ],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [
+          "product_owner",
+          "architect",
+          "reviewer",
+          "researcher"
+        ],
+        "lite": [
+          "product_owner",
+          "tester",
+          "architect",
+          "reviewer",
+          "researcher"
+        ],
+        "full": [
+          "product_owner",
+          "developer",
+          "tester",
+          "architect",
+          "reviewer",
+          "researcher"
+        ]
+      }
+    },
+    {
+      "job_id": "spec",
+      "area": "understand_and_design",
+      "title": "Epic and story specification",
+      "local_id": "adl.spec",
+      "lite_id": "lite-spec",
+      "full_id": "spec",
+      "planned_tiers": [
+        "local",
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [
+        "local"
+      ],
+      "reach": [
+        "O",
+        "M",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [
+          "product_owner",
+          "reviewer",
+          "researcher"
+        ],
+        "lite": [
+          "product_owner",
+          "reviewer",
+          "tech_writer",
+          "researcher"
+        ],
+        "full": [
+          "product_owner",
+          "reviewer",
+          "tech_writer",
+          "researcher"
+        ]
+      }
+    },
+    {
+      "job_id": "ux-design",
+      "area": "understand_and_design",
+      "title": "UX and UI specification",
+      "local_id": "adl.ux-design",
+      "lite_id": "lite-ux-design",
+      "full_id": "ux-design",
+      "planned_tiers": [
+        "local",
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [
+          "ux_designer"
+        ],
+        "lite": [
+          "reviewer",
+          "ux_designer"
+        ],
+        "full": [
+          "product_owner",
+          "reviewer",
+          "ux_designer"
+        ]
+      }
+    },
+    {
+      "job_id": "split-work",
+      "area": "understand_and_design",
+      "title": "Work decomposition",
+      "local_id": null,
+      "lite_id": "lite-split-work",
+      "full_id": "split-work",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "orchestrator",
+          "product_owner",
+          "developer",
+          "tester"
+        ],
+        "full": [
+          "orchestrator",
+          "product_owner",
+          "developer",
+          "devops",
+          "tester",
+          "pentester"
+        ]
+      }
+    },
+    {
+      "job_id": "adr",
+      "area": "understand_and_design",
+      "title": "Architecture decision record",
+      "local_id": null,
+      "lite_id": "lite-adr",
+      "full_id": "adr",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "architect",
+          "reviewer"
+        ],
+        "full": [
+          "architect",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "spike",
+      "area": "understand_and_design",
+      "title": "Feasibility spike",
+      "local_id": null,
+      "lite_id": "lite-spike",
+      "full_id": "spike",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "developer",
+          "architect",
+          "researcher"
+        ],
+        "full": [
+          "developer",
+          "architect",
+          "researcher"
+        ]
+      }
+    },
+    {
+      "job_id": "tech-selection",
+      "area": "understand_and_design",
+      "title": "Technology selection",
+      "local_id": null,
+      "lite_id": "lite-tech-selection",
+      "full_id": "tech-selection",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "architect",
+          "reviewer",
+          "researcher"
+        ],
+        "full": [
+          "architect",
+          "reviewer",
+          "pentester",
+          "researcher"
+        ]
+      }
+    },
+    {
+      "job_id": "design-principles",
+      "area": "understand_and_design",
+      "title": "Design principles check and audit",
+      "local_id": null,
+      "lite_id": "lite-design-principles",
+      "full_id": "design-principles",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "architect",
+          "reviewer"
+        ],
+        "full": [
+          "architect",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "solution-design",
+      "area": "understand_and_design",
+      "title": "Solution design",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "solution-design",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "product_owner",
+          "devops",
+          "sre",
+          "architect",
+          "reviewer",
+          "pentester"
+        ]
+      }
+    },
+    {
+      "job_id": "domain-model",
+      "area": "understand_and_design",
+      "title": "Domain modeling",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "domain-model",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "product_owner",
+          "architect",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "network-design",
+      "area": "understand_and_design",
+      "title": "Network architecture design",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "network-design",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "devops",
+          "sre",
+          "architect",
+          "pentester"
+        ]
+      }
+    },
+    {
+      "job_id": "cloud-architecture",
+      "area": "understand_and_design",
+      "title": "Cloud architecture design",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "cloud-architecture",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "devops",
+          "sre",
+          "architect",
+          "reviewer",
+          "pentester"
+        ]
+      }
+    },
+    {
+      "job_id": "enterprise-architecture",
+      "area": "understand_and_design",
+      "title": "Enterprise architecture (TOGAF ADM)",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "enterprise-architecture",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "product_owner",
+          "devops",
+          "architect",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "work",
+      "area": "code_and_test",
+      "title": "End-to-end issue delivery",
+      "local_id": "adl.issue-to-pr",
+      "lite_id": "issue-to-pr",
+      "full_id": "desktop-issue-cycle",
+      "planned_tiers": [
+        "local",
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [
+        "local",
+        "lite",
+        "full"
+      ],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [
+          "orchestrator",
+          "product_owner",
+          "developer",
+          "tester",
+          "architect",
+          "reviewer",
+          "ux_designer",
+          "researcher"
+        ],
+        "lite": [
+          "orchestrator",
+          "product_owner",
+          "developer",
+          "tester",
+          "architect",
+          "reviewer"
+        ],
+        "full": [
+          "orchestrator",
+          "product_owner",
+          "developer",
+          "tester",
+          "architect",
+          "reviewer",
+          "ux_designer",
+          "researcher"
+        ]
+      }
+    },
+    {
+      "job_id": "coding",
+      "area": "code_and_test",
+      "title": "TDD coding loop",
+      "local_id": "adl.coding",
+      "lite_id": "lite-coding",
+      "full_id": "desktop-coding",
+      "planned_tiers": [
+        "local",
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [
+        "full"
+      ],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Desktop",
+      "ai_roles_by_tier": {
+        "local": [
+          "developer",
+          "tester",
+          "reviewer"
+        ],
+        "lite": [
+          "developer",
+          "tester",
+          "reviewer"
+        ],
+        "full": [
+          "orchestrator",
+          "developer",
+          "tester",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "test-authoring",
+      "area": "code_and_test",
+      "title": "Test authoring and mutation proof",
+      "local_id": "adl.test-authoring",
+      "lite_id": "lite-test-authoring",
+      "full_id": "test-authoring",
+      "planned_tiers": [
+        "local",
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [
+          "tester",
+          "reviewer"
+        ],
+        "lite": [
+          "tester",
+          "reviewer"
+        ],
+        "full": [
+          "tester",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "refactor",
+      "area": "code_and_test",
+      "title": "Behaviour-preserving refactoring",
+      "local_id": "adl.refactor",
+      "lite_id": "lite-refactor",
+      "full_id": "refactor",
+      "planned_tiers": [
+        "local",
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [
+          "developer",
+          "architect",
+          "reviewer"
+        ],
+        "lite": [
+          "developer",
+          "tester",
+          "architect",
+          "reviewer"
+        ],
+        "full": [
+          "developer",
+          "tester",
+          "architect",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "test-plan",
+      "area": "code_and_test",
+      "title": "Risk-based test plan and exploratory charter",
+      "local_id": null,
+      "lite_id": "lite-test-plan",
+      "full_id": "test-plan",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "developer",
+          "tester",
+          "reviewer"
+        ],
+        "full": [
+          "developer",
+          "tester",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "golden-update",
+      "area": "code_and_test",
+      "title": "Golden snapshot update",
+      "local_id": null,
+      "lite_id": "lite-golden-update",
+      "full_id": "golden-update",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "tester",
+          "reviewer"
+        ],
+        "full": [
+          "tester",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "api-migration",
+      "area": "code_and_test",
+      "title": "API and major dependency migration",
+      "local_id": null,
+      "lite_id": "lite-api-migration",
+      "full_id": "api-migration",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "developer",
+          "tester",
+          "reviewer",
+          "researcher"
+        ],
+        "full": [
+          "developer",
+          "tester",
+          "reviewer",
+          "researcher"
+        ]
+      }
+    },
+    {
+      "job_id": "feature-flag",
+      "area": "code_and_test",
+      "title": "Feature flag lifecycle",
+      "local_id": null,
+      "lite_id": "lite-feature-flag",
+      "full_id": "feature-flag",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "developer",
+          "tester",
+          "reviewer"
+        ],
+        "full": [
+          "developer",
+          "tester",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "ui-test",
+      "area": "code_and_test",
+      "title": "UI visual, accessibility, and e2e verification",
+      "local_id": null,
+      "lite_id": "lite-ui-test",
+      "full_id": "ui-test",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "developer",
+          "tester",
+          "ux_designer"
+        ],
+        "full": [
+          "developer",
+          "tester",
+          "ux_designer"
+        ]
+      }
+    },
+    {
+      "job_id": "backend-test",
+      "area": "code_and_test",
+      "title": "Backend contract, DB, and worker testing",
+      "local_id": null,
+      "lite_id": "lite-backend-test",
+      "full_id": "backend-test",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "tester"
+        ],
+        "full": [
+          "tester"
+        ]
+      }
+    },
+    {
+      "job_id": "concurrency",
+      "area": "code_and_test",
+      "title": "Concurrency and async hardening",
+      "local_id": null,
+      "lite_id": "lite-concurrency",
+      "full_id": "concurrency",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "developer",
+          "tester",
+          "architect",
+          "reviewer"
+        ],
+        "full": [
+          "developer",
+          "tester",
+          "architect",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "coverage-audit",
+      "area": "code_and_test",
+      "title": "Coverage audit and gap closure",
+      "local_id": null,
+      "lite_id": "lite-coverage-audit",
+      "full_id": "coverage-audit",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "developer",
+          "tester",
+          "reviewer"
+        ],
+        "full": [
+          "developer",
+          "tester",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "mobile-test",
+      "area": "code_and_test",
+      "title": "Mobile simulator and device testing",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "mobile-test",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "developer",
+          "tester"
+        ]
+      }
+    },
+    {
+      "job_id": "coverage-policy",
+      "area": "code_and_test",
+      "title": "CI coverage threshold policy",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "coverage-policy",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "devops",
+          "tester"
+        ]
+      }
+    },
+    {
+      "job_id": "debug",
+      "area": "debug_performance_and_databases",
+      "title": "Root-cause debugging",
+      "local_id": "adl.debug",
+      "lite_id": "bugfix-fast",
+      "full_id": "desktop-debug",
+      "planned_tiers": [
+        "local",
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [
+        "lite",
+        "full"
+      ],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Desktop",
+      "ai_roles_by_tier": {
+        "local": [
+          "product_owner",
+          "developer",
+          "tester",
+          "reviewer"
+        ],
+        "lite": [
+          "product_owner",
+          "developer",
+          "tester",
+          "reviewer"
+        ],
+        "full": [
+          "orchestrator",
+          "product_owner",
+          "developer",
+          "sre",
+          "tester",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "bisect",
+      "area": "debug_performance_and_databases",
+      "title": "Git bisect culprit search",
+      "local_id": "adl.bisect",
+      "lite_id": "lite-bisect",
+      "full_id": "bisect",
+      "planned_tiers": [
+        "local",
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [
+          "developer",
+          "tester"
+        ],
+        "lite": [
+          "developer",
+          "tester"
+        ],
+        "full": [
+          "developer",
+          "tester"
+        ]
+      }
+    },
+    {
+      "job_id": "flake-hunt",
+      "area": "debug_performance_and_databases",
+      "title": "Flaky test hunting and fix",
+      "local_id": "adl.flake-hunt",
+      "lite_id": "lite-flake-hunt",
+      "full_id": "flake-hunt",
+      "planned_tiers": [
+        "local",
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [
+          "developer",
+          "tester",
+          "reviewer"
+        ],
+        "lite": [
+          "developer",
+          "tester",
+          "reviewer"
+        ],
+        "full": [
+          "developer",
+          "tester",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "perf-investigation",
+      "area": "debug_performance_and_databases",
+      "title": "Performance investigation and optimization",
+      "local_id": null,
+      "lite_id": "lite-perf-investigation",
+      "full_id": "perf-investigation",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "developer",
+          "tester",
+          "architect",
+          "reviewer"
+        ],
+        "full": [
+          "developer",
+          "sre",
+          "tester",
+          "architect",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "data-model-design",
+      "area": "debug_performance_and_databases",
+      "title": "Data model and migration strategy design",
+      "local_id": null,
+      "lite_id": "lite-data-model-design",
+      "full_id": "data-model-design",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "developer",
+          "architect",
+          "reviewer",
+          "dba"
+        ],
+        "full": [
+          "developer",
+          "architect",
+          "reviewer",
+          "dba"
+        ]
+      }
+    },
+    {
+      "job_id": "load-test",
+      "area": "debug_performance_and_databases",
+      "title": "Load and soak testing",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "load-test",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "sre",
+          "tester"
+        ]
+      }
+    },
+    {
+      "job_id": "perf-regression-gate",
+      "area": "debug_performance_and_databases",
+      "title": "CI performance regression gate",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "perf-regression-gate",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "devops",
+          "tester"
+        ]
+      }
+    },
+    {
+      "job_id": "db",
+      "area": "debug_performance_and_databases",
+      "title": "Safe database operations",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "db",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "sre",
+          "reviewer",
+          "dba"
+        ]
+      }
+    },
+    {
+      "job_id": "db-profile",
+      "area": "debug_performance_and_databases",
+      "title": "Database query profiling and indexing",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "db-profile",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "developer",
+          "sre",
+          "tester",
+          "architect",
+          "dba"
+        ]
+      }
+    },
+    {
+      "job_id": "db-health",
+      "area": "debug_performance_and_databases",
+      "title": "Database health and grant audit",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "db-health",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "sre",
+          "pentester",
+          "dba"
+        ]
+      }
+    },
+    {
+      "job_id": "restore-drill",
+      "area": "debug_performance_and_databases",
+      "title": "Backup restore and RTO drill",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "restore-drill",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "sre",
+          "tester",
+          "dba"
+        ]
+      }
+    },
+    {
+      "job_id": "add-logging",
+      "area": "debug_performance_and_databases",
+      "title": "Structured logging and observability instrumentation",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "add-logging",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "developer",
+          "tester",
+          "reviewer",
+          "pentester"
+        ]
+      }
+    },
+    {
+      "job_id": "server-access",
+      "area": "debug_performance_and_databases",
+      "title": "Audited time-limited server shell access",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "server-access",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "sre"
+        ]
+      }
+    },
+    {
+      "job_id": "user-data-access",
+      "area": "debug_performance_and_databases",
+      "title": "Break-glass aggregate user-data query",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "user-data-access",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "developer"
+        ]
+      }
+    },
+    {
+      "job_id": "git-commit-push",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Governed git commit and push",
+      "local_id": "git-commit-push",
+      "lite_id": "lite-git-commit-push",
+      "full_id": "git-commit-push",
+      "planned_tiers": [
+        "local",
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [
+        "local",
+        "full"
+      ],
+      "reach": [
+        "O",
+        "M",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "developer"
+        ],
+        "full": [
+          "developer"
+        ]
+      }
+    },
+    {
+      "job_id": "repo-hygiene",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Repository hygiene and secret scan",
+      "local_id": "repo-hygiene",
+      "lite_id": "lite-repo-hygiene",
+      "full_id": "repo-hygiene",
+      "planned_tiers": [
+        "local",
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [
+        "local",
+        "full"
+      ],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "developer"
+        ],
+        "full": [
+          "developer"
+        ]
+      }
+    },
+    {
+      "job_id": "branch-sync",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Branch sync and conflict resolution",
+      "local_id": null,
+      "lite_id": "lite-branch-sync",
+      "full_id": "branch-sync",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "developer",
+          "tester"
+        ],
+        "full": [
+          "developer",
+          "tester"
+        ]
+      }
+    },
+    {
+      "job_id": "branch-cleanup",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Merged branch and worktree cleanup",
+      "local_id": null,
+      "lite_id": "lite-branch-cleanup",
+      "full_id": "branch-cleanup",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "orchestrator"
+        ],
+        "full": [
+          "orchestrator"
+        ]
+      }
+    },
+    {
+      "job_id": "pr-review-feedback",
+      "area": "review_ship_ops_security_and_support",
+      "title": "PR review feedback resolution",
+      "local_id": null,
+      "lite_id": "lite-pr-review-feedback",
+      "full_id": "pr-review-feedback",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "developer",
+          "tester",
+          "reviewer"
+        ],
+        "full": [
+          "developer",
+          "tester",
+          "reviewer",
+          "pentester"
+        ]
+      }
+    },
+    {
+      "job_id": "revert",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Culprit commit revert",
+      "local_id": null,
+      "lite_id": "lite-revert",
+      "full_id": "revert",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "developer",
+          "tester"
+        ],
+        "full": [
+          "developer",
+          "tester"
+        ]
+      }
+    },
+    {
+      "job_id": "backport",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Release branch backport",
+      "local_id": null,
+      "lite_id": "lite-backport",
+      "full_id": "backport",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "developer",
+          "tester"
+        ],
+        "full": [
+          "developer",
+          "tester"
+        ]
+      }
+    },
+    {
+      "job_id": "pr-review",
+      "area": "review_ship_ops_security_and_support",
+      "title": "External PR panel review",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "pr-review",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "tester",
+          "architect",
+          "reviewer",
+          "pentester"
+        ]
+      }
+    },
+    {
+      "job_id": "hotfix",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Production hotfix",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "hotfix",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "developer",
+          "tester",
+          "reviewer",
+          "pentester"
+        ]
+      }
+    },
+    {
+      "job_id": "release",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Two-phase release prepare and publish",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "release",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "product_owner",
+          "devops",
+          "tech_writer"
+        ]
+      }
+    },
+    {
+      "job_id": "flag-rollout",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Progressive feature-flag rollout",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "flag-rollout",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "devops",
+          "sre"
+        ]
+      }
+    },
+    {
+      "job_id": "dependency-updates",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Dependency and base-image updates",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "dependency-updates",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "developer",
+          "devops",
+          "tester",
+          "pentester"
+        ]
+      }
+    },
+    {
+      "job_id": "security-scan",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Security SAST, dependency, secret, and image scan",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "security-scan",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "pentester"
+        ]
+      }
+    },
+    {
+      "job_id": "incident-response",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Production incident response",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "incident-response",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "developer",
+          "sre",
+          "tech_writer"
+        ]
+      }
+    },
+    {
+      "job_id": "emergency-rollback",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Production emergency rollback",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "emergency-rollback",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "devops",
+          "sre",
+          "tester"
+        ]
+      }
+    },
+    {
+      "job_id": "postmortem",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Blameless incident postmortem",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "postmortem",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "product_owner",
+          "developer",
+          "sre",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "regression-management",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Quarantined test sweep and re-enable",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "regression-management",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "developer",
+          "tester"
+        ]
+      }
+    },
+    {
+      "job_id": "security-audit",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Whole-repository security audit",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "security-audit",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "architect",
+          "pentester"
+        ]
+      }
+    },
+    {
+      "job_id": "threat-model",
+      "area": "review_ship_ops_security_and_support",
+      "title": "STRIDE threat model design and review",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "threat-model",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "architect",
+          "pentester"
+        ]
+      }
+    },
+    {
+      "job_id": "access-review",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Quarterly access and secret inventory review",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "access-review",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "pentester"
+        ]
+      }
+    },
+    {
+      "job_id": "secret-leak-response",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Leaked secret incident response",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "secret-leak-response",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "devops",
+          "sre",
+          "pentester"
+        ]
+      }
+    },
+    {
+      "job_id": "secret-rotation",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Zero-downtime secret rotation",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "secret-rotation",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "sre",
+          "researcher"
+        ]
+      }
+    },
+    {
+      "job_id": "tech-debt-triage",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Technical debt scan and triage",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "tech-debt-triage",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "product_owner",
+          "architect"
+        ]
+      }
+    },
+    {
+      "job_id": "support-triage",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Support bug intake and triage",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "support-triage",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "researcher",
+          "support"
+        ]
+      }
+    },
+    {
+      "job_id": "escalation",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Shared escalation lifecycle",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "escalation",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator"
+        ]
+      }
+    },
+    {
+      "job_id": "runbook",
+      "area": "review_ship_ops_security_and_support",
+      "title": "Operational runbook authoring, execution, and rehearsal",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "runbook",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "sre",
+          "tech_writer"
+        ]
+      }
+    },
+    {
+      "job_id": "shift-handover",
+      "area": "review_ship_ops_security_and_support",
+      "title": "On-call shift handover",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "shift-handover",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "sre"
+        ]
+      }
+    },
+    {
+      "job_id": "new-project",
+      "area": "devops_sre_and_infrastructure",
+      "title": "Project onboarding and setup",
+      "local_id": "adl.new-project",
+      "lite_id": "lite-new-project",
+      "full_id": "new-project",
+      "planned_tiers": [
+        "local",
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [
+          "developer"
+        ],
+        "lite": [
+          "developer",
+          "tech_writer"
+        ],
+        "full": [
+          "orchestrator",
+          "developer",
+          "devops",
+          "tech_writer"
+        ]
+      }
+    },
+    {
+      "job_id": "pipeline-setup",
+      "area": "devops_sre_and_infrastructure",
+      "title": "CI/CD pipeline setup",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "pipeline-setup",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "devops",
+          "tester"
+        ]
+      }
+    },
+    {
+      "job_id": "ci-health",
+      "area": "devops_sre_and_infrastructure",
+      "title": "Broken-main diagnosis and CI health",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "ci-health",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "developer",
+          "devops",
+          "tester"
+        ]
+      }
+    },
+    {
+      "job_id": "ci-maintenance",
+      "area": "devops_sre_and_infrastructure",
+      "title": "CI timing and cache optimization",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "ci-maintenance",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "devops",
+          "tester"
+        ]
+      }
+    },
+    {
+      "job_id": "toolchain-upgrade",
+      "area": "devops_sre_and_infrastructure",
+      "title": "Runtime, compiler, and SDK upgrade",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "toolchain-upgrade",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "developer",
+          "devops",
+          "tester"
+        ]
+      }
+    },
+    {
+      "job_id": "artifact-publish",
+      "area": "devops_sre_and_infrastructure",
+      "title": "Signed artifact publishing and retention",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "artifact-publish",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "devops",
+          "pentester"
+        ]
+      }
+    },
+    {
+      "job_id": "container-image",
+      "area": "devops_sre_and_infrastructure",
+      "title": "Container image authoring and slimming",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "container-image",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "devops",
+          "tester",
+          "pentester"
+        ]
+      }
+    },
+    {
+      "job_id": "preview-env",
+      "area": "devops_sre_and_infrastructure",
+      "title": "PR preview environment lifecycle",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "preview-env",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "devops",
+          "tester"
+        ]
+      }
+    },
+    {
+      "job_id": "hosting",
+      "area": "devops_sre_and_infrastructure",
+      "title": "Hosting and IaC provisioning",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "hosting",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "devops",
+          "sre",
+          "tester"
+        ]
+      }
+    },
+    {
+      "job_id": "deployment-pipeline",
+      "area": "devops_sre_and_infrastructure",
+      "title": "Multi-environment deployment pipeline",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "deployment-pipeline",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "devops",
+          "sre",
+          "tester"
+        ]
+      }
+    },
+    {
+      "job_id": "iac-drift",
+      "area": "devops_sre_and_infrastructure",
+      "title": "IaC drift and GitOps parity check",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "iac-drift",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "devops"
+        ]
+      }
+    },
+    {
+      "job_id": "iac-state",
+      "area": "devops_sre_and_infrastructure",
+      "title": "Locked IaC state surgery",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "iac-state",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "devops"
+        ]
+      }
+    },
+    {
+      "job_id": "decommission",
+      "area": "devops_sre_and_infrastructure",
+      "title": "Service and infrastructure decommission",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "decommission",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "devops",
+          "sre",
+          "tech_writer"
+        ]
+      }
+    },
+    {
+      "job_id": "prod-logging-setup",
+      "area": "devops_sre_and_infrastructure",
+      "title": "Production logging, dashboards, and alerts setup",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "prod-logging-setup",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "devops",
+          "sre",
+          "pentester"
+        ]
+      }
+    },
+    {
+      "job_id": "slo-setup",
+      "area": "devops_sre_and_infrastructure",
+      "title": "SLI, SLO, and error-budget policy setup",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "slo-setup",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "product_owner",
+          "devops",
+          "sre"
+        ]
+      }
+    },
+    {
+      "job_id": "reliability-review",
+      "area": "devops_sre_and_infrastructure",
+      "title": "Monthly service reliability review",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "reliability-review",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "sre"
+        ]
+      }
+    },
+    {
+      "job_id": "capacity-review",
+      "area": "devops_sre_and_infrastructure",
+      "title": "Capacity and cloud spend review",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "capacity-review",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "devops",
+          "sre"
+        ]
+      }
+    },
+    {
+      "job_id": "resilience-test",
+      "area": "devops_sre_and_infrastructure",
+      "title": "Chaos and game-day resilience testing",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "resilience-test",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "sre"
+        ]
+      }
+    },
+    {
+      "job_id": "toil-automation",
+      "area": "devops_sre_and_infrastructure",
+      "title": "Top toil automation",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "toil-automation",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "developer",
+          "devops",
+          "sre",
+          "tester"
+        ]
+      }
+    },
+    {
+      "job_id": "oncall-setup",
+      "area": "devops_sre_and_infrastructure",
+      "title": "On-call rotation and paging setup",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "oncall-setup",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "sre"
+        ]
+      }
+    },
+    {
+      "job_id": "host-maintenance",
+      "area": "devops_sre_and_infrastructure",
+      "title": "Wave-based host patching and OS upgrade",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "host-maintenance",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "devops",
+          "sre"
+        ]
+      }
+    },
+    {
+      "job_id": "cert-watch",
+      "area": "devops_sre_and_infrastructure",
+      "title": "TLS certificate expiry watch and renewal",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "cert-watch",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "devops",
+          "sre"
+        ]
+      }
+    },
+    {
+      "job_id": "dns-change",
+      "area": "devops_sre_and_infrastructure",
+      "title": "Governed DNS record change",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "dns-change",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "devops",
+          "sre"
+        ]
+      }
+    },
+    {
+      "job_id": "access-change",
+      "area": "devops_sre_and_infrastructure",
+      "title": "Governed IAM and access change",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "access-change",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "devops",
+          "pentester"
+        ]
+      }
+    },
+    {
+      "job_id": "compliance-evidence",
+      "area": "devops_sre_and_infrastructure",
+      "title": "Compliance evidence pack compilation",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "compliance-evidence",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "pentester",
+          "tech_writer"
+        ]
+      }
+    },
+    {
+      "job_id": "change-freeze",
+      "area": "devops_sre_and_infrastructure",
+      "title": "Deployment change freeze window",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "change-freeze",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator"
+        ]
+      }
+    },
+    {
+      "job_id": "docs-task",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Documentation authoring and PR impact check",
+      "local_id": null,
+      "lite_id": "lite-docs-task",
+      "full_id": "docs-task",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "developer",
+          "architect",
+          "reviewer",
+          "tech_writer"
+        ],
+        "full": [
+          "developer",
+          "architect",
+          "reviewer",
+          "tech_writer"
+        ]
+      }
+    },
+    {
+      "job_id": "diagram-update",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Mermaid diagram authoring and render check",
+      "local_id": null,
+      "lite_id": "lite-diagram-update",
+      "full_id": "diagram-update",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "architect",
+          "reviewer"
+        ],
+        "full": [
+          "architect",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "meeting-actions",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Meeting notes action-item extraction",
+      "local_id": null,
+      "lite_id": "lite-meeting-actions",
+      "full_id": "meeting-actions",
+      "planned_tiers": [
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [
+          "product_owner",
+          "tech_writer"
+        ],
+        "full": [
+          "product_owner",
+          "tech_writer"
+        ]
+      }
+    },
+    {
+      "job_id": "docs-drift-scan",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Scheduled documentation drift scan",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "docs-drift-scan",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "tech_writer",
+          "researcher"
+        ]
+      }
+    },
+    {
+      "job_id": "onboarding",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "New developer onboarding",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "onboarding",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "product_owner",
+          "developer",
+          "tech_writer"
+        ]
+      }
+    },
+    {
+      "job_id": "mentorship",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Developer mentorship cycle",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "mentorship",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "product_owner",
+          "developer",
+          "tester",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "backlog-prioritization",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Backlog value and risk prioritization",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "backlog-prioritization",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "product_owner",
+          "architect",
+          "reviewer",
+          "researcher"
+        ]
+      }
+    },
+    {
+      "job_id": "backlog-refinement",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Backlog refinement and DoR check",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "backlog-refinement",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "product_owner",
+          "developer",
+          "tester",
+          "architect",
+          "scrum_master"
+        ]
+      }
+    },
+    {
+      "job_id": "sprint-planning",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Sprint planning and capacity commitment",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "sprint-planning",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "product_owner",
+          "developer",
+          "tester",
+          "architect",
+          "researcher",
+          "scrum_master"
+        ]
+      }
+    },
+    {
+      "job_id": "daily-scrum",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Daily scrum burndown and standup synthesis",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "daily-scrum",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "orchestrator",
+          "developer",
+          "tech_writer",
+          "researcher",
+          "scrum_master"
+        ]
+      }
+    },
+    {
+      "job_id": "sprint-review",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Sprint review, acceptance, and demo capture",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "sprint-review",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "product_owner",
+          "tester",
+          "tech_writer",
+          "researcher",
+          "scrum_master"
+        ]
+      }
+    },
+    {
+      "job_id": "retrospective",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Sprint retrospective facilitation",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "retrospective",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "tech_writer",
+          "researcher",
+          "scrum_master"
+        ]
+      }
+    },
+    {
+      "job_id": "sprint-close",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Sprint DoD check, close, and carry-over",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "sprint-close",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "product_owner",
+          "tester",
+          "researcher",
+          "scrum_master"
+        ]
+      }
+    },
+    {
+      "job_id": "sprint-change",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Mid-sprint scope change or cancellation",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "sprint-change",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "product_owner",
+          "developer",
+          "scrum_master"
+        ]
+      }
+    },
+    {
+      "job_id": "status-answer",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Live-source status answer",
+      "local_id": "status-answer",
+      "lite_id": "lite-status-answer",
+      "full_id": "status-answer",
+      "planned_tiers": [
+        "local",
+        "lite",
+        "full"
+      ],
+      "implemented_tiers": [
+        "local"
+      ],
+      "reach": [
+        "O",
+        "M",
+        "D"
+      ],
+      "pool": "Both",
+      "ai_roles_by_tier": {
+        "local": [
+          "orchestrator",
+          "researcher"
+        ],
+        "lite": [
+          "orchestrator",
+          "researcher"
+        ],
+        "full": [
+          "orchestrator",
+          "researcher"
+        ]
+      }
+    },
+    {
+      "job_id": "roadmap-planning",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Quarterly milestone roadmap planning",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "roadmap-planning",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "product_owner",
+          "developer",
+          "devops",
+          "architect",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "status-report",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Weekly team and stakeholder status report",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "status-report",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "product_owner",
+          "tech_writer",
+          "researcher"
+        ]
+      }
+    },
+    {
+      "job_id": "project-charter",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Project charter authoring",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "project-charter",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "product_owner",
+          "architect",
+          "reviewer"
+        ]
+      }
+    },
+    {
+      "job_id": "project-plan",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Charter-to-milestones project plan",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "project-plan",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "product_owner",
+          "architect"
+        ]
+      }
+    },
+    {
+      "job_id": "risk-review",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Project risk register review",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "risk-review",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M",
+        "S"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "product_owner",
+          "sre",
+          "architect",
+          "reviewer",
+          "pentester",
+          "researcher"
+        ]
+      }
+    },
+    {
+      "job_id": "scope-change",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Project scope change impact and decision",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "scope-change",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "developer",
+          "architect"
+        ]
+      }
+    },
+    {
+      "job_id": "release-train",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Multi-repository release train",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "release-train",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "devops",
+          "architect",
+          "tech_writer"
+        ]
+      }
+    },
+    {
+      "job_id": "project-close",
+      "area": "docs_team_pm_scrum_and_status",
+      "title": "Project close and lessons learned",
+      "local_id": null,
+      "lite_id": null,
+      "full_id": "project-close",
+      "planned_tiers": [
+        "full"
+      ],
+      "implemented_tiers": [],
+      "reach": [
+        "O",
+        "M"
+      ],
+      "pool": "Saas",
+      "ai_roles_by_tier": {
+        "local": [],
+        "lite": [],
+        "full": [
+          "product_owner",
+          "tech_writer"
+        ]
+      }
+    }
+  ]
+}

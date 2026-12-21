@@ -2652,7 +2652,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "create_checkout",
+      "function": "create_checkout_inside",
       "kind": "fs_write",
       "site": "let _ = std::fs::remove_dir(&path);"
     },
@@ -2660,7 +2660,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "create_checkout",
+      "function": "create_checkout_inside",
       "kind": "fs_write",
       "site": "std::fs::create_dir_all(self.layout.repo_dir(&repo.repo_id))?;"
     },
@@ -4710,6 +4710,38 @@
     },
     {
       "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/widget_snapshot.rs",
+      "function": "write_widget_snapshot_atomic",
+      "kind": "fs_write",
+      "site": "fs::create_dir_all(state_root)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/widget_snapshot.rs",
+      "function": "write_widget_snapshot_atomic",
+      "kind": "fs_write",
+      "site": "if let Err(e) = fs::rename(&tmp, &target) {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/widget_snapshot.rs",
+      "function": "write_widget_snapshot_atomic",
+      "kind": "fs_write",
+      "site": "let _ = fs::remove_file(&tmp);"
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-providers/src/widget_snapshot.rs",
+      "function": "write_widget_snapshot_atomic",
+      "kind": "fs_write",
+      "site": "let mut f = fs::OpenOptions::new()"
+    },
+    {
+      "count": 1,
       "events": [
         "(event via helper)"
       ],
@@ -5669,7 +5701,7 @@
       "site": "tx.execute("
     },
     {
-      "count": 1,
+      "count": 2,
       "events": [],
       "file": "crates/tamma-threads/src/db.rs",
       "function": "open",
@@ -5902,6 +5934,36 @@
       "events": [],
       "file": "crates/tamma-threads/src/messaging.rs",
       "function": "record_hook_baseline",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 4,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-threads/src/project_repos.rs",
+      "function": "project_repos_add",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-threads/src/project_repos.rs",
+      "function": "project_repos_remove",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 5,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-threads/src/project_repos.rs",
+      "function": "record_in",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -6445,6 +6507,14 @@
       "events": [],
       "file": "crates/tamma-workflows/src/db.rs",
       "function": "migrate_20",
+      "kind": "durable_state",
+      "site": "tx.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
+      "function": "migrate_21",
       "kind": "durable_state",
       "site": "tx.execute_batch("
     },
@@ -7681,7 +7751,8 @@
       "events": [
         "SUBTHREAD.SPAWN.RECORDED",
         "WORKFLOW.DEFINITION.UNKNOWN",
-        "WORKFLOW.RUN.STARTED"
+        "WORKFLOW.RUN.STARTED",
+        "WORKFLOW.SHARED_FLOW.START"
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "start_workflow",
@@ -9100,6 +9171,26 @@
       "events": [],
       "file": "crates/tamma-workflows/src/service.rs",
       "function": "receipt_store",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/shared_flows.rs",
+      "function": "repos_find",
+      "kind": "durable_state",
+      "site": "ins.execute(params!["
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/shared_flows.rs",
+      "function": "repos_find",
       "kind": "durable_state",
       "site": "tx.execute("
     },

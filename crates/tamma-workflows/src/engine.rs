@@ -307,6 +307,14 @@ pub enum StageDef {
         stage_id: String,
         op: crate::repo_hygiene::LocalOp,
     },
+    /// A step of a shared local flow (see [`crate::shared_flows`]): one primitive action with
+    /// the parameters the flow definition gives it. The action enforces its own floors.
+    Action {
+        stage_id: String,
+        action: String,
+        #[serde(default)]
+        params: Value,
+    },
 }
 
 impl StageDef {
@@ -317,7 +325,8 @@ impl StageDef {
             StageDef::Implement { stage_id, .. }
             | StageDef::VisualVerify { stage_id, .. }
             | StageDef::Effect { stage_id, .. }
-            | StageDef::Local { stage_id, .. } => stage_id,
+            | StageDef::Local { stage_id, .. }
+            | StageDef::Action { stage_id, .. } => stage_id,
         }
     }
 
@@ -326,6 +335,9 @@ impl StageDef {
         match self {
             StageDef::Lifecycle { .. } => false,
             StageDef::Local { op, .. } => op.mutating(),
+            StageDef::Action { action, .. } => {
+                crate::shared_flows::primitive(action).is_none_or(|p| p.mutating)
+            }
             _ => true,
         }
     }
@@ -342,6 +354,8 @@ impl StageDef {
             StageDef::VisualVerify { .. } => crate::visual_verify::ACTION_VISUAL_VERIFY.into(),
             StageDef::Effect { action_key, .. } => action_key.clone(),
             StageDef::Local { op, .. } => op.action_key().into(),
+            StageDef::Action { action, .. } => crate::shared_flows::primitive(action)
+                .map_or_else(|| format!("shared-flow:{action}"), |p| p.action_key.into()),
         }
     }
 
@@ -375,7 +389,7 @@ impl StageDef {
             }
             StageDef::VisualVerify { .. } => crate::visual_verify::VISUAL_VERIFY_EXECUTOR.into(),
             StageDef::Effect { .. } => "forge".into(),
-            StageDef::Local { .. } => "Tamma".into(),
+            StageDef::Local { .. } | StageDef::Action { .. } => "Tamma".into(),
         }
     }
 }
@@ -433,7 +447,7 @@ impl WorkflowDefinition {
                         add(r, &mut roles);
                     }
                 }
-                StageDef::Effect { .. } | StageDef::Local { .. } => {}
+                StageDef::Effect { .. } | StageDef::Local { .. } | StageDef::Action { .. } => {}
             }
         }
         // The design step for interface work joins a run before code is written.
@@ -445,7 +459,17 @@ impl WorkflowDefinition {
 }
 
 pub(crate) fn local_only(stages: &[StageDef]) -> bool {
-    !stages.is_empty() && stages.iter().all(|s| matches!(s, StageDef::Local { .. }))
+    !stages.is_empty()
+        && stages
+            .iter()
+            .all(|s| matches!(s, StageDef::Local { .. } | StageDef::Action { .. }))
+}
+
+/// Whether `wf` is driven by Tamma AI (Full/Cloud mode), where Brain alone owns forks,
+/// retries, gates and verdicts and Desktop must never invoke local Jev `WorkflowFork`s (D15-2b).
+fn is_cloud_workflow(wf: &WorkflowRow) -> bool {
+    wf.definition_id.starts_with("tamma-ai.")
+        || wf.graph.iter().any(|s| matches!(s, StageDef::Cloud { .. }))
 }
 
 /// A versioned catalog entry.
@@ -698,7 +722,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             version: 1,
             title: "Triage an issue".into(),
             description: "Classify and route one issue (read-only).".into(),
-            stages: vec![lc("triage", K::TriageDecision, "triager", "triage-issue", "Classify the issue and decide its disposition.", &[], 0)],
+            stages: vec![lc("triage", K::TriageDecision, "orchestrator", "triage-issue", "Classify the issue and decide its disposition.", &[], 0)],
             deliverable_stage: Some("triage".into()),
         },
         crate::repo_hygiene::definition(),
@@ -752,6 +776,30 @@ pub struct WorkflowRow {
     pub occurrence_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl WorkflowRow {
+    /// The flow sub-thread this workflow executes in (D15-6b).
+    /// Top-level flows own a flow sub-thread (`workflow_id`); nested child flows reuse their
+    /// parent flow's single sub-thread and never spawn an extra sub-thread.
+    pub fn flow_thread_id(&self) -> &str {
+        self.params["flow_thread_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.workflow_id)
+    }
+
+    /// Parent workflow id when this workflow runs nested inside another flow.
+    pub fn parent_workflow_id(&self) -> Option<&str> {
+        self.params["parent_workflow_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Whether this workflow runs nested inside a parent flow's sub-thread.
+    pub fn is_nested_flow(&self) -> bool {
+        self.parent_workflow_id().is_some()
+    }
 }
 
 const SELECT_WORKFLOW: &str =
@@ -1956,6 +2004,11 @@ fn sub_thread_waiting_on(
     failure: Option<&Value>,
     waiting_on: Option<&str>,
 ) -> Result<()> {
+    // D15-6b: nested flows execute inside their parent flow's single sub-thread and never
+    // spawn or mutate separate sub-threads.
+    if wf.is_nested_flow() {
+        return Ok(());
+    }
     let id = format!("{}:{}", wf.workflow_id, stage.id());
     let mut payload = json!({
         "subThreadId": id,
@@ -2146,9 +2199,10 @@ fn stage_actor(stage: &StageDef) -> (&'static str, Option<&str>) {
         // developer), each named on its own turns, so the stage names none.
         StageDef::Implement { .. } => ("agent", None),
         StageDef::Cloud { .. } => ("cloud", None),
-        StageDef::VisualVerify { .. } | StageDef::Effect { .. } | StageDef::Local { .. } => {
-            ("tamma", None)
-        }
+        StageDef::VisualVerify { .. }
+        | StageDef::Effect { .. }
+        | StageDef::Local { .. }
+        | StageDef::Action { .. } => ("tamma", None),
     }
 }
 
@@ -2371,6 +2425,10 @@ pub(crate) struct StartParams {
     /// command it then ends not done instead of waiting on the person's card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     person: Option<bool>,
+    /// Parent workflow id when this flow runs nested inside a running parent flow (D15-6b).
+    /// Nested child flows execute inside their parent's single sub-thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_workflow_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2452,27 +2510,15 @@ impl Workflows {
         self.start_workflow(raw, principal, true, None)
     }
 
-    /// A start a Tamma turn makes on its own (#529): refused, in the start's own transaction,
-    /// while `thread` has an open requirements run, so a reply sent while that run works
-    /// never starts a second flow beside it. A person's "new request" never comes here.
-    pub(crate) fn start_unless_requirements_open(
+    /// Starts the shared flow `flow`, from the definitions the caller provided;
+    /// [`crate::Workflows::shared_flow_run`] is its only caller.
+    pub(crate) fn start_shared_flow(
         &self,
         raw: Value,
         principal: &str,
-        thread: &str,
+        flow: WorkflowDefinition,
     ) -> Result<Value> {
-        self.start_workflow(raw, principal, true, Some(thread))
-    }
-
-    /// [`Self::workflow_start`] refused the same way while `thread` has an open requirements
-    /// run: an issue a Tamma turn takes on (`issue.work`, #529).
-    pub(crate) fn workflow_start_unless_requirements_open(
-        &self,
-        raw: Value,
-        principal: &str,
-        thread: &str,
-    ) -> Result<Value> {
-        self.start_workflow(raw, principal, false, Some(thread))
+        self.start_workflow(raw, principal, false, Some(flow))
     }
 
     fn start_workflow(
@@ -2480,9 +2526,18 @@ impl Workflows {
         raw: Value,
         principal: &str,
         approved_proposal: bool,
-        unless_open_on: Option<&str>,
+        shared_flow: Option<WorkflowDefinition>,
     ) -> Result<Value> {
         let mut p: StartParams = parse(raw)?;
+        // A shared flow starts only through `workflow.shared.run`, which checks its trigger and
+        // its rule; no other start (a person's, a turn's, a schedule's) can run one.
+        if shared_flow.is_none() && self.shared_flows().knows(&p.definition_id) {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                "WORKFLOW.SHARED_FLOW.START",
+                "A shared flow starts only through workflow.shared.run.",
+            ));
+        }
         p.context = p.context.map(|context| context.sanitize_and_bound());
         // The chat's settled questions come only from the Orchestrator's own read of the
         // person's messages (an approved or automated start). A direct start's caller (a CLI,
@@ -2493,7 +2548,11 @@ impl Workflows {
             }
         }
         let normalized = serde_json::to_value(&p)?;
-        let def = definition(&p.definition_id).ok_or_else(|| {
+        let def = match shared_flow {
+            Some(flow) => Some(flow),
+            None => definition(&p.definition_id),
+        };
+        let def = def.ok_or_else(|| {
             WorkflowError::coded(
                 tamma_core::ErrorCode::InvalidParams,
                 "WORKFLOW.DEFINITION.UNKNOWN",
@@ -2504,6 +2563,7 @@ impl Workflows {
             ("issue_id", &p.issue_id),
             ("project_id", &p.project_id),
             ("repo_id", &p.repo_id),
+            ("parent_workflow_id", &p.parent_workflow_id),
         ] {
             if let Some(v) = v {
                 stable_id(field, v)?;
@@ -2729,13 +2789,23 @@ impl Workflows {
                     return Ok((previous["workflow_id"].as_str().unwrap_or_default().to_owned(), Some(previous)));
                 }
             }
-            if let Some(thread) = unless_open_on {
-                let project_id = p.project_id.as_deref().unwrap_or("default");
-                crate::requirements::driver::refuse_if_requirements_open(tx, project_id, thread)?;
-            }
             let workflow_id = format!("wf-{}", new_id());
             let issue_id = p.issue_id.clone().unwrap_or_else(|| format!("local-{}", new_id()));
             let project_id = p.project_id.clone().unwrap_or_else(|| "default".into());
+            // D15-6b: top-level flows get their own flow sub-thread (`workflow_id`); nested
+            // child flows inherit and stay inside their parent flow's single sub-thread.
+            let flow_thread_id = match &p.parent_workflow_id {
+                Some(parent_id) => {
+                    let parent = load_workflow(tx, parent_id)?;
+                    if parent.project_id != project_id {
+                        return Err(WorkflowError::invalid(
+                            "Parent workflow belongs to another project.",
+                        ));
+                    }
+                    parent.flow_thread_id().to_owned()
+                }
+                None => workflow_id.clone(),
+            };
             let mut params = json!({
                 "repo_id": p.repo_id, "repo_path": repo_path, "base_ref": p.base_ref,
                 "test_command": p.test_command, "lint_command": p.lint_command, "build_command": p.build_command,
@@ -2744,7 +2814,11 @@ impl Workflows {
                 "started_by": principal, "confirmed_commands": confirmed, "captures_chat_inputs": true,
                 "requirements": requirements_run.as_ref().map(|run_id| json!({"state": "gathering", "run_id": run_id})),
                 "person": p.person,
+                "flow_thread_id": flow_thread_id,
             });
+            if let Some(parent_id) = &p.parent_workflow_id {
+                params["parent_workflow_id"] = json!(parent_id);
+            }
             if let Some(context) = &p.context {
                 params["supplied_context"] = json!(context);
             }
@@ -2784,7 +2858,11 @@ impl Workflows {
             }
             let mut started = json!({
                 "definition_version": def.version, "dry_run": wf.dry_run, "started_by": principal, "stages": stages.len(),
+                "flowThreadId": wf.flow_thread_id(),
             });
+            if let Some(parent_id) = wf.parent_workflow_id() {
+                started["parentWorkflowId"] = json!(parent_id);
+            }
             if let Some(record) = &design_skip {
                 started["design_step"] = record.clone();
             }
@@ -2903,6 +2981,7 @@ impl Workflows {
                             StageDef::VisualVerify { .. } => "visual_verify",
                             StageDef::Effect { .. } => "effect",
                             StageDef::Local { .. } => "local",
+                            StageDef::Action { .. } => "action",
                         },
                         "action_key": s.action_key(),
                         "state": state,
@@ -2945,6 +3024,7 @@ impl Workflows {
                     };
                     Some(json!({
                         "run_id": req_row.run_id,
+                        "thread_id": req_row.thread_id,
                         "status": req_row.status,
                         "phase": req_row.phase,
                         "stage": req_row.stage,
@@ -2960,6 +3040,10 @@ impl Workflows {
                 None => None,
             };
             let mut v = serde_json::to_value(&wf)?;
+            v["flow_thread_id"] = json!(wf.flow_thread_id());
+            if let Some(parent_id) = wf.parent_workflow_id() {
+                v["parent_workflow_id"] = json!(parent_id);
+            }
             v["waiting_on"] = json!(waiting_on(&wf, !tasks.is_empty(), coding.as_ref()));
             v["coding"] = json!(coding);
             if let Some(req) = requirements {
@@ -3067,7 +3151,7 @@ impl Workflows {
                 .collect();
             let count = 1 + stages.len();
             let root = json!({
-                "thread_id": wf.workflow_id,
+                "thread_id": wf.flow_thread_id(),
                 "workflow_id": wf.workflow_id,
                 "kind": "workflow",
                 "role_id": wf.definition_id,
@@ -3188,8 +3272,17 @@ impl Workflows {
                     "waiting_on": waiting_on(w, tasks, coding.as_ref()), "coding": coding,
                 }));
             }
+            // The shared flows the host provided are listed too, each once, at the version a
+            // start runs; a plain start refuses them.
+            // One that runs inside a checkout is not a run, so it is left out.
+            let shared = self.shared_flows();
+            let as_runs = shared
+                .all_startable()
+                .into_iter()
+                .filter(|f| f.runs == crate::shared_flows::Runs::Workflow);
             let definitions: Vec<Value> = catalog()
                 .into_iter()
+                .chain(as_runs.map(crate::shared_flows::SharedFlow::definition))
                 .map(|d| json!({"id": d.id, "version": d.version, "title": d.title, "description": d.description, "stages": d.stages.iter().map(StageDef::id).collect::<Vec<_>>()}))
                 .collect();
             Ok(json!({"workflows": rows, "definitions": definitions}))
@@ -3894,6 +3987,9 @@ impl Workflows {
         stage: &StageDef,
         error: &WorkflowError,
     ) -> Result<Option<(&'static str, String)>> {
+        if is_cloud_workflow(wf) {
+            return Ok(None);
+        }
         use crate::decision::{
             DecisionCounts, ForkAsk, ForkFacts, WorkflowFork, CHOICE_ASK_PERSON, CHOICE_REPAIR,
             CHOICE_RETRY,
@@ -5382,7 +5478,14 @@ impl Workflows {
         // A local step runs no model and changes nothing without its own approval step.
         let gated = match gated {
             None if matches!(stage, StageDef::Local { .. }) => None,
-            None => self.tutorial_hold(wf, stage.id())?,
+            // A shared flow's step runs no model either; a mutating one asks through its
+            // action's own gate.
+            None => match &stage {
+                StageDef::Action {
+                    stage_id, action, ..
+                } => self.shared_flow_gate(wf, stage_id, action)?,
+                _ => self.tutorial_hold(wf, stage.id())?,
+            },
             held => held,
         };
         // Open points in the approved requirements: the person answers them before planning,
@@ -5654,6 +5757,11 @@ impl Workflows {
                     self.run_effect(wf, stage_id, action_key)?
                 }
                 StageDef::Local { stage_id, op } => self.run_local(wf, stage_id, *op)?,
+                StageDef::Action {
+                    stage_id,
+                    action,
+                    params,
+                } => self.run_shared_action(wf, stage_id, action, params)?,
             }
         };
         let now = self.now();
@@ -7573,6 +7681,42 @@ pub struct HeldToolCall<'a> {
     pub decision_key: Option<&'a str>,
 }
 
+/// The decision row of `decision_key`, if one is decided: `escalated` (asked and not answered
+/// yet) has nothing to recover.
+fn held_decision_row(c: &Connection, decision_key: &str) -> Result<Option<HeldToolDecision>> {
+    let row: Option<(String, String, Option<String>, i64)> = c
+        .prepare_cached(
+            "SELECT state, decider, reason, decision_ms
+                 FROM held_tool_decisions
+                 WHERE decision_key = ?1",
+        )?
+        .query_row([decision_key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+    let Some((state, decider_raw, reason, ms_raw)) = row else {
+        return Ok(None);
+    };
+    let decision_ms = u64::try_from(ms_raw).unwrap_or(0);
+    let decider = match decider_raw.as_str() {
+        "user" => "user",
+        _ => "rules",
+    };
+    match state.as_str() {
+        "proceed" => Ok(Some(HeldToolDecision::Allow {
+            decider,
+            decision_ms,
+        })),
+        "refuse" | "expired" => Ok(Some(HeldToolDecision::Deny {
+            decider,
+            reason: reason.unwrap_or_else(|| "Denied by durable orchestrator decision.".to_owned()),
+            decision_ms,
+        })),
+        // `escalated`: asked and not answered yet, so nothing to recover.
+        _ => Ok(None),
+    }
+}
+
 /// How a held tool call was denied without a decision of the rules or the person, for its
 /// terminal row ([`Workflows::record_held_denial`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7617,61 +7761,42 @@ impl Workflows {
         if decision_key.is_empty() {
             return Ok(None);
         }
-        // An allow the rules gave whose record is still queued: the answer stands.
-        if let Some(decision_ms) = self.store_arc().held.pending(decision_key) {
-            return Ok(Some(HeldToolDecision::Allow {
-                decider: "rules",
-                decision_ms,
-            }));
+        if let Some(queued) = self.queued_held_allow(decision_key) {
+            return Ok(Some(queued));
         }
         let key_owned = decision_key.to_owned();
-        let found = self.read_bounded(deadline, move |c| {
-            use rusqlite::OptionalExtension;
-            let row: Option<(String, String, Option<String>, i64)> = c
-                .prepare_cached(
-                    "SELECT state, decider, reason, decision_ms
-                     FROM held_tool_decisions
-                     WHERE decision_key = ?1",
-                )?
-                .query_row([&key_owned], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })
-                .optional()?;
-            let Some((state, decider_raw, reason, ms_raw)) = row else {
-                return Ok(None);
-            };
-            let decision_ms = u64::try_from(ms_raw).unwrap_or(0);
-            let decider = match decider_raw.as_str() {
-                "user" => "user",
-                _ => "rules",
-            };
-            match state.as_str() {
-                "proceed" => Ok(Some(HeldToolDecision::Allow {
-                    decider,
-                    decision_ms,
-                })),
-                "refuse" | "expired" => Ok(Some(HeldToolDecision::Deny {
-                    decider,
-                    reason: reason
-                        .unwrap_or_else(|| "Denied by durable orchestrator decision.".to_owned()),
-                    decision_ms,
-                })),
-                // `escalated`: asked and not answered yet, so nothing to recover.
-                _ => Ok(None),
-            }
-        })?;
+        let found = self.read_bounded(deadline, move |c| held_decision_row(c, &key_owned))?;
         Ok(found.flatten())
     }
 
-    /// Convenience wrapper around [`Self::lookup_held_tool_decision_until`] with a 250 ms bound.
-    pub fn lookup_held_tool_decision(
+    /// An allow the rules gave whose record is still queued: the answer stands.
+    fn queued_held_allow(&self, decision_key: &str) -> Option<HeldToolDecision> {
+        let decision_ms = self.store_arc().held.pending(decision_key)?;
+        Some(HeldToolDecision::Allow {
+            decider: "rules",
+            decision_ms,
+        })
+    }
+
+    /// Test-only: the held decision of `decision_key`, as
+    /// [`Self::lookup_held_tool_decision_until`] reads it, but waiting up to 30 s for the read.
+    /// A read that does not finish by then is an error, never "no decision".
+    #[cfg(feature = "test-fixtures")]
+    pub fn held_tool_decision_for_tests(
         &self,
         decision_key: &str,
     ) -> Result<Option<HeldToolDecision>> {
-        self.lookup_held_tool_decision_until(
-            decision_key,
-            std::time::Instant::now() + std::time::Duration::from_millis(250),
-        )
+        if let Some(queued) = self.queued_held_allow(decision_key) {
+            return Ok(Some(queued));
+        }
+        let key_owned = decision_key.to_owned();
+        self.read_bounded(
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            move |c| held_decision_row(c, &key_owned),
+        )?
+        .ok_or_else(|| {
+            WorkflowError::internal("the held tool-call decision was not read within 30 s")
+        })
     }
 
     /// Decides a pre-execution tool call held outside a step's `allowed_tools` allowlist using
@@ -9334,6 +9459,9 @@ impl Workflows {
             None => self.read(|c| crate::policy::decide(c, action_key))?,
             Some(level) => self.read(|c| crate::policy::decide_at_level(c, action_key, level))?,
         };
+        // A shipped build has no test hook here: no branch and no lock.
+        #[cfg(feature = "test-fixtures")]
+        let force_human = force_human || self.asked_for_tests(action_key);
         if force_human && resolved.decision == Decision::Automated {
             resolved.decision = Decision::Human;
             resolved.always_escalate = true;
@@ -10327,7 +10455,10 @@ impl Workflows {
             self.devrun_start(&crate::devruns::DevStart {
                 kind,
                 project_id: wf.project_id.clone(),
-                thread_id: source.as_ref().map(|s| s.thread_id.clone()),
+                thread_id: source
+                    .as_ref()
+                    .map(|s| s.thread_id.clone())
+                    .or_else(|| Some(wf.flow_thread_id().to_owned())),
                 work_workflow_id: wf.workflow_id.clone(),
                 // The stage and the attempt: a retry reuses the run this names.
                 work_stage,
@@ -10715,6 +10846,9 @@ impl Workflows {
         review: &Value,
         needs_changes: bool,
     ) -> Result<Option<&'static str>> {
+        if is_cloud_workflow(wf) {
+            return Ok(None);
+        }
         use crate::decision::{
             DecisionCounts, ForkAsk, ForkFacts, WorkflowFork, CHOICE_ASK_PERSON, CHOICE_DECLINE,
             CHOICE_FIX,
@@ -10776,6 +10910,9 @@ impl Workflows {
         state: &mut Value,
         waves: u64,
     ) -> Result<Option<Step>> {
+        if is_cloud_workflow(wf) {
+            return Ok(None);
+        }
         use crate::decision::{
             DecisionCounts, ForkAsk, ForkFacts, WorkflowFork, CHOICE_ONCE_MORE, CHOICE_STOP_AND_ASK,
         };

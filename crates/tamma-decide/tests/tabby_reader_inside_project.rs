@@ -17,6 +17,8 @@
 
 #[path = "support/foreign_env.rs"]
 mod foreign_env;
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 
 use std::path::Path;
 use std::process::Command;
@@ -59,7 +61,7 @@ fn tabby_repo() -> (tempfile::TempDir, MatchContext) {
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "init"]);
 
-    let ctx = MatchContext::for_run(&repo)
+    let ctx = walk_budget::for_run(&repo)
         .with_project_root(&repo)
         .with_home_dir(&home)
         .with_state_root(&state)
@@ -136,7 +138,7 @@ fn repo_with(setup: impl FnOnce(&Path)) -> (tempfile::TempDir, MatchContext, std
     setup(&repo);
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "--allow-empty", "-m", "setup"]);
-    let ctx = MatchContext::for_run(&repo)
+    let ctx = walk_budget::for_run(&repo)
         .with_project_root(&repo)
         .with_home_dir(root.join("home"))
         .with_state_root(root.join("state"))
@@ -401,7 +403,7 @@ fn a_linked_worktree_reads_its_own_index() {
             linked.to_str().unwrap(),
         ],
     );
-    let ctx = MatchContext::for_run(&linked)
+    let ctx = walk_budget::for_run(&linked)
         .with_project_root(&linked)
         .with_sandbox_verified(true)
         .with_log_fallbacks(false);

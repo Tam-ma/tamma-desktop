@@ -230,6 +230,9 @@ fn verify(run: &Run) -> (CallOutcome, bool) {
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
     };
     let cancel = CancellationToken::new();
     let ctx = StepContext {
@@ -938,6 +941,9 @@ print(json.dumps({
             directive_hash: "0".repeat(64),
             expires_at_ms: 0,
             watermark_id: String::new(),
+            review_vote: None,
+            output_schema: None,
+            labels: Vec::new(),
         };
         let mut delivery = Delivery::default();
         let (outcome, gated) = tokio::task::block_in_place(|| {
@@ -1091,7 +1097,7 @@ async fn a_pending_handshake_denial_on_a_held_call_is_written_before_it_is_answe
     match run
         .w
         .wf
-        .lookup_held_tool_decision(gate.decision_key())
+        .held_tool_decision_for_tests(gate.decision_key())
         .unwrap()
     {
         Some(HeldToolDecision::Deny { reason, .. }) => {
