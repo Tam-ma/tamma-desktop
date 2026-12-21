@@ -75,6 +75,8 @@ pub struct ServerState {
     pub state_root: StateRoot,
     pub started: Instant,
     pub shutdown: CancellationToken,
+    /// The readers of the projects' chat queues, waited for when the daemon stops.
+    pub(crate) chat_queues: tokio_util::task::TaskTracker,
     pub connections: AtomicUsize,
     /// Number of currently connected Desktop capability sessions.
     pub desktop_sessions: AtomicUsize,
@@ -197,6 +199,7 @@ impl ServerState {
             state_root,
             started: Instant::now(),
             shutdown,
+            chat_queues: Default::default(),
             connections: AtomicUsize::new(0),
             desktop_sessions: AtomicUsize::new(0),
             hello_timeout,

@@ -38,6 +38,7 @@ pub(crate) mod asks;
 mod chat_confirm;
 mod intent;
 pub mod peer;
+pub mod queue;
 pub mod subthreads;
 pub mod workdir;
 
@@ -130,6 +131,12 @@ fn lookup_tool(name: &str) -> bool {
             |tool| tool.read_only,
         )
 }
+
+/// How a Tamma turn's prompt introduces the person's message.
+const USER: &str = "User";
+/// The same for one that waited in the chat queue while Tamma posted more: it is no answer,
+/// and no go-ahead, to anything in those later messages.
+const UNSEEN_USER: &str = "User (written before your latest messages above were posted, so it does not answer, approve or confirm anything in them)";
 
 /// The project used when a caller names none.
 pub const DEFAULT_PROJECT: &str = "default";
@@ -1341,21 +1348,31 @@ fn bounded_text(text: &str) -> Result<String> {
     Ok(text.to_owned())
 }
 
-fn bounded_chat_input(text: &str, attachments: &[ChatAttachmentInput]) -> Result<String> {
+/// A chat message's text, trimmed: within the limit, possibly empty.
+fn chat_text(text: &str) -> Result<String> {
     let trimmed = text.trim();
     if trimmed.contains('\0') {
         return Err(WorkflowError::invalid("`text` contains a NUL byte"));
     }
     if trimmed.chars().count() > MAX_TEXT_CHARS {
-        return Err(WorkflowError::invalid(format!(
-            "`text` exceeds {MAX_TEXT_CHARS} characters"
-        )));
+        return Err(WorkflowError::coded(
+            tamma_core::ErrorCode::InvalidParams,
+            "CHAT.TEXT.TOO_LONG",
+            format!("`text` exceeds {MAX_TEXT_CHARS} characters"),
+        )
+        // The app says the limit in the person's language, from here.
+        .with_data(json!({"code": "CHAT.TEXT.TOO_LONG", "limit": MAX_TEXT_CHARS})));
     }
+    Ok(trimmed.to_owned())
+}
+
+fn bounded_chat_input(text: &str, attachments: &[ChatAttachmentInput]) -> Result<String> {
+    let trimmed = chat_text(text)?;
     if attachments.is_empty() {
         if trimmed.is_empty() {
             return Err(WorkflowError::invalid("`text` must not be empty"));
         }
-        return Ok(trimmed.to_owned());
+        return Ok(trimmed);
     }
     if attachments.len() > MAX_CHAT_ATTACHMENTS {
         return Err(WorkflowError::invalid(format!(
@@ -1390,7 +1407,7 @@ fn bounded_chat_input(text: &str, attachments: &[ChatAttachmentInput]) -> Result
             )));
         }
     }
-    Ok(trimmed.to_owned())
+    Ok(trimmed)
 }
 
 fn safe_attachment_segment(raw: &str, fallback: &str, max_len: usize) -> String {
@@ -1655,7 +1672,8 @@ fn request_messages(
 }
 
 /// One chat message of the person's in a request, with who sent it and what Tamma said
-/// since their message before it (what it answers).
+/// since their message before it (what it answers). A message that waited in the chat queue
+/// answers only what was there when it was written (`seen_seq`).
 struct PersonSaid {
     author: String,
     /// Recorded as the verified person's own words (`person: true`: Tamma Desktop, or the
@@ -1692,8 +1710,10 @@ fn person_said(conn: &Connection, project: &str, message_id: &str) -> Result<Vec
                     FROM orc_messages o
                     WHERE o.project_id = ?1 AND o.channel = 'chat' AND o.direction = 'outbound'
                       AND o.kind IN ('orc', 'reply') AND o.seq < m.seq
+                      AND o.seq <= COALESCE(json_extract(m.body, '$.seen_seq'), m.seq)
                       AND o.seq > COALESCE((
-                        SELECT MAX(p.seq) FROM orc_messages p
+                        SELECT MAX(COALESCE(json_extract(p.body, '$.seen_seq'), p.seq))
+                        FROM orc_messages p
                         WHERE p.project_id = ?1 AND p.channel = 'chat'
                           AND p.direction = 'inbound' AND p.kind = 'user' AND p.seq < m.seq), 0)
                     ORDER BY o.seq)
@@ -2821,7 +2841,9 @@ impl Workflows {
             cloud_enabled,
             original_request,
             asked_from,
+            queued,
         } = start;
+        let written = queued.map(|q| q.written);
         if call.tool == JEV_DECIDE {
             return self.orc_jev_decide(project, call, chat, root);
         }
@@ -2967,6 +2989,12 @@ impl Workflows {
                             .join("\n\n"),
                     };
                     args["input"]["original_request"] = json!(request);
+                    // The run, or the card that proposes it, carries the queued message it
+                    // answers: sending that message again finds it, even when the daemon died
+                    // before the turn recorded the start.
+                    if let Some(q) = queued {
+                        args["input"]["queued_message"] = json!(q.queue_id);
+                    }
                     if messages.is_empty() {
                         if let Some(input) = args["input"].as_object_mut() {
                             input.remove("request_messages");
@@ -3123,7 +3151,7 @@ impl Workflows {
             },
             "workflow.resume" => self
                 .own_row("workflows", "workflow_id", &args, project)
-                .and_then(|()| self.workflow_resume(args, &principal)),
+                .and_then(|()| self.workflow_resume_written(args, &principal, written)),
             "workflow.cancel" => self
                 .own_row("workflows", "workflow_id", &args, project)
                 .and_then(|()| self.workflow_cancel(args, &principal)),
@@ -3132,7 +3160,7 @@ impl Workflows {
                 .and_then(|()| self.workflow_ask_person(&args)),
             "workflow.answer" => self
                 .own_row("workflows", "workflow_id", &args, project)
-                .and_then(|()| self.workflow_answer(&args, &principal)),
+                .and_then(|()| self.workflow_answer(&args, &principal, written)),
             "project_list" | "project_create" | "project_clone" | "thread_launch"
             | "thread_send" | "thread_read" | "thread_wait" => {
                 self.handoff_tool(project, name, args)
@@ -3574,7 +3602,7 @@ impl Workflows {
             orc_id: &orc_id,
             message_id: &message_id,
             text: &text,
-            speaker: "User",
+            speaker: USER,
             command_id: None,
             normalized: None,
             model: None,
@@ -3585,6 +3613,7 @@ impl Workflows {
             wake: WakeRules::default(),
             turn_key: None,
             suppress_unavailable_message: false,
+            queued: None,
         })?;
         self.requirements_drop_held(&row.run_id, &message_id, "new_request")?;
         Ok(json!({"route": "new_request", "run_id": row.run_id, "turn": turn}))
@@ -3608,6 +3637,21 @@ impl Workflows {
         root: Option<(String, String)>,
         person_verified: bool,
     ) -> Result<Value> {
+        self.orc_project_chat_written(raw, principal, root, person_verified, None)
+    }
+
+    /// [`Self::orc_project_chat_from`] for a message that waited in the chat queue: `queued`
+    /// says what its writer could have seen. It answers, approves and confirms nothing posted
+    /// later. `None`: it was written now.
+    pub(crate) fn orc_project_chat_written(
+        &self,
+        raw: Value,
+        principal: &str,
+        root: Option<(String, String)>,
+        person_verified: bool,
+        queued: Option<queue::Queued<'_>>,
+    ) -> Result<Value> {
+        let written = queued.map(|q| q.written);
         let normalized = raw.clone();
         let p: ChatParams = parse(raw)?;
         let text = bounded_chat_input(&p.text, &p.attachments)?;
@@ -3665,7 +3709,7 @@ impl Workflows {
         let tx_out = self.tx(|tx| {
             if let Some(cid) = &p.command_id {
                 if let (_, Some(previous)) = receipt_lookup(tx, "orc.chat", cid, &normalized)? {
-                    return Ok((String::new(), String::new(), Vec::new(), Some(previous), None));
+                    return Ok((String::new(), String::new(), Vec::new(), Some(previous), None, false));
                 }
             }
             if let Some(cid) = &p.command_id {
@@ -3687,6 +3731,19 @@ impl Workflows {
             let mut body = json!({"text": text, "author": principal, "person": person});
             if !attachment_values.is_empty() {
                 body["attachments"] = json!(attachment_values);
+            }
+            // What Tamma said, and asked with `chat.ask`, after the person wrote this.
+            let (mut unseen, mut unseen_question) = (false, false);
+            if let Some(written) = written {
+                body["seen_seq"] = json!(written.seen_seq);
+                (unseen, unseen_question) = tx.query_row(
+                    "SELECT COUNT(*) > 0, COALESCE(MAX(json_extract(body, '$.asks') = 1), 0)
+                     FROM orc_messages
+                     WHERE project_id = ?1 AND channel = 'chat' AND direction = 'outbound'
+                       AND kind IN ('orc', 'reply') AND seq > ?2",
+                    params![project, written.seen_seq],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
             }
             let id = record_message(
                 tx,
@@ -3726,6 +3783,9 @@ impl Workflows {
             if let Some(run_id) = &requirements_run {
                 submitted["requirementsRunId"] = json!(run_id);
             }
+            if unseen_question {
+                submitted["beforeQuestion"] = json!(true);
+            }
             ev("ORC.MESSAGE.SUBMITTED", submitted)
             .tag("projectId", &project)
             .tag("orcId", &orc_id)
@@ -3741,7 +3801,10 @@ impl Workflows {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 if let [workflow_id] = matches.as_slice() {
                     let wf = crate::engine::load_workflow(tx, workflow_id)?;
-                    if crate::done_gates::release(tx, &wf, principal, None, false, &now)? {
+                    // Words written before the run stopped are no answer to why it did.
+                    if written.is_none_or(|w| asks::saw_stop(w, &wf))
+                        && crate::done_gates::release(tx, &wf, principal, None, false, &now)?
+                    {
                         crate::intake::follow_resumed_run(tx, workflow_id, &now)?;
                         let resumed = crate::engine::load_workflow(tx, workflow_id)?;
                         crate::engine::emit_resumed_event(tx, &resumed, principal)?;
@@ -3764,9 +3827,9 @@ impl Workflows {
             } else {
                 None
             };
-            Ok((orc_id, id, saved, None, repair))
+            Ok((orc_id, id, saved, None, repair, unseen))
         });
-        let (orc_id, message_id, saved_attachments, replay, repair) = match tx_out {
+        let (orc_id, message_id, saved_attachments, replay, repair, unseen) = match tx_out {
             Ok(v) => v,
             Err(e) => {
                 remove_saved_chat_attachments(&written_attachments.borrow());
@@ -3798,6 +3861,7 @@ impl Workflows {
                 person,
                 device: self.device_of(principal),
             },
+            written,
             p.command_id.as_deref(),
             &normalized,
         )? {
@@ -3838,7 +3902,7 @@ impl Workflows {
             orc_id: &orc_id,
             message_id: &message_id,
             text: &turn_text,
-            speaker: "User",
+            speaker: if unseen { UNSEEN_USER } else { USER },
             command_id: p.command_id.as_deref(),
             normalized: Some(&normalized),
             model: p.model.clone(),
@@ -3849,6 +3913,7 @@ impl Workflows {
             wake: WakeRules::default(),
             turn_key: None,
             suppress_unavailable_message: false,
+            queued,
         });
         // A question held while Tamma asked the person in chat: this turn had their reply.
         let asked = out.as_ref().is_ok_and(asked_in_chat);
@@ -3942,7 +4007,7 @@ impl Workflows {
                 .emit(tx)?;
                 id
             };
-            let response = json!({
+            let mut response = json!({
                 "message_id": w.message_id,
                 "reply_id": reply_id,
                 "reply": reply,
@@ -3951,6 +4016,9 @@ impl Workflows {
                 "orc": orc_row(tx, project)?,
                 "replayed": false,
             });
+            if status == "failed" {
+                response["unavailable"] = json!(true);
+            }
             if let Some(cid) = w.command_id {
                 let (digest, _) = receipt_lookup(tx, "orc.chat", cid, w.normalized)?;
                 receipt_store(tx, "orc.chat", cid, &digest, &response)?;
@@ -4000,7 +4068,8 @@ impl Workflows {
         let command_id = t.command_id;
         let t_wake = t.wake.clone();
         // P1 reads only a person's chat message, never a wake-up.
-        let hint = (t.speaker == "User")
+        let hint = [USER, UNSEEN_USER]
+            .contains(&t.speaker)
             .then(|| intent::flow_hint(self.cfg.ports.decisions.as_ref(), &text, &message_id))
             .flatten();
         // Only Jev acting on a confident reading (over its threshold) counts; a recommendation
@@ -4287,6 +4356,13 @@ impl Workflows {
                     )
                 {
                     json!({"tool":call.tool,"status":"denied","reason":t_wake.must_ask_reason.as_deref().unwrap_or("Runs have stopped too many times in a row. Ask the person how to go on; they can start it again.")})
+                } else if let (true, Some(run)) = (
+                    starts_work(&call.tool),
+                    t.queued.and_then(|q| q.started_run),
+                ) {
+                    json!({"tool":call.tool,"status":"denied","reason":format!("An earlier reply to this message already started run {run}, and it is still open. Nothing new started. Read it with workflow.status and tell the person where it stands.")})
+                } else if starts_work(&call.tool) && t.queued.is_some_and(|q| q.proposed) {
+                    json!({"tool":call.tool,"status":"denied","reason":"An earlier reply to this message already proposed this work on a card that still waits for the person. Nothing new was proposed. Tell the person the card is there for them to approve or dismiss."})
                 } else if starts_work(&call.tool) && tool_results.iter().any(started_or_proposed) {
                     json!({"tool":call.tool,"status":"denied","reason":"Work has already been started or proposed for this message."})
                 } else if call.tool == CHAT_ASK {
@@ -4319,6 +4395,7 @@ impl Workflows {
                             cloud_enabled,
                             original_request: t_wake.original_request.as_deref(),
                             asked_from: t_wake.asked_from.as_deref(),
+                            queued: t.queued,
                         },
                         root.as_ref(),
                     )
@@ -4332,6 +4409,7 @@ impl Workflows {
                 let asked = r["tool"] == CHAT_ASK && r["status"] == "completed";
                 only_asked &= asked;
                 if !asked {
+                    self.cfg.faults.hit("orc.tool.before_record")?;
                     self.tx(|tx| {
                     let ty = match r["status"].as_str() {
                         Some("completed") => "ORC.TOOL.COMPLETED",
@@ -4423,8 +4501,9 @@ impl Workflows {
                 "orc": row,
                 "replayed": false,
             });
-            if failure.is_some() {
+            if let Some(failure) = &failure {
                 response["unavailable"] = json!(true);
+                response["failure"] = json!(failure);
             }
             if let (Some(cid), Some(normalized)) = (command_id, t.normalized) {
                 let (digest, _) = receipt_lookup(tx, "orc.chat", cid, normalized)?;
@@ -4592,6 +4671,7 @@ impl Workflows {
                 // Only the initial attempt writes an `orc.unavailable` chat note; retries stay quiet
                 // while retrying and if exhausted.
                 suppress_unavailable_message: retry_count > 0,
+                queued: None,
             })
         })();
         // A wake-up whose turn could not reach a model backs off and retries up to
@@ -4687,6 +4767,8 @@ struct OrcTurn<'a> {
     /// Suppress appending another `orc.unavailable` chat note if the model cannot be reached
     /// (used on wake-up retries after the initial attempt already reported unavailability).
     suppress_unavailable_message: bool,
+    /// The chat queue's message this turn reads (chat only).
+    queued: Option<queue::Queued<'a>>,
 }
 
 /// Maximum failed attempts (initial attempt plus retries) before a wake-up stops retrying and
@@ -4732,6 +4814,9 @@ struct StartFrom<'a> {
     original_request: Option<&'a str>,
     /// The failed run this wake-up starts again: the run started takes its asked items.
     asked_from: Option<&'a str>,
+    /// The queued message this turn reads: what the person could see when they wrote it, and
+    /// its id, which a run or card the turn makes carries.
+    queued: Option<queue::Queued<'a>>,
 }
 
 /// The tools a Tamma turn starts work with: a flow, or an issue it takes on.

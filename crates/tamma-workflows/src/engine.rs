@@ -3360,6 +3360,18 @@ impl Workflows {
     /// `workflow.resume`: re-drives a waiting or failed workflow from its latest committed
     /// state (completed stages and committed operations are never re-run).
     pub fn workflow_resume(&self, raw: Value, principal: &str) -> Result<Value> {
+        self.workflow_resume_written(raw, principal, None)
+    }
+
+    /// [`Self::workflow_resume`] on a turn for a queued message the person wrote (`written`):
+    /// a run that stopped with their question since is not theirs to release by those words.
+    /// Checked in the transaction that releases it, against the card it would take as answered.
+    pub(crate) fn workflow_resume_written(
+        &self,
+        raw: Value,
+        principal: &str,
+        written: Option<&crate::orc::queue::Written>,
+    ) -> Result<Value> {
         let p: WorkflowRef = parse(raw)?;
         let now = self.now();
         // If this workflow owns a `desktop-triage` `tamma:triaging` marker and the cell run is
@@ -3431,6 +3443,7 @@ impl Workflows {
                 )?;
             }
             let wf = load_workflow(tx, &p.workflow_id)?;
+            crate::orc::asks::resume_after_stop(&wf, written)?;
             // Any resume lets a paused or stopped requirements step run again now, whoever
             // resumes and whatever held the run (Tamma's own stop, a limits wait, a question):
             // the pause's note asked for Continue. Released in this transaction (undone if the

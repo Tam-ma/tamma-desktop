@@ -112,7 +112,7 @@ export const PROJECTED_TYPES = [
   "ORC.PEER.TIMED_OUT",
   "ORC.PEER.REJECTED",
   "ORC.TOOL.COMPLETED", "ORC.TOOL.APPROVAL_REQUIRED", "ORC.TOOL.DENIED", "ORC.TOOL.FAILED",
-  "ORC.WORK.NOT_STARTED", "ORC.START.DISMISSED",
+  "ORC.WORK.NOT_STARTED", "ORC.START.DISMISSED", "ORC.QUEUE.CHANGED",
   "ORC.BUILTIN_TOOL.COMPLETED", "ORC.TRIGGER.RECEIVED", "ORC.TRIGGER.INTERRUPTED",
   "ORC.FOCUS.REQUESTED",
   "SUBTHREAD.SPAWN.RECORDED",
@@ -1166,7 +1166,8 @@ export function attachOpenAskAnswer(
     }
     // Skip non-ask orchestrator messages (e.g. a trailing note after `chat.ask`) so the user's
     // reply still attaches to the open question card; stop once we reach an earlier user turn.
-    if (row.role === "user") return null;
+    // One written before the question does not end it either.
+    if (row.role === "user" && !row.beforeQuestion) return null;
   }
   return null;
 }
@@ -1580,6 +1581,12 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       followCodingRun(state, ev, p);
       return;
     }
+    case "ORC.QUEUE.CHANGED": {
+      // Ids and state only: the queue itself is read from tammad.
+      const projectId = str(p, "projectId") ?? tag(ev, "projectId");
+      if (projectId) effects.push({ type: "chatQueue.refresh", projectId });
+      return;
+    }
     case "ORC.MESSAGE.SUBMITTED":
     case "ORC.MESSAGE.APPENDED": {
       const projectId = p["projectId"];
@@ -1590,7 +1597,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const submittedText = str(p, "text");
       // Mirror open_questions in crates/tamma-cli/src/chat.rs. Each project keeps its
       // latest chat.ask until a later submission, even when either event omits text.
-      if (ev.type === "ORC.MESSAGE.SUBMITTED") {
+      // One written before Tamma's latest question is no answer to it: the question stays open.
+      const beforeQuestion = p["beforeQuestion"] === true;
+      if (ev.type === "ORC.MESSAGE.SUBMITTED" && !beforeQuestion) {
         const project = state.projects.find((proj) => proj.id === projectId);
         if (project?.pendingQuestion) {
           delete project.pendingQuestion;
@@ -1606,7 +1615,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const answered = ev.type === "ORC.MESSAGE.SUBMITTED" && str(p, "requirementsRunId") !== null;
       const existing = state.threads[projectId]?.find((row) => row.id === id);
       const existingText = existing?.kind === "message" && existing.text.trim() ? existing.text : null;
-      const existingAttachments = existing?.kind === "message" ? existing.attachments : undefined;
+      const existingAttachments = existing?.kind === "message" ? existing.attachments : orc ? undefined : state.sentFiles[id];
       const parsedAttachments: MessageAttachment[] | undefined = !orc && Array.isArray(p["attachments"])
         ? p["attachments"].flatMap((raw, idx): MessageAttachment[] => {
             if (!raw || typeof raw !== "object") return [];
@@ -1648,7 +1657,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const askOptions = asks ? parseAskOptions(p["options"]) : [];
       const askQuestions = asks ? parseAskQuestions(p["questions"]) : [];
       const existingMsg = existing?.kind === "message" ? existing : null;
-      const replyToAskId = !orc
+      const replyToAskId = !orc && !beforeQuestion
         ? attachOpenAskAnswer(state, projectId, id, text ?? "", timestamp, existingMsg?.replyToAskId)
         : null;
       // A Tamma AI run paused on a question: the thread answers it under this note.
@@ -1671,6 +1680,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             }
           : {}),
         ...(replyToAskId ? { replyToAskId } : {}),
+        ...(beforeQuestion ? { beforeQuestion } : {}),
         ...(brainRunId ? { brainRunId } : {}),
         role: orc ? "orc" : "user",
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),

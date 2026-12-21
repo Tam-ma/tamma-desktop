@@ -6562,6 +6562,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/db.rs",
+      "function": "migrate_22",
+      "kind": "durable_state",
+      "site": "tx.execute_batch(crate::orc::queue::SCHEMA)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
       "function": "migrate_3",
       "kind": "durable_state",
       "site": "tx.execute_batch("
@@ -7831,7 +7839,7 @@
         "WORKFLOW.STATE.TERMINAL"
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "workflow_resume",
+      "function": "workflow_resume_written",
       "kind": "durable_state",
       "site": "let changed = tx.execute("
     },
@@ -7844,7 +7852,7 @@
         "WORKFLOW.STATE.TERMINAL"
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "workflow_resume",
+      "function": "workflow_resume_written",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -7857,7 +7865,7 @@
         "WORKFLOW.STATE.TERMINAL"
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "workflow_resume",
+      "function": "workflow_resume_written",
       "kind": "durable_state",
       "site": "tx.execute(sql, params![wf.workflow_id, now])?;"
     },
@@ -8572,7 +8580,7 @@
         "ORC.MESSAGE.SUBMITTED"
       ],
       "file": "crates/tamma-workflows/src/orc.rs",
-      "function": "orc_project_chat_from",
+      "function": "orc_project_chat_written",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -8582,7 +8590,7 @@
         "ORC.MESSAGE.SUBMITTED"
       ],
       "file": "crates/tamma-workflows/src/orc.rs",
-      "function": "orc_project_chat_from",
+      "function": "orc_project_chat_written",
       "kind": "durable_state",
       "site": "tx.execute(\"UPDATE orc_messages SET state = 'handled' WHERE message_id = ?1\", [&id])?;"
     },
@@ -8764,6 +8772,76 @@
       "function": "save_outbound",
       "kind": "durable_state",
       "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/orc/queue.rs",
+      "function": "chat_queue_next",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 2,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/orc/queue.rs",
+      "function": "chat_queue_settle",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/orc/queue.rs",
+      "function": "orc_queue_edit",
+      "kind": "durable_state",
+      "site": "let n = tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "CHAT.QUEUE.COMMAND_REUSED"
+      ],
+      "file": "crates/tamma-workflows/src/orc/queue.rs",
+      "function": "orc_queue_enqueue",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/orc/queue.rs",
+      "function": "orc_queue_remove",
+      "kind": "durable_state",
+      "site": "let n = tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/orc/queue.rs",
+      "function": "orc_queue_send_again",
+      "kind": "durable_state",
+      "site": "let n = tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "ORC.QUEUE.CHANGED"
+      ],
+      "file": "crates/tamma-workflows/src/orc/queue.rs",
+      "function": "unpause",
+      "kind": "durable_state",
+      "site": "let lifted = tx.execute("
     },
     {
       "count": 1,

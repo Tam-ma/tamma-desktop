@@ -736,6 +736,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         health_notices.attach(hub, wf);
     }
     if let Some(wf) = &server_state.workflows {
+        read_chat_queues(wf, shutdown.clone(), server_state.chat_queues.clone());
         // Sub-agents' tool approvals are recorded by their project's Tamma (agent channel).
         server_state
             .turns
@@ -1422,6 +1423,30 @@ fn open_net_digests(
     digests
 }
 
+/// Reads each project's chat queue on a blocking thread of its own, so Send returns at once and
+/// one project's reply never holds another's. Once `shutdown` is asked for, nothing more is
+/// picked up; the drain waits for the messages being read to settle (`readers`).
+fn read_chat_queues(
+    wf: &Arc<tamma_workflows::Workflows>,
+    shutdown: CancellationToken,
+    readers: TaskTracker,
+) {
+    wf.set_chat_queue_stopping(Arc::new(move || shutdown.is_cancelled()));
+    let handle = tokio::runtime::Handle::current();
+    let weak = Arc::downgrade(wf);
+    wf.set_chat_queue_runner(Arc::new(move |project_id: String| {
+        let weak = weak.clone();
+        let read = move || {
+            if let Some(wf) = weak.upgrade() {
+                if let Err(e) = wf.orc_queue_drain(&project_id) {
+                    tracing::warn!(project_id, error = %e, "chat queue drain failed");
+                }
+            }
+        };
+        readers.spawn_blocking_on(read, &handle);
+    }));
+}
+
 /// Opens the workflow runtime (documents, lifecycle, orchestrator, governance, schedules). A
 /// corrupt workflow database disables the D4 methods instead of failing daemon startup.
 #[allow(clippy::too_many_arguments)]
@@ -2014,9 +2039,11 @@ fn start_limits_background(
 ///
 /// Until the automation tutorial is finished, only plain account reads run (model lists and
 /// limit reads over HTTP, which show accounts and take no action): a re-check that starts the
-/// model is skipped, and waiting work is not resumed. Finishing the tutorial resumes it.
+/// model is skipped, and waiting work is not resumed. Finishing the tutorial resumes it. The
+/// person's own chat messages are no automation: a queue of them is looked at on every tick.
 pub(crate) fn limits_tick(state: &ServerState) -> LimitsTick {
     let Some(hub) = state.providers.clone() else {
+        crate::ipc::providers::read_chat_queues(state);
         return LimitsTick::NoAccounts;
     };
     let automation_on = state
@@ -2025,6 +2052,7 @@ pub(crate) fn limits_tick(state: &ServerState) -> LimitsTick {
         .is_some_and(|w| w.unprompted_work_allowed().unwrap_or(false));
     if !automation_on {
         hub.recheck_stale_without_model();
+        crate::ipc::providers::read_chat_queues(state);
         crate::ipc::usage::refresh_widget_snapshot_file(state);
         return LimitsTick::ReadsOnly;
     }
@@ -2136,6 +2164,14 @@ async fn serve(
         .is_err()
     {
         tracing::warn!("drain timeout elapsed; closing remaining connections");
+    }
+    // The chat messages whose replies just ended are recorded as cut off before the stores close.
+    state.chat_queues.close();
+    if tokio::time::timeout(config.drain_timeout, state.chat_queues.wait())
+        .await
+        .is_err()
+    {
+        tracing::warn!("a chat reply is still running at shutdown; it shows as cut off next time");
     }
     if let Some(g) = state.github.clone() {
         g.shutdown(config.drain_timeout).await;
@@ -2251,12 +2287,40 @@ mod tests {
         let mut config = DaemonConfig::new(root);
         config.schedule_tick = None;
         let daemon = crate::start(config).await.unwrap();
+        // Only this test's own calls count: the daemon's startup recovery reads the queues too,
+        // on a thread of its own and at a moment of its own.
+        thread_local! {
+            static OURS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
         let tick = |state: Arc<ServerState>| async move {
-            tokio::task::spawn_blocking(move || limits_tick(&state))
-                .await
-                .unwrap()
+            tokio::task::spawn_blocking(move || {
+                OURS.set(true);
+                let ticked = limits_tick(&state);
+                OURS.set(false);
+                ticked
+            })
+            .await
+            .unwrap()
         };
+        // The person's own waiting messages are not unprompted work: every tick looks at them.
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let workflows = daemon.state.workflows.clone().unwrap();
+        let count = reads.clone();
+        workflows.set_chat_queue_runner(Arc::new(move |_| {
+            if OURS.get() {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
+        let hello = serde_json::json!({"project_id": "proj", "text": "hello"});
+        OURS.set(true);
+        workflows
+            .orc_queue_enqueue(hello, "local:test", None, true)
+            .unwrap();
+        OURS.set(false);
+        let reads = || reads.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(reads(), 1);
         assert_eq!(tick(daemon.state.clone()).await, LimitsTick::ReadsOnly);
+        assert_eq!(reads(), 2);
         let ticks: Vec<serde_json::Value> = tamma_workflows::tutorial::STATEMENTS
             .iter()
             .map(|(screen, statement)| {
@@ -2274,6 +2338,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tick(daemon.state.clone()).await, LimitsTick::Full);
+        assert_eq!(reads(), 3);
         daemon.shutdown().await;
     }
 
