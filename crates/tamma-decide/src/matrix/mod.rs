@@ -1040,8 +1040,8 @@ mod tests {
         // (#200) + the added-MCP-server tools (`mcp.servers.read`, `mcp.servers.call`,
         // `mcp.server.start`) + `orc.resolve.ambiguity`; 347 with the repository discovery
         // primitives `project.repos.find` and `project.repos.record`; 348 with the worktree
-        // flow's read `worktree.status`; 369 with the 21 flow decision/action keys and
-        // `git.history.rewrite`.
+        // flow's read `worktree.status`; 369 with the 21 flow decision/action keys (including
+        // `git.history.rewrite`).
         assert_eq!(m.actions.len(), 369);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);

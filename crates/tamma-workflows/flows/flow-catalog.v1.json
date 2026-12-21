@@ -4402,7 +4402,7 @@
         "title": "Reviews and accepting documents"
       },
       "id": "coverage.approve_threshold",
-      "level": 55,
+      "level": 80,
       "mutating": true,
       "title": "Approve a test coverage threshold"
     },
@@ -4414,7 +4414,7 @@
         "title": "Reviews and accepting documents"
       },
       "id": "design_principles.confirm",
-      "level": 55,
+      "level": 80,
       "mutating": true,
       "title": "Confirm design principles"
     },
@@ -4426,7 +4426,7 @@
         "title": "Reviews and accepting documents"
       },
       "id": "charter.accept",
-      "level": 60,
+      "level": 80,
       "mutating": true,
       "title": "Accept a project charter"
     },
@@ -4438,7 +4438,7 @@
         "title": "Reviews and accepting documents"
       },
       "id": "golden.approve_each_file",
-      "level": 60,
+      "level": 85,
       "mutating": true,
       "title": "Approve a changed snapshot file"
     },
@@ -4482,8 +4482,8 @@
       "callable": false,
       "description": "Allow load or soak traffic against a target environment.",
       "group": {
-        "id": "deploy-control",
-        "title": "Deployments, clouds and environments"
+        "id": "review-and-acceptance",
+        "title": "Reviews and accepting documents"
       },
       "id": "load_test.env_gate",
       "level": 85,
@@ -4506,8 +4506,8 @@
       "callable": false,
       "description": "Open or close a change-freeze window, recorded and announced.",
       "group": {
-        "id": "deploy-control",
-        "title": "Deployments, clouds and environments"
+        "id": "review-and-acceptance",
+        "title": "Reviews and accepting documents"
       },
       "id": "change_freeze.toggle",
       "level": 90,

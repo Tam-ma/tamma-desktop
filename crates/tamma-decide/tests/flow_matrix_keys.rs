@@ -10,16 +10,16 @@ fn flow_decision_and_action_keys_exist_with_expected_levels_and_groups() {
     let m = shipped_matrix();
     let expected = [
         ("diagram.render", 40, "docs"),
-        ("coverage.approve_threshold", 55, "review-and-acceptance"),
-        ("design_principles.confirm", 55, "review-and-acceptance"),
-        ("charter.accept", 60, "review-and-acceptance"),
-        ("golden.approve_each_file", 60, "review-and-acceptance"),
         ("db.drop.scratch", 75, "command-execution"),
         ("db.restore.scratch", 75, "command-execution"),
+        ("charter.accept", 80, "review-and-acceptance"),
+        ("coverage.approve_threshold", 80, "review-and-acceptance"),
+        ("design_principles.confirm", 80, "review-and-acceptance"),
         ("roadmap.accept", 80, "review-and-acceptance"),
-        ("load_test.env_gate", 85, "deploy-control"),
+        ("golden.approve_each_file", 85, "review-and-acceptance"),
+        ("load_test.env_gate", 85, "review-and-acceptance"),
         ("slo.approve_policy", 85, "review-and-acceptance"),
-        ("change_freeze.toggle", 90, "deploy-control"),
+        ("change_freeze.toggle", 90, "review-and-acceptance"),
         ("release_train.go_no_go", 90, "review-and-acceptance"),
         ("flag.ramp", 95, "deploy-control"),
         ("oncall.approve_rotation", 95, "review-and-acceptance"),
@@ -46,7 +46,7 @@ fn legacy_flow_keys_resolve_to_existing_canonical_actions() {
     let m = shipped_matrix();
     let legacy = [
         ("release.publish", "git.release.publish", 90),
-        ("iac.state.apply", "infra.apply", 95),
+        ("iac.state.apply", "infra.apply.production", ALWAYS_HUMAN),
         ("resilience.env_gate", "cloud.resource.restart.nonprod", 80),
     ];
 

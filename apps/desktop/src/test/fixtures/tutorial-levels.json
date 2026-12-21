@@ -2097,25 +2097,25 @@
     {
       "about": "Approve the test coverage threshold CI will enforce.",
       "id": "coverage.approve_threshold",
-      "level": 55,
+      "level": 80,
       "locked": false
     },
     {
       "about": "Confirm a set of design principles.",
       "id": "design_principles.confirm",
-      "level": 55,
+      "level": 80,
       "locked": false
     },
     {
       "about": "Accept a project charter.",
       "id": "charter.accept",
-      "level": 60,
+      "level": 80,
       "locked": false
     },
     {
       "about": "Accept each changed snapshot or golden file, one by one.",
       "id": "golden.approve_each_file",
-      "level": 60,
+      "level": 85,
       "locked": false
     },
     {

@@ -4409,7 +4409,6 @@ traits   = { group = "deploy-control", scope = "team", undo = "hard", affects = 
 app      = "infra"
 verb     = ["write"]
 where    = ["remote"]
-aliases  = ["iac.state.apply"]
 
 [[action]]
 id       = "message.send.outside"
@@ -5489,7 +5488,7 @@ note     = "Runs a local diagram renderer inside the run folder; same level as s
 
 [[action]]
 id       = "coverage.approve_threshold"
-level    = 55
+level    = 80
 about    = "Approve the test coverage threshold CI will enforce."
 examples = ["approve the coverage threshold"]
 match    = []
@@ -5498,11 +5497,11 @@ traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", af
 app      = "tamma"
 verb     = ["write"]
 where    = ["tamma"]
-note     = "Decision only; comparable to doc.accept.acceptance_criteria (55)."
+note     = "Decision only; asks by default at dial 75 because setting a low CI coverage threshold weakens CI enforcement, below checks.weaken (95)."
 
 [[action]]
 id       = "design_principles.confirm"
-level    = 55
+level    = 80
 about    = "Confirm a set of design principles."
 examples = ["confirm the design principles"]
 match    = []
@@ -5511,11 +5510,11 @@ traits   = { group = "review-and-acceptance", scope = "tamma", undo = "hard", af
 app      = "tamma"
 verb     = ["write"]
 where    = ["tamma"]
-note     = "Decision only; same level as doc.accept.design (55)."
+note     = "Decision only; asks by default at dial 75 so a person confirms inferred design principles."
 
 [[action]]
 id       = "charter.accept"
-level    = 60
+level    = 80
 about    = "Accept a project charter."
 examples = ["accept the project charter"]
 match    = []
@@ -5524,11 +5523,11 @@ traits   = { group = "review-and-acceptance", scope = "tamma", undo = "hard", af
 app      = "tamma"
 verb     = ["write"]
 where    = ["tamma"]
-note     = "Decision only; comparable to doc.accept.threat_model (60)."
+note     = "Decision only; asks by default at dial 75, same level as roadmap.accept (80), because a project charter sets project-wide scope."
 
 [[action]]
 id       = "golden.approve_each_file"
-level    = 60
+level    = 85
 about    = "Accept each changed snapshot or golden file, one by one."
 examples = ["approve each changed golden file"]
 match    = []
@@ -5537,7 +5536,7 @@ traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", af
 app      = "tamma"
 verb     = ["write"]
 where    = ["tamma"]
-note     = "Decision only; accepting updated test expectations, above doc.accept.review (45) and below checks.weaken (95)."
+note     = "Decision only; asks by default at dial 75 because accepting re-recorded snapshots alters test expectations, below checks.weaken (95)."
 
 [[action]]
 id       = "db.drop.scratch"
@@ -5585,11 +5584,11 @@ about    = "Allow load or soak traffic against a target environment."
 examples = ["allow load testing against staging"]
 match    = []
 judged   = true
-traits   = { group = "deploy-control", scope = "team", undo = "hard", affects = "team", cost = "low", flags = ["mutating", "network"] }
+traits   = { group = "review-and-acceptance", scope = "team", undo = "hard", affects = "team", cost = "low", flags = ["mutating", "network"] }
 app      = "cloud"
 verb     = ["execute"]
 where    = ["remote"]
-note     = "Comparable to deploy.staging (85); asks by default before stressing a target environment."
+note     = "Decision gate; comparable to deploy.staging (85); asks by default before stressing a target environment."
 
 [[action]]
 id       = "slo.approve_policy"
@@ -5611,7 +5610,7 @@ about    = "Open or close a change-freeze window, recorded and announced."
 examples = ["open a change-freeze window"]
 match    = []
 judged   = true
-traits   = { group = "deploy-control", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+traits   = { group = "review-and-acceptance", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
 app      = "tamma"
 verb     = ["write"]
 where    = ["tamma"]
@@ -5719,7 +5718,8 @@ traits   = { group = "deploy-control", scope = "production", undo = "hard", affe
 app      = "infra"
 verb     = ["write"]
 where    = ["remote"]
-note     = "Always asks; production counterpart of infra.apply (95)."
+aliases  = ["iac.state.apply"]
+note     = "Always asks; production counterpart of infra.apply (95). Legacy iac.state.apply maps here because state changes do not specify nonprod."
 
 [[action]]
 id       = "runbook.step_gate"
