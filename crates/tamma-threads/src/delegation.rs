@@ -151,13 +151,76 @@ struct ChildSpec {
     fork_of: Option<String>,
     fork_point: Option<i64>,
     base_ref: Option<String>,
+    /// Another repository of the project this child works in (its `repo_id`), when the
+    /// worktree flow allowed it; `None` is its parent's.
+    checkout_repo_id: Option<String>,
+    /// The repositories whose rules apply on top of the project's: every one its parent works
+    /// under, then the one this child works in (empty: the project's rules only).
+    rules_repo_ids: Vec<String>,
     brief: String,
+}
+
+/// The repositories whose rules apply to `row` on top of the project's (`rules_repo_ids`).
+pub(crate) fn rules_repos_of(row: &ThreadRow) -> Vec<String> {
+    row.options["rules_repo_ids"]
+        .as_array()
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|id| id.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `parent`'s rule repositories, then `id` when it is not one of them already.
+fn with_repo(mut ids: Vec<String>, id: Option<&str>) -> Vec<String> {
+    if let Some(id) = id.filter(|id| !ids.iter().any(|x| x == id)) {
+        ids.push(id.to_owned());
+    }
+    ids
+}
+
+/// How strict a governance decision is: `automated` < `human` < `denied`. A decision nobody
+/// knows counts as `denied` (fail closed).
+fn rank(decision: &str) -> u8 {
+    match decision {
+        "automated" => 0,
+        "human" => 1,
+        _ => 2,
+    }
+}
+
+/// The decision of that strictness: an unknown one reads as `denied`.
+fn by_rank(rank: u8) -> &'static str {
+    match rank {
+        0 => "automated",
+        1 => "human",
+        _ => "denied",
+    }
+}
+
+/// The stricter of two governance decisions: `denied` beats `human` beats `automated`, and
+/// one nobody knows is `denied`.
+fn stricter(a: &str, b: &str) -> &'static str {
+    by_rank(rank(a).max(rank(b)))
+}
+
+/// Whether `role` is defined the same way by the project's rules and every repository's.
+pub(crate) fn same_role_everywhere(resolved: &Resolved, targets: &[Resolved], role: &str) -> bool {
+    let definition = resolved.role(role);
+    targets.iter().all(|there| there.role(role) == definition)
 }
 
 fn options_of(spec: &ChildSpec) -> Value {
     let mut o = Map::new();
     if let Some(b) = &spec.base_ref {
         o.insert("base_ref".into(), json!(b));
+    }
+    if let Some(id) = &spec.checkout_repo_id {
+        o.insert("checkout_repo_id".into(), json!(id));
+    }
+    if !spec.rules_repo_ids.is_empty() {
+        o.insert("rules_repo_ids".into(), json!(spec.rules_repo_ids));
     }
     o.insert("effective_role".into(), json!(spec.effective_role));
     o.insert("launch".into(), json!("local"));
@@ -197,8 +260,9 @@ fn insert_child(
             options_of(spec).to_string(),
             spec.workspace_mode,
             ws_state,
-            // The project folder stays the child's repository (config, setup and governance
-            // resolve from it); a `shared` child works in its parent's own checkout.
+            // The project folder stays the child's repository (config and governance resolve
+            // from it, so a repository inside the project can only tighten them, at
+            // admission); a `shared` child works in its parent's own checkout.
             parent.repo_path,
             spec.base_ref,
             i64::from(spec.autonomy),
@@ -284,20 +348,14 @@ impl Threads {
     /// Live governance for `keys`: catalog floors combined with the D4 Action Catalog (effect
     /// keys only). Returns `(decision, escalated_keys)`.
     fn governance_for(&self, resolved: &Resolved, keys: &[String]) -> (&'static str, Vec<String>) {
-        let (mut decision, mut hits) = resolved.governance_decision(keys);
+        let (decision, mut hits) = resolved.governance_decision(keys);
+        let mut decision = by_rank(rank(decision));
         for k in keys.iter().filter(|k| k.starts_with("effect:")) {
             let d = self.cfg.governance.decide(k);
-            let rank = |x: &str| match x {
-                "denied" => 2,
-                "human" => 1,
-                _ => 0,
-            };
             if rank(d) > 0 && !hits.contains(k) {
                 hits.push(k.clone());
             }
-            if rank(d) > rank(decision) {
-                decision = d;
-            }
+            decision = stricter(decision, d);
         }
         (decision, hits)
     }
@@ -313,21 +371,160 @@ impl Threads {
         let Ok(resolved) = self.resolve_for(row.repo_path.as_deref()) else {
             return Ok(Err("the project's settings changed and need fixing first"));
         };
-        if row.autonomy_level < resolved.min_autonomy() {
-            return Ok(Err("its automation level is now below the allowed minimum"));
-        }
-        if row.autonomy_level > resolved.max_autonomy() {
-            return Ok(Err("its automation level is now above the allowed maximum"));
+        // The rules of every other repository it works under apply too; the stricter wins.
+        let Ok(targets) = self.repo_rules(&row.project_id, &rules_repos_of(&row)) else {
+            return Ok(Err(
+                "the repository it works in changed and needs a look first",
+            ));
+        };
+        if !same_role_everywhere(&resolved, &targets, &row.role_id) {
+            return Ok(Err(
+                "the project and the repository it works in define its role differently",
+            ));
         }
         let mut keys = vec!["effect:model.turn.run".to_owned()];
         if row.parent_thread_id.is_some() {
             keys.push(format!("agent-action:delegate.{}", row.role_id));
         }
-        Ok(match self.governance_for(&resolved, &keys).0 {
-            "denied" => Err("the rules no longer allow this work"),
-            "human" => Err("the rules now need your OK before this work continues"),
-            _ => Ok(()),
-        })
+        for rules in std::iter::once(&resolved).chain(&targets) {
+            if row.autonomy_level < rules.min_autonomy() {
+                return Ok(Err("its automation level is now below the allowed minimum"));
+            }
+            if row.autonomy_level > rules.max_autonomy() {
+                return Ok(Err("its automation level is now above the allowed maximum"));
+            }
+            match self.governance_for(rules, &keys).0 {
+                "denied" => return Ok(Err("the rules no longer allow this work")),
+                "human" => return Ok(Err("the rules now need your OK before this work continues")),
+                _ => {}
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    /// The configs of the repositories whose rules apply on top of the project's, read from
+    /// the project's list. A repository no longer in the list, or whose stored folder is no
+    /// longer a Git checkout inside the project folder (gone, or swapped for a link that leads
+    /// elsewhere), is refused: its rules are never replaced by the defaults.
+    pub(crate) fn repo_rules(
+        &self,
+        project_id: &str,
+        repo_ids: &[String],
+    ) -> Result<Vec<Resolved>> {
+        self.read(|c| self.repo_rules_conn(c, project_id, repo_ids))
+    }
+
+    /// [`Self::repo_rules`] on an open connection.
+    pub(crate) fn repo_rules_conn(
+        &self,
+        conn: &rusqlite::Connection,
+        project_id: &str,
+        repo_ids: &[String],
+    ) -> Result<Vec<Resolved>> {
+        self.repo_folders_conn(conn, project_id, repo_ids)?
+            .iter()
+            .map(|live| self.resolve_for_conn(conn, Some(&live.to_string_lossy())))
+            .collect()
+    }
+
+    /// The live folders of `repo_ids`, checked as [`Self::repo_rules`] says.
+    pub(crate) fn repo_folders_conn(
+        &self,
+        conn: &rusqlite::Connection,
+        project_id: &str,
+        repo_ids: &[String],
+    ) -> Result<Vec<std::path::PathBuf>> {
+        repo_ids
+            .iter()
+            .map(|id| {
+                let refuse = |why: &str| ThreadsError::conflict(codes::SCOPE, why.to_owned());
+                let (folder, root) = crate::project_repos::recorded_repo(conn, project_id, id)?
+                    .ok_or_else(|| refuse("the repository is no longer in the project's list"))?;
+                crate::project_repos::live_path(&folder, &root).ok_or_else(|| {
+                    refuse("the repository's folder is no longer a checkout inside the project")
+                })
+            })
+            .collect()
+    }
+
+    /// [`Self::admit_child`] under the project's rules and every other repository's
+    /// (`targets`): each must admit the child, with the same role defined the same way. A
+    /// repository can only lower the child's autonomy (its maximum caps it) or raise the floor
+    /// it must reach.
+    fn admit_under_all(
+        &self,
+        resolved: &Resolved,
+        targets: &[Resolved],
+        parent: &ThreadRow,
+        role_raw: &str,
+        autonomy: Option<u8>,
+    ) -> Result<(String, u8)> {
+        // A child asked for above a repository's maximum is refused; one that takes its
+        // parent's level gets the lower of it and that maximum.
+        let cap = targets.iter().map(Resolved::max_autonomy).min();
+        let floor = std::iter::once(resolved)
+            .chain(targets)
+            .map(Resolved::min_autonomy)
+            .max()
+            .unwrap_or(0);
+        let autonomy = match (autonomy, cap) {
+            (Some(asked), Some(cap)) if asked > cap => {
+                return Err(ThreadsError::invalid_coded(
+                    codes::AUTONOMY_FLOOR,
+                    format!("child autonomy must be at most {cap} in the repository it works in"),
+                ));
+            }
+            (Some(asked), _) => asked,
+            // The repository's maximum is what holds the child below the floor: say so.
+            (None, Some(cap)) if cap < parent.autonomy_level && cap < floor => {
+                return Err(ThreadsError::invalid_coded(
+                    codes::AUTONOMY_FLOOR,
+                    format!(
+                        "the repository it works in allows autonomy at most {cap}, below the floor of {floor}"
+                    ),
+                ));
+            }
+            (None, cap) => cap.map_or(parent.autonomy_level, |cap| parent.autonomy_level.min(cap)),
+        };
+        let (role, autonomy) = self.admit_child(resolved, parent, role_raw, Some(autonomy))?;
+        for there in targets {
+            let (role_there, _) = self.admit_child(there, parent, role_raw, Some(autonomy))?;
+            if role_there != role
+                || !same_role_everywhere(resolved, std::slice::from_ref(there), &role)
+            {
+                return Err(ThreadsError::conflict(
+                    codes::SCOPE,
+                    format!(
+                        "the project and the repository it works in define the role `{}` differently",
+                        clip(role_raw, 64)
+                    ),
+                ));
+            }
+        }
+        Ok((role, autonomy))
+    }
+
+    /// [`Self::admit_governance`] under the project's rules and every other repository's: each
+    /// must allow it; the strictest decision is kept.
+    fn admit_governance_under_all(
+        &self,
+        resolved: &Resolved,
+        targets: &[Resolved],
+        keys: &[String],
+        confirmed: bool,
+    ) -> Result<Value> {
+        let mut kept = self.admit_governance(resolved, keys, confirmed)?;
+        for there in targets {
+            let there = self.admit_governance(there, keys, confirmed)?;
+            let (a, b) = (
+                kept["decision"].as_str().unwrap_or("denied"),
+                there["decision"].as_str().unwrap_or("denied"),
+            );
+            if rank(b) > rank(a) {
+                kept = there;
+            }
+        }
+        Ok(kept)
     }
 
     fn admit_governance(
@@ -446,17 +643,25 @@ impl Threads {
                 "a child stays in its parent's project",
             ));
         }
-        if let Some(r) = &p.repo_path {
-            let c = crate::service::canonical_dir(r, "repo_path")?;
-            if parent.repo_path.as_deref() != Some(c.to_string_lossy().as_ref()) {
-                return Err(ThreadsError::conflict(
-                    codes::SCOPE,
-                    "a child stays in its parent's repository",
-                ));
-            }
-        }
+        // The worktree flow says which repositories a child may work in.
+        let other_repo = match &p.repo_path {
+            Some(r) => self.child_repo(&parent, r)?,
+            None => None,
+        };
+        let other_folder = other_repo
+            .as_ref()
+            .map(|(_, f)| f.to_string_lossy().into_owned());
         let resolved = self.resolve_for(parent.repo_path.as_deref())?;
-        let (role, autonomy) = self.admit_child(&resolved, &parent, &p.role, p.autonomy)?;
+        // A child in another repository, or under a parent that works in one, must also be
+        // admitted by every such repository's own rules: they can only tighten the project's.
+        // A child of a thread in one repository that works in another is under both.
+        let rules_repo_ids = with_repo(
+            rules_repos_of(&parent),
+            other_repo.as_ref().map(|(id, _)| id.as_str()),
+        );
+        let targets = self.repo_rules(&parent.project_id, &rules_repo_ids)?;
+        let (role, autonomy) =
+            self.admit_under_all(&resolved, &targets, &parent, &p.role, p.autonomy)?;
         parent_checkout_ready(&parent)?;
         // Thread turns carry no tool restriction, so a role marked read-only can still write:
         // with no explicit choice every child gets its own checkout (only `scratch`, no folder
@@ -487,14 +692,22 @@ impl Threads {
         } else {
             isolation
         };
+        // A floor a flow can only tighten: a child in another repository has its own checkout
+        // (sharing its parent's would put it in the wrong repository, and without one it would
+        // carry a repository it never works in).
+        if other_repo.is_some() && isolation != "worktree" {
+            return Err(ThreadsError::conflict(
+                codes::WORKSPACE,
+                "a child in another repository of the project works in its own checkout",
+            ));
+        }
         // A child that cannot have its checkout is refused, never sent to the project folder.
         if isolation == "worktree" {
-            if let Some(why) = parent
-                .worktree_path
-                .as_deref()
-                .or(parent.repo_path.as_deref())
-                .and_then(|r| self.checkout_blocker(r))
-            {
+            let from = match &other_folder {
+                Some(folder) => Some(folder.clone()),
+                None => parent.worktree_path.clone().or(parent.repo_path.clone()),
+            };
+            if let Some(why) = from.as_deref().and_then(|r| self.checkout_blocker(r)) {
                 return Err(ThreadsError::conflict(codes::WORKSPACE, why));
             }
         }
@@ -505,8 +718,12 @@ impl Threads {
         if isolation == "worktree" {
             keys.push("effect:worktree.create".into());
         }
-        let mut admission =
-            self.admit_governance(&resolved, &keys, p.confirmed.unwrap_or(false))?;
+        let mut admission = self.admit_governance_under_all(
+            &resolved,
+            &targets,
+            &keys,
+            p.confirmed.unwrap_or(false),
+        )?;
         // A child whose kind of work nobody ranked never starts: the caller hears it now, after
         // governance has had its say.
         let routing_role = routing_role_of(&resolved, &role);
@@ -547,10 +764,12 @@ impl Threads {
             family: None,
             fork_of: fork.as_ref().map(|f| f.0.clone()),
             fork_point: fork.as_ref().map(|f| f.1),
-            base_ref: p
-                .base_ref
-                .clone()
-                .or_else(|| (isolation == "worktree").then(|| "HEAD".to_owned())),
+            base_ref: match p.base_ref.clone() {
+                Some(asked) => Some(asked),
+                None => self.flow_base_ref(isolation == "worktree"),
+            },
+            checkout_repo_id: other_repo.map(|(id, _)| id),
+            rules_repo_ids,
             brief: crate::tree::with_supplied_context(task, p.context),
         };
         let child = self.tx(|tx| {
@@ -615,6 +834,58 @@ impl Threads {
         })
     }
 
+    /// The other repository of the project a child asks to work in, as `(repo_id, folder)`, or
+    /// `None` for its parent's. The worktree flow decides (`child_repos`); a repository the
+    /// project did not record, or one no longer inside the project folder, is refused.
+    fn child_repo(
+        &self,
+        parent: &ThreadRow,
+        asked: &str,
+    ) -> Result<Option<(String, std::path::PathBuf)>> {
+        let refuse = || {
+            ThreadsError::conflict(
+                codes::SCOPE,
+                "a child works in its parent's repository or another repository the project recorded",
+            )
+        };
+        let asked = crate::service::canonical_dir(asked, "repo_path")?;
+        let Some(parent_repo) = parent.repo_path.as_deref() else {
+            return Err(refuse());
+        };
+        if Some(asked.as_path()) == tamma_core::paths::canonicalize(parent_repo).ok().as_deref() {
+            return Ok(None);
+        }
+        if !self.children_may_leave_home() {
+            return Err(refuse());
+        }
+        let (_, live) = self
+            .read(|c| crate::project_repos::live_repos(c, &parent.project_id))
+            .map_err(|_| refuse())?;
+        let found = live
+            .into_iter()
+            .find(|(_, f)| *f == asked)
+            .ok_or_else(refuse)?;
+        Ok(Some(found))
+    }
+
+    /// Whether a child may work in another repository of the project: only when the host handed
+    /// threads a worktree flow that says so.
+    fn children_may_leave_home(&self) -> bool {
+        self.cfg.worktree_flow.as_ref().is_some_and(|plan| {
+            plan.status.child_repos == tamma_workflows::worktree_flow::ChildRepos::Project
+        })
+    }
+
+    /// The base a new checkout starts from when the caller names none: the worktree flow's
+    /// (`worktree.create`'s `base_ref`), or `HEAD` without one. `None` when the child has no
+    /// checkout.
+    fn flow_base_ref(&self, checkout: bool) -> Option<String> {
+        checkout.then(|| match &self.cfg.worktree_flow {
+            Some(plan) => plan.create.base_ref.clone(),
+            None => "HEAD".to_owned(),
+        })
+    }
+
     /// Why no managed worktree can be made from `path`, or `None` when one can.
     pub(crate) fn checkout_blocker(&self, path: &str) -> Option<&'static str> {
         let path = std::path::Path::new(path);
@@ -663,48 +934,117 @@ impl Threads {
         if row.workspace_state != "pending" || row.cancel_fenced {
             return;
         }
-        // A root thread checks out the project folder; a child, the checkout its parent works in.
-        let source = match &row.parent_thread_id {
-            None => row.repo_path.clone(),
-            Some(p) => self
-                .read(|c| load_thread(c, p))
-                .ok()
-                .and_then(|p| p.worktree_path.or(p.repo_path)),
-        };
-        let Some(repo) = source else {
+        // A crash before the side effect (tests): the restart's reconcile makes the checkout.
+        if self.faults().hit("checkout.before") {
             return;
+        }
+        // With a worktree flow from the host, the checkout comes from it.
+        let plan = self.cfg.worktree_flow.as_ref();
+        // A root thread checks out the project folder; a child, the checkout its parent works
+        // in, or another repository of the project the worktree flow let it work in. That one's
+        // folder is read from the project's list and checked again here, at use, and the flow
+        // must still let a child work there.
+        let source = match row.options["checkout_repo_id"].as_str() {
+            Some(_) if !self.children_may_leave_home() => {
+                Err(tamma_git::GitError::Conflict(format!(
+                    "{}: no worktree flow lets a child work outside its parent's repository",
+                    codes::SCOPE
+                )))
+            }
+            Some(id) => self
+                .read(|c| crate::project_repos::recorded_repo(c, &row.project_id, id))
+                .ok()
+                .flatten()
+                .map(|(folder, root)| (folder, Some(root)))
+                .ok_or_else(|| {
+                    tamma_git::GitError::Conflict(
+                        "the repository is no longer in the project's list".into(),
+                    )
+                }),
+            None => {
+                let from = match &row.parent_thread_id {
+                    None => row.repo_path.clone(),
+                    Some(p) => self
+                        .read(|c| load_thread(c, p))
+                        .ok()
+                        .and_then(|p| p.worktree_path.or(p.repo_path)),
+                };
+                let Some(from) = from else {
+                    return;
+                };
+                Ok((from, None))
+            }
         };
-        // An earlier attempt may have created it before a crash: adopt the registered record.
-        let existing = ws
-            .list(Some(std::path::Path::new(&repo)))
-            .ok()
-            .and_then(|l| l.into_iter().find(|w| w.workflow_id == row.thread_id));
-        let local_branch = ws
-            .git()
-            .cmd(std::path::Path::new(&repo))
-            .args(["symbolic-ref", "-q", "HEAD"])
-            .run()
-            .ok()
-            .map(|o| o.text());
-        // The setup command comes from the project folder's config, whatever the base checkout.
-        let setup_root = row.repo_path.clone().unwrap_or_else(|| repo.clone());
-        let result = match existing {
-            Some(rec) => Ok(rec),
-            None => ws.create_with_setup_root(
-                &tamma_git::CreateRequest {
-                    repo_path: repo.clone().into(),
-                    workflow_id: row.thread_id.clone(),
-                    base_ref: row.base_ref.clone().unwrap_or_else(|| "HEAD".into()),
-                    mode: tamma_git::CheckoutMode::Branch,
-                    start_from_origin: starts_from_origin(&row),
-                },
-                std::path::Path::new(&setup_root),
-            ),
+        let origin = || starts_from_origin(&row);
+        let mut repo = None;
+        let mut local_branch = None;
+        let branch_of = |folder: &std::path::Path| {
+            ws.git()
+                .cmd(folder)
+                .args(["symbolic-ref", "-q", "HEAD"])
+                .run()
+                .ok()
+                .map(|o| o.text())
+        };
+        let prepared = match (plan, source) {
+            (_, Err(e)) => Err(e),
+            // No flow: the parent's (or the project's) repository, checked out as always.
+            (None, Ok((source, _))) => {
+                let folder = std::path::Path::new(&source);
+                // An earlier attempt may have created it before a crash: adopt the registered
+                // record.
+                let existing = ws
+                    .list(Some(folder))
+                    .ok()
+                    .and_then(|l| l.into_iter().find(|w| w.workflow_id == row.thread_id));
+                local_branch = branch_of(folder);
+                // The setup command comes from the project folder's config, whatever the base
+                // checkout.
+                let setup_root = row.repo_path.clone().unwrap_or_else(|| source.clone());
+                let made = match existing {
+                    Some(rec) => Ok(rec),
+                    None => ws.create_with_setup_root(
+                        &tamma_git::CreateRequest {
+                            repo_path: folder.to_owned(),
+                            workflow_id: row.thread_id.clone(),
+                            base_ref: row.base_ref.clone().unwrap_or_else(|| "HEAD".into()),
+                            mode: tamma_git::CheckoutMode::Branch,
+                            start_from_origin: origin(),
+                        },
+                        std::path::Path::new(&setup_root),
+                    ),
+                };
+                repo = Some(source);
+                made.map(|record| (record, None))
+            }
+            (Some(plan), Ok((source, recorded_under))) => {
+                // Where the setup command is read from is the flow's (`setup_from`): the
+                // project folder is the one the parent works in.
+                let setup_root = row.repo_path.clone().unwrap_or_else(|| source.clone());
+                let checkout = tamma_workflows::worktree_flow::Checkout {
+                    trigger: tamma_workflows::worktree_flow::THREAD_CHECKOUT,
+                    owner: &row.thread_id,
+                    source: std::path::Path::new(&source),
+                    recorded_under: recorded_under.as_deref(),
+                    project_folder: Some(std::path::Path::new(&setup_root)),
+                    base_ref: row.base_ref.as_deref(),
+                    origin_setting: &origin,
+                    revision: None,
+                };
+                // The check comes before any Git read of the folder.
+                plan.check(&checkout).and_then(|checked| {
+                    local_branch = branch_of(checked.source());
+                    repo = Some(checked.source().to_string_lossy().into_owned());
+                    self.faults().pass("checkout.after_recheck");
+                    plan.prepare_checked(&ws, &checkout, &checked)
+                        .map(|made| (made.record, Some((plan, made.reused))))
+                })
+            }
         };
         let _ = self.tx(|tx| {
             let mut row = load_thread(tx, thread_id)?;
-            match &result {
-                Ok(rec) => {
+            match &prepared {
+                Ok((rec, by_flow)) => {
                     let target_branch = if rec.started_from_origin {
                         rec.resolved_base_ref.clone()
                     } else {
@@ -715,20 +1055,23 @@ impl Threads {
                         "UPDATE threads SET workspace_state = 'ready', worktree_id = ?2, worktree_path = ?3, branch = ?4, options=json_set(options,'$.target_branch',?6), updated_at = ?5 WHERE thread_id = ?1",
                         params![row.thread_id, rec.worktree_id, path, rec.branch, now(),target_branch],
                     )?;
-                    ev(
-                        "THREAD.WORKSPACE.READY",
-                        json!({
-                            "threadId": row.thread_id,
-                            "workspaceMode": "worktree",
-                            "worktreeId": rec.worktree_id,
-                            "branch": rec.branch,
-                            "baseOid": rec.resolved_base_oid,
-                            "pathLabel": crate::service::path_label(&rec.worktree_path),
-                        }),
-                    )
-                    .tag("threadId", &row.thread_id)
-                    .tag("projectId", &row.project_id)
-                    .emit(tx)?;
+                    let mut payload = json!({
+                        "threadId": row.thread_id,
+                        "workspaceMode": "worktree",
+                        "worktreeId": rec.worktree_id,
+                        "branch": rec.branch,
+                        "baseOid": rec.resolved_base_oid,
+                        "pathLabel": crate::service::path_label(&rec.worktree_path),
+                    });
+                    if let Some((plan, reused)) = by_flow {
+                        payload["flowId"] = json!(plan.flow);
+                        payload["flowVersion"] = json!(plan.version.to_string());
+                        payload["reused"] = json!(reused);
+                    }
+                    ev("THREAD.WORKSPACE.READY", payload)
+                        .tag("threadId", &row.thread_id)
+                        .tag("projectId", &row.project_id)
+                        .emit(tx)?;
                 }
                 Err(e) => {
                     tx.execute(
@@ -745,11 +1088,11 @@ impl Threads {
             }
             Ok(())
         });
-        if let Ok(rec) = &result {
+        if let (Ok((rec, _)), Some(repo)) = (&prepared, &repo) {
             self.record_hook_baseline(
                 thread_id,
                 &rec.worktree_path,
-                Some(std::path::Path::new(&repo)),
+                Some(std::path::Path::new(repo)),
             );
         }
     }
@@ -799,18 +1142,25 @@ impl Threads {
         }
         let parent = self.read(|c| load_thread(c, &p.parent_thread_id))?;
         let resolved = self.resolve_for(parent.repo_path.as_deref())?;
-        let gov = &resolved.value["governance"]["panel"];
-        let min = gov["min_members"].as_u64().unwrap_or(2);
-        let max = gov["max_members"].as_u64().unwrap_or(3);
-        let distinct = gov["require_distinct_families"] != json!(false);
-        let want = u64::from(p.members.unwrap_or(u8::try_from(min).unwrap_or(2)));
+        let rules_repo_ids = rules_repos_of(&parent);
+        let targets = self.repo_rules(&parent.project_id, &rules_repo_ids)?;
+        // Every rule set's panel bounds apply: the narrowest range wins.
+        let (mut min, mut max, mut distinct) = (0, u64::MAX, false);
+        for rules in std::iter::once(&resolved).chain(&targets) {
+            let gov = &rules.value["governance"]["panel"];
+            min = min.max(gov["min_members"].as_u64().unwrap_or(2));
+            max = max.min(gov["max_members"].as_u64().unwrap_or(3));
+            distinct |= gov["require_distinct_families"] != json!(false);
+        }
+        let want = u64::from(p.members.unwrap_or(u8::try_from(min).unwrap_or(u8::MAX)));
         if want < min || want > max {
             return Err(ThreadsError::invalid(format!(
                 "a review panel has {min}-{max} members"
             )));
         }
-        let (role, autonomy) = self.admit_child(
+        let (role, autonomy) = self.admit_under_all(
             &resolved,
+            &targets,
             &parent,
             p.role.as_deref().unwrap_or("reviewer"),
             None,
@@ -837,7 +1187,12 @@ impl Threads {
         if member_mode == "worktree" {
             keys.push("effect:worktree.create".into());
         }
-        let admission = self.admit_governance(&resolved, &keys, p.confirmed.unwrap_or(false))?;
+        let admission = self.admit_governance_under_all(
+            &resolved,
+            &targets,
+            &keys,
+            p.confirmed.unwrap_or(false),
+        )?;
         let routing_role = resolved
             .role(&role)
             .and_then(|r| r["routing_role"].as_str().map(str::to_owned))
@@ -919,6 +1274,7 @@ impl Threads {
         let subject_digest = config::sha256_hex(subject.as_bytes());
         let rubric_digest = config::sha256_hex(rubric_tpl.as_bytes());
         let policy = json!({"members": want, "require_distinct_families": distinct, "role": role, "revision": revision});
+        let base_ref = self.flow_base_ref(member_mode == "worktree");
         let out = self.tx(|tx| {
             let mut parent = load_thread(tx, &p.parent_thread_id)?;
             guard_live(&parent)?;
@@ -947,7 +1303,9 @@ impl Threads {
                     family: Some(fam.clone()),
                     fork_of: None,
                     fork_point: None,
-                    base_ref: (member_mode == "worktree").then(|| "HEAD".to_owned()),
+                    base_ref: base_ref.clone(),
+                    checkout_repo_id: None,
+                    rules_repo_ids: rules_repo_ids.clone(),
                     brief: brief.clone(),
                 };
                 let child = insert_child(tx, &mut parent, &spec, &admission)?;
@@ -1437,4 +1795,19 @@ fn parent_checkout_ready(parent: &ThreadRow) -> Result<()> {
 /// delegated child merges back into its parent's local checkout, so it keeps that local base.
 pub(crate) fn starts_from_origin(row: &ThreadRow) -> bool {
     row.parent_thread_id.is_none() && row.base_ref.is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_decision_nobody_knows_counts_as_the_strictest() {
+        assert_eq!(stricter("automated", "human"), "human");
+        assert_eq!(stricter("denied", "human"), "denied");
+        for unknown in ["", "allowed", "DENIED", "maybe"] {
+            assert_eq!(stricter("automated", unknown), "denied", "{unknown}");
+            assert_eq!(stricter(unknown, "human"), "denied", "{unknown}");
+        }
+    }
 }
