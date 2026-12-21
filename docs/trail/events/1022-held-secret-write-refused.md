@@ -66,6 +66,9 @@ call runs can't see is #1031.
   every `ls src/*`.
 - A safety floor belongs beside the classification, not inside it. A rule that only relabels
   the winning entry loses to any other entry that already wins.
+- On Windows, `WinPath::parse` leaves non-final segments ending in `.` (like `.ssh.`) raw, so
+  `is_sensitive_file_path` must strip trailing dots, spaces, and alternate data streams from
+  every path component before checking secret folders, not only the final file name.
 
 ## Keep doing
 Cover each branch of a held-call decision (with and without a worktree, each write tool and the

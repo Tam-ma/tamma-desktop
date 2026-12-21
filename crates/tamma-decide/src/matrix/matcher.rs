@@ -3110,6 +3110,30 @@ fn windows_file_name_for_protection(name: &str) -> &str {
         .trim_end_matches(['.', ' '])
 }
 
+/// Rewrites every normal component of `path` with [`windows_file_name_for_protection`] so
+/// folder-based secret checks (`~/.ssh./authorized_keys`, `.aws /config`, `.kube./config::$DATA`)
+/// see the same names Windows resolves on disk. This spelling never establishes scope.
+fn windows_path_for_protection(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => match part.to_str() {
+                Some(s) => {
+                    let cleaned = windows_file_name_for_protection(s);
+                    if cleaned.is_empty() {
+                        out.push(part);
+                    } else {
+                        out.push(cleaned);
+                    }
+                }
+                None => out.push(part),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn windows_protection_spelling(path: &str) -> &str {
     let name_at = path
         .rfind(['/', '\\'])
@@ -12439,7 +12463,12 @@ fn is_sensitive_file_path(path: &Path) -> bool {
         }
     }
     // The folder rules are the shared list's, so a folder cannot be secret here only.
-    tamma_sensitive_paths::secret_place(path)
+    if cfg!(windows) {
+        let cleaned = windows_path_for_protection(path);
+        tamma_sensitive_paths::secret_place(&cleaned)
+    } else {
+        tamma_sensitive_paths::secret_place(path)
+    }
 }
 
 /// Returns true if a `.gitignore` / `.git/info/exclude` file may contain a `!` negation rule
@@ -21637,6 +21666,30 @@ mod tests {
             Path::new("/w/repo/id_rsa.pub"),
             Some(Path::new("/w/repo"))
         ));
+    }
+
+    /// #1021: on Windows, trailing dots/spaces and alternate data streams on parent directory
+    /// segments resolve to the same directory on disk, so secret-folder detection must see the
+    /// cleaned component names too.
+    #[test]
+    fn windows_path_for_protection_cleans_secret_parent_dirs() {
+        for (raw, expected_secret) in [
+            ("/home/dev/.ssh./authorized_keys", true),
+            ("/home/dev/.ssh /authorized_keys", true),
+            ("/home/dev/.aws./credentials", true),
+            ("/home/dev/.kube./config::$DATA", true),
+            ("~/.ssh./authorized_keys", true),
+            ("/home/dev/src/notes.txt", false),
+            ("/home/dev/src./notes.txt", false),
+        ] {
+            let cleaned = windows_path_for_protection(Path::new(raw));
+            assert_eq!(
+                tamma_sensitive_paths::secret_place(&cleaned),
+                expected_secret,
+                "{raw} -> {}",
+                cleaned.display()
+            );
+        }
     }
 
     /// The matcher's path rule holds no string of its own: its folder rules are the shared
