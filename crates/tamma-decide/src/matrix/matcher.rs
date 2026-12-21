@@ -4026,14 +4026,18 @@ fn part_unsets(f: &super::normalize::Flat, one_shell: bool) -> Vec<Vec<String>> 
         .iter()
         .enumerate()
         .map(|(i, p)| {
+            // A line in the simple subset is split only by these.
+            debug_assert!(
+                i == 0 || matches!(p.sep, ";" | "&&" | "||" | "|"),
+                "separator outside the simple subset: {}",
+                p.sep
+            );
             let sep = match p.sep {
                 _ if i == 0 => SegmentSep::Start,
                 ";" => SegmentSep::Semi,
                 "&&" => SegmentSep::And,
                 "||" => SegmentSep::Or,
-                // `|`, and a fail-safe arm the compiler needs: any other separator comes only
-                // from a line outside the simple subset, which never gets here. A pipe removes
-                // nothing.
+                // `|`.
                 _ => SegmentSep::Pipe,
             };
             (p.text.clone(), sep)

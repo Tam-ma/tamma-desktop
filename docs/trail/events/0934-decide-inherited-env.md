@@ -111,12 +111,13 @@ Shepherd rulings on the re-review at `e1b77291a`:
     commands counts as a shell of its own for `unset`. The part levels are read on their own
     (the read lowering in `approvals`, `test_command`'s acceptance), so the parts are trusted
     only for a line in the simple subset with no shell flattened into it: that invariant is the
-    guard. The Codex read
-    check's no-live-policy fallback is built by `codex_read_fallback_policy`, and its test checks
-    that policy instead of a read timed by the gate's 15 ms walk budget (#991). A held call whose decision could
-    not be read or saved is denied with its denial written; when the store refuses that write
-    too, the WARN says so (before, it was denied with no row and no log). `tool_allowlist::classify`
-    and `is_pure_read_codex_shell` had no caller and are gone.
+    guard. The Codex read check's no-live-policy fallback is built by
+    `codex_read_fallback_policy`; a gate test shows the gate reads the turn's recorded
+    environment (a name the line sets for itself is local only while the shell doesn't inherit
+    it), with a positive control one level down on the policy itself. A held call whose decision
+    could not be read or saved is denied with its denial written; when the store refuses that
+    write too, the WARN says so (before, it was denied with no row and no log).
+    `tool_allowlist::classify` and `is_pure_read_codex_shell` had no caller and are gone.
 
 ## What we learned
 - The map's own examples were checked against tammad's environment. With `line` set, the
@@ -179,8 +180,10 @@ Shepherd rulings on the re-review at `e1b77291a`:
 - Three tests this PR added had never run before review: `cargo test --workspace` stops at the
   first failing test binary, so on Linux nothing after `tamma-decide` ran. Each failed for its
   own reason once it ran: a program from a variable is not read as git, a long uppercase name
-  is never local, and a read timed by the gate's walk budget. When a run stops early, list what
-  it never reached before calling the rest green.
+  is never local, and a variable the line never assigns (`cat "${T}README.md"`) is never a pure
+  read, whatever the environment. The last was first blamed on the gate's 15 ms walk budget
+  (#991); running it locally showed it fails every time. When a run stops early, list what it
+  never reached before calling the rest green, and run a failure before naming its cause.
 - That fix exposed a second reader of the line's environment: the part-by-part pass read every
   part with the line's environment, so `unset GIT_CONFIG_GLOBAL; git fetch gl` was 85 in the
   whole-command pass and raised to 101 by its fetch part (`fs.write.outside`, matched by

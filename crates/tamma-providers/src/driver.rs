@@ -3373,8 +3373,26 @@ mod inherited_env_tests {
         };
         let exec = TurnExecutionContext::default().with_approvals(Arc::new(PathSeen));
         assert!(exec.allowlist_read_policy(&req).is_none(), "no live policy");
-        *exec.inherited_env.lock().unwrap() =
-            Some(InheritedEnv::from_vars([("tamma_gate_note", "/etc/hosts")]));
+        let recorded = InheritedEnv::from_vars([("tamma_gate_note", "/etc/hosts")]);
+        // One level down, on the policy the gate reads the call with (the walk budget left at
+        // its default): the line is a pure read with nothing inherited and not one with the name
+        // recorded, so the gate's answer below is decided by the environment.
+        #[cfg(not(windows))]
+        for (env, pure) in [
+            (InheritedEnv::empty_known(), true),
+            (recorded.clone(), false),
+        ] {
+            *exec.inherited_env.lock().unwrap() = Some(env.clone());
+            let classified = exec
+                .codex_read_fallback_policy()
+                .classify("", "", Some(&root), &req);
+            assert_eq!(
+                crate::tool_allowlist::is_pure_read_from_classified(&classified),
+                pure,
+                "{env:?}"
+            );
+        }
+        *exec.inherited_env.lock().unwrap() = Some(recorded);
         let allowed = vec!["read".to_owned()];
         assert_eq!(
             crate::tool_allowlist::decide(&exec, Some(&allowed), Some(&root), &req),
