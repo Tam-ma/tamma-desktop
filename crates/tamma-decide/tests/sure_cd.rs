@@ -4,15 +4,23 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/foreign_env.rs"]
+mod foreign_env;
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use tamma_decide::matrix::host_disk::{hermetic_env, HermeticEnv};
 use tamma_decide::matrix::{
-    classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+    classify_call_with_map, shipped_matrix, CommandMap, ShippedLevels, ToolCall,
 };
 
 /// A git checkout as the run's folder, with `README.md` committed and `build/` untracked.
 struct Repo {
+    /// The test's own environment: none of this process's variables (`foreign_env`).
+    _env: HermeticEnv,
     _tmp: tempfile::TempDir,
     root: PathBuf,
 }
@@ -39,11 +47,15 @@ impl Repo {
         git(&root, &["init", "-q", "-b", "main"]);
         git(&root, &["add", "README.md"]);
         git(&root, &["commit", "-qm", "base"]);
-        Self { _tmp: tmp, root }
+        Self {
+            _env: hermetic_env(&[]),
+            _tmp: tmp,
+            root,
+        }
     }
 
     fn classify(&self, command: &str) -> (String, u8) {
-        let ctx = MatchContext::for_run(&self.root)
+        let ctx = walk_budget::for_run(&self.root)
             .with_project_root(&self.root)
             .with_log_fallbacks(false);
         let cls = classify_call_with_map(
@@ -120,4 +132,11 @@ fn a_negated_cd_does_not_rebind() {
     let line = format!("! cd '{}' && f=README.md; cat \"$f\"", repo.root.display());
     let (action, level) = repo.classify(&line);
     assert!(level >= 85, "{line}: {action} {level}");
+}
+
+/// Every other test here reads the same with every single-letter name set in this process's
+/// environment, as a CI job's `env:` may set `T`.
+#[test]
+fn the_tests_read_the_same_with_short_names_set() {
+    foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");
 }

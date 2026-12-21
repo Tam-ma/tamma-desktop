@@ -298,6 +298,9 @@ pub struct MatchContext {
     /// Test builds only: a shipped build always uses `MAX_WALK_DURATION`.
     #[cfg(any(test, feature = "test-fixtures"))]
     walk_budget: std::time::Duration,
+    /// Optional tighter walk cap for latency-bounded paths (e.g. held tool-call rules gate).
+    /// Can only shorten the walk budget; never exceeds `MAX_WALK_DURATION`.
+    walk_cap: Option<std::time::Duration>,
 }
 
 impl Default for MatchContext {
@@ -343,6 +346,7 @@ impl Default for MatchContext {
             tree_walk_entry_cap: MAX_TREE_WALK_ENTRIES,
             #[cfg(any(test, feature = "test-fixtures"))]
             walk_budget: MAX_WALK_DURATION,
+            walk_cap: None,
         }
     }
 }
@@ -422,18 +426,32 @@ impl MatchContext {
         self
     }
 
+    /// Tightens the recursive walk deadline for latency-bounded paths (e.g. the 100 ms
+    /// held-call rules gate). Can only shorten the budget; never exceeds `MAX_WALK_DURATION`.
+    pub fn with_walk_cap(mut self, cap: std::time::Duration) -> Self {
+        self.walk_cap = Some(cap.min(MAX_WALK_DURATION));
+        self
+    }
+
     /// The deadline for walks that start now.
     #[cfg(any(test, feature = "test-fixtures"))]
     fn walk_deadline_from_now(&self) -> std::time::Instant {
         let now = std::time::Instant::now();
-        now.checked_add(self.walk_budget)
+        let budget = match self.walk_cap {
+            Some(cap) => self.walk_budget.min(cap),
+            None => self.walk_budget,
+        };
+        now.checked_add(budget)
             .unwrap_or_else(|| now + MAX_WALK_DURATION)
     }
 
     /// The deadline for walks that start now.
     #[cfg(not(any(test, feature = "test-fixtures")))]
     fn walk_deadline_from_now(&self) -> std::time::Instant {
-        std::time::Instant::now() + MAX_WALK_DURATION
+        let budget = self
+            .walk_cap
+            .map_or(MAX_WALK_DURATION, |cap| cap.min(MAX_WALK_DURATION));
+        std::time::Instant::now() + budget
     }
 
     /// Returns a fresh working clone with canonicalized existing roots and a clean per-call cache/budget.
@@ -3090,6 +3108,30 @@ fn windows_file_name_for_protection(name: &str) -> &str {
         .next()
         .unwrap_or(name)
         .trim_end_matches(['.', ' '])
+}
+
+/// Rewrites every normal component of `path` with [`windows_file_name_for_protection`] so
+/// folder-based secret checks (`~/.ssh./authorized_keys`, `.aws /config`, `.kube./config::$DATA`)
+/// see the same names Windows resolves on disk. This spelling never establishes scope.
+fn windows_path_for_protection(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => match part.to_str() {
+                Some(s) => {
+                    let cleaned = windows_file_name_for_protection(s);
+                    if cleaned.is_empty() {
+                        out.push(part);
+                    } else {
+                        out.push(cleaned);
+                    }
+                }
+                None => out.push(part),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn windows_protection_spelling(path: &str) -> &str {
@@ -12325,6 +12367,19 @@ pub fn is_sensitive_path(path: &Path) -> bool {
     is_sensitive_file_path(path)
 }
 
+/// [`is_sensitive_path`] for a path as the system opens it, judged from `root` down. The path
+/// is placed as the matcher places it (on Windows one spelling, `..` resolved, and the trailing
+/// dots and spaces Windows drops removed). When it lies below `root`, only its part below
+/// `root` is judged, so a checkout kept under a folder such as `.aws` is not all secret. A path
+/// outside `root`, or with no `root`, is judged whole.
+pub fn is_sensitive_path_below(path: &Path, root: Option<&Path>) -> bool {
+    let placed = normalize_path(path);
+    match root.and_then(|root| plat_path::below(&placed, &normalize_path(root))) {
+        Some(rel) => is_sensitive_file_path(Path::new(&rel)),
+        None => is_sensitive_file_path(&placed),
+    }
+}
+
 /// Scans a searched directory (used by native `Grep` / `Glob` tools) for reachable sensitive
 /// files, hard-linked / non-regular files in read roots, and escaping symlinks.
 ///
@@ -12408,7 +12463,12 @@ fn is_sensitive_file_path(path: &Path) -> bool {
         }
     }
     // The folder rules are the shared list's, so a folder cannot be secret here only.
-    tamma_sensitive_paths::secret_place(path)
+    if cfg!(windows) {
+        let cleaned = windows_path_for_protection(path);
+        tamma_sensitive_paths::secret_place(&cleaned)
+    } else {
+        tamma_sensitive_paths::secret_place(path)
+    }
 }
 
 /// Returns true if a `.gitignore` / `.git/info/exclude` file may contain a `!` negation rule
@@ -12551,8 +12611,7 @@ fn walk_single_root_for_sensitive_files(
         for entry in entries.flatten() {
             local_entries += 1;
             let over_count = prior_entries.saturating_add(local_entries) > entry_cap;
-            let timed_out =
-                (local_entries & 255) == 0 && std::time::Instant::now() >= walk_deadline;
+            let timed_out = (local_entries & 63) == 0 && std::time::Instant::now() >= walk_deadline;
             if over_count || timed_out {
                 outcome = TreeWalkOutcome::OverBudget;
                 break 'bfs;
@@ -12999,7 +13058,6 @@ fn walk_recursive_search_targets(
                             || short_flag_contains(a, 'g')))
             });
     let skip_dotfiles = cmd0 == "rg" && !rg_inspects_hidden;
-    let mut saw_over_budget = false;
     let mut saw_search_sensitive = false;
     let mut seen_roots: BTreeSet<PathBuf> = BTreeSet::new();
 
@@ -13085,17 +13143,17 @@ fn walk_recursive_search_targets(
                     }
                 }
                 TreeWalkOutcome::OverBudget => {
-                    if in_rr {
-                        return Some(unknown_classification(1));
-                    }
-                    saw_over_budget = true;
+                    // An incomplete sensitive-file walk could have missed a secret file (e.g.
+                    // `.env` in an archive or recursive search target); fail closed at
+                    // ALWAYS_HUMAN (101), never downgrade to a lower fallback level (85/90).
+                    return Some(unknown_classification(1));
                 }
                 TreeWalkOutcome::Clean => {}
             }
         }
     }
 
-    if saw_search_sensitive || saw_over_budget {
+    if saw_search_sensitive {
         return Some(bash_fallback(matrix, ctx, resolver, elevated, true, 0, 1));
     }
     None
@@ -21574,6 +21632,64 @@ mod tests {
             command: "cat src/credentials/index.ts".into(),
         };
         assert_ne!(id(shell), "fs.read.secrets");
+    }
+
+    /// #1021: a path is judged from its root down; outside the root, or with none, whole.
+    #[test]
+    fn a_sensitive_path_is_judged_below_its_root() {
+        let root = Path::new("/w/.aws/repo");
+        assert!(is_sensitive_path_below(
+            Path::new("/w/.aws/repo/.env"),
+            Some(root)
+        ));
+        assert!(!is_sensitive_path_below(
+            Path::new("/w/.aws/repo/notes.txt"),
+            Some(root)
+        ));
+        assert!(!is_sensitive_path_below(
+            Path::new("/w/.aws/repo/a/../b.txt"),
+            Some(root)
+        ));
+        assert!(is_sensitive_path_below(
+            Path::new("/w/.aws/notes.txt"),
+            Some(root)
+        ));
+        assert!(is_sensitive_path_below(
+            Path::new("/w/.aws/repo/notes.txt"),
+            None
+        ));
+        assert!(is_sensitive_path_below(
+            Path::new("/w/repo/.ssh/id_rsa.pub"),
+            Some(Path::new("/w/repo"))
+        ));
+        assert!(!is_sensitive_path_below(
+            Path::new("/w/repo/id_rsa.pub"),
+            Some(Path::new("/w/repo"))
+        ));
+    }
+
+    /// #1021: on Windows, trailing dots/spaces and alternate data streams on parent directory
+    /// segments resolve to the same directory on disk, so secret-folder detection must see the
+    /// cleaned component names too.
+    #[test]
+    fn windows_path_for_protection_cleans_secret_parent_dirs() {
+        for (raw, expected_secret) in [
+            ("/home/dev/.ssh./authorized_keys", true),
+            ("/home/dev/.ssh /authorized_keys", true),
+            ("/home/dev/.aws./credentials", true),
+            ("/home/dev/.kube./config::$DATA", true),
+            ("~/.ssh./authorized_keys", true),
+            ("/home/dev/src/notes.txt", false),
+            ("/home/dev/src./notes.txt", false),
+        ] {
+            let cleaned = windows_path_for_protection(Path::new(raw));
+            assert_eq!(
+                tamma_sensitive_paths::secret_place(&cleaned),
+                expected_secret,
+                "{raw} -> {}",
+                cleaned.display()
+            );
+        }
     }
 
     /// The matcher's path rule holds no string of its own: its folder rules are the shared

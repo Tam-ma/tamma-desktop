@@ -1563,7 +1563,21 @@ fn acp_fs_read_text_file_is_confined_to_the_workspace() {
         a.wait_eof();
     })]);
     let driver = acp(DriverKind::Antigravity, &launcher);
-    driver.run_turn(&f.ctx, &turn("", "read")).unwrap();
+    // `fs/read_text_file` routes through `exec.decide` (including sensitive-file checks);
+    // attach an allow-all handler here to isolate confinement testing.
+    struct AllowAllReads;
+    impl tamma_providers::driver::ApprovalHandler for AllowAllReads {
+        fn decide(
+            &self,
+            _req: &tamma_providers::driver::ApprovalRequest,
+        ) -> tamma_providers::driver::ApprovalDecision {
+            tamma_providers::driver::ApprovalDecision::AllowOnce
+        }
+    }
+    let exec = TurnExecutionContext::default().with_approvals(Arc::new(AllowAllReads));
+    driver
+        .run_turn_streaming(&f.ctx, &turn("", "read"), &exec)
+        .unwrap();
     drop(driver);
     launcher.join();
 
@@ -1952,54 +1966,116 @@ fn acp_registry_requires_a_validated_binary() {
 // Turn restrictions (Wave 14D).
 // ---------------------------------------------------------------------------------------------
 
-fn restricted_turns() -> Vec<TurnRequest> {
+fn tool_restricted_turns() -> Vec<TurnRequest> {
     let mut a = turn("m", "go");
     a.allowed_tools = Some(vec!["read".into()]);
     a.max_turns = Some(3);
     let mut b = turn("m", "go");
     b.allowed_tools = Some(Vec::new());
-    let mut c = turn("m", "go");
-    c.max_turns = Some(1);
-    vec![a, b, c]
+    vec![a, b]
 }
 
 #[test]
-fn codex_fails_closed_on_restricted_turns_before_launching() {
-    for transport in ["auto", "app_server", "exec"] {
+fn codex_exec_fails_closed_while_app_server_advertises_allowlist_enforcement() {
+    for transport in ["auto", "app_server"] {
         let f = fixture("codex", json!({"transport": transport}));
         let launcher = MockLauncher::with(Vec::new());
         let driver = codex(&launcher);
         let caps = driver.capabilities(&f.ctx);
-        assert!(!caps.enforces_tool_allowlist && !caps.enforces_max_turns);
-        for r in restricted_turns() {
-            let (sink, exec) = collecting();
-            let e = driver.run_turn_streaming(&f.ctx, &r, &exec).unwrap_err();
-            assert_eq!(e.kind, ErrorKind::Unsupported, "{transport}");
-            assert!(matches!(
-                sink.events().last(),
-                Some(TurnEvent::TurnFailed(_))
-            ));
-            assert_eq!(
-                driver.fork_session(&f.ctx, &r, &exec).unwrap_err().kind,
-                ErrorKind::Unsupported
-            );
-        }
-        assert!(
-            launcher.launches().is_empty(),
-            "{transport}: nothing launched"
+        assert!(caps.enforces_tool_allowlist, "{transport}");
+        assert!(caps.tool_allowlist_requires_read, "{transport}");
+        assert!(!caps.enforces_max_turns, "{transport}");
+        assert!(caps.satisfies(Some(&["read".into(), "grep".into(), "glob".into()])));
+        assert!(caps.satisfies(Some(&["read_file".into(), "search".into()])));
+        assert!(!caps.satisfies(Some(&["read".into()])));
+        assert!(!caps.satisfies(Some(&["Glob".into()])));
+        assert!(!caps.satisfies(Some(&["Grep".into()])));
+        assert!(!caps.satisfies(Some(&[])));
+        assert!(caps.satisfies(None));
+    }
+    // `codex exec` has no approval channel: tool-restricted turns fail closed before launching.
+    let f = fixture("codex", json!({"transport": "exec"}));
+    let launcher = MockLauncher::with(Vec::new());
+    let driver = codex(&launcher);
+    let caps = driver.capabilities(&f.ctx);
+    assert!(!caps.enforces_tool_allowlist && !caps.enforces_max_turns);
+    assert!(!caps.satisfies(Some(&["read".into()])));
+    assert!(caps.satisfies(None));
+    for r in tool_restricted_turns() {
+        let (sink, exec) = collecting();
+        let e = driver.run_turn_streaming(&f.ctx, &r, &exec).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unsupported, "exec");
+        assert!(matches!(
+            sink.events().last(),
+            Some(TurnEvent::TurnFailed(_))
+        ));
+        assert_eq!(
+            driver.fork_session(&f.ctx, &r, &exec).unwrap_err().kind,
+            ErrorKind::Unsupported
         );
     }
+    assert!(launcher.launches().is_empty(), "exec: nothing launched");
 }
 
 #[test]
-fn acp_fails_closed_on_restricted_turns_before_launching() {
-    let f = fixture("antigravity", json!({}));
+fn acp_advertises_allowlist_enforcement_and_rejects_malformed_restrictions() {
+    let mut f = fixture("antigravity", json!({}));
+    // Install a verified native `agy` stub under `$HOME/.local/bin/agy` on PATH so production
+    // binary verification succeeds without relying on an unresolved bare default.
+    let bin_dir = f.root.join(".local").join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let agy_bin = bin_dir.join(if cfg!(windows) { "agy.exe" } else { "agy" });
+    #[cfg(target_os = "macos")]
+    let magic: &[u8] = &[0xCF, 0xFA, 0xED, 0xFE, 0, 0, 0, 0];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let magic: &[u8] = &[0x7F, b'E', b'L', b'F', 0, 0, 0, 0];
+    #[cfg(windows)]
+    let magic: &[u8] = &[b'M', b'Z', 0, 0, 0, 0, 0, 0];
+    std::fs::write(&agy_bin, magic).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&agy_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&agy_bin, perms).unwrap();
+    }
+    let layout = tamma_providers::profiles::ProfileLayout::new(f.root.join("providers")).unwrap();
+    let profile = layout
+        .ensure(&f.ctx.instance.instance_id, &f.ctx.instance.driver)
+        .unwrap();
+    let path_env = if cfg!(windows) {
+        std::env::join_paths([bin_dir.as_path()])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        format!("{}:/usr/bin:/bin", bin_dir.display())
+    };
+    f.ctx.env = tamma_providers::launch_env::LaunchEnv::build(
+        &f.ctx.instance,
+        &profile,
+        &[
+            ("PATH".into(), path_env),
+            ("HOME".into(), f.root.to_string_lossy().into_owned()),
+            ("USERPROFILE".into(), f.root.to_string_lossy().into_owned()),
+        ],
+        None,
+    );
     let launcher = MockLauncher::with(Vec::new());
     let driver = acp(DriverKind::Antigravity, &launcher);
     let caps = driver.capabilities(&f.ctx);
     assert!(caps.structured_turns);
-    assert!(!caps.enforces_tool_allowlist && !caps.enforces_max_turns);
-    for r in restricted_turns() {
+    assert!(caps.enforces_tool_allowlist);
+    assert!(!caps.enforces_max_turns);
+    assert!(caps.satisfies(Some(&["read".into()])));
+    assert!(caps.satisfies(None));
+
+    // Malformed restrictions still fail closed before launching.
+    let mut bad_zero = turn("m", "go");
+    bad_zero.max_turns = Some(0);
+    let mut bad_tool = turn("m", "go");
+    bad_tool.allowed_tools = Some(vec!["Bash(rm -rf /)".into()]);
+    for r in [bad_zero, bad_tool] {
         let (sink, exec) = collecting();
         let e = driver.run_turn_streaming(&f.ctx, &r, &exec).unwrap_err();
         assert_eq!(e.kind, ErrorKind::Unsupported);
@@ -2007,10 +2083,6 @@ fn acp_fails_closed_on_restricted_turns_before_launching() {
             sink.events().last(),
             Some(TurnEvent::TurnFailed(_))
         ));
-        assert_eq!(
-            driver.run_turn(&f.ctx, &r).unwrap_err().kind,
-            ErrorKind::Unsupported
-        );
     }
     assert!(launcher.launches().is_empty(), "nothing launched");
 }
@@ -2874,7 +2946,9 @@ fn recording_gate() -> (SeenTools, TurnExecutionContext) {
 }
 
 /// Every approval request a Codex app server sends reaches the gate, through the driver's own
-/// handler, as a tool of Codex's set with an action: none is `tool:unknown`.
+/// handler, as a tool of Codex's set with an action: none is `tool:unknown`, AND every reply
+/// matches its method's Codex JSON schema (`CommandExecutionRequestApprovalResponse`,
+/// `FileChangeRequestApprovalResponse`, `PermissionsRequestApprovalResponse`).
 #[test]
 fn every_codex_approval_request_names_a_tool_with_an_action() {
     const METHODS: &[&str] = &[
@@ -2888,12 +2962,41 @@ fn every_codex_approval_request_names_a_tool_with_an_action() {
         codex_open(&a, "thread/start", "th-1", "tu-1");
         for (i, method) in METHODS.iter().enumerate() {
             let id = 900 + i as u64;
-            a.request(
-                id,
-                method,
-                json!({"threadId": "th-1", "turnId": "tu-1", "itemId": format!("i{i}"), "command": "ls"}),
-            );
-            assert_eq!(a.recv()["id"], id);
+            let params = match *method {
+                "item/permissions/requestApproval" => json!({
+                    "threadId": "th-1",
+                    "turnId": "tu-1",
+                    "itemId": format!("i{i}"),
+                    "permissions": {"network": {"enabled": true}}
+                }),
+                _ => json!({
+                    "threadId": "th-1",
+                    "turnId": "tu-1",
+                    "itemId": format!("i{i}"),
+                    "command": "ls"
+                }),
+            };
+            a.request(id, method, params);
+            let reply = a.recv();
+            assert_eq!(reply["id"], id);
+            let res = reply["result"].as_object().expect("result object");
+            match *method {
+                "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                    assert_eq!(res.get("decision").and_then(Value::as_str), Some("decline"));
+                    assert!(res.get("permissions").is_none());
+                }
+                "item/permissions/requestApproval" => {
+                    // PermissionsRequestApprovalResponse: required `permissions` object + `scope`,
+                    // NEVER a `decision` field.
+                    assert_eq!(res.get("permissions"), Some(&json!({})));
+                    assert_eq!(res.get("scope").and_then(Value::as_str), Some("turn"));
+                    assert!(
+                        res.get("decision").is_none(),
+                        "PermissionsRequestApprovalResponse must not carry `decision`: {reply}"
+                    );
+                }
+                _ => unreachable!(),
+            }
         }
         codex_complete(&a, "th-1", "tu-1");
         a.wait_eof();

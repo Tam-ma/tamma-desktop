@@ -163,7 +163,7 @@ const OPENCODE_TAMMA_SERVER: &str = "tamma-mcp-";
 /// One of Tamma's own tools as OpenCode names an MCP tool, `<server>_<tool>`, on Tamma's
 /// per-thread server `tamma-mcp-<thread>`. The thread part is the driver's slug (letters,
 /// digits, `-` and `_`, at most 40). No other server's tool is one of Tamma's.
-fn opencode_tamma_tool(name: &str) -> Option<&'static str> {
+pub(crate) fn opencode_tamma_tool(name: &str) -> Option<&'static str> {
     let rest = name.strip_prefix(OPENCODE_TAMMA_SERVER)?;
     TAMMA_MCP_TOOLS.iter().copied().find(|tool| {
         rest.strip_suffix(tool)
@@ -179,7 +179,7 @@ fn opencode_tamma_tool(name: &str) -> Option<&'static str> {
 }
 
 /// A Codex MCP tool call (`mcp:<server>/<tool>`), as Codex's tool items name it.
-fn codex_mcp_call(name: &str) -> Option<(&str, &str)> {
+pub(crate) fn codex_mcp_call(name: &str) -> Option<(&str, &str)> {
     name.strip_prefix("mcp:")?.split_once('/')
 }
 
@@ -1347,7 +1347,7 @@ fn strings(v: &Value) -> Vec<String> {
 
 /// The files a read, edit or delete names, across harnesses. Every spelling present counts
 /// (a harness may name one file twice, relative and absolute), so none is left unjudged.
-fn paths(input: &Value, with_patterns: bool) -> Vec<String> {
+pub(crate) fn paths(input: &Value, with_patterns: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut add = |found: Vec<String>| {
         for p in found {
@@ -1510,17 +1510,21 @@ enum Cwd {
     Conflict,
 }
 
+/// Every field a harness names a call's working folder in: [`cwd`] reads them, and so does the
+/// secret floor ([`crate::approvals::reads_secret_file_in`]).
+pub(crate) const CWD_KEYS: &[&str] = &[
+    "cwd",
+    "directory",
+    "workingDirectory",
+    "workdir",
+    "Cwd",
+    "WorkingDirectory",
+];
+
 fn cwd(input: &Value) -> Cwd {
     let mut found: Option<String> = None;
-    for key in [
-        "cwd",
-        "directory",
-        "workingDirectory",
-        "workdir",
-        "Cwd",
-        "WorkingDirectory",
-    ] {
-        match &input[key] {
+    for key in CWD_KEYS {
+        match &input[*key] {
             Value::Null => {}
             Value::String(s) if s.is_empty() => {}
             Value::String(s) => match &found {

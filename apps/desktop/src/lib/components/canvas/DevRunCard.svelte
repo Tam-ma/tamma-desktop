@@ -192,9 +192,14 @@
     known_issue_fix_next: "devruns.choice.known_issue_fix_next",
     tech_debt: "devruns.choice.tech_debt",
     tech_debt_fix_next: "devruns.choice.tech_debt_fix_next",
+    restore_red_tests: "devruns.choice.restore_red_tests",
+    approve_red_edit: "devruns.choice.approve_red_edit",
+    back_to_coding: "devruns.choice.back_to_coding",
     approve: "devruns.choice.approve",
     skip: "devruns.choice.skip",
   };
+  /** Choices that carry the person's words: guidance, the reason a test change is right, or a direction for coding. */
+  const NEEDS_NOTE: ReadonlySet<DevChoice> = new Set(["more_info", "approve_red_edit", "back_to_coding"]);
   const extraChoices = $derived((Object.keys(CHOICE_KEYS) as Exclude<DevChoice, "answer">[]).filter((c) => offers.has(c)));
 </script>
 
@@ -409,7 +414,7 @@
         <button type="button" class="btn btn-sm btn-primary" disabled={locked || !canAnswer} onclick={() => void send("answer")} data-testid="devrun-send">{sending === "answer" ? i18n.t("devruns.sending") : i18n.t("devruns.send")}</button>
       {/if}
       {#each extraChoices as choice (choice)}
-        <button type="button" class="btn btn-sm" disabled={locked || (choice === "more_info" && note.trim().length === 0)} onclick={() => void send(choice)} data-testid="devrun-choice" data-choice={choice}>{sending === choice ? i18n.t("devruns.sending") : i18n.t(CHOICE_KEYS[choice])}</button>
+        <button type="button" class="btn btn-sm" disabled={locked || (NEEDS_NOTE.has(choice) && note.trim().length === 0)} onclick={() => void send(choice)} data-testid="devrun-choice" data-choice={choice}>{sending === choice ? i18n.t("devruns.sending") : i18n.t(CHOICE_KEYS[choice])}</button>
       {/each}
     </div>
   {/if}

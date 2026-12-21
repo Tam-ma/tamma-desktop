@@ -52,6 +52,14 @@
     <string name="quotas_limits">Limits</string>
     <string name="quotas_spend">Spend</string>
     <string name="quotas_unknown">unknown</string>
+    <string name="usage_widget_title">Usage &amp; Limits</string>
+    <string name="usage_widget_description">Content-free AI provider quota headroom, reset timers, and API-equivalent spend.</string>
+    <string name="usage_widget_empty">Open Tamma to sync provider limits from your desktop.</string>
+    <string name="usage_widget_today">Today</string>
+    <string name="usage_widget_seven_day">7-day</string>
+    <string name="usage_widget_exhausted">Exhausted</string>
+    <string name="usage_widget_stale">Stale</string>
+    <string name="usage_widget_offline">Offline</string>
     <string name="quotas_offline_limits">Connect your computer to view usage limits.</string>
     <string name="quotas_offline_usage">Connect your computer to view usage and spend.</string>
     <string name="quota_recovered_badge">Limit recovered</string>

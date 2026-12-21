@@ -26,6 +26,9 @@ fn rejected_calls_leave_no_approval_for_the_delivery_step() {
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
     };
     let cancel = CancellationToken::new();
     let ctx = StepContext {
@@ -34,11 +37,12 @@ fn rejected_calls_leave_no_approval_for_the_delivery_step() {
         directive: &directive,
         cancel: &cancel,
     };
-    let turn = |tools: Vec<String>, max_turns| ExactCall::ProviderTurn {
+    let turn = |tools: Vec<String>, max_turns: Option<u16>| ExactCall::ProviderTurn {
         role: Role::Reviewer,
         tier: ModelTier::Balanced,
         allowed_tools: tools,
         max_turns,
+        skill: None,
     };
     let mcp = |tool: &str| ExactCall::McpTool {
         server: "github".into(),
@@ -46,9 +50,9 @@ fn rejected_calls_leave_no_approval_for_the_delivery_step() {
         args_schema_ref: "fixture".into(),
     };
     for (call, note) in [
-        (turn(vec![], 0), "provider_turn.invalid_turn_budget"),
+        (turn(vec![], Some(0)), "provider_turn.invalid_turn_budget"),
         (
-            turn(vec![String::new()], 1),
+            turn(vec![String::new()], Some(1)),
             "provider_turn.invalid_tool_allowlist",
         ),
         (
@@ -237,6 +241,9 @@ fn coding_child(stage: &str) -> tamma_brain_client::protocol::SubWorkflowSpawn {
         directive_hash: String::new(),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
     };
     tamma_brain_client::protocol::SubWorkflowSpawn {
         child_run_id: "coding".into(),

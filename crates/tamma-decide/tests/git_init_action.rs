@@ -4,6 +4,8 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use std::path::PathBuf;
 
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
@@ -21,7 +23,7 @@ fn folders() -> (tempfile::TempDir, PathBuf, MatchContext) {
     for dir in [&home, &state, &project, &project.join("sub")] {
         std::fs::create_dir_all(dir).unwrap();
     }
-    let ctx = MatchContext::for_run(&project)
+    let ctx = walk_budget::for_run(&project)
         .with_project_root(&project)
         .with_home_dir(&home)
         .with_state_root(&state)

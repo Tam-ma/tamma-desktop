@@ -28,8 +28,9 @@ use crate::protocol::{
     limits, paths, ActiveRunsRequest, ActiveRunsResponse, ApiErrorBody, CancelRunRequest,
     EvaluateRequest, EvaluateResponse, NextStepRequest, NextStepResponse, RegisterDeviceRequest,
     RegisterDeviceResponse, RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse,
-    RunEventsRequest, RunEventsResponse, StartRunRequest, StartRunResponse, DPOP_AUTHORIZER_HEADER,
-    DPOP_HEADER, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
+    RunEventsRequest, RunEventsResponse, StartRunRequest, StartRunResponse,
+    CAPABILITY_OPTIONAL_MAX_TURNS, CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
+    PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
 };
 
 /// Largest response body accepted from the Brain.
@@ -375,6 +376,7 @@ impl RemoteWorkflowBrain {
                 run_context: req.run_context.clone(),
                 capabilities: req.capabilities.clone(),
                 follow_up_of: None,
+                client_facts: req.client_facts.clone(),
             };
             validate_start(&safe)?;
             return self.post(path, &safe, None).await;
@@ -521,9 +523,12 @@ impl RemoteWorkflowBrain {
             req = req.header(DPOP_AUTHORIZER_HEADER, v);
         }
         if path == paths::START || path == paths::LITE_START {
-            // Ask for protocol v2 in the header only: a v1-only server ignores it (Lite serves
-            // v2 only).
-            req = req.header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2);
+            // Ask for protocol v2 and advertise `optional_max_turns` in headers only: a v1-only
+            // server ignores unknown headers whereas it rejects unknown start-body fields
+            // (Lite serves v2 only).
+            req = req
+                .header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2)
+                .header(CLIENT_CAPABILITIES_HEADER, CAPABILITY_OPTIONAL_MAX_TURNS);
         }
         let resp = req
             .send()
