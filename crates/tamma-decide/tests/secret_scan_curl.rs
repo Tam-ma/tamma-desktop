@@ -8,6 +8,8 @@
 
 #[path = "support/foreign_env.rs"]
 mod foreign_env;
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -50,7 +52,7 @@ impl Run {
     }
 
     fn ctx(&self, net: NetPolicy) -> MatchContext {
-        MatchContext::for_run(&self.wt)
+        walk_budget::for_run(&self.wt)
             .with_cwd(&self.wt)
             .with_home_dir(&self.home)
             .with_net(net)

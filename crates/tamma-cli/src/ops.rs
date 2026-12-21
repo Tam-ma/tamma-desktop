@@ -13,7 +13,7 @@ use tamma_core::CommandId;
 use crate::cli::{
     AccountsAction, AiAction, AiDeviceAction, AiRunAction, ConfigAction, ContextAction, CostArgs,
     DevicesAction, ImportArgs, LawhAction, PairArgs, QuotasArgs, RespondOption, RunArgs, StopArgs,
-    StorageAction, StorageArgs, ThreadsAction,
+    StorageAction, StorageArgs, ThreadsAction, WidgetSnapshotArgs,
 };
 use crate::commands::{Ctx, Outcome};
 use crate::exit::{CliError, Exit};
@@ -906,6 +906,45 @@ pub async fn quotas(ctx: &Ctx, args: &QuotasArgs) -> Result<Outcome, CliError> {
         "no quota observations (probe accounts with `tamma accounts --usage`)",
     );
     Ok(Outcome::ok("quotas", json!({"quotas": v}), human))
+}
+
+/// Content-free usage & limits widget snapshot (`provider.usage.widget`), with offline cache fallback.
+pub async fn widget_snapshot(ctx: &Ctx, args: &WidgetSnapshotArgs) -> Result<Outcome, CliError> {
+    let snap = match ctx.session().await {
+        Ok(mut s) => {
+            require(&s, "providers", "`tamma widget snapshot`")?;
+            s.client
+                .call("provider.usage.widget", json!({ "refresh": args.refresh }))
+                .await?
+        }
+        Err(err) => {
+            let path = ctx.root.path().join("widget-snapshot.v1.json");
+            let bytes = std::fs::read(&path).map_err(|_| err)?;
+            let mut cached: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                CliError::new(
+                    Exit::Integrity,
+                    format!("invalid cached widget snapshot: {e}"),
+                )
+            })?;
+            if let Some(obj) = cached.as_object_mut() {
+                obj.insert("freshness".into(), json!("offline"));
+            }
+            cached
+        }
+    };
+    let rows = array(&snap, "accounts");
+    let human = table_of(
+        &rows,
+        &[
+            ("ACCOUNT", &["label", "id"]),
+            ("PROVIDER", &["provider"]),
+            ("STATE", &["state"]),
+            ("LEFT %", &["remaining_percent"]),
+            ("WINDOW", &["window_label"]),
+        ],
+        "no provider accounts reported yet",
+    );
+    Ok(Outcome::ok("widget.snapshot", snap, human))
 }
 
 /// Cost bucket names in the 3-bucket ledger.

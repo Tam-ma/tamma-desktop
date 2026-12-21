@@ -541,10 +541,16 @@ fn call(
         "provider.quota.snapshot" => {
             hub.quota_snapshot(params::<OptionalInstance>(raw)?.instance_id.as_deref())
         }
-        "provider.quota.probe" => hub.probe(&params::<InstanceParams>(raw)?.instance_id),
+        "provider.quota.probe" => {
+            let res = hub.probe(&params::<InstanceParams>(raw)?.instance_id);
+            if res.is_ok() {
+                super::usage::refresh_widget_snapshot_file(state);
+            }
+            res
+        }
         "provider.limits.try_again" => {
             let id = params::<InstanceParams>(raw)?.instance_id;
-            hub.limit_try_again(&id).map(|mut v| {
+            let res = hub.limit_try_again(&id).map(|mut v| {
                 match v["status"].as_str() {
                     // Back: the work waiting on it resumes now, not at the next minute's check.
                     Some("back") => resume_waiting_work(state, hub),
@@ -553,7 +559,11 @@ fn call(
                     _ => {}
                 }
                 v
-            })
+            });
+            if res.is_ok() {
+                super::usage::refresh_widget_snapshot_file(state);
+            }
+            res
         }
         "provider.quota.redeem" => hub.redeem(params::<RedeemSpec>(raw)?),
         "provider.routing.chain.get" => Ok(hub.effective_chain(params::<RouteSpec>(raw)?)),
@@ -720,6 +730,23 @@ pub(crate) async fn dispatch(
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
+    if method == "provider.usage.widget" {
+        let p: super::usage::WidgetParams = params(raw)?;
+        let state = state.clone();
+        return match tokio::task::spawn_blocking(move || {
+            let snap = super::usage::widget_snapshot(&state, p.refresh)?;
+            serde_json::to_value(snap)
+                .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(RpcError::new(
+                ErrorCode::Internal,
+                "widget snapshot task failed",
+            )),
+        };
+    }
     if super::usage::is_usage_method(method) {
         // Reads the event store only: works even when provider state failed to open.
         let store = state.store.clone();

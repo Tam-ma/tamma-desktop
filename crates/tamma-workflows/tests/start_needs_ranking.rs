@@ -139,3 +139,67 @@ fn each_workflow_needs_the_roles_its_steps_can_run_as() {
     tamma_ai.sort();
     assert_eq!(roles("tamma-ai.issue-to-pr"), tamma_ai);
 }
+
+/// CT-3 / D15-2 (4): Local `adl.triage` runs strictly under `orchestrator`, with zero active
+/// `"triager"` references in the workflow definition, routing roles, agent requests, or events.
+#[test]
+fn ct3_local_adl_triage_runs_strictly_under_orchestrator() {
+    use tamma_workflows::engine::{definition, StageDef};
+
+    let def = definition("adl.triage").expect("adl.triage exists");
+    assert_eq!(def.routing_roles(), vec!["orchestrator"]);
+    assert_eq!(def.stages.len(), 1);
+    match &def.stages[0] {
+        StageDef::Lifecycle { spec, .. } => {
+            assert_eq!(spec.stage_id, "triage");
+            assert_eq!(spec.role, "orchestrator");
+            assert_ne!(spec.role, "triager");
+        }
+        other => panic!("expected Lifecycle triage stage, got {other:?}"),
+    }
+
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.triage",
+                "project_id": "shop",
+                "issue_id": "ISSUE-42",
+                "brief": "Triage the crash",
+                "wait": true
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_ended(&started);
+    assert_eq!(started["stages"][0]["role"], "orchestrator");
+    assert_eq!(started["stages"][0]["state"], "done");
+    assert!(started["accepted"]["triage"].is_string(), "{started}");
+
+    // Every agent call made by `adl.triage` ran strictly under `orchestrator`.
+    let calls = h.agent.calls();
+    assert!(!calls.is_empty());
+    assert!(
+        calls.iter().all(|c| c.role == "orchestrator"),
+        "expected orchestrator role, got: {:?}",
+        calls.iter().map(|c| &c.role).collect::<Vec<_>>()
+    );
+
+    // Zero references to `"triager"` in emitted events, and WORKFLOW.STAGE.STARTED names
+    // `orchestrator` as its role.
+    let recorded = h.events.lock().unwrap().clone();
+    let all_json = serde_json::to_string(&recorded).unwrap();
+    assert!(
+        !all_json.contains("triager"),
+        "events must not reference triager: {all_json}"
+    );
+    let stage_started = recorded
+        .iter()
+        .find(|e| e.event_type == "WORKFLOW.STAGE.STARTED")
+        .expect("WORKFLOW.STAGE.STARTED event");
+    assert_eq!(stage_started.payload["role"], "orchestrator");
+}

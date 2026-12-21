@@ -288,9 +288,8 @@ fn an_active_directive_naming_triager_or_an_unknown_role_is_rejected() {
     }
 }
 
-/// D15-1: a step's receipt carries the role its AI turn was admitted as, and a step with no
-/// provider turn (bookkeeping) carries none. The field stays on this computer until D15-2
-/// widens every hop's allowlist.
+/// D15-1 / D15-2: a step's receipt carries the role its AI turn was admitted as on the wire,
+/// and a bookkeeping step (no provider turn) omits `executed_role` (`None`).
 #[test]
 fn receipts_take_the_admitted_role_from_the_turn_and_none_for_bookkeeping() {
     use tamma_brain_client::driver::{build_receipt, CallOutcome, CallStatus};
@@ -303,15 +302,82 @@ fn receipts_take_the_admitted_role_from_the_turn_and_none_for_bookkeeping() {
     };
     let ai = build_receipt(vec![turn(None), turn(Some(CanonicalRole::ProductOwner))]);
     assert_eq!(ai.executed_role, Some(CanonicalRole::ProductOwner));
+    assert_eq!(
+        serde_json::to_value(&ai).unwrap()["executed_role"],
+        "product_owner"
+    );
     let bookkeeping = build_receipt(vec![turn(None)]);
     assert_eq!(bookkeeping.executed_role, None);
-    let triage = build_desktop_triage_receipt(
+    assert!(serde_json::to_value(&bookkeeping)
+        .unwrap()
+        .get("executed_role")
+        .is_none());
+
+    let triage_ai = build_desktop_triage_receipt(
         "decision.draft",
         vec![turn(Some(CanonicalRole::ProductOwner))],
     );
-    assert_eq!(triage.executed_role, Some(CanonicalRole::ProductOwner));
-    for receipt in [ai, triage] {
-        let wire = serde_json::to_value(&receipt).unwrap();
-        assert!(wire.get("executed_role").is_none(), "{wire}");
+    assert_eq!(triage_ai.executed_role, Some(CanonicalRole::ProductOwner));
+    assert_eq!(
+        serde_json::to_value(&triage_ai).unwrap()["executed_role"],
+        "product_owner"
+    );
+
+    // Bookkeeping stages omit `executed_role` even if an outcome set one.
+    for stage in [
+        "triage.mark",
+        "split.create",
+        "labels.write",
+        "triage.unmark",
+    ] {
+        let bk = build_desktop_triage_receipt(stage, vec![turn(Some(CanonicalRole::Orchestrator))]);
+        assert_eq!(bk.executed_role, None, "{stage}");
+        assert!(
+            serde_json::to_value(&bk)
+                .unwrap()
+                .get("executed_role")
+                .is_none(),
+            "{stage}"
+        );
     }
+}
+
+/// D15-2 & D15-2b: `StepDirective` decodes optional `review_vote`, `output_schema`, and
+/// Brain-supplied `labels`, staying backward compatible when older Brain servers omit them.
+#[test]
+fn step_directive_decodes_review_vote_output_schema_and_labels() {
+    let base = json!({
+        "step_id": "s-1", "step_seq": 1, "stage_id": "decision.review.pentester",
+        "pack_version": "p", "workflow_version": "3", "role": "pentester",
+        "recommended_tier": "frontier", "compiled_brief": "review",
+        "acceptance_checks": [], "exact_calls": [], "max_retries": 2,
+        "directive_hash": "h", "expires_at_ms": 1, "watermark_id": "w"
+    });
+    // Pre-D15-2 directive omitting optional fields.
+    let legacy: StepDirective = serde_json::from_value(base.clone()).unwrap();
+    assert_eq!(legacy.review_vote, None);
+    assert_eq!(legacy.output_schema, None);
+    assert!(legacy.labels.is_empty());
+    assert!(!legacy.is_review_vote());
+    assert!(legacy.is_review_operation(Role::Pentester));
+
+    // D15-2 review-vote directive on a specialist role.
+    let mut vote = base.clone();
+    vote["review_vote"] = json!(true);
+    vote["output_schema"] = json!("review_vote");
+    let vote_d: StepDirective = serde_json::from_value(vote).unwrap();
+    assert!(vote_d.is_review_vote());
+    assert!(vote_d.is_review_operation(Role::Pentester));
+    assert!(vote_d.is_review_operation(Role::Devops));
+
+    // D15-2b labels.write directive carrying Brain-supplied final labels.
+    let mut labels = base;
+    labels["stage_id"] = json!("labels.write");
+    labels["role"] = json!("orchestrator");
+    labels["labels"] = json!(["tamma:backend-bug", "tamma:p1", "tamma:auto"]);
+    let labels_d: StepDirective = serde_json::from_value(labels).unwrap();
+    assert_eq!(
+        labels_d.labels,
+        vec!["tamma:backend-bug", "tamma:p1", "tamma:auto"]
+    );
 }
