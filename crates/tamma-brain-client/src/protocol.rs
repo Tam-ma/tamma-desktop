@@ -246,13 +246,160 @@ impl From<CanonicalRole> for Role {
     }
 }
 
-/// Capability/cost tier for model selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+/// Capability/cost tier hint from v1/v2 directives.
+///
+/// Deprecated and ignored for model selection on v3 directives when `role` is present
+/// (D15-5 / Owner Rule 3): every AI turn resolves its model strictly via its canonical
+/// `role` in D13 `ModelRoutingConfig`. Kept for v1/v2 wire compatibility.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelTier {
     Fast,
+    #[default]
     Balanced,
     Frontier,
+}
+
+/// Closed intent classification for flow-only routing (D15-5, CT-5).
+///
+/// Zero free-text fields; signals influence **flow selection only**, never model selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskIntentClass {
+    /// Status-shaped questions ("is X done?", "what's waiting on me?", "did we decide Y?",
+    /// "why did the run stop?"). Routes unconditionally to `status-answer` (D15-26).
+    StatusQuestion,
+    /// Implementing, fixing, refactoring, or modifying code or artifacts.
+    Change,
+    /// Investigating, debugging, triaging, or diagnosing a defect or incident.
+    Investigate,
+    /// Planning, specifying, or designing architecture/requirements.
+    Design,
+    /// Reviewing, auditing, testing, or verifying work.
+    Verify,
+    /// Operating, releasing, deploying, or maintaining infrastructure/repo hygiene.
+    Operate,
+    #[default]
+    Unknown,
+}
+
+/// Closed issue kind classification for flow-only routing (D15-5, CT-5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskIssueKind {
+    Feature,
+    Bug,
+    Incident,
+    Security,
+    Refactor,
+    Docs,
+    Chore,
+    Question,
+    #[default]
+    Unknown,
+}
+
+/// Closed repository size bucket for flow-only routing (D15-5, CT-5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoSizeBucket {
+    Tiny,
+    Small,
+    Medium,
+    Large,
+    Monorepo,
+    #[default]
+    Unknown,
+}
+
+impl RepoSizeBucket {
+    /// Classifies a tracked file count into a closed bucket without sending exact counts or paths.
+    pub const fn from_file_count(files: usize) -> Self {
+        match files {
+            0..=50 => Self::Tiny,
+            51..=300 => Self::Small,
+            301..=2_000 => Self::Medium,
+            2_001..=10_000 => Self::Large,
+            _ => Self::Monorepo,
+        }
+    }
+}
+
+/// Closed, zero-free-text routing signals sent in [`ClientStartFacts`] to Brain's
+/// `BrainCellWorkflowRouter` (Full, feeding D14-2) and Local/Lite flow routers (D15-5, CT-5).
+///
+/// Signals influence **flow selection only** — never model selection (Owner Rule 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskSignals {
+    #[serde(default)]
+    pub intent_class: TaskIntentClass,
+    #[serde(default)]
+    pub issue_kind: TaskIssueKind,
+    #[serde(default)]
+    pub cause_unknown: bool,
+    #[serde(default)]
+    pub repo_size_bucket: RepoSizeBucket,
+    #[serde(default)]
+    pub touches_ui: bool,
+    #[serde(default)]
+    pub touches_infra: bool,
+    #[serde(default)]
+    pub touches_auth_or_data: bool,
+    #[serde(default)]
+    pub cross_service: bool,
+}
+
+impl TaskSignals {
+    /// Deterministic flow-only selection for Local/Lite routing (D15-5, D15-26, CT-5).
+    ///
+    /// - Any status-shaped question (`intent_class == StatusQuestion`) routes unconditionally
+    ///   to `"status-answer"`, never a direct answer.
+    /// - Unknown-cause bugs route to `"desktop-debug"`.
+    /// - High-risk / cross-cutting / large-repo / design tasks route to `"desktop-issue-cycle"`.
+    /// - Bounded changes route to `"desktop-coding"`.
+    ///
+    /// Never influences model selection: every AI turn uses its canonical role's D13 model order.
+    pub const fn recommended_flow(&self) -> &'static str {
+        if matches!(self.intent_class, TaskIntentClass::StatusQuestion) {
+            return "status-answer";
+        }
+        if matches!(
+            self.issue_kind,
+            TaskIssueKind::Bug | TaskIssueKind::Incident
+        ) && self.cause_unknown
+        {
+            return "desktop-debug";
+        }
+        if self.touches_auth_or_data
+            || self.cross_service
+            || self.touches_infra
+            || matches!(
+                self.repo_size_bucket,
+                RepoSizeBucket::Large | RepoSizeBucket::Monorepo
+            )
+            || matches!(
+                self.intent_class,
+                TaskIntentClass::Design | TaskIntentClass::Investigate
+            )
+        {
+            return "desktop-issue-cycle";
+        }
+        "desktop-coding"
+    }
+}
+
+/// Closed client-side facts sent on v3 `POST /v1/workflows/start` requests (D14-1 / D15-5).
+///
+/// Optional and omitted when absent so strict v1/v2 servers keep working untouched.
+/// Rejects any unknown fields (`deny_unknown_fields`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientStartFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_signals: Option<TaskSignals>,
 }
 
 /// Compact, client-supplied description of the work item.
@@ -352,6 +499,10 @@ pub struct StartRunRequest {
     /// that run's `follow_up.run_id` as `client_request_id`, so a second start replays the first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_up_of: Option<FollowUpOf>,
+    /// Closed v3 client start facts (including [`TaskSignals`] for flow-only routing, D15-5).
+    /// Omitted on v1/v2 starts for strict backward compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_facts: Option<ClientStartFacts>,
 }
 
 /// The client runs the `file_issue` step: it files (or reuses, by exact title) a tracker issue
@@ -442,6 +593,7 @@ pub struct StepDirective {
     pub pack_version: String,
     pub workflow_version: String,
     pub role: Role,
+    #[serde(default)]
     pub recommended_tier: ModelTier,
     pub compiled_brief: String,
     pub acceptance_checks: Vec<String>,
@@ -451,6 +603,36 @@ pub struct StepDirective {
     pub directive_hash: String,
     pub expires_at_ms: u64,
     pub watermark_id: String,
+    /// D15-2: explicit review-vote operation flag so any specialist role extracts
+    /// `review_approved` without requiring `Role::Reviewer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_vote: Option<bool>,
+    /// D15-2 / v3: structured output schema identifier (e.g. `"review_vote"`,
+    /// `"review_findings"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<String>,
+    /// D15-2b: Brain-supplied final `tamma:` labels for `labels.write` (validated against
+    /// `ALLOWED_TAMMA_LABELS`). Empty on older Brain servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+}
+
+impl StepDirective {
+    /// Whether this directive explicitly requests a review vote (`review_approved`) regardless
+    /// of which specialist role runs the turn (D15-2).
+    pub fn is_review_vote(&self) -> bool {
+        self.review_vote == Some(true) || self.output_schema.as_deref() == Some("review_vote")
+    }
+
+    /// Whether this directive is a review operation whose turn output must be parsed for a
+    /// verdict: explicit `review_vote` / `output_schema`, legacy `Role::Reviewer`, or a
+    /// `desktop-triage` review stage.
+    pub fn is_review_operation(&self, turn_role: Role) -> bool {
+        self.is_review_vote()
+            || self.output_schema.as_deref() == Some("review_findings")
+            || turn_role == Role::Reviewer
+            || crate::triage::is_desktop_triage_review_stage(&self.stage_id)
+    }
 }
 
 impl std::fmt::Debug for StepDirective {
@@ -472,11 +654,18 @@ impl std::fmt::Debug for StepDirective {
 pub enum ExactCall {
     ProviderTurn {
         role: Role,
+        /// Deprecated on v3: ignored for model selection when `role` is present (D15-5).
+        #[serde(default)]
         tier: ModelTier,
         allowed_tools: Vec<String>,
         /// Optional native turn budget (`None` = no limit). Omitted on the wire when absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_turns: Option<u16>,
+        /// Optional registered skill id (D15-5), e.g. `"network-architecture"`.
+        /// Loads `prompts/skills/<skill>.md` + output schema while keeping model lookup
+        /// strictly on `role` (never adding extra Settings roles).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skill: Option<String>,
     },
     VerifyGate {
         gate_id: String,
@@ -715,6 +904,7 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         | "provider_turn.restrictions_unenforced"
         | "provider_turn.invalid_turn_budget"
         | "provider_turn.invalid_tool_allowlist"
+        | "provider_turn.unknown_skill"
         | "verify_gate.no_workspace"
         | "verify_gate.unknown_check"
         | "verify_gate.cancelled"
@@ -970,16 +1160,12 @@ pub struct StepReceipt {
     /// `file_issue` stage: the issue filed or reused (with `action_outcome: done`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filed_issue: Option<FiledIssue>,
-    /// The role the hub admitted this step's AI turn as (D15-1): read from the dispatch that
-    /// ran it (`ProviderHub::run_turn_streaming` → `run_turn_inner` admission, the last
-    /// attempt after any failover), never copied from the directive. `None` for a
-    /// deterministic or bookkeeping step, which runs no provider turn; that step's logical
-    /// owner is catalog metadata, not a receipt field.
-    ///
-    /// Kept on this computer for now: D15-2 sends it to the Brain once every hop
-    /// (`ALLOWED_RECEIPT_FIELDS`, the gateway, `BrainCellDtos.StepReceipt`,
-    /// `DesktopTriagePolicy.ReceiptJsonFor`) keeps it.
-    #[serde(default, skip_serializing)]
+    /// The role the hub admitted this step's AI turn as (D15-1 / D15-2): read from the dispatch
+    /// that ran it (`ProviderHub::run_turn_streaming` → `run_turn_inner` admission, the last
+    /// attempt after any failover), never copied from the directive. Omitted (`None`) on
+    /// deterministic or bookkeeping steps, which run no provider turn; that step's logical owner
+    /// is catalog metadata, not a receipt field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed_role: Option<CanonicalRole>,
 }
 
@@ -1852,6 +2038,9 @@ mod tests {
             directive_hash: "h".into(),
             expires_at_ms: 0,
             watermark_id: "WM-MARKER".into(),
+            review_vote: None,
+            output_schema: None,
+            labels: Vec::new(),
         };
         let shown = format!("{d:?}");
         assert!(!shown.contains("MARKER"), "{shown}");
@@ -2096,10 +2285,12 @@ mod tests {
                 tier: ModelTier::Frontier,
                 allowed_tools: vec!["read".into(), "grep".into(), "glob".into()],
                 max_turns: None,
+                skill: None,
             }
         );
         let wire = serde_json::to_value(&without).unwrap();
         assert!(wire.get("max_turns").is_none(), "{wire}");
+        assert!(wire.get("skill").is_none(), "{wire}");
 
         // Explicit `max_turns` from an old gateway round-trips intact on a new client.
         let with: ExactCall = serde_json::from_value(json!({
@@ -2125,8 +2316,122 @@ mod tests {
             with_null,
             ExactCall::ProviderTurn {
                 max_turns: None,
+                skill: None,
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn provider_turn_skill_round_trips_and_omits_when_absent() {
+        let with_skill: ExactCall = serde_json::from_value(json!({
+            "type": "provider_turn",
+            "role": "architect",
+            "allowed_tools": ["read"],
+            "skill": "network-architecture",
+        }))
+        .unwrap();
+        assert_eq!(
+            with_skill,
+            ExactCall::ProviderTurn {
+                role: Role::Architect,
+                tier: ModelTier::Balanced,
+                allowed_tools: vec!["read".into()],
+                max_turns: None,
+                skill: Some("network-architecture".into()),
+            }
+        );
+        let wire = serde_json::to_value(&with_skill).unwrap();
+        assert_eq!(wire["skill"], "network-architecture");
+        assert_eq!(
+            receipt_reason("provider_turn.unknown_skill"),
+            Some("provider_turn.unknown_skill")
+        );
+    }
+
+    #[test]
+    fn task_signals_are_closed_and_reject_unknown_or_free_text_fields() {
+        let simple = TaskSignals {
+            intent_class: TaskIntentClass::Change,
+            issue_kind: TaskIssueKind::Bug,
+            cause_unknown: false,
+            repo_size_bucket: RepoSizeBucket::Small,
+            touches_ui: false,
+            touches_infra: false,
+            touches_auth_or_data: false,
+            cross_service: false,
+        };
+        let complex = TaskSignals {
+            intent_class: TaskIntentClass::Design,
+            issue_kind: TaskIssueKind::Security,
+            cause_unknown: true,
+            repo_size_bucket: RepoSizeBucket::Monorepo,
+            touches_ui: true,
+            touches_infra: true,
+            touches_auth_or_data: true,
+            cross_service: true,
+        };
+        let status_q = TaskSignals {
+            intent_class: TaskIntentClass::StatusQuestion,
+            ..complex
+        };
+        assert_eq!(simple.recommended_flow(), "desktop-coding");
+        assert_eq!(complex.recommended_flow(), "desktop-issue-cycle");
+        assert_eq!(status_q.recommended_flow(), "status-answer");
+        assert_eq!(
+            TaskSignals {
+                intent_class: TaskIntentClass::Change,
+                issue_kind: TaskIssueKind::Bug,
+                cause_unknown: true,
+                ..Default::default()
+            }
+            .recommended_flow(),
+            "desktop-debug"
+        );
+
+        let facts = ClientStartFacts {
+            task_signals: Some(complex),
+        };
+        let encoded = serde_json::to_value(&facts).unwrap();
+        let decoded: ClientStartFacts = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(decoded, facts);
+        // Every value in `task_signals` is a closed enum string or bool — no free text.
+        assert_eq!(
+            encoded["task_signals"],
+            json!({
+                "intent_class": "design",
+                "issue_kind": "security",
+                "cause_unknown": true,
+                "repo_size_bucket": "monorepo",
+                "touches_ui": true,
+                "touches_infra": true,
+                "touches_auth_or_data": true,
+                "cross_service": true,
+            })
+        );
+
+        // Unknown / free-text fields on `TaskSignals` and `ClientStartFacts` are rejected.
+        let mut with_free_text = encoded.clone();
+        with_free_text["task_signals"]["summary"] = json!("leaked prompt text");
+        assert!(serde_json::from_value::<ClientStartFacts>(with_free_text).is_err());
+
+        let mut with_extra_fact = encoded.clone();
+        with_extra_fact["raw_prompt"] = json!("secret");
+        assert!(serde_json::from_value::<ClientStartFacts>(with_extra_fact).is_err());
+
+        // Unknown enum variant is rejected.
+        let mut bad_enum = encoded;
+        bad_enum["task_signals"]["intent_class"] = json!("arbitrary_free_text");
+        assert!(serde_json::from_value::<ClientStartFacts>(bad_enum).is_err());
+
+        // v1/v2 StartRunRequest omits `client_facts` when `None` and deserializes without it.
+        let legacy: StartRunRequest = serde_json::from_value(json!({
+            "workflow_id": "desktop-coding",
+            "issue": { "title": "Fix bug" },
+        }))
+        .unwrap();
+        assert!(legacy.client_facts.is_none());
+        let legacy_wire = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_wire.get("client_facts").is_none(), "{legacy_wire}");
     }
 }

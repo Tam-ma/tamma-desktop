@@ -9,6 +9,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use super::InheritedEnv;
+
 /// The largest index file read (a bigger one is not read at all).
 const MAX_INDEX_BYTES: u64 = 32 << 20;
 /// The largest config file read.
@@ -19,11 +21,36 @@ const MAX_CONFIG_BYTES: u64 = 1 << 20;
 const MAX_NAMES: usize = 2048;
 const MAX_LISTING_BYTES: usize = 16 * 1024;
 
-/// The `GIT_…` environment variables git reads only to ask for a password, name an author,
-/// open an editor or a pager, or take a lock: none changes what `git ls-files` prints. Any
-/// other one set in this process (which the agent's shell inherits) may name another
-/// repository, index, work tree or config (`GIT_DIR`, `GIT_CONFIG_GLOBAL`,
-/// `GIT_CONFIG_KEY_0`, …), so the listing isn't known.
+/// The `GIT_…` environment variables that can't change which repository, index, work tree,
+/// config or git programs a command uses, so none changes what `git ls-files` prints. Any
+/// other one the agent's shell may inherit may name another repository, index, work tree,
+/// config or set of git programs (`GIT_DIR`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_KEY_0`,
+/// `GIT_EXEC_PATH`, …), so the listing isn't known. The one list for both readers of it: the
+/// tracked listing and the shell commit/push guard ([`git_env_set`]). The launcher sets
+/// `GIT_PAGER` itself and passes no other `GIT_…` name through; a name here can come only from
+/// tammad's own environment, such as a developer's terminal.
+///
+/// - Author and committer names and dates, `GIT_MERGE_AUTOEDIT`, `GIT_TERMINAL_PROMPT` and
+///   `GIT_OPTIONAL_LOCKS` change what a commit says or whether git asks or locks, not where it
+///   reads or writes.
+/// - `GIT_PAGER`, `GIT_ASKPASS`, `GIT_SSH_COMMAND` and `GIT_SSH` name programs git runs. They
+///   are here because none reaches an agent but as Tamma sets it: the launcher passes none
+///   through from tammad's environment, sets `GIT_PAGER` to `cat` itself, and refuses the other
+///   three as an account's variables (`launch_env::FORBIDDEN_EXACT`).
+/// - `GIT_EDITOR` and `GIT_SEQUENCE_EDITOR` name an editor too, and an account may set them: a
+///   person chose that program. An agent's turn can't use an interactive editor, and neither
+///   chooses the repository, index, work tree or config a command reads.
+///
+/// Added by shepherd ruling, so a terminal with tracing or a company CA can still commit:
+/// - `GIT_CURL_VERBOSE` only prints the HTTP exchange.
+/// - `GIT_SSL_CAINFO` and `GIT_SSL_CAPATH` add certificates to trust when talking to the
+///   remote a command already names; they choose no repository, index, config or program.
+///   `GIT_SSL_NO_VERIFY` (turns the check off) and `GIT_SSL_CERT`/`GIT_SSL_KEY` (client
+///   identity) are not here: they stay fail-closed.
+/// - `GIT_LFS_SKIP_SMUDGE`, `GIT_LFS_SKIP_PUSH`, `GIT_LFS_PROGRESS` and `GIT_LFS_FORCE_PROGRESS`
+///   are read by git-lfs, not git: they skip fetching or uploading large file content, or show
+///   progress. git-lfs runs as a filter program, so any other `GIT_LFS_…` stays fail-closed.
+/// - The trace families ([`GIT_ENV_HARMLESS_PREFIXES`]).
 const GIT_ENV_HARMLESS: &[&str] = &[
     "GIT_EDITOR",
     "GIT_SEQUENCE_EDITOR",
@@ -40,13 +67,34 @@ const GIT_ENV_HARMLESS: &[&str] = &[
     "GIT_COMMITTER_DATE",
     "GIT_MERGE_AUTOEDIT",
     "GIT_OPTIONAL_LOCKS",
+    "GIT_TRACE",
+    "GIT_TRACE2",
+    "GIT_CURL_VERBOSE",
+    "GIT_SSL_CAINFO",
+    "GIT_SSL_CAPATH",
+    "GIT_LFS_SKIP_SMUDGE",
+    "GIT_LFS_SKIP_PUSH",
+    "GIT_LFS_PROGRESS",
+    "GIT_LFS_FORCE_PROGRESS",
 ];
 
-/// Whether a `GIT_…` variable not in [`GIT_ENV_HARMLESS`] is set in this process.
-fn git_env_set() -> bool {
-    super::host_disk::vars_os().into_iter().any(|(k, _)| {
+/// Families of harmless names, matched by prefix (each ends in `_`, so `GIT_TRACEX_DIR` is not
+/// one of them):
+/// - `GIT_TRACE_…` and `GIT_TRACE2_…` say where git writes diagnostics and what goes into them.
+///   They change no repository, index, work tree, config or program git uses.
+const GIT_ENV_HARMLESS_PREFIXES: &[&str] = &["GIT_TRACE_", "GIT_TRACE2_"];
+
+/// Whether a `GIT_…` variable not in [`GIT_ENV_HARMLESS`] is set in `env`, the environment the
+/// agent's shell inherits.
+pub(crate) fn git_env_set(env: &InheritedEnv) -> bool {
+    // Names come upper-cased on Windows, where `git_dir` is `GIT_DIR`.
+    env.any_name(|k| {
         let k = k.to_string_lossy();
-        k.starts_with("GIT_") && !GIT_ENV_HARMLESS.contains(&k.as_ref())
+        k.starts_with("GIT_")
+            && !GIT_ENV_HARMLESS.contains(&k.as_ref())
+            && !GIT_ENV_HARMLESS_PREFIXES
+                .iter()
+                .any(|p| k.len() > p.len() && k.starts_with(p))
     })
 }
 
@@ -55,9 +103,10 @@ const MODE_FILE: u32 = 0o100_644;
 const MODE_EXEC: u32 = 0o100_755;
 
 /// The names `git ls-files` prints when run in `cwd`, in its order, when each is a plain,
-/// tracked regular file under `cwd` that exists as one now.
-pub(crate) fn tracked_files(cwd: &Path) -> Option<Vec<String>> {
-    if git_env_set() {
+/// tracked regular file under `cwd` that exists as one now. `env` is the environment the
+/// agent's shell inherits: a `GIT_…` variable in it may change what git lists.
+pub(crate) fn tracked_files(cwd: &Path, env: &InheritedEnv) -> Option<Vec<String>> {
+    if git_env_set(env) {
         return None;
     }
     // A folder spelled with `.` or `..` (`cd lnk/..`) is where the shell is, which a link on
@@ -328,6 +377,63 @@ fn regular_file_under(dir: &Path, rel: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Names added to the harmless list by shepherd ruling: each family by a few members.
+    const HARMLESS_ADDED: &[&str] = &[
+        "GIT_TRACE",
+        "GIT_TRACE_PACKET",
+        "GIT_TRACE_SETUP",
+        "GIT_TRACE_PERFORMANCE",
+        "GIT_TRACE_CURL",
+        "GIT_TRACE_REDACT",
+        "GIT_TRACE2",
+        "GIT_TRACE2_EVENT",
+        "GIT_TRACE2_PERF",
+        "GIT_TRACE2_CONFIG_PARAMS",
+        "GIT_CURL_VERBOSE",
+        "GIT_SSL_CAINFO",
+        "GIT_SSL_CAPATH",
+        "GIT_LFS_SKIP_SMUDGE",
+        "GIT_LFS_SKIP_PUSH",
+        "GIT_LFS_PROGRESS",
+        "GIT_LFS_FORCE_PROGRESS",
+    ];
+
+    /// Names that stay fail-closed: transport security and client identity, and near misses of
+    /// the names and families above.
+    const STILL_BLOCKS: &[&str] = &[
+        "GIT_SSL_NO_VERIFY",
+        "GIT_SSL_CERT",
+        "GIT_SSL_KEY",
+        "GIT_TRACEX_DIR",
+        "GIT_TRACE2X",
+        "GIT_TRACES",
+        "GIT_CURL_VERBOSE_DIR",
+        "GIT_SSL_CAINFO_DIR",
+        "GIT_LFS",
+        "GIT_LFSX_DIR",
+        "GIT_LFS_X",
+        "GIT_LFS_URL",
+        "GIT_DIR",
+    ];
+
+    /// The guard and the listing read one list: each added name is harmless to it, each near
+    /// miss is not.
+    #[test]
+    fn the_shared_list_takes_output_and_transport_names_only() {
+        for name in HARMLESS_ADDED {
+            assert!(
+                !git_env_set(&InheritedEnv::from_vars([(*name, "1")])),
+                "{name}"
+            );
+        }
+        for name in STILL_BLOCKS {
+            assert!(
+                git_env_set(&InheritedEnv::from_vars([(*name, "1")])),
+                "{name}"
+            );
+        }
+    }
+
     use super::*;
 
     /// An index file of `entries` (name, mode, extended flag), version `version`, with the
@@ -428,9 +534,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_index_the_work_tree_and_the_worktree_config_each_must_agree() {
-        if git_env_set() {
-            return;
-        }
         let tmp = tempfile::tempdir().unwrap();
         let top = std::fs::canonicalize(tmp.path()).unwrap();
         let outside = top.join("outside");
@@ -448,56 +551,95 @@ mod tests {
         };
         write_index(MODE_FILE);
         assert_eq!(
-            tracked_files(&repo),
+            tracked_files(&repo, &InheritedEnv::empty_known()),
             Some(vec!["a.js".to_owned(), "src/b.js".to_owned()])
         );
+        // A `GIT_…` variable the agent's shell inherits may change what git lists; one of the
+        // harmless ones does not.
+        let inherited = |name: &str| InheritedEnv::from_vars([(name, "0")]);
+        assert_eq!(tracked_files(&repo, &inherited("GIT_DIR")), None);
+        assert!(tracked_files(&repo, &inherited("GIT_OPTIONAL_LOCKS")).is_some());
+        // Output-only or transport-only names (a shepherd ruling) don't change the listing.
+        for name in HARMLESS_ADDED {
+            assert!(tracked_files(&repo, &inherited(name)).is_some(), "{name}");
+        }
+        // Their near misses, and the transport names left out, still do.
+        for name in STILL_BLOCKS {
+            assert_eq!(tracked_files(&repo, &inherited(name)), None, "{name}");
+        }
+        // Windows reads a name in any case: `git_dir` is `GIT_DIR` there.
+        assert_eq!(
+            tracked_files(&repo, &inherited("git_dir")).is_none(),
+            cfg!(windows)
+        );
+        // Nothing known of the shell's environment: any `GIT_…` may be set.
+        assert_eq!(tracked_files(&repo, &InheritedEnv::unknown()), None);
         // The index says link or submodule though the work tree holds a regular file.
         for mode in [0o120_000, 0o160_000] {
             write_index(mode);
-            assert_eq!(tracked_files(&repo), None, "{mode:o}");
+            assert_eq!(
+                tracked_files(&repo, &InheritedEnv::empty_known()),
+                None,
+                "{mode:o}"
+            );
         }
         write_index(MODE_FILE);
         // A worktree config that moves the work tree.
         let wt_config = repo.join(".git/config.worktree");
         std::fs::write(&wt_config, "[core]\n\tworktree = /\n").unwrap();
-        assert_eq!(tracked_files(&repo), None);
+        assert_eq!(tracked_files(&repo, &InheritedEnv::empty_known()), None);
         std::fs::write(&wt_config, "[core]\n\tsparseCheckout = false\n").unwrap();
-        assert!(tracked_files(&repo).is_some());
+        assert!(tracked_files(&repo, &InheritedEnv::empty_known()).is_some());
         std::fs::remove_file(&wt_config).unwrap();
         // The index says regular file, the work tree now holds a link to a file outside.
         std::fs::remove_file(repo.join("a.js")).unwrap();
         std::os::unix::fs::symlink(outside.join("b.js"), repo.join("a.js")).unwrap();
-        assert_eq!(tracked_files(&repo), None);
+        assert_eq!(tracked_files(&repo, &InheritedEnv::empty_known()), None);
         std::fs::remove_file(repo.join("a.js")).unwrap();
         std::fs::write(repo.join("a.js"), "a\n").unwrap();
-        assert!(tracked_files(&repo).is_some());
+        assert!(tracked_files(&repo, &InheritedEnv::empty_known()).is_some());
         // A `commondir` this reading can't follow (a link, or too long) is not passed over.
         let commondir = repo.join(".git/commondir");
         std::os::unix::fs::symlink(outside.join("b.js"), &commondir).unwrap();
-        assert_eq!(tracked_files(&repo), None);
+        assert_eq!(tracked_files(&repo, &InheritedEnv::empty_known()), None);
         std::fs::remove_file(&commondir).unwrap();
         std::fs::write(&commondir, ".".repeat(5000)).unwrap();
-        assert_eq!(tracked_files(&repo), None);
+        assert_eq!(tracked_files(&repo, &InheritedEnv::empty_known()), None);
         std::fs::remove_file(&commondir).unwrap();
-        assert!(tracked_files(&repo).is_some());
+        assert!(tracked_files(&repo, &InheritedEnv::empty_known()).is_some());
         // A folder on the way to the command's folder, below the top, is a link.
         std::os::unix::fs::symlink(repo.join("src"), repo.join("src-link")).unwrap();
-        assert_eq!(tracked_files(&repo.join("src-link")), None);
+        assert_eq!(
+            tracked_files(&repo.join("src-link"), &InheritedEnv::empty_known()),
+            None
+        );
         // A folder spelled with `..` (`cd lnk/..`): the shell's folder is where the link's
         // parent is, not where the spelling points.
-        assert_eq!(tracked_files(&repo.join("src").join("..")), None);
-        assert_eq!(tracked_files(&repo.join("src/../src")), None);
+        assert_eq!(
+            tracked_files(&repo.join("src").join(".."), &InheritedEnv::empty_known()),
+            None
+        );
+        assert_eq!(
+            tracked_files(&repo.join("src/../src"), &InheritedEnv::empty_known()),
+            None
+        );
         // The top itself reached through a link.
         std::os::unix::fs::symlink(&repo, top.join("repo-link")).unwrap();
-        assert_eq!(tracked_files(&top.join("repo-link")), None);
-        assert!(tracked_files(&repo.join("src")).is_some());
+        assert_eq!(
+            tracked_files(&top.join("repo-link"), &InheritedEnv::empty_known()),
+            None
+        );
+        assert!(tracked_files(&repo.join("src"), &InheritedEnv::empty_known()).is_some());
         // A folder on the way is now a link to a folder outside.
         std::fs::remove_dir_all(repo.join("src")).unwrap();
         std::os::unix::fs::symlink(&outside, repo.join("src")).unwrap();
-        assert_eq!(tracked_files(&repo), None);
+        assert_eq!(tracked_files(&repo, &InheritedEnv::empty_known()), None);
         // The command's own folder is that link (`cd src`): git lists `b.js` there, which the
         // link leads outside to.
-        assert_eq!(tracked_files(&repo.join("src")), None);
+        assert_eq!(
+            tracked_files(&repo.join("src"), &InheritedEnv::empty_known()),
+            None
+        );
     }
 
     #[test]

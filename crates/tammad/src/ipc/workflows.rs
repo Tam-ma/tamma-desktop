@@ -25,6 +25,7 @@
 //! | `repo.hygiene.status` / `run` / `proposal` / `keep` / `replaced` | The `repo-hygiene` check; only `proposal` names files, and only on this computer |
 //! | `repo.commit_push.status` | One `git-commit-push` run: enums and counts only |
 //! | `orc.tool.git.commit` / `orc.tool.git.push` | An agent's commit and push through `git-commit-push` (agent token only; the person approves) |
+//! | `workflow.nested_changes` | Names of the nested repositories that hold back a finished run (Tamma Desktop only) |
 //! | `requirements.list` / `get` / `resume` / `respond` / `route` / `cancel` | The requirements stage in front of work: ongoing runs, answers, restart, cancel (only the person answers) |
 //! | `devruns.list` / `get` / `resume` / `respond` / `cancel` | Debugging and test-first coding runs behind implement stages: the hunt or the change, the waits, restart, cancel (only the person answers) |
 
@@ -706,26 +707,38 @@ pub(crate) async fn dispatch(
     let raw = raw.unwrap_or(Value::Null);
     let desktop = peer.user_session == super::UserSessionKind::DesktopCapability;
     let is_agent = super::governance::peer_is_agent(state, peer).await;
-    if method == "orc.start_proposal" {
+    // Local details that no event, agent, model or other device gets.
+    let local_only = match method.as_str() {
+        "orc.start_proposal" => Some("a start proposal's commands and folder"),
+        "workflow.nested_changes" => Some("which nested repositories hold back a run"),
+        _ => None,
+    };
+    if let Some(what) = local_only {
         if is_agent {
             return Err(RpcError::new(
                 ErrorCode::InvalidRequest,
-                "agent sessions cannot see a start proposal's commands and folder",
+                format!("agent sessions cannot see {what}"),
             )
             .with_data(serde_json::json!({"code": super::governance::CODE_AGENT_FORBIDDEN})));
         }
         if !desktop {
             return Err(RpcError::new(
                 ErrorCode::InvalidRequest,
-                "only Tamma Desktop can see a start proposal's commands and folder",
+                format!("only Tamma Desktop can see {what}"),
             )
             .with_data(
                 serde_json::json!({"code": super::governance::CODE_USER_SESSION_REQUIRED}),
             ));
         }
-        return tokio::task::spawn_blocking(move || wf.orc_start_proposal(raw).map_err(rpc_error))
-            .await
-            .map_err(|_| RpcError::new(ErrorCode::Internal, "workflow task failed"))?;
+        return tokio::task::spawn_blocking(move || {
+            match method.as_str() {
+                "orc.start_proposal" => wf.orc_start_proposal(raw),
+                _ => wf.workflow_nested_changes(raw),
+            }
+            .map_err(rpc_error)
+        })
+        .await
+        .map_err(|_| RpcError::new(ErrorCode::Internal, "workflow task failed"))?;
     }
     // Who may speak as the person in the project chat: Tamma Desktop's session, or in a folder
     // started unattended, the plain local client that stands in for them (the benchmark kit,

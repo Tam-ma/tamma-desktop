@@ -91,14 +91,23 @@ pub struct RequirementsGate {
     /// salted hash of it is sent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
-    /// The thread the questions are asked in (default: the project's Tamma thread).
+    /// The thread the questions are asked in (default: the flow's own sub-thread, or its
+    /// parent flow's sub-thread when nested, keeping `orc:<project>` free).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
 }
 
-/// The project's Tamma thread.
+/// The project's main Orchestrator chat thread (`orc:<project>`).
 pub(crate) fn project_thread(project_id: &str) -> String {
     format!("orc:{project_id}")
+}
+
+/// Whether `row` narrates into the project's chat stream (the project thread itself, or
+/// a flow sub-thread owned by a workflow in this project).
+fn narrates_to_project(row: &RequirementsRunRow) -> bool {
+    row.thread_id == project_thread(&row.project_id)
+        || row.work_workflow_id.as_deref() == Some(row.thread_id.as_str())
+        || row.thread_id.starts_with("wf-")
 }
 
 /// A salted, one-way id for the server: the same local id always maps to the same wire id,
@@ -287,7 +296,7 @@ pub(crate) const STAGE_RETRY_MS: i64 = 5 * 60 * 1000;
 
 /// A fixed-text Tamma message in the project's thread (never request text or answers).
 fn thread_note(tx: &Connection, row: &RequirementsRunRow, text: &str, now: &str) -> Result<()> {
-    if row.thread_id != project_thread(&row.project_id) {
+    if !narrates_to_project(row) {
         return Ok(());
     }
     let id = crate::orc::record_message(
@@ -1045,10 +1054,15 @@ impl Workflows {
         is_bug: bool,
     ) -> Result<()> {
         let backend = self.requirements_backend_for_new();
-        let thread_id = gate
-            .thread_id
-            .clone()
-            .unwrap_or_else(|| project_thread(&work.project_id));
+        // D15-6b: nested flows always reuse their parent flow's sub-thread; top-level flows
+        // default to their own flow sub-thread (`work.flow_thread_id()`, never `orc:<project>`).
+        let thread_id = if work.is_nested_flow() {
+            work.flow_thread_id().to_owned()
+        } else {
+            gate.thread_id
+                .clone()
+                .unwrap_or_else(|| work.flow_thread_id().to_owned())
+        };
         for (field, v) in [
             ("thread_id", Some(&thread_id)),
             ("request_id", gate.request_id.as_ref()),
@@ -3000,6 +3014,7 @@ impl Workflows {
     pub(crate) fn requirements_chat(
         &self,
         project: &str,
+        thread: &str,
         orc_id: &str,
         message_id: &str,
         text: &str,
@@ -3008,11 +3023,10 @@ impl Workflows {
         command_id: Option<&str>,
         normalized: &Value,
     ) -> Result<Option<Value>> {
-        let thread = project_thread(project);
         // The run, Tamma's open question and the decision are read, and a held message is
         // written, in one transaction: a question Tamma posts meanwhile cannot fall between.
         let decided = self.tx(|tx| {
-            let Some(row) = open_thread_run(tx, project, &thread)? else {
+            let Some(row) = open_thread_run(tx, project, thread)? else {
                 return Ok(None);
             };
             // A wait held for the Orchestrator is not the person's yet: their message goes to
@@ -3433,31 +3447,6 @@ pub(crate) fn open_thread_run(
     Ok(store::list(conn, Some(project), Some(thread), true, 1)?
         .into_iter()
         .next())
-}
-
-/// The stable code of a start refused because the thread has an open requirements run (#529).
-pub(crate) const REQUIREMENTS_OPEN_CODE: &str = "WORKFLOW.START.REQUIREMENTS_OPEN";
-
-/// What Tamma reads when it tries to start work while the thread's requirements run is open.
-pub(crate) const REQUIREMENTS_OPEN_REASON: &str = "Work is already being set up on this thread: its requirements run is still open, so no second flow starts beside it. Tell the person the open run goes on and takes their reply; if they want separate work, they can say it is a new request.";
-
-/// Refuses a start (with [`requirements_open_error`]) while `thread` has an open requirements
-/// run. Called in the transaction that would create the run or its card (#529).
-pub(crate) fn refuse_if_requirements_open(
-    conn: &Connection,
-    project: &str,
-    thread: &str,
-) -> Result<()> {
-    match open_thread_run(conn, project, thread)? {
-        Some(open) => Err(requirements_open_error(&open.run_id)),
-        None => Ok(()),
-    }
-}
-
-/// The refusal of a start while `run_id` is open on the thread.
-pub(crate) fn requirements_open_error(run_id: &str) -> WorkflowError {
-    WorkflowError::conflict(REQUIREMENTS_OPEN_REASON)
-        .with_data(json!({"code": REQUIREMENTS_OPEN_CODE, "requirements_run_id": run_id}))
 }
 
 /// Shows the questions in this computer's wording (the server holds a scrubbed copy).

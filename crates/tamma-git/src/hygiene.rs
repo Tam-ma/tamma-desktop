@@ -765,7 +765,6 @@ pub fn staged_in(git: &Git, repo: &Path, index: Option<&Path>) -> Result<ChangeS
             "--no-abbrev",
             "--no-ext-diff",
             "--no-relative",
-            "--ignore-submodules=none",
         ])
         .run()?;
     let mut entries = Vec::new();
@@ -788,7 +787,6 @@ pub fn commit_candidates(git: &Git, repo: &Path) -> Result<ChangeSet> {
             "--no-abbrev",
             "--no-ext-diff",
             "--no-relative",
-            "--ignore-submodules=none",
         ])
         .run()?;
     parse_raw(&out.stdout, &mut set.entries)?;

@@ -18,6 +18,7 @@
     repairs and delays, and each turn's agent, account and model.
 -->
 <script lang="ts">
+  import { isolate } from "../../i18n/bidi";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { CompletionNextStep, RunCompletionItem } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
@@ -86,6 +87,31 @@
       )
       .join(" · "),
   );
+
+  /** Nested repositories that hold the run back, by name: only this local read has them. */
+  let nested = $state<{ project: string | null; checkout: string | null } | null>(null);
+  /** Work that could not land, or that landed and may have left its checkout behind. */
+  const mayHoldBack = $derived(Boolean(ready) || completion.checks.some((c) => c.id === "landed" && c.ok));
+  $effect(() => {
+    const workflowId = source.workflowId;
+    void source.at;
+    nested = null;
+    if (!mayHoldBack) return;
+    let current = true;
+    void (async () => {
+      const name = (v: unknown) => (typeof v === "string" && v ? v : null);
+      try {
+        const raw = await daemon.call({ op: "workflow_nested_changes", workflow_id: workflowId });
+        const reply = (raw ?? {}) as { project?: unknown; checkout?: unknown };
+        if (current) nested = { project: name(reply.project), checkout: name(reply.checkout) };
+      } catch {
+        // The card still gives the reason, without the names.
+      }
+    })();
+    return () => {
+      current = false;
+    };
+  });
 
   let busy = $state(false);
   let actionError = $state<string | null>(null);
@@ -206,6 +232,17 @@
             {i18n.t("completion.openTasks", { tasks: openTasks.join(" · ") })}
           </p>
         {/if}
+      {/if}
+
+      {#if nested?.project}
+        <p class="text-muted" dir="auto" data-testid="completion-nested-project">
+          {i18n.t("completion.nestedProject", { names: isolate(nested.project) })}
+        </p>
+      {/if}
+      {#if nested?.checkout}
+        <p class="text-muted" dir="auto" data-testid="completion-nested-checkout">
+          {i18n.t("completion.nestedCheckout", { names: isolate(nested.checkout) })}
+        </p>
       {/if}
 
       {#if checkedAskedItems.length > 0}

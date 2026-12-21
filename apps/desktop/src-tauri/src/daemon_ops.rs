@@ -283,6 +283,10 @@ pub enum DaemonOp {
     WorkflowStatus {
         workflow_id: String,
     },
+    /// Which nested repositories hold back a finished run (`workflow.nested_changes`): local only.
+    WorkflowNestedChanges {
+        workflow_id: String,
+    },
     /// The Overview's status: a `status-answer` run's sourced claims (`workflow.status_answer`).
     WorkflowStatusAnswer {
         project_id: String,
@@ -797,6 +801,11 @@ pub enum DaemonOp {
         until_ms: Option<i64>,
         #[serde(default)]
         group_by: Vec<String>,
+    },
+    /// Compact content-free widget snapshot (`provider.usage.widget`).
+    UsageWidget {
+        #[serde(default)]
+        refresh: bool,
     },
     /// D6-4 manual switch: plan a `ContextHandoff` to the target account (receipted).
     HandoffPlan {
@@ -2566,6 +2575,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
             "workflow.status"
         }
+        DaemonOp::WorkflowNestedChanges { workflow_id } => {
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            "workflow.nested_changes"
+        }
         DaemonOp::WorkflowStatusAnswer { project_id } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "workflow.status_answer"
@@ -3581,6 +3594,12 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 m.insert("group_by".into(), json!(group_by));
             }
             "provider.usage.totals"
+        }
+        DaemonOp::UsageWidget { refresh } => {
+            if *refresh {
+                m.insert("refresh".into(), json!(true));
+            }
+            "provider.usage.widget"
         }
         DaemonOp::HandoffPlan {
             workflow_id,

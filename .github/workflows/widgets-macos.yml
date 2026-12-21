@@ -1,0 +1,31 @@
+name: macOS Usage Widgets
+
+on:
+  pull_request:
+    paths:
+      - "apps/widgets/macos/**"
+      - ".github/workflows/widgets-macos.yml"
+  push:
+    branches: [main]
+    paths:
+      - "apps/widgets/macos/**"
+      - ".github/workflows/widgets-macos.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  macos-widgets:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Swift unit tests
+        working-directory: apps/widgets/macos
+        run: swift test
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project and build WidgetKit + Menu Bar
+        working-directory: apps/widgets/macos
+        run: |
+          xcodegen generate
+          xcodebuild -project TammaUsageWidgets.xcodeproj -scheme TammaUsageMenuBar -configuration Release CODE_SIGNING_ALLOWED=NO build

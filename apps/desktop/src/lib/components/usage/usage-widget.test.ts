@@ -1,0 +1,117 @@
+import { describe, expect, it } from "vitest";
+import {
+  buildFallbackWidgetSnapshot,
+  formatCompactTokens,
+  formatResetCountdown,
+  formatUsd,
+  normalizeWidgetSnapshot,
+} from "../../usage/widget-snapshot";
+import type { LimitAccount } from "../../usage/limits";
+
+describe("widget-snapshot normalization and formatting", () => {
+  it("normalizes a WidgetSnapshotV1 payload and preserves unknown as null (never 0%)", () => {
+    const snap = normalizeWidgetSnapshot({
+      version: 1,
+      generated_at_ms: 1_797_856_000_000,
+      freshness: "stale",
+      pooled_remaining_percent: 62,
+      next_reset_at_ms: 1_797_864_100_000,
+      accounts: [
+        {
+          id: "claude-max",
+          provider: "claude",
+          label: "Claude Max",
+          state: "active",
+          remaining_percent: 78,
+          used_percent: 22,
+          window_label: "5h",
+          resets_at_ms: 1_797_864_100_000,
+          stale: false,
+        },
+        {
+          id: "kimi-1",
+          provider: "kimi",
+          label: "Kimi",
+          state: "unknown",
+          remaining_percent: null,
+          used_percent: null,
+          window_label: null,
+          resets_at_ms: null,
+          stale: true,
+        },
+      ],
+      spend: {
+        today_usd: 2.49,
+        week_usd: 18.4,
+        today_tokens: 412_000,
+        week_tokens: 3_100_000,
+        basis: "api_equivalent",
+        today_share_of_week: 0.135,
+      },
+    });
+
+    expect(snap).not.toBeNull();
+    expect(snap!.freshness).toBe("stale");
+    expect(snap!.pooledRemainingPercent).toBe(62);
+    expect(snap!.accounts).toHaveLength(2);
+    expect(snap!.accounts[0]?.remainingPercent).toBe(78);
+    expect(snap!.accounts[1]?.state).toBe("unknown");
+    expect(snap!.accounts[1]?.remainingPercent).toBeNull();
+    expect(snap!.spend.todayUsd).toBe(2.49);
+    expect(snap!.spend.weekTokens).toBe(3_100_000);
+  });
+
+  it("sorts fallback accounts in 3 tiers: active/low by soonest reset, unknown, exhausted", () => {
+    const now = 1_000_000;
+    const mk = (id: string, label: string, state: "ok" | "near" | "out" | "unknown", usedPct: number | null, resetsAt: number | null): LimitAccount => ({
+      id,
+      provider: id,
+      label,
+      plan: "Pro",
+      authProfile: "default",
+      environment: "local",
+      status: "ok",
+      windows: [],
+      credits: [],
+      stale: false,
+      unavailable: usedPct === null,
+      checkedAt: now,
+      limit: {
+        state,
+        usedPct,
+        window: "5h",
+        windowId: "5h",
+        resetsAt,
+        source: resetsAt ? "exact" : "unknown",
+        checkedAt: now,
+        stale: false,
+        canAutoCheck: true,
+      },
+    });
+
+    const snap = buildFallbackWidgetSnapshot(
+      [
+        mk("agy", "Antigravity", "out", 100, now + 100),
+        mk("kimi", "Kimi", "unknown", null, null),
+        mk("codex", "Codex", "ok", 58, now + 9_000),
+        mk("claude", "Claude Max", "ok", 22, now + 2_000),
+      ],
+      now,
+    );
+
+    expect(snap.accounts.map((a) => a.id)).toEqual(["claude", "codex", "kimi", "agy"]);
+    expect(snap.accounts[2]?.remainingPercent).toBeNull();
+    expect(snap.accounts[3]?.remainingPercent).toBe(0);
+    expect(snap.pooledRemainingPercent).toBe(40); // round((78 + 42 + 0) / 3)
+  });
+
+  it("formats reset countdowns, USD currency, and compact token counts cleanly", () => {
+    expect(formatResetCountdown(1_000_000 + 2 * 3_600_000 + 15 * 60_000, 1_000_000)).toBe("2h 15m");
+    expect(formatResetCountdown(1_000_000 + 3 * 86_400_000 + 4 * 3_600_000, 1_000_000)).toBe("3d 4h");
+    expect(formatResetCountdown(1_000_000 - 1_000, 1_000_000)).toBe("now");
+    expect(formatUsd(2.49)).toBe("$2.49");
+    expect(formatUsd(1240.5)).toBe("$1241");
+    expect(formatCompactTokens(412_000)).toBe("412k");
+    expect(formatCompactTokens(3_100_000)).toBe("3.1M");
+  });
+});

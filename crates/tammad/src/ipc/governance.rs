@@ -206,6 +206,8 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "orc.dismiss_start" => Some("dismiss workflow starts"),
         // Local only: the start proposal carries the project folder path and proposed commands.
         "orc.start_proposal" => Some("see a start proposal's commands and folder"),
+        // Local only: names in the project folder, which the run's record leaves out.
+        "workflow.nested_changes" => Some("see which nested repositories hold back a run"),
         "repo.hygiene.run" => Some("run a repository check"),
         // A project's repository list holds folders and remote addresses: only the person
         // looks for, sees, adds or takes out its repositories, from Tamma Desktop.
@@ -1160,6 +1162,7 @@ mod tests {
             "orc.approve_start",
             "orc.dismiss_start",
             "orc.start_proposal",
+            "workflow.nested_changes",
             "provider.turn.approval.respond",
             "thread.respond",
             "config.set_local",

@@ -120,6 +120,7 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
             "orc.start_proposal",
             json!({"project_id": "p1", "proposal_id": "prop-1"}),
         ),
+        ("workflow.nested_changes", json!({"workflow_id": "wf-1"})),
         (
             "provider.turn.approval.respond",
             json!({"turn_id": "t-1", "request_id": "r-1", "decision": "allow_once"}),

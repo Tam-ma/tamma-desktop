@@ -452,12 +452,13 @@ fn a_vague_request_asks_then_writes_the_document_and_planning_reads_it() {
         );
         let (work, run) = start(&wf, "Let people export invoices");
 
-        // The questions wait in the project's thread; nothing of the work has run.
+        // The questions wait in the flow's own sub-thread (never `orc:proj`); nothing of the work has run.
         let r = get(&wf, &run);
         assert_eq!(r["waiting_for_you"], true, "{r}");
         assert_eq!(r["stage"], "ask");
         assert_eq!(r["round"], 1);
-        assert_eq!(r["thread_id"], "orc:proj");
+        assert_eq!(r["thread_id"], work.as_str());
+        assert_ne!(r["thread_id"], "orc:proj");
         assert_eq!(r["stage_label"], "Waiting for your answers");
         let questions = r["wait"]["questions"].as_array().unwrap();
         assert_eq!(questions.len(), 2);
@@ -1574,7 +1575,7 @@ fn restart_at_each_waiting_step_resumes_the_same_step_questions_and_thread() {
         assert_eq!(r["status"], "active");
         assert_eq!(r["stage"], "ask");
         assert_eq!(r["waiting_for_you"], true);
-        assert_eq!(r["thread_id"], "orc:proj");
+        assert_eq!(r["thread_id"], work.as_str());
         assert_eq!(r["wait"], wait, "same wait and questions after a restart");
         assert_eq!(work_status(&wf, &work), "waiting");
         assert_eq!(model.stages(), ["assess", "ask"], "nothing ran again");
@@ -1587,7 +1588,7 @@ fn restart_at_each_waiting_step_resumes_the_same_step_questions_and_thread() {
         let wf = open(&h, &model, brain.as_ref(), 3);
         wf.recover().unwrap();
         let listed = wf
-            .requirements_resume(json!({"project_id": "proj", "thread_id": "orc:proj"}))
+            .requirements_resume(json!({"project_id": "proj", "thread_id": work.as_str()}))
             .unwrap();
         assert_eq!(listed["runs"][0]["run_id"], run.as_str());
         assert_eq!(listed["runs"][0]["waiting_for_you"], true);
@@ -1671,10 +1672,10 @@ fn chat_during_a_wait_is_the_answer_and_a_new_request_is_asked_about() {
     assert_eq!(run["waiting_for_you"], true, "{run}");
     let chat_calls = h.chat.calls().len();
 
-    // A separate new request is never started or dropped: the person is asked.
+    // A separate new request sent to the flow's sub-thread is never started or dropped: the person is asked.
     let asked = wf
         .orc_project_chat_from(
-            json!({"text": "New request: add dark mode to settings", "project_id": "proj"}),
+            json!({"text": "New request: add dark mode to settings", "project_id": "proj", "thread_id": work.as_str()}),
             "local:test",
             None,
             true,
@@ -1695,10 +1696,10 @@ fn chat_during_a_wait_is_the_answer_and_a_new_request_is_asked_about() {
     assert_eq!(held.as_array().unwrap().len(), 1);
     assert_eq!(get(&wf, &run_id)["stage"], "ask", "still waiting");
 
-    // A reply in the thread is the answer.
+    // A reply in the flow's sub-thread is the answer.
     let answered = wf
         .orc_project_chat_from(
-            json!({"text": "Only admins, CSV is enough.", "project_id": "proj"}),
+            json!({"text": "Only admins, CSV is enough.", "project_id": "proj", "thread_id": work.as_str()}),
             "local:test",
             None,
             true,
@@ -1775,10 +1776,10 @@ fn only_the_person_answers_and_cancel_ends_the_run_cleanly() {
             )
             .unwrap_err();
         assert!(err.message.contains("Only the person"), "{}", err.message);
-        // A message from Tamma's side in chat is not taken as an answer either.
+        // A message from Tamma's side in the flow's sub-thread is not taken as an answer either.
         let r = wf
             .orc_project_chat_from(
-                json!({"text": "Admins only", "project_id": "proj"}),
+                json!({"text": "Admins only", "project_id": "proj", "thread_id": work.as_str()}),
                 "local:test",
                 None,
                 false,
@@ -1833,7 +1834,7 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
     );
     let request =
         "ZEBRA-REQUEST: export invoices from src/billing/export_service.rs; mail sam@example.com";
-    let (_, run) = start(&wf, request);
+    let (work, run) = start(&wf, request);
     // This computer shows its own wording.
     let r = get(&wf, &run);
     assert!(r["wait"]["questions"][0]["text"]
@@ -1843,7 +1844,7 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
     // The submitted chat message keeps visible text while scrubbing contact information.
     let chat = wf
         .orc_project_chat_from(
-            json!({"text": "MANGO-ANSWER from sam@example.com", "project_id": "proj"}),
+            json!({"text": "MANGO-ANSWER from sam@example.com", "project_id": "proj", "thread_id": work.as_str()}),
             "local:test",
             None,
             true,
@@ -1904,7 +1905,7 @@ fn a_message_while_the_run_works_is_held_and_never_lost() {
     let wf = open(&h, &model, Some(&brain), 3);
     set_dial(&wf, 0);
     model.push("assess", vague());
-    let (_, run) = start(&wf, "Let people export invoices");
+    let (work, run) = start(&wf, "Let people export invoices");
     // The answer is on its way (the server is unreachable): the run is not waiting now.
     brain.offline.store(true, Ordering::SeqCst);
     answer_all(&wf, &run, "Admins");
@@ -1912,7 +1913,7 @@ fn a_message_while_the_run_works_is_held_and_never_lost() {
     let calls = h.chat.calls().len();
     let r = wf
         .orc_project_chat_from(
-            json!({"text": "Also keep the old CSV export.", "project_id": "proj"}),
+            json!({"text": "Also keep the old CSV export.", "project_id": "proj", "thread_id": work.as_str()}),
             "local:test",
             None,
             true,
@@ -1950,11 +1951,11 @@ fn a_held_message_can_be_dismissed_and_an_ended_run_then_leaves_the_list() {
     let wf = open(&h, &model, Some(&brain), 3);
     set_dial(&wf, 0);
     model.push("assess", vague());
-    let (_, run) = start(&wf, "Let people export invoices");
+    let (work, run) = start(&wf, "Let people export invoices");
     brain.offline.store(true, Ordering::SeqCst);
     answer_all(&wf, &run, "Admins");
     wf.orc_project_chat_from(
-        json!({"text": "Also keep the old CSV export.", "project_id": "proj"}),
+        json!({"text": "Also keep the old CSV export.", "project_id": "proj", "thread_id": work.as_str()}),
         "local:test",
         None,
         true,
@@ -2035,6 +2036,20 @@ fn person_says(wf: &Workflows, text: &str) -> Value {
         true,
     )
     .unwrap()
+}
+
+fn person_says_on(wf: &Workflows, thread: &str, text: &str) -> Value {
+    wf.orc_project_chat_from(
+        json!({"text": text, "project_id": "proj", "thread_id": thread}),
+        "local:test",
+        None,
+        true,
+    )
+    .unwrap()
+}
+
+fn thread_of(wf: &Workflows, run: &str) -> String {
+    get(wf, run)["thread_id"].as_str().unwrap().to_owned()
 }
 
 fn held_of(wf: &Workflows, run: &str) -> Vec<Value> {
@@ -2397,8 +2412,8 @@ fn a_reply_to_tamma_reaches_tamma_while_requirements_are_gathered() {
     assert_eq!(r["held_count"], 0, "{r}");
     assert!(!model.last_prompt("incorporate").contains("npm run lint"));
 
-    // Tamma's question was answered: the next message goes by the run's rules again.
-    let r = person_says(&wf, "Looks good");
+    // Tamma's question was answered: the next message in the flow's sub-thread goes by the run's rules again.
+    let r = person_says_on(&wf, &thread_of(&wf, &run), "Looks good");
     assert_eq!(r["requirements"]["route"], "approve", "{r}");
 }
 
@@ -2406,11 +2421,11 @@ fn runs_started(h: &Harness) -> usize {
     events(h, "WORKFLOW.RUN.STARTED").len()
 }
 
-/// #529: Tamma asks with `chat.ask` and starts the work; the run works; the person confirms in
-/// chat and Tamma calls `workflow.start` again. That start is refused (a tool result Tamma can
-/// explain) and no second flow or requirements run starts beside the open one.
+/// D15-6b: Tamma can start a second top-level flow concurrently beside an open requirements run
+/// in the same project (no `WORKFLOW.START.REQUIREMENTS_OPEN` refusal); each flow gets its own
+/// distinct sub-thread and `orc:<project>` stays free.
 #[test]
-fn a_reply_to_tamma_never_starts_a_second_flow_beside_the_open_requirements_run() {
+fn a_second_flow_starts_concurrently_beside_the_open_requirements_run() {
     let h = Harness::new();
     let model = Model::new();
     let brain = FakeBrain::new();
@@ -2426,47 +2441,45 @@ fn a_reply_to_tamma_never_starts_a_second_flow_beside_the_open_requirements_run(
         )],
     );
     assert_eq!(runs_started(&h), 1);
+    let first_thread = thread_of(&wf, &run);
+    assert_ne!(first_thread, "orc:proj");
     brain.offline.store(true, Ordering::SeqCst);
     answer_all(&wf, &run, "Only that meeting moves");
     assert_eq!(get(&wf, &run)["phase"], "respond");
 
-    tamma_says(&h, "Starting it with those checks.", vec![start_work()]);
-    let r = person_says(&wf, "Confirmed: npm run test and npm run lint.");
+    model.push("assess", vague());
+    tamma_says(&h, "Starting a second flow.", vec![start_work()]);
+    let r = person_says(&wf, "Start a second flow beside the open one.");
     assert!(r["requirements"].is_null(), "a Tamma turn took it: {r}");
-    let refused = r["tool_results"]
+    let started = r["tool_results"]
         .as_array()
         .unwrap()
         .iter()
         .find(|t| t["tool"] == "workflow.start")
         .cloned()
         .unwrap_or_else(|| panic!("no workflow.start result: {r}"));
-    assert_eq!(refused["status"], "denied", "{refused}");
-    assert_eq!(refused["code"], "WORKFLOW.START.REQUIREMENTS_OPEN");
-    assert_eq!(refused["requirements_run_id"], run.as_str());
-    assert!(refused["reason"]
+    assert_eq!(started["status"], "completed", "{started}");
+    assert_eq!(runs_started(&h), 2, "second flow started concurrently");
+    let second_work = started["result"]["workflow_id"]
         .as_str()
         .unwrap()
-        .contains("requirements run is still open"));
-    // Tamma read the refusal as the call's result.
-    assert!(h
-        .chat
-        .calls()
-        .last()
+        .to_owned();
+    let second_run = run_of(&wf, &second_work)["run_id"]
+        .as_str()
         .unwrap()
-        .prompt
-        .contains("requirements run is still open"));
-    assert_eq!(runs_started(&h), 1, "no second flow");
+        .to_owned();
+    assert_ne!(thread_of(&wf, &second_run), first_thread);
+    assert_ne!(thread_of(&wf, &second_run), "orc:proj");
     let open_runs = wf.requirements_list(json!({"open_only": true})).unwrap();
     assert_eq!(
         open_runs["runs"].as_array().unwrap().len(),
-        1,
+        2,
         "{open_runs}"
     );
     assert_eq!(get(&wf, &run)["status"], "active");
 }
 
-/// #529: the person says a held message is a new request. Its Tamma turn may start that work
-/// while the thread's requirements run is still open: it is separate work.
+/// A held message routed as "new request" starts its work beside the open run.
 #[test]
 fn a_new_request_the_person_routes_starts_its_work_beside_the_open_run() {
     let h = Harness::new();
@@ -2476,11 +2489,11 @@ fn a_new_request_the_person_routes_starts_its_work_beside_the_open_run() {
     tamma_says(&h, "", vec![]);
     person_says(&wf, "Let people export invoices");
     model.push("assess", vague());
-    let (_, run) = start(&wf, "Let people export invoices");
+    let (work, run) = start(&wf, "Let people export invoices");
     assert_eq!(get(&wf, &run)["stage"], "ask");
     assert_eq!(runs_started(&h), 1);
 
-    let r = person_says(&wf, "work on issue #12");
+    let r = person_says_on(&wf, &work, "work on issue #12");
     assert_eq!(r["requirements"]["route"], "ask", "{r}");
     let message_id = held_of(&wf, &run)[0]["message_id"]
         .as_str()
@@ -2562,15 +2575,16 @@ fn result_of<'a>(r: &'a Value, tool: &str) -> Vec<&'a Value> {
         .collect()
 }
 
-/// #529 review: the refusal holds for every way a turn starts work. Taking on an issue
-/// (`issue.work`) is refused too, and below full automation a start that would wait on a card
-/// makes no card. Nothing starts and the open run stays the only one.
+/// D15-6b: neither `workflow.start` nor `issue.work` is refused with
+/// `WORKFLOW.START.REQUIREMENTS_OPEN` when another flow's requirements run is open in the same
+/// project; each flow proceeds according to the autonomy dial (starting immediately at 100 or
+/// proposing a card at 0).
 #[test]
-fn no_way_of_starting_work_opens_a_second_flow_beside_the_open_run() {
-    for (tool, dial) in [
-        ("workflow.start", 0),
-        ("issue.work", 100),
-        ("issue.work", 0),
+fn workflow_start_and_issue_work_proceed_beside_an_open_requirements_run() {
+    for (tool, dial, expected_status) in [
+        ("workflow.start", 0, "approval_required"),
+        ("issue.work", 100, "completed"),
+        ("issue.work", 0, "approval_required"),
     ] {
         let (h, repo) = Harness::new().with_git();
         let model = Model::new();
@@ -2596,32 +2610,23 @@ fn no_way_of_starting_work_opens_a_second_flow_beside_the_open_run() {
         };
         tamma_says(&h, "Starting it.", vec![call]);
         let r = person_says(&wf, "Confirmed, and take on acme/app#3 as well.");
-        let refused = result_of(&r, tool);
-        assert_eq!(refused.len(), 1, "{tool} at {dial}: {r}");
-        assert_eq!(refused[0]["status"], "denied", "{tool} at {dial}: {r}");
-        assert_eq!(refused[0]["code"], "WORKFLOW.START.REQUIREMENTS_OPEN");
-        assert_eq!(refused[0]["requirements_run_id"], run.as_str());
-        assert_eq!(runs_started(&h), 1, "{tool} at {dial}: no second flow");
+        let results = result_of(&r, tool);
+        assert_eq!(results.len(), 1, "{tool} at {dial}: {r}");
+        assert_eq!(
+            results[0]["status"], expected_status,
+            "{tool} at {dial}: {r}"
+        );
+        assert_ne!(results[0]["code"], "WORKFLOW.START.REQUIREMENTS_OPEN");
         assert!(
-            events(&h, "ORC.TOOL.APPROVAL_REQUIRED").is_empty(),
-            "{tool} at {dial}: no card"
-        );
-        let open_runs = wf.requirements_list(json!({"open_only": true})).unwrap();
-        assert_eq!(
-            open_runs["runs"].as_array().unwrap().len(),
-            1,
-            "{open_runs}"
-        );
-        // The denied event carries the closed code Desktop words as "no second flow started".
-        let denied = events(&h, "ORC.TOOL.DENIED");
-        assert_eq!(
-            denied.last().unwrap().payload["code"],
-            "WORKFLOW.START.REQUIREMENTS_OPEN"
+            events(&h, "ORC.TOOL.DENIED")
+                .iter()
+                .all(|e| e.payload["code"] != "WORKFLOW.START.REQUIREMENTS_OPEN"),
+            "{tool} at {dial}: must not emit WORKFLOW.START.REQUIREMENTS_OPEN"
         );
     }
 }
 
-/// #529 review: a "new request" turn may take on an issue beside the open run, but only one
+/// A "new request" turn may take on an issue beside the open run, but only one
 /// start per reply: a second issue, or a flow after it, is refused as already started.
 #[test]
 fn a_new_request_takes_on_one_issue_and_no_more_in_one_reply() {
@@ -2633,8 +2638,8 @@ fn a_new_request_takes_on_one_issue_and_no_more_in_one_reply() {
     tamma_says(&h, "", vec![]);
     person_says(&wf, "Let people export invoices");
     model.push("assess", vague());
-    let (_, run) = start(&wf, "Let people export invoices");
-    let r = person_says(&wf, "work on issue #3");
+    let (work, run) = start(&wf, "Let people export invoices");
+    let r = person_says_on(&wf, &work, "work on issue #3");
     assert_eq!(r["requirements"]["route"], "ask", "{r}");
     let message_id = held_of(&wf, &run)[0]["message_id"]
         .as_str()
@@ -2690,7 +2695,7 @@ fn a_reply_during_the_questionnaire_is_its_answer_when_tamma_asked_nothing() {
     );
     assert_eq!(get(&wf, &run)["stage"], "ask");
     let calls = h.chat.calls().len();
-    let r = person_says(&wf, "Only admins, CSV is enough.");
+    let r = person_says_on(&wf, &thread_of(&wf, &run), "Only admins, CSV is enough.");
     assert_eq!(r["requirements"]["route"], "answer", "{r}");
     // No Tamma turn on it (approving runs the work on, which may call the model itself).
     assert!(h.chat.calls()[calls..]
@@ -2721,11 +2726,11 @@ fn a_message_that_could_answer_tamma_or_the_run_is_asked_about_and_reaches_eithe
     tamma_says(&h, "", vec![]);
     person_says(&wf, "Let people export invoices");
     model.push("assess", vague());
-    let (_, run) = start(&wf, "Let people export invoices");
+    let (work, run) = start(&wf, "Let people export invoices");
     assert_eq!(get(&wf, &run)["stage"], "ask");
 
     let calls = h.chat.calls().len();
-    let asked = person_says(&wf, "npm test");
+    let asked = person_says_on(&wf, &work, "npm test");
     assert_eq!(asked["requirements"]["route"], "ask", "{asked}");
     assert_eq!(
         asked["reply"],
@@ -2785,9 +2790,9 @@ fn a_saved_reply_to_tamma_stays_one_until_another_message_reaches_tamma() {
     );
     person_says(&wf, "Let people export invoices");
     model.push("assess", vague());
-    let (_, run) = start(&wf, "Let people export invoices");
-    person_says(&wf, "npm test");
-    person_says(&wf, "or pnpm test, whichever exists");
+    let (work, run) = start(&wf, "Let people export invoices");
+    person_says_on(&wf, &work, "npm test");
+    person_says_on(&wf, &work, "or pnpm test, whichever exists");
     let held = held_of(&wf, &run);
     assert_eq!(held.len(), 2);
     assert!(held.iter().all(|m| m["tamma_asked"] == true), "{held:?}");
@@ -2801,8 +2806,8 @@ fn a_saved_reply_to_tamma_stays_one_until_another_message_reaches_tamma() {
     let held = held_of(&wf, &run);
     assert_eq!(held.len(), 1);
     assert_eq!(held[0]["tamma_asked"], false, "{held:?}");
-    // Tamma's question is answered: a reply in the thread is the run's answer again.
-    let r = person_says(&wf, "Only admins, CSV is enough.");
+    // Tamma's question is answered: a reply in the flow's sub-thread is the run's answer again.
+    let r = person_says_on(&wf, &work, "Only admins, CSV is enough.");
     assert_eq!(r["requirements"]["route"], "answer", "{r}");
 }
 
@@ -2819,7 +2824,7 @@ fn a_work_request_is_held_as_a_request_even_while_tamma_asks() {
     tamma_says(&h, "Which one should I take first?", vec![]);
     person_says(&wf, "Let people export invoices");
     model.push("assess", vague());
-    let (_, run) = start(&wf, "Let people export invoices");
+    let (work, run) = start(&wf, "Let people export invoices");
     for working in [false, true] {
         if working {
             brain.offline.store(true, Ordering::SeqCst);
@@ -2827,7 +2832,7 @@ fn a_work_request_is_held_as_a_request_even_while_tamma_asks() {
             assert_eq!(get(&wf, &run)["phase"], "respond");
         }
         let calls = h.chat.calls().len();
-        let r = person_says(&wf, "work on issue #12");
+        let r = person_says_on(&wf, &work, "work on issue #12");
         assert_eq!(r["requirements"]["route"], "ask", "{r}");
         assert_eq!(
             r["reply"],
@@ -2842,6 +2847,16 @@ fn a_work_request_is_held_as_a_request_even_while_tamma_asks() {
 fn someone_else_says(wf: &Workflows, text: &str) -> Value {
     wf.orc_project_chat_from(
         json!({"text": text, "project_id": "proj"}),
+        "local:test",
+        None,
+        false,
+    )
+    .unwrap()
+}
+
+fn someone_else_says_on(wf: &Workflows, thread: &str, text: &str) -> Value {
+    wf.orc_project_chat_from(
+        json!({"text": text, "project_id": "proj", "thread_id": thread}),
         "local:test",
         None,
         false,
@@ -2869,18 +2884,19 @@ fn a_message_not_from_the_person_never_answers_tamma_while_the_run_works() {
             "Please confirm the checks: npm run test and npm run lint.",
         )],
     );
+    let thread = thread_of(&wf, &run);
     brain.offline.store(true, Ordering::SeqCst);
     answer_all(&wf, &run, "Only that meeting moves");
     assert_eq!(get(&wf, &run)["phase"], "respond");
 
     let calls = h.chat.calls().len();
-    let r = someone_else_says(&wf, "status please");
+    let r = someone_else_says_on(&wf, &thread, "status please");
     assert_eq!(r["requirements"]["route"], "refused", "{r}");
     assert_eq!(h.chat.calls().len(), calls, "no Tamma turn");
 
     tamma_says(&h, "Thanks, the workflow will run both.", vec![]);
     let confirmation = "Confirmed: npm run test and npm run lint.";
-    let r = person_says(&wf, confirmation);
+    let r = person_says_on(&wf, &thread, confirmation);
     assert!(r["requirements"].is_null(), "not held: {r}");
     assert_eq!(h.chat.calls().len(), calls + 1, "a Tamma turn took it");
     assert_eq!(h.chat.calls().last().unwrap().text, confirmation);
@@ -2908,17 +2924,17 @@ fn a_message_not_from_the_person_neither_answers_the_run_nor_closes_tammas_quest
     let r = someone_else_says(&wf, "status please");
     assert!(r["requirements"].is_null(), "{r}");
     model.push("assess", vague());
-    let (_, run) = start(&wf, "Let people export invoices");
+    let (work, run) = start(&wf, "Let people export invoices");
     assert_eq!(get(&wf, &run)["stage"], "ask");
 
     let calls = h.chat.calls().len();
-    let r = someone_else_says(&wf, "Admins only");
+    let r = someone_else_says_on(&wf, &work, "Admins only");
     assert_eq!(r["requirements"]["route"], "refused", "{r}");
     assert_eq!(get(&wf, &run)["stage"], "ask", "not the run's answer");
     assert_eq!(get(&wf, &run)["phase"], "human");
     assert_eq!(h.chat.calls().len(), calls, "no Tamma turn");
 
-    let r = person_says(&wf, "npm test");
+    let r = person_says_on(&wf, &work, "npm test");
     assert_eq!(
         r["reply"], "Is this your reply to Tamma, or an answer to the requirements questions?",
         "{r}"
@@ -4501,9 +4517,10 @@ fn route_late_answer(wf: &Workflows, run: &str) {
 }
 
 fn route_held_text(wf: &Workflows, run: &str, text: &str) {
+    let thread = thread_of(wf, run);
     let r = wf
         .orc_project_chat_from(
-            json!({"text": text, "project_id": "proj"}),
+            json!({"text": text, "project_id": "proj", "thread_id": thread}),
             "local:test",
             None,
             true,
@@ -4658,13 +4675,13 @@ fn an_answer_routed_while_the_approval_is_sent_stays_held() {
     let brain = FakeBrain::new();
     let wf = open(&h, &model, Some(&brain), 3);
     set_dial(&wf, 0);
-    let (_, run) = start(&wf, "Let people export invoices");
+    let (work, run) = start(&wf, "Let people export invoices");
     assert_eq!(get(&wf, &run)["stage"], "approve");
     brain.offline.store(true, Ordering::SeqCst);
     respond(&wf, &run, "approve");
     assert_eq!(get(&wf, &run)["phase"], "respond");
     wf.orc_project_chat_from(
-        json!({"text": LATE, "project_id": "proj"}),
+        json!({"text": LATE, "project_id": "proj", "thread_id": work.as_str()}),
         "local:test",
         None,
         true,
@@ -5751,9 +5768,9 @@ fn orc_resolve_ambiguity_asks_person_by_default_at_dial_75_and_dial_100() {
                         args[k] = v.clone();
                     }
                 }
-                // Send a separate work request that is held, then route it as a new request so the
-                // Orchestrator runs a turn while the ask-stage wait is open.
-                let held = person_says(&wf, "Work on issue #99");
+                // Send a separate work request in the flow's sub-thread that is held, then route
+                // it as a new request so the Orchestrator runs a turn while the ask-stage wait is open.
+                let held = person_says_on(&wf, &work, "Work on issue #99");
                 let msg_id = held["message_id"].as_str().unwrap().to_owned();
                 tamma_says(
                     &h,

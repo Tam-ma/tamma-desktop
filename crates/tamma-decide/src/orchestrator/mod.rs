@@ -64,6 +64,9 @@ pub trait AskPolicy: std::fmt::Debug {
     fn in_scratch(&self, _path: &str) -> bool {
         false
     }
+    /// The environment the agent's shell inherits, as the turn's rules read it
+    /// ([`crate::matrix::MatchContext::inherited_env`]).
+    fn inherited_env(&self) -> crate::matrix::InheritedEnv;
     /// Whether the turn's shell runs inside an OS sandbox that was checked to have applied,
     /// which keeps every read inside the run's read roots and every write inside the run,
     /// whatever folder a part runs in. `false` (the default) when the policy cannot tell.
