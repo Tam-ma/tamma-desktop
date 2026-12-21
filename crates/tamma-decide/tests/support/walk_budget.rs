@@ -11,7 +11,7 @@ use std::time::Duration;
 use tamma_decide::matrix::MatchContext;
 
 /// The walk budget of every context here.
-pub const TEST_WALK_BUDGET: Duration = Duration::from_secs(600);
+pub const TEST_WALK_BUDGET: Duration = Duration::ZERO;
 
 /// [`MatchContext::for_run`], with [`TEST_WALK_BUDGET`].
 pub fn for_run(run_root: impl Into<PathBuf>) -> MatchContext {
