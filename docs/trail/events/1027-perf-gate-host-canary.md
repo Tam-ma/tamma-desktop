@@ -13,14 +13,18 @@ agent: claude-code
 156457125293, #922 job 156458016377). In each run two appends took 4 s or more (11.1 s and
 4.4 s; 14.7 s and 4.2 s). The plain SQLite inserts beside them stayed under 1 s, and the append
 medians were normal. Nothing in the store had changed since #997. A canary now runs through
-the burst: plain SQLite that flushes every commit, on its own thread. An append of a second or
-more is excused from the stall-storm checks when the canary finished nothing for at least half
-of it. More than 5% of the batches excused fails the burst (issue #1026).
+the burst: plain SQLite that flushes every commit, on its own thread, inserting every 50 ms. For
+an append of a second or more, the canary's gap inside it (if 500 ms or more) is taken off before
+the stall-storm checks, never below the median append. So a stall the host shared only in part
+still counts the rest. More than 5% of the batches with a stall taken off fails the burst
+(issue #1026). At 10 ms the canary's own flushes slowed the appends; 50 ms didn't.
 
 ## What we learned
 - The plain inserts timed between appends cover about a twentieth of the burst, so a host stall
   almost always lands on an append. Their worst time says nothing about whether the host stalled.
 - A baseline only shows a host stall if it is running for the whole time being judged.
+- A canary that flushes to disk loads the disk it watches: measure the gate with it on before
+  choosing its pace.
 
 ## Keep doing
 Give every excuse a bound: here at most 5% of the batches, so a store that blocks the whole disk

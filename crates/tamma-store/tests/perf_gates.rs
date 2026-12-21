@@ -9,20 +9,22 @@
 //! - append latency that does not grow with the store: the median of the last 50 batches
 //!   (15,000 to 20,000 events) within 3x + 5 ms of the median of appends to a small store
 //!   (under 2,000 events) timed in the same window, so a load burst slows both alike;
-//! - no stall storm: append p95 under 1.5 s, at most one batch of 3 s or more, and all appends
-//!   but the longest within [`TOTAL_FACTOR`] times + [`TOTAL_SLACK`] of all plain inserts but the
-//!   longest, so stalls that recur add up and fail however short each one is.
+//! - no stall storm: append p95 under 1.5 s and at most one batch of 3 s or more, each append
+//!   counted without the host's stall inside it (below);
+//! - stalls that recur: all appends but the longest within [`TOTAL_FACTOR`] times +
+//!   [`TOTAL_SLACK`] of all plain inserts but the longest, so they add up and fail however short
+//!   each one is (the appends' whole times, the host's stalls included);
+//! - not too many appends with the host's stall taken off: at most [`MAX_EXCUSED`] in a burst.
 //!
-//! - not too many appends excused as the host's (below): at most [`MAX_EXCUSED`] in a burst.
-//!
-//! The host: an append of [`STALL`] or more is excused from the storm checks (counted as the
-//! median append there) when a canary, plain SQLite flushing every commit on its own thread,
-//! finished nothing for at least [`HOST_SHARE_PERCENT`] of it: the disk or the machine stopped,
-//! not the store. Windows jobs 156457125293 and 156458016377 (same main, six minutes apart)
-//! each had two appends of 4 s or more while the plain inserts beside them stayed under 1 s;
-//! those inserts cover about a twentieth of the burst, so a host stall almost always lands on an
-//! append. A store stall the disk does not share (a lock, CPU work, a slow projection) leaves the
-//! canary finishing and is not excused.
+//! The host's stall: a canary, plain SQLite flushing every commit on its own thread, runs through
+//! the burst. When it finished nothing for [`HOST_GAP_FLOOR`] or more inside an append of
+//! [`STALL`] or more, the disk or the machine stopped, not the store: the storm checks count that
+//! append as its time less that gap, never less than the median append. Windows jobs
+//! 156457125293 and 156458016377 (same main, six minutes apart) each had two appends of 4 s or
+//! more while the plain inserts beside them stayed under 1 s; those inserts cover about a
+//! twentieth of the burst, so a host stall almost always lands on an append. A store stall the
+//! canary does not share (a lock, CPU work, a slow projection, or a scanner holding only the
+//! store's own files) leaves it finishing, and counts in full.
 //!
 //! Not enforced: a few stalls shorter than that, and a single long one. Shared CI runners stall a
 //! few percent of appends for about half a second even when this test runs alone (Windows job
@@ -97,23 +99,24 @@ const TOTAL_FACTOR: u32 = 15;
 /// What the appends' total may take beyond [`TOTAL_FACTOR`] times the plain inserts'.
 const TOTAL_SLACK: Duration = Duration::from_secs(5);
 
-/// An append this long or longer is a stall the canary may excuse. Under the p95 limit (1.5 s),
-/// so every append the storm checks could count is looked at.
+/// An append this long or longer may have the host's stall taken off. Under the p95 limit
+/// (1.5 s), so every append the storm checks could count is looked at. Shorter appends are left
+/// whole: one of 10 ms usually has no canary insert inside it at all.
 const STALL: Duration = Duration::from_secs(1);
 /// How long the canary waits between its inserts. Short enough that a host stall of a second
 /// shows as a gap many times its usual one. Not shorter: at 10 ms its flushes (about 70 a second)
 /// slowed the store's appends on Windows runners, with the second longest up to 2.4 s in scratch
 /// run 50706312954, against at most 534 ms in the 11 runs without a canary before it.
 const CANARY_PAUSE: Duration = Duration::from_millis(50);
-/// A stall is the host's when the canary finished nothing for at least this share (in percent)
-/// of it. A host that stops stops the canary for about as long as the append; a stall of the
-/// store's own leaves the canary finishing an insert every [`CANARY_PAUSE`] or so. Half leaves
-/// room for the canary's own pause and flush at each end of the append.
-const HOST_SHARE_PERCENT: u32 = 50;
-/// At most this many appends (5% of [`BATCHES`]) may be excused as the host's in one burst. More
-/// fails: a store that blocks the whole disk again and again would otherwise hide behind the
-/// canary.
-const MAX_EXCUSED: usize = BATCHES / 20;
+/// A canary gap this long or longer is the host's. Shorter ones are the canary's own rhythm, its
+/// pause and flush: 91 to 315 ms in ten Windows runs (scratch run 50706802578). Taking those off
+/// too would forgive every store stall about 300 ms of its time.
+const HOST_GAP_FLOOR: Duration = Duration::from_millis(500);
+/// The share of the batches, in percent, that may have the host's stall taken off in one burst.
+const MAX_EXCUSED_PERCENT: usize = 5;
+/// At most this many appends may have the host's stall taken off in one burst. More fails: a
+/// store that blocks the whole disk again and again would otherwise hide behind the canary.
+const MAX_EXCUSED: usize = BATCHES * MAX_EXCUSED_PERCENT / 100;
 
 /// Plain SQLite with the store writer's journal and sync settings: what inserting a batch costs
 /// on this machine right now, without the store.
@@ -176,7 +179,7 @@ impl PlainSqlite {
 /// host stalls (the disk or the machine stops), it stops too.
 struct Canary {
     stop: Arc<AtomicBool>,
-    thread: std::thread::JoinHandle<Vec<Instant>>,
+    thread: Option<std::thread::JoinHandle<Vec<Instant>>>,
 }
 
 impl Canary {
@@ -211,13 +214,35 @@ impl Canary {
         started
             .recv()
             .expect("the canary finishes its first insert");
-        Self { stop, thread }
+        Self {
+            stop,
+            thread: Some(thread),
+        }
     }
 
     /// Stops the canary, and returns when each of its inserts finished.
-    fn finish(self) -> Vec<Instant> {
+    fn finish(mut self) -> Vec<Instant> {
         self.stop.store(true, Ordering::Relaxed);
-        self.thread.join().unwrap()
+        let thread = self.thread.take().expect("finished once");
+        thread.join().unwrap()
+    }
+}
+
+/// A test that fails before [`Canary::finish`] still stops the canary.
+impl Drop for Canary {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// An append's time without the host's stall inside it: less the canary's gap when the append
+/// is a [`STALL`] and the gap is the host's ([`HOST_GAP_FLOOR`] or more), never less than the
+/// median append. `None` when nothing is taken off.
+fn without_host(append: Duration, gap: Duration, median: Duration) -> Option<Duration> {
+    if append >= STALL && gap >= HOST_GAP_FLOOR {
+        Some(append.saturating_sub(gap).max(median))
+    } else {
+        None
     }
 }
 
@@ -256,12 +281,12 @@ struct Verdict {
     plain_median: Duration,
     late_median: Duration,
     small_median: Duration,
-    /// The p95 and second longest append, with each excused append counted as the median.
+    /// The p95 and second longest append, each counted without the host's stall inside it.
     append_p95: Duration,
     append_second: Duration,
     append_rest: Duration,
     plain_rest: Duration,
-    /// Appends excused from the storm checks as the host's.
+    /// Appends that had the host's stall taken off.
     excused: usize,
     failed: Vec<String>,
 }
@@ -278,28 +303,29 @@ fn all_but_longest(times: &[Duration]) -> Duration {
 /// - growth: a cost that grows with the store (a scan, a lost index) slows every late batch,
 ///   while load that comes and goes slows the small store alike;
 /// - stalls: see the module comment for why a few shorter stalls, and a single long one, pass,
-///   and why a stall the canary shared is excused;
-/// - excuses: at most [`MAX_EXCUSED`].
+///   and how the host's stall is taken off;
+/// - stalls that recur, on whole times;
+/// - the host's stalls taken off: at most [`MAX_EXCUSED`].
 fn verdict(b: &Burst<'_>) -> Verdict {
     let ms = Duration::from_millis;
     let append_median = percentile(b.appends.to_vec(), 50);
     let plain_median = percentile(b.plain.to_vec(), 50);
     let late_median = percentile(b.appends[b.appends.len() - LATE..].to_vec(), 50);
     let small_median = percentile(b.small.to_vec(), 50);
-    let hosts =
-        |(a, gap): (&Duration, &Duration)| *a >= STALL && *gap * 100 >= *a * HOST_SHARE_PERCENT;
-    let storm = b
+    assert_eq!(b.appends.len(), b.host_gap.len(), "a host gap per append");
+    assert_eq!(b.appends.len(), b.plain.len(), "a plain insert per append");
+    let own = b
         .appends
         .iter()
         .zip(b.host_gap)
-        .map(|pair| if hosts(pair) { append_median } else { *pair.0 })
+        .map(|(&a, &gap)| without_host(a, gap, append_median))
         .collect::<Vec<_>>();
-    let excused = b
-        .appends
+    let excused = own.iter().flatten().count();
+    let storm = own
         .iter()
-        .zip(b.host_gap)
-        .filter(|&pair| hosts(pair))
-        .count();
+        .zip(b.appends)
+        .map(|(own, &a)| own.unwrap_or(a))
+        .collect::<Vec<_>>();
     let append_p95 = p95(storm.clone());
     let mut longest = storm;
     longest.sort_unstable_by(|x, y| y.cmp(x));
@@ -321,20 +347,20 @@ fn verdict(b: &Burst<'_>) -> Verdict {
     }
     if append_p95 >= ms(1_500) || append_second >= ms(3_000) {
         failed.push(format!(
-            "append stall storm: p95 {append_p95:?}, second longest {append_second:?} \
-             ({excused} excused as the host's)"
-        ));
-    }
-    if excused > MAX_EXCUSED {
-        failed.push(format!(
-            "host stalled through most of the burst: {excused} appends excused as the host's \
-             (at most {MAX_EXCUSED})"
+            "append stall storm: p95 {append_p95:?}, second longest {append_second:?}, \
+             without the host's stalls ({excused} appends had one taken off)"
         ));
     }
     if append_rest > plain_rest * TOTAL_FACTOR + TOTAL_SLACK {
         failed.push(format!(
             "appends stall again and again: {append_rest:?} in all but the longest, against \
              {plain_rest:?} for the plain inserts (limit {TOTAL_FACTOR}x + {TOTAL_SLACK:?})"
+        ));
+    }
+    if excused > MAX_EXCUSED {
+        failed.push(format!(
+            "host stalled through most of the burst: {excused} appends had the host's stall \
+             taken off; at most {MAX_EXCUSED} ({MAX_EXCUSED_PERCENT}% of {BATCHES} batches) may"
         ));
     }
     Verdict {
@@ -440,56 +466,112 @@ fn the_gates_hold_work_to_work_and_forgive_one_stall() {
     assert!(nine[0].contains("again and again"), "{nine:?}");
 }
 
-/// The canary's excuse, on made-up times: a stall it shared for at least half its length is
-/// the host's and leaves the storm checks; one it did not share, or shared for less, stays; and
-/// more than [`MAX_EXCUSED`] excuses fail the burst.
+/// The host's stall taken off, on made-up times: an append counts its time less the canary's
+/// gap inside it when that gap is the host's, so a stall it shared only in part still counts the
+/// rest; one it did not share counts in full; and more than [`MAX_EXCUSED`] appends with the
+/// host's stall taken off fail the burst.
 #[test]
-fn a_stall_the_host_shared_is_excused_up_to_a_bound() {
+fn the_hosts_stall_is_taken_off_an_append_up_to_a_bound() {
     let ms = Duration::from_millis;
     let us = Duration::from_micros;
     let small = vec![ms(5); LATE];
-    let run =
-        |plain: Duration, stalls: &[(usize, Duration)], gap: &dyn Fn(Duration) -> Duration| {
-            let mut appends = vec![ms(5); BATCHES];
-            let mut gaps = vec![Duration::ZERO; BATCHES];
-            for &(i, t) in stalls {
-                appends[i] = t;
-                gaps[i] = gap(t);
-            }
-            verdict(&Burst {
-                appends: &appends,
-                plain: &vec![plain; BATCHES],
-                small: &small,
-                host_gap: &gaps,
-            })
-        };
-    // The two failed Windows jobs' shape: two appends of 4 s or more.
-    let two = [(100, ms(11_000)), (150, ms(4_400))];
-    let shared = run(ms(1), &two, &|t| t * HOST_SHARE_PERCENT / 100);
-    assert!(shared.failed.is_empty(), "{:?}", shared.failed);
-    assert_eq!(shared.excused, 2);
-    let alone = run(ms(1), &two, &|_| Duration::ZERO);
-    assert!(alone.failed[0].contains("storm"), "{:?}", alone.failed);
-    assert!(alone.failed[0].contains("(0 excused"), "{:?}", alone.failed);
-    let less = run(ms(1), &two, &|t| t * HOST_SHARE_PERCENT / 100 - us(1));
-    assert!(less.failed[0].contains("storm"), "{:?}", less.failed);
-    assert_eq!(less.excused, 0);
-    // Only a stall of STALL or more is looked at.
-    let whole = |t: Duration| t;
-    assert_eq!(run(ms(1), &[(100, STALL - us(1))], &whole).excused, 0);
-    assert_eq!(run(ms(1), &[(100, STALL)], &whole).excused, 1);
-    // At most MAX_EXCUSED: ten stalls of a second the host shared pass, eleven fail (plain
-    // inserts of 3 ms, so the total stays within its limit).
-    let every = |n: usize| (0..n).map(|i| (i * 18, STALL)).collect::<Vec<_>>();
-    let ten = run(ms(3), &every(MAX_EXCUSED), &whole);
-    assert!(ten.failed.is_empty(), "{:?}", ten.failed);
-    let eleven = run(ms(3), &every(MAX_EXCUSED + 1), &whole);
-    assert_eq!(eleven.failed.len(), 1, "{:?}", eleven.failed);
-    assert!(
-        eleven.failed[0].contains("host stalled through most of the burst"),
-        "{:?}",
-        eleven.failed
+    let run = |plain: Duration, stalls: &[(usize, Duration, Duration)]| {
+        let mut appends = vec![ms(5); BATCHES];
+        let mut gaps = vec![Duration::ZERO; BATCHES];
+        for &(i, t, gap) in stalls {
+            appends[i] = t;
+            gaps[i] = gap;
+        }
+        verdict(&Burst {
+            appends: &appends,
+            plain: &vec![plain; BATCHES],
+            small: &small,
+            host_gap: &gaps,
+        })
+    };
+    // The two failed Windows jobs' shape, the host stalled through nearly all of each: passes.
+    let host = run(
+        ms(1),
+        &[(100, ms(11_000), ms(10_900)), (150, ms(4_400), ms(4_300))],
     );
+    assert!(host.failed.is_empty(), "{:?}", host.failed);
+    assert_eq!(host.excused, 2);
+    // The same without the canary stalling: a storm, nothing taken off.
+    let alone = run(
+        ms(1),
+        &[(100, ms(11_000), ms(100)), (150, ms(4_400), ms(100))],
+    );
+    assert_eq!(alone.failed.len(), 1, "{:?}", alone.failed);
+    assert!(alone.failed[0].contains("storm"), "{:?}", alone.failed);
+    assert!(
+        alone.failed[0].contains("(0 appends had one taken off)"),
+        "{:?}",
+        alone.failed
+    );
+    // Shared in part: 14 s with 7 s of host, 8 s with 4 s, leaves 7 s and 4 s of the store's
+    // own; the second longest is over 3 s and fails.
+    let part = run(
+        ms(1),
+        &[(100, ms(14_000), ms(7_000)), (150, ms(8_000), ms(4_000))],
+    );
+    assert!(part.failed[0].contains("storm"), "{:?}", part.failed);
+    assert_eq!(part.append_second, ms(4_000));
+    assert_eq!(part.excused, 2);
+    // A gap under HOST_GAP_FLOOR is the canary's own rhythm: nothing is taken off.
+    let rhythm = run(
+        ms(1),
+        &[
+            (100, ms(11_000), HOST_GAP_FLOOR - us(1)),
+            (150, ms(4_400), HOST_GAP_FLOOR - us(1)),
+        ],
+    );
+    assert!(rhythm.failed[0].contains("storm"), "{:?}", rhythm.failed);
+    assert_eq!(rhythm.excused, 0);
+    // At most MAX_EXCUSED: ten stalls of a second the host shared pass, eleven fail, with the
+    // count and the bound (plain inserts of 3 ms, so the total stays within its limit).
+    let every = |n: usize| (0..n).map(|i| (i * 18, STALL, STALL)).collect::<Vec<_>>();
+    let ten = run(ms(3), &every(MAX_EXCUSED));
+    assert!(ten.failed.is_empty(), "{:?}", ten.failed);
+    assert_eq!(ten.excused, MAX_EXCUSED);
+    let eleven = run(ms(3), &every(MAX_EXCUSED + 1));
+    assert_eq!(
+        eleven.failed,
+        [format!(
+            "host stalled through most of the burst: {} appends had the host's stall taken off; \
+             at most {MAX_EXCUSED} ({MAX_EXCUSED_PERCENT}% of {BATCHES} batches) may",
+            MAX_EXCUSED + 1
+        )]
+    );
+}
+
+/// What is taken off one append: the host's gap, only from a stall, only a gap of
+/// [`HOST_GAP_FLOOR`] or more, and never below the median.
+#[test]
+fn an_append_without_the_hosts_stall() {
+    let ms = Duration::from_millis;
+    let us = Duration::from_micros;
+    let median = ms(8);
+    assert_eq!(without_host(ms(14_000), ms(7_000), median), Some(ms(7_000)));
+    assert_eq!(without_host(ms(14_000), ms(14_000), median), Some(median));
+    assert_eq!(
+        without_host(STALL, HOST_GAP_FLOOR, median),
+        Some(STALL - HOST_GAP_FLOOR)
+    );
+    assert_eq!(without_host(STALL - us(1), STALL, median), None);
+    assert_eq!(
+        without_host(ms(14_000), HOST_GAP_FLOOR - us(1), median),
+        None
+    );
+}
+
+/// The canary inserts from start to finish, about every [`CANARY_PAUSE`], and its thread ends.
+#[test]
+fn the_canary_beats_until_it_is_finished() {
+    let canary = Canary::start();
+    std::thread::sleep(CANARY_PAUSE * 6);
+    let beats = canary.finish();
+    assert!(beats.len() >= 2, "{} beats", beats.len());
+    assert!(beats.windows(2).all(|w| w[1] - w[0] >= CANARY_PAUSE));
 }
 
 /// The canary's gap inside an append: the longest time with no finished insert, from the
@@ -564,14 +646,32 @@ fn burst_append_replay_query_and_checkpoint_gates() {
         host_gap: &host_gaps,
     });
     let append_max = latencies.iter().max().copied().expect("200 batches");
+    // Who stalled: the canary's gap inside each of the two longest appends, and its share.
+    let mut by_length = (0..BATCHES).collect::<Vec<_>>();
+    by_length.sort_unstable_by(|&x, &y| latencies[y].cmp(&latencies[x]));
+    let inside = |i: usize| {
+        let share = host_gaps[i].as_secs_f64() / latencies[i].as_secs_f64() * 100.0;
+        format!(
+            "{:?} with a canary gap of {:?} ({share:.0}%)",
+            latencies[i], host_gaps[i]
+        )
+    };
+    let host_note = format!(
+        "longest append {}, second {}; canary {} inserts, longest gap {canary_longest:?}, {} \
+         appends had the host's stall taken off",
+        inside(by_length[0]),
+        inside(by_length[1]),
+        beats.len(),
+        v.excused,
+    );
     let plain_p95 = p95(plain.clone());
     let plain_max = plain.iter().max().copied().expect("200 batches");
     println!(
         "perf: burst {EVENTS} events in {elapsed:?} ({eps:.0} ev/s), append median {:?}, p95 \
          {:?}, second longest {:?}, max {append_max:?}, all but the longest {:?}; plain SQLite \
          median {:?}, p95 {plain_p95:?}, max {plain_max:?}, all but the longest {:?}; last \
-         {LATE} batches median {:?}, small store median {:?}; canary {} inserts, longest gap \
-         {canary_longest:?}, {} appends excused as the host's",
+         {LATE} batches median {:?}, small store median {:?}; the storm checks' p95 and second \
+         longest are without the host's stalls; {host_note}",
         v.append_median,
         v.append_p95,
         v.append_second,
@@ -580,10 +680,8 @@ fn burst_append_replay_query_and_checkpoint_gates() {
         v.plain_rest,
         v.late_median,
         v.small_median,
-        beats.len(),
-        v.excused,
     );
-    assert!(v.failed.is_empty(), "{}", v.failed.join("; "));
+    assert!(v.failed.is_empty(), "{} ({host_note})", v.failed.join("; "));
 
     let tel = store.telemetry().unwrap();
     assert_eq!(tel.event_count, EVENTS as u64);
