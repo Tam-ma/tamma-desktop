@@ -8946,7 +8946,7 @@ fn script_ics_contract_change(f: &Fx) -> DevStart {
     f.runner.push(0, PASS_OUT); // refactor
     f.runner.push(0, PASS_OUT); // verify
 
-    let mut spec = coding_spec(&f);
+    let mut spec = coding_spec(f);
     spec.request = "AC-5: Escape semicolons with \\; in ICS summaries.".into();
     spec
 }

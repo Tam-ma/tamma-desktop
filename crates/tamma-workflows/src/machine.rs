@@ -2556,7 +2556,7 @@ mod tests {
         assert_eq!(read.top_processes, CEILINGS.top_processes);
         assert_eq!(read.read_timeout_ms, CEILINGS.min_read_timeout_ms);
         // #966 review, item 10: a read gets at least a second.
-        assert!(CEILINGS.min_read_timeout_ms >= 1_000);
+        const { assert!(CEILINGS.min_read_timeout_ms >= 1_000) };
         assert_eq!(read.cpu_window_ms, CEILINGS.cpu_window_ms);
         let read = ReadParams {
             top_processes: 1,
