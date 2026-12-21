@@ -70,7 +70,8 @@ import Testing
 
 @Test func usageWidgetFormatsEnglishAndArabicCountdowns() {
     let now = Date(timeIntervalSince1970: 1_000_000)
-    let resetsAt = Int64((1_000_000 + 2 * 3600 + 15 * 60) * 1000)
+    let deltaSeconds: Int64 = 2 * 3_600 + 15 * 60
+    let resetsAt: Int64 = (1_000_000 + deltaSeconds) * 1_000
     #expect(UsageWidgetFormatting.resetCountdown(resetsAt, now: now, arabic: false) == "2h 15m")
     #expect(UsageWidgetFormatting.resetCountdown(resetsAt, now: now, arabic: true) == "2س 15د")
 }
