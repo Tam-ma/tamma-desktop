@@ -3998,6 +3998,7 @@ name = "tamma-workflows"
 version = "0.1.67"
 dependencies = [
  "hex",
+ "jsonschema",
  "nix 0.28.0",
  "proc-macro2",
  "quick-xml",

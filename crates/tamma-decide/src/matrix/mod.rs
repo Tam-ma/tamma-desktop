@@ -1029,8 +1029,9 @@ mod tests {
         assert_eq!(m.dial.never, 101);
         // 345: 332 + 7 secret request/save actions (#125) + 2 disk-cache cleanup actions
         // (#200) + the added-MCP-server tools (`mcp.servers.read`, `mcp.servers.call`,
-        // `mcp.server.start`) + `orc.resolve.ambiguity`.
-        assert_eq!(m.actions.len(), 345);
+        // `mcp.server.start`) + `orc.resolve.ambiguity`; 347 with the repository discovery
+        // primitives `project.repos.find` and `project.repos.record`.
+        assert_eq!(m.actions.len(), 347);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);
 

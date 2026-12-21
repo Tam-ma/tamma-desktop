@@ -12384,10 +12384,10 @@ fn walk_for_escaping_symlinks(
                 for entry in entries.flatten() {
                     visited_entries += 1;
                     let over_count = visited_entries > MAX_SYMLINK_WALK_ENTRIES;
-                    // Time is noted only when it alone stops the walk: not past the entry cap,
-                    // and no escape found yet (that one stands whatever the clock says).
-                    let timed_out = !over_count
-                        && (visited_entries & 255) == 0
+                    // Time is noted only when it alone stops the walk: no escape found yet (that
+                    // one stands whatever the clock says). The clock is read at 256 and 512
+                    // entries, never past the cap: the walk stops at 513.
+                    let timed_out = (visited_entries & 255) == 0
                         && walk_deadline.as_ref().is_some_and(WalkDeadline::passed);
                     if timed_out && root_outcome == SymlinkWalkOutcome::Clean {
                         ctx.note_out_of_time(OutOfTime::LinkWalk);
@@ -23498,6 +23498,28 @@ mod out_of_time_tests {
         let made = checks_made(&ctx, 1000);
         let ctx = tripping_after(&root, made - 1);
         assert_eq!(risk(&ctx), RemoteUrlRisk::InsideProjectOrLocal);
+        assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitConfigRead));
+    }
+
+    #[test]
+    fn the_global_config_read_says_time_ran_out() {
+        let (_tmp, root) = repo();
+        let global = root.join("global.gitconfig");
+        std::fs::write(
+            &global,
+            "[url \"https://example.invalid/\"]\n\tinsteadOf = ex:\n",
+        )
+        .unwrap();
+        // Only the global config is read: no system config, and a global one named here.
+        let env = vec![
+            ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+            ("GIT_CONFIG_GLOBAL".to_owned(), global.display().to_string()),
+        ];
+        let ctx = tripping_after(&root, 100);
+        assert!(!load_global_git_url_rules(&env, &ctx).failed_closed);
+        assert_eq!(ctx.out_of_time(), None);
+        let ctx = tripping_after(&root, 1);
+        assert!(load_global_git_url_rules(&env, &ctx).failed_closed);
         assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitConfigRead));
     }
 
