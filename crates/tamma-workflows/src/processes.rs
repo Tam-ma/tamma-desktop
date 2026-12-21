@@ -1791,28 +1791,24 @@ impl Workflows {
         // A run of its own (or none, for the reason given) answers it: nothing waits.
         crate::service::lock(&self.stop_reruns).drop_one(trigger);
         let mut going = false;
-        let driven = started.and_then(|reply| match reply["workflow_id"].as_str() {
-            _ if reply["reason"]
-                .as_str()
-                .is_some_and(crate::shared_flows::is_absent_reason) =>
-            {
-                let reason = reply["reason"]
-                    .as_str()
-                    .unwrap_or(crate::shared_flows::UNAVAILABLE);
-                self.say_flow_unavailable(STOP_FLOW, project, trigger::RUN_ENDED, reason)
+        let driven = started.and_then(|reply| {
+            match (reply["workflow_id"].as_str(), reply["reason"].as_str()) {
+                (_, Some(reason)) if crate::shared_flows::is_absent_reason(reason) => {
+                    self.say_flow_unavailable(STOP_FLOW, project, trigger::RUN_ENDED, reason)
+                }
+                (Some(id), _) if reply["skipped"] == false => {
+                    // The start asked the host's driver to run it. Without one it runs on a thread
+                    // of its own: never on the caller's, whose call a stop's waits would hold up.
+                    let driven = if self.has_kicker() {
+                        Ok(())
+                    } else {
+                        self.drive_stop_elsewhere(id)
+                    };
+                    going = driven.is_ok();
+                    driven
+                }
+                _ => Ok(()),
             }
-            Some(id) if reply["skipped"] == false => {
-                // The start asked the host's driver to run it. Without one it runs on a thread
-                // of its own: never on the caller's, whose call a stop's waits would hold up.
-                let driven = if self.has_kicker() {
-                    Ok(())
-                } else {
-                    self.drive_stop_elsewhere(id)
-                };
-                going = driven.is_ok();
-                driven
-            }
-            _ => Ok(()),
         });
         if marked && !going {
             crate::service::lock(&self.start_sweeps).remove(project);
