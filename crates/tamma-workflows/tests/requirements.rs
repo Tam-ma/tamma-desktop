@@ -2073,6 +2073,32 @@ fn start_from_chat(h: &Harness, wf: &Workflows, text: &str, mut tools: Vec<ToolC
     run_of(wf, &work)["run_id"].as_str().unwrap().to_owned()
 }
 
+/// Starts a requirements run on the project's main chat thread (`orc:proj`), where the
+/// project chat queue (`orc.queue.enqueue`) drains. Since D15-6b (#1046), new `workflow.start`
+/// runs default to their own flow sub-thread (`wf-...`), while `RequirementsGate.thread_id`
+/// still supports runs placed on `orc:proj` (including legacy open runs).
+fn start_on_project_thread(wf: &Workflows, request: &str) -> String {
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "title": "Move booking",
+                "brief": request,
+                "input": {"original_request": request},
+                "requirements": {
+                    "origin": "chat",
+                    "request_id": "msg-1",
+                    "thread_id": "orc:proj",
+                },
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let work = s["workflow_id"].as_str().unwrap().to_owned();
+    run_of(wf, &work)["run_id"].as_str().unwrap().to_owned()
+}
+
 /// The person's message as it waits in the chat queue, read only when the test drains it.
 fn queue_message(wf: &Workflows, text: &str) -> String {
     wf.set_chat_queue_runner(Arc::new(|_| {}));
@@ -2097,7 +2123,7 @@ fn a_waiting_ok_never_approves_a_document_posted_after_it_was_written() {
     let wf = open(&h, &model, None, 3);
     set_dial(&wf, 100);
     model.push("assess", vague());
-    let run = start_from_chat(&h, &wf, "Starting.", vec![]);
+    let run = start_on_project_thread(&wf, "Move a booking instead of cancelling and re-booking");
     assert_eq!(get(&wf, &run)["stage"], "ask");
     set_dial(&wf, 50);
 
@@ -2129,10 +2155,10 @@ fn seen_now(wf: &Workflows) -> Value {
 }
 
 /// A run whose questions are answered: it posts its document and waits for approval.
-fn document_posted(wf: &Workflows, model: &Arc<Model>, h: &Harness) -> String {
+fn document_posted(wf: &Workflows, model: &Arc<Model>, _h: &Harness) -> String {
     set_dial(wf, 100);
     model.push("assess", vague());
-    let run = start_from_chat(h, wf, "Starting.", vec![]);
+    let run = start_on_project_thread(wf, "Move a booking instead of cancelling and re-booking");
     set_dial(wf, 50);
     answer_all(wf, &run, "Only that meeting moves");
     let r = get(wf, &run);
@@ -2310,7 +2336,7 @@ fn a_waiting_message_answers_only_questions_that_were_open_when_it_was_written()
     set_dial(&wf, 100);
     queue_message(&wf, "Make it blue");
     model.push("assess", vague());
-    let run = start_from_chat(&h, &wf, "Starting.", vec![]);
+    let run = start_on_project_thread(&wf, "Move a booking instead of cancelling and re-booking");
     queue_message(&wf, "Only admins, CSV is enough.");
     wf.orc_queue_drain("proj").unwrap();
     let held = held_of(&wf, &run);
@@ -2331,8 +2357,10 @@ fn a_waiting_message_is_no_reply_to_a_question_tamma_asked_after_it_was_written(
     let wf = open(&h, &model, Some(&brain), 3);
     set_dial(&wf, 100);
     queue_message(&wf, "yes");
+    tamma_says(&h, "Starting.", vec![ask("Use the staging database?")]);
+    person_says(&wf, "Move a booking instead of cancelling and re-booking");
     model.push("assess", vague());
-    let run = start_from_chat(&h, &wf, "Starting.", vec![ask("Use the staging database?")]);
+    let run = start_on_project_thread(&wf, "Move a booking instead of cancelling and re-booking");
     brain.offline.store(true, Ordering::SeqCst);
     answer_all(&wf, &run, "Only that meeting moves");
     assert_eq!(get(&wf, &run)["phase"], "respond");
