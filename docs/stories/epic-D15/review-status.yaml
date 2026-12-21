@@ -1,8 +1,9 @@
 # Epic D15 Wave 7 (Story D15-25) per-job Lawh review status.
-# Per-job Done: approving any single job flips its status to `done` immediately.
-# Epic D15 Exit: `epic_exit_ready` flips to `true` only when all 120 jobs are `done`
-# with valid canonical executed_role and terminal end states across all tiers.
-schema_version: 1
+# Per-job Done: approving any single job with real captured trace evidence flips its status to `done` immediately.
+# Epic D15 Exit: `epic_exit_ready` flips to `true` only when all 120 jobs are genuinely approved in Lawh
+# (`status == answered` and `answer.decides == true`) AND carry real non-synthetic captured traces with
+# valid canonical executed_role and consistent terminal end states across all tiers.
+schema_version: 2
 epic: D15
 story: D15-25
 lawh_project: tamma
@@ -22,8 +23,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   requirements:
     area: understand_and_design
@@ -34,8 +36,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   research:
     area: understand_and_design
@@ -46,8 +49,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   plan:
     area: understand_and_design
@@ -58,8 +62,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   spec:
     area: understand_and_design
@@ -70,8 +75,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   ux-design:
     area: understand_and_design
@@ -82,8 +88,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   split-work:
     area: understand_and_design
@@ -94,8 +101,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   adr:
     area: understand_and_design
@@ -106,8 +114,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   spike:
     area: understand_and_design
@@ -118,8 +127,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   tech-selection:
     area: understand_and_design
@@ -130,8 +140,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   design-principles:
     area: understand_and_design
@@ -142,8 +153,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   solution-design:
     area: understand_and_design
@@ -154,8 +166,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   domain-model:
     area: understand_and_design
@@ -166,8 +179,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   network-design:
     area: understand_and_design
@@ -178,8 +192,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   cloud-architecture:
     area: understand_and_design
@@ -190,8 +205,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   enterprise-architecture:
     area: understand_and_design
@@ -202,8 +218,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   work:
     area: code_and_test
@@ -214,8 +231,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   coding:
     area: code_and_test
@@ -226,8 +244,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   test-authoring:
     area: code_and_test
@@ -238,8 +257,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   refactor:
     area: code_and_test
@@ -250,8 +270,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   test-plan:
     area: code_and_test
@@ -262,8 +283,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   golden-update:
     area: code_and_test
@@ -274,8 +296,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   api-migration:
     area: code_and_test
@@ -286,8 +309,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   feature-flag:
     area: code_and_test
@@ -298,8 +322,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   ui-test:
     area: code_and_test
@@ -310,8 +335,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   backend-test:
     area: code_and_test
@@ -322,8 +348,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   concurrency:
     area: code_and_test
@@ -334,8 +361,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   coverage-audit:
     area: code_and_test
@@ -346,8 +374,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   mobile-test:
     area: code_and_test
@@ -358,8 +387,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   coverage-policy:
     area: code_and_test
@@ -370,8 +400,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   debug:
     area: debug_performance_and_databases
@@ -382,8 +413,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   bisect:
     area: debug_performance_and_databases
@@ -394,8 +426,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   flake-hunt:
     area: debug_performance_and_databases
@@ -406,8 +439,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   perf-investigation:
     area: debug_performance_and_databases
@@ -418,8 +452,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   data-model-design:
     area: debug_performance_and_databases
@@ -430,8 +465,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   load-test:
     area: debug_performance_and_databases
@@ -442,8 +478,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   perf-regression-gate:
     area: debug_performance_and_databases
@@ -454,8 +491,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   db:
     area: debug_performance_and_databases
@@ -466,8 +504,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   db-profile:
     area: debug_performance_and_databases
@@ -478,8 +517,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   db-health:
     area: debug_performance_and_databases
@@ -490,8 +530,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   restore-drill:
     area: debug_performance_and_databases
@@ -502,8 +543,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   add-logging:
     area: debug_performance_and_databases
@@ -514,8 +556,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   server-access:
     area: debug_performance_and_databases
@@ -526,8 +569,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   user-data-access:
     area: debug_performance_and_databases
@@ -538,8 +582,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   git-commit-push:
     area: review_ship_ops_security_and_support
@@ -550,8 +595,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   repo-hygiene:
     area: review_ship_ops_security_and_support
@@ -562,8 +608,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   branch-sync:
     area: review_ship_ops_security_and_support
@@ -574,8 +621,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   branch-cleanup:
     area: review_ship_ops_security_and_support
@@ -586,8 +634,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   pr-review-feedback:
     area: review_ship_ops_security_and_support
@@ -598,8 +647,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   revert:
     area: review_ship_ops_security_and_support
@@ -610,8 +660,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   backport:
     area: review_ship_ops_security_and_support
@@ -622,8 +673,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   pr-review:
     area: review_ship_ops_security_and_support
@@ -634,8 +686,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   hotfix:
     area: review_ship_ops_security_and_support
@@ -646,8 +699,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   release:
     area: review_ship_ops_security_and_support
@@ -658,8 +712,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   flag-rollout:
     area: review_ship_ops_security_and_support
@@ -670,8 +725,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   dependency-updates:
     area: review_ship_ops_security_and_support
@@ -682,8 +738,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   security-scan:
     area: review_ship_ops_security_and_support
@@ -694,8 +751,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   incident-response:
     area: review_ship_ops_security_and_support
@@ -706,8 +764,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   emergency-rollback:
     area: review_ship_ops_security_and_support
@@ -718,8 +777,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   postmortem:
     area: review_ship_ops_security_and_support
@@ -730,8 +790,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   regression-management:
     area: review_ship_ops_security_and_support
@@ -742,8 +803,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   security-audit:
     area: review_ship_ops_security_and_support
@@ -754,8 +816,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   threat-model:
     area: review_ship_ops_security_and_support
@@ -766,8 +829,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   access-review:
     area: review_ship_ops_security_and_support
@@ -778,8 +842,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   secret-leak-response:
     area: review_ship_ops_security_and_support
@@ -790,8 +855,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   secret-rotation:
     area: review_ship_ops_security_and_support
@@ -802,8 +868,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   tech-debt-triage:
     area: review_ship_ops_security_and_support
@@ -814,8 +881,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   support-triage:
     area: review_ship_ops_security_and_support
@@ -826,8 +894,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   escalation:
     area: review_ship_ops_security_and_support
@@ -838,8 +907,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   runbook:
     area: review_ship_ops_security_and_support
@@ -850,8 +920,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   shift-handover:
     area: review_ship_ops_security_and_support
@@ -862,8 +933,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   new-project:
     area: devops_sre_and_infrastructure
@@ -874,8 +946,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   pipeline-setup:
     area: devops_sre_and_infrastructure
@@ -886,8 +959,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   ci-health:
     area: devops_sre_and_infrastructure
@@ -898,8 +972,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   ci-maintenance:
     area: devops_sre_and_infrastructure
@@ -910,8 +985,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   toolchain-upgrade:
     area: devops_sre_and_infrastructure
@@ -922,8 +998,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   artifact-publish:
     area: devops_sre_and_infrastructure
@@ -934,8 +1011,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   container-image:
     area: devops_sre_and_infrastructure
@@ -946,8 +1024,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   preview-env:
     area: devops_sre_and_infrastructure
@@ -958,8 +1037,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   hosting:
     area: devops_sre_and_infrastructure
@@ -970,8 +1050,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   deployment-pipeline:
     area: devops_sre_and_infrastructure
@@ -982,8 +1063,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   iac-drift:
     area: devops_sre_and_infrastructure
@@ -994,8 +1076,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   iac-state:
     area: devops_sre_and_infrastructure
@@ -1006,8 +1089,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   decommission:
     area: devops_sre_and_infrastructure
@@ -1018,8 +1102,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   prod-logging-setup:
     area: devops_sre_and_infrastructure
@@ -1030,8 +1115,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   slo-setup:
     area: devops_sre_and_infrastructure
@@ -1042,8 +1128,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   reliability-review:
     area: devops_sre_and_infrastructure
@@ -1054,8 +1141,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   capacity-review:
     area: devops_sre_and_infrastructure
@@ -1066,8 +1154,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   resilience-test:
     area: devops_sre_and_infrastructure
@@ -1078,8 +1167,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   toil-automation:
     area: devops_sre_and_infrastructure
@@ -1090,8 +1180,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   oncall-setup:
     area: devops_sre_and_infrastructure
@@ -1102,8 +1193,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   host-maintenance:
     area: devops_sre_and_infrastructure
@@ -1114,8 +1206,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   cert-watch:
     area: devops_sre_and_infrastructure
@@ -1126,8 +1219,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   dns-change:
     area: devops_sre_and_infrastructure
@@ -1138,8 +1232,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   access-change:
     area: devops_sre_and_infrastructure
@@ -1150,8 +1245,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   compliance-evidence:
     area: devops_sre_and_infrastructure
@@ -1162,8 +1258,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   change-freeze:
     area: devops_sre_and_infrastructure
@@ -1174,8 +1271,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   docs-task:
     area: docs_team_pm_scrum_and_status
@@ -1186,8 +1284,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   diagram-update:
     area: docs_team_pm_scrum_and_status
@@ -1198,8 +1297,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   meeting-actions:
     area: docs_team_pm_scrum_and_status
@@ -1210,8 +1310,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   docs-drift-scan:
     area: docs_team_pm_scrum_and_status
@@ -1222,8 +1323,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   onboarding:
     area: docs_team_pm_scrum_and_status
@@ -1234,8 +1336,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   mentorship:
     area: docs_team_pm_scrum_and_status
@@ -1246,8 +1349,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   backlog-prioritization:
     area: docs_team_pm_scrum_and_status
@@ -1258,8 +1362,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   backlog-refinement:
     area: docs_team_pm_scrum_and_status
@@ -1270,8 +1375,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   sprint-planning:
     area: docs_team_pm_scrum_and_status
@@ -1282,8 +1388,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   daily-scrum:
     area: docs_team_pm_scrum_and_status
@@ -1294,8 +1401,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   sprint-review:
     area: docs_team_pm_scrum_and_status
@@ -1306,8 +1414,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   retrospective:
     area: docs_team_pm_scrum_and_status
@@ -1318,8 +1427,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   sprint-close:
     area: docs_team_pm_scrum_and_status
@@ -1330,8 +1440,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   sprint-change:
     area: docs_team_pm_scrum_and_status
@@ -1342,8 +1453,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   status-answer:
     area: docs_team_pm_scrum_and_status
@@ -1354,8 +1466,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   roadmap-planning:
     area: docs_team_pm_scrum_and_status
@@ -1366,8 +1479,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   status-report:
     area: docs_team_pm_scrum_and_status
@@ -1378,8 +1492,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   project-charter:
     area: docs_team_pm_scrum_and_status
@@ -1390,8 +1505,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   project-plan:
     area: docs_team_pm_scrum_and_status
@@ -1402,8 +1518,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   risk-review:
     area: docs_team_pm_scrum_and_status
@@ -1414,8 +1531,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   scope-change:
     area: docs_team_pm_scrum_and_status
@@ -1426,8 +1544,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   release-train:
     area: docs_team_pm_scrum_and_status
@@ -1438,8 +1557,9 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null
   project-close:
     area: docs_team_pm_scrum_and_status
@@ -1450,6 +1570,7 @@ jobs:
     decision: null
     status: pending
     approved_at: null
-    executed_roles_valid: true
-    terminal_ends_valid: true
+    traces_captured: false
+    executed_roles_valid: false
+    terminal_ends_valid: false
     notes: null

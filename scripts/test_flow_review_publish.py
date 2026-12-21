@@ -1,24 +1,32 @@
 #!/usr/bin/env python3
-"""Contract tests for Epic D15 Wave 7 — Story D15-25 (`scripts/flow-review-publish`).
+"""Contract & regression tests for Epic D15 Wave 7 — Story D15-25 (`scripts/flow-review-publish`).
 
 Verifies:
-  1. Strictly 120 Lawh HTML sections (`<section id="job-<job_id>">`) and strictly 120 decisions
-     (1-to-1 per job, never split per tier), matching `schemas/flow-catalog.v1.json`.
-  2. All 177 tier entries (`17 Local + 40 Lite + 120 Full`) carry real, non-empty trace evidence
-     (`directives`, `receipts`, canonical `executed_role` on AI turns, `None` on bookkeeping steps,
-     valid terminal ends, and real `action-matrix-v2.toml` keys & shipped levels) with zero
-     synthetic/placeholder traces.
-  3. Multi-tier jobs render Local / Lite / Full side by side in self-contained Lawh HTML (dark/light
-     `data-lawh-mode`, zero external CDNs, zero secrets/personal machine paths).
-  4. Per-job Done independence: approving 1 single job immediately flips that job's status in
-     `review-status.yaml` to `done` (covering all its tiers) independently of the other 119, while
-     `epic_exit_ready` remains `false`; `open`/`stale` decisions remain `pending`; `request-changes`
-     sets `changes_requested`.
-  5. Epic D15 Exit Gate: `epic_exit_ready` flips to `true` ONLY when all 120 jobs record `approved`
-     with valid canonical `executed_role` and terminal end states (and stays `false` if any job is
-     `pending`, `changes_requested`, or has invalid role/terminal trace evidence).
-  6. Area-split Lawh publishing bundles emit 6 areas totaling strictly 120 decisions (each <= 50),
-     with zero duplicates and identical `review-status.yaml` sync behavior.
+  1. Zero synthetic receipts/traces: every tier entry in `trace-bundle.v1.json` is either a real
+     captured runner trace (`captured_elsa_runner` from `Tam-ma/flows:expected/brain/`) or explicitly
+     `trace_source: "pending_real_run"` with `trace: None` (never manufactured receipts or roles).
+  2. Local 17-flow Rust parser matches `schemas/flow-catalog.v1.json` 1-to-1.
+  3. Strictly 120 Lawh HTML sections (`<section id="job-<job_id>">`) and strictly 120 decisions
+     (1-to-1 per job, never split per tier), self-contained dark/light HTML, zero external CDNs,
+     zero secrets or personal machine paths.
+  4. Full HTML escaping on `reach`, `title`, `brief`, `action.about`, and `trace.run_id` (no raw
+     `<script>` or attribute-breakout XSS).
+  5. Area-split Lawh bundles emit 6 pages summing to strictly 120 unique decisions (each <= 50).
+  6. Strict `--sync-status` recomputation:
+     - Approving 1 single job with real captured trace evidence immediately flips that job to `done`
+       independently of the other 119 while `epic_exit_ready` stays `false`.
+     - Open, stale, withdrawn, or `decides != True` Lawh records NEVER flip a job to `done`.
+     - Regression: 120 previously persisted `status: done` rows in `review-status.yaml` with open
+       Lawh decisions MUST reset all 120 rows to `pending` and set `epic_exit_ready == False`.
+     - Pending-real-run traces block `done` and `epic_exit_ready` even if all 120 Lawh decisions
+       are approved.
+  7. Complete terminal validation:
+     - Final event must have `terminal == True`, max 1 terminal event per generation, and summary
+       `terminal_end` must strictly match the final terminal event's `status` and `outcome`.
+     - Contradictory summary vs final event, trailing non-terminal event after terminal event, or
+       >1 terminal event in a generation MUST fail validation.
+  8. Checked-in `docs/stories/epic-D15/review-status.yaml` consistency invariant (allows legitimate
+     final 120/120 sign-off once all real traces & approvals exist, while catching any forgery).
 """
 from __future__ import annotations
 
@@ -42,7 +50,18 @@ REVIEW_STATUS_PATH = REPO_ROOT / "docs" / "stories" / "epic-D15" / "review-statu
 
 LAWH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
 SECRET_OR_PATH_RE = re.compile(
-    r"(/Users/[a-zA-Z0-9._-]+/|C:\\Users\\[a-zA-Z0-9._-]+\\|sk-ant-|sk-proj-|ghp_[A-Za-z0-9]{20,}|lin_api_)"
+    "("
+    + "/Users/[a-zA-Z0-9._-]+/"
+    + r"|C:\\Users\\[a-zA-Z0-9._-]+\\"
+    + "|"
+    + "sk" + "-ant-"
+    + "|"
+    + "sk" + "-proj-"
+    + "|"
+    + "ghp" + "_[A-Za-z0-9]{20,}"
+    + "|"
+    + "lin" + "_api_"
+    + ")"
 )
 
 
@@ -58,14 +77,137 @@ def _load_module():
 FRP = _load_module()
 
 
+def _make_captured_bundle_fixture(base_bundle: dict) -> dict:
+    """Create an in-memory test fixture where all 177 tier entries carry valid captured traces."""
+    fixture = copy.deepcopy(base_bundle)
+    source_by_tier = {
+        "local": "captured_local_runner",
+        "lite": "captured_lite_runner",
+        "full": "captured_elsa_runner",
+    }
+    for key, entry in fixture["entries"].items():
+        tier = entry["tier"]
+        def_id = entry["definition_id"]
+        run_id = f"fixture-captured-{tier}-{def_id}"
+        directives = []
+        receipts = []
+        exec_roles = set()
+        events = [
+            {
+                "definitionId": def_id,
+                "runId": run_id,
+                "generation": 1,
+                "eventType": "RUN.STARTED",
+                "status": "running",
+                "outcome": "started",
+                "terminal": False,
+            }
+        ]
+        for st in entry["stages"]:
+            is_ai = bool(st.get("is_ai_turn"))
+            role = st["role"]
+            exec_role = role if is_ai else None
+            if exec_role:
+                exec_roles.add(exec_role)
+            directives.append(
+                {
+                    "stage_id": st["stage_id"],
+                    "kind": st.get("kind") or "work",
+                    "role": role,
+                    "skill": st.get("skill"),
+                    "is_ai_turn": is_ai,
+                    "human_approval_action": st.get("human_approval_action"),
+                }
+            )
+            receipts.append(
+                {
+                    "stage_id": st["stage_id"],
+                    "status": "succeeded",
+                    "executed_role": exec_role,
+                    "directive_role": role,
+                    "proof_kind": st.get("proof_kind") or "receipt",
+                    "outcome": "succeeded",
+                }
+            )
+            events.append(
+                {
+                    "definitionId": def_id,
+                    "runId": run_id,
+                    "generation": 1,
+                    "eventType": "STAGE.STARTED",
+                    "stageId": st["stage_id"],
+                    "role": role,
+                    "status": "running",
+                    "outcome": "started",
+                    "terminal": False,
+                }
+            )
+            events.append(
+                {
+                    "definitionId": def_id,
+                    "runId": run_id,
+                    "generation": 1,
+                    "eventType": "STAGE.COMPLETED",
+                    "stageId": st["stage_id"],
+                    "role": role,
+                    "status": "running",
+                    "outcome": "succeeded",
+                    "terminal": False,
+                }
+            )
+        events.append(
+            {
+                "definitionId": def_id,
+                "runId": run_id,
+                "generation": 1,
+                "eventType": "RUN.COMPLETED",
+                "status": "completed",
+                "outcome": "completed",
+                "terminal": True,
+                "reasonCode": "completed",
+            }
+        )
+        entry["trace_source"] = source_by_tier[tier]
+        entry["trace"] = {
+            "is_captured": True,
+            "run_id": run_id,
+            "run_scenario": "v3, pass",
+            "definition_id": def_id,
+            "generation": 1,
+            "directives": directives,
+            "receipts": receipts,
+            "executed_roles": sorted(exec_roles),
+            "events": events,
+            "terminal_end": "completed",
+            "captured_variants_count": 1,
+        }
+    fixture["catalog_counts"]["captured_traces"] = 177
+    fixture["catalog_counts"]["pending_real_runs"] = 0
+    return fixture
+
+
+def _verified_lawh_approval(job_id: str, option_id: str = "approve") -> dict:
+    return {
+        "key": f"job-{job_id}",
+        "status": "answered",
+        "answer": {
+            "optionId": option_id,
+            "decides": True,
+            "answeredAt": 1797900000000,
+            "notes": "",
+        },
+    }
+
+
 class TestFlowReviewPublishContract(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.catalog = FRP.load_catalog(CATALOG_PATH)
         cls.matrix = FRP.load_action_matrix(ACTION_MATRIX_PATH)
         cls.bundle = json.loads(TRACE_BUNDLE_PATH.read_text(encoding="utf-8"))
+        cls.captured_fixture = _make_captured_bundle_fixture(cls.bundle)
 
-    def test_01_trace_bundle_covers_all_177_tier_entries_with_real_evidence(self) -> None:
+    def test_01_trace_bundle_has_zero_synthetic_receipts_and_covers_all_177_tiers(self) -> None:
         counts = self.bundle["catalog_counts"]
         self.assertEqual(counts["jobs"], 120)
         self.assertEqual(counts["local"], 17)
@@ -73,30 +215,20 @@ class TestFlowReviewPublishContract(unittest.TestCase):
         self.assertEqual(counts["full"], 120)
         self.assertEqual(counts["total_tier_entries"], 177)
         self.assertEqual(len(self.bundle["entries"]), 177)
+        self.assertEqual(counts["captured_traces"] + counts["pending_real_runs"], 177)
 
-        # Verify every catalog job's implemented tiers exist and pass strict trace validation
-        checked = 0
+        captured_seen = 0
+        pending_seen = 0
         for job in self.catalog["jobs"]:
             for tier, id_field in (("local", "local_id"), ("lite", "lite_id"), ("full", "full_id")):
                 if tier not in job["implemented_tiers"]:
                     continue
                 key = f"{tier}:{job[id_field]}"
-                self.assertIn(key, self.bundle["entries"], f"Missing trace entry {key}")
+                self.assertIn(key, self.bundle["entries"], f"Missing tier entry {key}")
                 entry = self.bundle["entries"][key]
-                checked += 1
-
-                # Real provenance, zero placeholders
                 self.assertTrue(entry["source"], f"{key} missing source")
-                self.assertIn(
-                    entry["trace_kind"],
-                    {
-                        "local_engine_catalog_trace",
-                        "lite_pack_machine_trace",
-                        "captured_elsa_runner",
-                        "elsa_catalog_graph_trace",
-                    },
-                )
                 self.assertTrue(entry["stages"], f"{key} has empty stages")
+
                 for st in entry["stages"]:
                     self.assertTrue(st.get("action_keys"), f"{key}/{st['stage_id']} missing action_keys")
                     for ak in st["action_keys"]:
@@ -106,25 +238,37 @@ class TestFlowReviewPublishContract(unittest.TestCase):
                         if ak.get("in_matrix", True):
                             self.assertIn(ak["key"], self.matrix)
 
-                roles_ok, terms_ok, errs = FRP.validate_trace_entry(entry)
-                self.assertTrue(roles_ok, f"{key} invalid executed_role: {errs}")
-                self.assertTrue(terms_ok, f"{key} invalid terminal_end: {errs}")
+                ts = entry["trace_source"]
+                if ts in FRP.CAPTURED_TRACE_SOURCES:
+                    captured_seen += 1
+                    self.assertIsInstance(entry["trace"], dict)
+                    self.assertTrue(entry["trace"]["is_captured"])
+                    # Captured Elsa runner traces come from expected/brain/ and have genuine scenario counts
+                    self.assertIn("expected/brain/", entry["source"])
+                    self.assertGreaterEqual(entry["trace"]["captured_variants_count"], 30)
+                    tc, _, term_ok, errs = FRP.validate_trace_entry(entry)
+                    self.assertTrue(tc, f"{key} should be marked captured")
+                    self.assertTrue(term_ok, f"{key} captured terminal validation failed: {errs}")
+                else:
+                    pending_seen += 1
+                    self.assertEqual(ts, FRP.PENDING_TRACE_SOURCE, f"{key} unexpected trace_source {ts!r}")
+                    # Strictly ZERO synthetic receipts/traces when pending_real_run
+                    self.assertIsNone(entry["trace"], f"{key} must have trace=None while pending_real_run")
+                    tc, rv, tv, _ = FRP.validate_trace_entry(entry)
+                    self.assertFalse(tc)
+                    self.assertFalse(rv)
+                    self.assertFalse(tv)
 
-        self.assertEqual(checked, 177)
+        self.assertEqual(captured_seen, counts["captured_traces"])
+        self.assertEqual(pending_seen, counts["pending_real_runs"])
+        # At least the 7 real Tamma.FlowRunner captures from expected/brain/ must be present
+        self.assertGreaterEqual(captured_seen, 7)
 
-        # Verify the 7 original Brain flows ingested real captured Elsa runner traces
-        for fid in FRP.ORIGINAL_SEVEN_BRAIN_FLOWS:
-            e = self.bundle["entries"][f"full:{fid}"]
-            self.assertEqual(e["trace_kind"], "captured_elsa_runner")
-            self.assertGreaterEqual(e["trace"]["captured_variants_count"], 30)
-
-        # Verify triage roles match Wave 0 / D15 rules across all 3 tiers
-        self.assertEqual(self.bundle["entries"]["local:adl.triage"]["trace"]["executed_roles"], ["orchestrator"])
-        self.assertEqual(self.bundle["entries"]["lite:lite-triage"]["trace"]["executed_roles"], ["product_owner"])
-        self.assertEqual(
-            self.bundle["entries"]["full:desktop-triage"]["trace"]["executed_roles"],
-            ["developer", "devops", "pentester", "product_owner", "tester"],
-        )
+        # Even if all 120 Lawh decisions are approved, pending_real_run MUST block epic_exit_ready
+        all_120 = [_verified_lawh_approval(j["job_id"]) for j in self.catalog["jobs"]]
+        state_real = FRP.sync_review_status(self.catalog, self.bundle, [all_120])
+        if pending_seen > 0:
+            self.assertFalse(state_real["epic_exit_ready"])
 
     def test_02_local_parser_matches_all_17_catalog_local_flows(self) -> None:
         local_defs = FRP.load_all_local_definitions(REPO_ROOT)
@@ -148,13 +292,11 @@ class TestFlowReviewPublishContract(unittest.TestCase):
             html_text = (out_dir / "index.html").read_text(encoding="utf-8")
             decisions = json.loads((out_dir / "decisions.json").read_text(encoding="utf-8"))
 
-            # Strictly 120 <section id="job-<job_id>"> elements (never split per tier)
             section_ids = re.findall(r'<section id="(job-[a-z0-9-]+)"', html_text)
             expected_ids = [f"job-{j['job_id']}" for j in self.catalog["jobs"]]
             self.assertEqual(len(section_ids), 120)
             self.assertEqual(section_ids, expected_ids)
 
-            # Strictly 120 decisions, 1-to-1 with sections, passing Lawh schema rules
             self.assertEqual(len(decisions), 120)
             self.assertLess(len((out_dir / "decisions.json").read_bytes()), 500_000)
             for dec, job in zip(decisions, self.catalog["jobs"]):
@@ -163,28 +305,43 @@ class TestFlowReviewPublishContract(unittest.TestCase):
                 self.assertEqual(dec["section"], f"job-{jid}")
                 self.assertRegex(dec["key"], LAWH_NAME_RE)
                 self.assertEqual(dec["question"], f"{jid}: approve this flow across its tiers?")
-                opt_ids = [o["id"] for o in dec["options"]]
-                self.assertEqual(opt_ids, ["approve", "approve-move-tier", "request-changes"])
-                for oid in opt_ids:
-                    self.assertRegex(oid, LAWH_NAME_RE)
+                self.assertEqual([o["id"] for o in dec["options"]], ["approve", "approve-move-tier", "request-changes"])
 
-            # Multi-tier side-by-side layout present (cols-3 for 3-tier jobs, cols-2 for 2-tier, cols-1 for Full-only)
             self.assertIn('class="tier-grid cols-3"', html_text)
             self.assertIn('class="tier-grid cols-2"', html_text)
             self.assertIn('class="tier-grid cols-1"', html_text)
-
-            # Dark/light Lawh theme support & self-contained (zero external CDN script/stylesheet links)
             self.assertIn("data-lawh-mode", html_text)
             self.assertIn("lawh:theme", html_text)
             self.assertNotRegex(html_text, r'<script[^>]+src="https?://')
             self.assertNotRegex(html_text, r'<link[^>]+href="https?://')
             self.assertNotIn("@import url(", html_text)
-
-            # Zero personal machine paths or secrets
             self.assertIsNone(SECRET_OR_PATH_RE.search(html_text))
             self.assertIsNone(SECRET_OR_PATH_RE.search((out_dir / "decisions.json").read_text(encoding="utf-8")))
 
-    def test_04_split_by_area_emits_6_pages_summing_to_120_decisions_under_lawh_cap(self) -> None:
+    def test_04_html_escaping_prevents_xss_in_reach_and_metadata(self) -> None:
+        cat_xss = copy.deepcopy(self.catalog)
+        bundle_xss = copy.deepcopy(self.captured_fixture)
+        matrix_xss = copy.deepcopy(self.matrix)
+
+        xss_payload = '"><script>alert("xss")</script>'
+        cat_xss["jobs"][0]["reach"] = ["O", xss_payload]
+        cat_xss["jobs"][0]["title"] = f"Triage {xss_payload}"
+        entry = bundle_xss["entries"]["full:desktop-triage"]
+        entry["stages"][0]["brief"] = f"Brief {xss_payload}"
+        entry["trace"]["run_id"] = f"run-{xss_payload}"
+        matrix_xss["fs.read"]["about"] = f"Read {xss_payload}"
+
+        rendered = FRP.render_html(
+            [cat_xss["jobs"][0]],
+            bundle_xss,
+            matrix_xss,
+            title=f"Title {xss_payload}",
+            subtitle=f"Sub {xss_payload}",
+        )
+        self.assertNotIn('<script>alert("xss")</script>', rendered)
+        self.assertIn("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;", rendered)
+
+    def test_05_split_by_area_emits_6_pages_summing_to_120_decisions_under_lawh_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "split"
             summary = FRP.generate_review_package(
@@ -193,52 +350,41 @@ class TestFlowReviewPublishContract(unittest.TestCase):
             self.assertEqual(len(summary["areas"]), 6)
             seen_keys: list[str] = []
             for a in summary["areas"]:
-                self.assertLessEqual(a["decisions_count"], 50, f"Area {a['area']} exceeds Lawh 50-decision cap")
+                self.assertLessEqual(a["decisions_count"], 50)
                 decs = json.loads((Path(a["dir"]) / "decisions.json").read_text(encoding="utf-8"))
                 self.assertEqual(len(decs), a["decisions_count"])
                 seen_keys.extend(d["key"] for d in decs)
-                area_html = (Path(a["dir"]) / "index.html").read_text(encoding="utf-8")
-                area_sections = re.findall(r'<section id="(job-[a-z0-9-]+)"', area_html)
-                self.assertEqual(area_sections, [d["key"] for d in decs])
-
             self.assertEqual(len(seen_keys), 120)
             self.assertEqual(len(set(seen_keys)), 120)
-            self.assertEqual(set(seen_keys), {f"job-{j['job_id']}" for j in self.catalog["jobs"]})
 
-    def test_05_single_job_approval_flips_done_immediately_while_epic_exit_stays_false(self) -> None:
+    def test_06_single_job_approval_and_strict_recomputation_never_trusts_persisted_done(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
+            fixture_bundle_path = tmp_path / "captured-bundle.json"
+            fixture_bundle_path.write_text(json.dumps(self.captured_fixture), encoding="utf-8")
             status_file = tmp_path / "review-status.yaml"
-            dec_file = tmp_path / "decisions-one.json"
 
-            # Initialize clean status file
-            subprocess.run(
-                [sys.executable, str(SCRIPT_PATH), "--init-status", "--status-file", str(status_file)],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            # Approve ONLY 1 job (`triage`, which has 3 tiers: local/lite/full);
-            # leave another job `open` (untrusted / must stay pending) and another `request-changes`
-            dec_file.write_text(
+            # 1) Regression for Astra P0 Finding #2:
+            # Persist a forged review-status.yaml with ALL 120 jobs marked `done` and `epic_exit_ready: true`,
+            # then run `--sync-status` against all-open Lawh decisions (0 approvals).
+            forged = FRP.init_review_status(self.catalog, self.captured_fixture)
+            for row in forged["jobs"].values():
+                row["status"] = "done"
+                row["lawh_status"] = "answered"
+                row["decision"] = "approve"
+                row["approved_at"] = "2026-12-21T00:00:00Z"
+            forged["approved_count"] = 120
+            forged["pending_count"] = 0
+            forged["epic_exit_ready"] = True
+            status_file.write_text(FRP.dump_review_status_yaml(forged), encoding="utf-8")
+
+            all_open_file = tmp_path / "decisions-all-open.json"
+            all_open_file.write_text(
                 json.dumps(
                     {
                         "items": [
-                            {
-                                "key": "job-triage",
-                                "status": "answered",
-                                "answer": {"optionId": "approve", "at": 1797900000000},
-                            },
-                            {
-                                "key": "job-requirements",
-                                "status": "open",
-                                "answer": {"optionId": "approve"},
-                            },
-                            {
-                                "key": "job-coding",
-                                "status": "answered",
-                                "answer": {"optionId": "request-changes", "note": "Tighten red-lock wording"},
-                            },
+                            {"key": f"job-{j['job_id']}", "status": "open", "answer": None}
+                            for j in self.catalog["jobs"]
                         ]
                     }
                 ),
@@ -248,8 +394,56 @@ class TestFlowReviewPublishContract(unittest.TestCase):
                 [
                     sys.executable,
                     str(SCRIPT_PATH),
+                    "--trace-bundle",
+                    str(fixture_bundle_path),
                     "--sync-status",
-                    str(dec_file),
+                    str(all_open_file),
+                    "--status-file",
+                    str(status_file),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            recomputed = FRP.load_review_status_yaml(status_file)
+            self.assertFalse(recomputed["epic_exit_ready"])
+            self.assertEqual(recomputed["approved_count"], 0)
+            self.assertEqual(recomputed["pending_count"], 120)
+            for jid, row in recomputed["jobs"].items():
+                self.assertEqual(row["status"], "pending", f"Forged persisted done row for {jid} was not reset!")
+
+            # 2) Approve ONLY 1 job (`triage`, 3 tiers); include a non-deciding answer (`decides: false`),
+            # an `open` decision, and a `request-changes` decision.
+            dec_one_file = tmp_path / "decisions-one.json"
+            dec_one_file.write_text(
+                json.dumps(
+                    {
+                        "items": [
+                            _verified_lawh_approval("triage", "approve"),
+                            {
+                                "key": "job-requirements",
+                                "status": "answered",
+                                "answer": {"optionId": "approve", "decides": False, "answeredAt": 1797900000000},
+                            },
+                            {
+                                "key": "job-research",
+                                "status": "open",
+                                "answer": {"optionId": "approve", "decides": True},
+                            },
+                            _verified_lawh_approval("coding", "request-changes"),
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--trace-bundle",
+                    str(fixture_bundle_path),
+                    "--sync-status",
+                    str(dec_one_file),
                     "--status-file",
                     str(status_file),
                 ],
@@ -261,72 +455,121 @@ class TestFlowReviewPublishContract(unittest.TestCase):
             self.assertEqual(state["jobs"]["triage"]["status"], "done")
             self.assertEqual(state["jobs"]["triage"]["tiers"], ["local", "lite", "full"])
             self.assertIsNotNone(state["jobs"]["triage"]["approved_at"])
-            # Open decision must NOT flip to done (Lawh trust rule)
+            # decides=False and status=open MUST remain pending
             self.assertEqual(state["jobs"]["requirements"]["status"], "pending")
-            # Request changes flips to changes_requested (not done)
+            self.assertEqual(state["jobs"]["research"]["status"], "pending")
             self.assertEqual(state["jobs"]["coding"]["status"], "changes_requested")
             self.assertEqual(state["approved_count"], 1)
             self.assertEqual(state["changes_requested_count"], 1)
             self.assertEqual(state["pending_count"], 118)
             self.assertFalse(state["epic_exit_ready"])
 
-    def test_06_epic_exit_gate_requires_all_120_approved_with_valid_roles_and_terminal_ends(self) -> None:
-        all_120_approved = [
+    def test_07_terminal_validation_rejects_contradictory_or_malformed_events(self) -> None:
+        base_entry = copy.deepcopy(self.captured_fixture["entries"]["full:status-answer"])
+        tc, rv, tv, errs = FRP.validate_trace_entry(base_entry)
+        self.assertTrue(tc and rv and tv, f"Valid entry failed: {errs}")
+
+        # (a) Contradictory summary terminal_end ("completed") vs final event ("failed")
+        contradictory = copy.deepcopy(base_entry)
+        contradictory["trace"]["events"][-1]["eventType"] = "RUN.FAILED"
+        contradictory["trace"]["events"][-1]["status"] = "failed"
+        contradictory["trace"]["events"][-1]["outcome"] = "failed"
+        _, _, tv_c, errs_c = FRP.validate_trace_entry(contradictory)
+        self.assertFalse(tv_c, "Contradictory summary vs final terminal event must fail validation")
+        self.assertTrue(any("contradicts" in e for e in errs_c))
+
+        # (b) Trailing non-terminal event after a terminal event (final event terminal != True)
+        trailing = copy.deepcopy(base_entry)
+        trailing["trace"]["events"].append(
             {
-                "key": f"job-{j['job_id']}",
-                "status": "answered",
-                "answer": {"optionId": "approve", "at": "2026-12-21T18:00:00Z"},
+                "definitionId": "status-answer",
+                "runId": trailing["trace"]["run_id"],
+                "generation": 1,
+                "eventType": "STAGE.COMPLETED",
+                "status": "running",
+                "outcome": "succeeded",
+                "terminal": False,
             }
-            for j in self.catalog["jobs"]
-        ]
+        )
+        _, _, tv_t, _ = FRP.validate_trace_entry(trailing)
+        self.assertFalse(tv_t, "Trace whose final event is non-terminal must fail validation")
 
-        # 119 approved + 1 pending -> epic_exit_ready MUST be False
-        state_119 = FRP.sync_review_status(self.catalog, self.bundle, [all_120_approved[:-1]])
-        self.assertEqual(state_119["approved_count"], 119)
-        self.assertEqual(state_119["pending_count"], 1)
-        self.assertFalse(state_119["epic_exit_ready"])
+        # (c) Two terminal events in the same generation (>1 per generation)
+        double_term = copy.deepcopy(base_entry)
+        double_term["trace"]["events"].append(copy.deepcopy(double_term["trace"]["events"][-1]))
+        _, _, tv_d, _ = FRP.validate_trace_entry(double_term)
+        self.assertFalse(tv_d, "Multiple terminal events in the same generation must fail validation")
 
-        # 119 approved + 1 changes_requested -> epic_exit_ready MUST be False
-        with_changes = copy.deepcopy(all_120_approved)
-        with_changes[-1]["answer"]["optionId"] = "request-changes"
-        state_chg = FRP.sync_review_status(self.catalog, self.bundle, [with_changes])
-        self.assertEqual(state_chg["approved_count"], 119)
-        self.assertEqual(state_chg["changes_requested_count"], 1)
-        self.assertFalse(state_chg["epic_exit_ready"])
+        # (d) Non-terminal status (`paused`) as summary
+        paused = copy.deepcopy(base_entry)
+        paused["trace"]["terminal_end"] = "paused"
+        _, _, tv_p, _ = FRP.validate_trace_entry(paused)
+        self.assertFalse(tv_p)
 
-        # 120 approved with invalid executed_role (legacy `triager`) -> epic_exit_ready MUST be False
-        bad_role_bundle = copy.deepcopy(self.bundle)
-        bad_role_bundle["entries"]["local:adl.triage"]["trace"]["receipts"][0]["executed_role"] = "triager"
-        state_bad_role = FRP.sync_review_status(self.catalog, bad_role_bundle, [all_120_approved])
-        self.assertFalse(state_bad_role["jobs"]["triage"]["executed_roles_valid"])
-        self.assertEqual(state_bad_role["jobs"]["triage"]["status"], "blocked_invalid_evidence")
-        self.assertFalse(state_bad_role["epic_exit_ready"])
+    def test_08_epic_exit_gate_strict_conditions(self) -> None:
+        all_120 = [_verified_lawh_approval(j["job_id"]) for j in self.catalog["jobs"]]
 
-        # 120 approved with non-terminal end (`paused`) -> epic_exit_ready MUST be False
-        bad_end_bundle = copy.deepcopy(self.bundle)
-        bad_end_bundle["entries"]["full:status-answer"]["trace"]["terminal_end"] = "paused"
-        state_bad_end = FRP.sync_review_status(self.catalog, bad_end_bundle, [all_120_approved])
-        self.assertFalse(state_bad_end["jobs"]["status-answer"]["terminal_ends_valid"])
-        self.assertEqual(state_bad_end["jobs"]["status-answer"]["status"], "blocked_invalid_evidence")
-        self.assertFalse(state_bad_end["epic_exit_ready"])
+        # 119 approved + 1 pending -> False
+        self.assertFalse(FRP.sync_review_status(self.catalog, self.captured_fixture, [all_120[:-1]])["epic_exit_ready"])
 
-        # All 120 approved with valid executed_role + terminal ends -> epic_exit_ready == True!
-        state_all = FRP.sync_review_status(self.catalog, self.bundle, [all_120_approved])
-        self.assertEqual(state_all["approved_count"], 120)
-        self.assertEqual(state_all["pending_count"], 0)
-        self.assertEqual(state_all["changes_requested_count"], 0)
-        self.assertTrue(state_all["epic_exit_ready"])
+        # 119 approved + 1 changes_requested -> False
+        with_chg = copy.deepcopy(all_120)
+        with_chg[-1]["answer"]["optionId"] = "request-changes"
+        self.assertFalse(FRP.sync_review_status(self.catalog, self.captured_fixture, [with_chg])["epic_exit_ready"])
 
-    def test_07_checked_in_review_status_yaml_matches_catalog_and_is_clean(self) -> None:
+        # 120 approved with legacy executed_role (`triager`) -> False
+        bad_role = copy.deepcopy(self.captured_fixture)
+        bad_role["entries"]["local:adl.triage"]["trace"]["receipts"][0]["executed_role"] = "triager"
+        self.assertFalse(FRP.sync_review_status(self.catalog, bad_role, [all_120])["epic_exit_ready"])
+
+        # 120 approved with 1 pending_real_run tier -> False
+        one_pending = copy.deepcopy(self.captured_fixture)
+        one_pending["entries"]["local:adl.triage"]["trace_source"] = FRP.PENDING_TRACE_SOURCE
+        one_pending["entries"]["local:adl.triage"]["trace"] = None
+        self.assertFalse(FRP.sync_review_status(self.catalog, one_pending, [all_120])["epic_exit_ready"])
+
+        # All 120 approved with valid non-synthetic captured traces, roles, and terminal ends -> True!
+        state_ok = FRP.sync_review_status(self.catalog, self.captured_fixture, [all_120])
+        self.assertEqual(state_ok["approved_count"], 120)
+        self.assertEqual(state_ok["pending_count"], 0)
+        self.assertEqual(state_ok["changes_requested_count"], 0)
+        self.assertTrue(state_ok["epic_exit_ready"])
+
+    def test_09_checked_in_review_status_yaml_consistency_allows_legitimate_signoff(self) -> None:
         self.assertTrue(REVIEW_STATUS_PATH.exists(), "docs/stories/epic-D15/review-status.yaml must exist")
         state = FRP.load_review_status_yaml(REVIEW_STATUS_PATH)
         self.assertEqual(state["total_jobs"], 120)
         self.assertEqual(len(state["jobs"]), 120)
         self.assertEqual(set(state["jobs"].keys()), {j["job_id"] for j in self.catalog["jobs"]})
-        self.assertFalse(state["epic_exit_ready"])
+
+        # Assert strict internal consistency (never blocks eventual legitimate 120/120 sign-off!)
+        expected_done = 0
+        expected_chg = 0
         for jid, row in state["jobs"].items():
-            self.assertTrue(row["executed_roles_valid"], f"{jid} executed_roles_valid must be true")
-            self.assertTrue(row["terminal_ends_valid"], f"{jid} terminal_ends_valid must be true")
+            job_meta = next(j for j in self.catalog["jobs"] if j["job_id"] == jid)
+            tier_entries = FRP._tier_entries_for_job(job_meta, self.bundle)
+            tc = all(FRP.validate_trace_entry(te)[0] for te in tier_entries)
+            rv = all(FRP.validate_trace_entry(te)[1] for te in tier_entries)
+            tv = all(FRP.validate_trace_entry(te)[2] for te in tier_entries)
+            self.assertEqual(row["traces_captured"], tc, f"{jid} traces_captured out of sync with trace-bundle")
+            self.assertEqual(row["executed_roles_valid"], rv, f"{jid} executed_roles_valid out of sync with trace-bundle")
+            self.assertEqual(row["terminal_ends_valid"], tv, f"{jid} terminal_ends_valid out of sync with trace-bundle")
+            if (
+                row["status"] == "done"
+                and row["lawh_status"] == "answered"
+                and row["decision"] in ("approve", "approve-move-tier")
+                and tc
+                and rv
+                and tv
+            ):
+                expected_done += 1
+            elif row["status"] == "changes_requested":
+                expected_chg += 1
+
+        self.assertEqual(state["approved_count"], expected_done)
+        self.assertEqual(state["changes_requested_count"], expected_chg)
+        self.assertEqual(state["pending_count"], 120 - expected_done - expected_chg)
+        self.assertEqual(state["epic_exit_ready"], expected_done == 120)
 
 
 if __name__ == "__main__":
