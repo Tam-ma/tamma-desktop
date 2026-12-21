@@ -124,7 +124,8 @@ Shepherd rulings on the re-review at `e1b77291a`:
       cannot drop its `&&` separator and act as an unconditional `unset`.
     - `names_surely_unset_before`'s line-wide drop list now includes `source`, `.`, `eval`,
       `alias`, `shopt`, and `trap` so opaque shell-state commands before `unset` cannot mark a
-      variable read-only or override `unset`.
+      variable read-only or override `unset`, and `sets_unspelled` treats `printf` format
+      specifiers (`%n`), `getopts`, and `let` as indirect variable setters.
     - `rc_env_paths` (`CURL_HOME`, `WGETRC`) and `git_config_files_for_env` (`XDG_CONFIG_HOME`)
       check `env.candidates(name)?` first (so `InheritedEnv::unknown()` stays fail-closed even
       when `HOME`/`USERPROFILE` are unset) and only skip those variables when `shell_homes` is

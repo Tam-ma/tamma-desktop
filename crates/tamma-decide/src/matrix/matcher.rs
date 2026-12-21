@@ -3986,7 +3986,10 @@ fn names_surely_unset_before(parts: &[(String, SegmentSep)]) -> Vec<Vec<String>>
                         && !name.starts_with(|c: char| c.is_ascii_digit())
                         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
             }),
-            "printf" => ws[i + 1..].iter().any(|a| a.starts_with("-v")),
+            "printf" => ws[i + 1..]
+                .iter()
+                .any(|a| a.starts_with("-v") || a.contains('%')),
+            "getopts" | "let" => true,
             "unset" => false,
             b => super::normalize::FOLDER_OPAQUE.contains(&b),
         })
