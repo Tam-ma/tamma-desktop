@@ -964,6 +964,10 @@ pub struct Classification {
 /// not know. The part fails closed: it asks at every dial value and counts as a failure.
 pub const ACTION_MISSING: &str = "ACTION.MISSING";
 
+/// The action a classification fails closed as when it can't name the call: a check that
+/// stopped (out of time, over its budget) or a call no rule knows. It asks at every dial value.
+pub const UNKNOWN_ACTION: &str = "unknown";
+
 /// The action id for a shell structure that cannot be reduced to known parts.
 pub const SHELL_OPAQUE: &str = "shell.opaque";
 
@@ -1512,7 +1516,7 @@ fn unknown_classification(parts: u16) -> Classification {
     traits.insert(ActionTrait::UnknownAction);
     traits.insert(ActionTrait::AlwaysHuman);
     Classification {
-        action_id: "unknown".to_owned(),
+        action_id: UNKNOWN_ACTION.to_owned(),
         about: "Unknown action".to_owned(),
         level: ALWAYS_HUMAN,
         shipped_level: ALWAYS_HUMAN,
@@ -6483,7 +6487,7 @@ fn classify_bash(
     // Why the reader left the script unread, for an opaque part of the older reading it keeps.
     let mut reader_cause = None;
     if let Some((action_id, part, reason, cause)) = unsupported {
-        if whole.level < ALWAYS_HUMAN || whole.action_id == "unknown" {
+        if whole.level < ALWAYS_HUMAN || whole.action_id == UNKNOWN_ACTION {
             let opaque = cause.map(|c| (c, Some(command)));
             return unreadable_opaque(matrix, resolver, action_id, part, reason, opaque);
         }
@@ -7667,7 +7671,7 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
     });
     let shape_subcommand_given = shape.subcommand.is_some();
     let fallback = matches!(cls.matched_by, MatchedBy::Fallback)
-        && (is_r3_fallback_action(&cls.action_id) || cls.action_id == "unknown");
+        && (is_r3_fallback_action(&cls.action_id) || cls.action_id == UNKNOWN_ACTION);
     // An env prefix or an elevated wrapper disqualifies the map but is not opaque: it keeps the
     // fallback's own level. Only text the pass cannot read (eval, `sh -c "$X"`, grammar it
     // refuses) is `shell.opaque`.
@@ -7680,7 +7684,7 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
             .action_by_id(SHELL_OPAQUE)
             .map_or(cls.level, |a| a.level)
             .max(cls.level);
-        let id = if lvl > cls.level || cls.action_id != "unknown" {
+        let id = if lvl > cls.level || cls.action_id != UNKNOWN_ACTION {
             SHELL_OPAQUE.to_owned()
         } else {
             cls.action_id.clone()
@@ -7695,7 +7699,7 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
         )
     {
         (cls.action_id.clone(), cls.level, ACTION_MISSING.to_owned())
-    } else if cls.action_id == "unknown" {
+    } else if cls.action_id == UNKNOWN_ACTION {
         // Where it runs or what it touches is unknown (a `cd` to a computed folder): 101.
         (cls.action_id.clone(), cls.level, "unknown".to_owned())
     } else if fallback {

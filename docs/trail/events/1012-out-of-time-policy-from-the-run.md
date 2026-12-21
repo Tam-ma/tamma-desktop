@@ -37,6 +37,15 @@ was.
   Otherwise one hold writes two escalation rows.
 - Retry only when time alone refuses, and only when the first try had less than the full
   budget. A rule or secret refusal doesn't need a second look.
+- A late check names its call `unknown` (`UNKNOWN_ACTION`, level 101), and that is not
+  `is_unknown()`. A hold has to put a late read as the read it is (`fs.read`). Otherwise the
+  held recorder refuses `unknown` with no card. A floor has to count `unknown` as a possible
+  write.
+- Pick a test input that really reaches the route. `sed -i` and `rm -rf` never run out of
+  time; only commands that follow links through a folder do. The old inputs tested a
+  precondition that never held.
+- A test answering a card for a dry run races the run's own end, because answering drives
+  the run. Keep the run live with a drive that changes nothing, and assert that it does.
 
 ## Keep doing
 Keep the policy (what to do on a time-out) in the run's flow parameters, and keep the floors

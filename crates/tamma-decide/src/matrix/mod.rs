@@ -76,7 +76,7 @@ pub use matcher::{
     shell_parts, shell_plain_list, shell_without_data_heredocs, strip_shell_wrappers,
     Classification, FactSet, MatchContext, NetEffects, OpaqueCause, OutOfTime, PartDecision,
     ShellCheckResult, ShellPart, StrippedShellWrappers, ToolCall, ACTION_MISSING, REMOTE_NAME,
-    SHELL_OPAQUE,
+    SHELL_OPAQUE, UNKNOWN_ACTION,
 };
 pub use normalize::assignment_is_local as is_safe_local_var_name;
 pub use risky_services::{

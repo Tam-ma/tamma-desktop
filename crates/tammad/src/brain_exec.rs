@@ -2907,7 +2907,7 @@ fn decide_outside_allowlist_call(
                 } else if hold_instead(&classified, out_of_time) {
                     call_out_of_time = out_of_time;
                     (
-                        winning.action_id,
+                        held_action(request, winning.action_id),
                         Some(tamma_decide::decision::ALWAYS_HUMAN),
                         OUT_OF_TIME_HOLD_TITLE,
                     )
@@ -3095,10 +3095,10 @@ fn decide_tool_call_with_preclassified(
         (on_time_out == OnTimeOut::Hold
             && may_put_to_person(policy.worktree_edits, request, &classified.request))
         .then(|| {
-            let action = tamma_decide::decision::DecisionModule::with_rules(policy.dial)
+            let named = tamma_decide::decision::DecisionModule::with_rules(policy.dial)
                 .preview(&classified.request)
                 .action_id;
-            (action, check)
+            (held_action(request, named), check)
         })
     };
     // A shell call whose command Tamma cannot read (any harness's shell tool) runs nothing it
@@ -3962,35 +3962,47 @@ fn should_retry(
 }
 
 /// Whether a call refused only because a check ran out of time ([`time_is_why`]: nothing
-/// else refuses it) may be put to a person when the run says to hold it: never a write on a
-/// step that does not allow writes. The other floors (a secret, a rule, the floor, a refused
-/// entry, a changed check) already make the refusal not time's. Both paths ask this.
+/// else refuses it) may be put to a person when the run says to hold it: never one that may
+/// write on a step that does not allow writes. A file read, search or listing by its tool
+/// alone never writes; any other call may, when the rules name it a write or can't name it at
+/// all ([`may_write`]). The other floors (a secret, a rule, the floor, a refused entry, a
+/// changed check) already make the refusal not time's. Both paths ask this.
 fn may_put_to_person(
     step_allows_writes: bool,
     request: &ApprovalRequest,
     decision: &tamma_decide::decision::DecisionRequest,
 ) -> bool {
-    step_allows_writes || !call_writes(request, decision)
+    step_allows_writes || tamma_providers::driver::reads_files_only(request) || !may_write(decision)
 }
 
-/// Whether `request` writes: a write tool, or a part the rules class as a write, delete, or
-/// config or dependency change (as a held call's write boundary reads it).
-fn call_writes(
-    request: &ApprovalRequest,
-    decision: &tamma_decide::decision::DecisionRequest,
-) -> bool {
-    let writes = |action: &str| {
-        action.starts_with("fs.write")
-            || action.starts_with("fs.delete")
-            || action.starts_with("config.")
-            || action.starts_with("deps.")
-    };
-    matches!(
-        tamma_providers::tool_actions::canonical(request)
-            .tool_name
-            .as_str(),
-        "Write" | "Edit" | "MultiEdit" | "apply_patch"
-    ) || decision.action.all_entries().any(|e| writes(&e.action_id))
+/// Whether the rules' classification may write: an entry that writes, deletes, or changes a
+/// config or the dependencies, or one they could not name. A check that stopped fails closed
+/// as [`tamma_decide::matrix::UNKNOWN_ACTION`] in place of what the call is, so a copy whose
+/// walk ran out of time (`cp -rL`) is named nothing. A file tool's check walks nothing and
+/// never runs out of time, so its own name needs no check here.
+fn may_write(decision: &tamma_decide::decision::DecisionRequest) -> bool {
+    decision.action.all_entries().any(|e| {
+        e.action_id.starts_with("fs.write")
+            || e.action_id.starts_with("fs.delete")
+            || e.action_id.starts_with("config.")
+            || e.action_id.starts_with("deps.")
+            || e.action_id == tamma_decide::matrix::UNKNOWN_ACTION
+    })
+}
+
+/// The action a call held because its check ran out of time is put to a person as: what the
+/// rules name it. A check that stopped fails closed as
+/// [`tamma_decide::matrix::UNKNOWN_ACTION`], which no person can be asked about; a file read,
+/// search or listing by its tool alone is then the read it is, `fs.read`, as the rules name it
+/// once its check finishes.
+fn held_action(request: &ApprovalRequest, named: String) -> String {
+    if named == tamma_decide::matrix::UNKNOWN_ACTION
+        && tamma_providers::driver::reads_files_only(request)
+    {
+        "fs.read".to_owned()
+    } else {
+        named
+    }
 }
 
 /// The card title of a call held for a person because a check of it ran out of time.

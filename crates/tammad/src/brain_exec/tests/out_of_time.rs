@@ -275,8 +275,19 @@ fn run_with(w: &World, tool_checks: Option<serde_json::Value>) -> WorkflowRow {
     }
     let started = w.wf.workflow_start(start, "desktop").unwrap();
     assert_eq!(started["status"], "running", "{started}");
-    w.wf.workflow_row(started["workflow_id"].as_str().unwrap())
-        .unwrap()
+    let id = started["workflow_id"].as_str().unwrap();
+    // Answering a card drives its run, and a driven dry run finishes; an answer to a run that
+    // has finished is refused. While its step runs, a run's own drive holds it: here a run
+    // waiting on its requirements stands for that, so a drive leaves it running.
+    let conn = rusqlite::Connection::open(&w.workflows_db).unwrap();
+    conn.execute(
+        "UPDATE workflows SET params = json_set(params, '$.requirements', json_object('state', 'gathering'))
+         WHERE workflow_id = ?1",
+        [id],
+    )
+    .unwrap();
+    assert_eq!(w.wf.drive(id).unwrap(), "waiting");
+    w.wf.workflow_row(id).unwrap()
 }
 
 /// `step` with its matcher budget `budget`, the retry's included.
@@ -433,15 +444,13 @@ fn decisions(w: &World) -> usize {
     .unwrap() as usize
 }
 
-/// A file write in `repo`, with the `Write` tool.
-fn write_file(repo: &std::path::Path) -> ApprovalRequest {
-    ApprovalRequest {
-        request_id: "r".into(),
-        tool_name: "Write".into(),
-        input: serde_json::json!({"file_path": repo.join("notes.txt"), "content": "x\n"}),
-        tool_use_id: None,
-        suggestions: None,
-        tool_set: None,
+/// Gives `repo` a folder `big` with more entries than the link walk reads the clock at (every
+/// 256): a command that follows links through it (`cp -rL`, `chmod -R -L`) runs out of time
+/// when its walk has none. A file tool's check walks nothing, so it never runs out of time.
+fn with_a_big_folder(repo: &std::path::Path) {
+    std::fs::create_dir_all(repo.join("big")).unwrap();
+    for i in 0..300 {
+        std::fs::write(repo.join(format!("big/f{i}.txt")), "x\n").unwrap();
     }
 }
 
@@ -455,6 +464,21 @@ fn writes(step: &BrainStepApprovals, repo: &std::path::Path, call: &ApprovalRequ
                 .any(|kind| e.action_id.starts_with(kind))
         }),
         "{:?} holds no write: {:?}",
+        call.input,
+        late.request.action
+    );
+}
+
+/// Asserts that the late classification of `call` names nothing: a check that stopped failed
+/// closed as `unknown`.
+fn unnamed(step: &BrainStepApprovals, repo: &std::path::Path, call: &ApprovalRequest) {
+    let late = out_of_time(&step.policy).classify("", "", Some(repo), call);
+    assert!(
+        late.request
+            .action
+            .all_entries()
+            .all(|e| e.action_id == tamma_decide::matrix::UNKNOWN_ACTION),
+        "{:?} is named: {:?}",
         call.input,
         late.request.action
     );
@@ -699,16 +723,32 @@ async fn a_held_call_the_run_says_to_hold_is_put_to_a_person() {
 async fn hold_never_puts_a_write_to_a_person_on_a_step_that_does_not_write() {
     let w = world().await;
     let (_dir, repo) = node_repo();
-    std::fs::write(repo.join("notes.txt"), "a\n").unwrap();
+    with_a_big_folder(&repo);
     let run = run_with(&w, Some(serde_json::json!({"on_time_out": "hold"})));
     let workflow_id = run.workflow_id.clone();
-    // A shell write, and the tool that writes (the write floor's two halves).
-    for call in [bash("sed -i s/a/b/ notes.txt"), write_file(&repo)] {
+    // A write the late check still names (`chmod -R -L` through a folder whose walk ran out
+    // of time is a write outside the run), and one it can't name (`cp -rL`: the walk that ran
+    // out of time leaves only `unknown`, which may be a write).
+    for (call, named) in [
+        (bash("chmod -R -L 644 big"), true),
+        (bash("cp -rL big out"), false),
+    ] {
         let step = read_only(with_budget(step(&w, &repo, Some(run.clone())), NO_TIME));
-        writes(&step, &repo, &call);
+        if named {
+            writes(&step, &repo, &call);
+        } else {
+            unnamed(&step, &repo, &call);
+        }
         only_time_refuses(&step, &repo, &call);
         let gate_ctx = late_gate(&step, &repo, &call);
         let gate = tamma_providers::driver::ApprovalGate::new();
+        // Refused as what it is: a call whose check ran out of time, not one the rules forbid.
+        let time_ran_out = out_of_time_refusal(
+            step.policy
+                .classify("", "", Some(&repo), &call)
+                .out_of_time
+                .expect("the late check did not run out of time"),
+        );
 
         let ((judged, _), judged_gated) = tokio::task::block_in_place(|| {
             super::shell_approvals::watching_gates(&w.wf, &workflow_id, &step.cancel, || {
@@ -720,7 +760,14 @@ async fn hold_never_puts_a_write_to_a_person_on_a_step_that_does_not_write() {
             "{}: a write on a read-only step was put to a person",
             call.tool_name
         );
-        assert!(!judged.is_allow());
+        assert_eq!(
+            judged,
+            ApprovalDecision::Deny {
+                reason: time_ran_out.clone()
+            },
+            "{}",
+            call.tool_name
+        );
         let ((held, _), held_gated) = tokio::task::block_in_place(|| {
             super::shell_approvals::watching_gates(&w.wf, &workflow_id, &step.cancel, || {
                 step.decide_outside_allowlist_with_gate_ctx(
@@ -736,7 +783,14 @@ async fn hold_never_puts_a_write_to_a_person_on_a_step_that_does_not_write() {
             "{}: a held write on a read-only step was put to a person",
             call.tool_name
         );
-        assert!(!held.is_allow());
+        assert_eq!(
+            held,
+            ApprovalDecision::Deny {
+                reason: time_ran_out
+            },
+            "{}",
+            call.tool_name
+        );
     }
 }
 
@@ -746,16 +800,18 @@ async fn hold_checks_again_first_and_a_finished_check_that_refuses_stands() {
     let (_dir, repo) = node_repo();
     let run = run_with(&w, Some(serde_json::json!({"on_time_out": "hold"})));
     let workflow_id = run.workflow_id.clone();
-    // Out of the step's bounds once checked; late, only time refuses it. Were hold to ask
-    // before checking again, it would be put to a person.
-    let call = bash("rm -rf ../other");
+    // Out of the step's bounds once checked (a copy outside the run); late, only time refuses
+    // it (its link walk ran out of time). Were hold to ask before checking again, it would be
+    // put to a person.
+    with_a_big_folder(&repo);
+    let call = bash("cp -rL big ../other");
     let judging = with_budget(step(&w, &repo, Some(run.clone())), ALL_THE_TIME);
     only_time_refuses(&judging, &repo, &call);
     let with_time = judging.policy.classify("", "", Some(&repo), &call);
     assert_eq!(with_time.out_of_time, None);
     assert!(
         super::super::bounded_classification(&judging.policy, Some(&repo), &call).is_none(),
-        "`rm -rf ../other` is in the step's bounds"
+        "`cp -rL big ../other` is in the step's bounds"
     );
     let gate_ctx = late_gate(&judging, &repo, &call);
     let gate = tamma_providers::driver::ApprovalGate::new();
