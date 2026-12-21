@@ -767,6 +767,8 @@ fn held_tool_call_storage_error_stops_automatic_approvals_until_a_write_succeeds
 struct EscalatingHeldHandler {
     wf: Arc<tamma_workflows::service::Workflows>,
     row: WorkflowRow,
+    /// Told when the worker's decision has returned: it has written everything it will.
+    done: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl tamma_providers::driver::ApprovalHandler for EscalatingHeldHandler {
@@ -796,7 +798,7 @@ impl tamma_providers::driver::ApprovalHandler for EscalatingHeldHandler {
             deadline: None,
             decision_key: Some(gate.decision_key()),
         };
-        match self.wf.authorize_held_tool_call_with_commit(
+        let decided = match self.wf.authorize_held_tool_call_with_commit(
             Some(&self.row),
             &call,
             || gate.is_timed_out(),
@@ -813,7 +815,11 @@ impl tamma_providers::driver::ApprovalHandler for EscalatingHeldHandler {
                 tamma_providers::driver::ApprovalDecision::deny("error"),
                 false,
             ),
+        };
+        if let Some(done) = &self.done {
+            let _ = done.send(());
         }
+        decided
     }
 
     fn recover_committed_decision(
@@ -847,11 +853,16 @@ fn held_tool_call_timeout_cancels_worker_and_closes_bookmark_preventing_late_acc
         .unwrap();
     let row = start_running_workflow(&h, &wf);
 
+    let (worker_done, worker_finished) = std::sync::mpsc::channel();
+    // The worker must open its bookmark and task before the caller times out (the ask is
+    // rolled back when the caller already gave up): 1 s is a generous floor for that on a slow
+    // runner, never a measured bound. The worker polls every 15 ms, so the test stays quick.
     let exec = tamma_providers::driver::TurnExecutionContext::default()
-        .with_approval_timeout(std::time::Duration::from_millis(80))
+        .with_approval_timeout(std::time::Duration::from_secs(1))
         .with_approvals(Arc::new(EscalatingHeldHandler {
             wf: Arc::clone(&wf),
             row: row.clone(),
+            done: Some(worker_done),
         }));
     let req = tamma_providers::driver::ApprovalRequest {
         request_id: "r-timeout".into(),
@@ -872,6 +883,13 @@ fn held_tool_call_timeout_cancels_worker_and_closes_bookmark_preventing_late_acc
         !decision.is_allow(),
         "timed-out escalation must deny: {decision:?}"
     );
+
+    // The caller answers at its timeout; the worker cancels the task and closes the bookmark on
+    // its own thread, possibly after. Read what it left once it has returned, not after a guess
+    // at how long a slow runner takes.
+    worker_finished
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the worker never finished");
 
     // The action bookmark must now be closed and its pending task cancelled so no late accept can land.
     let inbox = wf
@@ -1098,6 +1116,7 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
             .with_approvals(Arc::new(EscalatingHeldHandler {
                 wf: Arc::clone(&wf),
                 row: row.clone(),
+                done: None,
             }));
 
         let wf_accepter = Arc::clone(&wf);
@@ -1584,6 +1603,7 @@ fn held_tool_call_blocked_outbox_sink_returns_committed_decision_before_event_de
         .with_approvals(Arc::new(EscalatingHeldHandler {
             wf: Arc::clone(&wf),
             row: row.clone(),
+            done: None,
         }));
 
     let wf_accepter = Arc::clone(&wf);
@@ -2235,13 +2255,24 @@ fn held_tool_call_rollback_escalation_does_not_publish_task_after_timeout() {
     );
 }
 
-/// R6-P1-5: Even if a durable recovery read itself blocks synchronously for 1,200 ms, the caller
-/// MUST return at its single absolute recovery deadline (e.g. 75 ms + 50 ms + 250 ms = 375 ms)
-/// and discard the late result rather than waiting 1.2 s.
+/// R6-P1-5: Even if a durable recovery read never answers, the caller MUST return at its single
+/// absolute recovery deadline and discard the late result. This test proves that order only
+/// (the caller answers while the read is still held); the deadline's length (the commit grace
+/// plus 250 ms) is pinned with no clock by `driver::streaming_tests::
+/// a_recovery_read_ends_250_ms_after_the_commit_grace`.
 #[test]
 fn held_tool_call_bounded_recovery_discards_slow_reader_query_at_deadline() {
-    struct SlowReaderRecoveryHandler;
-    impl tamma_providers::driver::ApprovalHandler for SlowReaderRecoveryHandler {
+    use std::sync::mpsc;
+    use std::sync::Mutex;
+
+    /// A worker that claims WORKER_WON and a recovery read that never answers until the test
+    /// lets them: the caller must answer at its deadline while both are still held.
+    struct HeldReaderRecoveryHandler {
+        worker_release: Mutex<mpsc::Receiver<()>>,
+        reader_started: mpsc::Sender<()>,
+        reader_release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl tamma_providers::driver::ApprovalHandler for HeldReaderRecoveryHandler {
         fn decide(
             &self,
             _req: &tamma_providers::driver::ApprovalRequest,
@@ -2255,10 +2286,9 @@ fn held_tool_call_bounded_recovery_discards_slow_reader_query_at_deadline() {
             _violation: &tamma_providers::tool_allowlist::AllowlistViolation,
             gate: &tamma_providers::driver::ApprovalGate,
         ) -> (tamma_providers::driver::ApprovalDecision, bool) {
-            // Claim WORKER_WON and stall past approval_timeout + worker_commit_grace so the
-            // caller enters durable recovery.
+            // Claim WORKER_WON and hold so the caller enters durable recovery.
             assert!(gate.try_claim_worker());
-            std::thread::sleep(std::time::Duration::from_millis(1200));
+            let _ = self.worker_release.lock().unwrap().recv();
             (tamma_providers::driver::ApprovalDecision::AllowOnce, false)
         }
 
@@ -2268,16 +2298,26 @@ fn held_tool_call_bounded_recovery_discards_slow_reader_query_at_deadline() {
             _gate: &tamma_providers::driver::ApprovalGate,
             _deadline: Instant,
         ) -> Option<(tamma_providers::driver::ApprovalDecision, bool)> {
-            // Simulate a slow synchronous SQLite read taking 1,150 ms.
-            std::thread::sleep(std::time::Duration::from_millis(1150));
+            // A synchronous SQLite read that is still running when the caller's deadline passes.
+            let _ = self.reader_started.send(());
+            let _ = self.reader_release.lock().unwrap().recv();
             Some((tamma_providers::driver::ApprovalDecision::AllowOnce, false))
         }
     }
 
+    let (release_worker, worker_release) = mpsc::channel();
+    let (reader_started_tx, reader_started) = mpsc::channel();
+    let (release_reader, reader_release) = mpsc::channel();
+    // The approval timeout only has to outlast the worker thread's start, so the worker claims
+    // first and the caller takes the recovery path; 1 s is a generous floor for that.
     let exec = tamma_providers::driver::TurnExecutionContext::default()
-        .with_approval_timeout(std::time::Duration::from_millis(75))
+        .with_approval_timeout(std::time::Duration::from_secs(1))
         .with_worker_commit_grace(std::time::Duration::from_millis(50))
-        .with_approvals(Arc::new(SlowReaderRecoveryHandler));
+        .with_approvals(Arc::new(HeldReaderRecoveryHandler {
+            worker_release: Mutex::new(worker_release),
+            reader_started: reader_started_tx,
+            reader_release: Mutex::new(reader_release),
+        }));
     let req = tamma_providers::driver::ApprovalRequest {
         request_id: "r-slow-reader".into(),
         tool_name: "Read".into(),
@@ -2292,17 +2332,30 @@ fn held_tool_call_bounded_recovery_discards_slow_reader_query_at_deadline() {
         allowed_tools: vec![],
     };
 
-    let t0 = Instant::now();
-    let decision = exec.decide_outside_allowlist(&req, &violation);
-    let wall = t0.elapsed();
-    assert!(
-        !decision.is_allow(),
-        "late slow-reader result must be discarded as Deny: {decision:?}"
+    let (decided_tx, decided) = mpsc::channel();
+    let caller = std::thread::spawn(move || {
+        let _ = decided_tx.send(exec.decide_outside_allowlist(&req, &violation));
+    });
+    // The caller answers while the worker and the recovery read are both still held: it never
+    // waits for a slow reader. 60 s is only a floor for a hung caller.
+    let decision = decided
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the caller waited for the held recovery read");
+    // The recovery read was tried (its thread may start after the caller answered: either way
+    // the caller did not wait for it).
+    reader_started
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the caller never tried durable recovery");
+    assert_eq!(
+        decision,
+        tamma_providers::driver::ApprovalDecision::deny(
+            "approval worker did not deliver committed decision"
+        ),
+        "a recovery read still running at the deadline must be discarded as Deny"
     );
-    assert!(
-        wall < std::time::Duration::from_millis(550),
-        "375 ms budget incl. recovery must NOT wait 1.15 s for slow reader (took {wall:?})"
-    );
+    let _ = release_reader.send(());
+    let _ = release_worker.send(());
+    caller.join().unwrap();
 }
 
 /// R6-P2-6: If a caller times out DURING `create_task` inside the escalation transaction, the
@@ -2348,6 +2401,7 @@ fn held_tool_call_slow_task_insert_rolls_back_when_caller_times_out_during_creat
         .with_approvals(Arc::new(EscalatingHeldHandler {
             wf: Arc::clone(&wf),
             row: row.clone(),
+            done: None,
         }));
     let req = tamma_providers::driver::ApprovalRequest {
         request_id: "r-slow-task-insert".into(),
