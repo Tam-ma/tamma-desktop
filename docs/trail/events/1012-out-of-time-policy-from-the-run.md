@@ -30,6 +30,13 @@ was.
   refusal caught.
 - A test-only matcher budget (`ReadPolicy::walk_budget`, test fixtures only) makes "the
   retry runs out too" and "the retry finishes" deterministic, with no load or sleep.
+- A test budget has to reach every matcher context a classification builds. The shell
+  context took only the gate's cap, so a "no time at all" budget still let the retry finish.
+  One helper (`limit_walks`) now sets both.
+- Routing an ask that the recorder already audited must name that audit, not emit its own.
+  Otherwise one hold writes two escalation rows.
+- Retry only when time alone refuses, and only when the first try had less than the full
+  budget. A rule or secret refusal doesn't need a second look.
 
 ## Keep doing
 Keep the policy (what to do on a time-out) in the run's flow parameters, and keep the floors

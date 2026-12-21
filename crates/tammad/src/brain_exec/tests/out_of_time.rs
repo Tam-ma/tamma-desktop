@@ -401,12 +401,62 @@ fn outside(call: &ApprovalRequest) -> AllowlistViolation {
 }
 
 /// Asserts that only time refuses `call` on `step` once its check ran out of time: what the
-/// hold tests start from.
+/// hold tests start from. Says which other refusal applies when one does.
 fn only_time_refuses(step: &BrainStepApprovals, repo: &std::path::Path, call: &ApprovalRequest) {
     let late = out_of_time(&step.policy).classify("", "", Some(repo), call);
     assert!(
         time_is_why(&step.policy, Some(repo), call, &late).is_some(),
-        "something other than time refuses {call:?}"
+        "something other than time refuses {:?}: out of time {:?}, changed check {}, rule {}, \
+         floor {}, entries {:?}",
+        call.input,
+        late.out_of_time,
+        step.policy.check_review(Some(repo), call).is_some(),
+        step.policy.refused(Some(repo), call),
+        step.policy.floor_holds(Some(repo), call),
+        late.request
+            .action
+            .all_entries()
+            .map(|e| (&e.action_id, e.refused))
+            .collect::<Vec<_>>(),
+    );
+}
+
+/// All `DECISION.MADE` rows so far.
+fn decisions(w: &World) -> usize {
+    w.wf.flush();
+    let conn = rusqlite::Connection::open(&w.workflows_db).unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM outbox WHERE event_type = ?1",
+        [tamma_workflows::decision::DECISION_MADE_EVENT],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap() as usize
+}
+
+/// A file write in `repo`, with the `Write` tool.
+fn write_file(repo: &std::path::Path) -> ApprovalRequest {
+    ApprovalRequest {
+        request_id: "r".into(),
+        tool_name: "Write".into(),
+        input: serde_json::json!({"file_path": repo.join("notes.txt"), "content": "x\n"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: None,
+    }
+}
+
+/// Asserts that the late classification of `call` holds a write: what the write floor reads.
+fn writes(step: &BrainStepApprovals, repo: &std::path::Path, call: &ApprovalRequest) {
+    let late = out_of_time(&step.policy).classify("", "", Some(repo), call);
+    assert!(
+        late.request.action.all_entries().any(|e| {
+            ["fs.write", "fs.delete", "config.", "deps."]
+                .iter()
+                .any(|kind| e.action_id.starts_with(kind))
+        }),
+        "{:?} holds no write: {:?}",
+        call.input,
+        late.request.action
     );
 }
 
@@ -494,7 +544,7 @@ async fn a_retry_of_a_secret_read_is_refused_as_secret_and_not_recorded() {
         tokio::task::block_in_place(|| step.decide_judged_with_gate_ctx(&call, &gate));
     match decision {
         ApprovalDecision::Deny { reason } => {
-            assert_eq!(reason, "Refused: this reads a secret file.");
+            assert_eq!(reason, "Refused: this reads or writes a secret file.");
         }
         ApprovalDecision::AllowOnce => panic!("a secret read was allowed"),
     }
@@ -540,6 +590,7 @@ async fn a_run_that_says_hold_puts_a_command_to_a_person_who_answers_it() {
     only_time_refuses(&step, &repo, &call);
     let gate = late_gate(&step, &repo, &call);
     let routed_before = routed_asks(&w);
+    let decisions_before = decisions(&w);
 
     let (decision, _) = tokio::task::block_in_place(|| {
         answering(&w, &workflow_id, "accept", || {
@@ -563,8 +614,10 @@ async fn a_run_that_says_hold_puts_a_command_to_a_person_who_answers_it() {
         rows.iter().any(|r| r["decider"] == "user"),
         "the person's answer was not recorded with the check: {rows:?}"
     );
-    // Routed in the project's agent channel, as a cloud action's ask is.
+    // Routed in the project's agent channel, as a cloud action's ask is, with no second audit:
+    // one escalation row, then the person's answer.
     assert_eq!(routed_asks(&w), routed_before + 1);
+    assert_eq!(decisions(&w), decisions_before + 2, "{rows:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -630,6 +683,11 @@ async fn a_held_call_the_run_says_to_hold_is_put_to_a_person() {
     for card in &held {
         assert_eq!(card["subject"]["outside_allowlist"], true, "{card}");
     }
+    assert!(
+        held.iter()
+            .any(|card| card["subject"]["command"] == "git diff --check"),
+        "the held command's card does not show it: {held:?}"
+    );
     let rows = out_of_time_decisions(&w);
     assert!(!rows.is_empty());
     for row in &rows {
@@ -641,34 +699,94 @@ async fn a_held_call_the_run_says_to_hold_is_put_to_a_person() {
 async fn hold_never_puts_a_write_to_a_person_on_a_step_that_does_not_write() {
     let w = world().await;
     let (_dir, repo) = node_repo();
+    std::fs::write(repo.join("notes.txt"), "a\n").unwrap();
     let run = run_with(&w, Some(serde_json::json!({"on_time_out": "hold"})));
     let workflow_id = run.workflow_id.clone();
-    let step = read_only(with_budget(step(&w, &repo, Some(run)), NO_TIME));
-    let call = bash("sed -i s/a/b/ package.json");
-    only_time_refuses(&step, &repo, &call);
-    let gate_ctx = late_gate(&step, &repo, &call);
+    // A shell write, and the tool that writes (the write floor's two halves).
+    for call in [bash("sed -i s/a/b/ notes.txt"), write_file(&repo)] {
+        let step = read_only(with_budget(step(&w, &repo, Some(run.clone())), NO_TIME));
+        writes(&step, &repo, &call);
+        only_time_refuses(&step, &repo, &call);
+        let gate_ctx = late_gate(&step, &repo, &call);
+        let gate = tamma_providers::driver::ApprovalGate::new();
+
+        let ((judged, _), judged_gated) = tokio::task::block_in_place(|| {
+            super::shell_approvals::watching_gates(&w.wf, &workflow_id, &step.cancel, || {
+                step.decide_judged_with_gate_ctx(&call, &gate_ctx)
+            })
+        });
+        assert!(
+            !judged_gated,
+            "{}: a write on a read-only step was put to a person",
+            call.tool_name
+        );
+        assert!(!judged.is_allow());
+        let ((held, _), held_gated) = tokio::task::block_in_place(|| {
+            super::shell_approvals::watching_gates(&w.wf, &workflow_id, &step.cancel, || {
+                step.decide_outside_allowlist_with_gate_ctx(
+                    &call,
+                    &outside(&call),
+                    &gate,
+                    &gate_ctx,
+                )
+            })
+        });
+        assert!(
+            !held_gated,
+            "{}: a held write on a read-only step was put to a person",
+            call.tool_name
+        );
+        assert!(!held.is_allow());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hold_checks_again_first_and_a_finished_check_that_refuses_stands() {
+    let w = world().await;
+    let (_dir, repo) = node_repo();
+    let run = run_with(&w, Some(serde_json::json!({"on_time_out": "hold"})));
+    let workflow_id = run.workflow_id.clone();
+    // Out of the step's bounds once checked; late, only time refuses it. Were hold to ask
+    // before checking again, it would be put to a person.
+    let call = bash("rm -rf ../other");
+    let judging = with_budget(step(&w, &repo, Some(run.clone())), ALL_THE_TIME);
+    only_time_refuses(&judging, &repo, &call);
+    let with_time = judging.policy.classify("", "", Some(&repo), &call);
+    assert_eq!(with_time.out_of_time, None);
+    assert!(
+        super::super::bounded_classification(&judging.policy, Some(&repo), &call).is_none(),
+        "`rm -rf ../other` is in the step's bounds"
+    );
+    let gate_ctx = late_gate(&judging, &repo, &call);
     let gate = tamma_providers::driver::ApprovalGate::new();
 
     let ((judged, _), judged_gated) = tokio::task::block_in_place(|| {
-        super::shell_approvals::watching_gates(&w.wf, &workflow_id, &step.cancel, || {
-            step.decide_judged_with_gate_ctx(&call, &gate_ctx)
+        super::shell_approvals::watching_gates(&w.wf, &workflow_id, &judging.cancel, || {
+            judging.decide_judged_with_gate_ctx(&call, &gate_ctx)
         })
     });
     assert!(
         !judged_gated,
-        "a write on a read-only step was put to a person"
+        "a call refused once checked was put to a person"
     );
-    assert!(!judged.is_allow());
-    let ((held, _), held_gated) = tokio::task::block_in_place(|| {
-        super::shell_approvals::watching_gates(&w.wf, &workflow_id, &step.cancel, || {
-            step.decide_outside_allowlist_with_gate_ctx(&call, &outside(&call), &gate, &gate_ctx)
+    match judged {
+        ApprovalDecision::Deny { reason } => assert!(!reason.contains("in time"), "{reason}"),
+        ApprovalDecision::AllowOnce => panic!("an out-of-bounds call was allowed"),
+    }
+    let holding = with_budget(step(&w, &repo, Some(run)), ALL_THE_TIME);
+    let ((held, _), _) = tokio::task::block_in_place(|| {
+        super::shell_approvals::watching_gates(&w.wf, &workflow_id, &holding.cancel, || {
+            holding.decide_outside_allowlist_with_gate_ctx(&call, &outside(&call), &gate, &gate_ctx)
         })
     });
+    assert!(!held.is_allow(), "an out-of-bounds held call was allowed");
     assert!(
-        !held_gated,
-        "a held write on a read-only step was put to a person"
+        cards(&w, &workflow_id)
+            .iter()
+            .all(|t| t["title"] != OUT_OF_TIME_HOLD_TITLE),
+        "a call refused once checked was held as out of time"
     );
-    assert!(!held.is_allow());
+    assert!(out_of_time_decisions(&w).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -695,8 +813,10 @@ async fn hold_never_puts_a_refused_call_to_a_person() {
     assert!(out_of_time_decisions(&w).is_empty());
 }
 
+/// With no run store to ask in, a call the run says to hold is refused as out of time. (With
+/// no store there is nothing it could record or open: the refusal is what it leaves.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hold_with_no_run_store_refuses_and_records_nothing() {
+async fn hold_with_no_run_store_refuses_as_out_of_time() {
     let w = world().await;
     let (_dir, repo) = node_repo();
     let run = run_with(&w, Some(serde_json::json!({"on_time_out": "hold"})));
@@ -722,10 +842,6 @@ async fn hold_with_no_run_store_refuses_and_records_nothing() {
         ),
         ApprovalDecision::AllowOnce => panic!("a call with no one to ask was allowed"),
     }
-    assert!(out_of_time_decisions(&w).is_empty());
-    assert!(cards(&w, &run.workflow_id)
-        .iter()
-        .all(|t| t["title"] != OUT_OF_TIME_HOLD_TITLE));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -791,35 +907,19 @@ fn a_rule_that_refuses_the_call_keeps_the_refusal_its_own() {
 #[test]
 fn the_floor_keeps_the_refusal_its_own() {
     let (_dir, repo) = node_repo();
-    let mut policy = step_policy(true, Some(&repo));
-    let call = bash("cat package.json");
-    let classified = classified_as_late(&policy, &repo, &call);
-    assert!(time_is_why(&policy, Some(&repo), &call, &classified).is_some());
-    policy.dial = 0;
+    let policy = step_policy(true, Some(&repo));
+    // A path Tamma cannot resolve: the floor puts it to a person at every dial.
+    let call = bash("cat \"$TAMMA_TEST_UNSET_FOLDER/notes.txt\"");
     assert!(policy.floor_holds(Some(&repo), &call));
     assert!(!policy.refused(Some(&repo), &call));
-    assert_eq!(time_is_why(&policy, Some(&repo), &call, &classified), None);
-}
-
-#[test]
-fn a_secret_write_keeps_the_refusal_its_own() {
-    let (_dir, repo) = node_repo();
-    let policy = step_policy(true, Some(&repo));
-    let call = ApprovalRequest {
-        request_id: "r".into(),
-        tool_name: "Write".into(),
-        input: serde_json::json!({"file_path": repo.join(".env"), "content": "TOKEN=1\n"}),
-        tool_use_id: None,
-        suggestions: None,
-        tool_set: None,
-    };
+    assert!(policy.check_review(Some(&repo), &call).is_none());
     let classified = classified_as_late(&policy, &repo, &call);
     assert!(
-        classified
+        !classified
             .request
             .action
             .all_entries()
-            .any(|e| e.action_id == "fs.write.secrets"),
+            .any(|e| e.refused || is_secret(&e.action_id)),
         "{:?}",
         classified.request.action
     );

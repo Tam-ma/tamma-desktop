@@ -581,13 +581,7 @@ impl ReadPolicy {
         if let Some(sr) = &tamma_endpoints.state_root {
             match_ctx = match_ctx.with_state_root(sr);
         }
-        if let Some(cap) = self.effective_walk_cap() {
-            match_ctx = match_ctx.with_walk_cap(cap);
-        }
-        #[cfg(feature = "test-fixtures")]
-        if let Some(budget) = self.walk_budget {
-            match_ctx = match_ctx.with_walk_budget(budget);
-        }
+        match_ctx = self.limit_walks(match_ctx);
 
         let mut shape_parts: Vec<PartDecision> = Vec::new();
         let mut net_target: Option<tamma_decide::matrix::NetTargetEvent> = None;
@@ -2195,9 +2189,7 @@ impl ReadPolicy {
         if let Some(raw) = run {
             ctx = ctx.with_scratch_root(raw);
         }
-        if let Some(cap) = self.effective_walk_cap() {
-            ctx = ctx.with_walk_cap(cap);
-        }
+        ctx = self.limit_walks(ctx);
         let cls = self.classify_shell(&ctx, command);
         let writes = |id: &str| {
             shipped_matrix().action_by_id(id).is_none_or(|a| {
@@ -2259,9 +2251,7 @@ impl ReadPolicy {
         if let Some(raw) = run {
             ctx = ctx.with_scratch_root(raw);
         }
-        if let Some(cap) = self.effective_walk_cap() {
-            ctx = ctx.with_walk_cap(cap);
-        }
+        ctx = self.limit_walks(ctx);
         let cls = self.classify_shell(&ctx, command);
         // A network request's level, which the rules already held within the dial, is not a
         // file write: classed here without the listener check, a request to the line's own
@@ -2759,9 +2749,7 @@ impl ReadPolicy {
         if let Some(sr) = &tamma_endpoints.state_root {
             ctx = ctx.with_state_root(sr);
         }
-        if let Some(cap) = self.effective_walk_cap() {
-            ctx = ctx.with_walk_cap(cap);
-        }
+        ctx = self.limit_walks(ctx);
         if crate::run_ports::mentions_loopback(command)
             || command.contains("curl")
             || command.contains("wget")
@@ -3187,6 +3175,22 @@ impl ReadPolicy {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         }
+    }
+
+    /// `ctx` with this policy's walk limits: its cap or deadline, and in test fixtures its
+    /// budget ([`Self::walk_budget`]). Every matcher context a classification builds takes them
+    /// here, so no check of the call runs with other limits.
+    fn limit_walks(&self, ctx: MatchContext) -> MatchContext {
+        let ctx = match self.effective_walk_cap() {
+            Some(cap) => ctx.with_walk_cap(cap),
+            None => ctx,
+        };
+        #[cfg(feature = "test-fixtures")]
+        let ctx = match self.walk_budget {
+            Some(budget) => ctx.with_walk_budget(budget),
+            None => ctx,
+        };
+        ctx
     }
 
     fn effective_walk_cap(&self) -> Option<std::time::Duration> {

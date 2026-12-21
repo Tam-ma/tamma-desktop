@@ -8242,13 +8242,16 @@ impl Workflows {
                     &now,
                 )?;
                 // A step's own call put to a person is routed in the project's agent channel,
-                // as a cloud action's ask is ([`Self::action_gate_inner`]).
+                // as a cloud action's ask is ([`Self::action_gate_inner`]), naming the audit
+                // emitted above: one escalation row per ask. A call the rules refuse here is
+                // answered at once and recorded as refused above; there is no ask to route, so,
+                // unlike a cloud action's gate, a refused one is not routed.
                 if fresh && !call.outside_allowlist {
                     let resolved = match call.level {
                         None => crate::policy::decide(tx, call.action_key)?,
                         Some(lvl) => crate::policy::decide_at_level(tx, call.action_key, lvl)?,
                     };
-                    crate::orc::agent::route_action_gate(
+                    crate::orc::agent::route_audited_action_gate(
                         tx,
                         &wf,
                         &stage_id,
@@ -8256,6 +8259,7 @@ impl Workflows {
                         call.level,
                         &resolved,
                         &bm.bookmark_id,
+                        &audit.audit_id,
                         &now,
                     )?;
                 }

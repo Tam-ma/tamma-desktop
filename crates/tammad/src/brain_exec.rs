@@ -2719,17 +2719,18 @@ fn decide_outside_allowlist_call(
         walk_deadline: Some(gate_ctx.walk_deadline()),
         ..policy.clone()
     };
-    // One classification of the call, the gate's own when it made one. One whose check ran
-    // out of time is made again with the matcher's full budget when the run says to retry or
-    // hold (`tool_checks.on_time_out`): its verdict, if it finishes, stands.
+    // One classification of the call, the gate's own when it made one. One refused only because
+    // a check ran out of time ([`should_retry`]) is made again with the matcher's full budget
+    // when the run says to retry or hold (`tool_checks.on_time_out`): its verdict, if it
+    // finishes, stands.
     let on_time_out = tamma_workflows::tool_checks::on_time_out(workflow);
     let classify_held = |p: &tamma_providers::approvals::ReadPolicy| {
         let first = gate_ctx
             .preclassified
             .clone()
             .unwrap_or_else(|| p.classify("", "", scope, request));
-        if first.out_of_time.is_some()
-            && on_time_out != tamma_workflows::tool_checks::OnTimeOut::Refuse
+        if on_time_out != tamma_workflows::tool_checks::OnTimeOut::Refuse
+            && should_retry(p, scope, request, &first)
         {
             with_full_walk_budget(p).classify("", "", scope, request)
         } else {
@@ -2749,7 +2750,8 @@ fn decide_outside_allowlist_call(
     let canonical = tamma_providers::tool_actions::canonical(request);
     let mut summary = None;
     let mut hard_refusal: Option<String> = None;
-    // The check of this call that ran out of time, if one did: on its decision.
+    // The check that ran out of time, when time is why this call is held or refused: on its
+    // decision. Never on an allow, a role denial or a git guard's refusal.
     let mut call_out_of_time = None;
     let (action, level, title) = match canonical.tool_name.as_str() {
         "Bash" | "shell" if shell_without_command(request) => {
@@ -2764,7 +2766,6 @@ fn decide_outside_allowlist_call(
             let classified_all = classify_held(&classify_policy);
             let in_scope = classified_all.in_scope;
             let out_of_time = time_is_why(&classify_policy, scope, request, &classified_all);
-            call_out_of_time = out_of_time;
             let classified = classified_all.request;
             let ask_reason = classified_all.reason;
             let winning = tamma_decide::decision::DecisionModule::with_rules(classify_policy.dial)
@@ -2815,11 +2816,12 @@ fn decide_outside_allowlist_call(
                             (act, Some(lvl), "Run this project command?")
                         }
                         None => {
+                            // The gate refuses a call in bounds for its own reasons: not time.
                             hard_refusal = Some(held_refusal_message(
                                 &classified,
                                 &winning,
                                 ask_reason,
-                                out_of_time,
+                                None,
                             ));
                             (
                                 winning.action_id,
@@ -2830,6 +2832,7 @@ fn decide_outside_allowlist_call(
                     }
                 }
             } else if hold_instead(&classified, out_of_time) {
+                call_out_of_time = out_of_time;
                 summary = Some(shell_card_summary_from_value(
                     &canonical.input["command"],
                     &winning.action_id,
@@ -2841,6 +2844,7 @@ fn decide_outside_allowlist_call(
                     OUT_OF_TIME_HOLD_TITLE,
                 )
             } else {
+                call_out_of_time = out_of_time;
                 hard_refusal = Some(held_refusal_message(
                     &classified,
                     &winning,
@@ -2859,7 +2863,6 @@ fn decide_outside_allowlist_call(
             let classified_all = classify_held(&classify_policy);
             let in_scope = classified_all.in_scope;
             let out_of_time = time_is_why(&classify_policy, scope, request, &classified_all);
-            call_out_of_time = out_of_time;
             let classified = classified_all.request;
             let ask_reason = classified_all.reason;
             let winning = tamma_decide::decision::DecisionModule::with_rules(classify_policy.dial)
@@ -2902,6 +2905,7 @@ fn decide_outside_allowlist_call(
                         "Edit a file outside a managed worktree?",
                     )
                 } else if hold_instead(&classified, out_of_time) {
+                    call_out_of_time = out_of_time;
                     (
                         winning.action_id,
                         Some(tamma_decide::decision::ALWAYS_HUMAN),
@@ -2914,6 +2918,7 @@ fn decide_outside_allowlist_call(
                             step, winning.action_id,
                         )
                     } else {
+                        call_out_of_time = out_of_time;
                         held_refusal_message(&classified, &winning, ask_reason, out_of_time)
                     });
                     let (act, lvl) = if !in_worktree && is_write_tool {
@@ -3042,44 +3047,51 @@ fn decide_tool_call_with_preclassified(
     use tamma_workflows::tool_checks::OnTimeOut;
     let started = std::time::Instant::now();
     let on_time_out = tamma_workflows::tool_checks::on_time_out(workflow);
-    // The refusal names what the classification that refused found, never a second one's. A
-    // refusal because a check ran out of time (and nothing else refuses the call) is recorded,
-    // with the check, before it is answered; the other refusals of a step's own calls are not
-    // recorded yet (#1013).
-    let refused = |classified: &tamma_providers::approvals::Classified| {
-        let reason = refusal_reason(policy, scope, request, classified);
-        if let Some(check) = time_is_why(policy, scope, request, classified) {
+    // The refusal names what the classification that refused found, never a second one's
+    // ([`refusal`], one pass). A refusal because a check ran out of time (and nothing else
+    // refuses the call) is recorded, with the check, before it is answered; the other refusals
+    // of a step's own calls are not recorded yet (#1013).
+    let refused = |classified: &tamma_providers::approvals::Classified, why: Refusal| {
+        if let Some(check) = why.out_of_time {
             if let Some(w) = workflows.upgrade() {
                 return record_out_of_time_refusal(
-                    &w, workflow, step, policy, request, classified, check, &reason, started,
+                    &w,
+                    workflow,
+                    step,
+                    policy,
+                    request,
+                    classified,
+                    check,
+                    &why.reason,
+                    started,
                 );
             }
         }
-        ApprovalDecision::deny(reason)
+        ApprovalDecision::deny(why.reason)
     };
     if cancel.is_cancelled() {
         return ApprovalDecision::deny("the step was cancelled");
     }
     // One classification per call, under the policy its gate reads, shared by the gate and the
-    // refusal. One whose check ran out of time is made again with the matcher's full budget
-    // when the run says to retry or hold (`tool_checks.on_time_out`): its verdict, if it
-    // finishes, stands.
+    // refusal. One refused only because a check ran out of time ([`should_retry`]) is made
+    // again with the matcher's full budget when the run says to retry or hold
+    // (`tool_checks.on_time_out`): its verdict, if it finishes, stands.
     let classify_with = |p: &tamma_providers::approvals::ReadPolicy| {
         let first = match preclassified {
             Some(c) => std::borrow::Cow::Borrowed(c),
             None => std::borrow::Cow::Owned(p.classify("", "", scope, request)),
         };
-        if first.out_of_time.is_some() && on_time_out != OnTimeOut::Refuse {
+        if on_time_out != OnTimeOut::Refuse && should_retry(p, scope, request, &first) {
             std::borrow::Cow::Owned(with_full_walk_budget(p).classify("", "", scope, request))
         } else {
             first
         }
     };
-    // A call refused because a check still ran out of time with the full budget is put to a
-    // person when the run says to hold it ([`may_put_to_person`]): what it is, at the level
-    // that always asks.
-    let held = |classified: &tamma_providers::approvals::Classified| {
-        let check = time_is_why(policy, scope, request, classified)?;
+    // A call refused because a check still ran out of time with the full budget (`why`) is put
+    // to a person when the run says to hold it ([`may_put_to_person`]): what it is, at the
+    // level that always asks.
+    let held = |classified: &tamma_providers::approvals::Classified, why: &Refusal| {
+        let check = why.out_of_time?;
         (on_time_out == OnTimeOut::Hold
             && may_put_to_person(policy.worktree_edits, request, &classified.request))
         .then(|| {
@@ -3119,29 +3131,32 @@ fn decide_tool_call_with_preclassified(
                     ));
                     (action, Some(level), "Run this project command?")
                 }
-                None => match held(&classified) {
-                    Some((action, check)) => {
-                        let card = shell_card_summary_from_value(
-                            &canonical.input["command"],
-                            &action,
-                            &policy.commands,
-                        );
-                        return hold_for_person(
-                            workflows,
-                            workflow,
-                            step,
-                            scope,
-                            cancel,
-                            request,
-                            &action,
-                            check,
-                            Some(&card),
-                            started,
-                            || refused(&classified),
-                        );
-                    }
-                    None => return refused(&classified),
-                },
+                None => {
+                    let why = refusal(&shell_policy, scope, request, &classified);
+                    return match held(&classified, &why) {
+                        Some((action, check)) => {
+                            let card = shell_card_summary_from_value(
+                                &canonical.input["command"],
+                                &action,
+                                &policy.commands,
+                            );
+                            hold_for_person(
+                                workflows,
+                                workflow,
+                                step,
+                                scope,
+                                cancel,
+                                request,
+                                &action,
+                                check,
+                                Some(&card),
+                                started,
+                                || refused(&classified, why),
+                            )
+                        }
+                        None => refused(&classified, why),
+                    };
+                }
             }
         }
         tool => {
@@ -3152,9 +3167,10 @@ fn decide_tool_call_with_preclassified(
                 request,
                 Some(&*classified_all),
             ) {
-                None => match held(&classified_all) {
-                    Some((action, check)) => {
-                        return hold_for_person(
+                None => {
+                    let why = refusal(policy, scope, request, &classified_all);
+                    return match held(&classified_all, &why) {
+                        Some((action, check)) => hold_for_person(
                             workflows,
                             workflow,
                             step,
@@ -3165,11 +3181,11 @@ fn decide_tool_call_with_preclassified(
                             check,
                             None,
                             started,
-                            || refused(&classified_all),
-                        );
-                    }
-                    None => return refused(&classified_all),
-                },
+                            || refused(&classified_all, why),
+                        ),
+                        None => refused(&classified_all, why),
+                    };
+                }
                 Some(classified) => match tool {
                     "Write" | "Edit" | "MultiEdit" => (
                         "tool:file_write".to_owned(),
@@ -3939,6 +3955,20 @@ fn out_of_time_refusal(check: tamma_decide::matrix::OutOfTime) -> String {
          not allowed. Try it again, or report it if it keeps happening.",
         check.name()
     )
+}
+
+/// Whether `first`, classified under `p`, is worth classifying again with the matcher's full
+/// budget: it ran with less than that (a gate's cap or deadline), and it is refused only
+/// because a check ran out of time ([`time_is_why`]). A rule, a secret or the floor refusing it
+/// stands without a second look.
+fn should_retry(
+    p: &tamma_providers::approvals::ReadPolicy,
+    scope: Option<&std::path::Path>,
+    request: &ApprovalRequest,
+    first: &tamma_providers::approvals::Classified,
+) -> bool {
+    (p.walk_cap.is_some() || p.walk_deadline.is_some())
+        && time_is_why(p, scope, request, first).is_some()
 }
 
 /// Whether a call refused only because a check ran out of time ([`time_is_why`]: nothing
