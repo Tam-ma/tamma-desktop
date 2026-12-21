@@ -12,9 +12,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tamma_core::{ErrorCode, EventFilter, EventType, Seq};
 use tamma_providers::turn_usage::{summarize, GroupBy, TotalsFilter, TurnUsageRecord};
+use tamma_providers::widget_snapshot::{
+    build_widget_snapshot, write_widget_snapshot_atomic, WidgetSnapshotV1,
+};
 use tamma_store::{EventQuery, Store};
 
-use super::router::params;
+use super::router::{params, ServerState};
 use super::rpc::RpcError;
 
 /// Most records returned by `provider.usage.turns`.
@@ -35,6 +38,61 @@ struct TurnsParams {
     filter: TotalsFilter,
     #[serde(default)]
     limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WidgetParams {
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+const DAY_MS: i64 = 86_400_000;
+const WEEK_MS: i64 = 7 * DAY_MS;
+
+/// Builds a content-free [`WidgetSnapshotV1`] from live provider quotas + stored
+/// 24h / 7-day usage totals, and atomically persists `<state_root>/widget-snapshot.v1.json`.
+pub(crate) fn widget_snapshot(
+    state: &ServerState,
+    refresh: bool,
+) -> Result<WidgetSnapshotV1, RpcError> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    let raw_accounts: Vec<Value> = if let Some(hub) = state.providers.as_ref() {
+        if refresh {
+            hub.recheck_stale_without_model();
+        }
+        hub.quota_snapshot(None)
+            .ok()
+            .and_then(|v| v.get("accounts").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let records = turn_records(&state.store)?;
+    let today_filter = TotalsFilter {
+        since_ms: Some(now_ms.saturating_sub(DAY_MS)),
+        ..TotalsFilter::default()
+    };
+    let week_filter = TotalsFilter {
+        since_ms: Some(now_ms.saturating_sub(WEEK_MS)),
+        ..TotalsFilter::default()
+    };
+    let today = summarize(records.iter(), &today_filter, &[]);
+    let week = summarize(records.iter(), &week_filter, &[]);
+
+    let snapshot = build_widget_snapshot(&raw_accounts, &today.total, &week.total, now_ms);
+    let _ = write_widget_snapshot_atomic(state.state_root.path(), &snapshot);
+    Ok(snapshot)
+}
+
+/// Best-effort refresh of `<state_root>/widget-snapshot.v1.json` for OS widgets.
+pub(crate) fn refresh_widget_snapshot_file(state: &ServerState) {
+    let _ = widget_snapshot(state, false);
 }
 
 pub(crate) fn is_usage_method(method: &str) -> bool {
