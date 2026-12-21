@@ -1455,6 +1455,7 @@ mod tests {
                 full: 120
             }
         );
+        assert_eq!(catalog.implemented_counts(), counts);
         validate_all(&catalog).expect("shipped catalog passes CT-1a, CT-1b, and CT-2");
     }
 }
