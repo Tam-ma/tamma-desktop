@@ -81,6 +81,7 @@ pub mod status_answer;
 pub mod status_fix_stale;
 pub mod tasks;
 pub mod test_command;
+pub mod tool_checks;
 pub mod tools;
 pub mod triage_markers;
 pub mod tutorial;

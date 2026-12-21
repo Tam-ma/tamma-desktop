@@ -23,6 +23,7 @@ use tamma_decide::{
         is_sensitive_path, scan_search_dir_for_protection, shell_part_argvs, shell_plain_list,
         shell_without_data_heredocs, shipped_matrix, ActionVerb, ActionWhere, Classification,
         CommandMap, MatchContext, PartDecision, ShippedLevels, ToolCall, SHELL_OPAQUE,
+        UNKNOWN_ACTION,
     },
     netscan::NET_REFUSED,
     Answer, ApprovalState, Candidate, DecisionEngine, DecisionMode, DecisionPoint, DecisionState,
@@ -228,6 +229,12 @@ pub struct ReadPolicy {
     /// inside a single gate evaluation so multiple sub-checks never add up past the budget.
     #[serde(skip)]
     pub walk_deadline: Option<std::time::Instant>,
+    /// Test fixtures only: the walk budget a classification with no cap gets instead of the
+    /// matcher's 150 ms (`MatchContext::with_walk_budget`), so a test of what a full
+    /// classification finds does not depend on the runner's speed. Not in shipped builds.
+    #[cfg(feature = "test-fixtures")]
+    #[serde(skip)]
+    pub walk_budget: Option<std::time::Duration>,
     /// The turn is a workflow step's (research, plan, implement, a review, a coding or debug
     /// step, a requirements step), never the Orchestrator's chat or a person's own turn. An
     /// agent putting itself to sleep there is never right (supervisor's ruling): a wake-up or
@@ -615,9 +622,7 @@ impl ReadPolicy {
         if let Some(sr) = &tamma_endpoints.state_root {
             match_ctx = match_ctx.with_state_root(sr);
         }
-        if let Some(cap) = self.effective_walk_cap() {
-            match_ctx = match_ctx.with_walk_cap(cap);
-        }
+        match_ctx = self.limit_walks(match_ctx);
 
         let mut shape_parts: Vec<PartDecision> = Vec::new();
         let mut net_target: Option<tamma_decide::matrix::NetTargetEvent> = None;
@@ -738,7 +743,7 @@ impl ReadPolicy {
                                     matrix,
                                     &match_ctx,
                                     &ToolCall::ActionId {
-                                        id: "unknown".into(),
+                                        id: UNKNOWN_ACTION.into(),
                                     },
                                 );
                             }
@@ -845,7 +850,7 @@ impl ReadPolicy {
                         matrix,
                         &match_ctx,
                         &ToolCall::ActionId {
-                            id: "unknown".into(),
+                            id: UNKNOWN_ACTION.into(),
                         },
                     );
                     stricter_classification(fallback, raw_cls)
@@ -1718,7 +1723,8 @@ impl ReadPolicy {
         };
         if read.reason != tamma_decide::matrix::ACTION_MISSING
             || read.level >= tamma_decide::decision::ALWAYS_HUMAN
-            || matches!(read.action_id.as_str(), "unknown" | "shell.opaque")
+            || read.action_id == UNKNOWN_ACTION
+            || read.action_id == SHELL_OPAQUE
             || read.raised_by.is_some()
             || read.command != *program
         {
@@ -2233,9 +2239,7 @@ impl ReadPolicy {
         if let Some(raw) = run {
             ctx = ctx.with_scratch_root(raw);
         }
-        if let Some(cap) = self.effective_walk_cap() {
-            ctx = ctx.with_walk_cap(cap);
-        }
+        ctx = self.limit_walks(ctx);
         let cls = self.classify_shell(&ctx, command);
         let writes = |id: &str| {
             shipped_matrix().action_by_id(id).is_none_or(|a| {
@@ -2298,9 +2302,7 @@ impl ReadPolicy {
         if let Some(raw) = run {
             ctx = ctx.with_scratch_root(raw);
         }
-        if let Some(cap) = self.effective_walk_cap() {
-            ctx = ctx.with_walk_cap(cap);
-        }
+        ctx = self.limit_walks(ctx);
         let cls = self.classify_shell(&ctx, command);
         // A network request's level, which the rules already held within the dial, is not a
         // file write: classed here without the listener check, a request to the line's own
@@ -2799,9 +2801,7 @@ impl ReadPolicy {
         if let Some(sr) = &tamma_endpoints.state_root {
             ctx = ctx.with_state_root(sr);
         }
-        if let Some(cap) = self.effective_walk_cap() {
-            ctx = ctx.with_walk_cap(cap);
-        }
+        ctx = self.limit_walks(ctx);
         if crate::run_ports::mentions_loopback(command)
             || command.contains("curl")
             || command.contains("wget")
@@ -3228,6 +3228,22 @@ impl ReadPolicy {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         }
+    }
+
+    /// `ctx` with this policy's walk limits: its cap or deadline, and in test fixtures its
+    /// budget ([`Self::walk_budget`]). Every matcher context a classification builds takes them
+    /// here, so no check of the call runs with other limits.
+    fn limit_walks(&self, ctx: MatchContext) -> MatchContext {
+        let ctx = match self.effective_walk_cap() {
+            Some(cap) => ctx.with_walk_cap(cap),
+            None => ctx,
+        };
+        #[cfg(feature = "test-fixtures")]
+        let ctx = match self.walk_budget {
+            Some(budget) => ctx.with_walk_budget(budget),
+            None => ctx,
+        };
+        ctx
     }
 
     fn effective_walk_cap(&self) -> Option<std::time::Duration> {
@@ -3879,7 +3895,7 @@ fn shell_stays_in_folder(cls: &Classification) -> bool {
     !cls.action_missing()
         && shell_part_ids(cls).into_iter().all(|id| {
             id != SHELL_OPAQUE
-                && id != "unknown"
+                && id != UNKNOWN_ACTION
                 // A fixed toolchain location or version (`node --version`, `which -a node`,
                 // `ls ~/.nvm/versions/node`): a read outside that names nothing of the person's
                 // own ([`RUN_READS`]). It never stops a line from staying in the folder.
