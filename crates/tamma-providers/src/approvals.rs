@@ -227,6 +227,12 @@ pub struct ReadPolicy {
     /// inside a single gate evaluation so multiple sub-checks never add up past the budget.
     #[serde(skip)]
     pub walk_deadline: Option<std::time::Instant>,
+    /// Test fixtures only: the walk budget a classification with no cap gets instead of the
+    /// matcher's 150 ms (`MatchContext::with_walk_budget`), so a test of what a full
+    /// classification finds does not depend on the runner's speed. Not in shipped builds.
+    #[cfg(feature = "test-fixtures")]
+    #[serde(skip)]
+    pub walk_budget: Option<std::time::Duration>,
     /// The turn is a workflow step's (research, plan, implement, a review, a coding or debug
     /// step, a requirements step), never the Orchestrator's chat or a person's own turn. An
     /// agent putting itself to sleep there is never right (supervisor's ruling): a wake-up or
@@ -577,6 +583,10 @@ impl ReadPolicy {
         }
         if let Some(cap) = self.effective_walk_cap() {
             match_ctx = match_ctx.with_walk_cap(cap);
+        }
+        #[cfg(feature = "test-fixtures")]
+        if let Some(budget) = self.walk_budget {
+            match_ctx = match_ctx.with_walk_budget(budget);
         }
 
         let mut shape_parts: Vec<PartDecision> = Vec::new();

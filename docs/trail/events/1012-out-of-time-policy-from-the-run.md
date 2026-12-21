@@ -1,0 +1,37 @@
+---
+schema: 1
+kind: pr
+pr: 1012
+title: The run says what a check that ran out of time does: refuse, retry or hold
+date: 2026-12-20
+session: e786624e-e9a4-4183-847f-ed2299699a14
+agent: claude-code
+---
+
+## What happened
+Part 2 of #1008. A run's `tool_checks.on_time_out` (default `refuse`) says what happens to a
+call refused only because a check ran out of time. `retry` classifies the call again with
+the matcher's full budget, and its verdict stands. `hold` does the same retry first. Only
+if the retry also runs out of time does the call go to a person, and never as a write on a
+step that does not write. Refusals where time is why are recorded with the check
+(`DECISION.MADE`, `outOfTime`). The step's own calls go to a person through the held-call
+recorder, so the ask and the answer both carry `outOfTime`. They are marked
+`outsideAllowlist: false` and routed in the project's agent channel, as a cloud action's ask
+was.
+
+## What we learned
+- Holding before retrying asks a person about a call a second look would have settled.
+  Retry first; ask only when time is still why.
+- When a step's own call moves onto a different recorder (from the cloud-action ask to the
+  held-call one), list every side effect of the old one. The agent-channel `decision.route`
+  message would have been lost silently.
+- "Time is why" has to be one function ([`time_is_why`]) used by the refusal text, the
+  record and the hold. Separate copies drifted: the hold skipped a secret entry that the
+  refusal caught.
+- A test-only matcher budget (`ReadPolicy::walk_budget`, test fixtures only) makes "the
+  retry runs out too" and "the retry finishes" deterministic, with no load or sleep.
+
+## Keep doing
+Keep the policy (what to do on a time-out) in the run's flow parameters, and keep the floors
+(secret, rule, environment floor, write on a read-only step) in code. The 15 ms gate share
+is #1017.

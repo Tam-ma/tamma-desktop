@@ -200,7 +200,6 @@ fn late_gate(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_call_whose_check_ran_out_of_time_is_refused_as_that_by_the_gate() {
-    use tamma_providers::tool_allowlist::{AllowlistViolation, ToolCategory};
     let w = world().await;
     let (_dir, repo) = node_repo();
     let step = step(&w, &repo, None);
@@ -226,7 +225,16 @@ async fn a_held_call_whose_check_ran_out_of_time_is_refused_as_that_by_the_gate(
     }
 }
 
-// What the run's `tool_checks.on_time_out` does (#1008 part 2).
+// What the run's `tool_checks.on_time_out` does (#1008 part 2). A step's matcher budget is
+// set for the test (`walk_budget`): zero, every classification runs out of time, its retry
+// too; ten minutes, the retry never does. Nothing here depends on the runner's speed.
+
+use tamma_providers::tool_allowlist::{AllowlistViolation, ToolCategory};
+
+/// A budget no check finishes in, the retry's included.
+const NO_TIME: std::time::Duration = std::time::Duration::ZERO;
+/// A budget every check here finishes in.
+const ALL_THE_TIME: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// A run started with `tool_checks` (`None`: not set), as its row.
 fn run_with(w: &World, tool_checks: Option<serde_json::Value>) -> WorkflowRow {
@@ -239,6 +247,18 @@ fn run_with(w: &World, tool_checks: Option<serde_json::Value>) -> WorkflowRow {
     assert_eq!(started["status"], "running", "{started}");
     w.wf.workflow_row(started["workflow_id"].as_str().unwrap())
         .unwrap()
+}
+
+/// `step` with its matcher budget `budget`, the retry's included.
+fn with_budget(mut step: BrainStepApprovals, budget: std::time::Duration) -> BrainStepApprovals {
+    step.policy.walk_budget = Some(budget);
+    step
+}
+
+/// `step` on a step that does not allow writes.
+fn read_only(mut step: BrainStepApprovals) -> BrainStepApprovals {
+    step.policy.worktree_edits = false;
+    step
 }
 
 /// The `DECISION.MADE` rows that name a check that ran out of time.
@@ -255,6 +275,109 @@ fn out_of_time_decisions(w: &World) -> Vec<serde_json::Value> {
     .map(|raw| serde_json::from_str::<serde_json::Value>(&raw.unwrap()).unwrap())
     .filter(|p| !p["outOfTime"].is_null())
     .collect()
+}
+
+/// The run's cards, answered or not, as the person's inbox shows them.
+fn cards(w: &World, workflow_id: &str) -> Vec<serde_json::Value> {
+    w.wf.task_inbox(serde_json::json!({"workflow_id": workflow_id, "state": "all"}))
+        .unwrap()["tasks"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// The card of a call held because its check ran out of time.
+fn out_of_time_card(w: &World, workflow_id: &str) -> serde_json::Value {
+    cards(w, workflow_id)
+        .into_iter()
+        .find(|t| t["title"] == OUT_OF_TIME_HOLD_TITLE)
+        .expect("no card for the call held because its check ran out of time")
+}
+
+/// Runs `decide` while the person answers the first card it opens: `accept` or `reject`.
+fn answering<T: Send>(
+    w: &World,
+    workflow_id: &str,
+    response: &str,
+    decide: impl FnOnce() -> T + Send,
+) -> T {
+    std::thread::scope(|s| {
+        let handle = s.spawn(decide);
+        // A decision alone runs nothing: 20 s to open its card is a floor, not a speed.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let task = loop {
+            let open = cards(w, workflow_id)
+                .into_iter()
+                .find(|t| t["title"] == OUT_OF_TIME_HOLD_TITLE && t["state"] == "pending");
+            if let Some(task) = open {
+                break task;
+            }
+            assert!(!handle.is_finished(), "the call finished without a card");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the call neither finished nor opened a card"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        w.wf.task_respond(
+            serde_json::json!({
+                "task_id": task["task_id"],
+                "expected_revision": task["revision"],
+                "command_id": format!("cmd-{}", task["task_id"].as_str().unwrap()),
+                "response": response,
+            }),
+            "local:test",
+        )
+        .unwrap();
+        handle.join().unwrap()
+    })
+}
+
+/// The run's routed asks in the project's agent channel.
+fn routed_asks(w: &World) -> i64 {
+    w.wf.flush();
+    let conn = rusqlite::Connection::open(&w.workflows_db).unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM orc_messages WHERE channel = 'agent' AND kind = 'decision.route'",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// A content search of `repo`.
+fn grep(repo: &std::path::Path) -> ApprovalRequest {
+    ApprovalRequest {
+        request_id: "r".into(),
+        tool_name: "Grep".into(),
+        input: serde_json::json!({ "pattern": "needle", "path": repo }),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: None,
+    }
+}
+
+/// The step's allowlist refusing `call` (only `Read` allowed).
+fn outside(call: &ApprovalRequest) -> AllowlistViolation {
+    AllowlistViolation {
+        tool_name: call.tool_name.clone(),
+        category: if call.tool_name == "Bash" {
+            ToolCategory::Shell
+        } else {
+            ToolCategory::Grep
+        },
+        allowed_tools: vec!["Read".into()],
+    }
+}
+
+/// Asserts that only time refuses `call` on `step` once its check ran out of time: what the
+/// hold tests start from.
+fn only_time_refuses(step: &BrainStepApprovals, repo: &std::path::Path, call: &ApprovalRequest) {
+    let late = out_of_time(&step.policy).classify("", "", Some(repo), call);
+    assert!(
+        time_is_why(&step.policy, Some(repo), call, &late).is_some(),
+        "something other than time refuses {call:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -281,6 +404,7 @@ async fn by_default_a_call_whose_check_ran_out_of_time_is_refused_and_recorded()
     assert_eq!(rows[0]["outcome"], "refuse");
     assert_eq!(rows[0]["step"], "implement");
     assert_eq!(rows[0]["outOfTime"], check.name());
+    assert_eq!(rows[0]["outsideAllowlist"], false);
     assert!(rows[0]["decisionMs"].as_u64().is_some());
 }
 
@@ -289,7 +413,7 @@ async fn a_run_that_says_retry_checks_the_call_again_with_the_full_budget() {
     let w = world().await;
     let (_dir, repo) = node_repo();
     let run = run_with(&w, Some(serde_json::json!({"on_time_out": "retry"})));
-    let step = step(&w, &repo, Some(run));
+    let step = with_budget(step(&w, &repo, Some(run)), ALL_THE_TIME);
     let call = bash("git diff --check");
     let gate = late_gate(&step, &repo, &call);
 
@@ -303,22 +427,218 @@ async fn a_run_that_says_retry_checks_the_call_again_with_the_full_budget() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_run_that_says_hold_puts_the_call_to_a_person() {
+async fn a_retry_that_runs_out_of_time_again_is_refused_and_recorded() {
+    let w = world().await;
+    let (_dir, repo) = node_repo();
+    let run = run_with(&w, Some(serde_json::json!({"on_time_out": "retry"})));
+    let step = with_budget(step(&w, &repo, Some(run)), NO_TIME);
+    let call = bash("git diff --check");
+    let gate = late_gate(&step, &repo, &call);
+
+    let (decision, _) =
+        tokio::task::block_in_place(|| step.decide_judged_with_gate_ctx(&call, &gate));
+    match decision {
+        ApprovalDecision::Deny { reason } => assert!(
+            reason.starts_with("Refused: Tamma could not check this call in time"),
+            "{reason}"
+        ),
+        ApprovalDecision::AllowOnce => panic!("a call whose retry ran out of time was allowed"),
+    }
+    let rows = out_of_time_decisions(&w);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["outcome"], "refuse");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_of_a_secret_read_is_refused_as_secret_and_not_recorded() {
+    let w = world().await;
+    let (_dir, repo) = node_repo();
+    std::fs::write(repo.join(".env"), "TOKEN=1\n").unwrap();
+    let run = run_with(&w, Some(serde_json::json!({"on_time_out": "retry"})));
+    let step = with_budget(step(&w, &repo, Some(run)), NO_TIME);
+    let call = bash("cat .env");
+    let mut gate = AllowlistGateContext::start();
+    gate.preclassified = Some(classified_as_late(&step.policy, &repo, &call));
+
+    let (decision, _) =
+        tokio::task::block_in_place(|| step.decide_judged_with_gate_ctx(&call, &gate));
+    match decision {
+        ApprovalDecision::Deny { reason } => {
+            assert_eq!(reason, "Refused: this reads a secret file.");
+        }
+        ApprovalDecision::AllowOnce => panic!("a secret read was allowed"),
+    }
+    assert!(out_of_time_decisions(&w).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_call_whose_retry_finishes_is_decided_as_without_the_time_out() {
+    let w = world().await;
+    let (_dir, repo) = node_repo();
+    let run = run_with(&w, Some(serde_json::json!({"on_time_out": "retry"})));
+    let workflow_id = run.workflow_id.clone();
+    let step = with_budget(step(&w, &repo, Some(run)), ALL_THE_TIME);
+    let call = bash("git diff --check");
+    let gate_ctx = late_gate(&step, &repo, &call);
+    let gate = tamma_providers::driver::ApprovalGate::new();
+
+    let ((decision, _), _) = tokio::task::block_in_place(|| {
+        super::shell_approvals::watching_gates(&w.wf, &workflow_id, &step.cancel, || {
+            step.decide_outside_allowlist_with_gate_ctx(&call, &outside(&call), &gate, &gate_ctx)
+        })
+    });
+    if let ApprovalDecision::Deny { reason } = &decision {
+        assert!(!reason.contains("in time"), "{reason}");
+    }
+    assert!(out_of_time_decisions(&w).is_empty());
+    assert!(
+        cards(&w, &workflow_id)
+            .iter()
+            .all(|t| t["title"] != OUT_OF_TIME_HOLD_TITLE),
+        "a call whose retry finished was held as out of time"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_says_hold_puts_a_command_to_a_person_who_answers_it() {
     let w = world().await;
     let (_dir, repo) = node_repo();
     let run = run_with(&w, Some(serde_json::json!({"on_time_out": "hold"})));
     let workflow_id = run.workflow_id.clone();
-    let step = step(&w, &repo, Some(run));
+    let step = with_budget(step(&w, &repo, Some(run)), NO_TIME);
     let call = bash("git diff --check");
+    only_time_refuses(&step, &repo, &call);
     let gate = late_gate(&step, &repo, &call);
+    let routed_before = routed_asks(&w);
 
-    let ((decision, _), gated) = tokio::task::block_in_place(|| {
-        super::shell_approvals::watching_gates(&w.wf, &workflow_id, &step.cancel, || {
+    let (decision, _) = tokio::task::block_in_place(|| {
+        answering(&w, &workflow_id, "accept", || {
             step.decide_judged_with_gate_ctx(&call, &gate)
         })
     });
-    assert!(gated, "the call was not put to a person");
-    assert!(!decision.is_allow(), "a held call ran with no one's answer");
+    assert_eq!(decision, ApprovalDecision::AllowOnce);
+
+    // The card shows the command, in the inbox a person answers.
+    let card = out_of_time_card(&w, &workflow_id);
+    assert_eq!(card["subject"]["command"], "git diff --check", "{card}");
+    assert_eq!(card["subject"]["outside_allowlist"], false, "{card}");
+    // The ask and the answer each say which check ran out of time.
+    let rows = out_of_time_decisions(&w);
+    assert!(rows.len() >= 2, "{rows:?}");
+    for row in &rows {
+        assert_eq!(row["outsideAllowlist"], false, "{row}");
+        assert!(row["outOfTime"].is_string(), "{row}");
+    }
+    assert!(
+        rows.iter().any(|r| r["decider"] == "user"),
+        "the person's answer was not recorded with the check: {rows:?}"
+    );
+    // Routed in the project's agent channel, as a cloud action's ask is.
+    assert_eq!(routed_asks(&w), routed_before + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_says_hold_puts_a_search_to_a_person() {
+    let w = world().await;
+    let (_dir, repo) = node_repo();
+    let run = run_with(&w, Some(serde_json::json!({"on_time_out": "hold"})));
+    let workflow_id = run.workflow_id.clone();
+    let step = with_budget(step(&w, &repo, Some(run)), NO_TIME);
+    let call = grep(&repo);
+    only_time_refuses(&step, &repo, &call);
+    let gate = late_gate(&step, &repo, &call);
+
+    let (decision, _) = tokio::task::block_in_place(|| {
+        answering(&w, &workflow_id, "reject", || {
+            step.decide_judged_with_gate_ctx(&call, &gate)
+        })
+    });
+    assert!(!decision.is_allow(), "a rejected search ran");
+    assert_eq!(
+        out_of_time_card(&w, &workflow_id)["subject"]["outside_allowlist"],
+        false
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_call_the_run_says_to_hold_is_put_to_a_person() {
+    let w = world().await;
+    let (_dir, repo) = node_repo();
+    let run = run_with(&w, Some(serde_json::json!({"on_time_out": "hold"})));
+    let workflow_id = run.workflow_id.clone();
+    for call in [bash("git diff --check"), grep(&repo)] {
+        let step = with_budget(step(&w, &repo, Some(run.clone())), NO_TIME);
+        only_time_refuses(&step, &repo, &call);
+        let gate_ctx = late_gate(&step, &repo, &call);
+        let gate = tamma_providers::driver::ApprovalGate::new();
+        let ((decision, _), gated) = tokio::task::block_in_place(|| {
+            super::shell_approvals::watching_gates(&w.wf, &workflow_id, &step.cancel, || {
+                step.decide_outside_allowlist_with_gate_ctx(
+                    &call,
+                    &outside(&call),
+                    &gate,
+                    &gate_ctx,
+                )
+            })
+        });
+        assert!(
+            gated,
+            "{}: the call was not put to a person",
+            call.tool_name
+        );
+        assert!(
+            !decision.is_allow(),
+            "{}: a held call ran with no one's answer",
+            call.tool_name
+        );
+    }
+    let held: Vec<_> = cards(&w, &workflow_id)
+        .into_iter()
+        .filter(|t| t["title"] == OUT_OF_TIME_HOLD_TITLE)
+        .collect();
+    assert_eq!(held.len(), 2, "{held:?}");
+    for card in &held {
+        assert_eq!(card["subject"]["outside_allowlist"], true, "{card}");
+    }
+    let rows = out_of_time_decisions(&w);
+    assert!(!rows.is_empty());
+    for row in &rows {
+        assert_eq!(row["outsideAllowlist"], true, "{row}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hold_never_puts_a_write_to_a_person_on_a_step_that_does_not_write() {
+    let w = world().await;
+    let (_dir, repo) = node_repo();
+    let run = run_with(&w, Some(serde_json::json!({"on_time_out": "hold"})));
+    let workflow_id = run.workflow_id.clone();
+    let step = read_only(with_budget(step(&w, &repo, Some(run)), NO_TIME));
+    let call = bash("sed -i s/a/b/ package.json");
+    only_time_refuses(&step, &repo, &call);
+    let gate_ctx = late_gate(&step, &repo, &call);
+    let gate = tamma_providers::driver::ApprovalGate::new();
+
+    let ((judged, _), judged_gated) = tokio::task::block_in_place(|| {
+        super::shell_approvals::watching_gates(&w.wf, &workflow_id, &step.cancel, || {
+            step.decide_judged_with_gate_ctx(&call, &gate_ctx)
+        })
+    });
+    assert!(
+        !judged_gated,
+        "a write on a read-only step was put to a person"
+    );
+    assert!(!judged.is_allow());
+    let ((held, _), held_gated) = tokio::task::block_in_place(|| {
+        super::shell_approvals::watching_gates(&w.wf, &workflow_id, &step.cancel, || {
+            step.decide_outside_allowlist_with_gate_ctx(&call, &outside(&call), &gate, &gate_ctx)
+        })
+    });
+    assert!(
+        !held_gated,
+        "a held write on a read-only step was put to a person"
+    );
+    assert!(!held.is_allow());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -327,14 +647,12 @@ async fn hold_never_puts_a_refused_call_to_a_person() {
     let (_dir, repo) = node_repo();
     let run = run_with(&w, Some(serde_json::json!({"on_time_out": "hold"})));
     let workflow_id = run.workflow_id.clone();
-    let step = step(&w, &repo, Some(run));
+    let step = with_budget(step(&w, &repo, Some(run)), NO_TIME);
     // A secret file is refused by the rules, whatever ran out of time.
     let call = bash("cat .env");
     std::fs::write(repo.join(".env"), "TOKEN=1\n").unwrap();
     let mut gate = AllowlistGateContext::start();
-    let mut classified = step.policy.classify("", "", Some(&repo), &call);
-    classified.out_of_time = Some(tamma_decide::matrix::OutOfTime::FolderWalk);
-    gate.preclassified = Some(classified);
+    gate.preclassified = Some(classified_as_late(&step.policy, &repo, &call));
 
     let ((decision, _), gated) = tokio::task::block_in_place(|| {
         super::shell_approvals::watching_gates(&w.wf, &workflow_id, &step.cancel, || {
@@ -343,12 +661,45 @@ async fn hold_never_puts_a_refused_call_to_a_person() {
     });
     assert!(!gated, "a refused call was put to a person");
     assert!(!decision.is_allow());
-    assert_eq!(out_of_time_decisions(&w).len(), 1);
+    // Refused as secret, not for time: no record of a time-out.
+    assert!(out_of_time_decisions(&w).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hold_with_no_run_store_refuses_and_records_nothing() {
+    let w = world().await;
+    let (_dir, repo) = node_repo();
+    let run = run_with(&w, Some(serde_json::json!({"on_time_out": "hold"})));
+    let mut policy = step_policy(true, Some(&repo));
+    policy.walk_budget = Some(NO_TIME);
+    let call = bash("git diff --check");
+
+    let decision = tokio::task::block_in_place(|| {
+        decide_tool_call(
+            &Weak::new(),
+            Some(&run),
+            &policy,
+            Some(&repo),
+            &CancellationToken::new(),
+            &call,
+            CheckConfinement::Sandboxed,
+        )
+    });
+    match decision {
+        ApprovalDecision::Deny { reason } => assert!(
+            reason.starts_with("Refused: Tamma could not check this call in time"),
+            "{reason}"
+        ),
+        ApprovalDecision::AllowOnce => panic!("a call with no one to ask was allowed"),
+    }
+    assert!(out_of_time_decisions(&w).is_empty());
+    assert!(cards(&w, &run.workflow_id)
+        .iter()
+        .all(|t| t["title"] != OUT_OF_TIME_HOLD_TITLE));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_call_refused_because_its_check_ran_out_of_time_records_the_check() {
-    use tamma_providers::tool_allowlist::{AllowlistViolation, ToolCategory};
     let w = world().await;
     let (_dir, repo) = node_repo();
     let run = run_with(&w, None);
@@ -357,15 +708,10 @@ async fn a_held_call_refused_because_its_check_ran_out_of_time_records_the_check
     let gate_ctx = late_gate(&step, &repo, &call);
     let classified = gate_ctx.preclassified.clone().unwrap();
     let check = classified.out_of_time.unwrap();
-    let violation = AllowlistViolation {
-        tool_name: "Bash".into(),
-        category: ToolCategory::Shell,
-        allowed_tools: vec!["Read".into()],
-    };
     let gate = tamma_providers::driver::ApprovalGate::new();
 
     let (decision, _) = tokio::task::block_in_place(|| {
-        step.decide_outside_allowlist_with_gate_ctx(&call, &violation, &gate, &gate_ctx)
+        step.decide_outside_allowlist_with_gate_ctx(&call, &outside(&call), &gate, &gate_ctx)
     });
     match decision {
         ApprovalDecision::Deny { reason } => {
@@ -377,4 +723,75 @@ async fn a_held_call_refused_because_its_check_ran_out_of_time_records_the_check
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["outcome"], "refuse");
     assert_eq!(rows[0]["outOfTime"], check.name());
+    assert_eq!(rows[0]["outsideAllowlist"], true);
+}
+
+// Time is why a call is refused only when nothing else refuses it ([`time_is_why`]): each
+// floor alone keeps the refusal its own.
+
+#[test]
+fn a_refused_entry_keeps_the_refusal_its_own() {
+    let (_dir, repo) = node_repo();
+    let policy = step_policy(true, Some(&repo));
+    let call = bash("git diff --check");
+    let mut classified = classified_as_late(&policy, &repo, &call);
+    assert!(time_is_why(&policy, Some(&repo), &call, &classified).is_some());
+    classified.request.action.primary.refused = true;
+    assert_eq!(time_is_why(&policy, Some(&repo), &call, &classified), None);
+}
+
+#[test]
+fn a_rule_that_refuses_the_call_keeps_the_refusal_its_own() {
+    let (_dir, repo) = node_repo();
+    let policy = step_policy(true, Some(&repo));
+    // A workflow step's agent putting itself to sleep is refused by rule.
+    let call = ApprovalRequest {
+        request_id: "r".into(),
+        tool_name: "ScheduleWakeup".into(),
+        input: serde_json::json!({"delaySeconds": 600, "prompt": "check again"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+    };
+    assert!(policy.refused(Some(&repo), &call));
+    let classified = classified_as_late(&policy, &repo, &call);
+    assert_eq!(time_is_why(&policy, Some(&repo), &call, &classified), None);
+}
+
+#[test]
+fn the_floor_keeps_the_refusal_its_own() {
+    let (_dir, repo) = node_repo();
+    let mut policy = step_policy(true, Some(&repo));
+    let call = bash("cat package.json");
+    let classified = classified_as_late(&policy, &repo, &call);
+    assert!(time_is_why(&policy, Some(&repo), &call, &classified).is_some());
+    policy.dial = 0;
+    assert!(policy.floor_holds(Some(&repo), &call));
+    assert!(!policy.refused(Some(&repo), &call));
+    assert_eq!(time_is_why(&policy, Some(&repo), &call, &classified), None);
+}
+
+#[test]
+fn a_secret_write_keeps_the_refusal_its_own() {
+    let (_dir, repo) = node_repo();
+    let policy = step_policy(true, Some(&repo));
+    let call = ApprovalRequest {
+        request_id: "r".into(),
+        tool_name: "Write".into(),
+        input: serde_json::json!({"file_path": repo.join(".env"), "content": "TOKEN=1\n"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: None,
+    };
+    let classified = classified_as_late(&policy, &repo, &call);
+    assert!(
+        classified
+            .request
+            .action
+            .all_entries()
+            .any(|e| e.action_id == "fs.write.secrets"),
+        "{:?}",
+        classified.request.action
+    );
+    assert_eq!(time_is_why(&policy, Some(&repo), &call, &classified), None);
 }
