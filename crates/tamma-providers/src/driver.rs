@@ -3351,22 +3351,25 @@ mod inherited_env_tests {
     }
 
     /// Through the gate: it reads a Codex `shell` call with the turn's recorded environment, not
-    /// this process's. A recorded `BASH_ENV` (a file bash runs first) means `cat README.md` may
-    /// run something else, so the call is never a pure read and goes to the outside-allowlist
-    /// path, decided before any walk: this never fails on correct code. A gate that read this
-    /// process's environment instead (no `BASH_ENV`) would judge the call as a read whenever the
-    /// read fits the gate's 15 ms walk budget, so that mistake is caught on most runs, not all
-    /// (#991). On Windows no PowerShell line is a pure read, so the call goes outside either way.
+    /// this process's. A name the line sets for itself is read as a local variable only when the
+    /// shell does not inherit it (`assignment_is_local`): with `tamma_gate_note` recorded,
+    /// `tamma_gate_note=README.md; cat "$tamma_gate_note"` may read what the account set, so the
+    /// call is not a pure read and goes to the outside-allowlist path. A missed walk budget fails
+    /// closed to the same path, so this never fails on correct code. A gate that read this
+    /// process's environment instead (no such name) would judge the call as a read of the
+    /// project's README whenever the read fits the gate's 15 ms walk budget, so that mistake is
+    /// caught on most runs, not all (#991). On Windows no PowerShell line is a pure read, so the
+    /// call goes outside either way.
     #[test]
     fn the_codex_read_gate_reads_the_turns_recorded_environment() {
-        assert_eq!(std::env::var_os("BASH_ENV"), None);
+        assert_eq!(std::env::var_os("tamma_gate_note"), None);
         let dir = tempfile::tempdir().unwrap();
         let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
         std::fs::write(root.join("README.md"), "hello").unwrap();
         let req = ApprovalRequest {
             request_id: "r1".into(),
             tool_name: "shell".into(),
-            input: serde_json::json!({ "command": "cat README.md" }),
+            input: serde_json::json!({ "command": "tamma_gate_note=README.md; cat \"$tamma_gate_note\"" }),
             tool_use_id: None,
             suggestions: None,
             tool_set: Some(crate::tool_actions::ToolSet::Codex),
@@ -3374,7 +3377,7 @@ mod inherited_env_tests {
         let exec = TurnExecutionContext::default().with_approvals(Arc::new(PathSeen));
         assert!(exec.allowlist_read_policy(&req).is_none(), "no live policy");
         *exec.inherited_env.lock().unwrap() =
-            Some(InheritedEnv::from_vars([("BASH_ENV", "/tmp/x.sh")]));
+            Some(InheritedEnv::from_vars([("tamma_gate_note", "/etc/hosts")]));
         let allowed = vec!["read".to_owned()];
         assert_eq!(
             crate::tool_allowlist::decide(&exec, Some(&allowed), Some(&root), &req),
@@ -3392,10 +3395,9 @@ mod inherited_env_tests {
     }
 
     /// A handler with no live policy (every chat turn's) still reads a Codex `shell` call on a
-    /// read-only step with the turn's recorded environment: `cat "${T}README.md"` reads
-    /// `/etc/README.md` when the shell inherits `T=/etc/`. Checked on the policy the gate reads
-    /// the call with, not through a timed read: the gate's walk budget (15 ms from the call's
-    /// start) is wall-clock time (#991).
+    /// read-only step with the turn's recorded environment: the fallback policy carries exactly
+    /// what the turn recorded, and nothing before it records one. The gate's use of it is
+    /// `the_codex_read_gate_reads_the_turns_recorded_environment`.
     #[test]
     fn the_codex_read_check_without_a_live_policy_uses_the_turns_environment() {
         let req = ApprovalRequest {
