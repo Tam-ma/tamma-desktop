@@ -1909,13 +1909,11 @@ async fn d15_5_skill_attaches_prompt_ignores_model_tier_and_rejects_unregistered
         assert_eq!(req.model, "opus");
         assert!(
             req.input.contains("Attached skill: `network-architecture`"),
-            "skill prompt must be attached: {}",
-            req.input
+            "skill prompt must be attached"
         );
         assert!(
             req.input.contains("skill.network-architecture.v1"),
-            "skill output schema must be attached: {}",
-            req.input
+            "skill output schema must be attached"
         );
     }
 
