@@ -620,10 +620,7 @@ fn a_submodule_ignore_setting_does_not_hide_a_dirty_submodule() {
 
     let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
     assert_eq!(landing, Landing::ReadyToMerge);
-    assert_eq!(
-        root,
-        Some(RootUpdate::Blocked(RootBlock::UncommittedChanges))
-    );
+    assert_eq!(root, Some(RootUpdate::Blocked(RootBlock::NestedChanges)));
     assert_eq!(git(&fx.repo, &["rev-parse", "main"]), main);
     assert_eq!(
         std::fs::read_to_string(fx.repo.join("lib/lib.txt")).unwrap(),

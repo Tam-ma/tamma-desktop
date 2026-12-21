@@ -86,6 +86,8 @@ pub struct Git {
     /// Environment every command from this value gets (after Tamma's own), for a guarded
     /// repository ([`crate::repo_guard`]).
     default_env: Vec<(OsString, OsString)>,
+    /// When every command from this value is stopped ([`GitCmd::timeout`]).
+    deadline: Option<Instant>,
     /// The repository every command from this value runs in, as `(GIT_DIR, GIT_COMMON_DIR)`,
     /// set after the inherited Git variables are scrubbed: Git then never looks for the
     /// repository nor reads a `commondir` file ([`Self::pinned_to`]).
@@ -214,6 +216,7 @@ impl Git {
             version,
             defaults: Vec::new(),
             default_env: Vec::new(),
+            deadline: None,
             pinned: None,
         })
     }
@@ -249,6 +252,13 @@ impl Git {
         git
     }
 
+    /// The same git, whose commands are all stopped (and fail) at `deadline`.
+    pub fn with_deadline(&self, deadline: Option<Instant>) -> Git {
+        let mut git = self.clone();
+        git.deadline = deadline;
+        git
+    }
+
     /// The same git, run in the repository whose Git directory is `git_dir` and common
     /// directory `common_dir`: every command has `GIT_DIR` and `GIT_COMMON_DIR` set to them, so
     /// Git neither searches for a repository nor follows a `commondir` file. Git joins names
@@ -269,7 +279,9 @@ impl Git {
             args: Vec::new(),
             env: Vec::new(),
             stdin: None,
-            timeout: None,
+            timeout: self
+                .deadline
+                .map(|d| d.saturating_duration_since(Instant::now())),
             hook_env: None,
             stderr_limit: MAX_STDERR,
         }
@@ -471,7 +483,7 @@ impl<'a> GitCmd<'a> {
     /// Runs with a time limit: past it, the command and everything it started are stopped and
     /// the run fails (no exit code).
     pub fn timeout(mut self, limit: Duration) -> Self {
-        self.timeout = Some(limit);
+        self.timeout = Some(self.timeout.map_or(limit, |t| t.min(limit)));
         self
     }
 
@@ -609,7 +621,15 @@ impl<'a> GitCmd<'a> {
             "core.pager=cat",
         ]);
         cmd.args(&self.git.defaults);
-        cmd.args(&self.args);
+        let nested = self
+            .subcommand_at()
+            .and_then(|at| crate::nested::option_position(&self.args, at));
+        let (before, after) = self.args.split_at(nested.unwrap_or(self.args.len()));
+        cmd.args(before);
+        if nested.is_some() {
+            cmd.arg(crate::nested::OPTION);
+        }
+        cmd.args(after);
         cmd.stdin(if self.stdin.is_some() {
             Stdio::piped()
         } else {
@@ -620,17 +640,23 @@ impl<'a> GitCmd<'a> {
         cmd
     }
 
-    /// The git subcommand (first non-option argument, skipping `-c k=v` / `-C dir`).
-    fn subcommand(&self) -> Option<String> {
-        let mut it = self.args.iter().map(|a| a.to_string_lossy().into_owned());
-        while let Some(a) = it.next() {
+    /// Where the git subcommand is in the arguments: the first one that is no option, skipping
+    /// `-c k=v` / `-C dir`.
+    fn subcommand_at(&self) -> Option<usize> {
+        let mut it = self.args.iter().enumerate();
+        while let Some((at, a)) = it.next() {
             if a == "-c" || a == "-C" {
                 it.next();
-            } else if !a.starts_with('-') {
-                return Some(a);
+            } else if !a.to_string_lossy().starts_with('-') {
+                return Some(at);
             }
         }
         None
+    }
+
+    fn subcommand(&self) -> Option<String> {
+        let at = self.subcommand_at()?;
+        Some(self.args[at].to_string_lossy().into_owned())
     }
 
     /// Every commit and push Tamma runs passes the secret commit guard first.
@@ -980,6 +1006,19 @@ pub fn is_full_oid(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// A repository-relative path from Git's `-z` output.
+pub(crate) fn rel_path(raw: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(raw))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(raw).into_owned())
+    }
+}
+
 /// Splits NUL-terminated output.
 pub fn split_nul(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     bytes.split(|b| *b == 0).filter(|s| !s.is_empty())
@@ -1172,6 +1211,23 @@ mod tests {
         assert_eq!(out.code, None);
         assert!(out.stderr.contains("Timed out."), "{}", out.stderr);
         assert!(!truncated);
+
+        // A deadline for every command; a longer limit of its own does not outlast it.
+        let git = git.with_deadline(Some(Instant::now() + Duration::from_millis(300)));
+        for own in [None, Some(Duration::from_secs(60))] {
+            let cmd = git.cmd(dir.path()).arg("status");
+            let cmd = match own {
+                Some(limit) => cmd.timeout(limit),
+                None => cmd,
+            };
+            let out = cmd.run_allow_fail().unwrap();
+            assert_eq!(out.code, None, "{own:?}");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }
 

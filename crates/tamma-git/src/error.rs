@@ -1,6 +1,6 @@
 //! Git workspace errors and their protocol mapping.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tamma_core::ErrorCode;
 
@@ -57,8 +57,13 @@ pub enum GitError {
     NotFound(String),
     #[error("conflict: {0}")]
     Conflict(String),
-    #[error("worktree `{}` has uncommitted changes; pass force to discard them", path.display())]
-    Dirty { path: PathBuf },
+    /// `nested`: only a repository nested in it makes it dirty.
+    #[error("{}", dirty(path, *nested))]
+    Dirty { path: PathBuf, nested: bool },
+    /// Repositories nested in the checkout to merge into hold changes, or can't be checked.
+    /// The message names none: it can reach an event or a model ([`GitError::nested`]).
+    #[error("a repository nested in the parent checkout has uncommitted changes or can't be checked safely; nothing was merged")]
+    ParentNested(Vec<PathBuf>),
     #[error("worktree content kept changing while capturing a snapshot")]
     Unstable,
     #[error("restore refused: {0:?}")]
@@ -79,6 +84,18 @@ pub enum GitError {
     Json(#[from] serde_json::Error),
 }
 
+fn dirty(path: &Path, nested: bool) -> String {
+    let path = path.display();
+    if nested {
+        format!(
+            "a repository nested in worktree `{path}` has uncommitted changes or can't be \
+             checked safely; pass force to discard what is in it"
+        )
+    } else {
+        format!("worktree `{path}` has uncommitted changes; pass force to discard them")
+    }
+}
+
 impl GitError {
     /// Maps the error onto the closest stable protocol code.
     pub fn code(&self) -> ErrorCode {
@@ -93,6 +110,7 @@ impl GitError {
             GitError::Conflict(_)
             | GitError::SecretBlocked(_)
             | GitError::Dirty { .. }
+            | GitError::ParentNested(_)
             | GitError::Unstable
             | GitError::RestoreRefused(_) => ErrorCode::Conflict,
             _ => ErrorCode::Internal,
@@ -102,6 +120,15 @@ impl GitError {
     /// `true` when the message is safe and useful to return to a client verbatim.
     pub fn is_client_facing(&self) -> bool {
         self.code() != ErrorCode::Internal || matches!(self, GitError::Command { .. })
+    }
+
+    /// The nested repositories behind it, only for the person at this computer (see
+    /// [`crate::nested::names`]).
+    pub fn nested(&self) -> Option<String> {
+        match self {
+            GitError::ParentNested(nested) => Some(crate::nested::names(nested)),
+            _ => None,
+        }
     }
 
     /// Structured detail for clients (refusal reasons, ambiguity candidates).

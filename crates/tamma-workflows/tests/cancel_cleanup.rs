@@ -496,3 +496,64 @@ fn a_checkout_removed_behind_the_runtime_is_reported_not_fatal() {
     assert_eq!(oid(&repo, &short_branch(&run)).len(), 40);
     assert_main_checkout_untouched(&repo, &head_before, 1);
 }
+
+/// The run's record, which events, the Orchestrator's prompt and MCP clients read, never says
+/// which nested repository holds it back. `workflow.nested_changes` (Desktop only) does, and
+/// only while one does.
+#[test]
+fn nested_repositories_that_hold_a_run_back_are_named_by_the_local_read_only() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 44}), "local:test")
+        .unwrap();
+    script_implementation(&h);
+    let id = start(&wf, &repo);
+    accept_plan(&wf, &id);
+    let run = run_worktree(&h, &id);
+    let add_nested = |checkout: &std::path::Path, name: &str| {
+        let nested = checkout.join(name);
+        std::fs::create_dir(&nested).unwrap();
+        git(&nested, &["init", "-q"]);
+        std::fs::write(nested.join("f"), "f\n").unwrap();
+        git(&nested, &["add", "-A"]);
+        git(&nested, &["commit", "-q", "-m", "nested"]);
+        git(checkout, &["add", name]);
+        git(checkout, &["commit", "-q", "--no-verify", "-m", "track it"]);
+        std::fs::write(nested.join("f"), "edited\n").unwrap();
+        nested
+    };
+    let in_root = add_nested(&repo, "root-lib");
+    add_nested(&run.worktree_path, "run-lib");
+    let merge = |receipt: Value| {
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        db.execute(
+            "UPDATE workflows SET outputs = json_set(outputs, '$.merge', json(?2)) WHERE workflow_id = ?1",
+            [id.as_str(), &receipt.to_string()],
+        )
+        .unwrap();
+    };
+    let read = || {
+        wf.workflow_nested_changes(json!({"workflow_id": id}))
+            .unwrap()
+    };
+    assert_eq!(read(), json!({"project": null, "checkout": null}));
+
+    merge(
+        json!({"mode": "local", "merged": false, "ready_to_merge": true,
+        "root_fast_forward": {"fast_forwarded": false, "blocked_by": "uncommitted_changes"}}),
+    );
+    assert_eq!(read(), json!({"project": "\"root-lib\"", "checkout": null}));
+    std::fs::write(in_root.join("f"), "f\n").unwrap();
+    assert_eq!(read(), json!({"project": null, "checkout": null}));
+
+    merge(json!({"mode": "local", "merged": true}));
+    assert_eq!(read(), json!({"project": null, "checkout": "\"run-lib\""}));
+
+    let removal = h
+        .workspace
+        .as_ref()
+        .unwrap()
+        .remove(&run.worktree_id, &tamma_git::RemoveOptions::default())
+        .unwrap_err();
+    assert!(!removal.to_string().contains("run-lib"), "{removal}");
+}

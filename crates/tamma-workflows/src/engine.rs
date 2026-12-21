@@ -2954,6 +2954,42 @@ impl Workflows {
         self.tx(|tx| self.sync_coding_sub_thread(tx, workflow_id))
     }
 
+    /// `workflow.nested_changes {workflow_id}`: which nested repositories keep a finished run's
+    /// work from landing in the project folder (`project`), or its checkout from being removed
+    /// after the merge (`checkout`). **Local Desktop session only**: the run's own record, which
+    /// events and models read, says that there are some and never which. Looked up now, so a
+    /// repository dealt with since is gone from it. `null`: none.
+    pub fn workflow_nested_changes(&self, raw: Value) -> Result<Value> {
+        let p: WorkflowRef = parse(raw)?;
+        let wf = self.read(|c| load_workflow(c, &p.workflow_id))?;
+        let Some(ws) = &self.cfg.ports.workspace else {
+            return Ok(json!({"project": null, "checkout": null}));
+        };
+        let names = |folder: &std::path::Path, untracked: bool| -> Result<Option<String>> {
+            let nested = tamma_git::nested::changed(ws.git(), folder, untracked)
+                .map_err(WorkflowError::from_git)?;
+            Ok((!nested.is_empty()).then(|| tamma_git::nested::names(&nested)))
+        };
+        let merge = wf.outputs.get("merge").unwrap_or(&Value::Null);
+        // The same check as landing: tracked edits only.
+        let blocked =
+            merge["root_fast_forward"]["blocked_by"] == tamma_git::RootBlock::NestedChanges.code();
+        let project = match wf.params["repo_path"].as_str() {
+            Some(repo) if blocked => names(std::path::Path::new(repo), false)?,
+            _ => None,
+        };
+        let checkout = if wf.status == "completed" || merge["merged"] == true {
+            existing_checkout(ws, &wf).map_err(WorkflowError::from_git)?
+        } else {
+            None
+        };
+        let checkout = match checkout {
+            Some(rec) if rec.worktree_path.exists() => names(&rec.worktree_path, true)?,
+            _ => None,
+        };
+        Ok(json!({"project": project, "checkout": checkout}))
+    }
+
     /// `workflow.status`. `waiting_on` says what a waiting run waits on (`person`, `coding`, or
     /// `stalled`: its coding run stopped on a failed call and nothing runs it, until
     /// `workflow.resume` starts it again) and `coding` the state of its active coding or debug

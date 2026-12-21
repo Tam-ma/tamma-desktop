@@ -130,6 +130,49 @@ mod tests {
         );
     }
 
+    /// A repository nested in the checkout has its own settings; a plain `git diff` runs `git
+    /// status` in it, and so its own `filter.<name>.clean`. Nobody approved that. Its moved
+    /// pointer is still named.
+    #[cfg(unix)]
+    #[test]
+    fn a_nested_repositorys_own_filter_never_runs_and_its_moved_pointer_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let d = &dir.path().join("repo");
+        let n = &d.join("n");
+        std::fs::create_dir_all(n).unwrap();
+        git(d, &["init", "-q", "-b", "main"]);
+        git(n, &["init", "-q", "-b", "main"]);
+        std::fs::write(n.join("v.x"), "v").unwrap();
+        std::fs::write(n.join(".gitattributes"), "*.x filter=own\n").unwrap();
+        git(n, &["add", "."]);
+        git(n, &["commit", "-q", "-m", "nested"]);
+        git(d, &["add", "n"]);
+        git(d, &["commit", "-q", "-m", "base"]);
+        let program = format!("touch '{}'; cat", ran.display());
+        git(n, &["config", "filter.own.clean", &program]);
+        // A new time: git has to read the file again, through the filter.
+        let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+        let file = std::fs::File::options().write(true).open(n.join("v.x"));
+        file.unwrap().set_modified(later).unwrap();
+        let _ = std::fs::remove_file(&ran);
+
+        let base = base_commit(d).expect("base commit");
+        assert_eq!(
+            workspace(d, Some(&base)).files_changed,
+            Vec::<String>::new()
+        );
+        assert!(!ran.exists(), "the nested repository's filter ran");
+        // Control: a plain diff does run it.
+        git(d, &["--no-optional-locks", "diff", "--quiet"]);
+        assert!(ran.exists());
+
+        git(n, &["commit", "-q", "--allow-empty", "-m", "moved"]);
+        std::fs::remove_file(&ran).unwrap();
+        assert_eq!(workspace(d, Some(&base)).files_changed, ["M\tn"]);
+        assert!(!ran.exists(), "the nested repository's filter ran");
+    }
+
     #[test]
     fn outside_a_checkout_it_names_nothing() {
         let dir = tempfile::tempdir().unwrap();
