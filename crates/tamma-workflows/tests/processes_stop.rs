@@ -455,38 +455,67 @@ fn run_with(wf: &Workflows, def: &Value) -> Value {
 }
 
 #[test]
-fn a_flow_asking_for_more_than_the_ceilings_gets_the_ceilings() {
-    let h = Harness::new();
-    let wf = open(&h);
-    wf.set_process_control(Os::with(&[]));
+fn a_flow_asking_for_more_than_the_ceilings_is_refused_and_clamped_at_runtime() {
     let mut def = sample();
     def["stages"][0]["params"]["max_processes"] = json!(100_000);
     def["stages"][1]["params"]["grace_ms"] = json!(3_600_000);
     def["stages"][1]["params"]["kill_confirm_ms"] = json!(3_600_000);
     def["stages"][1]["params"]["unverifiable_max_age_ms"] = json!(u64::MAX);
-    let run = run_with(&wf, &def);
-    let outputs = &run["outputs"];
-    assert_eq!(outputs["a"]["applied"]["max_processes"], 200, "{outputs}");
-    assert_eq!(outputs["b"]["applied"]["grace_ms"], 30_000);
-    assert_eq!(outputs["b"]["applied"]["kill_confirm_ms"], 5_000);
+    let loaded = load(&[(STOP_FLOW, &def.to_string())]);
+    assert!(loaded.flow(STOP_FLOW).is_none());
+    let why = &loaded.broken(STOP_FLOW).unwrap().reason;
+    assert!(why.contains("floor"), "{why}");
+    // Defense in depth: the runtime parameter types still clamp to the ceilings.
+    let list = tamma_workflows::processes::ListParams {
+        kinds: vec![ProcessKind::Preview],
+        max_processes: 100_000,
+    }
+    .clamped();
+    assert_eq!(list.max_processes, CEILINGS.max_processes);
+    let stop = tamma_workflows::processes::StopParams {
+        grace_ms: 3_600_000,
+        kill_after_grace: true,
+        kill_confirm_ms: 3_600_000,
+        unverifiable_max_age_ms: u64::MAX,
+        max_passes: 99,
+        total_wait_ms: u64::MAX,
+    }
+    .clamped();
+    assert_eq!(stop.grace_ms, CEILINGS.grace_ms);
+    assert_eq!(stop.kill_confirm_ms, CEILINGS.kill_confirm_ms);
     assert_eq!(
-        outputs["b"]["applied"]["unverifiable_max_age_ms"],
+        stop.unverifiable_max_age_ms,
         CEILINGS.unverifiable_max_age_ms
     );
+    assert_eq!(stop.max_passes, CEILINGS.passes);
+    assert_eq!(stop.total_wait_ms, CEILINGS.total_stop_ms);
 }
 
 #[test]
-fn a_flow_asking_for_no_grace_still_asks_first() {
-    let h = Harness::new();
-    let wf = open(&h);
-    wf.set_process_control(Os::with(&[]));
+fn a_flow_asking_for_no_grace_is_refused_and_clamped_at_runtime() {
     let mut def = sample();
     def["stages"][1]["params"]["grace_ms"] = json!(0);
-    let run = run_with(&wf, &def);
+    let loaded = load(&[(STOP_FLOW, &def.to_string())]);
+    assert!(loaded.flow(STOP_FLOW).is_none());
+    let why = &loaded.broken(STOP_FLOW).unwrap().reason;
+    assert!(why.contains("/stages/1/params/grace_ms"), "{why}");
+    // Defense in depth: runtime clamping still keeps at least MIN_GRACE_MS.
+    let stop = tamma_workflows::processes::StopParams {
+        grace_ms: 0,
+        kill_after_grace: true,
+        kill_confirm_ms: 0,
+        unverifiable_max_age_ms: 0,
+        max_passes: 0,
+        total_wait_ms: 0,
+    }
+    .clamped();
+    assert_eq!(stop.grace_ms, tamma_workflows::processes::MIN_GRACE_MS);
     assert_eq!(
-        run["outputs"]["b"]["applied"]["grace_ms"],
-        tamma_workflows::processes::MIN_GRACE_MS
+        stop.unverifiable_max_age_ms,
+        tamma_workflows::processes::MIN_UNVERIFIABLE_AGE_MS
     );
+    assert_eq!(stop.max_passes, 1);
+    assert_eq!(stop.total_wait_ms, tamma_workflows::processes::MIN_GRACE_MS);
 }
 
 /// A discovery run that waits on the person (so it is live), for `proj`.

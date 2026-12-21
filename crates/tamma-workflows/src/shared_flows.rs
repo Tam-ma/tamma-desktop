@@ -16,11 +16,11 @@
 //! The first shared flow is `project.repos.discover`: find the project's repositories
 //! (`repos.find`), record them (`repos.record`), and report what changed (`repos.report`).
 //!
-//! Loading: each definition is checked when it loads (its id, which is never a built-in
-//! workflow's, a strict `major.minor.patch` version, an engine this one meets, at least one
-//! trigger, known primitives, and parameters each primitive takes). One that fails is off by
-//! itself, with its reason; the other flows still run. The definition format is
-//! `flows/shared-flow.schema.json`.
+//! Loading: each definition goes through [`flow_tooling::read_definition`], the checks `tamma
+//! flow check` runs: the format schema (`flows/shared-flow.schema.json`), an id that is never a
+//! built-in workflow's, known primitives, the parameters and floors of each, and the triggers
+//! and outcomes it names. One that fails is off by itself, with a reason that never quotes it;
+//! the other flows still run.
 //!
 //! Privacy: repository paths, remote addresses and names (which come from folder names) stay
 //! in local tables (`repos_found` here, the project's repository list on the host). Run
@@ -37,6 +37,7 @@ use serde_json::{json, Value};
 use crate::engine::{StageDef, Step, WorkflowDefinition, WorkflowRow};
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
+use crate::flow_tooling;
 use crate::Workflows;
 
 /// The repository discovery flow.
@@ -57,6 +58,8 @@ pub const UNAVAILABLE: &str = "flow_unavailable";
 
 /// Where a run's input keeps the flow version it started with.
 pub const PINNED_VERSION: &str = "flow_version";
+/// Where a run's input keeps the sha256 of that version's file.
+pub const PINNED_SHA256: &str = "flow_sha256";
 
 /// The engine API version: it rises whenever the engine adds or changes an action, a node
 /// kind, an event shape or the definition schema. A definition names the lowest it needs
@@ -89,7 +92,7 @@ impl TryFrom<String> for FlowVersion {
 
     /// Strict: three numbers, no sign, no leading zero, nothing else.
     fn try_from(text: String) -> std::result::Result<Self, String> {
-        let bad = || format!("version must be major.minor.patch, like 1.0.0 (got {text:?})");
+        let bad = || "version must be major.minor.patch, like 1.0.0".to_owned();
         let number = |part: &str| -> Option<u32> {
             let digits = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
             let leading_zero = part.len() > 1 && part.starts_with('0');
@@ -125,11 +128,67 @@ impl std::fmt::Display for FlowVersion {
 }
 
 /// What a definition needs to run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Requires {
     /// The lowest engine API version, written `>=N`.
     pub engine: EngineAtLeast,
+    /// Every flow a step of this one starts (a step names it in its `flow` parameter), each
+    /// with the caret range of versions it takes. A run resolves each range when it starts
+    /// and keeps that version.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub flows: BTreeMap<String, FlowRange>,
+}
+
+/// `^major.minor` or `^major.minor.patch`: the versions from that one up to, not including,
+/// the next major (the next minor while the major is 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct FlowRange {
+    pub from: FlowVersion,
+    /// Whether the range was written with its patch number.
+    pub with_patch: bool,
+}
+
+impl FlowRange {
+    pub fn matches(&self, v: FlowVersion) -> bool {
+        let below = if self.from.major == 0 {
+            v.major == 0 && v.minor == self.from.minor
+        } else {
+            v.major == self.from.major
+        };
+        below && v >= self.from
+    }
+}
+
+impl TryFrom<String> for FlowRange {
+    type Error = String;
+
+    fn try_from(text: String) -> std::result::Result<Self, String> {
+        let bad = || "a flow range is ^major.minor or ^major.minor.patch".to_owned();
+        let rest = text.strip_prefix('^').ok_or_else(bad)?;
+        let with_patch = rest.split('.').count() == 3;
+        let full = if with_patch {
+            rest.to_owned()
+        } else {
+            format!("{rest}.0")
+        };
+        if rest.split('.').count() < 2 {
+            return Err(bad());
+        }
+        let from = FlowVersion::try_from(full).map_err(|_| bad())?;
+        Ok(FlowRange { from, with_patch })
+    }
+}
+
+impl From<FlowRange> for String {
+    fn from(r: FlowRange) -> String {
+        let v = r.from;
+        if r.with_patch {
+            format!("^{v}")
+        } else {
+            format!("^{}.{}", v.major, v.minor)
+        }
+    }
 }
 
 /// `>=N`: the engine API version a definition needs at least.
@@ -147,7 +206,7 @@ impl TryFrom<String> for EngineAtLeast {
             })
             .and_then(|n| n.parse().ok())
             .map(EngineAtLeast)
-            .ok_or_else(|| format!("requires.engine must be >=N, like >=1 (got {text:?})"))
+            .ok_or_else(|| "requires.engine must be >=N, like >=1".to_owned())
     }
 }
 
@@ -159,39 +218,20 @@ impl From<EngineAtLeast> for String {
 
 /// What may start a shared flow, and the rule for each trigger.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TriggerRule {
     /// Skip the start when a run of this flow for the project completed this recently.
-    #[serde(
-        default,
-        deserialize_with = "given",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_if_completed_within_secs: Option<u64>,
     /// The outcomes of a completed run's last step that make it count for
     /// `skip_if_completed_within_secs`. Given exactly when the skip is, never empty, never
     /// naming one twice, and each one an outcome the last step's primitive can give: a
     /// definition otherwise is refused when it loads.
-    #[serde(
-        default,
-        deserialize_with = "given",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcomes: Option<Vec<String>>,
-}
-
-/// A rule field that may be left out but, when there, holds a value: `null` does not parse.
-fn given<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(d).map(Some)
 }
 
 /// One shared flow's definition (one version), as the host provides it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SharedFlow {
     pub id: String,
     pub version: FlowVersion,
@@ -202,6 +242,9 @@ pub struct SharedFlow {
     pub description: String,
     pub triggers: BTreeMap<String, TriggerRule>,
     pub stages: Vec<StageDef>,
+    /// The sha256 of the file it was loaded from, kept with each run.
+    #[serde(skip)]
+    pub sha256: String,
 }
 
 impl SharedFlow {
@@ -219,13 +262,6 @@ impl SharedFlow {
     }
 }
 
-/// The triggers the engine itself starts a shared flow on, each with the engine version that
-/// first fires it. Every call site uses these.
-pub mod trigger {
-    /// A run ended, or had ended when Tamma started, leaving recorded processes open (engine 2).
-    pub const RUN_ENDED: &str = "run-ended";
-}
-
 /// Every `outcome` a primitive's step gives. The steps emit these, and [`Primitive::outcomes`]
 /// lists them, so a trigger's `outcomes` are checked against what the steps really say.
 pub mod outcome {
@@ -236,6 +272,54 @@ pub mod outcome {
     pub const UNCHANGED: &str = "unchanged";
     pub const LIMITED: &str = "limited";
     pub const FAILED: &str = "failed";
+}
+
+/// A trigger a shared flow can name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Trigger {
+    pub id: &'static str,
+    pub title: &'static str,
+    /// The engine version that first fired it.
+    pub since: u32,
+}
+
+macro_rules! triggers {
+    ($($(#[$doc:meta])* $name:ident = $id:literal, $title:literal, since $since:literal;)*) => {
+        /// The names that start a shared flow: a call site fires one by its constant.
+        pub mod trigger {
+            $($(#[$doc])* pub const $name: &str = $id;)*
+        }
+
+        /// Every trigger something fires: a definition and a start can name no other.
+        pub const TRIGGERS: &[Trigger] = &[
+            $(Trigger { id: trigger::$name, title: $title, since: $since },)*
+        ];
+    };
+}
+
+// One line each. The change that adds a call site adds its line here.
+triggers! {
+    /// The daemon, after `project.add`.
+    PROJECT_ADDED = "project-added", "A project was added", since 1;
+    /// Desktop, when a project opens.
+    PROJECT_OPENED = "project-opened", "A project was opened", since 1;
+    /// Desktop, when the person asks ("Scan again").
+    PERSON_REQUEST = "person-request", "The person asked for it", since 1;
+    /// A run's checkout step, for an inline flow ([`crate::worktree_flow`]). Nothing fires it
+    /// until runs take the flow (#954b).
+    WORKFLOW_CHECKOUT = "workflow-checkout", "A run's checkout is made", since 1;
+    /// tamma-threads, when it makes a thread's checkout with an inline flow
+    /// ([`crate::worktree_flow`]).
+    THREAD_CHECKOUT = "thread-checkout", "A thread's checkout is made", since 1;
+    /// A run ended, or had ended when Tamma started, leaving recorded processes open.
+    RUN_ENDED = "run-ended", "A run ended", since 2;
+}
+
+impl Trigger {
+    /// The trigger named `id`, if something fires it.
+    pub fn named(id: &str) -> Option<&'static Trigger> {
+        TRIGGERS.iter().find(|t| t.id == id)
+    }
 }
 
 /// A primitive action a shared flow's step can name.
@@ -251,6 +335,8 @@ pub struct Primitive {
     pub level: u8,
     /// The question a gate shows.
     pub title: &'static str,
+    /// What the step does, for someone building a flow.
+    pub description: &'static str,
     /// Every `outcome` its step can give (a closed set).
     pub outcomes: &'static [&'static str],
     /// The primitives whose output this one reads: each must run in an earlier step, or the
@@ -277,6 +363,7 @@ const FIND: Primitive = Primitive {
     action_key: "platform-task:project.repos.find",
     mutating: false,
     title: "Look for the project's repositories",
+    description: "Looks in the project's folder for Git repositories, within the limits given. It reads folder names, each repository's default branch and its remote, and opens none of the project's own files.",
     outcomes: &[outcome::FOUND, outcome::FAILED],
     after: &[],
 };
@@ -287,6 +374,7 @@ const RECORD: Primitive = Primitive {
     action_key: "effect:project.repos.record",
     mutating: true,
     title: "Record the project's repositories?",
+    description: "Updates Tamma's own list of the project's repositories with what the search found. It is skipped unless a repos.find step before it succeeded. No file or repository changes.",
     outcomes: &[outcome::RECORDED, outcome::SKIPPED, outcome::FAILED],
     after: &["repos.find"],
 };
@@ -297,6 +385,7 @@ const REPORT: Primitive = Primitive {
     action_key: "platform-task:project.repos.find",
     mutating: false,
     title: "Report the project's repositories",
+    description: "Says what the search found and what changed in Tamma's list. It fails unless a repos.record step before it succeeded. Changes nothing.",
     outcomes: &[
         outcome::CHANGED,
         outcome::UNCHANGED,
@@ -318,6 +407,7 @@ pub const WORKTREE_PRIMITIVES: [Primitive; 3] = [
         action_key: "worktree.status",
         mutating: false,
         title: "Find the checkout already made for this work",
+        description: "Looks up the checkout already registered for this run or thread, and says which of the project's repositories a child thread may work in. Changes nothing.",
         // Inline steps give no outcome a trigger could count.
         outcomes: &[],
         after: &[],
@@ -328,6 +418,7 @@ pub const WORKTREE_PRIMITIVES: [Primitive; 3] = [
         action_key: "effect:worktree.create",
         mutating: true,
         title: "Use the checkout already made for this work?",
+        description: "Adopts the checkout already registered for the same run or thread, made by an earlier step or before a restart. It takes no parameter.",
         // Inline steps give no outcome a trigger could count.
         outcomes: &[],
         after: &[],
@@ -338,6 +429,7 @@ pub const WORKTREE_PRIMITIVES: [Primitive; 3] = [
         action_key: "effect:worktree.create",
         mutating: true,
         title: "Make a checkout for this work?",
+        description: "Makes a new checkout on a tamma/ branch, from the base the flow names when the caller names none, and runs its setup command from where the flow says.",
         // Inline steps give no outcome a trigger could count.
         outcomes: &[],
         after: &[],
@@ -399,7 +491,7 @@ fn in_the_matrix(p: &Primitive) -> std::result::Result<(), String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Broken {
     pub id: String,
-    /// The version the definition names, as written, when it can be read.
+    /// The version the definition names, when it is one.
     pub version: Option<String>,
     pub reason: String,
 }
@@ -409,6 +501,10 @@ pub struct Broken {
 pub struct Loaded {
     pub flows: Vec<SharedFlow>,
     pub broken: Vec<Broken>,
+    /// Flows whose chosen version is not on this computer yet.
+    pub downloading: std::collections::BTreeSet<String>,
+    /// No flow index was ever taken on this computer: every flow is missing, not one.
+    pub no_index: bool,
 }
 
 impl Loaded {
@@ -418,6 +514,17 @@ impl Loaded {
             .iter()
             .filter(|f| f.id == id)
             .max_by_key(|f| f.version)
+    }
+
+    /// Why there is no flow `id`, as a start answers it.
+    fn absent(&self, id: &str) -> &'static str {
+        if self.downloading.contains(id) {
+            "flow_downloading"
+        } else if self.no_index {
+            "flows_not_fetched"
+        } else {
+            "flow_unavailable"
+        }
     }
 
     pub fn broken(&self, id: &str) -> Option<&Broken> {
@@ -460,7 +567,7 @@ impl Loaded {
 }
 
 /// Whether the engine itself defines `id`: no provided definition can take it.
-fn built_in(id: &str) -> bool {
+pub(crate) fn built_in(id: &str) -> bool {
     crate::engine::definition(id).is_some()
 }
 
@@ -530,12 +637,15 @@ pub fn load_for_engine(files: &[(&str, &str)], engine: u32) -> Loaded {
     let mut loaded = Loaded::default();
     for (id, text) in files {
         match check(id, text, engine) {
-            Ok(flow) => loaded.flows.push(flow),
+            Ok(mut flow) => {
+                flow.sha256 = flow_tooling::hex_sha256(text.as_bytes());
+                loaded.flows.push(flow);
+            }
             Err(reason) => loaded.broken.push(Broken {
                 id: (*id).to_owned(),
-                version: serde_json::from_str::<Value>(text)
+                version: serde_json::from_str(text)
                     .ok()
-                    .and_then(|v| v["version"].as_str().map(str::to_owned)),
+                    .and_then(|doc| version_of(&doc)),
                 reason,
             }),
         }
@@ -543,92 +653,69 @@ pub fn load_for_engine(files: &[(&str, &str)], engine: u32) -> Loaded {
     loaded
 }
 
+/// Reads one definition with the same checks `tamma flow check` runs
+/// ([`flow_tooling::read_definition_for_engine`]), then the step rules it does not run yet. A
+/// reason quotes nothing from the definition but a step's id.
 fn check(id: &str, text: &str, this_engine: u32) -> std::result::Result<SharedFlow, String> {
     if built_in(id) {
         return Err(format!("{id} is the id of a workflow built into Tamma"));
     }
-    let raw: Value =
-        serde_json::from_str(text).map_err(|e| format!("the definition does not parse: {e}"))?;
-    // The version and the engine it needs come first: a definition for a newer engine may use
-    // what this one cannot read, and is refused for that, by name.
-    let version = match raw["version"].as_str() {
-        Some(v) => FlowVersion::try_from(v.to_owned())?,
-        None => {
-            return Err(format!(
-                "version must be major.minor.patch, like 1.0.0 (got {})",
-                raw["version"]
-            ))
-        }
-    };
-    if !raw["requires"].is_object() {
-        return Err(
-            "requires must name the engine the definition needs, like {\"engine\": \">=1\"}".into(),
-        );
+    let doc = flow_tooling::parse_json(text.as_bytes())
+        .map_err(|e| format!("the definition does not parse: {e}"))?;
+    let reading =
+        flow_tooling::read_definition_for_engine(&doc, &flow_tooling::features(), this_engine);
+    // Once every other read check passed (or only trigger-outcome errors remain), the step rules
+    // come first: a step out of place is the cause, and a trigger counting what the wrong last
+    // step never gives follows.
+    let only_outcomes = reading.problems.iter().all(|p| p.code == "outcome");
+    if let Some(flow) = reading.flow.as_ref().filter(|_| only_outcomes) {
+        steps_fit(flow.runs, &doc)?;
     }
-    let engine = match raw["requires"]["engine"].as_str() {
-        Some(e) => EngineAtLeast::try_from(e.to_owned())?,
-        None => {
-            return Err(format!(
-                "requires.engine must be >=N, like >=1 (got {})",
-                raw["requires"]["engine"]
-            ))
-        }
-    };
-    if engine.0 > this_engine {
-        return Err(format!(
-            "{id} {version} needs engine >={}; this engine is {this_engine}",
-            engine.0
-        ));
-    }
-    let flow: SharedFlow =
-        serde_json::from_value(raw).map_err(|e| format!("the definition does not parse: {e}"))?;
-    if flow.id != id {
-        return Err(format!("the definition names another id, {}", flow.id));
-    }
-    if flow.triggers.is_empty() {
-        return Err("the flow has no trigger".into());
-    }
-    for (trigger, rule) in &flow.triggers {
-        match (rule.skip_if_completed_within_secs, &rule.outcomes) {
-            (Some(_), None) => {
-                return Err(format!(
-                    "trigger {trigger} skips after a recent run but lists no outcomes that count"
-                ))
-            }
-            (None, Some(_)) => {
-                return Err(format!(
-                    "trigger {trigger} lists outcomes but never skips after a recent run"
-                ))
-            }
-            (Some(_), Some(listed)) if listed.is_empty() => {
-                return Err(format!("trigger {trigger} lists no outcomes"))
-            }
-            (Some(_), Some(listed)) => {
-                let mut seen = std::collections::BTreeSet::new();
-                if let Some(twice) = listed.iter().find(|o| !seen.insert(o.as_str())) {
-                    return Err(format!("trigger {trigger} lists the outcome {twice} twice"));
-                }
-            }
-            (None, None) => {}
+    match (reading.flow, reading.problems.as_slice()) {
+        (Some(flow), []) if flow.id == id => Ok(flow),
+        (Some(_), []) => Err("the definition names another id".into()),
+        (_, [p]) if p.code == "engine_too_new" => Err(format!(
+            "{id}{} needs engine {}; this engine is {this_engine}",
+            version_of(&doc)
+                .map(|v| format!(" {v}"))
+                .unwrap_or_default(),
+            p.needs.as_deref().unwrap_or_default(),
+        )),
+        (_, problems) => {
+            let said: Vec<String> = problems.iter().map(ToString::to_string).collect();
+            Err(said.join("; "))
         }
     }
-    let mut ids = std::collections::BTreeSet::new();
+}
+
+/// The version `doc` names, when it is one: anything else is not repeated.
+fn version_of(doc: &Value) -> Option<String> {
+    let version = FlowVersion::try_from(doc["version"].as_str()?.to_owned());
+    version.ok().map(String::from)
+}
+
+/// Whether `params` are what the primitive `action` takes, in a flow of either kind.
+pub(crate) fn takes(action: &str, params: &Value) -> bool {
+    [Runs::Workflow, Runs::Inline]
+        .into_iter()
+        .any(|runs| check_params(runs, action, params).is_ok())
+}
+
+/// The rules [`flow_tooling::read_definition`] does not check, on a definition it read with
+/// every step's action and parameters: each step's primitive is one a flow that runs as `runs`
+/// can call, at its level in the shipped matrix; no primitive is a step twice; the steps run in
+/// their primitives' order; and an inline flow names every worktree step.
+fn steps_fit(runs: Runs, doc: &Value) -> std::result::Result<(), String> {
+    // The format schema requires each of these, so a missing one is a bug here, not a bad flow.
+    let read = "read_definition read every step's stage_id and action";
+    let stages = doc["stages"].as_array().expect(read);
     let mut named = std::collections::BTreeSet::new();
     let mut last: Option<(usize, &Primitive)> = None;
-    for stage in &flow.stages {
-        let StageDef::Action {
-            stage_id,
-            action,
-            params,
-        } = stage
-        else {
-            return Err("a shared flow's steps are actions".into());
-        };
-        if !ids.insert(stage_id.as_str()) {
-            return Err(format!("step {stage_id} is named twice"));
-        }
-        let (at, p) =
-            check_params(flow.runs, action, params).map_err(|e| format!("step {stage_id}: {e}"))?;
+    for stage in stages {
+        let stage_id = stage["stage_id"].as_str().expect(read);
+        let action = stage["action"].as_str().expect(read);
+        let (at, p) = check_params(runs, action, &stage["params"])
+            .map_err(|e| format!("step {stage_id}: {e}"))?;
         in_the_matrix(p).map_err(|e| format!("step {stage_id}: {e}"))?;
         if !named.insert(p.id) {
             return Err(format!(
@@ -637,7 +724,7 @@ fn check(id: &str, text: &str, this_engine: u32) -> std::result::Result<SharedFl
         }
         if let Some(missing) = p.after.iter().find(|r| !named.contains(*r)) {
             return Err(format!(
-                "step {stage_id} ({action}) reads a {missing} step, which must come before it"
+                "step {stage_id}: {action} reads a {missing} step, which must come before it"
             ));
         }
         if let Some((before, previous)) = last {
@@ -650,31 +737,18 @@ fn check(id: &str, text: &str, this_engine: u32) -> std::result::Result<SharedFl
         }
         last = Some((at, p));
     }
-    let Some((_, last)) = last else {
-        return Err("the flow has no step".into());
-    };
-    // The outcomes a trigger counts are ones its last step's primitive can give.
-    for (trigger, rule) in &flow.triggers {
-        for listed in rule.outcomes.iter().flatten() {
-            if !last.outcomes.contains(&listed.as_str()) {
-                return Err(format!(
-                    "trigger {trigger} counts the outcome {listed}, which the last step never gives"
-                ));
-            }
-        }
-    }
-    if flow.runs == Runs::Inline {
+    if runs == Runs::Inline {
         if let Some(missing) = WORKTREE_PRIMITIVES.iter().find(|p| !named.contains(p.id)) {
             return Err(format!("the flow has no {} step", missing.id));
         }
     }
-    Ok(flow)
+    Ok(())
 }
 
 /// Whether `params` are what the primitive `action` takes, in a flow that runs as `runs`. A
 /// worktree primitive runs only inside a checkout (an inline flow); the others only in a run.
-/// Gives the primitive and the step's place in its flow: a flow's steps run in this order (find, record,
-/// report; list, stop, report; status, reuse, create).
+/// Gives the primitive and the step's place in its flow: a flow's steps run in this order
+/// (find, record, report; list, stop, report; status, reuse, create).
 fn check_params(runs: Runs, action: &str, params: &Value) -> Result<(usize, &'static Primitive)> {
     use crate::worktree_flow as wt;
     match (runs, action) {
@@ -784,7 +858,6 @@ pub trait RepoRegistry: Send + Sync + std::fmt::Debug {
 }
 
 fn params_of<T: serde::de::DeserializeOwned>(action: &str, params: &Value) -> Result<T> {
-    let params = if params.is_null() { &json!({}) } else { params };
     serde_json::from_value(params.clone()).map_err(|e| {
         WorkflowError::invalid(format!(
             "the flow's parameters for {action} are not valid: {e}"
@@ -1106,6 +1179,20 @@ impl Workflows {
         })
     }
 
+    /// The flow versions unfinished runs started with, as `(id, version)`.
+    pub fn flow_versions_in_use(&self) -> Result<std::collections::BTreeSet<(String, String)>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT definition_id, json_extract(params, '$.input.{PINNED_VERSION}')
+                 FROM workflows
+                 WHERE status IN ('running', 'waiting', 'escalated')
+                   AND json_extract(params, '$.input.{PINNED_VERSION}') IS NOT NULL"
+            ))?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// The shared flow definitions the host provided.
     pub fn shared_flows(&self) -> Arc<Loaded> {
         crate::service::lock(&self.shared_flows).clone()
@@ -1121,6 +1208,10 @@ impl Workflows {
         };
         let (flow_id, project_id, trigger) =
             (word("flow_id")?, word("project_id")?, word("trigger")?);
+        // The caller names the trigger, so a name nothing fires is refused whatever the flow is.
+        if Trigger::named(trigger).is_none() {
+            return Err(WorkflowError::invalid("nothing fires that trigger"));
+        }
         let startable = match flows.startable(flow_id) {
             Some(flow) if flow.runs == Runs::Inline => {
                 return Err(WorkflowError::invalid(
@@ -1213,7 +1304,8 @@ impl Workflows {
                         "project_id": project_id,
                         "repo_path": folder.to_string_lossy(),
                         // The run pins the version it starts with.
-                        "input": {"trigger": trigger, PINNED_VERSION: flow.version.to_string()},
+                        "input": {"trigger": trigger, PINNED_VERSION: flow.version.to_string(),
+                                  PINNED_SHA256: flow.sha256},
                         // Driven below, outside the lock, so a trigger arriving meanwhile sees it.
                         "wait": false,
                     }),
@@ -1246,7 +1338,7 @@ impl Workflows {
             return Ok(json!({
                 "flow_id": flow_id,
                 "skipped": true,
-                "reason": UNAVAILABLE,
+                "reason": flows.absent(flow_id),
                 "workflow_id": null,
             }));
         };
@@ -1385,14 +1477,26 @@ mod tests {
         let twice = discover_with(|f| f["stages"][1]["stage_id"] = json!("find"));
         let other_id = discover_with(|f| f["id"] = json!("project.repos.other"));
         let cases = [
-            ("bad-version", bad_version.as_str(), "version"),
-            ("unknown-action", unknown_action.as_str(), "repos.erase"),
-            ("bad-param", bad_param.as_str(), "repos.find"),
-            ("extra-param", extra_param.as_str(), "repos.report"),
-            ("no-trigger", no_trigger.as_str(), "trigger"),
-            ("twice", twice.as_str(), "twice"),
-            ("other-id", other_id.as_str(), "another id"),
-            ("bad-json", "{\"id\": ", "does not parse"),
+            ("bad.version", bad_version.as_str(), "/version"),
+            (
+                "unknown.action",
+                unknown_action.as_str(),
+                "/stages/1/action",
+            ),
+            (
+                "bad.param",
+                bad_param.as_str(),
+                "/stages/0/params/max_depth",
+            ),
+            ("extra.param", extra_param.as_str(), "/stages/2/params"),
+            ("no.trigger", no_trigger.as_str(), "/triggers"),
+            (
+                "step.twice",
+                twice.as_str(),
+                "named twice, at /stages/1/stage_id",
+            ),
+            ("other.id", other_id.as_str(), "another id"),
+            ("bad.json", "{\"id\": ", "does not parse"),
         ];
         for (id, text, why) in cases {
             // Each one under its own id, beside the good sample flow.
@@ -1425,16 +1529,18 @@ mod tests {
             json!(" 1.0.0"),
             json!("+1.0.0"),
             json!("1..0"),
-            json!("99999999999.0.0"),
             json!(null),
         ];
         for version in bad {
             let why = reason(&discover_with(|f| f["version"] = version.clone()));
             assert!(
-                why.contains("version must be major.minor.patch"),
+                why.ends_with("the definition format, at /version"),
                 "{version}: {why}"
             );
         }
+        // The format allows any number of digits; the app reads 32 bits.
+        let huge = reason(&discover_with(|f| f["version"] = json!("99999999999.0.0")));
+        assert_eq!(huge, "it holds a value the app cannot read");
         for good in ["0.1.0", "1.0.0", "10.20.30"] {
             let text = discover_with(|f| f["version"] = json!(good));
             let loaded = load(&[(SAMPLE_ID, &text)]);
@@ -1454,15 +1560,9 @@ mod tests {
         let missing = reason(&discover_with(|f| {
             f.as_object_mut().unwrap().remove("requires");
         }));
-        assert!(
-            missing.contains("requires must name the engine"),
-            "{missing}"
-        );
+        assert!(missing.ends_with("at /requires"), "{missing}");
         let not_a_table = reason(&discover_with(|f| f["requires"] = json!(">=1")));
-        assert!(
-            not_a_table.contains("requires must name the engine"),
-            "{not_a_table}"
-        );
+        assert!(not_a_table.ends_with("at /requires"), "{not_a_table}");
         let malformed = [
             json!(null),
             json!(1),
@@ -1472,15 +1572,15 @@ mod tests {
             json!(">=0"),
             json!(">=01"),
             json!(">=1.0"),
-            json!(">=99999999999"),
         ];
         for engine in malformed {
             let why = reason(&discover_with(|f| f["requires"]["engine"] = engine.clone()));
-            assert!(
-                why.contains("requires.engine must be >=N"),
-                "{engine}: {why}"
-            );
+            assert!(why.ends_with("at /requires/engine"), "{engine}: {why}");
         }
+        let huge = reason(&discover_with(|f| {
+            f["requires"]["engine"] = json!(">=99999999999")
+        }));
+        assert_eq!(huge, "it holds a value the app cannot read");
         let newer = reason(&discover_with(|f| {
             f["requires"]["engine"] = json!(format!(">={newer_engine}"));
         }));
@@ -1622,6 +1722,68 @@ mod tests {
     }
 
     #[test]
+    fn a_worktree_step_takes_only_its_own_parameters_and_only_inline() {
+        let worktrees: Value = serde_json::from_str(crate::worktree_flow::SAMPLE).unwrap();
+        let id = crate::worktree_flow::SAMPLE_ID;
+        let with = |edit: &dyn Fn(&mut Value)| {
+            let mut flow = worktrees.clone();
+            edit(&mut flow);
+            flow.to_string()
+        };
+        assert!(load(&[(id, &with(&|_| {}))]).flow(id).is_some());
+        let cases = [
+            (
+                with(&|f| f["stages"][0]["params"]["child_repos"] = json!("any")),
+                "/stages/0/params/child_repos",
+            ),
+            (
+                with(&|f| f["stages"][0]["params"] = json!({})),
+                "/stages/0/params",
+            ),
+            (
+                with(&|f| f["stages"][2]["params"]["base_ref"] = json!(1)),
+                "/stages/2/params/base_ref",
+            ),
+            (
+                with(&|f| f["stages"][2]["params"]["start_from_origin"] = json!("sometimes")),
+                "/stages/2/params/start_from_origin",
+            ),
+            (
+                with(&|f| f["stages"][2]["params"]["setup_from"] = json!("elsewhere")),
+                "/stages/2/params/setup_from",
+            ),
+            (
+                with(&|f| f["stages"][2]["params"]["extra"] = json!(true)),
+                "/stages/2/params",
+            ),
+            // A worktree step in a flow that runs as its own run.
+            (
+                with(&|f| {
+                    f.as_object_mut().unwrap().remove("runs");
+                }),
+                "step look: no primitive action named worktree.status in a flow that runs as its own run",
+            ),
+        ];
+        for (text, why) in cases {
+            let off = load(&[(id, &text)]);
+            assert!(off.flow(id).is_none(), "{why}");
+            let reason = &off.broken(id).unwrap().reason;
+            assert!(reason.contains(why), "{why}: {reason}");
+        }
+        // And a repository step in an inline flow.
+        let inline_scan = discover_with(|f| f["runs"] = json!("inline"));
+        let reason = load(&[(SAMPLE_ID, &inline_scan)])
+            .broken(SAMPLE_ID)
+            .unwrap()
+            .reason
+            .clone();
+        assert!(
+            reason.contains("no primitive action named repos.find in a flow that runs inline"),
+            "{reason}"
+        );
+    }
+
+    #[test]
     fn a_step_repeated_or_out_of_order_is_refused_by_name() {
         let worktrees: Value = serde_json::from_str(crate::worktree_flow::SAMPLE).unwrap();
         let worktrees_with = |edit: &dyn Fn(&mut Vec<Value>)| {
@@ -1662,7 +1824,7 @@ mod tests {
                 // first fails its `after` dependency before reaching the position check (which
                 // `create_first` below still exercises).
                 format!(
-                    "step {} (repos.report) reads a repos.find step, which must come before it",
+                    "step {}: repos.report reads a repos.find step, which must come before it",
                     step(&discover, 2)
                 ),
             ),
@@ -1718,7 +1880,7 @@ mod tests {
         assert!(unlisted.flow("sample.throttle").is_none());
         assert_eq!(
             unlisted.broken("sample.throttle").unwrap().reason,
-            "trigger project-opened skips after a recent run but lists no outcomes that count"
+            "it does not match the definition format, at /triggers"
         );
         let listed = load(&[(
             "sample.throttle",
@@ -1728,16 +1890,16 @@ mod tests {
         for (rule, why) in [
             (
                 json!({"outcomes": ["unchanged"]}),
-                "trigger project-opened lists outcomes but never skips after a recent run",
+                "it does not match the definition format, at /triggers",
             ),
             (
                 json!({"skip_if_completed_within_secs": 600, "outcomes": []}),
-                "trigger project-opened lists no outcomes",
+                "it does not match the definition format, at /triggers",
             ),
             // A misspelled outcome would never match, so the skip would never apply.
             (
                 json!({"skip_if_completed_within_secs": 600, "outcomes": ["unchaged"]}),
-                "trigger project-opened counts the outcome unchaged, which the last step never gives",
+                "a trigger counts an outcome the last step never gives, at /triggers/project-opened/outcomes/0",
             ),
         ] {
             let off = load(&[("sample.throttle", &sample(rule.clone()))]);
@@ -1754,7 +1916,8 @@ mod tests {
             &json!({"on_gone": "forget", "extra": 1})
         )
         .is_err());
-        assert!(params_of::<ReportParams>("repos.report", &Value::Null).is_ok());
+        let refused = check_params(Runs::Workflow, "repos.unknown", &json!({})).unwrap_err();
+        assert!(refused.message.contains("no primitive action"));
     }
 
     /// A `last` step taking `params`, after the steps it reads.
@@ -1791,10 +1954,9 @@ mod tests {
                 f["stages"].as_array_mut().unwrap().remove(i);
             }))
         };
-        let record =
-            "step record (repos.record) reads a repos.find step, which must come before it";
+        let record = "step record: repos.record reads a repos.find step, which must come before it";
         let report =
-            "step report (repos.report) reads a repos.record step, which must come before it";
+            "step report: repos.report reads a repos.record step, which must come before it";
         assert_eq!(swapped(0, 1), record);
         assert_eq!(swapped(1, 2), report);
         assert_eq!(without(0), record);
@@ -1804,7 +1966,7 @@ mod tests {
             reason(&discover_with(|f| {
                 f["stages"].as_array_mut().unwrap().drain(..2);
             })),
-            "step report (repos.report) reads a repos.find step, which must come before it"
+            "step report: repos.report reads a repos.find step, which must come before it"
         );
     }
 
@@ -1835,7 +1997,7 @@ mod tests {
         assert_eq!(
             skip(json!({"skip_if_completed_within_secs": 600,
                         "outcomes": ["unchanged", "changed", "unchanged"]})),
-            Some("trigger project-opened lists the outcome unchanged twice".into())
+            Some("it does not match the definition format, at /triggers".into())
         );
         for rule in [
             json!({"skip_if_completed_within_secs": -1, "outcomes": ["unchanged"]}),
@@ -1848,7 +2010,7 @@ mod tests {
             let why = skip(rule.clone());
             assert!(
                 why.as_deref()
-                    .is_some_and(|w| w.starts_with("the definition does not parse")),
+                    .is_some_and(|w| w.starts_with("it does not match the definition format")),
                 "{rule}: {why:?}"
             );
         }
@@ -1870,7 +2032,7 @@ mod tests {
         assert_eq!(
             ending_in_find(json!(["changed"])),
             Some(
-                "trigger project-opened counts the outcome changed, which the last step never gives"
+                "a trigger counts an outcome the last step never gives, at /triggers/project-opened/outcomes/0"
                     .into()
             )
         );

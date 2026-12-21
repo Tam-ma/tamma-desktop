@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::attribution::{self, Attribution};
 use crate::error::{GitError, Result};
+use crate::nested;
 use crate::registry::{validate_opaque_id, Ownership, WorktreeRecord};
 use crate::runner::{split_nul, Git};
 use crate::worktrees::{nul_list, nul_paths};
@@ -338,6 +339,9 @@ impl Workspace {
             &crate::hygiene::range_changes(&git, wt, head.as_deref(), &target.oid)?,
             crate::hygiene::Guarded::Commit,
         )?;
+        if let (IntegrationMode::Merge, Some(head)) = (mode, &head) {
+            nested::check_merge(&git, wt, head, &target.oid)?;
+        }
         let pre = self.snapshot_with_git(&git, wt)?;
         if pre.head != head {
             return Err(GitError::Unstable);
@@ -360,7 +364,11 @@ impl Workspace {
             &format!("pre-{index}"),
             &pre.commit,
         )?;
-        let mut cmd = git.cmd(wt).args(["merge", "--no-edit", "--no-verify"]);
+        // The repository's own `merge.autostash` must not stash: that runs the filters of
+        // repositories nested in the checkout (see `nested::check_merge` for git's own stash).
+        let mut cmd = git
+            .cmd(wt)
+            .args(["merge", "--no-edit", "--no-autostash", "--no-verify"]);
         if !git.has_identity(wt)? {
             cmd = cmd.checkpoint_identity();
         }
@@ -578,10 +586,7 @@ impl Workspace {
         };
 
         // Tracked content (modifications, deletions, conflict resolution by worktree content).
-        git.cmd(wt)
-            .index_file(tmp)
-            .args(["add", "--update"])
-            .run()?;
+        nested::stage(git, wt, Some(tmp), nested::Stage::Tracked)?;
 
         // Eligible non-ignored untracked files.
         let untracked = nul_paths(

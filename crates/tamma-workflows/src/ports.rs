@@ -111,6 +111,9 @@ impl PortError {
 /// run stopped; only the person's Continue tries it again.
 pub const REQUIREMENTS_STALLED: &str = "requirements.stage_stalled";
 
+/// Stable code: the turn stopped because the disk is full; every turn would, until it has room.
+pub const DISK_FULL: &str = "disk_full";
+
 /// Stable code: no account can run a step (none set up, signed in or able to run).
 pub const NO_ACCOUNT: &str = "provider_turn.no_ready_provider";
 
@@ -3165,6 +3168,12 @@ pub trait ChatModel: Send + Sync + Debug {
         req.model.clone()
     }
 
+    /// Whether an account can answer `req` now: what a chat queue that paused for an outage of
+    /// the accounts waits for.
+    fn can_answer(&self, _req: &ChatRequest) -> bool {
+        true
+    }
+
     /// Runs a reply turn that can also be aborted early via a per-call cancel flag (used by
     /// bounded-timeout callers so a cancel before registration only affects that one call).
     fn reply_cancellable(
@@ -3231,6 +3240,10 @@ impl ChatModel for HubChat {
                 ..Default::default()
             })
         })
+    }
+
+    fn can_answer(&self, req: &ChatRequest) -> bool {
+        self.hub.has_eligible_account(&self.turn_spec(req))
     }
 
     fn forget_turn(&self, req: &ChatRequest) {
@@ -3300,11 +3313,8 @@ impl Drop for LiveTurnGuard {
 }
 
 impl HubChat {
-    fn reply_with_cancel(
-        &self,
-        req: &ChatRequest,
-        external_cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<ChatReply, PortError> {
+    /// The provider turn that answers `req`.
+    fn turn_spec(&self, req: &ChatRequest) -> tamma_providers::hub::TurnSpec {
         let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
             "workflow_id": req.workflow_id.clone().unwrap_or_else(|| chat_route(&req.project_id)),
             "input": req.prompt,
@@ -3332,6 +3342,15 @@ impl HubChat {
         if req.allowed_tools.is_some() {
             spec.allowed_tools = req.allowed_tools.clone();
         }
+        spec
+    }
+
+    fn reply_with_cancel(
+        &self,
+        req: &ChatRequest,
+        external_cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<ChatReply, PortError> {
+        let mut spec = self.turn_spec(req);
         // Register a live-only cancel flag scoped to this invocation (never persisted after exit)
         // and keep `sub_thread_id = None` so judge/help/peer/completion turn metadata stays intact.
         let live_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3535,7 +3554,7 @@ fn incomplete_reply(v: &Value) -> PortError {
     // turn that may have changed something is still marked for reconciling.
     if v["error"]["kind"] == "disk_full" {
         return PortError {
-            reason: Some("disk_full".into()),
+            reason: Some(DISK_FULL.into()),
             outcome_unknown: v["reconcile_required"] == true,
             data: Some(tamma_core::disk_full::outcome_json()),
             ..PortError::fatal(

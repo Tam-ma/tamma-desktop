@@ -312,7 +312,6 @@ pub enum StageDef {
     Action {
         stage_id: String,
         action: String,
-        #[serde(default)]
         params: Value,
     },
 }
@@ -465,6 +464,13 @@ pub(crate) fn local_only(stages: &[StageDef]) -> bool {
             .all(|s| matches!(s, StageDef::Local { .. } | StageDef::Action { .. }))
 }
 
+/// Whether `wf` is driven by Tamma AI (Full/Cloud mode), where Brain alone owns forks,
+/// retries, gates and verdicts and Desktop must never invoke local Jev `WorkflowFork`s (D15-2b).
+fn is_cloud_workflow(wf: &WorkflowRow) -> bool {
+    wf.definition_id.starts_with("tamma-ai.")
+        || wf.graph.iter().any(|s| matches!(s, StageDef::Cloud { .. }))
+}
+
 /// A versioned catalog entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowDefinition {
@@ -500,6 +506,7 @@ fn lc(
             subject: None,
             refs: ReferenceSets::default(),
             settle: None,
+            skill: None,
         }),
         review_of: None,
     }
@@ -551,6 +558,7 @@ fn diagnose_spec(stage_id: &str, n: u32, plan_stage: &str, test_spec_stage: &str
         subject: None,
         refs: ReferenceSets::default(),
         settle: None,
+        skill: None,
     }
 }
 
@@ -715,22 +723,37 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             version: 1,
             title: "Triage an issue".into(),
             description: "Classify and route one issue (read-only).".into(),
-            stages: vec![lc("triage", K::TriageDecision, "triager", "triage-issue", "Classify the issue and decide its disposition.", &[], 0)],
+            stages: vec![lc("triage", K::TriageDecision, "orchestrator", "triage-issue", "Classify the issue and decide its disposition.", &[], 0)],
             deliverable_stage: Some("triage".into()),
         },
         crate::repo_hygiene::definition(),
         crate::git_commit_push::definition(),
         crate::status_answer::definition(),
     ]
+    .into_iter()
+    .chain(crate::local_catalog::definitions())
+    .collect()
 }
 
+/// The playbooks a `tamma-ai.<playbook>` workflow runs in the cloud.
+const CLOUD_PLAYBOOKS: [&str; 3] = ["issue-to-pr", "bugfix-fast", "parallel-feature"];
+const CLOUD_PREFIX: &str = "tamma-ai.";
+
+/// A workflow the engine defines: the catalog's, the legacy aliases, or a cloud
+/// playbook. [`definition_ids`] lists from the same set, so an id is listed exactly when it
+/// can be looked up.
 pub fn definition(id: &str) -> Option<WorkflowDefinition> {
     if id == crate::status_answer::DEFINITION_ALIAS {
         return Some(crate::status_answer::definition());
     }
-    if let Some(playbook @ ("issue-to-pr" | "bugfix-fast" | "parallel-feature")) =
-        id.strip_prefix("tamma-ai.")
-    {
+    if id == "adl.repo-hygiene" {
+        return Some(crate::repo_hygiene::definition());
+    }
+    if id == "adl.git-commit-push" {
+        return Some(crate::git_commit_push::definition());
+    }
+    let cloud = id.strip_prefix(CLOUD_PREFIX);
+    if let Some(playbook) = cloud.and_then(|p| CLOUD_PLAYBOOKS.into_iter().find(|c| *c == p)) {
         return Some(WorkflowDefinition {
             id: id.into(),
             version: 1,
@@ -743,6 +766,21 @@ pub fn definition(id: &str) -> Option<WorkflowDefinition> {
         });
     }
     catalog().into_iter().find(|d| d.id == id)
+}
+
+/// The ids [`definition`] knows, sorted.
+pub fn definition_ids() -> std::collections::BTreeSet<String> {
+    let cloud = CLOUD_PLAYBOOKS.map(|playbook| format!("{CLOUD_PREFIX}{playbook}"));
+    catalog()
+        .into_iter()
+        .map(|d| d.id)
+        .chain([
+            crate::status_answer::DEFINITION_ALIAS.to_owned(),
+            "adl.repo-hygiene".to_owned(),
+            "adl.git-commit-push".to_owned(),
+        ])
+        .chain(cloud)
+        .collect()
 }
 
 /// A persisted workflow instance.
@@ -769,6 +807,30 @@ pub struct WorkflowRow {
     pub occurrence_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl WorkflowRow {
+    /// The flow sub-thread this workflow executes in (D15-6b).
+    /// Top-level flows own a flow sub-thread (`workflow_id`); nested child flows reuse their
+    /// parent flow's single sub-thread and never spawn an extra sub-thread.
+    pub fn flow_thread_id(&self) -> &str {
+        self.params["flow_thread_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.workflow_id)
+    }
+
+    /// Parent workflow id when this workflow runs nested inside another flow.
+    pub fn parent_workflow_id(&self) -> Option<&str> {
+        self.params["parent_workflow_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Whether this workflow runs nested inside a parent flow's sub-thread.
+    pub fn is_nested_flow(&self) -> bool {
+        self.parent_workflow_id().is_some()
+    }
 }
 
 const SELECT_WORKFLOW: &str =
@@ -1973,6 +2035,11 @@ fn sub_thread_waiting_on(
     failure: Option<&Value>,
     waiting_on: Option<&str>,
 ) -> Result<()> {
+    // D15-6b: nested flows execute inside their parent flow's single sub-thread and never
+    // spawn or mutate separate sub-threads.
+    if wf.is_nested_flow() {
+        return Ok(());
+    }
     let id = format!("{}:{}", wf.workflow_id, stage.id());
     let mut payload = json!({
         "subThreadId": id,
@@ -2146,8 +2213,8 @@ pub fn run_origin(wf: &WorkflowRow) -> &'static str {
         return "orchestrator";
     }
     match wf.params["input"]["trigger"].as_str() {
-        Some("project-added") => "project_added",
-        Some("project-opened") => "project_opened",
+        Some(crate::shared_flows::trigger::PROJECT_ADDED) => "project_added",
+        Some(crate::shared_flows::trigger::PROJECT_OPENED) => "project_opened",
         Some(trigger) if crate::git_commit_push::TRIGGERS.contains(&trigger) => "agent",
         _ => "direct",
     }
@@ -2368,6 +2435,9 @@ pub(crate) struct StartParams {
     preview_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     visual_verify: Option<Value>,
+    /// What a step's tool call whose check ran out of time gets ([`crate::tool_checks`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_checks: Option<crate::tool_checks::ToolChecks>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) brief: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2389,6 +2459,10 @@ pub(crate) struct StartParams {
     /// command it then ends not done instead of waiting on the person's card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     person: Option<bool>,
+    /// Parent workflow id when this flow runs nested inside a running parent flow (D15-6b).
+    /// Nested child flows execute inside their parent's single sub-thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_workflow_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2463,11 +2537,11 @@ impl Workflows {
 
     /// `workflow.start`.
     pub fn workflow_start(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, false, None, None)
+        self.start_workflow(raw, principal, false, None)
     }
 
     pub(crate) fn start_with_approved_lint(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, true, None, None)
+        self.start_workflow(raw, principal, true, None)
     }
 
     /// Starts the shared flow `flow`, from the definitions the caller provided;
@@ -2478,30 +2552,7 @@ impl Workflows {
         principal: &str,
         flow: WorkflowDefinition,
     ) -> Result<Value> {
-        self.start_workflow(raw, principal, false, None, Some(flow))
-    }
-
-    /// A start a Tamma turn makes on its own (#529): refused, in the start's own transaction,
-    /// while `thread` has an open requirements run, so a reply sent while that run works
-    /// never starts a second flow beside it. A person's "new request" never comes here.
-    pub(crate) fn start_unless_requirements_open(
-        &self,
-        raw: Value,
-        principal: &str,
-        thread: &str,
-    ) -> Result<Value> {
-        self.start_workflow(raw, principal, true, Some(thread), None)
-    }
-
-    /// [`Self::workflow_start`] refused the same way while `thread` has an open requirements
-    /// run: an issue a Tamma turn takes on (`issue.work`, #529).
-    pub(crate) fn workflow_start_unless_requirements_open(
-        &self,
-        raw: Value,
-        principal: &str,
-        thread: &str,
-    ) -> Result<Value> {
-        self.start_workflow(raw, principal, false, Some(thread), None)
+        self.start_workflow(raw, principal, false, Some(flow))
     }
 
     fn start_workflow(
@@ -2509,7 +2560,6 @@ impl Workflows {
         raw: Value,
         principal: &str,
         approved_proposal: bool,
-        unless_open_on: Option<&str>,
         shared_flow: Option<WorkflowDefinition>,
     ) -> Result<Value> {
         let mut p: StartParams = parse(raw)?;
@@ -2547,6 +2597,7 @@ impl Workflows {
             ("issue_id", &p.issue_id),
             ("project_id", &p.project_id),
             ("repo_id", &p.repo_id),
+            ("parent_workflow_id", &p.parent_workflow_id),
         ] {
             if let Some(v) = v {
                 stable_id(field, v)?;
@@ -2772,22 +2823,37 @@ impl Workflows {
                     return Ok((previous["workflow_id"].as_str().unwrap_or_default().to_owned(), Some(previous)));
                 }
             }
-            if let Some(thread) = unless_open_on {
-                let project_id = p.project_id.as_deref().unwrap_or("default");
-                crate::requirements::driver::refuse_if_requirements_open(tx, project_id, thread)?;
-            }
             let workflow_id = format!("wf-{}", new_id());
             let issue_id = p.issue_id.clone().unwrap_or_else(|| format!("local-{}", new_id()));
             let project_id = p.project_id.clone().unwrap_or_else(|| "default".into());
+            // D15-6b: top-level flows get their own flow sub-thread (`workflow_id`); nested
+            // child flows inherit and stay inside their parent flow's single sub-thread.
+            let flow_thread_id = match &p.parent_workflow_id {
+                Some(parent_id) => {
+                    let parent = load_workflow(tx, parent_id)?;
+                    if parent.project_id != project_id {
+                        return Err(WorkflowError::invalid(
+                            "Parent workflow belongs to another project.",
+                        ));
+                    }
+                    parent.flow_thread_id().to_owned()
+                }
+                None => workflow_id.clone(),
+            };
             let mut params = json!({
                 "repo_id": p.repo_id, "repo_path": repo_path, "base_ref": p.base_ref,
                 "test_command": p.test_command, "lint_command": p.lint_command, "build_command": p.build_command,
                 "preview_command": p.preview_command, "preview_url": p.preview_url, "visual_verify": p.visual_verify,
+                "tool_checks": p.tool_checks,
                 "brief": p.brief, "title": p.title, "input": p.input,
                 "started_by": principal, "confirmed_commands": confirmed, "captures_chat_inputs": true,
                 "requirements": requirements_run.as_ref().map(|run_id| json!({"state": "gathering", "run_id": run_id})),
                 "person": p.person,
+                "flow_thread_id": flow_thread_id,
             });
+            if let Some(parent_id) = &p.parent_workflow_id {
+                params["parent_workflow_id"] = json!(parent_id);
+            }
             if let Some(context) = &p.context {
                 params["supplied_context"] = json!(context);
             }
@@ -2827,7 +2893,11 @@ impl Workflows {
             }
             let mut started = json!({
                 "definition_version": def.version, "dry_run": wf.dry_run, "started_by": principal, "stages": stages.len(),
+                "flowThreadId": wf.flow_thread_id(),
             });
+            if let Some(parent_id) = wf.parent_workflow_id() {
+                started["parentWorkflowId"] = json!(parent_id);
+            }
             if let Some(record) = &design_skip {
                 started["design_step"] = record.clone();
             }
@@ -2906,6 +2976,42 @@ impl Workflows {
     /// approval listener (see [`crate::devruns::stages::DevAgent::watch_approvals`]).
     pub fn coding_approvals_changed(&self, workflow_id: &str) -> Result<()> {
         self.tx(|tx| self.sync_coding_sub_thread(tx, workflow_id))
+    }
+
+    /// `workflow.nested_changes {workflow_id}`: which nested repositories keep a finished run's
+    /// work from landing in the project folder (`project`), or its checkout from being removed
+    /// after the merge (`checkout`). **Local Desktop session only**: the run's own record, which
+    /// events and models read, says that there are some and never which. Looked up now, so a
+    /// repository dealt with since is gone from it. `null`: none.
+    pub fn workflow_nested_changes(&self, raw: Value) -> Result<Value> {
+        let p: WorkflowRef = parse(raw)?;
+        let wf = self.read(|c| load_workflow(c, &p.workflow_id))?;
+        let Some(ws) = &self.cfg.ports.workspace else {
+            return Ok(json!({"project": null, "checkout": null}));
+        };
+        let names = |folder: &std::path::Path, untracked: bool| -> Result<Option<String>> {
+            let nested = tamma_git::nested::changed(ws.git(), folder, untracked)
+                .map_err(WorkflowError::from_git)?;
+            Ok((!nested.is_empty()).then(|| tamma_git::nested::names(&nested)))
+        };
+        let merge = wf.outputs.get("merge").unwrap_or(&Value::Null);
+        // The same check as landing: tracked edits only.
+        let blocked =
+            merge["root_fast_forward"]["blocked_by"] == tamma_git::RootBlock::NestedChanges.code();
+        let project = match wf.params["repo_path"].as_str() {
+            Some(repo) if blocked => names(std::path::Path::new(repo), false)?,
+            _ => None,
+        };
+        let checkout = if wf.status == "completed" || merge["merged"] == true {
+            existing_checkout(ws, &wf).map_err(WorkflowError::from_git)?
+        } else {
+            None
+        };
+        let checkout = match checkout {
+            Some(rec) if rec.worktree_path.exists() => names(&rec.worktree_path, true)?,
+            _ => None,
+        };
+        Ok(json!({"project": project, "checkout": checkout}))
     }
 
     /// `workflow.status`. `waiting_on` says what a waiting run waits on (`person`, `coding`, or
@@ -2989,6 +3095,7 @@ impl Workflows {
                     };
                     Some(json!({
                         "run_id": req_row.run_id,
+                        "thread_id": req_row.thread_id,
                         "status": req_row.status,
                         "phase": req_row.phase,
                         "stage": req_row.stage,
@@ -3004,6 +3111,10 @@ impl Workflows {
                 None => None,
             };
             let mut v = serde_json::to_value(&wf)?;
+            v["flow_thread_id"] = json!(wf.flow_thread_id());
+            if let Some(parent_id) = wf.parent_workflow_id() {
+                v["parent_workflow_id"] = json!(parent_id);
+            }
             v["waiting_on"] = json!(waiting_on(&wf, !tasks.is_empty(), coding.as_ref()));
             v["coding"] = json!(coding);
             if let Some(req) = requirements {
@@ -3111,7 +3222,7 @@ impl Workflows {
                 .collect();
             let count = 1 + stages.len();
             let root = json!({
-                "thread_id": wf.workflow_id,
+                "thread_id": wf.flow_thread_id(),
                 "workflow_id": wf.workflow_id,
                 "kind": "workflow",
                 "role_id": wf.definition_id,
@@ -3274,6 +3385,18 @@ impl Workflows {
     /// `workflow.resume`: re-drives a waiting or failed workflow from its latest committed
     /// state (completed stages and committed operations are never re-run).
     pub fn workflow_resume(&self, raw: Value, principal: &str) -> Result<Value> {
+        self.workflow_resume_written(raw, principal, None)
+    }
+
+    /// [`Self::workflow_resume`] on a turn for a queued message the person wrote (`written`):
+    /// a run that stopped with their question since is not theirs to release by those words.
+    /// Checked in the transaction that releases it, against the card it would take as answered.
+    pub(crate) fn workflow_resume_written(
+        &self,
+        raw: Value,
+        principal: &str,
+        written: Option<&crate::orc::queue::Written>,
+    ) -> Result<Value> {
         let p: WorkflowRef = parse(raw)?;
         let now = self.now();
         // If this workflow owns a `desktop-triage` `tamma:triaging` marker and the cell run is
@@ -3345,6 +3468,7 @@ impl Workflows {
                 )?;
             }
             let wf = load_workflow(tx, &p.workflow_id)?;
+            crate::orc::asks::resume_after_stop(&wf, written)?;
             // Any resume lets a paused or stopped requirements step run again now, whoever
             // resumes and whatever held the run (Tamma's own stop, a limits wait, a question):
             // the pause's note asked for Continue. Released in this transaction (undone if the
@@ -3971,6 +4095,9 @@ impl Workflows {
         stage: &StageDef,
         error: &WorkflowError,
     ) -> Result<Option<(&'static str, String)>> {
+        if is_cloud_workflow(wf) {
+            return Ok(None);
+        }
         use crate::decision::{
             DecisionCounts, ForkAsk, ForkFacts, WorkflowFork, CHOICE_ASK_PERSON, CHOICE_REPAIR,
             CHOICE_RETRY,
@@ -7660,6 +7787,71 @@ pub struct HeldToolCall<'a> {
     /// rows (`outcome: "proceed" | "refuse"`) so the caller can recover a durably committed
     /// decision in bounded time if the worker's in-memory channel fails after `WORKER_WON`.
     pub decision_key: Option<&'a str>,
+    /// The check that ran out of time when the call is refused or held because of it (#1008):
+    /// recorded on its decision, and on the person's answer, as `outOfTime`.
+    pub out_of_time: Option<&'static str>,
+    /// Whether the call is outside the step's `allowed_tools` (a held call, recorded as
+    /// `outsideAllowlist`). A step's own call (`false`) put to a person is routed as a cloud
+    /// action's ask is ([`Workflows::authorize_cloud_action_described`]).
+    pub outside_allowlist: bool,
+}
+
+/// A step's tool call Tamma refused before any decision, as
+/// [`Workflows::record_tool_call_refusal`] records it.
+#[derive(Debug, Clone, Copy)]
+pub struct ToolCallRefusal<'a> {
+    /// Step name / stage id.
+    pub step: &'a str,
+    /// Canonical tool call name (never raw untrusted arguments).
+    pub tool_call: &'a str,
+    /// What the rules say the call is.
+    pub action_key: &'a str,
+    /// Its classified level, when narrower than the catalog default.
+    pub level: Option<u8>,
+    /// Why it was refused: the text the harness is answered with.
+    pub reason: &'a str,
+    /// When the harness asked, so `decisionMs` is end to end.
+    pub started_at: Option<std::time::Instant>,
+    /// The check that ran out of time, if that is why (#1008): recorded as `outOfTime`.
+    pub out_of_time: Option<&'static str>,
+    /// Whether the call is outside the step's `allowed_tools` (`outsideAllowlist`).
+    pub outside_allowlist: bool,
+}
+
+/// The decision row of `decision_key`, if one is decided: `escalated` (asked and not answered
+/// yet) has nothing to recover.
+fn held_decision_row(c: &Connection, decision_key: &str) -> Result<Option<HeldToolDecision>> {
+    let row: Option<(String, String, Option<String>, i64)> = c
+        .prepare_cached(
+            "SELECT state, decider, reason, decision_ms
+                 FROM held_tool_decisions
+                 WHERE decision_key = ?1",
+        )?
+        .query_row([decision_key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+    let Some((state, decider_raw, reason, ms_raw)) = row else {
+        return Ok(None);
+    };
+    let decision_ms = u64::try_from(ms_raw).unwrap_or(0);
+    let decider = match decider_raw.as_str() {
+        "user" => "user",
+        _ => "rules",
+    };
+    match state.as_str() {
+        "proceed" => Ok(Some(HeldToolDecision::Allow {
+            decider,
+            decision_ms,
+        })),
+        "refuse" | "expired" => Ok(Some(HeldToolDecision::Deny {
+            decider,
+            reason: reason.unwrap_or_else(|| "Denied by durable orchestrator decision.".to_owned()),
+            decision_ms,
+        })),
+        // `escalated`: asked and not answered yet, so nothing to recover.
+        _ => Ok(None),
+    }
 }
 
 /// How a held tool call was denied without a decision of the rules or the person, for its
@@ -7706,61 +7898,42 @@ impl Workflows {
         if decision_key.is_empty() {
             return Ok(None);
         }
-        // An allow the rules gave whose record is still queued: the answer stands.
-        if let Some(decision_ms) = self.store_arc().held.pending(decision_key) {
-            return Ok(Some(HeldToolDecision::Allow {
-                decider: "rules",
-                decision_ms,
-            }));
+        if let Some(queued) = self.queued_held_allow(decision_key) {
+            return Ok(Some(queued));
         }
         let key_owned = decision_key.to_owned();
-        let found = self.read_bounded(deadline, move |c| {
-            use rusqlite::OptionalExtension;
-            let row: Option<(String, String, Option<String>, i64)> = c
-                .prepare_cached(
-                    "SELECT state, decider, reason, decision_ms
-                     FROM held_tool_decisions
-                     WHERE decision_key = ?1",
-                )?
-                .query_row([&key_owned], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })
-                .optional()?;
-            let Some((state, decider_raw, reason, ms_raw)) = row else {
-                return Ok(None);
-            };
-            let decision_ms = u64::try_from(ms_raw).unwrap_or(0);
-            let decider = match decider_raw.as_str() {
-                "user" => "user",
-                _ => "rules",
-            };
-            match state.as_str() {
-                "proceed" => Ok(Some(HeldToolDecision::Allow {
-                    decider,
-                    decision_ms,
-                })),
-                "refuse" | "expired" => Ok(Some(HeldToolDecision::Deny {
-                    decider,
-                    reason: reason
-                        .unwrap_or_else(|| "Denied by durable orchestrator decision.".to_owned()),
-                    decision_ms,
-                })),
-                // `escalated`: asked and not answered yet, so nothing to recover.
-                _ => Ok(None),
-            }
-        })?;
+        let found = self.read_bounded(deadline, move |c| held_decision_row(c, &key_owned))?;
         Ok(found.flatten())
     }
 
-    /// Convenience wrapper around [`Self::lookup_held_tool_decision_until`] with a 250 ms bound.
-    pub fn lookup_held_tool_decision(
+    /// An allow the rules gave whose record is still queued: the answer stands.
+    fn queued_held_allow(&self, decision_key: &str) -> Option<HeldToolDecision> {
+        let decision_ms = self.store_arc().held.pending(decision_key)?;
+        Some(HeldToolDecision::Allow {
+            decider: "rules",
+            decision_ms,
+        })
+    }
+
+    /// Test-only: the held decision of `decision_key`, as
+    /// [`Self::lookup_held_tool_decision_until`] reads it, but waiting up to 30 s for the read.
+    /// A read that does not finish by then is an error, never "no decision".
+    #[cfg(feature = "test-fixtures")]
+    pub fn held_tool_decision_for_tests(
         &self,
         decision_key: &str,
     ) -> Result<Option<HeldToolDecision>> {
-        self.lookup_held_tool_decision_until(
-            decision_key,
-            std::time::Instant::now() + std::time::Duration::from_millis(250),
-        )
+        if let Some(queued) = self.queued_held_allow(decision_key) {
+            return Ok(Some(queued));
+        }
+        let key_owned = decision_key.to_owned();
+        self.read_bounded(
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            move |c| held_decision_row(c, &key_owned),
+        )?
+        .ok_or_else(|| {
+            WorkflowError::internal("the held tool-call decision was not read within 30 s")
+        })
     }
 
     /// Decides a pre-execution tool call held outside a step's `allowed_tools` allowlist using
@@ -7781,6 +7954,36 @@ impl Workflows {
         cancelled: impl Fn() -> bool,
     ) -> Result<HeldToolDecision> {
         self.authorize_held_tool_call_with_commit(workflow, call, cancelled, || true)
+    }
+
+    /// Records a step's tool call refused before any decision (a terminal `refuse` row, written
+    /// before it is answered) and returns the reason to answer with. A refusal never claims a
+    /// commit: the claim is an allow's. A refusal whose row could not be written is refused
+    /// all the same, with its own reason.
+    pub fn record_tool_call_refusal(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        refusal: &ToolCallRefusal<'_>,
+    ) -> String {
+        let call = HeldToolCall {
+            step: refusal.step,
+            tool_call: refusal.tool_call,
+            action_key: refusal.action_key,
+            level: refusal.level,
+            hard_refusal: Some(refusal.reason),
+            role_denied: None,
+            title: "",
+            card: None,
+            started_at: refusal.started_at,
+            deadline: None,
+            decision_key: None,
+            out_of_time: refusal.out_of_time,
+            outside_allowlist: refusal.outside_allowlist,
+        };
+        match self.authorize_held_tool_call_with_commit(workflow, &call, || false, || false) {
+            Ok(HeldToolDecision::Deny { reason, .. }) => reason,
+            _ => refusal.reason.to_owned(),
+        }
     }
 
     /// Same as [`Self::authorize_held_tool_call`], with an atomic `try_claim_commit` callback:
@@ -7986,9 +8189,12 @@ impl Workflows {
                 ("toolCall", json!(call.tool_call)),
                 ("actionKey", json!(call.action_key)),
                 ("decisionMs", json!(decision_ms)),
-                ("outsideAllowlist", json!(true)),
+                ("outsideAllowlist", json!(call.outside_allowlist)),
                 ("overTarget", json!(over)),
             ];
+            if let Some(check) = call.out_of_time {
+                extra.push(("outOfTime", json!(check)));
+            }
             if matches!(
                 audit.outcome,
                 DecisionOutcome::Proceed | DecisionOutcome::Refuse
@@ -8100,7 +8306,7 @@ impl Workflows {
             Wait(String),
         }
         let store = self.store_arc();
-        let step = store.held.injected_commit_failure().and_then(|()| {
+        let step = store.held.injected_rules_commit_failure().and_then(|()| {
             self.tx_commit_or_rollback_deferred_flush(|tx| {
                 if cancelled() {
                     return Ok(TxOutcome::Rollback(()));
@@ -8163,7 +8369,7 @@ impl Workflows {
                     "action_key": call.action_key,
                     "step": call.step,
                     "tool_call": call.tool_call,
-                    "outside_allowlist": true,
+                    "outside_allowlist": call.outside_allowlist,
                 });
                 if let Some(card) = &call.card {
                     subject_val[crate::tasks::LOCAL_SUMMARY] = json!(card.local);
@@ -8186,12 +8392,21 @@ impl Workflows {
                     .as_ref()
                     .map(|c| c.shared.to_owned())
                     .unwrap_or_else(|| {
-                        format!(
-                            "Step '{}' requested '{}' ({}) outside its allowed tools.",
-                            call.step, call.tool_call, call.action_key,
-                        )
+                        // A card with no summary of its own says whether the call is outside
+                        // the step's allowed tools: a step's own call put to a person is not.
+                        if call.outside_allowlist {
+                            format!(
+                                "Step '{}' requested '{}' ({}) outside its allowed tools.",
+                                call.step, call.tool_call, call.action_key,
+                            )
+                        } else {
+                            format!(
+                                "Step '{}' requested '{}' ({}), one of its allowed tools.",
+                                call.step, call.tool_call, call.action_key,
+                            )
+                        }
                     });
-                let (bm, _fresh) = open_bookmark(
+                let (bm, fresh) = open_bookmark(
                     tx,
                     &gate,
                     &json!({
@@ -8199,11 +8414,33 @@ impl Workflows {
                         "stage_id": stage_id,
                         "step": call.step,
                         "tool_call": call.tool_call,
-                        "outside_allowlist": true,
+                        "outside_allowlist": call.outside_allowlist,
                     }),
                     "action-approval/v1",
                     &now,
                 )?;
+                // A step's own call put to a person is routed in the project's agent channel,
+                // as a cloud action's ask is ([`Self::action_gate_inner`]), naming the audit
+                // emitted above: one escalation row per ask. A call the rules refuse here is
+                // answered at once and recorded as refused above; there is no ask to route, so,
+                // unlike a cloud action's gate, a refused one is not routed.
+                if fresh && !call.outside_allowlist {
+                    let resolved = match call.level {
+                        None => crate::policy::decide(tx, call.action_key)?,
+                        Some(lvl) => crate::policy::decide_at_level(tx, call.action_key, lvl)?,
+                    };
+                    crate::orc::agent::route_audited_action_gate(
+                        tx,
+                        &wf,
+                        &stage_id,
+                        call.action_key,
+                        call.level,
+                        &resolved,
+                        &bm.bookmark_id,
+                        &audit.audit_id,
+                        &now,
+                    )?;
+                }
                 if bm.is_open() {
                     create_task(
                         tx,
@@ -8411,14 +8648,17 @@ impl Workflows {
                     } else {
                         ChoiceId::deny()
                     });
-                    let extra = [
+                    let mut extra = vec![
                         ("step", json!(call.step)),
                         ("toolCall", json!(call.tool_call)),
                         ("actionKey", json!(call.action_key)),
                         ("decisionMs", json!(decision_ms)),
-                        ("outsideAllowlist", json!(true)),
+                        ("outsideAllowlist", json!(call.outside_allowlist)),
                         ("decisionKey", json!(&decision_key_owned)),
                     ];
+                    if let Some(check) = call.out_of_time {
+                        extra.push(("outOfTime", json!(check)));
+                    }
                     emit_decision_audit_with_extra_keyed(tx, &audit, &extra)?;
                     let deny_reason = format!(
                         "Denied by the person for '{}' ({}). Continue without using it.",
@@ -10419,7 +10659,10 @@ impl Workflows {
             self.devrun_start(&crate::devruns::DevStart {
                 kind,
                 project_id: wf.project_id.clone(),
-                thread_id: source.as_ref().map(|s| s.thread_id.clone()),
+                thread_id: source
+                    .as_ref()
+                    .map(|s| s.thread_id.clone())
+                    .or_else(|| Some(wf.flow_thread_id().to_owned())),
                 work_workflow_id: wf.workflow_id.clone(),
                 // The stage and the attempt: a retry reuses the run this names.
                 work_stage,
@@ -10807,6 +11050,9 @@ impl Workflows {
         review: &Value,
         needs_changes: bool,
     ) -> Result<Option<&'static str>> {
+        if is_cloud_workflow(wf) {
+            return Ok(None);
+        }
         use crate::decision::{
             DecisionCounts, ForkAsk, ForkFacts, WorkflowFork, CHOICE_ASK_PERSON, CHOICE_DECLINE,
             CHOICE_FIX,
@@ -10868,6 +11114,9 @@ impl Workflows {
         state: &mut Value,
         waves: u64,
     ) -> Result<Option<Step>> {
+        if is_cloud_workflow(wf) {
+            return Ok(None);
+        }
         use crate::decision::{
             DecisionCounts, ForkAsk, ForkFacts, WorkflowFork, CHOICE_ONCE_MORE, CHOICE_STOP_AND_ASK,
         };

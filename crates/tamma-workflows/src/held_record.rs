@@ -163,6 +163,10 @@ pub(crate) struct HeldRecorder {
     /// Test-only: held refusal and ask commits fail.
     #[cfg(feature = "test-fixtures")]
     fail_commits: AtomicBool,
+    /// Test-only: the rules' own commit of a held decision fails; the denial written after it
+    /// (`record_held_denial`) still commits.
+    #[cfg(feature = "test-fixtures")]
+    fail_rules_commits: AtomicBool,
     /// Test-only: Orchestrator notes fail.
     #[cfg(feature = "test-fixtures")]
     fail_notes: AtomicBool,
@@ -213,6 +217,8 @@ impl HeldRecorder {
             tear_appends: AtomicBool::new(false),
             #[cfg(feature = "test-fixtures")]
             fail_commits: AtomicBool::new(false),
+            #[cfg(feature = "test-fixtures")]
+            fail_rules_commits: AtomicBool::new(false),
             #[cfg(feature = "test-fixtures")]
             fail_notes: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-fixtures"))]
@@ -508,6 +514,11 @@ impl HeldRecorder {
         self.fail_commits.store(fail, Ordering::Release);
     }
 
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn set_fail_rules_commits_for_tests(&self, fail: bool) {
+        self.fail_rules_commits.store(fail, Ordering::Release);
+    }
+
     /// Test-only: notes the injected failure refused so far.
     #[cfg(feature = "test-fixtures")]
     pub(crate) fn note_failures_for_tests(&self) -> usize {
@@ -542,6 +553,23 @@ impl HeldRecorder {
     #[cfg(feature = "test-fixtures")]
     pub(crate) fn parked_keys_for_tests(&self) -> HashSet<String> {
         self.parked_keys()
+    }
+
+    /// The rules' own commit of a held decision, failed by tests as a broken store would: with
+    /// every held commit, or with only this one.
+    pub(crate) fn injected_rules_commit_failure(&self) -> Result<()> {
+        #[cfg(feature = "test-fixtures")]
+        if self.fail_rules_commits.load(Ordering::Acquire) {
+            return Err(crate::error::WorkflowError::internal(
+                "injected held-decision rules commit failure",
+            ));
+        }
+        self.injected_commit_failure()
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn queued_for_tests(&self) -> usize {
+        lock(&self.queue).records.len()
     }
 
     /// A held refusal's or ask's own commit, failed by tests as a broken store would.

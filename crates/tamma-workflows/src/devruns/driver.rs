@@ -1025,10 +1025,19 @@ fn coding_completion_note(facts: &Facts) -> String {
     }
 }
 
+/// Whether `row` narrates into the project's chat stream (the project thread itself, its own
+/// flow sub-thread, or a parent workflow's flow sub-thread).
+fn narrates_to_project(row: &DevRunRow) -> bool {
+    row.thread_id == project_thread(&row.project_id)
+        || row.thread_id == row.run_id
+        || row.work_workflow_id.as_deref() == Some(row.thread_id.as_str())
+        || row.thread_id.starts_with("wf-")
+}
+
 /// A fixed-text Tamma message in the project's thread (never the bug report, the task or a
 /// document).
 fn thread_note(tx: &Connection, row: &DevRunRow, text: &str, now: &str) -> Result<()> {
-    if row.thread_id != project_thread(&row.project_id) {
+    if !narrates_to_project(row) {
         return Ok(());
     }
     let id = crate::orc::record_message(
@@ -1425,10 +1434,6 @@ impl Workflows {
     ) -> Result<(String, bool)> {
         let kind = start.kind;
         let run_id = format!("{}{}", kind.prefix(), new_id());
-        let thread_id = start
-            .thread_id
-            .clone()
-            .unwrap_or_else(|| project_thread(&start.project_id));
         let now_ms = self.now_ms();
         let now = self.now();
         // Direct-fix (`skip design + red`) is a local-engine (`adl.coding`) policy only: a
@@ -1469,7 +1474,9 @@ impl Workflows {
             // One run per attempt: the work run's stage reuses the run it started (a crash
             // between starting it and recording it starts no second one), and a hand-off
             // starts only while its coding run still waits for it, once.
-            match start.parent_run_id.as_deref() {
+            // D15-6b: nested devruns reuse their parent run/workflow's sub-thread; top-level
+            // devruns use their own flow sub-thread (`run_id`) instead of `orc:<project>`.
+            let thread_id = match start.parent_run_id.as_deref() {
                 Some(parent) => {
                     let p = store::load(tx, parent)?;
                     let waiting = p.status == status::ACTIVE
@@ -1488,6 +1495,10 @@ impl Workflows {
                     {
                         return Ok((child.run_id, false));
                     }
+                    start
+                        .thread_id
+                        .clone()
+                        .unwrap_or_else(|| p.thread_id.clone())
                 }
                 None => {
                     if let Some(existing) =
@@ -1495,8 +1506,17 @@ impl Workflows {
                     {
                         return Ok((existing.run_id, false));
                     }
+                    if let Some(explicit) = &start.thread_id {
+                        explicit.clone()
+                    } else if !start.work_workflow_id.is_empty() {
+                        crate::engine::load_workflow(tx, &start.work_workflow_id)
+                            .map(|wf| wf.flow_thread_id().to_owned())
+                            .unwrap_or_else(|_| start.work_workflow_id.clone())
+                    } else {
+                        run_id.clone()
+                    }
                 }
-            }
+            };
             let salt = salt(tx)?;
             store::insert(
                 tx,

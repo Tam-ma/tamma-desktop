@@ -2,9 +2,9 @@
 //! environment, as a CI job's `env:` may set `T` (on Windows `T` and `t` name one variable).
 //!
 //! The classifier reads the environment the agent's shell inherits: a script's own `T=1` is not
-//! local when `T` is set there, so the rule fails closed. Its tests must not read that from the
-//! process they run in; they list their own environment (`host_disk::hermetic_env`). This rerun
-//! shows they do: every other test of the binary must pass the same with the names set.
+//! local when `T` is set there, so the rule fails closed. It reads that only from its context
+//! (`MatchContext::inherited_env`), never from the process it runs in. This rerun shows it: every
+//! other test of the binary must pass the same with the names set.
 
 // A test's own child, never an act Tamma records.
 #![allow(clippy::disallowed_types, clippy::unwrap_used)]

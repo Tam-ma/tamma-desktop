@@ -340,8 +340,11 @@ fn a_chat_with_no_account_left_stops_with_the_reason_and_offers_nothing() {
             Some(4_102_444_800_000),
         ));
     }
+    assert!(chat.can_answer(&request(None)));
     let err = chat.reply(&request(None)).unwrap_err();
     assert_eq!(err.reason.as_deref(), Some("quota_exhausted"), "{err:?}");
+    // What a paused chat queue asks before it reads on.
+    assert!(!chat.can_answer(&request(None)));
     assert!(err.message.contains("out of weekly usage until"), "{err:?}");
     let data = err.data.expect("the quota notice");
     assert!(data["switch_to"].is_null(), "{data}");

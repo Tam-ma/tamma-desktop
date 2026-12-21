@@ -718,7 +718,7 @@ pub fn sample_stop() -> Value {
         "requires": {"engine": ">=2"},
         "title": "Sample stop",
         "description": "A sample flow for tests.",
-        "triggers": {"run-ended": {}, "person-request": {}, "load-leftovers": {}},
+        "triggers": {"run-ended": {}, "person-request": {}},
         "stages": [
             {"kind": "action", "stage_id": "a", "action": "processes.list",
              "params": {"kinds": ["preview", "browser", "test_runner"], "max_processes": 7}},

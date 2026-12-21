@@ -708,23 +708,23 @@ fn a_remembered_decision_for_a_rewritten_tool_is_keyed_by_what_it_does() {
 #[test]
 fn the_git_guard_sees_the_command_an_acp_or_repeated_tool_runs() {
     use crate::shell_git_guard::commits_or_pushes;
+    use tamma_decide::matrix::InheritedEnv;
     let acp = tool(
         "acp",
         "execute: Save",
         json!({"command": "git commit -m x"}),
     );
-    assert!(commits_or_pushes(&acp));
+    assert!(commits_or_pushes(&acp, &InheritedEnv::empty_known()));
     let repeat = tool(
         "opencode",
         "doom_loop",
         json!({"metadata": {"tool": "bash", "input": {"command": "git push"}}}),
     );
-    assert!(commits_or_pushes(&repeat));
-    assert!(!commits_or_pushes(&tool(
-        "acp",
-        "execute: List",
-        json!({"command": "ls"})
-    )));
+    assert!(commits_or_pushes(&repeat, &InheritedEnv::empty_known()));
+    assert!(!commits_or_pushes(
+        &tool("acp", "execute: List", json!({"command": "ls"})),
+        &InheritedEnv::empty_known()
+    ));
 }
 
 #[test]

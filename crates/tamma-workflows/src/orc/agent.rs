@@ -1626,6 +1626,53 @@ pub(crate) fn route_action_gate(
     gate_key: &str,
     now: &str,
 ) -> Result<()> {
+    route_gate(
+        tx, wf, stage_id, action_key, level, resolved, gate_key, None, now,
+    )
+}
+
+/// [`route_action_gate`] for a gate whose decision the caller already audited (`audit_id`,
+/// as the held-call recorder does): the channel record names that audit, and no second one is
+/// emitted, so the gate has one escalation row.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn route_audited_action_gate(
+    tx: &Connection,
+    wf: &crate::engine::WorkflowRow,
+    stage_id: &str,
+    action_key: &str,
+    level: Option<u8>,
+    resolved: &crate::governance::ResolvedThreshold,
+    gate_key: &str,
+    audit_id: &str,
+    now: &str,
+) -> Result<()> {
+    route_gate(
+        tx,
+        wf,
+        stage_id,
+        action_key,
+        level,
+        resolved,
+        gate_key,
+        Some(audit_id),
+        now,
+    )
+}
+
+/// Routes a gate; `audited`: the id of the audit the caller already emitted for its decision,
+/// or `None` to emit this routing's own.
+#[allow(clippy::too_many_arguments)]
+fn route_gate(
+    tx: &Connection,
+    wf: &crate::engine::WorkflowRow,
+    stage_id: &str,
+    action_key: &str,
+    level: Option<u8>,
+    resolved: &crate::governance::ResolvedThreshold,
+    gate_key: &str,
+    audited: Option<&str>,
+    now: &str,
+) -> Result<()> {
     let project_id = if wf.project_id.is_empty() {
         crate::orc::DEFAULT_PROJECT
     } else {
@@ -1689,7 +1736,7 @@ pub(crate) fn route_action_gate(
                     _ => "route_human",
                 },
                 "decisionKind": kind,
-                "auditId": audit.audit_id,
+                "auditId": audited.unwrap_or(&audit.audit_id),
                 "threshold": resolved.min_autonomy,
                 "dial": resolved.dial,
                 "by": match resolved.decision {
@@ -1706,7 +1753,7 @@ pub(crate) fn route_action_gate(
         },
         now,
     )?;
-    if recorded.is_some() {
+    if recorded.is_some() && audited.is_none() {
         emit_decision_audit(tx, &audit)?;
     }
     Ok(())

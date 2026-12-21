@@ -7,7 +7,7 @@
       "locked": false
     },
     {
-      "about": "Read Tamma's own data: documents, lineage, rules, knowledge base, watch list, account usage.",
+      "about": "Read what Tamma keeps itself: documents and how they are linked, rules, its knowledge base, the watch list and account usage.",
       "id": "data.read",
       "level": 1,
       "locked": false
@@ -19,13 +19,13 @@
       "locked": false
     },
     {
-      "about": "Ask Tamma to call a tool on one of the person's added MCP servers. Tamma decides the call itself as `mcp__<server>__<tool>` before it runs.",
+      "about": "Ask Tamma to use a tool on a server the person added. This is only the request: each call is decided separately, at its own level, and may change things.",
       "id": "mcp.servers.call",
       "level": 0,
       "locked": false
     },
     {
-      "about": "Tamma starts one of the person's added MCP servers, or its own `tamma` server for a direct API account, to call a tool on it.",
+      "about": "Start a tool server the person added, or Tamma's own, so that a tool on it can be used.",
       "id": "mcp.server.start",
       "level": 0,
       "locked": false
@@ -157,13 +157,13 @@
       "locked": false
     },
     {
-      "about": "Audit how secrets are handled. Reading a secret's value is `fs.read.secrets`.",
+      "about": "Check how the project handles secrets such as passwords and keys. Reading a secret's value is a separate action that always asks.",
       "id": "agent.audit.secrets",
       "level": 10,
       "locked": false
     },
     {
-      "about": "An agent asks Tamma to commit or push its checkout through the checked commit workflow. The commit and the push keep their own levels.",
+      "about": "An agent asks Tamma to commit or push its work, which Tamma first checks for secret files. The commit and the push each have their own level.",
       "id": "repo.commit_push.request",
       "level": 10,
       "locked": false
@@ -223,13 +223,13 @@
       "locked": false
     },
     {
-      "about": "Write a prose draft kept inside Tamma: release notes, summary, ADR, changelog text, status report.",
+      "about": "Write a draft that stays inside Tamma: release notes, a summary, a decision record, a changelog or a status report.",
       "id": "agent.write_docs",
       "level": 15,
       "locked": false
     },
     {
-      "about": "An agent asks its project's Orchestrator a question mid-work and waits for the Orchestrator's reply.",
+      "about": "An agent asks Tamma a question while it works, and waits for the answer.",
       "id": "orc.ask",
       "level": 15,
       "locked": false
@@ -259,7 +259,7 @@
       "locked": false
     },
     {
-      "about": "Create a local branch. Moving to one that exists is `git.switch.ref`.",
+      "about": "Create a local branch. Switching to one that exists is a separate action.",
       "id": "git.branch.create",
       "level": 20,
       "locked": false
@@ -379,7 +379,7 @@
       "locked": false
     },
     {
-      "about": "Start or resume a catalog workflow. Each later step has its own level.",
+      "about": "Start or resume one of Tamma's workflows. Each later step has its own level.",
       "id": "workflow.start",
       "level": 25,
       "locked": false
@@ -427,7 +427,7 @@
       "locked": false
     },
     {
-      "about": "Publish a page to the user's own local Lawh.",
+      "about": "Publish a page to the person's own notebook on this computer.",
       "id": "lawh.publish.own",
       "level": 30,
       "locked": false
@@ -499,7 +499,7 @@
       "locked": false
     },
     {
-      "about": "Accept a ambiguity assessment document without a person.",
+      "about": "Accept an ambiguity assessment document without a person.",
       "id": "doc.accept.ambiguity_assessment",
       "level": 35,
       "locked": false
@@ -565,7 +565,7 @@
       "locked": false
     },
     {
-      "about": "Switch an agent, sub-agent, or Orchestrator chat to an account outside the role's fallback list after all fallback candidates are exhausted.",
+      "about": "Switch an agent, or a chat with Tamma, to an AI account outside the role's backup list, after every account on the list has run out.",
       "id": "account.switch.outside_fallback",
       "level": 65,
       "locked": false
@@ -775,7 +775,7 @@
       "locked": false
     },
     {
-      "about": "Plan and write CI/CD pipeline changes. The file edits are `fs.write.ci`.",
+      "about": "Plan and write changes to how the project is built, tested and released automatically. Editing those files is a separate action with its own level.",
       "id": "agent.configure_cicd",
       "level": 50,
       "locked": false
@@ -1063,7 +1063,7 @@
       "locked": false
     },
     {
-      "about": "Publish a page to an external Lawh, or post a Lawh comment others read.",
+      "about": "Publish a page to a notebook other people can open, or post a comment there that others read.",
       "id": "lawh.publish.external",
       "level": 65,
       "locked": false
@@ -1099,7 +1099,7 @@
       "locked": false
     },
     {
-      "about": "The deploy work phase. Its real level is the environment's deploy action.",
+      "about": "The deploy step of a workflow. The environment it deploys to decides the level that really applies: production always asks.",
       "id": "agent.deploy",
       "level": 70,
       "locked": false
@@ -1237,7 +1237,7 @@
       "locked": false
     },
     {
-      "about": "The rollback work phase. Its real level is the environment's rollback action.",
+      "about": "The rollback step of a workflow. The environment it rolls back decides the level that really applies: production always asks.",
       "id": "agent.rollback",
       "level": 80,
       "locked": false
@@ -1303,7 +1303,7 @@
       "locked": false
     },
     {
-      "about": "Run the project's git hooks for an agent's commit or push. Asked at the level of what the hooks run.",
+      "about": "Run the project's own Git hooks when Tamma commits or pushes an agent's work. The strictest level among the commands the hooks run applies, and hooks Tamma cannot check always ask.",
       "id": "repo.commit.hooks_changed",
       "level": 85,
       "locked": false
@@ -1519,7 +1519,7 @@
       "locked": false
     },
     {
-      "about": "A shell command no shell accepts: an unclosed quote, a missing command around an operator, a `fi` or `done` with nothing open.",
+      "about": "A shell command no shell accepts: an unclosed quote, a missing command around an operator, or a closing word such as fi or done with nothing open.",
       "id": "shell.invalid",
       "level": 101,
       "locked": true
@@ -1741,7 +1741,7 @@
       "locked": false
     },
     {
-      "about": "Run a command as another user or with other privileges (`sudo`, `doas`, `su`, `pkexec`, `runas`, `run0`, `chroot`, ...).",
+      "about": "Run a command as another user or with other privileges (sudo, doas, su, pkexec, runas, run0, chroot, ...).",
       "id": "shell.run.elevated",
       "level": 101,
       "locked": true
@@ -2107,5 +2107,5 @@
     "min": 0,
     "never": 101
   },
-  "matrix_version": 3
+  "matrix_version": 4
 }

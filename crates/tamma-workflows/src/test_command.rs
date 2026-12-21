@@ -216,8 +216,10 @@ pub(crate) fn safe_to_confirm_in_chat(repo: &Path, argv: &[String]) -> bool {
     let Some(command) = shlex::try_join(words).ok() else {
         return false;
     };
+    // No turn here: the environment this process passes on, as the classifier read it before.
     let ctx = MatchContext::for_run(&folder)
         .with_cwd(&folder)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::of_this_process())
         .with_sandbox_verified(false);
     let cls = classify_call_with_map(
         shipped_matrix(),
@@ -390,8 +392,10 @@ fn local_run(folder: &Path, command: &str, body: bool) -> bool {
     {
         return false;
     }
+    // No turn here: the environment this process passes on, as the classifier read it before.
     let ctx = MatchContext::for_run(folder)
         .with_cwd(folder)
+        .with_inherited_env(tamma_decide::matrix::InheritedEnv::of_this_process())
         .with_sandbox_verified(false);
     let cls = classify_call_with_map(
         shipped_matrix(),
@@ -1484,6 +1488,28 @@ pub(crate) enum Stage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No turn here: a check's lines are read with the environment this process passes on
+    /// ([`tamma_decide::matrix::InheritedEnv::of_this_process`]). `T=…; node "$T"` runs the
+    /// project's file only while no `T` is inherited: an inherited one may be exported.
+    #[test]
+    fn a_checks_lines_are_read_with_this_processs_environment() {
+        use tamma_decide::matrix::host_disk::hermetic_env;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        std::fs::write(folder.join("check.js"), "").unwrap();
+        let line = r#"T=check.js; node "$T""#;
+        let local = {
+            let _env = hermetic_env(&[]);
+            local_run(&folder, line, false)
+        };
+        let inherited = {
+            let _env = hermetic_env(&[("T", "/etc")]);
+            local_run(&folder, line, false)
+        };
+        assert!(local);
+        assert!(!inherited);
+    }
 
     #[test]
     fn a_program_name_never_splits_a_character() {

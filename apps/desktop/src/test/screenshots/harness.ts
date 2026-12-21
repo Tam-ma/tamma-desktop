@@ -135,6 +135,39 @@ function approvalRecordsScene(): void {
   void daemon.request("daemon_call", { op: { op: "daemon_health_check" } }).then((answer) => approvalRecords.applyHealth(answer));
 }
 
+/** `chat-queue` (#976): Tamma is reading one message, two wait, and one was cut off when Tamma stopped. */
+function chatQueueScene(): void {
+  const projectId = daemon.state.activeProjectId;
+  if (!projectId) return;
+  transport.chatQueue = [
+    { queue_id: "scene-q1", text: "Add the export button to the report page", state: "interrupted", attachments: [] },
+    { queue_id: "scene-q2", text: "Check the failing test on the settings page", state: "picked", attachments: [] },
+    { queue_id: "scene-q3", text: "Also update the changelog", state: "waiting", attachments: [] },
+    { queue_id: "scene-q4", text: "Here is the stack trace from the last run", state: "waiting", attachments: ["pasted-1.txt"] },
+  ];
+  daemon.chatSessions = { ...daemon.chatSessions, [projectId]: "scene-turn" };
+  ui.setDraft(projectId, "And rename the save button");
+  void daemon.loadQueue(projectId);
+}
+
+/**
+ * `chat-queue-paused` (#980 review): the accounts ran out while Tamma read a message that had
+ * already started a run, so the waiting ones are on hold; an earlier reply was stopped.
+ */
+function chatQueuePausedScene(): void {
+  const projectId = daemon.state.activeProjectId;
+  if (!projectId) return;
+  transport.chatQueue = [
+    { queue_id: "scene-q1", text: "Fix the date format in the invoice export", state: "failed", failure: "cancelled", attachments: [] },
+    { queue_id: "scene-q2", text: "Add the export button to the report page", state: "failed", failure: "quota_exhausted", started: true, attachments: [] },
+    { queue_id: "scene-q3", text: "Also update the changelog", state: "waiting", attachments: [] },
+    { queue_id: "scene-q4", text: "Here is the stack trace from the last run", state: "waiting", attachments: ["pasted-1.txt"] },
+  ];
+  transport.chatPause = { paused: "quota_exhausted", resumes_itself: true };
+  ui.setDraft(projectId, "And rename the save button");
+  void daemon.loadQueue(projectId);
+}
+
 function applyScene(): void {
   if (scene.startsWith("settings-")) {
     // settings-<section> or settings-<section>-<page>, e.g. settings-ai-accounts-fallback.
@@ -223,6 +256,8 @@ function applyScene(): void {
   else if (scene === "provider-health-open") providerHealthScene("open");
   else if (scene === "provider-health-ok") providerHealthScene("ok");
   else if (scene === "approval-records") approvalRecordsScene();
+  else if (scene === "chat-queue") chatQueueScene();
+  else if (scene === "chat-queue-paused") chatQueuePausedScene();
 }
 
 // Let the fixture stream land before switching scene, then signal readiness.

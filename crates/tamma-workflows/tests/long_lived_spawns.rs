@@ -26,6 +26,11 @@ const NOT_LONG_LIVED: &[(&str, &str, &str)] = &[
         "run",
         "a secret written to a tool's stdin: waited for and killed at its timeout in the call",
     ),
+    (
+        "tamma-workflows/src/orch_tools/diagram.rs",
+        "run_diagram_render",
+        "graphviz `dot` render: stdin written and waited for with wait_with_output inside the call",
+    ),
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

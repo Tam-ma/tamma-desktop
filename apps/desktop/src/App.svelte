@@ -30,6 +30,7 @@
   import LiveRegion from "./lib/components/a11y/LiveRegion.svelte";
   import ActionHistoryDrawer from "./lib/components/status/ActionHistoryDrawer.svelte";
   import StatusBar from "./lib/components/status/StatusBar.svelte";
+  import UsageMiniWidget from "./lib/components/usage/UsageMiniWidget.svelte";
   import CustomLevelsNotice from "./lib/components/status/CustomLevelsNotice.svelte";
   import UndoChip from "./lib/components/status/UndoChip.svelte";
   import { i18n } from "./lib/i18n/i18n.svelte";
@@ -52,6 +53,26 @@
 
   let innerWidth = $state(1440);
   let innerHeight = $state(900);
+  let usageWidgetPinned = $state(
+    (() => {
+      try {
+        return typeof localStorage !== "undefined" && localStorage.getItem("tamma.usageWidgetPinned") === "1";
+      } catch {
+        return false;
+      }
+    })(),
+  );
+  function setUsageWidgetPinned(next: boolean): void {
+    usageWidgetPinned = next;
+    try {
+      if (typeof localStorage !== "undefined") {
+        if (next) localStorage.setItem("tamma.usageWidgetPinned", "1");
+        else localStorage.removeItem("tamma.usageWidgetPinned");
+      }
+    } catch {
+      // Ignore restricted storage.
+    }
+  }
   const isMac = typeof navigator !== "undefined" && isMacPlatform(navigator.userAgent);
 
   // Locked px defaults expressed as percentages of the current window.
@@ -300,8 +321,12 @@
     </div>
   {/if}
 
-  <StatusBar />
+  <StatusBar bind:usageWidgetPinned onUsageWidgetPinChange={setUsageWidgetPinned} />
 </div>
+
+{#if usageWidgetPinned}
+  <UsageMiniWidget onClose={() => setUsageWidgetPinned(false)} />
+{/if}
 
 <LiveRegion />
 <UndoChip />

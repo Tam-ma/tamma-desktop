@@ -317,7 +317,7 @@ fn last_state(conn: &rusqlite::Connection, account_id: &str) -> Result<Option<St
 }
 
 /// The project the person last wrote to Tamma in: the chat they are using.
-fn chat_project(conn: &rusqlite::Connection) -> Result<Option<String>> {
+pub(crate) fn chat_project(conn: &rusqlite::Connection) -> Result<Option<String>> {
     Ok(conn
         .query_row(
             "SELECT project_id FROM orc_messages

@@ -1905,7 +1905,8 @@ pub fn test_markers(text: &str) -> u32 {
 }
 
 /// The worktree's changed files with a hash of each one's content (`git status`, untracked
-/// files included, paths relative to the worktree). A deleted file hashes as `deleted`.
+/// files included, paths relative to the worktree). A deleted file hashes as `deleted`, and so
+/// does a nested repository that changed.
 pub fn dirty_files(git: &tamma_git::Git, root: &Path) -> Vec<(String, String)> {
     let Ok(out) = git
         .cmd(root)
@@ -1928,6 +1929,10 @@ pub fn dirty_files(git: &tamma_git::Git, root: &Path) -> Vec<(String, String)> {
             Err(_) => "deleted".to_owned(),
         };
         files.insert(path, hash);
+    }
+    // `git status` does not look inside nested repositories (their own settings name programs).
+    for nested in tamma_git::nested::changed(git, root, true).unwrap_or_default() {
+        files.insert(nested.to_string_lossy().into_owned(), "deleted".to_owned());
     }
     files.into_iter().collect()
 }
@@ -3063,8 +3068,9 @@ pub struct GuardedRead<'a> {
 }
 
 impl<'a> GuardedRead<'a> {
-    /// `None` when the checkout's settings cannot be read, its history is grafted, it fetches
-    /// missing objects from a promisor remote (which runs programs its settings name), its own
+    /// `None` when the checkout's settings cannot be read, its history is grafted, it is a
+    /// partial clone (`repo_guard::for_checks` refuses one: it fetches missing objects from a
+    /// promisor remote, which runs programs its settings name), its own
     /// settings name a hook (`hook.<name>.command` runs whatever `core.hooksPath` says), or
     /// git's work tree is not `root` (`core.worktree` could point the read at a clean copy).
     pub fn new(git: &tamma_git::Git, root: &'a Path) -> Option<Self> {
@@ -3095,21 +3101,6 @@ impl<'a> GuardedRead<'a> {
             ]);
         let read = GuardedRead { git, root, scratch };
         if read.own_hooks()? {
-            return None;
-        }
-        let promisor = read
-            .cmd()
-            .args([
-                "config",
-                "-z",
-                "--name-only",
-                "--get-regexp",
-                r"^(extensions\.partialclone|remote\..*\.promisor)$",
-            ])
-            .run_allow_fail()
-            .ok()?;
-        // Exit code 1: no such setting.
-        if promisor.code != Some(1) {
             return None;
         }
         let top = read.out(&["rev-parse", "--show-toplevel"])?;
@@ -8865,8 +8856,9 @@ mod tests {
     }
 
     /// An object git must fetch from a promisor remote runs `remote.<name>.uploadpack`: a program
-    /// the checkout's own settings name. `for_checks` leaves lazy fetching on, so reading the
-    /// base commit's rule file (`git cat-file`) runs it.
+    /// the checkout's own settings name. Reading the base commit's rule file (`git cat-file`)
+    /// would run it; `repo_guard::for_checks` refuses the partial clone, so the n/a check never
+    /// reads it.
     #[cfg(unix)]
     #[test]
     fn review2_a_promisor_remote_cannot_run_a_program_through_a_missing_object() {
@@ -8911,6 +8903,44 @@ mod tests {
             !ran.exists(),
             "the checkout's own `remote.origin.uploadpack` ran during an n/a check"
         );
+    }
+
+    /// [`dirty_files`] names a nested repository edited inside, and never runs its filter.
+    #[cfg(unix)]
+    #[test]
+    fn dirty_files_names_an_edited_nested_repository_without_running_its_filter() {
+        let repo = Repo::new(&[("a.txt", "a\n")]);
+        let nested = repo.dir.path().join("n");
+        std::fs::create_dir(&nested).unwrap();
+        let g = |at: &Path, args: &[&str]| {
+            let out = repo.git.cmd(at).checkpoint_identity().args(args).run();
+            out.unwrap();
+        };
+        g(&nested, &["init", "-q"]);
+        std::fs::write(nested.join(".gitattributes"), "*.x filter=own\n").unwrap();
+        std::fs::write(nested.join("v.x"), "v\n").unwrap();
+        g(&nested, &["add", "-A"]);
+        g(&nested, &["commit", "-q", "-m", "nested"]);
+        g(repo.dir.path(), &["add", "n"]);
+        g(repo.dir.path(), &["commit", "-q", "-m", "track n"]);
+        assert!(super::dirty_files(&repo.git, repo.dir.path()).is_empty());
+
+        let keep = tempfile::tempdir().unwrap();
+        let (prog, ran) = marker_program(keep.path(), "clean", "cat");
+        g(
+            &nested,
+            &["config", "filter.own.clean", &prog.to_string_lossy()],
+        );
+        // As long as before, so git has to read it, through the filter, to see the edit.
+        std::fs::write(nested.join("v.x"), "e\n").unwrap();
+        assert_eq!(
+            super::dirty_files(&repo.git, repo.dir.path()),
+            [("n".to_owned(), "deleted".to_owned())]
+        );
+        assert!(!ran.exists(), "the nested repository's filter ran");
+        // Control: git inside it does run it.
+        g(&nested, &["status", "--porcelain"]);
+        assert!(ran.exists());
     }
 
     /// A repository the agent made inside the checkout (a gitlink once added) is dirty-checked by
@@ -8975,9 +9005,15 @@ mod tests {
         );
     }
 
-    /// Lazy fetching is off for every command, not only refused through the settings check:
-    /// here the `NaRepo` is built without that check, and reading the missing base blob still
-    /// runs no `uploadpack`.
+    /// Lazy fetching is off for every command, not only refused through the settings check.
+    /// The settings check (`repo_guard::for_checks`, the one partial-clone detector) refuses
+    /// this partial clone outright. Past every settings check (the reader built on the
+    /// checkout's own, unguarded git), the read of the missing base blob still runs no
+    /// `uploadpack`: `GuardedRead` itself sets `GIT_NO_LAZY_FETCH`. The same read with plain git
+    /// does run it, so the fixture is one that fetches. The read past the settings check needs a
+    /// git confirmed to honour the variable
+    /// ([`tamma_git::repo_guard::lazy_fetch_guard_available`]); on any other that part prints
+    /// SKIPPED, and the refusal and the control still run.
     #[cfg(unix)]
     #[test]
     fn a_missing_object_is_never_fetched_even_past_the_settings_check() {
@@ -9012,17 +9048,68 @@ mod tests {
         )))
         .unwrap();
         assert!(NaRepo::new(&repo.git, repo.dir.path(), "HEAD").is_none());
-        let r = NaRepo {
-            read: GuardedRead {
-                git: tamma_git::repo_guard::for_checks(&repo.git, repo.dir.path(), false).unwrap(),
+        let refused =
+            tamma_git::repo_guard::for_checks(&repo.git, repo.dir.path(), false).unwrap_err();
+        assert!(
+            tamma_git::repo_guard::refused_as_partial_clone(&refused),
+            "{refused:?}"
+        );
+        if tamma_git::repo_guard::lazy_fetch_guard_available(&repo.git, repo.dir.path()) {
+            let r = NaRepo {
+                read: GuardedRead {
+                    git: repo.git.clone(),
+                    root: repo.dir.path(),
+                    scratch: tempfile::tempdir().unwrap(),
+                },
                 root: repo.dir.path(),
-                scratch: tempfile::tempdir().unwrap(),
-            },
-            root: repo.dir.path(),
-            base: "HEAD",
-        };
+                base: "HEAD",
+            };
+            assert_eq!(r.base_file("docs/RULES.md"), None);
+            assert!(!ran.exists(), "a missing object was fetched");
+        } else {
+            eprintln!(
+                "SKIPPED (the read past the settings check): cannot confirm that {} honours GIT_NO_LAZY_FETCH",
+                repo.git.version()
+            );
+        }
+
+        // Control: plain git does fetch it, through the checkout's own `uploadpack`.
+        let plain = repo
+            .git
+            .cmd(repo.dir.path())
+            .args(["cat-file", "blob", &blob])
+            .run_allow_fail()
+            .unwrap();
+        assert!(!plain.success());
+        assert!(
+            ran.exists(),
+            "plain git did not fetch: the fixture tests nothing"
+        );
+    }
+
+    /// A checkout that is not a partial clone but is missing an object (here the base blob) is
+    /// read through the real `NaRepo::new` path: the read fails closed and nothing is fetched.
+    #[test]
+    fn a_missing_object_outside_a_partial_clone_reads_as_absent() {
+        let repo = Repo::new(&[("docs/RULES.md", "Do not print logs from handlers.\n")]);
+        let blob = String::from_utf8(
+            repo.git
+                .cmd(repo.dir.path())
+                .args(["rev-parse", "HEAD:docs/RULES.md"])
+                .run()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let blob = blob.trim().to_owned();
+        std::fs::remove_file(repo.dir.path().join(format!(
+            ".git/objects/{}/{}",
+            &blob[..2],
+            &blob[2..]
+        )))
+        .unwrap();
+        let r = NaRepo::new(&repo.git, repo.dir.path(), "HEAD").expect("not a partial clone");
         assert_eq!(r.base_file("docs/RULES.md"), None);
-        assert!(!ran.exists(), "a missing object was fetched");
     }
 
     /// Code written inside a nested repository shows in the run's change only as a new commit

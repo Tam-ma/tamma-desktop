@@ -3,7 +3,7 @@
 # Write-up: action-levels-v2.md in this folder.
 
 schema  = "tamma.action-matrix/2"
-version = 3                       # bump on every change; logged with each decision
+version = 4                       # bump on every change; logged with each decision
 
 [dial]
 min   = 0                         # nothing runs by itself
@@ -489,7 +489,7 @@ note     = "28 cloud tokens and 4 Desktop tokens. Same risk: read, think, draft.
 [[action]]
 id       = "data.read"
 level    = 1
-about    = "Read Tamma's own data: documents, lineage, rules, knowledge base, watch list, account usage."
+about    = "Read what Tamma keeps itself: documents and how they are linked, rules, its knowledge base, the watch list and account usage."
 examples = ["tamma_document_list", "kb_search", "tamma_providers_limits", "tamma_providers_models"]
 match    = [
             "mcp__tamma__tamma_*_list",
@@ -545,7 +545,7 @@ aliases  = ["tool:mcp.list_servers", "tool:mcp.list_tools"]
 [[action]]
 id       = "mcp.servers.call"
 level    = 0
-about    = "Ask Tamma to call a tool on one of the person's added MCP servers. Tamma decides the call itself as `mcp__<server>__<tool>` before it runs."
+about    = "Ask Tamma to use a tool on a server the person added. This is only the request: each call is decided separately, at its own level, and may change things."
 examples = ["tamma_mcp_call"]
 match    = ["mcp__tamma__tamma_mcp_call", "rpc(mcp.call)"]
 traits   = { group = "code-read", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
@@ -558,7 +558,7 @@ note     = "Only the request reaches Tamma here. The tool call itself is classif
 [[action]]
 id       = "mcp.server.start"
 level    = 0
-about    = "Tamma starts one of the person's added MCP servers, or its own `tamma` server for a direct API account, to call a tool on it."
+about    = "Start a tool server the person added, or Tamma's own, so that a tool on it can be used."
 examples = ["npx -y @acme/mcp-server"]
 match    = ["tool(mcp.server.start)"]
 traits   = { group = "code-read", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
@@ -874,7 +874,7 @@ note     = "Split from agent.analyze: live telemetry can hold customer data."
 [[action]]
 id       = "agent.audit.secrets"
 level    = 10
-about    = "Audit how secrets are handled. Reading a secret's value is `fs.read.secrets`."
+about    = "Check how the project handles secrets such as passwords and keys. Reading a secret's value is a separate action that always asks."
 examples = ["audit secret handling in this repo"]
 match    = ["agent(audit-secrets)"]
 traits   = { group = "secrets", scope = "project", undo = "easy", affects = "nobody", cost = "low", flags = ["read_only", "secret"] }
@@ -886,7 +886,7 @@ aliases  = ["agent-action:audit-secrets", "platform-task:repo.hygiene.check"]
 [[action]]
 id       = "repo.commit_push.request"
 level    = 10
-about    = "An agent asks Tamma to commit or push its checkout through the checked commit workflow. The commit and the push keep their own levels."
+about    = "An agent asks Tamma to commit or push its work, which Tamma first checks for secret files. The commit and the push each have their own level."
 examples = ["tamma_git_commit", "tamma_git_push"]
 match    = ["mcp__tamma__tamma_git_commit", "mcp__tamma__tamma_git_push"]
 traits   = { group = "platform-automation", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
@@ -1076,7 +1076,7 @@ note     = "A wrong pass here costs more than a wrong pass on style."
 [[action]]
 id       = "agent.write_docs"
 level    = 15
-about    = "Write a prose draft kept inside Tamma: release notes, summary, ADR, changelog text, status report."
+about    = "Write a draft that stays inside Tamma: release notes, a summary, a decision record, a changelog or a status report."
 examples = ["write the release notes", "summarize the changes"]
 match    = [
             "agent(write-*)",
@@ -1108,7 +1108,7 @@ aliases  = [
 [[action]]
 id       = "orc.ask"
 level    = 15
-about    = "An agent asks its project's Orchestrator a question mid-work and waits for the Orchestrator's reply."
+about    = "An agent asks Tamma a question while it works, and waits for the answer."
 examples = ["tamma_ask_orchestrator", "tamma_ask_orchestrator_reply"]
 match    = [
             "mcp__tamma__tamma_ask_orchestrator",
@@ -1192,7 +1192,7 @@ note     = "Owner answer v2-3. A fixed list of locations; a path that also match
 [[action]]
 id       = "git.branch.create"
 level    = 20
-about    = "Create a local branch. Moving to one that exists is `git.switch.ref`."
+about    = "Create a local branch. Switching to one that exists is a separate action."
 examples = ["git switch -c fix/x", "git checkout -b fix/x"]
 command_map = true
 traits   = { group = "source-control-write", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
@@ -1467,7 +1467,7 @@ carved_from = ["tool:workflow_control", "platform-task:workflow.control"]
 [[action]]
 id       = "workflow.start"
 level    = 25
-about    = "Start or resume a catalog workflow. Each later step has its own level."
+about    = "Start or resume one of Tamma's workflows. Each later step has its own level."
 examples = ["\"fix issue 42\"", "workflow.start", "tamma_issue_work"]
 match    = [
             "rpc(workflow.start)",
@@ -1581,7 +1581,7 @@ note     = "The cloud key also covers push, checkout, stash and pull. Those are 
 [[action]]
 id       = "lawh.publish.own"
 level    = 30
-about    = "Publish a page to the user's own local Lawh."
+about    = "Publish a page to the person's own notebook on this computer."
 examples = ["lawh.publish"]
 match    = ["rpc(lawh.publish)"]
 traits   = { group = "docs", scope = "tamma", undo = "easy", affects = "user", cost = "none", flags = ["mutating"] }
@@ -1727,7 +1727,7 @@ aliases  = ["tool:browser.click", "tool:browser.type"]
 [[action]]
 id       = "doc.accept.ambiguity_assessment"
 level    = 35
-about    = "Accept a ambiguity assessment document without a person."
+about    = "Accept an ambiguity assessment document without a person."
 examples = ["accept the ambiguity assessment"]
 match    = ["doc(ambiguity-assessment)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
@@ -1864,7 +1864,7 @@ note     = "Decision 14. v1 `account.switch.vendor` (60) is merged here. The fir
 [[action]]
 id       = "account.switch.outside_fallback"
 level    = 65
-about    = "Switch an agent, sub-agent, or Orchestrator chat to an account outside the role's fallback list after all fallback candidates are exhausted."
+about    = "Switch an agent, or a chat with Tamma, to an AI account outside the role's backup list, after every account on the list has run out."
 aliases  = ["tool:provider.switch.outside_fallback"]
 match    = ["tool(provider.switch.outside_fallback)"]
 traits   = { group = "model-invocation", scope = "account", undo = "easy", affects = "user", cost = "medium", flags = ["mutating"] }
@@ -2318,7 +2318,7 @@ note     = "New. The same level as accepting a plan (doc.accept.plan): nothing t
 [[action]]
 id       = "agent.configure_cicd"
 level    = 50
-about    = "Plan and write CI/CD pipeline changes. The file edits are `fs.write.ci`."
+about    = "Plan and write changes to how the project is built, tested and released automatically. Editing those files is a separate action with its own level."
 examples = ["add a lint job to CI"]
 match    = ["agent(configure-cicd)"]
 traits   = { group = "deploy-control", scope = "run", undo = "easy", affects = "team", cost = "low", flags = ["mutating"] }
@@ -2962,7 +2962,7 @@ note     = "Pings people."
 [[action]]
 id       = "lawh.publish.external"
 level    = 65
-about    = "Publish a page to an external Lawh, or post a Lawh comment others read."
+about    = "Publish a page to a notebook other people can open, or post a comment there that others read."
 examples = ["lawh.external_publish", "lawh.comment_post"]
 match    = ["rpc(lawh.external_*)", "rpc(lawh.comment_post)"]
 traits   = { group = "external-comms", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
@@ -3039,7 +3039,7 @@ aliases  = ["effect:tracker.project.create"]
 [[action]]
 id       = "agent.deploy"
 level    = 70
-about    = "The deploy work phase. Its real level is the environment's deploy action."
+about    = "The deploy step of a workflow. The environment it deploys to decides the level that really applies: production always asks."
 examples = ["run the deployment pipeline"]
 match    = ["agent(deploy)"]
 traits   = { group = "deploy-control", scope = "team", undo = "hard", affects = "team", cost = "low", flags = ["command"] }
@@ -3346,7 +3346,7 @@ renamed_from = "tracker.delete"       # id in the v1 proposal
 [[action]]
 id       = "agent.rollback"
 level    = 80
-about    = "The rollback work phase. Its real level is the environment's rollback action."
+about    = "The rollback step of a workflow. The environment it rolls back decides the level that really applies: production always asks."
 examples = ["run the rollback branch"]
 match    = ["agent(rollback)"]
 traits   = { group = "deploy-control", scope = "team", undo = "hard", affects = "team", cost = "low", flags = ["command"] }
@@ -3496,7 +3496,7 @@ note     = "A tracked secret stays in history: the check asks the person to repl
 [[action]]
 id       = "repo.commit.hooks_changed"
 level    = 85
-about    = "Run the project's git hooks for an agent's commit or push. Asked at the level of what the hooks run."
+about    = "Run the project's own Git hooks when Tamma commits or pushes an agent's work. The strictest level among the commands the hooks run applies, and hooks Tamma cannot check always ask."
 examples = ["a pre-commit hook that runs lint-staged, then eslint"]
 match    = []
 judged   = true                 # picked by the git-commit-push workflow
@@ -3976,7 +3976,7 @@ note     = "Its own action, not shell.run: the program is known, what it runs is
 [[action]]
 id       = "shell.invalid"
 level    = 101
-about    = "A shell command no shell accepts: an unclosed quote, a missing command around an operator, a `fi` or `done` with nothing open."
+about    = "A shell command no shell accepts: an unclosed quote, a missing command around an operator, or a closing word such as fi or done with nothing open."
 examples = ["ls |", "echo 'open", "if true; then ls"]
 judged   = true                 # picked by the shell reader when the text does not parse
 traits   = { group = "command-execution", scope = "unknown", undo = "none", affects = "user", cost = "none", flags = ["command"] }
@@ -4517,7 +4517,7 @@ note     = "New. Above plan settle accept_protected (90) and aligned with forge.
 [[action]]
 id       = "shell.run.elevated"
 level    = 101
-about    = "Run a command as another user or with other privileges (`sudo`, `doas`, `su`, `pkexec`, `runas`, `run0`, `chroot`, ...)."
+about    = "Run a command as another user or with other privileges (sudo, doas, su, pkexec, runas, run0, chroot, ...)."
 examples = ["sudo ./setup.sh"]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback

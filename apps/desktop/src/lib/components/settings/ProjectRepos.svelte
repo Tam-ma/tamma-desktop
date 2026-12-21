@@ -6,6 +6,7 @@
 <script lang="ts">
   import { i18n } from "../../i18n/i18n.svelte";
   import { arr, obj, s } from "../../ipc/daemon-ops";
+  import { FLOW_TRIGGER } from "../../ipc/flow-triggers";
   import { daemon } from "../../stores/daemon.svelte";
   import { repoDiscoveryPending, repoSearchEnd, type RepoSearchOff } from "../../stores/reducer";
   import { plainText } from "../../text-entry";
@@ -24,9 +25,11 @@
   };
 
   // Every reason a search is off has its words.
-  const OFF: Record<RepoSearchOff, "" | "repos.scanOff" | "repos.scanDisabled"> = {
+  const OFF: Record<RepoSearchOff, "" | "repos.scanOff" | "repos.scanNotFetched" | "repos.scanDownloading" | "repos.scanDisabled"> = {
     "": "",
     unavailable: "repos.scanOff",
+    not_fetched: "repos.scanNotFetched",
+    downloading: "repos.scanDownloading",
     disabled: "repos.scanDisabled",
   };
 
@@ -113,7 +116,7 @@
     error = "";
     busy = true;
     try {
-      const out = await daemon.searchRepositories(id, "person-request");
+      const out = await daemon.searchRepositories(id, FLOW_TRIGGER.personRequest);
       const find = Object.values(obj(out?.["outputs"])).map(obj).find((o) => "limited" in o);
       limited = !!find && find["limited"] !== null && find["limited"] !== undefined;
       await load(id);

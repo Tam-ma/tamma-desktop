@@ -1,0 +1,109 @@
+# The flow store on this computer
+
+Desktop ships no shared flow. It reads the published ones from a signed store. The store's own
+contract (layout, signature, who may publish) is `docs/STORE.md` in Tam-ma/flows. This page says
+what Desktop does with it. Code: `tamma_workflows::flow_store` (trust, choice, files) and
+`tammad::flow_store` (fetching).
+
+## Where it reads
+
+`https://flows.tamma.dev/production/`. `TAMMA_FLOWS_URL` names another store for development: an
+https address, or the full path of a folder, whose last part is `production` or `staging`. Plain
+http is taken only for this computer's own address, `127.0.0.1` or `[::1]`, never for a name such
+as `localhost`, which is looked up. The built-in keys (`crates/tamma-workflows/flows/keys.json`, a
+copy of the flows repository's) must have signed it, wherever it is.
+
+A request carries no account and no identifier. Its headers are `Host`, `Accept: */*`, a
+`User-Agent` with the app's name and version, and for the index `If-None-Match` with the ETag it
+last got. Redirects are not followed. The computer's proxy settings (`HTTPS_PROXY` and the like)
+apply: the connection then goes to the proxy, and the secure connection still ends at the store's
+host.
+
+Only one well-formed ETag (`"…"` or `W/"…"`, at most 256 bytes) is kept or sent, also when it is
+read back from disk: a `*` would match every index, so no new one would ever come. A 4xx answer
+to a request with an ETag drops it, and the next check asks without one.
+
+## When it reads
+
+The saved flows are set before the workflows recover, so neither an app start nor a run ever
+waits for the network. The daemon checks the index when it starts, then every 60 to 70 minutes.
+After a failed check it tries again in a minute, then in twice the time, up to an hour. The
+versions new runs need are fetched right after the index, not when a run first needs one. These
+times count only while the computer is awake: after a sleep the rest of the wait still runs.
+
+At shutdown the checks stop, and a write that is running is waited for like the rest of the
+daemon's work, before another daemon may use the folder.
+
+One request takes 30 seconds at most, its body included. A failed check is logged with its kind
+(not found by DNS, refused, no TLS, timed out, or the HTTP status), never with an address. Only
+an error of the TLS library itself counts as no TLS; a malformed body is another failure. A file
+larger than its limit (1 MiB for the index, 4 MiB for a version) is refused as soon as more than
+that has come, without reading the rest.
+
+Each request is recorded as `ACT.WEB.REQUESTED` (host, purpose and how it ended; no path), each
+file written or deleted as `ACT.STATE.WRITTEN` or `ACT.STATE.REMOVED`
+([ACT-EVENTS.md](ACT-EVENTS.md)). An hourly check that finds nothing new is one such event. A
+file to delete that is not there is no act.
+`ORC.FLOWS.RECOVERED` says that a flow can run again after the person was told that none could.
+
+## What it keeps
+
+`TAMMA_HOME/flows/<hash of the address>/`:
+
+| File | Holds |
+|---|---|
+| `trusted.json` | The highest `seq` ever trusted and that payload's sha256. Written first |
+| `index.json` | The signed index in use, as fetched |
+| `index.etag.json` | Its ETag, with the sha256 of the index it belongs to |
+| `flows/<id>/<version>.json` | Versions |
+
+After a good check, a version file is deleted unless the choice read it or an unfinished run
+started with it.
+
+| Case | What happens |
+|---|---|
+| A fetched index is too large, not signed by a built-in key, for another target or channel, older than the trusted `seq`, or the same `seq` with other content | Refused; the saved one stays |
+| The store cannot be reached, or answers anything but 200 or 304 (a 404 too) | The same |
+| `index.json` has a lower `seq` than `trusted.json` (a crash between the two writes) | It loads: it was trusted before |
+| `trusted.json` is missing or damaged | The saved index's own `seq` and sha256 count |
+| `index.json` is damaged | After a start, no flows until the next good check; while the daemon runs, the flows it loaded stay. The `seq` floor holds |
+| More than eight signatures | Only the first eight are looked at |
+| The ETag cannot be saved | The index is taken; the next check asks without one |
+| One flow's entry in the index is not usable | That flow is off |
+
+## Which version runs
+
+The newest one not above `active` whose every `requires` in the index is met and that loads (the
+checks of [FLOW-TOOLING.md](FLOW-TOOLING.md)). A file that is not UTF-8 does not load. One that fails either is passed over for the next
+older one, and logged once. If none is left, the flow is off; that is logged once too.
+
+A version that is not here yet, or whose bytes are not the ones the index lists, is not passed
+over: its flow waits for the next download, and the other flows are not affected.
+
+File hashes are checked when the set is loaded: at start and on every check. Runs start from that
+verified copy in memory, so a file changed on disk is found at the next load or check, not when a
+run starts, and never reaches a run.
+
+A run keeps its steps, and the version and sha256 it started with. A version that lists flows in
+`requires.flows` does not load yet, because no action starts one.
+
+## What a start without a flow answers
+
+`workflow.shared.run` answers `skipped: true` with a `reason`:
+
+| `reason` | Meaning |
+|---|---|
+| `flows_not_fetched` | No usable index on this computer |
+| `flow_downloading` | The version to run is not here yet |
+| `flow_unavailable` | The store has no such flow |
+
+A failed check goes to the log only. With no flow to run at all, the Orchestrator also says why,
+in the chat the person last used. Each message is said once, also across restarts, until a check
+finds a flow that can run; after that it is said again when it is true again:
+
+| Message | When |
+|---|---|
+| `flows.missing` | There is no index, or a flow is still to be downloaded |
+| `flows.unusable` | The flows are here and this version of Tamma can run none, because it is too old or their entries in the index are not usable |
+
+A store that lists no flows is neither.
