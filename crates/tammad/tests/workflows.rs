@@ -740,6 +740,22 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     assert_eq!(params["lint_command"], params["input"]["lint_command"]);
     let finished = settle(&mut c, started["workflow_id"].as_str().unwrap()).await;
     common::assert_ended(&finished);
+    // Which nested repositories hold the run back: for Tamma Desktop only.
+    let run = json!({"workflow_id": started["workflow_id"]});
+    assert_eq!(
+        call(&mut c, "workflow.nested_changes", run.clone()).await,
+        json!({"project": null, "checkout": null})
+    );
+    let err = untrusted
+        .call("workflow.nested_changes", run)
+        .await
+        .expect_err("another client cannot read the names");
+    assert_eq!(
+        err.rpc()
+            .and_then(|r| r.data.as_ref())
+            .and_then(|d| d["code"].as_str()),
+        Some(tammad::CODE_USER_SESSION_REQUIRED)
+    );
     let stage = &finished["outputs"]["implement"];
     assert_eq!(stage["red"]["passed"], false);
     assert_eq!(stage["green"]["passed"], true);

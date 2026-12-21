@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GitError, Result};
-use crate::hygiene;
 use crate::registry::{validate_workflow_id, CheckoutMode, Ownership, WorktreeRecord};
 use crate::repo_lock::{RepoGuard, RepoIdentity};
-use crate::runner::{split_nul, Git};
+use crate::runner::{rel_path, split_nul, Git};
+use crate::{hygiene, nested};
 use crate::{FailPoint, Workspace};
 
 /// Prefix of managed branches.
@@ -71,6 +71,72 @@ pub struct MergeBack {
     pub message: Option<String>,
 }
 
+/// A checkout's index file as it was, to put back when a commit doesn't happen.
+struct SavedIndex {
+    path: PathBuf,
+    /// `None`: there was no index yet.
+    file: Option<(Vec<u8>, std::fs::Metadata)>,
+}
+
+impl SavedIndex {
+    fn read(git: &Git, checkout: &Path) -> Result<Self> {
+        let path = git
+            .cmd(checkout)
+            .args(["rev-parse", "--path-format=absolute", "--git-path", "index"])
+            .run()?
+            .text();
+        let path = PathBuf::from(path);
+        let file = match std::fs::read(&path) {
+            Ok(bytes) => Some((bytes, std::fs::metadata(&path)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(SavedIndex { path, file })
+    }
+
+    /// Replaces the index the way git does: written to `index.lock`, then renamed, so it never
+    /// races another git. Its time is kept too: git compares it with the files' times to tell
+    /// which it must read again.
+    fn restore(&self) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut lock = self.path.clone().into_os_string();
+        lock.push(".lock");
+        let mut new = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)?;
+        let replaced = (|| {
+            let Some((bytes, meta)) = &self.file else {
+                return match std::fs::remove_file(&self.path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                    _ => Ok(false),
+                };
+            };
+            new.write_all(bytes)?;
+            new.set_modified(meta.modified()?)?;
+            new.set_permissions(meta.permissions())?;
+            Ok(true)
+        })();
+        drop(new);
+        match replaced {
+            Ok(true) => std::fs::rename(&lock, &self.path),
+            other => {
+                std::fs::remove_file(&lock)?;
+                other.map(|_| ())
+            }
+        }
+    }
+}
+
+/// What makes a checkout dirty ([`Workspace::dirt`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dirt {
+    /// Changes in the checkout itself.
+    Own,
+    /// Only in these repositories nested in it (see [`nested::changed`]).
+    Nested(Vec<PathBuf>),
+}
+
 /// What [`Workspace::land_local_into_root`] did with the project root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootUpdate {
@@ -106,6 +172,8 @@ pub enum RootBlock {
     OperationInProgress,
     /// A tracked file has staged or unstaged changes.
     UncommittedChanges,
+    /// A repository nested in the root holds changes, or can't be checked safely.
+    NestedChanges,
     /// The branch moved on: it is not an ancestor of the work.
     NotFastForward,
     /// Untracked or ignored files would be overwritten.
@@ -125,7 +193,7 @@ impl RootBlock {
             RootBlock::CheckedOutElsewhere => "checked_out_elsewhere",
             RootBlock::NotOnBranch => "not_on_branch",
             RootBlock::OperationInProgress => "operation_in_progress",
-            RootBlock::UncommittedChanges => "uncommitted_changes",
+            RootBlock::UncommittedChanges | RootBlock::NestedChanges => "uncommitted_changes",
             RootBlock::NotFastForward => "not_fast_forward",
             RootBlock::UntrackedInTheWay => "untracked_in_the_way",
             RootBlock::SubmoduleOrTypeChange => "submodule_or_type_change",
@@ -134,7 +202,8 @@ impl RootBlock {
         }
     }
 
-    /// What blocked it, for the person. Never names files.
+    /// What blocked it. Never names files: it is stored with the run, which events and models
+    /// read. Tamma Desktop asks for the names (`workflow.nested_changes`).
     pub fn reason(self) -> &'static str {
         match self {
             RootBlock::CheckedOutElsewhere => "the branch is checked out in another worktree",
@@ -143,6 +212,10 @@ impl RootBlock {
                 "a merge, rebase or cherry-pick is in progress in the project folder"
             }
             RootBlock::UncommittedChanges => "the project folder has uncommitted changes",
+            RootBlock::NestedChanges => {
+                "a repository nested in the project folder has uncommitted changes or can't be \
+                 checked safely"
+            }
             RootBlock::NotFastForward => "not a fast-forward: the target branch moved on",
             RootBlock::UntrackedInTheWay => {
                 "untracked files in the project folder would be overwritten"
@@ -545,20 +618,17 @@ impl Workspace {
         {
             return blocked(RootBlock::OperationInProgress);
         }
-        // Submodule `ignore` settings must not hide a dirty submodule.
         let status = self
             .git
             .cmd(root)
-            .args([
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=no",
-                "--ignore-submodules=untracked",
-            ])
+            .args(["status", "--porcelain=v1", "-z", "--untracked-files=no"])
             .run()?;
+        // An edit inside a submodule counts too, whatever the `ignore` settings say.
         if !status.stdout.is_empty() {
             return blocked(RootBlock::UncommittedChanges);
+        }
+        if nested::has_changes(&self.git, root, false)? {
+            return blocked(RootBlock::NestedChanges);
         }
         // Edits to assume-unchanged (lowercase tag) or skip-worktree (`S`) files do not show in
         // status, so any such entry counts as uncommitted.
@@ -1418,10 +1488,13 @@ impl Workspace {
             .iter()
             .any(|e| same_path(&e.path, &rec.worktree_path));
         if registered {
-            if !opts.force && self.is_dirty(&rec.worktree_path)? {
-                return Err(GitError::Dirty {
-                    path: rec.worktree_path.clone(),
-                });
+            if !opts.force {
+                if let Some(dirt) = self.dirt(&rec.worktree_path)? {
+                    return Err(GitError::Dirty {
+                        path: rec.worktree_path.clone(),
+                        nested: matches!(dirt, Dirt::Nested(_)),
+                    });
+                }
             }
             if keep_branch {
                 self.ensure_head_is_held(&rec)?;
@@ -1639,6 +1712,10 @@ impl Workspace {
                         .into(),
                 ));
             }
+            let nested = nested::changed(pg, parent, false)?;
+            if !nested.is_empty() {
+                return Err(GitError::ParentNested(nested));
+            }
         }
         let target = if parent_git.is_some() {
             parent_branch.as_str()
@@ -1718,55 +1795,70 @@ impl Workspace {
         })
     }
 
-    /// `git add -A` and a commit of everything in a delegated child's checkout (on `branch`),
-    /// through the staged-secret guard, with no hook. What `add -A` would stage is checked by
+    /// Stages (as `git add -A`) and commits everything in a delegated child's checkout
+    /// (on `branch`), through the staged-secret guard, with no hook. What `add -A` would stage is checked by
     /// name before anything is staged (a secret file is never read or hashed), and the staged
     /// set again before the commit: a secret is unstaged again and nothing is committed. The
     /// commit is checked after; a secret then, or a commit that failed after moving the
-    /// branch, is taken back and unstaged.
+    /// branch, is taken back, and the index is put back as it was.
     fn commit_child(&self, git: &Git, child: &Path, branch: &str) -> Result<()> {
         let empty = self.empty_hooks_dir()?;
-        // Nothing stays committed either way; the unstage is best effort. Before the first
-        // commit there is no `HEAD` to reset to: the index is emptied instead.
-        let unstage = |head: Option<&str>| {
-            let args: &[&str] = if head.is_some() {
-                &["reset", "-q"]
-            } else {
-                &["read-tree", "--empty"]
-            };
-            let _ = git.cmd(child).args(args).run();
-        };
         hygiene::guard(&hygiene::pending(git, child)?, hygiene::Guarded::Commit)?;
         let before = hygiene::head_commit(git, child)?;
-        git.cmd(child).args(["add", "-A", "--", "."]).run()?;
-        // Then exactly what is staged (something may have appeared since).
-        let staged = hygiene::staged(git, child)
+        // Whatever stops the commit, the index goes back to what it was, not to `HEAD`: the
+        // agent may have staged a version that is nowhere else. Nothing stays committed either
+        // way, so this is best effort.
+        let index = SavedIndex::read(git, child)?;
+        let unstage = || {
+            if let Err(error) = index.restore() {
+                tracing::warn!(%error, "the index was not put back after a failed commit");
+            }
+        };
+        // A failed `git add` can leave part of the changes staged: the next commit made in the
+        // checkout must not record them. After it, exactly what is staged is checked (something
+        // may have appeared since).
+        let staged = nested::stage(git, child, None, nested::Stage::All)
+            .and_then(|()| hygiene::staged(git, child))
             .and_then(|set| hygiene::guard(&set, hygiene::Guarded::Commit));
         if let Err(e) = staged {
-            unstage(before.as_deref());
+            unstage();
             return Err(e);
         }
+        // The index goes back even when the commit cannot be taken back; that error is returned.
         let take_back = |now: Option<String>| -> Result<()> {
-            if let Some(now) = now.filter(|n| Some(n.as_str()) != before.as_deref()) {
-                hygiene::undo_commit(git, child, branch, &now, before.as_deref(), &empty)?;
-            }
-            unstage(before.as_deref());
-            Ok(())
+            let undone = match now.filter(|n| Some(n.as_str()) != before.as_deref()) {
+                Some(now) => {
+                    hygiene::undo_commit(git, child, branch, &now, before.as_deref(), &empty)
+                }
+                None => Ok(()),
+            };
+            unstage();
+            undone
         };
-        let after = match hygiene::commit_index_as(
+        let committed = match hygiene::commit_index_as(
             git,
             child,
             "Commit delegated thread changes",
             hygiene::Hooks::Off { empty_dir: &empty },
             true,
-        )? {
-            hygiene::Ran::Done(after) => after,
-            hygiene::Ran::Failed(_) => {
-                // Its output can name files: it stays here.
-                take_back(hygiene::head_commit(git, child)?)?;
-                return Err(GitError::Conflict(
-                    "The delegated thread's changes could not be committed".into(),
-                ));
+        ) {
+            Ok(hygiene::Ran::Done(after)) => Ok(after),
+            // Its output can name files: it stays here.
+            Ok(hygiene::Ran::Failed(_)) => Err(GitError::Conflict(
+                "The delegated thread's changes could not be committed".into(),
+            )),
+            Err(e) => Err(e),
+        };
+        let after = match committed {
+            Ok(after) => after,
+            Err(e) => {
+                // Failed or errored, the commit may have been made: it is taken back if `HEAD`
+                // can still be read, and the index goes back either way.
+                match hygiene::head_commit(git, child) {
+                    Ok(now) => take_back(now)?,
+                    Err(_) => unstage(),
+                }
+                return Err(e);
             }
         };
         let checked = hygiene::range_changes(git, child, before.as_deref(), &after)
@@ -1858,33 +1950,38 @@ impl Workspace {
         }
     }
 
-    /// Whether the checkout contains tracked or non-ignored untracked changes.
+    /// Whether the checkout contains tracked or non-ignored untracked changes, in repositories
+    /// nested in it too.
     pub fn is_dirty(&self, worktree: &Path) -> Result<bool> {
+        Ok(self.dirt(worktree)?.is_some())
+    }
+
+    /// What makes [`Workspace::is_dirty`] true, for a message that can name it.
+    pub fn dirt(&self, worktree: &Path) -> Result<Option<Dirt>> {
         let out = self
             .git
             .cmd(worktree)
             .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
             .run()?;
-        if out.stdout.is_empty() {
-            return Ok(false);
-        }
-        let linked = self.linked_dep_entries_for(worktree);
-        if linked.is_empty() {
-            return Ok(true);
-        }
+        let linked = if out.stdout.is_empty() {
+            Vec::new()
+        } else {
+            self.linked_dep_entries_for(worktree)
+        };
         for entry in split_nul(&out.stdout) {
             let Some(rest) = entry.strip_prefix(b"?? ") else {
-                return Ok(true);
+                return Ok(Some(Dirt::Own));
             };
             let rel = String::from_utf8_lossy(rest);
             let is_managed_link = linked.iter().any(|e| e == rel.as_ref())
                 && std::fs::symlink_metadata(worktree.join(rel.as_ref()))
                     .is_ok_and(|m| m.file_type().is_symlink());
             if !is_managed_link {
-                return Ok(true);
+                return Ok(Some(Dirt::Own));
             }
         }
-        Ok(false)
+        let nested = nested::changed(&self.git, worktree, true)?;
+        Ok((!nested.is_empty()).then_some(Dirt::Nested(nested)))
     }
 
     /// Commits `(ahead, behind)` of `HEAD` relative to `base_oid`.
@@ -2141,20 +2238,6 @@ pub fn parse_worktree_porcelain(bytes: &[u8]) -> Vec<GitWorktreeEntry> {
         entries.push(e);
     }
     entries
-}
-
-/// Path equality that tolerates aliases (canonicalizes when both exist).
-/// A repository-relative path from Git's `-z` output.
-fn rel_path(raw: &[u8]) -> PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        PathBuf::from(std::ffi::OsStr::from_bytes(raw))
-    }
-    #[cfg(not(unix))]
-    {
-        PathBuf::from(String::from_utf8_lossy(raw).into_owned())
-    }
 }
 
 /// True when the directory `rel` under `root` holds a file or symlink, at any depth, that is

@@ -1333,9 +1333,15 @@ fn capture_checkout_baseline_until(
         }
         out.stdout
     } else {
-        // `--ignore-submodules=none` here also beats any `submodule.<name>.ignore`.
+        // `--ignore-submodules=dirty` beats any `submodule.<name>.ignore` and starts no git
+        // inside a nested repository, whose own settings name programs; what changed in there
+        // is asked with those switched off.
+        let git = tamma_git::Git::system().ok()?.with_deadline(deadline);
+        if tamma_git::nested::has_changes(&git, root, true).unwrap_or(true) {
+            return None;
+        }
         let mut cmd = safe_git_command(root, &status_refs, raw_env)?;
-        cmd.arg("--ignore-submodules=none");
+        cmd.arg("--ignore-submodules=dirty");
         let out = run_cmd_until(&mut cmd, deadline)?;
         if !out.status.success() {
             return None;
@@ -1766,6 +1772,99 @@ mod tests {
             !marker.exists(),
             "clean filter must never execute before being rejected"
         );
+    }
+
+    /// A nested repository can hold up git (here its settings include a pipe nobody writes to):
+    /// the clean check still ends at its deadline, and the checkout is not clean.
+    #[cfg(unix)]
+    #[test]
+    fn clean_check_ends_at_its_deadline_inside_a_nested_repository() {
+        use std::time::{Duration, Instant};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let nested = root.join("n");
+        std::fs::create_dir_all(&nested).unwrap();
+        write(&nested, "f", "f\n");
+        init_git_repo(&nested);
+        write(&root, "lint.mjs", "console.log('ok');\n");
+        let oid = init_git_repo(&root);
+        let baseline = capture_clean_ignored_baseline(&root, &oid).unwrap();
+        let clean = |limit| {
+            let deadline = Instant::now() + Duration::from_secs(limit);
+            worktree_clean_at_base_until(&root, &oid, Some(&baseline), Some(deadline))
+        };
+        assert!(clean(60));
+
+        let pipe = tmp.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        git(&nested, &["config", "include.path", pipe.to_str().unwrap()]);
+        // Without the deadline the check waits for this: after 30 s every reader gets an empty
+        // file, so the check ends late instead of never.
+        let writer = pipe.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(30));
+            loop {
+                let _ = std::fs::File::options().write(true).open(&writer);
+            }
+        });
+        let started = Instant::now();
+        assert!(!clean(3));
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    /// The clean check of a checkout holding a nested repository: its own filter never runs,
+    /// and a moved pointer or an edit inside still makes the checkout unclean.
+    #[cfg(unix)]
+    #[test]
+    fn clean_base_guard_never_runs_a_nested_repositorys_filter_and_sees_its_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let nested = root.join("n");
+        let marker = tmp.path().join("filter_ran");
+        std::fs::create_dir_all(&nested).unwrap();
+        write(&nested, ".gitattributes", "*.x filter=own\n");
+        write(&nested, "v.x", "v\n");
+        init_git_repo(&nested);
+        write(&root, "lint.mjs", "console.log('ok');\n");
+        let oid = init_git_repo(&root);
+        let program = format!("touch '{}'; cat", marker.display());
+        git(&nested, &["config", "filter.own.clean", &program]);
+        let touch = || {
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+            let file = std::fs::File::options()
+                .write(true)
+                .open(nested.join("v.x"));
+            file.unwrap().set_modified(later).unwrap();
+            let _ = std::fs::remove_file(&marker);
+        };
+
+        touch();
+        assert!(capture_clean_ignored_baseline(&root, &oid).is_some());
+        assert!(!marker.exists(), "the nested repository's filter ran");
+        git(&root, &["--no-optional-locks", "status", "--porcelain"]);
+        assert!(marker.exists(), "control: a plain status runs it");
+
+        touch();
+        write(&nested, "new.sh", "echo\n");
+        assert!(capture_clean_ignored_baseline(&root, &oid).is_none());
+        std::fs::remove_file(nested.join("new.sh")).unwrap();
+        assert!(capture_clean_ignored_baseline(&root, &oid).is_some());
+        assert!(!marker.exists(), "the nested repository's filter ran");
+        git(
+            &nested,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "--no-verify",
+                "-m",
+                "moved",
+            ],
+        );
+        touch();
+        assert!(capture_clean_ignored_baseline(&root, &oid).is_none());
+        assert!(!marker.exists(), "the nested repository's filter ran");
     }
 
     #[test]

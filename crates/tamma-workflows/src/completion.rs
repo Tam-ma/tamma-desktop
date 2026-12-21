@@ -6479,6 +6479,25 @@ struct RunPlan {
     missing: bool,
 }
 
+/// What differs from `HEAD` in `folder`, by path; a nested repository edited inside is named
+/// whole. Empty when git can't tell.
+fn changed_files(git: &tamma_git::Git, folder: &Path) -> Vec<String> {
+    let status = git
+        .cmd(folder)
+        .args(["status", "--porcelain", "--untracked-files=all", "-z"])
+        .run();
+    let Ok(status) = status else {
+        return Vec::new();
+    };
+    let nested = tamma_git::nested::changed(git, folder, true).unwrap_or_default();
+    String::from_utf8_lossy(&status.stdout)
+        .split('\0')
+        .filter(|e| e.len() > 3)
+        .map(|e| e[3..].to_owned())
+        .chain(nested.iter().map(|n| n.to_string_lossy().into_owned()))
+        .collect()
+}
+
 /// Cleaned-up detached worktree used to re-run tests & lint against a landed commit without
 /// mutating or requiring a clean local working checkout.
 struct TempWorktree<'a> {
@@ -6557,7 +6576,10 @@ impl<'a> TempWorktree<'a> {
                             .is_some_and(|rest| rest.starts_with('/'))
                 })
             });
-        if head_now != expected_head || dirty {
+        if head_now != expected_head
+            || dirty
+            || tamma_git::nested::has_changes(self.git, &self.path, true).unwrap_or(true)
+        {
             Err("The verification checkout changed during test execution.".into())
         } else {
             Ok(())
@@ -9248,20 +9270,7 @@ impl Workflows {
             .ports
             .workspace
             .as_ref()
-            .and_then(|ws| {
-                ws.git()
-                    .cmd(folder)
-                    .args(["status", "--porcelain", "--untracked-files=all", "-z"])
-                    .run()
-                    .ok()
-            })
-            .map(|out| {
-                String::from_utf8_lossy(&out.stdout)
-                    .split('\0')
-                    .filter(|e| e.len() > 3)
-                    .map(|e| e[3..].to_owned())
-                    .collect()
-            })
+            .map(|ws| changed_files(ws.git(), folder))
             .unwrap_or_default();
         let base_scripts = crate::done_gates::package_scripts(
             self.cfg
@@ -12052,6 +12061,62 @@ mod tests {
             .run()
             .unwrap()
             .text()
+    }
+
+    /// What the run changed, by path: a nested repository edited inside is named whole.
+    #[test]
+    fn changed_files_names_a_nested_repository_edited_inside() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        let repo = dir.path();
+        let nested = repo.join("tools");
+        std::fs::create_dir(&nested).unwrap();
+        let run = |at: &Path, args: &[&str]| {
+            let out = git.cmd(at).checkpoint_identity().args(args).run();
+            out.unwrap();
+        };
+        for at in [&nested, repo] {
+            run(at, &["init", "-q"]);
+            std::fs::write(at.join("f"), "f").unwrap();
+            run(at, &["add", "-A"]);
+            run(at, &["commit", "-q", "-m", "c"]);
+        }
+        assert!(changed_files(&git, repo).is_empty());
+        std::fs::write(repo.join("f"), "edited").unwrap();
+        std::fs::write(nested.join("f"), "edited").unwrap();
+        assert_eq!(changed_files(&git, repo), ["f", "tools"]);
+    }
+
+    /// A test command that edits a repository nested in the verification checkout changed the
+    /// checkout, though `git status` outside does not look in there.
+    #[test]
+    fn an_edit_inside_a_nested_repository_fails_the_clean_check() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = tamma_core::paths::canonicalize(root.path())
+            .unwrap()
+            .join("repo");
+        init_node_repo(&repo, Some("node_modules/\n"));
+        let git = tamma_git::Git::system().unwrap();
+        let run = |at: &Path, args: &[&str]| {
+            let out = git.cmd(at).checkpoint_identity().args(args).run();
+            out.unwrap().text()
+        };
+        let nested = repo.join("n");
+        std::fs::create_dir(&nested).unwrap();
+        run(&nested, &["init", "-q"]);
+        std::fs::write(nested.join("f"), "f").unwrap();
+        run(&nested, &["add", "-A"]);
+        run(&nested, &["commit", "-q", "-m", "nested"]);
+        run(&repo, &["add", "n"]);
+        run(&repo, &["commit", "-q", "-m", "track n"]);
+        let head = run(&repo, &["rev-parse", "HEAD"]);
+
+        let tmp = TempWorktree::create(&git, &repo, &head).unwrap();
+        tmp.check_clean(&head).unwrap();
+        run(&tmp.path, &["clone", "-q", &nested.to_string_lossy(), "n"]);
+        tmp.check_clean(&head).unwrap();
+        std::fs::write(tmp.path.join("n/f"), "edited").unwrap();
+        assert!(tmp.check_clean(&head).is_err());
     }
 
     #[test]

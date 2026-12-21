@@ -283,6 +283,10 @@ pub enum DaemonOp {
     WorkflowStatus {
         workflow_id: String,
     },
+    /// Which nested repositories hold back a finished run (`workflow.nested_changes`): local only.
+    WorkflowNestedChanges {
+        workflow_id: String,
+    },
     /// The Overview's status: a `status-answer` run's sourced claims (`workflow.status_answer`).
     WorkflowStatusAnswer {
         project_id: String,
@@ -2481,6 +2485,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::WorkflowStatus { workflow_id } => {
             m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
             "workflow.status"
+        }
+        DaemonOp::WorkflowNestedChanges { workflow_id } => {
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            "workflow.nested_changes"
         }
         DaemonOp::WorkflowStatusAnswer { project_id } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));

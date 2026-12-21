@@ -10,6 +10,7 @@
   import { obj } from "../../ipc/daemon-ops";
   import { untrack } from "svelte";
   import { actionsFor, flatten, normalizeTree, panels, rootsOf, type ThreadNode } from "../../threads/tree";
+  import { isolate } from "../../i18n/bidi";
   import { i18n } from "../../i18n/i18n.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
@@ -98,6 +99,11 @@
           command: `git merge ${branch}`,
         };
       }
+      const outcomes = obj(result)["outcomes"];
+      const kept = (op.op === "thread_cancel" && Array.isArray(outcomes) ? outcomes : [])
+        .map((o) => obj(obj(o)["detail"])["nested_repositories"])
+        .filter((n): n is string => typeof n === "string" && n.length > 0);
+      if (kept.length > 0) label = `${label} · ${i18n.t("completion.nestedCheckout", { names: isolate(kept.join(", ")) })}`;
       notice = readyToMerge
         ? null
         : op.op === "thread_merge_back" && Array.isArray(diff["files"])

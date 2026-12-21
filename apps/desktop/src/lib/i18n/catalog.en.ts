@@ -1550,6 +1550,8 @@ export const en = {
   "completion.nextStep.addressReviewOne": "Address 1 review comment",
   "completion.nextStep.addressReviewMany": "Address {count} review comments",
   "completion.readyToMerge": "Ready to merge",
+  "completion.nestedProject": "Nested repositories with changes, or that can't be checked: {names}",
+  "completion.nestedCheckout": "The checkout was kept. Nested repositories with changes, or that can't be checked: {names}",
   "completion.nextStep.checkAgain": "Check again",
   "merge.copy": "Copy command",
   "merge.copied": "Copied",

@@ -108,6 +108,8 @@ export type DaemonOp =
   | { op: "orc_peer_reply"; project_id: string; message_id: string; text: string; metadata?: Record<string, unknown> }
   | { op: "orc_peer_retry_offline"; force?: boolean }
   | { op: "workflow_status"; workflow_id: string }
+  // Names of nested repositories that hold back a finished run; never in an event.
+  | { op: "workflow_nested_changes"; workflow_id: string }
   | { op: "workflow_timing"; workflow_id: string }
   // The Overview's status: runs `status-answer` and returns its sourced claims (never posts to the chat).
   | { op: "workflow_status_answer"; project_id: string }
