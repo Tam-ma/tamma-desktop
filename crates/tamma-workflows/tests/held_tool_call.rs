@@ -2467,6 +2467,23 @@ fn denied_row(wf: &tamma_workflows::service::Workflows, key: &str) -> String {
     }
 }
 
+/// #1029: a written denial is read back even when bounded reads are slow, as on a loaded
+/// Windows runner. "Not read in time" is never taken for "not written".
+#[test]
+fn a_written_denial_is_found_when_bounded_reads_are_slow() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.record_held_denial(
+        "slow-read",
+        tamma_workflows::engine::HeldDenial::Refused,
+        "Refused for the test.",
+        1,
+        None,
+    );
+    wf.hold_bounded_reads_for_tests(std::time::Duration::from_millis(600));
+    assert_eq!(denied_row(&wf, "slow-read"), "Refused for the test.");
+}
+
 /// Design point (b) on every denial path: a terminal `refuse` or `expired` row is written before
 /// the denial is answered, and a decided row is never overwritten.
 #[test]
