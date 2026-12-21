@@ -845,7 +845,8 @@ mod tests {
 
         let mcp = classify_call(
             matrix,
-            &MatchContext::default(),
+            &MatchContext::default()
+                .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known()),
             &ToolCall::Mcp {
                 tool_name: "mcp__tamma__tamma_providers_models".into(),
             },
@@ -1070,7 +1071,10 @@ mod tests {
         // Every action asks at dial 0 but the plain reads, which are level 0 (owner's rule:
         // reads are level 0 and never ask), and Tamma's own wrappers for the MCP servers the
         // person added (list, call, start): those are level 0 because the tool call they carry
-        // is decided on its own, as `mcp__<server>__<tool>`.
+        // is decided on its own, as `mcp__<server>__<tool>`. The repository search of the shared
+        // flow `project.repos.discover` is a read, and its record is Tamma's own bookkeeping
+        // (owner ruling on #947): both level 0. Finding the checkout already made for a run or a
+        // thread (`worktree.status`, the worktree flow's first step) is a read too.
         let mut reads = Vec::new();
         for desc in &cat.descriptors {
             let r = resolve_threshold(cat, &policy, &desc.key, 0);
@@ -1090,7 +1094,10 @@ mod tests {
                 "git.read",
                 "mcp.server.start",
                 "mcp.servers.call",
-                "mcp.servers.read"
+                "mcp.servers.read",
+                "project.repos.find",
+                "project.repos.record",
+                "worktree.status"
             ]
         );
         // Off-the-dial plumbing runs even at dial 0.

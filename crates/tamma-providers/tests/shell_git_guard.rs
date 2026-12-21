@@ -7,8 +7,24 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::json;
+use tamma_decide::matrix::InheritedEnv;
 use tamma_providers::driver::{ApprovalDecision, ApprovalRequest};
-use tamma_providers::shell_git_guard::{check, check_request, steer, Blocked};
+use tamma_providers::shell_git_guard::{
+    check as guard_check, check_request as guard_check_request, steer as guard_steer, Blocked,
+};
+
+/// The guard as a shell with no inherited `GIT_…` variable sees it.
+fn check(command: &str, cwd: Option<&Path>) -> Result<(), Blocked> {
+    guard_check(command, cwd, &InheritedEnv::empty_known())
+}
+
+fn check_request(root: Option<&Path>, req: &ApprovalRequest) -> Result<(), Blocked> {
+    guard_check_request(root, req, &InheritedEnv::empty_known())
+}
+
+fn steer(decision: ApprovalDecision, req: &ApprovalRequest) -> ApprovalDecision {
+    guard_steer(decision, req, &InheritedEnv::empty_known())
+}
 
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
@@ -275,6 +291,41 @@ fn a_checkout_setting_that_names_a_program_stops_the_push_check() {
 }
 
 #[test]
+fn a_git_variable_only_the_agents_shell_inherits_fails_closed() {
+    // The turn's recorded environment is what the agent's shell runs with, not this process's.
+    let r = repo();
+    std::fs::write(r.dir.join("app.js"), "2\n").unwrap();
+    git(&r.dir, &["add", "app.js"]);
+    assert!(check("git commit -m x", Some(&r.dir)).is_ok());
+    for name in [
+        "GIT_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_WORK_TREE",
+        "GIT_CONFIG_GLOBAL",
+    ] {
+        let env = InheritedEnv::from_vars([(name, "elsewhere")]);
+        assert!(
+            matches!(
+                guard_check("git commit -m x", Some(&r.dir), &env),
+                Err(Blocked::Unreadable)
+            ),
+            "{name}"
+        );
+        let req = bash("git commit -m x");
+        assert!(
+            matches!(
+                guard_check_request(Some(&r.dir), &req, &env),
+                Err(Blocked::Unreadable)
+            ),
+            "{name}"
+        );
+    }
+    // A variable git reads only to name an author or open an editor changes nothing checked.
+    let env = InheritedEnv::from_vars([("GIT_AUTHOR_NAME", "dev"), ("GIT_EDITOR", "true")]);
+    assert!(guard_check("git commit -m x", Some(&r.dir), &env).is_ok());
+}
+
+#[test]
 fn what_the_check_cannot_read_fails_closed() {
     let r = repo();
     for cmd in [
@@ -515,4 +566,211 @@ fn a_request_cwd_outside_the_turn_folder_fails_closed() {
         check_request(Some(&r.dir), &bash("git commit -m x")),
         Err(Blocked::SecretStaged(1))
     ));
+}
+
+/// The environment a desktop app starts with on this platform by default (Finder or launchd,
+/// a Linux desktop session, Explorer or the Start menu), with no `GIT_…` variable.
+fn default_desktop_env(home: &str) -> Vec<(&'static str, String)> {
+    let path = std::env::var("PATH").unwrap();
+    let mut env = vec![("PATH", path)];
+    if cfg!(windows) {
+        env.extend([
+            ("USERPROFILE", home.to_owned()),
+            ("APPDATA", format!(r"{home}\AppData\Roaming")),
+            ("LOCALAPPDATA", format!(r"{home}\AppData\Local")),
+            ("TEMP", format!(r"{home}\AppData\Local\Temp")),
+            ("TMP", format!(r"{home}\AppData\Local\Temp")),
+            ("SystemRoot", r"C:\Windows".to_owned()),
+            ("windir", r"C:\Windows".to_owned()),
+            ("SystemDrive", "C:".to_owned()),
+            ("ComSpec", r"C:\Windows\system32\cmd.exe".to_owned()),
+            ("PATHEXT", ".COM;.EXE;.BAT;.CMD".to_owned()),
+            ("ProgramFiles", r"C:\Program Files".to_owned()),
+            ("ProgramData", r"C:\ProgramData".to_owned()),
+            ("USERNAME", "dev".to_owned()),
+            ("HOMEDRIVE", "C:".to_owned()),
+            ("HOMEPATH", r"\Users\dev".to_owned()),
+            ("OS", "Windows_NT".to_owned()),
+            ("PROCESSOR_ARCHITECTURE", "AMD64".to_owned()),
+            ("NUMBER_OF_PROCESSORS", "8".to_owned()),
+        ]);
+    } else if cfg!(target_os = "macos") {
+        env.extend([
+            ("HOME", home.to_owned()),
+            ("USER", "dev".to_owned()),
+            ("LOGNAME", "dev".to_owned()),
+            ("SHELL", "/bin/zsh".to_owned()),
+            ("TMPDIR", "/var/folders/xx/T/".to_owned()),
+            ("SSH_AUTH_SOCK", "/private/tmp/launchd/Listeners".to_owned()),
+            ("__CF_USER_TEXT_ENCODING", "0x1F5:0x0:0x0".to_owned()),
+            ("XPC_SERVICE_NAME", "0".to_owned()),
+            ("XPC_FLAGS", "0x0".to_owned()),
+        ]);
+    } else {
+        env.extend([
+            ("HOME", home.to_owned()),
+            ("USER", "dev".to_owned()),
+            ("LOGNAME", "dev".to_owned()),
+            ("SHELL", "/bin/bash".to_owned()),
+            ("LANG", "en_US.UTF-8".to_owned()),
+            ("DISPLAY", ":0".to_owned()),
+            ("XDG_RUNTIME_DIR", "/run/user/1000".to_owned()),
+            ("XDG_SESSION_TYPE", "wayland".to_owned()),
+            (
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/run/user/1000/bus".to_owned(),
+            ),
+        ]);
+    }
+    env
+}
+
+/// The environment a turn records for its approval checks, built as the hub builds it: the
+/// agent's `LaunchEnv` from `desktop`, with `desktop` as this process's own environment.
+fn turn_env(desktop: &[(&str, String)]) -> InheritedEnv {
+    use tamma_providers::driver::{NullSink, TurnExecutionContext};
+    use tamma_providers::ids::ProviderInstanceId;
+    use tamma_providers::launch_env::LaunchEnv;
+    use tamma_providers::profiles::ProfileLayout;
+    use tamma_providers::registry::{InstanceSpec, Registry};
+    let tmp = tempfile::tempdir().unwrap();
+    let layout = ProfileLayout::new(tmp.path().to_path_buf()).unwrap();
+    let mut reg = Registry::default();
+    let inst = reg
+        .create(
+            InstanceSpec {
+                instance_id: "claude-work".into(),
+                driver: "claude".into(),
+                ..InstanceSpec::default()
+            },
+            1,
+        )
+        .unwrap()
+        .clone();
+    let id = ProviderInstanceId::parse("claude-work").unwrap();
+    let profile = layout.ensure(&id, &inst.driver).unwrap();
+    let ambient: Vec<(String, String)> = desktop
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+        .collect();
+    let launch = LaunchEnv::build(&inst, &profile, &ambient, None);
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let exec = TurnExecutionContext::new(std::sync::Arc::new(NullSink))
+        .with_inherited_env_slot(slot.clone());
+    {
+        let as_os: Vec<(&str, &str)> = desktop.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let _desktop = tamma_decide::matrix::host_disk::hermetic_env(&as_os);
+        exec.record_inherited_env(launch.vars().iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    }
+    let env = slot.lock().unwrap().clone().unwrap();
+    env
+}
+
+/// Tamma's own launch environment never blocks an ordinary commit or push: the launcher passes
+/// no `GIT_…` variable through and sets only `GIT_PAGER`, and a desktop started the default way
+/// on this platform has none. The variables a developer's terminal or Git Bash commonly adds
+/// don't block either. A `GIT_DIR` in the desktop's own environment does.
+#[test]
+fn the_default_turn_environment_allows_an_ordinary_commit_and_push() {
+    let r = repo();
+    let home = r.dir.parent().unwrap().to_str().unwrap().to_owned();
+    std::fs::write(r.dir.join("app.js"), "2\n").unwrap();
+    git(&r.dir, &["add", "app.js"]);
+    let defaults = default_desktop_env(&home);
+    let mut terminal = defaults.clone();
+    terminal.extend([
+        ("GIT_EDITOR", "vim".to_owned()),
+        ("GIT_ASKPASS", "/usr/libexec/askpass".to_owned()),
+        ("GIT_SSH_COMMAND", "ssh -o BatchMode=yes".to_owned()),
+        ("GIT_TERMINAL_PROMPT", "0".to_owned()),
+        ("GIT_OPTIONAL_LOCKS", "0".to_owned()),
+        // Git for Windows' wrapper (Git Bash) sets these, and no `GIT_…` name.
+        ("MSYSTEM", "MINGW64".to_owned()),
+        ("PLINK_PROTOCOL", "ssh".to_owned()),
+    ]);
+    for desktop in [&defaults, &terminal] {
+        let env = turn_env(desktop);
+        assert!(env.may_be_set("GIT_PAGER"), "the launcher's own pager");
+        let commit = bash("git commit -m x");
+        assert!(guard_check_request(Some(&r.dir), &commit, &env).is_ok());
+        assert!(guard_check("git push origin feature", Some(&r.dir), &env).is_ok());
+        assert!(!tamma_providers::shell_git_guard::commits_or_pushes(
+            &bash("git status"),
+            &env
+        ));
+    }
+    git(&r.dir, &["commit", "-qm", "app"]);
+    assert!(guard_check(
+        "git push origin feature",
+        Some(&r.dir),
+        &turn_env(&defaults)
+    )
+    .is_ok());
+    let mut redirected = defaults.clone();
+    redirected.push(("GIT_DIR", r.remote.to_str().unwrap().to_owned()));
+    assert!(matches!(
+        guard_check(
+            "git push origin feature",
+            Some(&r.dir),
+            &turn_env(&redirected)
+        ),
+        Err(Blocked::Unreadable)
+    ));
+}
+
+/// Output-only and transport-only `GIT_…` names (a shepherd ruling) in the agent's environment
+/// don't block an ordinary commit or push; transport security, client identity and near
+/// misses of those names still do.
+#[test]
+fn trace_and_ca_variables_do_not_block_but_their_near_misses_do() {
+    let r = repo();
+    std::fs::write(r.dir.join("app.js"), "2\n").unwrap();
+    git(&r.dir, &["add", "app.js"]);
+    for name in [
+        "GIT_TRACE",
+        "GIT_TRACE_PACKET",
+        "GIT_TRACE_SETUP",
+        "GIT_TRACE_PERFORMANCE",
+        "GIT_TRACE_CURL",
+        "GIT_TRACE2",
+        "GIT_TRACE2_EVENT",
+        "GIT_TRACE2_PERF",
+        "GIT_CURL_VERBOSE",
+        "GIT_SSL_CAINFO",
+        "GIT_SSL_CAPATH",
+        "GIT_LFS_SKIP_SMUDGE",
+        "GIT_LFS_SKIP_PUSH",
+        "GIT_LFS_PROGRESS",
+        "GIT_LFS_FORCE_PROGRESS",
+    ] {
+        let env = InheritedEnv::from_vars([(name, "1")]);
+        assert!(
+            guard_check("git commit -m x", Some(&r.dir), &env).is_ok(),
+            "{name}"
+        );
+        assert!(
+            guard_check("git push origin feature", Some(&r.dir), &env).is_ok(),
+            "{name}"
+        );
+    }
+    for name in [
+        "GIT_SSL_NO_VERIFY",
+        "GIT_SSL_CERT",
+        "GIT_SSL_KEY",
+        "GIT_TRACEX_DIR",
+        "GIT_TRACE2X",
+        "GIT_LFS",
+        "GIT_LFS_X",
+    ] {
+        let env = InheritedEnv::from_vars([(name, "1")]);
+        for command in ["git commit -m x", "git push origin feature"] {
+            assert!(
+                matches!(
+                    guard_check(command, Some(&r.dir), &env),
+                    Err(Blocked::Unreadable)
+                ),
+                "{name}: {command}"
+            );
+        }
+    }
 }

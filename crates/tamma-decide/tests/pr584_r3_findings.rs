@@ -7,6 +7,8 @@
 //! the code. Run them first; a test that passes on the head is not a finding.
 #![allow(clippy::disallowed_types, clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use tamma_decide::matrix::{
     classify_call_with_map, shipped_matrix, Classification, CommandMap, MatchContext,
     ShippedLevels, ToolCall,
@@ -20,7 +22,7 @@ fn context(base: &std::path::Path, checks: bool) -> MatchContext {
         std::fs::create_dir_all(d).unwrap();
     }
     std::fs::write(wt.join("src/a.js"), "x\n").unwrap();
-    let ctx = MatchContext::for_run(&wt)
+    let ctx = walk_budget::for_run(&wt)
         .with_cwd(&wt)
         .with_home_dir(&home)
         .with_scratch_root(&scratch)

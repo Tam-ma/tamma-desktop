@@ -133,6 +133,7 @@ cases! {
     OrcDismissStart "orc_dismiss_start" => "orc.dismiss_start", r#"{"project_id":"p1","proposal_id":"proposal-2"}"#;
     OrcStartProposal "orc_start_proposal" => "orc.start_proposal", r#"{"project_id":"p1","proposal_id":"prop-1"}"#;
     WorkflowStatus "workflow_status" => "workflow.status", r#"{"workflow_id":"wf-5"}"#;
+    WorkflowNestedChanges "workflow_nested_changes" => "workflow.nested_changes", r#"{"workflow_id":"wf-5"}"#;
     WorkflowTiming "workflow_timing" => "workflow.timing", r#"{"workflow_id":"wf-5"}"#;
     WorkflowStatusAnswer "workflow_status_answer" => "workflow.status_answer", r#"{"project_id":"p1"}"#;
     WorkflowResume "workflow_resume" => "workflow.resume", r#"{"workflow_id":"wf-1","force_retest":true,"wait":false}"#;
@@ -211,6 +212,7 @@ cases! {
         => r#"{"instance_id":"acct","credit_id":"credit","window_id":"win","command_id":"<uuid>"}"#;
     BudgetStatus "budget_status" => "provider.budget.status", "{}";
     UsageTotals "usage_totals" => "provider.usage.totals", r#"{"run_id":"wf-1","group_by":["role","account"]}"#;
+    UsageWidget "usage_widget" => "provider.usage.widget", r#"{"refresh":true}"#;
     HandoffPlan "handoff_plan" => "provider.handoff.plan", r#"{"workflow_id":"wf-1","target_instance_id":"claude-max"}"#;
     GovernanceDialGet "governance_dial_get" => "governance.dial.get", "{}";
     GovernanceEnvironmentsList "governance_environments_list" => "governance.environments.list", "{}";
@@ -254,6 +256,11 @@ cases! {
     ProjectRemove "project_remove" => "project.remove", r#"{"project_id":"p2"}"#;
     ProjectGitStatus "project_git_status" => "project.git_status", r#"{"project_id":"p"}"#;
     ProjectGitInit "project_git_init" => "project.git_init", r#"{"project_id":"p"}"#;
+    ProjectReposList "project_repos_list" => "project.repos.list", r#"{"project_id":"p"}"#;
+    ProjectReposAdd "project_repos_add" => "project.repos.add", r#"{"project_id":"p","path":"/work/shop/web"}"#;
+    ProjectReposRemove "project_repos_remove" => "project.repos.remove", r#"{"project_id":"p","name":"web"}"#;
+    ProjectReposDiscover "project_repos_discover" => "workflow.shared.run", r#"{"project_id":"p","trigger":"person-request"}"#
+        => r#"{"project_id":"p","trigger":"person-request","flow_id":"project.repos.discover","wait":true}"#;
     ProjectJevReasoningGet "project_jev_reasoning_get" => "project.jev_reasoning.get", r#"{"project_id":"p"}"#;
     ProjectJevReasoningSet "project_jev_reasoning_set" => "project.jev_reasoning.set", r#"{"project_id":"p","enabled":true}"#;
     SecretHookStatus "secret_hook_status" => "secret_hook.status", "{}";

@@ -1,0 +1,1019 @@
+//! Shared local flows: a flow runs from the definition the host provides (here made-up sample
+//! flows; the app ships none), its steps
+//! take the flow's parameters, and its events carry the flow id and version, counts and
+//! repository identities only (never a folder or a name taken from one).
+#![allow(clippy::disallowed_types)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use common::{git, Harness};
+use serde_json::json;
+use tamma_git::repos::FoundRepo;
+use tamma_workflows::engine::StageDef;
+use tamma_workflows::shared_flows::{
+    load, load_dir, outcome, primitive, FlowStamp, FlowVersion, OnGone, RecordSummary,
+    RepoRegistry, DISABLED_EVENT, FOUND_EVENT, REPOS_EVENT,
+};
+
+/// One `record_found` call: project, relative folders, gone rule, stamp.
+type Call = (String, Vec<String>, OnGone, FlowStamp);
+
+#[derive(Debug, Default)]
+struct Recorded {
+    calls: Mutex<Vec<Call>>,
+    /// Refuse every record (a broken host list).
+    refuse: bool,
+}
+
+impl RepoRegistry for Recorded {
+    fn record_found(
+        &self,
+        project_id: &str,
+        found: &[FoundRepo],
+        on_gone: OnGone,
+        stamp: &FlowStamp,
+    ) -> tamma_workflows::Result<RecordSummary> {
+        if self.refuse {
+            return Err(tamma_workflows::WorkflowError::invalid(
+                "the list is unavailable",
+            ));
+        }
+        let rels: Vec<String> = found.iter().map(|f| f.rel.clone()).collect();
+        self.calls.lock().unwrap().push((
+            project_id.to_owned(),
+            rels.clone(),
+            on_gone,
+            stamp.clone(),
+        ));
+        Ok(RecordSummary {
+            active: u32::try_from(rels.len()).unwrap(),
+            added: u32::try_from(rels.len()).unwrap(),
+            repo_ids: found.iter().map(|f| f.repo_id.clone()).collect(),
+            ..RecordSummary::default()
+        })
+    }
+}
+
+/// A made-up flow (the app ships no definition): find, record and report, like discovery.
+const SAMPLE: &str = "sample.repos.scan";
+
+/// The folder of made-up flows the tests provide, one file per version.
+fn samples() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample-flows")
+}
+
+/// The workflows of `h`, with the sample flows provided.
+fn plain(h: &Harness) -> tamma_workflows::Workflows {
+    let wf = h.open();
+    wf.set_shared_flows(load_dir(&samples()));
+    wf
+}
+
+/// A harness with the host's Git workspace, which the search uses.
+fn harness() -> Harness {
+    Harness::new().with_git().0
+}
+
+fn repo(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+}
+
+/// A plain project folder (no Git) holding two repositories and one too deep to look at.
+fn project(h: &Harness) -> PathBuf {
+    let root = h.base.join("shop");
+    repo(&root.join("web"));
+    repo(&root.join("services/api"));
+    repo(&root.join("a/b/c/too-deep"));
+    repo(&root.join("node_modules/dep"));
+    root
+}
+
+fn open(
+    h: &Harness,
+    root: &Path,
+    before_tutorial: bool,
+) -> (tamma_workflows::Workflows, Arc<Recorded>) {
+    let wf = if before_tutorial {
+        h.open_before_tutorial()
+    } else {
+        h.open()
+    };
+    wf.set_shared_flows(load_dir(&samples()));
+    let root = root.to_owned();
+    wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
+    let registry = Arc::new(Recorded::default());
+    wf.set_repo_registry(registry.clone());
+    (wf, registry)
+}
+
+fn run(wf: &tamma_workflows::Workflows, trigger: &str) -> serde_json::Value {
+    start(wf, trigger, true)
+}
+
+fn start(wf: &tamma_workflows::Workflows, trigger: &str, wait: bool) -> serde_json::Value {
+    wf.shared_flow_run(
+        json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": trigger, "wait": wait}),
+        "local:test",
+    )
+    .unwrap()
+}
+
+/// The sample flow's definition, to change for one test.
+fn sample_value() -> serde_json::Value {
+    let text = std::fs::read_to_string(samples().join("sample.repos.scan/1.0.0.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// The sample flow with one of its search's parameters set to `value`.
+fn sample_searching(param: &str, value: u64) -> String {
+    let mut flow = sample_value();
+    flow["stages"][0]["params"][param] = json!(value);
+    flow.to_string()
+}
+
+/// The rows `workflow.list` shows for the definition `id`.
+fn listed(wf: &tamma_workflows::Workflows, id: &str) -> Vec<serde_json::Value> {
+    wf.workflow_list(json!({})).unwrap()["definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["id"] == id)
+        .cloned()
+        .collect()
+}
+
+fn found_rows(h: &Harness, workflow_id: &str) -> i64 {
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.query_row(
+        "SELECT COUNT(*) FROM repos_found WHERE workflow_id = ?1",
+        [workflow_id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn discovery_finds_what_the_flow_asks_for_and_records_it() {
+    let h = harness();
+    let root = project(&h);
+    let (wf, registry) = open(&h, &root, false);
+    let out = run(&wf, "project-added");
+    assert_eq!(out["skipped"], false, "{out}");
+    let id = out["workflow_id"].as_str().unwrap();
+    let status = common::status(&wf, id);
+    assert_eq!(status["status"], "completed", "{status}");
+
+    let calls = registry.calls.lock().unwrap();
+    let (project, rels, on_gone, stamp) = &calls[0];
+    assert_eq!(project, "proj");
+    // The flow's depth (2) and skip list (`node_modules`) decided what was found.
+    assert_eq!(rels, &["services/api", "web"]);
+    assert_eq!(*on_gone, OnGone::MarkMissing);
+    // The run pinned the version that loaded, and every event carries it in full.
+    let loaded = wf.shared_flows().flow(SAMPLE).unwrap().version.to_string();
+    assert_eq!(loaded, "1.0.0");
+    assert_eq!(stamp.flow_id, SAMPLE);
+    assert_eq!(stamp.flow_version.as_deref(), Some(loaded.as_str()));
+    assert_eq!(stamp.trigger.as_deref(), Some("project-added"));
+
+    let reported = h.events_of(REPOS_EVENT);
+    assert_eq!(reported.len(), 1);
+    let e = &reported[0];
+    assert_eq!(e["flowId"], SAMPLE);
+    assert_eq!(e["flowVersion"], loaded.as_str());
+    let found = h.events_of(FOUND_EVENT);
+    assert_eq!(
+        (
+            found[0]["flowId"].as_str(),
+            found[0]["flowVersion"].as_str()
+        ),
+        (Some(SAMPLE), Some(loaded.as_str()))
+    );
+    assert_eq!(e["outcome"], "changed");
+    assert_eq!(e["found"], 2);
+    assert_eq!(e["repoIds"].as_array().unwrap().len(), 2);
+    // What was found is not kept once the run ends.
+    assert_eq!(found_rows(&h, id), 0);
+}
+
+#[test]
+fn nothing_a_run_records_or_reports_holds_a_folder_path() {
+    let h = harness();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    let id = run(&wf, "project-added")["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let base = h.base.to_string_lossy().into_owned();
+    let mut texts: Vec<String> = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| serde_json::to_string(&e.payload).unwrap())
+        .collect();
+    texts.push(common::status(&wf, &id).to_string());
+    for text in texts {
+        assert!(!text.contains(&base), "a path leaked: {text}");
+        // Names come from folders, so they stay local too.
+        assert!(!text.contains("services"), "a folder name leaked: {text}");
+    }
+}
+
+#[test]
+fn before_the_tutorial_a_first_project_is_recorded_without_a_question() {
+    let h = harness();
+    let root = project(&h);
+    let (wf, registry) = open(&h, &root, true);
+    let out = run(&wf, "project-added");
+    assert_eq!(out["status"], "completed", "{out}");
+    assert_eq!(out["outputs"]["find"]["found"], 2, "{out}");
+    assert_eq!(registry.calls.lock().unwrap().len(), 1);
+    assert!(
+        !h.event_types().iter().any(|t| t == "WORKFLOW.RUN.WAITING"),
+        "{:?}",
+        h.event_types()
+    );
+}
+
+#[test]
+fn a_run_already_going_is_answered_with_its_status_never_skipped_silently() {
+    let h = harness();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    // No driver in this harness: the run stays `running`.
+    let first = start(&wf, "project-added", false);
+    assert_eq!(first["status"], "running", "{first}");
+    for trigger in ["person-request", "project-opened"] {
+        let again = start(&wf, trigger, false);
+        assert_eq!(again["skipped"], false, "{again}");
+        assert_eq!(again["workflow_id"], first["workflow_id"]);
+        assert_eq!(again["status"], "running");
+    }
+    // A caller that waits gets the run's end.
+    let done = run(&wf, "person-request");
+    assert_eq!(done["workflow_id"], first["workflow_id"]);
+    assert_eq!(done["status"], "completed", "{done}");
+}
+
+#[test]
+fn two_triggers_at_once_start_one_run() {
+    let h = harness();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    let ids: Vec<serde_json::Value> = std::thread::scope(|s| {
+        let a = s.spawn(|| run(&wf, "project-opened")["workflow_id"].clone());
+        let b = s.spawn(|| run(&wf, "project-opened")["workflow_id"].clone());
+        vec![a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_eq!(ids[0], ids[1]);
+    assert_eq!(h.events_of(FOUND_EVENT).len(), 1);
+}
+
+#[test]
+fn a_failed_run_does_not_hold_back_the_next_open() {
+    let h = harness();
+    let root = project(&h);
+    let wf = plain(&h);
+    wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
+    // No list to record into: the run completes with a failed report.
+    let first = run(&wf, "project-added");
+    assert_eq!(h.events_of(REPOS_EVENT)[0]["outcome"], "failed");
+    let again = run(&wf, "project-opened");
+    assert_eq!(again["skipped"], false, "{again}");
+    assert_ne!(again["workflow_id"], first["workflow_id"]);
+}
+
+#[test]
+fn a_run_that_fails_keeps_nothing_it_found() {
+    let h = harness();
+    let root = project(&h);
+    let wf = plain(&h);
+    wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
+    wf.set_repo_registry(Arc::new(Recorded {
+        refuse: true,
+        ..Recorded::default()
+    }));
+    // The step's error ends the run (the reply may carry it).
+    let _ = wf.shared_flow_run(
+        json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "project-added", "wait": true}),
+        "local:test",
+    );
+    let found = h.events_of(FOUND_EVENT);
+    let id = found[0]["workflowId"].as_str().unwrap();
+    assert_eq!(found[0]["found"], 2);
+    assert_eq!(common::status(&wf, id)["status"], "failed");
+    assert_eq!(found_rows(&h, id), 0);
+}
+
+#[test]
+fn a_shared_flow_never_starts_through_a_plain_workflow_start() {
+    let h = harness();
+    let root = project(&h);
+    let (wf, registry) = open(&h, &root, false);
+    // Not even pointed at another folder: the step looks the project folder up by its id.
+    let elsewhere = h.base.join("elsewhere");
+    repo(&elsewhere.join("secret"));
+    let refused = wf
+        .workflow_start(
+            json!({
+                "definition_id": SAMPLE,
+                "project_id": "proj",
+                "repo_path": elsewhere,
+                "input": {"trigger": "project-added"},
+            }),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(refused.stable_code(), Some("WORKFLOW.SHARED_FLOW.START"));
+    assert!(registry.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_flow_that_runs_inside_a_checkout_is_never_started_by_itself() {
+    let h = harness();
+    let wf = plain(&h);
+    for trigger in ["workflow-checkout", "thread-checkout"] {
+        let refused = wf
+            .shared_flow_run(
+                json!({"flow_id": "sample.worktrees.make", "project_id": "proj", "trigger": trigger}),
+                "local:test",
+            )
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("runs inside a checkout"),
+            "{refused}"
+        );
+    }
+    let listed = wf.workflow_list(json!({})).unwrap();
+    assert!(listed["workflows"].as_array().unwrap().is_empty());
+    // Nor is it offered as a workflow; a flow that runs as its own run is.
+    let offered = |id: &str| {
+        let all = listed["definitions"].as_array().unwrap();
+        all.iter().any(|d| d["id"] == id)
+    };
+    assert!(offered(SAMPLE));
+    assert!(!offered("sample.worktrees.make"));
+}
+
+#[test]
+fn a_version_this_engine_cannot_run_turns_the_flow_off_and_says_which() {
+    let h = harness();
+    let wf = plain(&h);
+    let mut newer = sample_value();
+    let sample = newer.to_string();
+    newer["version"] = json!("2.0.0");
+    newer["requires"]["engine"] = json!(">=2");
+    let newer = newer.to_string();
+    let flows = load(&[(SAMPLE, &sample), (SAMPLE, &newer)]);
+    let refused = wf
+        .shared_flow_run_in(
+            &flows,
+            json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "project-added"}),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(refused.stable_code(), Some("WORKFLOW.SHARED_FLOW.DISABLED"));
+    let off = h.events_of(DISABLED_EVENT);
+    assert_eq!(off.len(), 1);
+    assert_eq!(off[0]["flowId"], SAMPLE);
+    assert_eq!(off[0]["flowVersion"], "2.0.0");
+    assert_eq!(
+        off[0]["reason"],
+        "sample.repos.scan 2.0.0 needs engine >=2; this engine is 1"
+    );
+}
+
+#[test]
+fn a_flow_whose_definition_did_not_load_is_off_and_says_why() {
+    let h = harness();
+    let wf = plain(&h);
+    let flows = load(&[
+        ("broken.flow", "{\"id\": "),
+        (
+            "other.flow",
+            "{\"id\": \"other.flow\", \"version\": \"3.0.0\"}",
+        ),
+    ]);
+    let start = |flow_id: &str| {
+        wf.shared_flow_run_in(
+            &flows,
+            json!({"flow_id": flow_id, "project_id": "proj", "trigger": "project-added"}),
+            "local:test",
+        )
+        .unwrap_err()
+    };
+    // Every start is refused; each flow and version is reported off once.
+    for flow_id in ["broken.flow", "broken.flow", "other.flow", "other.flow"] {
+        assert_eq!(
+            start(flow_id).stable_code(),
+            Some("WORKFLOW.SHARED_FLOW.DISABLED")
+        );
+    }
+    let off = h.events_of(DISABLED_EVENT);
+    assert_eq!(off.len(), 2);
+    assert_eq!(off[0]["flowId"], "broken.flow");
+    assert!(off[0]["flowVersion"].is_null());
+    assert!(off[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("does not parse"));
+    assert_eq!(off[1]["flowId"], "other.flow");
+    assert_eq!(off[1]["flowVersion"], "3.0.0");
+}
+
+#[test]
+fn the_format_schema_refuses_a_parameter_the_reuse_step_does_not_take() {
+    let read = |path: &Path| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let schema = read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("flows/shared-flow.schema.json"));
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let mut flow = read(&samples().join("sample.worktrees.make/1.0.0.json"));
+    assert!(validator.is_valid(&flow));
+    let reuse = flow["stages"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s["action"] == "worktree.reuse")
+        .unwrap();
+    // An older definition's `registered` is refused, never silently ignored.
+    reuse["params"] = json!({"registered": "adopt"});
+    assert!(!validator.is_valid(&flow));
+}
+
+#[test]
+fn the_sample_flows_match_the_format_schema_and_their_files() {
+    let dir = samples();
+    let read = |path: &Path| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let schema = read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("flows/shared-flow.schema.json"));
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let provided = load_dir(&dir);
+    assert!(provided.broken.is_empty(), "{:?}", provided.broken);
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        // Every version is its own file: `<id>/<major.minor.patch>.json`.
+        assert!(
+            entry.file_type().unwrap().is_dir(),
+            "{name} is not a flow folder"
+        );
+        let mut versions = Vec::new();
+        for file in std::fs::read_dir(entry.path()).unwrap() {
+            let path = file.unwrap().path();
+            let flow = read(&path);
+            let errors: Vec<String> = validator
+                .iter_errors(&flow)
+                .map(|e| e.to_string())
+                .collect();
+            assert!(errors.is_empty(), "{}: {errors:?}", path.display());
+            assert_eq!(flow["id"], name.as_str(), "{}", path.display());
+            let stem = path.file_stem().unwrap().to_str().unwrap();
+            assert_eq!(flow["version"], stem, "{}", path.display());
+            assert_eq!(path.extension().unwrap(), "json");
+            versions.push(FlowVersion::try_from(stem.to_owned()).unwrap());
+            checked += 1;
+        }
+        // New runs use the highest version provided.
+        assert_eq!(
+            Some(provided.flow(&name).unwrap().version),
+            versions.into_iter().max()
+        );
+    }
+    assert!(checked >= 1);
+    // What the schema refuses in a version, an engine requirement and a step's kind.
+    let mut bad = read(&dir.join("sample.repos.scan/1.0.0.json"));
+    for version in [json!(1), json!("1.0"), json!("01.0.0"), json!("1.0.0-beta")] {
+        bad["version"] = version.clone();
+        assert!(!validator.is_valid(&bad), "{version}");
+    }
+    bad["version"] = json!("1.0.0");
+    for engine in [json!(">=0"), json!("1"), json!(">1"), json!(1)] {
+        bad["requires"]["engine"] = engine.clone();
+        assert!(!validator.is_valid(&bad), "{engine}");
+    }
+    bad["requires"] = json!({"engine": ">=1"});
+    assert!(validator.is_valid(&bad));
+    bad["stages"][0]["kind"] = json!("local");
+    assert!(!validator.is_valid(&bad));
+    // A trigger's skip and its outcomes, on a sample flow written for this test: both the
+    // schema and the loader refuse a skip without outcomes, outcomes without a skip, an
+    // empty list, an outcome listed twice, a negative skip, and either given as null.
+    let sample = |rule: serde_json::Value| {
+        json!({
+            "id": "sample.throttle",
+            "version": "1.0.0",
+            "requires": {"engine": ">=1"},
+            "title": "Sample",
+            "description": "A sample flow for a test.",
+            "triggers": {"project-opened": rule},
+            "stages": [{"kind": "action", "stage_id": "report", "action": "repos.report", "params": {}}],
+        })
+    };
+    let good = sample(json!({"skip_if_completed_within_secs": 600, "outcomes": ["unchanged"]}));
+    assert!(validator.is_valid(&good));
+    assert!(load(&[("sample.throttle", &good.to_string())])
+        .flow("sample.throttle")
+        .is_some());
+    for rule in [
+        json!({"skip_if_completed_within_secs": 600}),
+        json!({"outcomes": ["unchanged"]}),
+        json!({"skip_if_completed_within_secs": 600, "outcomes": []}),
+        json!({"skip_if_completed_within_secs": 600, "outcomes": ["unchanged", "unchanged"]}),
+        json!({"skip_if_completed_within_secs": -1, "outcomes": ["unchanged"]}),
+        json!({"skip_if_completed_within_secs": null, "outcomes": ["unchanged"]}),
+        json!({"skip_if_completed_within_secs": 600, "outcomes": null}),
+    ] {
+        let flow = sample(rule.clone());
+        assert!(!validator.is_valid(&flow), "schema: {rule}");
+        assert!(
+            load(&[("sample.throttle", &flow.to_string())])
+                .flow("sample.throttle")
+                .is_none(),
+            "loader: {rule}"
+        );
+    }
+}
+
+/// A registry that finds nothing changed since the last record.
+#[derive(Debug)]
+struct Unchanged;
+
+impl RepoRegistry for Unchanged {
+    fn record_found(
+        &self,
+        _: &str,
+        found: &[FoundRepo],
+        _: OnGone,
+        _: &FlowStamp,
+    ) -> tamma_workflows::Result<RecordSummary> {
+        Ok(RecordSummary {
+            active: u32::try_from(found.len()).unwrap(),
+            repo_ids: found.iter().map(|f| f.repo_id.clone()).collect(),
+            ..RecordSummary::default()
+        })
+    }
+}
+
+#[test]
+fn every_outcome_a_step_gives_is_one_its_primitive_lists() {
+    // Each step of the sample flow, with its primitive.
+    let provided = load_dir(&samples());
+    let steps: Vec<_> = provided
+        .flow(SAMPLE)
+        .unwrap()
+        .stages
+        .iter()
+        .map(|stage| match stage {
+            StageDef::Action {
+                stage_id, action, ..
+            } => (stage_id.as_str(), primitive(action).unwrap()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let mut given = std::collections::BTreeSet::new();
+    let mut check = |out: &serde_json::Value| {
+        assert_eq!(out["status"], "completed", "{out}");
+        for (stage_id, p) in &steps {
+            let said = out["outputs"][stage_id]["outcome"].as_str().unwrap();
+            assert!(p.outcomes.contains(&said), "{} gave {said}: {out}", p.id);
+            given.insert((p.id, said.to_owned()));
+        }
+    };
+    // Found, recorded, changed.
+    let h = harness();
+    let (wf, _) = open(&h, &project(&h), false);
+    check(&run(&wf, "person-request"));
+    // Found, recorded, unchanged.
+    let h = harness();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    wf.set_repo_registry(Arc::new(Unchanged));
+    check(&run(&wf, "person-request"));
+    // Found, then no list to record in: failed, failed.
+    let h = harness();
+    let root = project(&h);
+    let wf = plain(&h);
+    wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
+    check(&run(&wf, "person-request"));
+    // A search that cannot run: failed, skipped, failed.
+    let h = Harness::new();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    check(&run(&wf, "person-request"));
+    // A search that stops at its limit: found, recorded, limited.
+    let h = harness();
+    let (wf, _) = open(&h, &project(&h), false);
+    wf.set_shared_flows(load(&[(SAMPLE, &sample_searching("max_entries", 0))]));
+    check(&run(&wf, "person-request"));
+    // Every outcome the primitives list was given.
+    let listed: std::collections::BTreeSet<_> = steps
+        .iter()
+        .flat_map(|(_, p)| p.outcomes.iter().map(move |o| (p.id, (*o).to_owned())))
+        .collect();
+    assert_eq!(listed, given);
+}
+
+#[test]
+fn a_search_that_stops_at_a_limit_says_which_and_never_counts_as_recent() {
+    for (limit, said) in [("max_entries", "entries"), ("deadline_ms", "deadline")] {
+        let h = harness();
+        let (wf, _) = open(&h, &project(&h), false);
+        wf.set_shared_flows(load(&[(SAMPLE, &sample_searching(limit, 0))]));
+        let first = run(&wf, "project-opened");
+        assert_eq!(first["status"], "completed", "{first}");
+        assert_eq!(first["outputs"]["find"]["limited"], said, "{first}");
+        assert_eq!(first["outputs"]["report"]["outcome"], outcome::LIMITED);
+        assert_eq!(h.events_of(REPOS_EVENT)[0]["outcome"], outcome::LIMITED);
+        assert_eq!(h.events_of(REPOS_EVENT)[0]["limited"], said);
+        // The next open searches again at once, though the flow skips after a recent run.
+        let again = run(&wf, "project-opened");
+        assert_eq!(again["skipped"], false, "{limit}: {again}");
+        assert_ne!(again["workflow_id"], first["workflow_id"], "{limit}");
+    }
+}
+
+#[test]
+fn a_provided_definition_never_takes_a_built_in_workflows_id() {
+    let valid = {
+        let mut flow = sample_value();
+        flow["id"] = json!("adl.plan");
+        flow.to_string()
+    };
+    for text in [valid.as_str(), "{\"id\": "] {
+        let h = harness();
+        let (wf, _) = open(&h, &project(&h), false);
+        let flows = load(&[("adl.plan", text)]);
+        assert!(flows.flow("adl.plan").is_none());
+        assert_eq!(
+            flows.broken("adl.plan").unwrap().reason,
+            "adl.plan is the id of a workflow built into Tamma"
+        );
+        wf.set_shared_flows(flows);
+        let shared = || {
+            wf.shared_flow_run(
+                json!({"flow_id": "adl.plan", "project_id": "proj", "trigger": "person-request"}),
+                "local:test",
+            )
+            .unwrap_err()
+        };
+        assert_eq!(
+            shared().stable_code(),
+            Some("WORKFLOW.SHARED_FLOW.DISABLED")
+        );
+        let off = h.events_of(DISABLED_EVENT);
+        assert_eq!(off.len(), 1);
+        assert_eq!(off[0]["flowId"], "adl.plan");
+        // The built-in workflow still starts, and is listed once, as itself.
+        let started = wf
+            .workflow_start(
+                json!({"definition_id": "adl.plan", "project_id": "proj",
+                       "repo_path": h.base.join("shop/web"), "wait": false}),
+                "local:test",
+            )
+            .unwrap();
+        assert_eq!(started["status"], "running", "{started}");
+        let listed = listed(&wf, "adl.plan");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["title"], "Research and plan");
+        // Nor does a shared start answer with the built-in workflow's run.
+        assert_eq!(
+            shared().stable_code(),
+            Some("WORKFLOW.SHARED_FLOW.DISABLED")
+        );
+    }
+}
+
+#[test]
+fn a_run_already_going_is_answered_even_when_its_flow_is_off_or_gone() {
+    let h = harness();
+    let (wf, _) = open(&h, &project(&h), false);
+    let first = start(&wf, "project-added", false);
+    assert_eq!(first["status"], "running", "{first}");
+    for flows in [load(&[]), load(&[(SAMPLE, "{\"id\": ")])] {
+        wf.set_shared_flows(flows);
+        let again = start(&wf, "person-request", false);
+        assert_eq!(again["skipped"], false, "{again}");
+        assert_eq!(again["workflow_id"], first["workflow_id"]);
+        assert_eq!(again["status"], "running");
+    }
+    assert!(h.events_of(DISABLED_EVENT).is_empty());
+    // It ends, and then the next start says the flow is off.
+    assert_eq!(run(&wf, "person-request")["status"], "completed");
+    let off = wf
+        .shared_flow_run(
+            json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "person-request"}),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(off.stable_code(), Some("WORKFLOW.SHARED_FLOW.DISABLED"));
+}
+
+#[test]
+fn a_start_without_a_project_or_a_trigger_is_refused_before_the_flow_is_looked_at() {
+    let h = harness();
+    let wf = h.open();
+    // No definition is provided, and still the mistake in the call is what it hears about.
+    for (call, why) in [
+        (
+            json!({"flow_id": SAMPLE, "trigger": "project-added"}),
+            "project_id",
+        ),
+        (
+            json!({"flow_id": SAMPLE, "project_id": "", "trigger": "project-added"}),
+            "project_id",
+        ),
+        (json!({"flow_id": SAMPLE, "project_id": "proj"}), "trigger"),
+        (
+            json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "a\nb"}),
+            "trigger",
+        ),
+        (
+            json!({"project_id": "proj", "trigger": "project-added"}),
+            "flow_id",
+        ),
+    ] {
+        let refused = wf.shared_flow_run(call.clone(), "local:test").unwrap_err();
+        assert!(refused.message.contains(why), "{call}: {}", refused.message);
+    }
+}
+
+#[test]
+fn a_run_finishes_on_the_version_it_started_with_when_the_flows_are_swapped() {
+    let h = harness();
+    let (wf, registry) = open(&h, &project(&h), false);
+    let first = start(&wf, "person-request", false);
+    assert_eq!(first["status"], "running", "{first}");
+    // Version 2 looks one folder less deep and names its last step otherwise.
+    let mut next = sample_value();
+    next["version"] = json!("2.0.0");
+    next["stages"][0]["params"]["max_depth"] = json!(1);
+    next["stages"][2]["stage_id"] = json!("tell");
+    let next = load(&[(SAMPLE, &next.to_string())]);
+    assert!(next.broken.is_empty(), "{:?}", next.broken);
+    wf.set_shared_flows(next);
+    let done = run(&wf, "person-request");
+    assert_eq!(done["workflow_id"], first["workflow_id"]);
+    assert_eq!(done["status"], "completed", "{done}");
+    assert!(done["outputs"]["report"].is_object(), "{done}");
+    // The next run is the new version's.
+    let after = run(&wf, "person-request");
+    assert_ne!(after["workflow_id"], first["workflow_id"]);
+    assert!(after["outputs"]["tell"].is_object(), "{after}");
+    let calls = registry.calls.lock().unwrap();
+    let seen: Vec<_> = calls
+        .iter()
+        .map(|(_, rels, _, stamp)| (rels.join(" "), stamp.flow_version.clone().unwrap()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("services/api web".to_owned(), "1.0.0".to_owned()),
+            ("web".to_owned(), "2.0.0".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn the_list_shows_each_flow_once_at_the_version_a_start_runs() {
+    let h = harness();
+    let wf = h.open();
+    let version = |v: &str| {
+        let mut flow = sample_value();
+        flow["version"] = json!(v);
+        flow["title"] = json!(format!("Sample {v}"));
+        flow.to_string()
+    };
+    let (two, ten) = (version("2.0.0"), version("10.0.0"));
+    wf.set_shared_flows(load(&[(SAMPLE, &ten), (SAMPLE, &two)]));
+    let rows = listed(&wf, SAMPLE);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["version"], 10);
+    assert_eq!(rows[0]["title"], "Sample 10.0.0");
+    // A version that does not load turns the flow off, so no version of it is listed.
+    wf.set_shared_flows(load(&[(SAMPLE, &two), (SAMPLE, "{\"id\": ")]));
+    assert!(listed(&wf, SAMPLE).is_empty());
+}
+
+#[test]
+fn only_triggers_the_flow_declares_start_it_with_their_rules() {
+    let h = harness();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    let refused = wf
+        .shared_flow_run(
+            json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "schedule"}),
+            "local:test",
+        )
+        .unwrap_err();
+    assert!(refused.message.contains("trigger"), "{}", refused.message);
+    // A flow nobody provided runs nothing and says it is unavailable.
+    let unknown = wf
+        .shared_flow_run(
+            json!({"flow_id": "no.such.flow", "project_id": "proj", "trigger": "project-added"}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(unknown["reason"], "flow_unavailable", "{unknown}");
+
+    let first = run(&wf, "project-added");
+    // `project-opened` skips a run that completed in the last 300 s (the flow's rule), and
+    // says so with that run's status...
+    let again = run(&wf, "project-opened");
+    assert_eq!(again["skipped"], true);
+    assert_eq!(again["reason"], "recent");
+    assert_eq!(again["status"], "completed");
+    assert_eq!(again["workflow_id"], first["workflow_id"]);
+    // ...and a person's request has no such rule.
+    assert_eq!(run(&wf, "person-request")["skipped"], false);
+    h.clock.advance(301_000);
+    assert_eq!(run(&wf, "project-opened")["skipped"], false);
+}
+
+#[test]
+fn a_removed_project_starts_nothing() {
+    let h = harness();
+    let wf = plain(&h);
+    wf.set_registered_project_folder(Arc::new(|_| Ok(None)));
+    let out = run(&wf, "project-added");
+    assert_eq!(out["skipped"], true);
+    assert_eq!(out["reason"], "no_project");
+    assert!(out["workflow_id"].is_null());
+}
+
+#[test]
+fn without_a_registry_the_run_says_it_recorded_nothing() {
+    let h = harness();
+    let root = project(&h);
+    let wf = plain(&h);
+    wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
+    let out = run(&wf, "project-added");
+    assert_eq!(out["outputs"]["report"]["reason"], "no_registry", "{out}");
+    let report = &h.events_of(REPOS_EVENT)[0];
+    assert_eq!(report["outcome"], "failed");
+    assert_eq!(report["reason"], "no_registry");
+}
+
+/// The reason the report gives when the start finds the project at its folder and every later
+/// look finds `later` instead. Checks the step's output and the event say the same.
+fn reason_when(h: &Harness, later: Option<PathBuf>) -> serde_json::Value {
+    let root = project(h);
+    let wf = plain(h);
+    let looks = std::sync::atomic::AtomicUsize::new(0);
+    wf.set_registered_project_folder(Arc::new(move |_| {
+        let first = looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        Ok(if first {
+            Some(root.clone())
+        } else {
+            later.clone()
+        })
+    }));
+    wf.set_repo_registry(Arc::new(Recorded::default()));
+    let out = run(&wf, "person-request");
+    assert_eq!(out["status"], "completed", "{out}");
+    let event = h.events_of(REPOS_EVENT).pop().unwrap();
+    assert_eq!(event["outcome"], "failed", "{event}");
+    assert_eq!(event["found"], 0);
+    assert_eq!(out["outputs"]["report"]["outcome"], "failed", "{out}");
+    assert_eq!(out["outputs"]["report"]["reason"], event["reason"]);
+    event["reason"].clone()
+}
+
+#[test]
+fn a_search_that_cannot_run_reports_why() {
+    // The project went away between the start and the search.
+    assert_eq!(reason_when(&harness(), None), "no_folder");
+    // Its folder is no longer there.
+    let h = harness();
+    let gone = h.base.join("gone");
+    assert_eq!(reason_when(&h, Some(gone)), "io");
+    // A folder that is not a full path is refused.
+    assert_eq!(
+        reason_when(&harness(), Some(PathBuf::from("shop"))),
+        "refused"
+    );
+}
+
+#[test]
+fn without_git_the_search_reports_it() {
+    // No Git workspace on this host.
+    let h = Harness::new();
+    let root = h.base.join("shop");
+    assert_eq!(reason_when(&h, Some(root)), "git_missing");
+}
+
+#[test]
+fn a_run_that_waits_on_the_person_is_answered_with_its_wait_by_every_trigger() {
+    let h = harness();
+    let root = project(&h);
+    let (wf, registry) = open(&h, &root, false);
+    // The record step's gate asks the person, so the run stops there.
+    wf.ask_person_for_tests("effect:project.repos.record");
+    let first = run(&wf, "project-added");
+    let waits = first["status"].as_str().unwrap().to_owned();
+    assert!(waits == "waiting" || waits == "escalated", "{first}");
+    assert_eq!(
+        common::status(&wf, first["workflow_id"].as_str().unwrap())["status"],
+        waits
+    );
+    for trigger in ["project-opened", "person-request", "project-added"] {
+        for wait in [false, true] {
+            let again = start(&wf, trigger, wait);
+            assert_eq!(again["skipped"], false, "{again}");
+            assert_eq!(again["workflow_id"], first["workflow_id"]);
+            assert_eq!(again["status"], waits.as_str());
+        }
+    }
+    assert!(registry.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn with_no_definition_provided_a_start_says_the_flow_is_unavailable_and_runs_nothing() {
+    let h = harness();
+    let root = project(&h);
+    // The host provided no definitions: the app ships none.
+    let wf = h.open();
+    wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(root.clone()))));
+    let registry = Arc::new(Recorded::default());
+    wf.set_repo_registry(registry.clone());
+    for trigger in ["project-added", "project-opened", "person-request"] {
+        let out = run(&wf, trigger);
+        assert_eq!(
+            out,
+            json!({"flow_id": SAMPLE, "skipped": true, "reason": "flow_unavailable", "workflow_id": null})
+        );
+    }
+    assert!(registry.calls.lock().unwrap().is_empty());
+    assert!(h.events_of(FOUND_EVENT).is_empty());
+    assert!(h.events_of(DISABLED_EVENT).is_empty());
+    // Nor does a plain start know it: it is no built-in workflow.
+    let refused = wf
+        .workflow_start(
+            json!({"definition_id": SAMPLE, "project_id": "proj", "repo_path": h.base}),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(refused.stable_code(), Some("WORKFLOW.DEFINITION.UNKNOWN"));
+    // Provided later, the same start runs it.
+    wf.set_shared_flows(load_dir(&samples()));
+    assert_eq!(run(&wf, "person-request")["status"], "completed");
+}
+
+#[test]
+fn a_definitions_folder_holds_one_file_per_version_and_sets_aside_what_does_not_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    // A folder that is not there holds no definition.
+    let none = load_dir(&dir.path().join("not-there"));
+    assert!(none.flows.is_empty() && none.broken.is_empty());
+    let text = std::fs::read_to_string(samples().join("sample.repos.scan/1.0.0.json")).unwrap();
+    let flow = dir.path().join(SAMPLE);
+    std::fs::create_dir(&flow).unwrap();
+    std::fs::write(flow.join("1.0.0.json"), &text).unwrap();
+    // Not definitions, so passed over: a file beside the flow folders, and one that is not
+    // `.json` inside one.
+    std::fs::write(dir.path().join("README.md"), "notes").unwrap();
+    std::fs::write(flow.join("notes.txt"), "notes").unwrap();
+    // A file named for another version than it holds.
+    std::fs::write(flow.join("1.0.1.json"), &text).unwrap();
+    // One that cannot be read as text (here a folder).
+    std::fs::create_dir(flow.join("1.0.2.json")).unwrap();
+    let loaded = load_dir(dir.path());
+    assert_eq!(loaded.flows.len(), 1);
+    assert_eq!(loaded.flow(SAMPLE).unwrap().version.to_string(), "1.0.0");
+    let broken: Vec<_> = loaded
+        .broken
+        .iter()
+        .map(|b| (b.id.as_str(), b.version.as_deref(), b.reason.as_str()))
+        .collect();
+    assert_eq!(
+        broken,
+        [
+            (
+                SAMPLE,
+                Some("1.0.0"),
+                "the file 1.0.1.json holds version 1.0.0"
+            ),
+            (SAMPLE, Some("1.0.2"), "the definition cannot be read"),
+        ]
+    );
+    // A definition under another id's folder is that id's, and refused for it.
+    let other = dir.path().join("sample.other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("1.0.0.json"), &text).unwrap();
+    let loaded = load_dir(dir.path());
+    assert!(loaded.flow("sample.other").is_none());
+    assert!(loaded
+        .broken("sample.other")
+        .unwrap()
+        .reason
+        .contains("another id"));
+}

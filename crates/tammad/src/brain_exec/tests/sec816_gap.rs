@@ -230,6 +230,9 @@ fn verify(run: &Run) -> (CallOutcome, bool) {
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
     };
     let cancel = CancellationToken::new();
     let ctx = StepContext {
@@ -243,9 +246,7 @@ fn verify(run: &Run) -> (CallOutcome, bool) {
         required_checks: vec!["test".into()],
     };
     tokio::task::block_in_place(|| {
-        watching_gates_running_checks(&run.w.wf, &run.row.workflow_id, &cancel, || {
-            exec.execute(&ctx, &call)
-        })
+        watching_gates_running_checks(&run.row.workflow_id, &cancel, || exec.execute(&ctx, &call))
     })
 }
 
@@ -938,10 +939,13 @@ print(json.dumps({
             directive_hash: "0".repeat(64),
             expires_at_ms: 0,
             watermark_id: String::new(),
+            review_vote: None,
+            output_schema: None,
+            labels: Vec::new(),
         };
         let mut delivery = Delivery::default();
         let (outcome, gated) = tokio::task::block_in_place(|| {
-            watching_gates_running_checks(&run.w.wf, &run.row.workflow_id, &cancel, || {
+            watching_gates_running_checks(&run.row.workflow_id, &cancel, || {
                 let ctx = StepContext {
                     run_id: "run-bug1",
                     depth: 0,
@@ -952,7 +956,7 @@ print(json.dumps({
                     &ctx,
                     role,
                     &["Read".into(), "Write".into(), "Edit".into(), "Bash".into()],
-                    4,
+                    Some(4),
                     &mut delivery,
                     None,
                 )
@@ -1008,4 +1012,259 @@ print(json.dumps({
         gated4,
         "an unconfined turn must immediately open a person gate for node t.js"
     );
+}
+
+/// WARN-level logs written while `f` runs on this thread.
+fn warn_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
+    #[derive(Clone)]
+    struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Sink(logs.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || sink.clone())
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, f);
+    let text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    (out, text)
+}
+
+/// The pending-handshake nudge on a held call (a direct project command before the turn's
+/// sandbox has confirmed itself) is a denial like any other: its `refuse` row is written
+/// before it is answered. With the store closed it is still denied, and the missing row is
+/// logged. The handshake's state is set through the controller's test hook, so no real
+/// sandboxed turn is needed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pending_handshake_denial_on_a_held_call_is_written_before_it_is_answered() {
+    use tamma_providers::driver::{ApprovalGate, ApprovalHandler};
+    use tamma_providers::tool_allowlist::{AllowlistViolation, ToolCategory};
+    use tamma_workflows::engine::HeldToolDecision;
+
+    let run = run_at_75().await;
+    let policy = tamma_providers::approvals::ReadPolicy {
+        dial: 75,
+        worktree_edits: true,
+        commands: vec![vec!["npm".into(), "run".into(), "test".into()]],
+        project_checks: run.w.wf.cloud_check_pin(&run.row),
+        workflow_step: true,
+        ..Default::default()
+    };
+    let handler = |workflows: std::sync::Weak<tamma_workflows::service::Workflows>| {
+        let confined_turn = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
+        confined_turn.arm_pending_for_tests();
+        BrainStepApprovals {
+            step: "implement".into(),
+            role: Role::Implementer,
+            in_worktree: true,
+            workflows,
+            workflow: Some(run.row.clone()),
+            policy: policy.clone(),
+            scope: Some(run.wt.clone()),
+            cancel: CancellationToken::new(),
+            confined_turn,
+            inherited_env: Default::default(),
+        }
+    };
+    let request = ApprovalRequest {
+        request_id: "r-node".into(),
+        tool_name: "Bash".into(),
+        input: json!({ "command": "node t.js" }),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+    };
+    let violation = AllowlistViolation {
+        tool_name: "Bash".into(),
+        category: ToolCategory::Other,
+        allowed_tools: vec!["Read".into(), "Edit".into()],
+    };
+
+    let gate = ApprovalGate::new();
+    let (decision, _) =
+        handler(Arc::downgrade(&run.w.wf)).decide_outside_allowlist(&request, &violation, &gate);
+    assert!(!decision.is_allow(), "{decision:?}");
+    match run
+        .w
+        .wf
+        .held_tool_decision_for_tests(gate.decision_key())
+        .unwrap()
+    {
+        Some(HeldToolDecision::Deny { reason, .. }) => {
+            assert!(reason.contains("run `pwd` first"), "{reason}");
+        }
+        other => panic!("the handshake denial was not written: {other:?}"),
+    }
+    let (event, tags) = super::full_cycle_tools::held_denied_event(&run.w, gate.decision_key());
+    assert_eq!(tags, super::full_cycle_tools::run_tags(&run.row));
+    assert_eq!(event["state"], "refuse");
+    assert!(
+        event["reason"]
+            .as_str()
+            .unwrap()
+            .contains("run `pwd` first"),
+        "{event}"
+    );
+
+    // The store closed: still the handshake's denial (its branch, not the rules'), and the
+    // missing row is a WARN.
+    let gate = ApprovalGate::new();
+    let ((decision, _), logs) = warn_logs(|| {
+        handler(std::sync::Weak::new()).decide_outside_allowlist(&request, &violation, &gate)
+    });
+    assert!(!decision.is_allow(), "{decision:?}");
+    assert!(
+        format!("{decision:?}").contains("run `pwd` first"),
+        "the handshake branch answered: {decision:?}"
+    );
+    assert!(logs.contains("sandbox handshake"), "{logs}");
+    assert!(
+        logs.contains("no decision row written") && logs.contains(gate.decision_key()),
+        "{logs}"
+    );
+}
+
+/// A held call that arrives after the workflow store closed (the daemon is stopping) is
+/// denied, and the WARN says no row could be written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_call_with_the_store_closed_is_denied_and_warns_that_no_row_was_written() {
+    use tamma_providers::driver::{ApprovalGate, ApprovalHandler};
+    use tamma_providers::tool_allowlist::{AllowlistViolation, ToolCategory};
+
+    let handler = BrainStepApprovals {
+        step: "plan".into(),
+        role: Role::Planner,
+        in_worktree: true,
+        workflows: std::sync::Weak::new(),
+        workflow: None,
+        policy: tamma_providers::approvals::ReadPolicy {
+            dial: 75,
+            workflow_step: true,
+            ..Default::default()
+        },
+        scope: None,
+        cancel: CancellationToken::new(),
+        confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Default::default(),
+    };
+    let request = ApprovalRequest {
+        request_id: "r-bash".into(),
+        tool_name: "Bash".into(),
+        input: json!({ "command": "ls" }),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+    };
+    let violation = AllowlistViolation {
+        tool_name: "Bash".into(),
+        category: ToolCategory::Other,
+        allowed_tools: vec!["Read".into()],
+    };
+    let gate = ApprovalGate::new();
+    let ((decision, _), logs) =
+        warn_logs(|| handler.decide_outside_allowlist(&request, &violation, &gate));
+    assert!(!decision.is_allow(), "{decision:?}");
+    assert!(
+        logs.contains("workflow store is closed") && logs.contains(gate.decision_key()),
+        "{logs}"
+    );
+}
+
+/// A held call whose decision cannot be saved (the store's commits fail) is denied, and its
+/// denial is written like any other; the store refuses that write too here, so the WARN says it
+/// was not saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_call_whose_decision_cannot_be_saved_is_denied_and_says_its_denial_was_not_saved() {
+    use tamma_providers::driver::{ApprovalGate, ApprovalHandler};
+    use tamma_providers::tool_allowlist::{AllowlistViolation, ToolCategory};
+
+    let run = run_at_75().await;
+    let handler = BrainStepApprovals {
+        step: "implement".into(),
+        role: Role::Implementer,
+        in_worktree: true,
+        workflows: Arc::downgrade(&run.w.wf),
+        workflow: Some(run.row.clone()),
+        policy: tamma_providers::approvals::ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            workflow_step: true,
+            inherited_env: Some(tamma_decide::matrix::InheritedEnv::empty_known()),
+            ..Default::default()
+        },
+        scope: Some(run.wt.clone()),
+        cancel: CancellationToken::new(),
+        confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        inherited_env: Default::default(),
+    };
+    // Above the dial unconfined: the person would be asked, and the ask is a commit.
+    let request = ApprovalRequest {
+        request_id: "r-unsaved".into(),
+        tool_name: "Bash".into(),
+        input: json!({ "command": "node t.js" }),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+    };
+    let violation = AllowlistViolation {
+        tool_name: "Bash".into(),
+        category: ToolCategory::Other,
+        allowed_tools: vec!["Read".into()],
+    };
+    run.w.wf.pause_held_records_for_tests(true);
+    run.w.wf.fail_held_decision_commits_for_tests(true);
+    let gate = ApprovalGate::new();
+    let ((decision, _), logs) =
+        warn_logs(|| handler.decide_outside_allowlist(&request, &violation, &gate));
+    assert!(!decision.is_allow(), "{decision:?}");
+    assert!(
+        logs.contains("its decision could not be read or saved")
+            && logs.contains(gate.decision_key()),
+        "{logs}"
+    );
+    assert!(
+        logs.contains("a held tool-call denial could not be saved before it was answered"),
+        "the unsaved denial was not logged: {logs}"
+    );
+    run.w.wf.fail_held_decision_commits_for_tests(false);
+    run.w.wf.pause_held_records_for_tests(false);
+
+    // Only the rules' own commit fails: the denial is written, with what the agent was told.
+    run.w.wf.fail_held_rules_commits_for_tests(true);
+    let saved = ApprovalRequest {
+        request_id: "r-saved".into(),
+        ..request
+    };
+    let gate = ApprovalGate::new();
+    let ((decision, _), logs) =
+        warn_logs(|| handler.decide_outside_allowlist(&saved, &violation, &gate));
+    run.w.wf.fail_held_rules_commits_for_tests(false);
+    assert!(!decision.is_allow(), "{decision:?}");
+    assert!(
+        logs.contains("its decision could not be read or saved")
+            && logs.contains(gate.decision_key()),
+        "{logs}"
+    );
+    assert!(
+        !logs.contains("a held tool-call denial could not be saved"),
+        "the denial was saved: {logs}"
+    );
+    match run.w.wf.held_tool_decision_for_tests(gate.decision_key()) {
+        Ok(Some(tamma_workflows::engine::HeldToolDecision::Deny {
+            decider, reason, ..
+        })) => {
+            assert_eq!(decider, "rules");
+            assert_eq!(reason, super::super::HELD_DECISION_FAILED);
+        }
+        other => panic!("no refusal row for {}: {other:?}", gate.decision_key()),
+    }
 }

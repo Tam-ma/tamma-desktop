@@ -2,6 +2,11 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/foreign_env.rs"]
+mod foreign_env;
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
+
 use std::path::{Path, PathBuf};
 
 use tamma_decide::matrix::{
@@ -77,7 +82,7 @@ fn layout() -> Layout {
 
 impl Layout {
     fn ctx(&self, sandbox_verified: bool) -> MatchContext {
-        MatchContext::for_run(&self.wt)
+        walk_budget::for_run(&self.wt)
             .with_cwd(&self.wt)
             .with_home_dir(&self.home)
             .with_state_root(&self.state)
@@ -540,4 +545,11 @@ fn a_leading_equals_outside_quotes_is_an_expansion() {
     }
     let c = l.classify("printf '=ls' x", true);
     assert!(c.level <= 1, "{:?}", parts(&c));
+}
+
+/// Every other test here reads the same with every single-letter name set in this process's
+/// environment, as a CI job's `env:` may set `T`.
+#[test]
+fn the_tests_read_the_same_with_short_names_set() {
+    foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");
 }

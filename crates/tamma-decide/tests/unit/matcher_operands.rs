@@ -135,7 +135,8 @@ fn command_options_infer_review_visibility_and_environment_facts_unless_supplied
         ("kubectl get pods --namespace other", "env", None),
     ] {
         let argv: Vec<_> = command.split_whitespace().map(str::to_owned).collect();
-        let ctx = MatchContext::default();
+        let ctx =
+            MatchContext::default().with_inherited_env(crate::matrix::InheritedEnv::empty_known());
         let mut inferred = FactSet::new();
         infer_bash_facts(&argv[0], &argv, &ctx, &mut inferred);
         assert_eq!(inferred.get(key), expected, "{command}");
@@ -252,7 +253,9 @@ fn git_config_sources_contribute_fetch_and_push_aliases_in_order() {
         "[url \"https://example.org/global/\"]\npushInsteadOf = global:\n",
     )
     .unwrap();
-    let ctx = MatchContext::for_run(root.path()).with_walk_budget(Duration::from_secs(60));
+    let ctx = MatchContext::for_run(root.path())
+        .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
+        .with_walk_budget(Duration::from_secs(60));
     let mut vars: Vec<(String, String)> = [
         ("GIT_CONFIG_SYSTEM", system.to_str().unwrap()),
         ("GIT_CONFIG_GLOBAL", global.to_str().unwrap()),
@@ -302,7 +305,8 @@ fn git_config_sources_contribute_fetch_and_push_aliases_in_order() {
 fn a_commit_tail_requires_a_nonempty_list_of_matching_git_segments() {
     use super::{is_s1_trailing_commit_or_verified_push_run, MatchContext, SegmentSep};
     let root = tempfile::tempdir().unwrap();
-    let ctx = MatchContext::for_run(root.path());
+    let ctx = MatchContext::for_run(root.path())
+        .with_inherited_env(crate::matrix::InheritedEnv::empty_known());
     let cwd = Some(root.path().to_owned());
     for (commands, expected) in [
         (vec![], false),
@@ -561,7 +565,8 @@ fn worktree_metadata_resolves_a_missing_or_shared_git_directory() {
         }
         let info = super::resolve_git_repo_for_dir(
             &root.join("future/file"),
-            &super::MatchContext::default(),
+            &super::MatchContext::default()
+                .with_inherited_env(crate::matrix::InheritedEnv::empty_known()),
         )
         .unwrap();
         assert_eq!(info.git_dir, metadata);
@@ -579,6 +584,7 @@ fn interrupted_git_metadata_cache_still_reads_refs_remotes_and_the_index() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     let dir = tempfile::tempdir().unwrap();
     let ctx = super::MatchContext::default()
+        .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
         .with_home_dir(dir.path())
         .with_walk_budget(std::time::Duration::from_secs(30));
     let stop = catch_unwind(AssertUnwindSafe(|| {
@@ -632,7 +638,9 @@ fn interrupted_git_metadata_cache_still_reads_refs_remotes_and_the_index() {
     );
     for context in [
         &ctx,
-        &super::MatchContext::default().with_home_dir(dir.path()),
+        &super::MatchContext::default()
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
+            .with_home_dir(dir.path()),
     ] {
         assert_eq!(
             super::evaluate_configured_remote_url_risk(&info, Some("origin"), false, &env, context),
@@ -787,7 +795,11 @@ fn attached_and_separate_cosmetic_git_options_keep_the_same_status_request() {
         vec!["git", "-c", "core.quotePath=false", "status", "--short"],
     ] {
         let argv: Vec<_> = args.into_iter().map(str::to_owned).collect();
-        let peeled = super::peel_git_global_options(&argv, &super::MatchContext::default());
+        let peeled = super::peel_git_global_options(
+            &argv,
+            &super::MatchContext::default()
+                .with_inherited_env(crate::matrix::InheritedEnv::empty_known()),
+        );
         assert_eq!(peeled.argv, ["git", "status", "--short"]);
         assert!(!peeled.dangerous_config);
         assert!(peeled.inline_scripts.is_empty());
@@ -884,7 +896,8 @@ fn recursive_project_globs_return_files_at_each_depth_and_preserve_unmatched_nam
             ],
         ),
     ] {
-        let ctx = super::MatchContext::for_run(&base);
+        let ctx = super::MatchContext::for_run(&base)
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known());
         let resolved = super::ResolvedPath {
             path: base.join(pattern),
             raw_joined: base.join(pattern),
@@ -999,34 +1012,19 @@ fn a_run_without_a_project_folder_classifies_files_relative_to_the_run() {
     use super::{infer_path_scope, resolve_logical_path_for_ctx, MatchContext};
     let tmp = tempfile::tempdir().unwrap();
     let run = tamma_core::paths::canonicalize(tmp.path()).unwrap();
-    let mut ctx = MatchContext::for_run(&run);
+    let mut ctx =
+        MatchContext::for_run(&run).with_inherited_env(crate::matrix::InheritedEnv::empty_known());
     ctx.project_root = None;
     let readme = resolve_logical_path_for_ctx("README.md", Some(&run), &ctx);
     assert_eq!(infer_path_scope(&readme, &ctx), Some("run"));
 }
 
+/// With only `USERPROFILE` naming the shell's home, `CURL_HOME`, `WGETRC` and
+/// `XDG_CONFIG_HOME` in the context's environment point curl, wget and git at their files. The
+/// test process has none of them: a rule that read it would miss every one.
 #[test]
 fn project_tools_find_the_same_home_configuration_when_only_userprofile_is_set() {
     use super::super::local_hosts::{curlrc_paths, wgetrc_paths};
-    use std::{path::PathBuf, process::Command};
-
-    const CASE: &str = "TAMMA_TEST_MATCHER_HOME_CONFIG";
-    if let Some(root) = std::env::var_os(CASE) {
-        let home = PathBuf::from(root);
-        let curl = curlrc_paths(Some(&home), None);
-        assert_eq!(curl.first(), Some(&home.join("curl/.curlrc")));
-        let wget = wgetrc_paths(Some(&home), None, &[]);
-        assert_eq!(wget.last(), Some(&home.join("wget/options")));
-        let ctx = super::MatchContext::default();
-        let env = [("GIT_CONFIG_NOSYSTEM".to_owned(), "true".to_owned())];
-        let rules = super::load_global_git_url_rules(&env, &ctx);
-        assert!(!rules.failed_closed);
-        assert_eq!(
-            rules.instead_of,
-            [("team:".into(), "https://example.invalid/team/".into())]
-        );
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let home = tamma_core::paths::canonicalize(dir.path()).unwrap();
     let git = home.join("settings/git");
@@ -1036,20 +1034,25 @@ fn project_tools_find_the_same_home_configuration_when_only_userprofile_is_set()
         "[url \"https://example.invalid/team/\"]\ninsteadOf = team:\n",
     )
     .unwrap();
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "matrix::matcher::matcher_operands::project_tools_find_the_same_home_configuration_when_only_userprofile_is_set"])
-        .env(CASE,&home)
-        .env_remove("HOME")
-        .env("USERPROFILE",&home)
-        .env_remove("GIT_CONFIG_GLOBAL")
-        .env("CURL_HOME",home.join("curl"))
-        .env("WGETRC",home.join("wget/options"))
-        .env("XDG_CONFIG_HOME",home.join("settings"))
-        .output().unwrap();
-    let report = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && report.contains("1 passed"),
-        "{report}"
+    let inherited = super::InheritedEnv::from_vars([
+        ("USERPROFILE", home.as_os_str().to_owned()),
+        ("CURL_HOME", home.join("curl").into_os_string()),
+        ("WGETRC", home.join("wget/options").into_os_string()),
+        ("XDG_CONFIG_HOME", home.join("settings").into_os_string()),
+    ]);
+    let curl = curlrc_paths(Some(&home), None, &inherited).unwrap();
+    assert_eq!(curl.first(), Some(&home.join("curl/.curlrc")));
+    let wget = wgetrc_paths(Some(&home), None, &[], &inherited).unwrap();
+    assert_eq!(wget.last(), Some(&home.join("wget/options")));
+    let ctx = super::MatchContext::default()
+        .with_home_dir(&home)
+        .with_inherited_env(inherited);
+    let env = [("GIT_CONFIG_NOSYSTEM".to_owned(), "true".to_owned())];
+    let rules = super::load_global_git_url_rules(&env, &ctx);
+    assert!(!rules.failed_closed);
+    assert_eq!(
+        rules.instead_of,
+        [("team:".into(), "https://example.invalid/team/".into())]
     );
 }
 
@@ -1057,7 +1060,8 @@ fn project_tools_find_the_same_home_configuration_when_only_userprofile_is_set()
 fn folder_searches_pick_up_directories_created_after_the_first_lookup() {
     let tmp = tempfile::tempdir().unwrap();
     let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
-    let ctx = super::MatchContext::for_run(&base);
+    let ctx = super::MatchContext::for_run(&base)
+        .with_inherited_env(crate::matrix::InheritedEnv::empty_known());
     let docs = base.join("docs");
     let notes = docs.join("notes");
     let git = base.join(".git");
@@ -1098,7 +1102,8 @@ fn a_project_folder_alias_and_its_physical_path_place_an_ordinary_document_in_th
     symlink(&project, &alias).unwrap();
     let file = docs.join("intro.md");
     std::fs::write(&file, b"Notes").unwrap();
-    let ctx = super::MatchContext::for_run(&alias);
+    let ctx = super::MatchContext::for_run(&alias)
+        .with_inherited_env(crate::matrix::InheritedEnv::empty_known());
     assert!(!super::escapes_root_via_symlink(&file, &file, &alias, &ctx));
     assert!(!super::path_climbs_above_root(
         &docs, "intro.md", &alias, &ctx
@@ -1128,7 +1133,8 @@ fn ordinary_project_roots_can_be_read_before_and_after_their_paths_are_prepared(
 #[test]
 fn a_git_commit_with_file_redirection_is_distinguished_from_one_using_standard_streams() {
     let matrix = crate::matrix::shipped_matrix();
-    let ctx = super::MatchContext::default();
+    let ctx = super::MatchContext::default()
+        .with_inherited_env(crate::matrix::InheritedEnv::empty_known());
     for (line, commit_only) in [
         ("git commit -m draft", true),
         ("git commit -m draft < input.txt", false),
@@ -1174,6 +1180,7 @@ fn an_interrupted_folder_walk_still_applies_the_configured_entry_limit() {
     let matrix = crate::matrix::shipped_matrix();
     for (cap, expected) in [(0, Some("unknown")), (10, None)] {
         let ctx = super::MatchContext::for_run(&root)
+            .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
             .with_tree_walk_entry_cap(cap)
             .with_walk_budget(std::time::Duration::from_secs(5));
         let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1200,7 +1207,7 @@ fn separate_and_attached_split_string_options_keep_the_same_display_arguments() 
         assert!(stripped.argv.is_empty());
         let nested = stripped.nested_scripts.first().unwrap();
         assert_eq!(
-            super::shell_part_argvs(nested).unwrap(),
+            super::shell_part_argvs(nested, &super::InheritedEnv::empty_known()).unwrap(),
             std::slice::from_ref(&original)
         );
     }
@@ -1211,7 +1218,9 @@ fn a_directory_created_since_path_lookup_is_included_in_the_recursive_search_bud
     let dir = tempfile::tempdir().unwrap();
     let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
     let docs = root.join("docs");
-    let ctx = super::MatchContext::for_run(&root).with_tree_walk_entry_cap(0);
+    let ctx = super::MatchContext::for_run(&root)
+        .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
+        .with_tree_walk_entry_cap(0);
     assert!(ctx.cached_canonicalize(&docs).is_none());
     std::fs::create_dir(&docs).unwrap();
     let argv = ["grep", "-r", "intro", "docs"].map(str::to_owned);
@@ -1224,36 +1233,33 @@ fn a_directory_created_since_path_lookup_is_included_in_the_recursive_search_bud
         &super::ShippedLevels,
     )
     .unwrap();
-    assert_eq!(result.action_id, "shell.run");
+    assert_eq!(result.action_id, "unknown");
+    assert_eq!(result.level, crate::decision::ALWAYS_HUMAN);
 }
 
+/// With no home folder of its own, the context finds git's home settings through `HOME` in its
+/// environment. The test process's `HOME` is another folder: a rule that read it would miss them.
 #[test]
 fn the_repository_home_setting_is_consulted_for_a_project_without_local_hooks() {
-    use std::{path::PathBuf, process::Command};
-    const CASE: &str = "TAMMA_MATCHER_TEST_HOME_HOOK_SETTINGS";
-    if let Some(home) = std::env::var_os(CASE) {
-        let home = PathBuf::from(home);
-        let project = home.join("project");
-        std::fs::create_dir_all(project.join(".git")).unwrap();
-        let mut ctx = super::MatchContext::for_run(project);
-        ctx.home_dir = None;
-        assert!(!super::git_hooks_present(&ctx));
-        std::fs::write(
-            home.join(".gitconfig"),
-            "[core]\n hooksPath = custom-hooks\n",
-        )
-        .unwrap();
-        assert!(super::git_hooks_present(&ctx));
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact","matrix::matcher::matcher_operands::the_repository_home_setting_is_consulted_for_a_project_without_local_hooks"])
-        .env(CASE,dir.path()).env("HOME",dir.path()).env("GIT_CONFIG_NOSYSTEM","1")
-        .env("GIT_CONFIG_GLOBAL","").env_remove("GIT_CONFIG_COUNT").env_remove("GIT_CONFIG_PARAMETERS")
-        .env("XDG_CONFIG_HOME",dir.path().join("settings")).output().unwrap();
-    let log = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success() && log.contains("1 passed"), "{log}");
+    let home = dir.path();
+    let project = home.join("project");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    let mut ctx =
+        super::MatchContext::for_run(project).with_inherited_env(super::InheritedEnv::from_vars([
+            ("HOME", home.as_os_str().to_owned()),
+            ("GIT_CONFIG_NOSYSTEM", "1".into()),
+            ("GIT_CONFIG_GLOBAL", "".into()),
+            ("XDG_CONFIG_HOME", home.join("settings").into_os_string()),
+        ]));
+    ctx.home_dir = None;
+    assert!(!super::git_hooks_present(&ctx));
+    std::fs::write(
+        home.join(".gitconfig"),
+        "[core]\n hooksPath = custom-hooks\n",
+    )
+    .unwrap();
+    assert!(super::git_hooks_present(&ctx));
 }
 
 #[cfg(unix)]
@@ -1268,7 +1274,9 @@ fn a_read_folder_alias_for_a_regular_document_keeps_the_document_readable() {
     std::fs::create_dir(&docs).unwrap();
     std::fs::write(docs.join("notes.txt"), "Draft").unwrap();
     symlink("notes.txt", docs.join("latest.txt")).unwrap();
-    let ctx = super::MatchContext::for_run(&project).with_read_roots([docs.clone()]);
+    let ctx = super::MatchContext::for_run(&project)
+        .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
+        .with_read_roots([docs.clone()]);
     let m = crate::matrix::shipped_matrix();
     for file in ["latest.txt", "notes.txt"] {
         let result = super::classify_call(
@@ -1289,7 +1297,8 @@ fn when_only_a_run_root_is_known_the_activity_view_places_the_next_command_in_th
     let base = tamma_core::paths::canonicalize(dir.path()).unwrap();
     std::fs::create_dir(base.join("notes")).unwrap();
     std::fs::write(base.join("notes/draft.txt"), "Draft").unwrap();
-    let mut ctx = super::MatchContext::for_run(&base);
+    let mut ctx = super::MatchContext::for_run(&base)
+        .with_inherited_env(crate::matrix::InheritedEnv::empty_known());
     ctx.cwd = None;
     let step = super::classify_call_with_map(
         crate::matrix::shipped_matrix(),
@@ -1306,4 +1315,559 @@ fn when_only_a_run_root_is_known_the_activity_view_places_the_next_command_in_th
         .map(|p| (p.command.as_str(), p.action_id.as_str()))
         .collect();
     assert_eq!(parts, [("cd", "fs.read"), ("cat", "fs.read")]);
+}
+
+/// A fixed layout for the rules that read the shell's environment: a home with no settings of
+/// its own, a git checkout, and the files each variable may point a program at.
+/// A rule's name, the variables it is read with, and the one that changes it.
+type EnvRule = (&'static str, Vec<(String, String)>, (String, String));
+
+struct EnvRulesLayout {
+    home: std::path::PathBuf,
+    project: std::path::PathBuf,
+    /// Each rule: its name, the variables it is read with, and the one that changes it.
+    rules: Vec<EnvRule>,
+}
+
+fn env_rules_layout(dir: &std::path::Path) -> EnvRulesLayout {
+    let dir = tamma_core::paths::canonicalize(dir).unwrap();
+    let home = dir.join("home");
+    let project = dir.join("project");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::create_dir_all(project.join("sub")).unwrap();
+    std::fs::write(project.join("README.md"), "x\n").unwrap();
+    std::fs::write(
+        dir.join("global.cfg"),
+        "[url \"https://example.invalid/team/\"]\npushInsteadOf = team:\n[core]\nhooksPath = h\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("xdg/git")).unwrap();
+    std::fs::write(
+        dir.join("xdg/git/config"),
+        "[url \"https://example.invalid/xdg/\"]\ninsteadOf = xdg:\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("rgrc"), "--hidden\n").unwrap();
+    // A `sub` that `CDPATH` reaches before the project's own.
+    std::fs::create_dir_all(dir.join("away/sub")).unwrap();
+    std::fs::create_dir_all(dir.join("curl")).unwrap();
+    std::fs::write(dir.join("curl/.curlrc"), "proxy = http://127.0.0.1:9/\n").unwrap();
+    std::fs::write(dir.join("wgetrc"), "http_proxy = http://127.0.0.1:9/\n").unwrap();
+    let s = |p: std::path::PathBuf| p.to_str().unwrap().to_owned();
+    let var = |k: &str, v: String| (k.to_owned(), v);
+    let home_var = || {
+        vec![
+            var("HOME", s(home.clone())),
+            var("GIT_CONFIG_NOSYSTEM", "1".into()),
+        ]
+    };
+    let rules = vec![
+        (
+            "git url rules",
+            home_var(),
+            var("GIT_CONFIG_GLOBAL", s(dir.join("global.cfg"))),
+        ),
+        (
+            "git config parameters",
+            home_var(),
+            var("GIT_CONFIG_PARAMETERS", "'a.b=c'".into()),
+        ),
+        (
+            "xdg git config",
+            home_var(),
+            var("XDG_CONFIG_HOME", s(dir.join("xdg"))),
+        ),
+        (
+            "git hooks",
+            home_var(),
+            var("GIT_CONFIG_GLOBAL", s(dir.join("global.cfg"))),
+        ),
+        (
+            "rg config",
+            home_var(),
+            var("RIPGREP_CONFIG_PATH", s(dir.join("rgrc"))),
+        ),
+        (
+            "rg dotfiles guard",
+            home_var(),
+            var("RIPGREP_CONFIG_PATH", s(dir.join("rgrc"))),
+        ),
+        (
+            "curl home",
+            home_var(),
+            var("CURL_HOME", s(dir.join("curl"))),
+        ),
+        ("wgetrc", home_var(), var("WGETRC", s(dir.join("wgetrc")))),
+        ("cdpath", home_var(), var("CDPATH", s(dir.join("away")))),
+        ("short name", home_var(), var("T", "/etc".into())),
+    ];
+    EnvRulesLayout {
+        home,
+        project,
+        rules,
+    }
+}
+
+/// What rule `name` decides with `env` as the shell's environment.
+fn env_rule_decision(l: &EnvRulesLayout, name: &str, env: super::InheritedEnv) -> String {
+    use super::super::local_hosts::{
+        curlrc_paths, rc_paths_have_dangerous_directives, wgetrc_paths,
+    };
+    let ctx = super::MatchContext::for_run(&l.project)
+        .with_project_root(&l.project)
+        .with_home_dir(&l.home)
+        .with_log_fallbacks(false)
+        .with_inherited_env(env.clone());
+    let bash = |command: &str| {
+        let c = super::classify_call_with_map(
+            crate::matrix::shipped_matrix(),
+            &ctx,
+            &super::ToolCall::Bash {
+                command: command.to_owned(),
+            },
+            super::CommandMap::builtin_ref(),
+            &super::ShippedLevels,
+        );
+        format!("{} {}", c.action_id, c.level)
+    };
+    let no_system = [("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned())];
+    match name {
+        "git url rules" | "xdg git config" => {
+            let r = super::load_global_git_url_rules(&no_system, &ctx);
+            format!("{:?} {:?}", r.instead_of, r.push_instead_of)
+        }
+        "git config parameters" => super::load_global_git_url_rules(&no_system, &ctx)
+            .failed_closed
+            .to_string(),
+        "git hooks" => super::git_hooks_present(&ctx).to_string(),
+        "rg config" => {
+            let argv = ["rg", "x", l.home.to_str().unwrap()].map(str::to_owned);
+            super::walk_recursive_search_targets(
+                crate::matrix::shipped_matrix(),
+                &ctx,
+                "rg",
+                &argv,
+                false,
+                &super::ShippedLevels,
+            )
+            .map(|c| c.action_id)
+            .unwrap_or_default()
+        }
+        "rg dotfiles guard" => bash("rg x"),
+        "curl home" => rc_paths_have_dangerous_directives(
+            &curlrc_paths(Some(&l.home), None, &env).unwrap(),
+            super::super::local_hosts::curlrc_text_is_dangerous,
+        )
+        .to_string(),
+        "wgetrc" => rc_paths_have_dangerous_directives(
+            &wgetrc_paths(Some(&l.home), None, &[], &env).unwrap(),
+            super::super::local_hosts::wgetrc_text_is_dangerous,
+        )
+        .to_string(),
+        "cdpath" => bash("cd sub && cat README.md"),
+        "short name" => bash("T=README.md; cat \"$T\""),
+        other => panic!("{other}"),
+    }
+}
+
+/// Each rule that reads the shell's environment reads the context's: its variable there changes
+/// the decision. The test runs again in a child with every variable set in its own process
+/// environment, where the decisions must still differ: a rule that read the process would see
+/// its variable either way.
+#[test]
+fn each_environment_rule_reads_the_context_and_never_the_process() {
+    use std::process::Command;
+    const NAME: &str =
+        "matrix::matcher::matcher_operands::each_environment_rule_reads_the_context_and_never_the_process";
+    const CHILD: &str = "TAMMA_TEST_ENV_RULES_DIR";
+    let parent_dir;
+    let dir = match std::env::var_os(CHILD) {
+        Some(d) => std::path::PathBuf::from(d),
+        None => {
+            parent_dir = tempfile::tempdir().unwrap();
+            parent_dir.path().to_path_buf()
+        }
+    };
+    let l = env_rules_layout(&dir);
+    for (name, base, (k, v)) in &l.rules {
+        let without = super::InheritedEnv::from_vars(base.clone());
+        let mut vars = base.clone();
+        vars.push((k.clone(), v.clone()));
+        let with = super::InheritedEnv::from_vars(vars);
+        let (a, b) = (
+            env_rule_decision(&l, name, without),
+            env_rule_decision(&l, name, with),
+        );
+        assert_ne!(a, b, "{name}: {k} in the context changes nothing");
+    }
+    if std::env::var_os(CHILD).is_some() {
+        return;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", NAME, "--test-threads", "1"])
+        .env(CHILD, &dir);
+    for (_, base, (k, v)) in &l.rules {
+        child.envs(base.iter().cloned()).env(k, v);
+    }
+    let out = child.output().unwrap();
+    let log = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && log.contains("1 passed"),
+        "{log}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// An inherited `CDPATH` is looked up only for a bare relative folder: `cd .`, `cd ./sub` and
+/// `cd ../project/sub` go where they say, as the normalizer reads them, so they aren't pinned
+/// outside.
+#[test]
+fn an_inherited_cdpath_leaves_dot_folders_where_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = env_rules_layout(dir.path());
+    let away = l.project.parent().unwrap().join("away");
+    let base = vec![("HOME".to_owned(), l.home.to_str().unwrap().to_owned())];
+    let mut vars = base.clone();
+    vars.push(("CDPATH".to_owned(), away.to_str().unwrap().to_owned()));
+    let decide = |env: super::InheritedEnv, command: &str| {
+        let ctx = super::MatchContext::for_run(&l.project)
+            .with_project_root(&l.project)
+            .with_home_dir(&l.home)
+            .with_log_fallbacks(false)
+            .with_inherited_env(env);
+        let c = super::classify_call_with_map(
+            crate::matrix::shipped_matrix(),
+            &ctx,
+            &super::ToolCall::Bash {
+                command: command.to_owned(),
+            },
+            super::CommandMap::builtin_ref(),
+            &super::ShippedLevels,
+        );
+        format!("{} {}", c.action_id, c.level)
+    };
+    let without = || super::InheritedEnv::from_vars(base.clone());
+    let with = || super::InheritedEnv::from_vars(vars.clone());
+    for command in [
+        "cd . && rm -f x",
+        "cd ./sub && rm -f x",
+        "cd ../project/sub && rm -f x",
+        "cd .. && rm -f x",
+    ] {
+        assert_eq!(
+            decide(without(), command),
+            decide(with(), command),
+            "{command}"
+        );
+    }
+    // A bare folder is looked up in `CDPATH` first: it may be `away/sub`. A name that only
+    // starts with dots (`..x`) is a bare folder too.
+    std::fs::create_dir_all(l.project.join("..x")).unwrap();
+    for command in ["cd sub && rm -f x", "cd ..x && rm -f x"] {
+        assert_ne!(
+            decide(without(), command),
+            decide(with(), command),
+            "{command}"
+        );
+    }
+}
+
+/// The desktop's case (a shepherd ruling): the desktop has `GIT_CONFIG_GLOBAL` pointing at an
+/// empty config (`/dev/null` there), the agent's launch environment lacks it, so the shell may
+/// read `~/.gitconfig` after all and its `pushInsteadOf` rewrite counts. The empty config is a
+/// file the test makes: `/dev/null` names no file on Windows, and a path Tamma can't place
+/// fails closed there.
+#[test]
+fn a_value_only_the_desktop_has_is_weighed_with_its_absence() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tamma_core::paths::canonicalize(dir.path()).unwrap();
+    std::fs::write(
+        home.join(".gitconfig"),
+        "[url \"https://example.invalid/team/\"]\npushInsteadOf = team:\n",
+    )
+    .unwrap();
+    let empty = home.join("empty.cfg");
+    std::fs::write(&empty, "").unwrap();
+    let no_system = [("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned())];
+    let rules = |env| {
+        let ctx = super::MatchContext::for_run(&home)
+            .with_home_dir(&home)
+            .with_inherited_env(env);
+        super::load_global_git_url_rules(&no_system, &ctx).push_instead_of
+    };
+    let rewrite = [(
+        "team:".to_owned(),
+        "https://example.invalid/team/".to_owned(),
+    )];
+    assert_eq!(
+        rules(super::InheritedEnv::launched(
+            [("HOME", home.as_os_str())],
+            [("GIT_CONFIG_GLOBAL", empty.as_os_str())],
+        )),
+        rewrite
+    );
+    assert_eq!(
+        rules(super::InheritedEnv::from_vars([(
+            std::ffi::OsStr::new("GIT_CONFIG_GLOBAL"),
+            empty.as_os_str()
+        )])),
+        []
+    );
+}
+
+/// A context its builder never told the environment of knows nothing: a name may be inherited
+/// and no value can be relied on, so each rule fails closed.
+#[test]
+fn a_context_without_an_environment_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = env_rules_layout(dir.path());
+    let mut ctx = super::MatchContext::for_run(&l.project)
+        .with_project_root(&l.project)
+        .with_home_dir(&l.home)
+        .with_log_fallbacks(false);
+    assert_eq!(ctx.inherited_env.candidates("HOME"), None);
+    assert!(super::load_global_git_url_rules(&[], &ctx).failed_closed);
+    assert!(super::git_hooks_present(&ctx));
+    assert!(super::super::local_hosts::curlrc_has_dangerous_directives(
+        Some(&l.home),
+        None,
+        &ctx.inherited_env
+    ));
+    let classify = |ctx: &super::MatchContext, command: &str| {
+        let c = super::classify_call_with_map(
+            crate::matrix::shipped_matrix(),
+            ctx,
+            &super::ToolCall::Bash {
+                command: command.to_owned(),
+            },
+            super::CommandMap::builtin_ref(),
+            &super::ShippedLevels,
+        );
+        (c.action_id, c.level)
+    };
+    let unknown = classify(&ctx, "T=README.md; cat \"$T\"");
+    ctx = ctx.with_inherited_env(super::InheritedEnv::empty_known());
+    let local = classify(&ctx, "T=README.md; cat \"$T\"");
+    assert_eq!(local, ("fs.read".to_owned(), 0));
+    assert_ne!(unknown, local);
+}
+
+/// A value the shell may see that is not UTF-8 cannot be read as text; git reads it as bytes,
+/// so it fails closed rather than reading as unset.
+#[cfg(unix)]
+#[test]
+fn a_git_setting_that_is_not_utf8_fails_closed() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = tempfile::tempdir().unwrap();
+    let home = tamma_core::paths::canonicalize(dir.path()).unwrap();
+    for name in [
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_COUNT",
+    ] {
+        let ctx = super::MatchContext::for_run(&home)
+            .with_home_dir(&home)
+            .with_inherited_env(super::InheritedEnv::from_vars([(
+                std::ffi::OsString::from(name),
+                std::ffi::OsString::from_vec(vec![0xff]),
+            )]));
+        assert!(
+            super::load_global_git_url_rules(&[], &ctx).failed_closed,
+            "{name}"
+        );
+        // The command's own prefix sets it as text: that value is the one git reads.
+        let own = [
+            (name.to_owned(), String::new()),
+            ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+        ];
+        assert!(
+            !super::load_global_git_url_rules(&own, &ctx).failed_closed,
+            "{name}"
+        );
+    }
+}
+
+/// `env -i` and `env -u NAME` on the line: the command does not inherit what they remove, so a
+/// rule that reads the variable reads what the command sees. A `NAME=val` the line gives after
+/// them is read again; one it gave before `env -i` is gone. (The whole line's level cannot show
+/// it: any `env` option on a git command that reaches a remote is already 101.)
+#[test]
+fn a_variable_env_removes_is_not_read_for_the_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = tamma_core::paths::canonicalize(dir.path()).unwrap();
+    let config = base.join("global.cfg");
+    std::fs::write(
+        &config,
+        "[url \"https://example.invalid/team/\"]\ninsteadOf = team:\n",
+    )
+    .unwrap();
+    // Quoted for the shell: unquoted, a Windows path's `\` would be read as escapes, as the
+    // shell reads them.
+    let quoted = shlex::try_quote(config.to_str().unwrap())
+        .unwrap()
+        .into_owned();
+    let config = config.to_str().unwrap().to_owned();
+    let shell = super::InheritedEnv::from_vars([
+        ("GIT_CONFIG_GLOBAL", config.as_str()),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ]);
+    let rules = |line: &str| {
+        let argv = shlex::split(line).unwrap();
+        let stripped = super::strip_wrappers_argv(crate::matrix::shipped_matrix(), argv, None);
+        assert_eq!(stripped.argv[0], "git", "{line}");
+        let env = super::command_inherited_env(&stripped, &shell).unwrap_or_else(|| shell.clone());
+        let ctx = super::MatchContext::for_run(&base)
+            .with_home_dir(&base)
+            .with_inherited_env(env);
+        let mut cmd_env = stripped.env_assignments.clone();
+        cmd_env.push(("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()));
+        !super::load_global_git_url_rules(&cmd_env, &ctx)
+            .instead_of
+            .is_empty()
+    };
+    assert!(rules("git fetch team:x"));
+    assert!(rules("env -u OTHER git fetch team:x"));
+    for line in [
+        "env -u GIT_CONFIG_GLOBAL git fetch team:x",
+        "env --unset GIT_CONFIG_GLOBAL git fetch team:x",
+        "env --unset=GIT_CONFIG_GLOBAL git fetch team:x",
+        "env -uGIT_CONFIG_GLOBAL git fetch team:x",
+        "env -i git fetch team:x",
+        "env - git fetch team:x",
+        "env --ignore-environment git fetch team:x",
+        "env -0iv git fetch team:x",
+        "env -iu GIT_CONFIG_GLOBAL git fetch team:x",
+        &format!("GIT_CONFIG_GLOBAL={quoted} env -i git fetch team:x"),
+        &format!("GIT_CONFIG_GLOBAL={quoted} env -u GIT_CONFIG_GLOBAL git fetch team:x"),
+    ] {
+        assert!(!rules(line), "{line}");
+    }
+    for line in [
+        format!("env -i GIT_CONFIG_GLOBAL={quoted} git fetch team:x"),
+        format!("env -u GIT_CONFIG_GLOBAL GIT_CONFIG_GLOBAL={quoted} git fetch team:x"),
+    ] {
+        assert!(rules(&line), "{line}");
+    }
+}
+
+/// A value the line gives in the name's own spelling is what the program sees. On Windows,
+/// where `git_config_global` and `GIT_CONFIG_GLOBAL` are one variable, another spelling may be
+/// what it sees, or the inherited value may: both are weighed. Elsewhere it is another variable.
+#[test]
+fn a_line_value_overrides_by_the_platforms_spelling_rule() {
+    let env = super::InheritedEnv::from_vars([("GIT_CONFIG_GLOBAL", "/inherited")]);
+    let pairs = |p: &[(&str, &str)]| {
+        p.iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let values =
+        |line: &[(&str, &str)]| super::env_override_values(&pairs(line), "GIT_CONFIG_GLOBAL", &env);
+    let some = |v: &str| Some(v.to_owned());
+    assert_eq!(
+        values(&[("GIT_CONFIG_GLOBAL", "/x")]),
+        Some(vec![some("/x")])
+    );
+    assert_eq!(
+        values(&[("git_config_global", "/x"), ("GIT_CONFIG_GLOBAL", "/y")]),
+        Some(vec![some("/y")])
+    );
+    let other_spelling = values(&[("git_config_global", "/x")]);
+    if cfg!(windows) {
+        assert_eq!(other_spelling, Some(vec![some("/x"), some("/inherited")]));
+    } else {
+        assert_eq!(other_spelling, Some(vec![some("/inherited")]));
+    }
+}
+
+/// R6-P2-7: An incomplete sensitive-file walk (entry or time budget exhausted) MUST fail closed
+/// at ALWAYS_HUMAN (101) / `unknown`, NEVER lowering a 101 secret-bearing archive or search down
+/// to level 85 or 90.
+#[test]
+fn incomplete_sensitive_file_walk_never_lowers_level_below_always_human() {
+    const COMMANDS: [&str; 3] = ["tar -cf out.tar .", "rg --hidden KEY .", "grep -r KEY ."];
+    let dir = tempfile::tempdir().unwrap();
+    let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
+    for d in 0..30 {
+        let sub = root.join(format!("pkg-{d:02}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        for f in 0..100 {
+            std::fs::write(sub.join(format!("f_{f:02}.txt")), "x\n").unwrap();
+        }
+    }
+    let matrix = crate::matrix::shipped_matrix();
+    let map = super::CommandMap::builtin_ref();
+    // Nothing is inherited: an unknown environment alone could hold these commands at 101.
+    let known_env = crate::matrix::InheritedEnv::empty_known;
+
+    // Without the secret file, a finished walk leaves every one of these below 101, so the 101s
+    // below are the walk's.
+    for cmd in COMMANDS {
+        let ctx = super::MatchContext::for_run(&root)
+            .with_inherited_env(known_env())
+            .with_walk_budget(std::time::Duration::from_secs(30));
+        let cls = super::classify_call_with_map(
+            matrix,
+            &ctx,
+            &super::ToolCall::Bash {
+                command: cmd.to_owned(),
+            },
+            map,
+            &super::ShippedLevels,
+        );
+        assert!(
+            cls.level < crate::decision::ALWAYS_HUMAN,
+            "`{cmd}` with no secret file and a finished walk: {cls:?}"
+        );
+    }
+
+    // Secret file placed late in the tree (after 3,000 normal files).
+    std::fs::write(root.join("pkg-29/.env"), "API_KEY=secret\n").unwrap();
+
+    // Generous budget finds `.env` in `tar` -> `fs.read.secrets` (101).
+    let generous_ctx = super::MatchContext::for_run(&root)
+        .with_inherited_env(known_env())
+        .with_walk_budget(std::time::Duration::from_secs(30));
+    let tar_full = super::classify_call_with_map(
+        matrix,
+        &generous_ctx,
+        &super::ToolCall::Bash {
+            command: "tar -cf out.tar .".to_owned(),
+        },
+        map,
+        &super::ShippedLevels,
+    );
+    assert_eq!(
+        tar_full.level,
+        crate::decision::ALWAYS_HUMAN,
+        "generous tar walk should hit fs.read.secrets (101): {tar_full:?}"
+    );
+
+    // Exhausted walk (tiny entry cap or 1 ms walk cap) MUST STILL return ALWAYS_HUMAN (101),
+    // never lowering to shell.run (85) or 90.
+    for cmd in COMMANDS {
+        let tight_ctx = super::MatchContext::for_run(&root)
+            .with_inherited_env(known_env())
+            .with_tree_walk_entry_cap(50)
+            .with_walk_cap(std::time::Duration::from_millis(1));
+        let cls = super::classify_call_with_map(
+            matrix,
+            &tight_ctx,
+            &super::ToolCall::Bash {
+                command: cmd.to_owned(),
+            },
+            map,
+            &super::ShippedLevels,
+        );
+        assert_eq!(
+            cls.level,
+            crate::decision::ALWAYS_HUMAN,
+            "incomplete walk for `{cmd}` must fail closed at ALWAYS_HUMAN (101), got {} ({})",
+            cls.action_id,
+            cls.level
+        );
+    }
 }

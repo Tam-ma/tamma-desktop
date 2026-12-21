@@ -394,7 +394,10 @@ pub(crate) fn earlier_in_thread(
     let previous: Option<(String, String, String, Option<String>, i64)> = conn
         .query_row(
             "SELECT run_id, status, origin, work_workflow_id, updated_at_ms FROM requirements_runs
-             WHERE thread_id = ?1 AND project_id = ?2 AND run_id != ?3 AND started_at_ms <= ?4
+             WHERE project_id = ?2
+               AND (thread_id = ?1 OR (thread_id LIKE 'wf-%' AND ?1 LIKE 'wf-%'))
+               AND run_id != ?3
+               AND started_at_ms <= ?4
              ORDER BY started_at_ms DESC, run_id DESC LIMIT 1",
             params![row.thread_id, row.project_id, row.run_id, row.started_at_ms],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),

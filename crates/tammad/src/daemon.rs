@@ -824,6 +824,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
                 .map(|list| list.into_iter().map(std::path::PathBuf::from).collect())
                 .map_err(|e| tamma_workflows::WorkflowError::invalid(e.to_string()))
         }));
+        wf.set_repo_registry(threads.clone());
         wf.set_thread_switch_source(threads.clone());
         wf.set_project_host(Arc::new(crate::handoff_host::ThreadsHost {
             threads: threads.clone(),
@@ -1997,10 +1998,12 @@ pub(crate) fn limits_tick(state: &ServerState) -> LimitsTick {
         .is_some_and(|w| w.unprompted_work_allowed().unwrap_or(false));
     if !automation_on {
         hub.recheck_stale_without_model();
+        crate::ipc::usage::refresh_widget_snapshot_file(state);
         return LimitsTick::ReadsOnly;
     }
     hub.recheck_stale();
     crate::ipc::providers::resume_waiting_work(state, &hub);
+    crate::ipc::usage::refresh_widget_snapshot_file(state);
     LimitsTick::Full
 }
 

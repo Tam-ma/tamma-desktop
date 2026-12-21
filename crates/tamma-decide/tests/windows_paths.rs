@@ -6,6 +6,8 @@
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use std::path::PathBuf;
 
 use tamma_decide::matrix::{
@@ -45,7 +47,7 @@ impl Run {
     }
 
     fn ctx(&self) -> MatchContext {
-        MatchContext::for_run(&self.wt)
+        walk_budget::for_run(&self.wt)
             .with_cwd(&self.wt)
             .with_home_dir(&self.home)
     }

@@ -670,3 +670,71 @@ fn conditional_floor_cells_publish_both_outcomes_and_the_controlling_fact() {
         assert_eq!(local.otherwise, Auto);
     }
 }
+
+/// `Ambient` reads the variables a database CLI or kubectl would, through `host_disk`: a test's
+/// own environment covers it, and so does a reader gone offline.
+#[test]
+fn ambient_reads_the_environment_through_host_disk() {
+    use crate::matrix::host_disk::hermetic_env;
+    {
+        let _env = hermetic_env(&[]);
+        assert_eq!(Ambient::from_process(false), Ambient::default());
+    }
+    {
+        let _env = hermetic_env(&[("PGHOST", "x")]);
+        let ambient = Ambient::from_process(false);
+        assert!(ambient.db_env);
+        assert!(!ambient.kube_env);
+    }
+    {
+        let _env = hermetic_env(&[("MYSQL_HOST", "x"), ("KUBECONFIG", "/nowhere")]);
+        let ambient = Ambient::from_process(true);
+        assert!(ambient.db_env);
+        assert!(ambient.kube_env);
+        assert_eq!(ambient.current_context, None);
+    }
+}
+
+/// Offline, `Ambient` and the label store see no environment: no `PG*`, no `KUBECONFIG`, no home
+/// or state root to read from. `go_offline` holds for the whole process, so it runs in a child
+/// with those set in its real environment.
+#[test]
+#[allow(clippy::disallowed_types)]
+fn offline_the_floor_reads_no_environment() {
+    const NAME: &str = "env_floor::tests::offline_the_floor_reads_no_environment";
+    const CHILD: &str = "TAMMA_TEST_FLOOR_OFFLINE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        assert!(std::env::var_os("PGHOST").is_some());
+        assert!(Ambient::from_process(true).db_env);
+        assert!(state_root().is_some());
+        assert_eq!(discover_kube_contexts(), ["sample"]);
+        crate::matrix::host_disk::go_offline();
+        assert_eq!(Ambient::from_process(true), Ambient::default());
+        assert_eq!(state_root(), None);
+        assert_eq!(discover_kube_contexts(), Vec::<String>::new());
+        assert_eq!(discover_ssh_hosts(), Vec::<String>::new());
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("kube"),
+        "contexts:\n- name: sample\ncurrent-context: sample\n",
+    )
+    .unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--test-threads", "1"])
+        .env(CHILD, "1")
+        .env("PGHOST", "db.invalid")
+        .env("KUBECONFIG", home.path().join("kube"))
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env(tamma_core::paths::TAMMA_HOME_ENV, home.path())
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && log.contains("1 passed"),
+        "{log}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

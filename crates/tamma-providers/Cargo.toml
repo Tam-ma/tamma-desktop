@@ -38,6 +38,10 @@ toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
+[features]
+# Test harnesses only; never enabled by the daemon or Desktop.
+test-fixtures = []
+
 [dev-dependencies]
 tamma-core = { workspace = true, features = ["test-fixtures"] }
 tamma-agy-usage = { workspace = true, features = ["test-fixtures"] }

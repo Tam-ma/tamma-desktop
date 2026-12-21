@@ -9,11 +9,15 @@
 //! the run's tests started, is the last test (#580).
 #![allow(clippy::disallowed_types, clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/foreign_env.rs"]
+mod foreign_env;
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use std::path::PathBuf;
 
 use tamma_decide::matrix::{
-    classify_call, classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels,
-    ToolCall, DIAL_DEFAULT_V2,
+    classify_call, classify_call_with_map, shipped_matrix, CommandMap, ShippedLevels, ToolCall,
+    DIAL_DEFAULT_V2,
 };
 
 struct Layout {
@@ -65,7 +69,7 @@ fn classify(l: &Layout, line: &str) -> (String, u8) {
         .replace("{SCRATCH}", &l.scratch.to_string_lossy().replace('\\', "/"))
         .replace("{WT}", &l.wt.to_string_lossy().replace('\\', "/"))
         .replace("\\n", "\n");
-    let ctx = MatchContext::for_run(&l.wt)
+    let ctx = walk_budget::for_run(&l.wt)
         .with_cwd(&l.wt)
         .with_home_dir(&l.home)
         .with_state_root(&l.state)
@@ -222,7 +226,7 @@ fn local_servers_are_within_the_default_dial() {
     let scratch = state.join("worktrees/scratch/01a24d7a-5ce2");
     std::fs::create_dir_all(&wt).unwrap();
     std::fs::create_dir_all(&scratch).unwrap();
-    let ctx = MatchContext::for_run(&wt)
+    let ctx = walk_budget::for_run(&wt)
         .with_cwd(&wt)
         .with_home_dir(&home)
         .with_state_root(&state)
@@ -242,4 +246,12 @@ fn local_servers_are_within_the_default_dial() {
         "net.listen.local is level {} and the default dial is {DIAL_DEFAULT_V2}: a local server asks",
         c.level
     );
+}
+
+/// Every other test here reads the same with every single-letter name set in this process's
+/// environment, as a CI job's `env:` may set `T`: the classifier reads only the environment
+/// a test gives it.
+#[test]
+fn the_tests_read_the_same_with_short_names_set() {
+    foreign_env::rerun_with_short_names_set("the_tests_read_the_same_with_short_names_set");
 }

@@ -38,6 +38,9 @@ pub mod codes {
     pub const NOT_REPO_ROOT: &str = "PROJECT.NOT_REPO_ROOT";
     pub const FOLDER_REFUSED: &str = "PROJECT.FOLDER_REFUSED";
     pub const GIT_UNREADABLE: &str = "PROJECT.GIT_UNREADABLE";
+    pub const REPO_OUTSIDE_PROJECT: &str = "PROJECT.REPO_OUTSIDE";
+    /// The project, or its folder, is no longer there.
+    pub const PROJECT_GONE: &str = "PROJECT.GONE";
     pub const NOT_MERGEABLE: &str = "THREAD.NOT_MERGEABLE";
     pub const APPROVAL_STATE: &str = "THREAD.APPROVAL_NOT_PENDING";
     pub const CONCURRENCY: &str = "THREAD.ROLE_CONCURRENCY";
@@ -65,6 +68,10 @@ pub mod codes {
     pub const IMPORT_CONFLICT: &str = "IMPORT.EXPORT_ID_CONFLICT";
     pub const IMPORT_COLLISION: &str = "IMPORT.ID_COLLISION";
 }
+
+/// The field with the names of nested repositories that stopped a merge or a removal. Only for
+/// Tamma Desktop on this computer: whoever answers anything else takes it out.
+pub const NESTED: &str = "nested_repositories";
 
 impl ThreadsError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
@@ -158,10 +165,13 @@ impl From<tamma_git::GitError> for ThreadsError {
             "internal git error".to_owned()
         };
         // A blocked secret keeps its own code and counts (never a name).
-        let data = match &e {
+        let mut data = match &e {
             tamma_git::GitError::SecretBlocked(b) => b.data(),
             _ => json!({"code": codes::WORKSPACE}),
         };
+        if let Some(nested) = e.nested() {
+            data[NESTED] = json!(nested);
+        }
         ThreadsError::new(e.code(), message).with_data(data)
     }
 }
@@ -177,6 +187,19 @@ impl From<tamma_providers::HubError> for ThreadsError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The names go in their own field, for whoever answers to show or take out; the message,
+    /// which can reach a model, has none.
+    #[test]
+    fn a_merge_refused_for_nested_repositories_names_them_in_the_data_only() {
+        let nested = vec!["vendored".into()];
+        let e = ThreadsError::from(tamma_git::GitError::ParentNested(nested));
+        assert!(!e.message.contains("vendored"), "{}", e.message);
+        assert_eq!(
+            e.data.unwrap(),
+            json!({"code": codes::WORKSPACE, (NESTED): "\"vendored\""})
+        );
+    }
 
     #[test]
     fn merging_details_reserves_the_machine_code() {

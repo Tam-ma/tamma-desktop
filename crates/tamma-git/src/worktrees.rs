@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GitError, Result};
-use crate::hygiene;
 use crate::registry::{validate_workflow_id, CheckoutMode, Ownership, WorktreeRecord};
 use crate::repo_lock::{RepoGuard, RepoIdentity};
-use crate::runner::{split_nul, Git};
+use crate::runner::{rel_path, split_nul, Git};
+use crate::{hygiene, nested};
 use crate::{FailPoint, Workspace};
 
 /// Prefix of managed branches.
@@ -71,6 +71,98 @@ pub struct MergeBack {
     pub message: Option<String>,
 }
 
+/// A checkout's index file as it was, to put back when a commit doesn't happen.
+struct SavedIndex {
+    path: PathBuf,
+    /// `None`: there was no index yet.
+    file: Option<(Vec<u8>, std::fs::Metadata)>,
+}
+
+impl SavedIndex {
+    fn read(git: &Git, checkout: &Path) -> Result<Self> {
+        use std::io::Read;
+        let path = git
+            .cmd(checkout)
+            .args(["rev-parse", "--path-format=absolute", "--git-path", "index"])
+            .run()?
+            .text();
+        let path = PathBuf::from(path);
+        let file = match std::fs::File::open(&path) {
+            Ok(mut f) => {
+                let meta = f.metadata()?;
+                let mut bytes = Vec::new();
+                f.read_to_end(&mut bytes)?;
+                Some((bytes, meta))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(SavedIndex { path, file })
+    }
+
+    /// Replaces the index the way git does: written to `index.lock`, then renamed, so it never
+    /// races another git. Its time is kept too: git compares it with the files' times to tell
+    /// which it must read again.
+    fn restore(&self) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut lock = self.path.clone().into_os_string();
+        lock.push(".lock");
+        let mut new = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)?;
+        let replaced = (|| {
+            let Some((bytes, meta)) = &self.file else {
+                return match std::fs::remove_file(&self.path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                    _ => Ok(false),
+                };
+            };
+            new.write_all(bytes)?;
+            new.set_modified(meta.modified()?)?;
+            new.set_permissions(meta.permissions())?;
+            Ok(true)
+        })();
+        drop(new);
+        let cleanup_lock = || {
+            #[cfg(windows)]
+            if let Ok(m) = std::fs::metadata(&lock) {
+                let mut p = m.permissions();
+                if p.readonly() {
+                    // Windows-only: clears the DOS readonly attribute before unlinking our lockfile.
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    p.set_readonly(false);
+                    let _ = std::fs::set_permissions(&lock, p);
+                }
+            }
+            std::fs::remove_file(&lock)
+        };
+        match replaced {
+            Ok(true) => match std::fs::rename(&lock, &self.path) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let _ = cleanup_lock();
+                    Err(e)
+                }
+            },
+            Ok(false) => cleanup_lock(),
+            Err(e) => {
+                let _ = cleanup_lock();
+                Err(e)
+            }
+        }
+    }
+}
+
+/// What makes a checkout dirty ([`Workspace::dirt`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dirt {
+    /// Changes in the checkout itself.
+    Own,
+    /// Only in these repositories nested in it (see [`nested::changed`]).
+    Nested(Vec<PathBuf>),
+}
+
 /// What [`Workspace::land_local_into_root`] did with the project root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootUpdate {
@@ -106,6 +198,8 @@ pub enum RootBlock {
     OperationInProgress,
     /// A tracked file has staged or unstaged changes.
     UncommittedChanges,
+    /// A repository nested in the root holds changes, or can't be checked safely.
+    NestedChanges,
     /// The branch moved on: it is not an ancestor of the work.
     NotFastForward,
     /// Untracked or ignored files would be overwritten.
@@ -125,7 +219,7 @@ impl RootBlock {
             RootBlock::CheckedOutElsewhere => "checked_out_elsewhere",
             RootBlock::NotOnBranch => "not_on_branch",
             RootBlock::OperationInProgress => "operation_in_progress",
-            RootBlock::UncommittedChanges => "uncommitted_changes",
+            RootBlock::UncommittedChanges | RootBlock::NestedChanges => "uncommitted_changes",
             RootBlock::NotFastForward => "not_fast_forward",
             RootBlock::UntrackedInTheWay => "untracked_in_the_way",
             RootBlock::SubmoduleOrTypeChange => "submodule_or_type_change",
@@ -134,7 +228,8 @@ impl RootBlock {
         }
     }
 
-    /// What blocked it, for the person. Never names files.
+    /// What blocked it. Never names files: it is stored with the run, which events and models
+    /// read. Tamma Desktop asks for the names (`workflow.nested_changes`).
     pub fn reason(self) -> &'static str {
         match self {
             RootBlock::CheckedOutElsewhere => "the branch is checked out in another worktree",
@@ -143,6 +238,10 @@ impl RootBlock {
                 "a merge, rebase or cherry-pick is in progress in the project folder"
             }
             RootBlock::UncommittedChanges => "the project folder has uncommitted changes",
+            RootBlock::NestedChanges => {
+                "a repository nested in the project folder has uncommitted changes or can't be \
+                 checked safely"
+            }
             RootBlock::NotFastForward => "not a fast-forward: the target branch moved on",
             RootBlock::UntrackedInTheWay => {
                 "untracked files in the project folder would be overwritten"
@@ -184,6 +283,154 @@ pub struct CreateRequest {
     /// Ignored when `repo_path` is itself a managed worktree: stacked work keeps its local base.
     #[serde(default)]
     pub start_from_origin: bool,
+}
+
+/// How [`Workspace::create_with`] makes a checkout.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CreateOptions<'a> {
+    /// The folder the repository must be inside: its top folder and its Git directory.
+    pub inside: Option<&'a Path>,
+    /// A new generation (`generation`, verified commit id), as [`Workspace::create_revision`].
+    pub revision: Option<(i64, &'a str)>,
+    /// The folder the setup command is read from; the checkout's own repository when `None`.
+    pub setup_root: Option<&'a Path>,
+}
+
+/// A checkout's repository as checked: the Git that runs pinned to it, and the on-disk
+/// identity and content it was checked with (its top folder, Git directory and common
+/// directory, the Git directory's `commondir` file and `HEAD`).
+struct LockedRepo {
+    git: Git,
+    pins: Vec<crate::registry::DirPin>,
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+    /// The Git directory's `HEAD` as read when checked.
+    head: Vec<u8>,
+}
+
+impl LockedRepo {
+    /// The repository discovered again from its canonical top folder: it must be the one
+    /// first checked (same top folder, common directory and id) and inside `root`, Git
+    /// directory included. Run before the origin fetch and again under the repository lock,
+    /// before any write. Every later Git call runs with `--git-dir` and `--work-tree` set to
+    /// what was checked, and with `GIT_DIR` and `GIT_COMMON_DIR` set to the checked Git and
+    /// common directories, so Git neither looks for a repository again nor reads a
+    /// `commondir` file.
+    fn discover(git: &Git, first: &RepoIdentity, root: &Path) -> Result<LockedRepo> {
+        let refuse = |why: &str| {
+            GitError::UnsafePath(format!(
+                "the repository changed after it was checked: {why}"
+            ))
+        };
+        let (again, git_dir) = RepoIdentity::discover_with_git_dir(git, &first.toplevel)
+            .map_err(|_| refuse("it is no longer a Git checkout"))?;
+        if again.toplevel != first.toplevel
+            || again.common_dir != first.common_dir
+            || again.repo_id != first.repo_id
+        {
+            return Err(refuse("Git resolves it to another repository"));
+        }
+        repository_inside(&again, root)?;
+        path_inside(&git_dir, root)?;
+        let pins = [&again.toplevel, &git_dir, &again.common_dir]
+            .into_iter()
+            .map(|p| crate::registry::DirPin::capture(p))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| refuse("a link or a file is in its path"))?;
+        let head = plain_file(&git_dir.join("HEAD"))
+            .ok_or_else(|| refuse("its HEAD is not a plain file"))?;
+        let flag = |name: &str, p: &Path| {
+            let mut s = std::ffi::OsString::from(name);
+            s.push(tamma_core::paths::simplified(p));
+            s
+        };
+        let locked = LockedRepo {
+            git: git
+                .with_defaults([
+                    flag("--git-dir=", &git_dir),
+                    flag("--work-tree=", &again.toplevel),
+                ])
+                .pinned_to(&git_dir, &again.common_dir),
+            pins,
+            git_dir,
+            common_dir: again.common_dir,
+            head,
+        };
+        locked.still_pinned()?;
+        Ok(locked)
+    }
+
+    /// The checked folders are still the same directories, at the same symlink-free paths,
+    /// and the Git directory still names the checked common directory: its `commondir` file
+    /// (absent when the two are one folder) resolves to it, and its `HEAD` is unchanged. A
+    /// folder or `.git` swapped since, or a `commondir` written into it, is refused.
+    ///
+    /// Git itself never reads `commondir` here (`GIT_COMMON_DIR` is set). What remains is a
+    /// folder swapped at the same path between this check and Git opening it, which the Git
+    /// command line cannot close: it takes paths, not open directories. On Unix the pins are
+    /// the folders' device and inode; elsewhere they are the canonical paths only (TAM-129).
+    fn still_pinned(&self) -> Result<()> {
+        let refuse = |why: &str| {
+            GitError::UnsafePath(format!(
+                "the repository changed after it was checked: {why}"
+            ))
+        };
+        if !self.pins.iter().all(|p| p.verify().is_some()) {
+            return Err(refuse("a folder was replaced"));
+        }
+        let commondir = self.git_dir.join("commondir");
+        let named = match std::fs::symlink_metadata(&commondir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(self.git_dir.clone()),
+            Err(_) => None,
+            Ok(_) => plain_file(&commondir).and_then(|text| {
+                let text = String::from_utf8(text).ok()?;
+                let named = Path::new(text.trim_end_matches(['\n', '\r']));
+                std::fs::canonicalize(self.git_dir.join(named)).ok()
+            }),
+        };
+        if named.as_deref() != Some(self.common_dir.as_path()) {
+            return Err(refuse("its Git directory names another common directory"));
+        }
+        if plain_file(&self.git_dir.join("HEAD")).as_deref() != Some(self.head.as_slice()) {
+            return Err(refuse("its HEAD changed"));
+        }
+        Ok(())
+    }
+}
+
+/// The bytes of `path` when it is a plain file (not a link).
+fn plain_file(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
+fn path_inside(path: &Path, root: &Path) -> Result<()> {
+    let refuse = || GitError::UnsafePath("the repository is not inside the project folder".into());
+    let canonical = |p: &Path| tamma_core::paths::canonicalize(p).map_err(|_| refuse());
+    if canonical(path)?.starts_with(canonical(root)?) {
+        Ok(())
+    } else {
+        Err(refuse())
+    }
+}
+
+/// Refuses a repository whose top folder or common directory is not inside `root`. A folder
+/// swapped for a link, or a `.git` file pointing elsewhere, is seen here: the identity is what
+/// Git resolved, canonicalized again.
+fn repository_inside(repo: &RepoIdentity, root: &Path) -> Result<()> {
+    let refuse = || GitError::UnsafePath("the repository is not inside the project folder".into());
+    let canonical = |p: &Path| tamma_core::paths::canonicalize(p).map_err(|_| refuse());
+    let root = canonical(root)?;
+    if canonical(&repo.toplevel)?.starts_with(&root)
+        && canonical(&repo.common_dir)?.starts_with(&root)
+    {
+        Ok(())
+    } else {
+        Err(refuse())
+    }
 }
 
 /// `worktree.remove` options.
@@ -248,6 +495,27 @@ impl Workspace {
     ) -> Result<WorktreeRecord> {
         let (rec, _) = self.create_checkout(req, &req.workflow_id, None)?;
         self.start_setup(rec, setup_root)
+    }
+
+    /// The one entry point for a checkout made by the worktree flow: [`Self::create`],
+    /// [`Self::create_revision`] or [`Self::create_with_setup_root`] as `opts` say, and, when
+    /// `opts.inside` is set, refused with [`GitError::UnsafePath`] unless the repository's top
+    /// folder, common directory and Git directory are all inside that folder (canonical,
+    /// checked on the identity Git reports, before the origin fetch and again under the
+    /// repository lock). Nothing is written before the first check; the fetch and every Git
+    /// call after it run pinned to the checked directories.
+    pub fn create_with(
+        &self,
+        req: &CreateRequest,
+        opts: CreateOptions<'_>,
+    ) -> Result<WorktreeRecord> {
+        let name = match opts.revision {
+            Some((generation, _)) => format!("{}-g{generation}", req.workflow_id),
+            None => req.workflow_id.clone(),
+        };
+        let (rec, project_root) =
+            self.create_checkout_inside(req, &name, opts.revision.map(|r| r.1), opts.inside)?;
+        self.start_setup(rec, opts.setup_root.unwrap_or(&project_root))
     }
 
     /// Lands `new` on the local branch `base` without writing in any checkout. When no working
@@ -376,20 +644,17 @@ impl Workspace {
         {
             return blocked(RootBlock::OperationInProgress);
         }
-        // Submodule `ignore` settings must not hide a dirty submodule.
         let status = self
             .git
             .cmd(root)
-            .args([
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=no",
-                "--ignore-submodules=untracked",
-            ])
+            .args(["status", "--porcelain=v1", "-z", "--untracked-files=no"])
             .run()?;
+        // An edit inside a submodule counts too, whatever the `ignore` settings say.
         if !status.stdout.is_empty() {
             return blocked(RootBlock::UncommittedChanges);
+        }
+        if nested::has_changes(&self.git, root, false)? {
+            return blocked(RootBlock::NestedChanges);
         }
         // Edits to assume-unchanged (lowercase tag) or skip-worktree (`S`) files do not show in
         // status, so any such entry counts as uncommitted.
@@ -554,20 +819,56 @@ impl Workspace {
         name: &str,
         revision: Option<&str>,
     ) -> Result<(WorktreeRecord, PathBuf)> {
+        self.create_checkout_inside(req, name, revision, None)
+    }
+
+    fn create_checkout_inside(
+        &self,
+        req: &CreateRequest,
+        name: &str,
+        revision: Option<&str>,
+        inside: Option<&Path>,
+    ) -> Result<(WorktreeRecord, PathBuf)> {
         validate_workflow_id(&req.workflow_id)?;
         let repo = RepoIdentity::discover(&self.git, &req.repo_path)?;
+        // The first check, before any network I/O: top folder, common directory and Git
+        // directory inside `root`, and a Git pinned to them for the fetch.
+        let checked = match inside {
+            Some(root) => Some(LockedRepo::discover(&self.git, &repo, root)?),
+            None => None,
+        };
         let stacked = self.read(|m| {
             m.worktrees
                 .iter()
                 .any(|w| same_path(&w.worktree_path, &repo.toplevel))
         });
-        // Network I/O happens before the repository lock is taken.
+        if let (Some(hook), Some(_)) = (&self.config.before_origin_fetch, inside) {
+            (hook.0)();
+        }
+        // Network I/O happens before the repository lock is taken, pinned to what was checked:
+        // a folder swapped since is refused, and the fetch writes nowhere else.
         let origin = if req.start_from_origin && !stacked && revision.is_none() {
-            self.fetch_origin_default(&repo.toplevel)
+            match &checked {
+                Some(checked) => {
+                    checked.still_pinned()?;
+                    self.fetch_origin_default(&checked.git, &repo.toplevel)
+                }
+                None => self.fetch_origin_default(&self.git, &repo.toplevel),
+            }
         } else {
             None
         };
+        if let (Some(hook), Some(_)) = (&self.config.before_locked_inside_check, inside) {
+            (hook.0)();
+        }
         let _guard = self.locks.lock(&repo);
+        // Again under the lock: a folder or `.git` swapped while origin was fetched is refused
+        // before any branch or worktree is written, and Git is pinned to what was checked.
+        let locked = match inside {
+            Some(root) => Some(LockedRepo::discover(&self.git, &repo, root)?),
+            None => None,
+        };
+        let git = locked.as_ref().map_or(&self.git, |l| &l.git);
 
         if let Some(existing) = self.read(|m| {
             m.worktrees
@@ -585,11 +886,7 @@ impl Workspace {
 
         let fetched = origin.and_then(|(remote, branch)| {
             let remote_ref = format!("refs/remotes/{remote}/{branch}");
-            let oid = self
-                .git
-                .resolve_commit(&repo.toplevel, &remote_ref)
-                .ok()?
-                .oid;
+            let oid = git.resolve_commit(&repo.toplevel, &remote_ref).ok()?.oid;
             Some((format!("refs/heads/{branch}"), oid))
         });
         let started_from_origin = fetched.is_some();
@@ -603,16 +900,15 @@ impl Workspace {
                         "A revision needs a commit and a named base branch".into(),
                     ));
                 }
-                self.git
-                    .cmd(&repo.toplevel)
+                git.cmd(&repo.toplevel)
                     .args(["check-ref-format", &req.base_ref])
                     .run()?;
-                let r = self.git.resolve_commit(&repo.toplevel, revision)?;
+                let r = git.resolve_commit(&repo.toplevel, revision)?;
                 (Some(req.base_ref.clone()), r.oid)
             }
             (None, Some((branch, oid))) => (Some(branch), oid),
             (None, None) => {
-                let r = self.git.resolve_commit(&repo.toplevel, &req.base_ref)?;
+                let r = git.resolve_commit(&repo.toplevel, &req.base_ref)?;
                 (r.full_ref, r.oid)
             }
         };
@@ -626,8 +922,7 @@ impl Workspace {
         let branch_short = format!("{MANAGED_BRANCH_PREFIX}{name}");
         let branch_full = format!("refs/heads/{branch_short}");
         if req.mode == CheckoutMode::Branch {
-            let exists = self
-                .git
+            let exists = git
                 .cmd(&repo.toplevel)
                 .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
                 .arg(&branch_full)
@@ -642,6 +937,9 @@ impl Workspace {
         std::fs::create_dir_all(self.layout.repo_dir(&repo.repo_id))?;
 
         let common_dir_pin = crate::registry::DirPin::capture(&repo.common_dir);
+        // Not pinned: these reads look at the main checkout, a different folder, and keep the
+        // pin only when it resolves to this repository's common dir and id; a mismatch drops
+        // it, it never writes.
         let original_checkout_pin = common_dir_pin.as_ref().and_then(|cd_pin| {
             let entries = self.git_worktrees(&cd_pin.path).ok()?;
             let main = entries.first()?;
@@ -691,7 +989,7 @@ impl Workspace {
         })?;
 
         let reason = format!("tamma-op:{}", record.operation_id);
-        let mut cmd = self.git.cmd(&repo.toplevel).args([
+        let mut cmd = git.cmd(&repo.toplevel).args([
             "worktree",
             "add",
             "--lock",
@@ -702,11 +1000,14 @@ impl Workspace {
             CheckoutMode::Branch => cmd.args(["-b", branch_short.as_str()]),
             CheckoutMode::Detached => cmd.arg("--detach"),
         };
-        let added = cmd
-            .arg("--end-of-options")
-            .arg(&path)
-            .arg(&resolved_oid)
-            .run();
+        let cmd = cmd.arg("--end-of-options").arg(&path).arg(&resolved_oid);
+        if let (Some(hook), Some(_)) = (&self.config.before_worktree_add, &locked) {
+            (hook.0)();
+        }
+        let added = match &locked {
+            Some(locked) => locked.still_pinned().and_then(|()| cmd.run()),
+            None => cmd.run(),
+        };
         if let Err(e) = added {
             // Git did not register a checkout; drop the intent. A partially created directory
             // is removed only when it is empty.
@@ -721,12 +1022,19 @@ impl Workspace {
             return Err(GitError::FailPoint("after_worktree_add"));
         }
 
+        // The new checkout is read through its own `.git` file (not the pinned Git); the
+        // repository's worktree list through the pinned one.
         let head = self.git.head(&path)?;
         // What its commits, merges and pushes are checked against later, taken before any
         // agent works in it. Without it, the checkout must have the plain layout and no
         // guarded settings of its own.
         let repo_state = crate::repo_guard::snapshot(&self.git, &path).ok();
-        let entries = self.git_worktrees(&repo.toplevel)?;
+        let entries = parse_worktree_porcelain(
+            &git.cmd(&repo.toplevel)
+                .args(["worktree", "list", "--porcelain", "-z"])
+                .run()?
+                .stdout,
+        );
         let registered = entries.iter().find(|e| same_path(&e.path, &path));
         let verified = head.as_deref() == Some(resolved_oid.as_str())
             && registered.is_some_and(|e| match req.mode {
@@ -764,16 +1072,15 @@ impl Workspace {
     /// Fetches the remote's default branch: `origin`, else the only remote; the default comes
     /// from `refs/remotes/<remote>/HEAD`, else `main`, else `master`. `None` when there is no
     /// remote or every fetch failed.
-    fn fetch_origin_default(&self, repo: &Path) -> Option<(String, String)> {
-        let remotes = self.git.cmd(repo).arg("remote").run().ok()?.text();
+    fn fetch_origin_default(&self, git: &Git, repo: &Path) -> Option<(String, String)> {
+        let remotes = git.cmd(repo).arg("remote").run().ok()?.text();
         let remotes: Vec<&str> = remotes.lines().filter(|l| !l.is_empty()).collect();
         let remote = match remotes.as_slice() {
             [only] => *only,
             many => *many.iter().find(|r| **r == "origin")?,
         }
         .to_owned();
-        let head = self
-            .git
+        let head = git
             .cmd(repo)
             .args(["symbolic-ref", "--quiet"])
             .arg(format!("refs/remotes/{remote}/HEAD"))
@@ -791,10 +1098,7 @@ impl Workspace {
         };
         candidates
             .into_iter()
-            .find(|branch| {
-                self.fetch_remote_branch(&self.git, repo, &remote, branch)
-                    .is_ok()
-            })
+            .find(|branch| self.fetch_remote_branch(git, repo, &remote, branch).is_ok())
             .map(|branch| (remote, branch))
     }
 
@@ -1210,10 +1514,13 @@ impl Workspace {
             .iter()
             .any(|e| same_path(&e.path, &rec.worktree_path));
         if registered {
-            if !opts.force && self.is_dirty(&rec.worktree_path)? {
-                return Err(GitError::Dirty {
-                    path: rec.worktree_path.clone(),
-                });
+            if !opts.force {
+                if let Some(dirt) = self.dirt(&rec.worktree_path)? {
+                    return Err(GitError::Dirty {
+                        path: rec.worktree_path.clone(),
+                        nested: matches!(dirt, Dirt::Nested(_)),
+                    });
+                }
             }
             if keep_branch {
                 self.ensure_head_is_held(&rec)?;
@@ -1431,6 +1738,10 @@ impl Workspace {
                         .into(),
                 ));
             }
+            let nested = nested::changed(pg, parent, false)?;
+            if !nested.is_empty() {
+                return Err(GitError::ParentNested(nested));
+            }
         }
         let target = if parent_git.is_some() {
             parent_branch.as_str()
@@ -1510,55 +1821,70 @@ impl Workspace {
         })
     }
 
-    /// `git add -A` and a commit of everything in a delegated child's checkout (on `branch`),
-    /// through the staged-secret guard, with no hook. What `add -A` would stage is checked by
+    /// Stages (as `git add -A`) and commits everything in a delegated child's checkout
+    /// (on `branch`), through the staged-secret guard, with no hook. What `add -A` would stage is checked by
     /// name before anything is staged (a secret file is never read or hashed), and the staged
     /// set again before the commit: a secret is unstaged again and nothing is committed. The
     /// commit is checked after; a secret then, or a commit that failed after moving the
-    /// branch, is taken back and unstaged.
+    /// branch, is taken back, and the index is put back as it was.
     fn commit_child(&self, git: &Git, child: &Path, branch: &str) -> Result<()> {
         let empty = self.empty_hooks_dir()?;
-        // Nothing stays committed either way; the unstage is best effort. Before the first
-        // commit there is no `HEAD` to reset to: the index is emptied instead.
-        let unstage = |head: Option<&str>| {
-            let args: &[&str] = if head.is_some() {
-                &["reset", "-q"]
-            } else {
-                &["read-tree", "--empty"]
-            };
-            let _ = git.cmd(child).args(args).run();
-        };
         hygiene::guard(&hygiene::pending(git, child)?, hygiene::Guarded::Commit)?;
         let before = hygiene::head_commit(git, child)?;
-        git.cmd(child).args(["add", "-A", "--", "."]).run()?;
-        // Then exactly what is staged (something may have appeared since).
-        let staged = hygiene::staged(git, child)
+        // Whatever stops the commit, the index goes back to what it was, not to `HEAD`: the
+        // agent may have staged a version that is nowhere else. Nothing stays committed either
+        // way, so this is best effort.
+        let index = SavedIndex::read(git, child)?;
+        let unstage = || {
+            if let Err(error) = index.restore() {
+                tracing::warn!(%error, "the index was not put back after a failed commit");
+            }
+        };
+        // A failed `git add` can leave part of the changes staged: the next commit made in the
+        // checkout must not record them. After it, exactly what is staged is checked (something
+        // may have appeared since).
+        let staged = nested::stage(git, child, None, nested::Stage::All)
+            .and_then(|()| hygiene::staged(git, child))
             .and_then(|set| hygiene::guard(&set, hygiene::Guarded::Commit));
         if let Err(e) = staged {
-            unstage(before.as_deref());
+            unstage();
             return Err(e);
         }
+        // The index goes back even when the commit cannot be taken back; that error is returned.
         let take_back = |now: Option<String>| -> Result<()> {
-            if let Some(now) = now.filter(|n| Some(n.as_str()) != before.as_deref()) {
-                hygiene::undo_commit(git, child, branch, &now, before.as_deref(), &empty)?;
-            }
-            unstage(before.as_deref());
-            Ok(())
+            let undone = match now.filter(|n| Some(n.as_str()) != before.as_deref()) {
+                Some(now) => {
+                    hygiene::undo_commit(git, child, branch, &now, before.as_deref(), &empty)
+                }
+                None => Ok(()),
+            };
+            unstage();
+            undone
         };
-        let after = match hygiene::commit_index_as(
+        let committed = match hygiene::commit_index_as(
             git,
             child,
             "Commit delegated thread changes",
             hygiene::Hooks::Off { empty_dir: &empty },
             true,
-        )? {
-            hygiene::Ran::Done(after) => after,
-            hygiene::Ran::Failed(_) => {
-                // Its output can name files: it stays here.
-                take_back(hygiene::head_commit(git, child)?)?;
-                return Err(GitError::Conflict(
-                    "The delegated thread's changes could not be committed".into(),
-                ));
+        ) {
+            Ok(hygiene::Ran::Done(after)) => Ok(after),
+            // Its output can name files: it stays here.
+            Ok(hygiene::Ran::Failed(_)) => Err(GitError::Conflict(
+                "The delegated thread's changes could not be committed".into(),
+            )),
+            Err(e) => Err(e),
+        };
+        let after = match committed {
+            Ok(after) => after,
+            Err(e) => {
+                // Failed or errored, the commit may have been made: it is taken back if `HEAD`
+                // can still be read, and the index goes back either way.
+                match hygiene::head_commit(git, child) {
+                    Ok(now) => take_back(now)?,
+                    Err(_) => unstage(),
+                }
+                return Err(e);
             }
         };
         let checked = hygiene::range_changes(git, child, before.as_deref(), &after)
@@ -1584,7 +1910,7 @@ impl Workspace {
         }
         let repo = RepoIdentity::discover(&self.git, &rec.worktree_path)?;
         // Network I/O happens before the repository lock is taken.
-        let Some((remote, branch)) = self.fetch_origin_default(&repo.toplevel) else {
+        let Some((remote, branch)) = self.fetch_origin_default(&self.git, &repo.toplevel) else {
             return Ok(false);
         };
         let oid = self
@@ -1650,33 +1976,38 @@ impl Workspace {
         }
     }
 
-    /// Whether the checkout contains tracked or non-ignored untracked changes.
+    /// Whether the checkout contains tracked or non-ignored untracked changes, in repositories
+    /// nested in it too.
     pub fn is_dirty(&self, worktree: &Path) -> Result<bool> {
+        Ok(self.dirt(worktree)?.is_some())
+    }
+
+    /// What makes [`Workspace::is_dirty`] true, for a message that can name it.
+    pub fn dirt(&self, worktree: &Path) -> Result<Option<Dirt>> {
         let out = self
             .git
             .cmd(worktree)
             .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
             .run()?;
-        if out.stdout.is_empty() {
-            return Ok(false);
-        }
-        let linked = self.linked_dep_entries_for(worktree);
-        if linked.is_empty() {
-            return Ok(true);
-        }
+        let linked = if out.stdout.is_empty() {
+            Vec::new()
+        } else {
+            self.linked_dep_entries_for(worktree)
+        };
         for entry in split_nul(&out.stdout) {
             let Some(rest) = entry.strip_prefix(b"?? ") else {
-                return Ok(true);
+                return Ok(Some(Dirt::Own));
             };
             let rel = String::from_utf8_lossy(rest);
             let is_managed_link = linked.iter().any(|e| e == rel.as_ref())
                 && std::fs::symlink_metadata(worktree.join(rel.as_ref()))
                     .is_ok_and(|m| m.file_type().is_symlink());
             if !is_managed_link {
-                return Ok(true);
+                return Ok(Some(Dirt::Own));
             }
         }
-        Ok(false)
+        let nested = nested::changed(&self.git, worktree, true)?;
+        Ok((!nested.is_empty()).then_some(Dirt::Nested(nested)))
     }
 
     /// Commits `(ahead, behind)` of `HEAD` relative to `base_oid`.
@@ -1935,20 +2266,6 @@ pub fn parse_worktree_porcelain(bytes: &[u8]) -> Vec<GitWorktreeEntry> {
     entries
 }
 
-/// Path equality that tolerates aliases (canonicalizes when both exist).
-/// A repository-relative path from Git's `-z` output.
-fn rel_path(raw: &[u8]) -> PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        PathBuf::from(std::ffi::OsStr::from_bytes(raw))
-    }
-    #[cfg(not(unix))]
-    {
-        PathBuf::from(String::from_utf8_lossy(raw).into_owned())
-    }
-}
-
 /// True when the directory `rel` under `root` holds a file or symlink, at any depth, that is
 /// not in `deleted`.
 fn holds_kept_files(
@@ -2095,5 +2412,28 @@ mod tests {
         assert!(capped.approximate);
 
         assert!(dir_size_excluding_git(&root.join("missing"), MAX_SIZE_WALK_ENTRIES).is_none());
+    }
+
+    #[test]
+    fn saved_index_restore_cleans_up_lock_when_rename_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target_dir = tmp.path().join("index");
+        std::fs::create_dir(&target_dir).unwrap();
+        std::fs::write(target_dir.join("keep"), b"x").unwrap();
+        let sample = tmp.path().join("sample");
+        std::fs::write(&sample, b"saved").unwrap();
+        let meta = std::fs::metadata(&sample).unwrap();
+
+        let saved = SavedIndex {
+            path: target_dir.clone(),
+            file: Some((b"saved".to_vec(), meta)),
+        };
+        assert!(saved.restore().is_err());
+        let mut lock = target_dir.into_os_string();
+        lock.push(".lock");
+        assert!(
+            !std::path::Path::new(&lock).exists(),
+            "index.lock leaked after rename failure"
+        );
     }
 }

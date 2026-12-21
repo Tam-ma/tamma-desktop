@@ -307,6 +307,14 @@ pub enum StageDef {
         stage_id: String,
         op: crate::repo_hygiene::LocalOp,
     },
+    /// A step of a shared local flow (see [`crate::shared_flows`]): one primitive action with
+    /// the parameters the flow definition gives it. The action enforces its own floors.
+    Action {
+        stage_id: String,
+        action: String,
+        #[serde(default)]
+        params: Value,
+    },
 }
 
 impl StageDef {
@@ -317,7 +325,8 @@ impl StageDef {
             StageDef::Implement { stage_id, .. }
             | StageDef::VisualVerify { stage_id, .. }
             | StageDef::Effect { stage_id, .. }
-            | StageDef::Local { stage_id, .. } => stage_id,
+            | StageDef::Local { stage_id, .. }
+            | StageDef::Action { stage_id, .. } => stage_id,
         }
     }
 
@@ -326,6 +335,9 @@ impl StageDef {
         match self {
             StageDef::Lifecycle { .. } => false,
             StageDef::Local { op, .. } => op.mutating(),
+            StageDef::Action { action, .. } => {
+                crate::shared_flows::primitive(action).is_none_or(|p| p.mutating)
+            }
             _ => true,
         }
     }
@@ -342,6 +354,8 @@ impl StageDef {
             StageDef::VisualVerify { .. } => crate::visual_verify::ACTION_VISUAL_VERIFY.into(),
             StageDef::Effect { action_key, .. } => action_key.clone(),
             StageDef::Local { op, .. } => op.action_key().into(),
+            StageDef::Action { action, .. } => crate::shared_flows::primitive(action)
+                .map_or_else(|| format!("shared-flow:{action}"), |p| p.action_key.into()),
         }
     }
 
@@ -375,7 +389,7 @@ impl StageDef {
             }
             StageDef::VisualVerify { .. } => crate::visual_verify::VISUAL_VERIFY_EXECUTOR.into(),
             StageDef::Effect { .. } => "forge".into(),
-            StageDef::Local { .. } => "Tamma".into(),
+            StageDef::Local { .. } | StageDef::Action { .. } => "Tamma".into(),
         }
     }
 }
@@ -433,7 +447,7 @@ impl WorkflowDefinition {
                         add(r, &mut roles);
                     }
                 }
-                StageDef::Effect { .. } | StageDef::Local { .. } => {}
+                StageDef::Effect { .. } | StageDef::Local { .. } | StageDef::Action { .. } => {}
             }
         }
         // The design step for interface work joins a run before code is written.
@@ -445,7 +459,17 @@ impl WorkflowDefinition {
 }
 
 pub(crate) fn local_only(stages: &[StageDef]) -> bool {
-    !stages.is_empty() && stages.iter().all(|s| matches!(s, StageDef::Local { .. }))
+    !stages.is_empty()
+        && stages
+            .iter()
+            .all(|s| matches!(s, StageDef::Local { .. } | StageDef::Action { .. }))
+}
+
+/// Whether `wf` is driven by Tamma AI (Full/Cloud mode), where Brain alone owns forks,
+/// retries, gates and verdicts and Desktop must never invoke local Jev `WorkflowFork`s (D15-2b).
+fn is_cloud_workflow(wf: &WorkflowRow) -> bool {
+    wf.definition_id.starts_with("tamma-ai.")
+        || wf.graph.iter().any(|s| matches!(s, StageDef::Cloud { .. }))
 }
 
 /// A versioned catalog entry.
@@ -483,6 +507,7 @@ fn lc(
             subject: None,
             refs: ReferenceSets::default(),
             settle: None,
+            skill: None,
         }),
         review_of: None,
     }
@@ -534,6 +559,7 @@ fn diagnose_spec(stage_id: &str, n: u32, plan_stage: &str, test_spec_stage: &str
         subject: None,
         refs: ReferenceSets::default(),
         settle: None,
+        skill: None,
     }
 }
 
@@ -698,18 +724,27 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             version: 1,
             title: "Triage an issue".into(),
             description: "Classify and route one issue (read-only).".into(),
-            stages: vec![lc("triage", K::TriageDecision, "triager", "triage-issue", "Classify the issue and decide its disposition.", &[], 0)],
+            stages: vec![lc("triage", K::TriageDecision, "orchestrator", "triage-issue", "Classify the issue and decide its disposition.", &[], 0)],
             deliverable_stage: Some("triage".into()),
         },
         crate::repo_hygiene::definition(),
         crate::git_commit_push::definition(),
         crate::status_answer::definition(),
     ]
+    .into_iter()
+    .chain(crate::local_catalog::definitions())
+    .collect()
 }
 
 pub fn definition(id: &str) -> Option<WorkflowDefinition> {
     if id == crate::status_answer::DEFINITION_ALIAS {
         return Some(crate::status_answer::definition());
+    }
+    if id == "adl.repo-hygiene" {
+        return Some(crate::repo_hygiene::definition());
+    }
+    if id == "adl.git-commit-push" {
+        return Some(crate::git_commit_push::definition());
     }
     if let Some(playbook @ ("issue-to-pr" | "bugfix-fast" | "parallel-feature")) =
         id.strip_prefix("tamma-ai.")
@@ -752,6 +787,30 @@ pub struct WorkflowRow {
     pub occurrence_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl WorkflowRow {
+    /// The flow sub-thread this workflow executes in (D15-6b).
+    /// Top-level flows own a flow sub-thread (`workflow_id`); nested child flows reuse their
+    /// parent flow's single sub-thread and never spawn an extra sub-thread.
+    pub fn flow_thread_id(&self) -> &str {
+        self.params["flow_thread_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.workflow_id)
+    }
+
+    /// Parent workflow id when this workflow runs nested inside another flow.
+    pub fn parent_workflow_id(&self) -> Option<&str> {
+        self.params["parent_workflow_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Whether this workflow runs nested inside a parent flow's sub-thread.
+    pub fn is_nested_flow(&self) -> bool {
+        self.parent_workflow_id().is_some()
+    }
 }
 
 const SELECT_WORKFLOW: &str =
@@ -1956,6 +2015,11 @@ fn sub_thread_waiting_on(
     failure: Option<&Value>,
     waiting_on: Option<&str>,
 ) -> Result<()> {
+    // D15-6b: nested flows execute inside their parent flow's single sub-thread and never
+    // spawn or mutate separate sub-threads.
+    if wf.is_nested_flow() {
+        return Ok(());
+    }
     let id = format!("{}:{}", wf.workflow_id, stage.id());
     let mut payload = json!({
         "subThreadId": id,
@@ -2146,9 +2210,10 @@ fn stage_actor(stage: &StageDef) -> (&'static str, Option<&str>) {
         // developer), each named on its own turns, so the stage names none.
         StageDef::Implement { .. } => ("agent", None),
         StageDef::Cloud { .. } => ("cloud", None),
-        StageDef::VisualVerify { .. } | StageDef::Effect { .. } | StageDef::Local { .. } => {
-            ("tamma", None)
-        }
+        StageDef::VisualVerify { .. }
+        | StageDef::Effect { .. }
+        | StageDef::Local { .. }
+        | StageDef::Action { .. } => ("tamma", None),
     }
 }
 
@@ -2371,6 +2436,10 @@ pub(crate) struct StartParams {
     /// command it then ends not done instead of waiting on the person's card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     person: Option<bool>,
+    /// Parent workflow id when this flow runs nested inside a running parent flow (D15-6b).
+    /// Nested child flows execute inside their parent's single sub-thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_workflow_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2452,27 +2521,15 @@ impl Workflows {
         self.start_workflow(raw, principal, true, None)
     }
 
-    /// A start a Tamma turn makes on its own (#529): refused, in the start's own transaction,
-    /// while `thread` has an open requirements run, so a reply sent while that run works
-    /// never starts a second flow beside it. A person's "new request" never comes here.
-    pub(crate) fn start_unless_requirements_open(
+    /// Starts the shared flow `flow`, from the definitions the caller provided;
+    /// [`crate::Workflows::shared_flow_run`] is its only caller.
+    pub(crate) fn start_shared_flow(
         &self,
         raw: Value,
         principal: &str,
-        thread: &str,
+        flow: WorkflowDefinition,
     ) -> Result<Value> {
-        self.start_workflow(raw, principal, true, Some(thread))
-    }
-
-    /// [`Self::workflow_start`] refused the same way while `thread` has an open requirements
-    /// run: an issue a Tamma turn takes on (`issue.work`, #529).
-    pub(crate) fn workflow_start_unless_requirements_open(
-        &self,
-        raw: Value,
-        principal: &str,
-        thread: &str,
-    ) -> Result<Value> {
-        self.start_workflow(raw, principal, false, Some(thread))
+        self.start_workflow(raw, principal, false, Some(flow))
     }
 
     fn start_workflow(
@@ -2480,9 +2537,18 @@ impl Workflows {
         raw: Value,
         principal: &str,
         approved_proposal: bool,
-        unless_open_on: Option<&str>,
+        shared_flow: Option<WorkflowDefinition>,
     ) -> Result<Value> {
         let mut p: StartParams = parse(raw)?;
+        // A shared flow starts only through `workflow.shared.run`, which checks its trigger and
+        // its rule; no other start (a person's, a turn's, a schedule's) can run one.
+        if shared_flow.is_none() && self.shared_flows().knows(&p.definition_id) {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                "WORKFLOW.SHARED_FLOW.START",
+                "A shared flow starts only through workflow.shared.run.",
+            ));
+        }
         p.context = p.context.map(|context| context.sanitize_and_bound());
         // The chat's settled questions come only from the Orchestrator's own read of the
         // person's messages (an approved or automated start). A direct start's caller (a CLI,
@@ -2493,7 +2559,11 @@ impl Workflows {
             }
         }
         let normalized = serde_json::to_value(&p)?;
-        let def = definition(&p.definition_id).ok_or_else(|| {
+        let def = match shared_flow {
+            Some(flow) => Some(flow),
+            None => definition(&p.definition_id),
+        };
+        let def = def.ok_or_else(|| {
             WorkflowError::coded(
                 tamma_core::ErrorCode::InvalidParams,
                 "WORKFLOW.DEFINITION.UNKNOWN",
@@ -2504,6 +2574,7 @@ impl Workflows {
             ("issue_id", &p.issue_id),
             ("project_id", &p.project_id),
             ("repo_id", &p.repo_id),
+            ("parent_workflow_id", &p.parent_workflow_id),
         ] {
             if let Some(v) = v {
                 stable_id(field, v)?;
@@ -2680,6 +2751,10 @@ impl Workflows {
                 p.visual_verify = Some(config["visual_verify"].clone());
             }
         }
+        if let Some(visual_verify) = &p.visual_verify {
+            crate::visual_verify::preview_start_budget(visual_verify)
+                .map_err(WorkflowError::invalid)?;
+        }
         if let Some(url) = &p.preview_url {
             if url.len() > 2048
                 || url.chars().any(char::is_control)
@@ -2725,13 +2800,23 @@ impl Workflows {
                     return Ok((previous["workflow_id"].as_str().unwrap_or_default().to_owned(), Some(previous)));
                 }
             }
-            if let Some(thread) = unless_open_on {
-                let project_id = p.project_id.as_deref().unwrap_or("default");
-                crate::requirements::driver::refuse_if_requirements_open(tx, project_id, thread)?;
-            }
             let workflow_id = format!("wf-{}", new_id());
             let issue_id = p.issue_id.clone().unwrap_or_else(|| format!("local-{}", new_id()));
             let project_id = p.project_id.clone().unwrap_or_else(|| "default".into());
+            // D15-6b: top-level flows get their own flow sub-thread (`workflow_id`); nested
+            // child flows inherit and stay inside their parent flow's single sub-thread.
+            let flow_thread_id = match &p.parent_workflow_id {
+                Some(parent_id) => {
+                    let parent = load_workflow(tx, parent_id)?;
+                    if parent.project_id != project_id {
+                        return Err(WorkflowError::invalid(
+                            "Parent workflow belongs to another project.",
+                        ));
+                    }
+                    parent.flow_thread_id().to_owned()
+                }
+                None => workflow_id.clone(),
+            };
             let mut params = json!({
                 "repo_id": p.repo_id, "repo_path": repo_path, "base_ref": p.base_ref,
                 "test_command": p.test_command, "lint_command": p.lint_command, "build_command": p.build_command,
@@ -2740,7 +2825,11 @@ impl Workflows {
                 "started_by": principal, "confirmed_commands": confirmed, "captures_chat_inputs": true,
                 "requirements": requirements_run.as_ref().map(|run_id| json!({"state": "gathering", "run_id": run_id})),
                 "person": p.person,
+                "flow_thread_id": flow_thread_id,
             });
+            if let Some(parent_id) = &p.parent_workflow_id {
+                params["parent_workflow_id"] = json!(parent_id);
+            }
             if let Some(context) = &p.context {
                 params["supplied_context"] = json!(context);
             }
@@ -2780,7 +2869,11 @@ impl Workflows {
             }
             let mut started = json!({
                 "definition_version": def.version, "dry_run": wf.dry_run, "started_by": principal, "stages": stages.len(),
+                "flowThreadId": wf.flow_thread_id(),
             });
+            if let Some(parent_id) = wf.parent_workflow_id() {
+                started["parentWorkflowId"] = json!(parent_id);
+            }
             if let Some(record) = &design_skip {
                 started["design_step"] = record.clone();
             }
@@ -2861,6 +2954,42 @@ impl Workflows {
         self.tx(|tx| self.sync_coding_sub_thread(tx, workflow_id))
     }
 
+    /// `workflow.nested_changes {workflow_id}`: which nested repositories keep a finished run's
+    /// work from landing in the project folder (`project`), or its checkout from being removed
+    /// after the merge (`checkout`). **Local Desktop session only**: the run's own record, which
+    /// events and models read, says that there are some and never which. Looked up now, so a
+    /// repository dealt with since is gone from it. `null`: none.
+    pub fn workflow_nested_changes(&self, raw: Value) -> Result<Value> {
+        let p: WorkflowRef = parse(raw)?;
+        let wf = self.read(|c| load_workflow(c, &p.workflow_id))?;
+        let Some(ws) = &self.cfg.ports.workspace else {
+            return Ok(json!({"project": null, "checkout": null}));
+        };
+        let names = |folder: &std::path::Path, untracked: bool| -> Result<Option<String>> {
+            let nested = tamma_git::nested::changed(ws.git(), folder, untracked)
+                .map_err(WorkflowError::from_git)?;
+            Ok((!nested.is_empty()).then(|| tamma_git::nested::names(&nested)))
+        };
+        let merge = wf.outputs.get("merge").unwrap_or(&Value::Null);
+        // The same check as landing: tracked edits only.
+        let blocked =
+            merge["root_fast_forward"]["blocked_by"] == tamma_git::RootBlock::NestedChanges.code();
+        let project = match wf.params["repo_path"].as_str() {
+            Some(repo) if blocked => names(std::path::Path::new(repo), false)?,
+            _ => None,
+        };
+        let checkout = if wf.status == "completed" || merge["merged"] == true {
+            existing_checkout(ws, &wf).map_err(WorkflowError::from_git)?
+        } else {
+            None
+        };
+        let checkout = match checkout {
+            Some(rec) if rec.worktree_path.exists() => names(&rec.worktree_path, true)?,
+            _ => None,
+        };
+        Ok(json!({"project": project, "checkout": checkout}))
+    }
+
     /// `workflow.status`. `waiting_on` says what a waiting run waits on (`person`, `coding`, or
     /// `stalled`: its coding run stopped on a failed call and nothing runs it, until
     /// `workflow.resume` starts it again) and `coding` the state of its active coding or debug
@@ -2899,6 +3028,7 @@ impl Workflows {
                             StageDef::VisualVerify { .. } => "visual_verify",
                             StageDef::Effect { .. } => "effect",
                             StageDef::Local { .. } => "local",
+                            StageDef::Action { .. } => "action",
                         },
                         "action_key": s.action_key(),
                         "state": state,
@@ -2941,6 +3071,7 @@ impl Workflows {
                     };
                     Some(json!({
                         "run_id": req_row.run_id,
+                        "thread_id": req_row.thread_id,
                         "status": req_row.status,
                         "phase": req_row.phase,
                         "stage": req_row.stage,
@@ -2956,6 +3087,10 @@ impl Workflows {
                 None => None,
             };
             let mut v = serde_json::to_value(&wf)?;
+            v["flow_thread_id"] = json!(wf.flow_thread_id());
+            if let Some(parent_id) = wf.parent_workflow_id() {
+                v["parent_workflow_id"] = json!(parent_id);
+            }
             v["waiting_on"] = json!(waiting_on(&wf, !tasks.is_empty(), coding.as_ref()));
             v["coding"] = json!(coding);
             if let Some(req) = requirements {
@@ -3063,7 +3198,7 @@ impl Workflows {
                 .collect();
             let count = 1 + stages.len();
             let root = json!({
-                "thread_id": wf.workflow_id,
+                "thread_id": wf.flow_thread_id(),
                 "workflow_id": wf.workflow_id,
                 "kind": "workflow",
                 "role_id": wf.definition_id,
@@ -3184,8 +3319,17 @@ impl Workflows {
                     "waiting_on": waiting_on(w, tasks, coding.as_ref()), "coding": coding,
                 }));
             }
+            // The shared flows the host provided are listed too, each once, at the version a
+            // start runs; a plain start refuses them.
+            // One that runs inside a checkout is not a run, so it is left out.
+            let shared = self.shared_flows();
+            let as_runs = shared
+                .all_startable()
+                .into_iter()
+                .filter(|f| f.runs == crate::shared_flows::Runs::Workflow);
             let definitions: Vec<Value> = catalog()
                 .into_iter()
+                .chain(as_runs.map(crate::shared_flows::SharedFlow::definition))
                 .map(|d| json!({"id": d.id, "version": d.version, "title": d.title, "description": d.description, "stages": d.stages.iter().map(StageDef::id).collect::<Vec<_>>()}))
                 .collect();
             Ok(json!({"workflows": rows, "definitions": definitions}))
@@ -3890,6 +4034,9 @@ impl Workflows {
         stage: &StageDef,
         error: &WorkflowError,
     ) -> Result<Option<(&'static str, String)>> {
+        if is_cloud_workflow(wf) {
+            return Ok(None);
+        }
         use crate::decision::{
             DecisionCounts, ForkAsk, ForkFacts, WorkflowFork, CHOICE_ASK_PERSON, CHOICE_REPAIR,
             CHOICE_RETRY,
@@ -5378,7 +5525,14 @@ impl Workflows {
         // A local step runs no model and changes nothing without its own approval step.
         let gated = match gated {
             None if matches!(stage, StageDef::Local { .. }) => None,
-            None => self.tutorial_hold(wf, stage.id())?,
+            // A shared flow's step runs no model either; a mutating one asks through its
+            // action's own gate.
+            None => match &stage {
+                StageDef::Action {
+                    stage_id, action, ..
+                } => self.shared_flow_gate(wf, stage_id, action)?,
+                _ => self.tutorial_hold(wf, stage.id())?,
+            },
             held => held,
         };
         // Open points in the approved requirements: the person answers them before planning,
@@ -5650,6 +5804,11 @@ impl Workflows {
                     self.run_effect(wf, stage_id, action_key)?
                 }
                 StageDef::Local { stage_id, op } => self.run_local(wf, stage_id, *op)?,
+                StageDef::Action {
+                    stage_id,
+                    action,
+                    params,
+                } => self.run_shared_action(wf, stage_id, action, params)?,
             }
         };
         let now = self.now();
@@ -7530,6 +7689,938 @@ impl Workflows {
             Ok(())
         })
     }
+}
+
+/// Metadata for a pre-execution tool call held outside a step's `allowed_tools` allowlist
+/// and decided by the orchestrator's rules engine (< 100 ms, no model call).
+#[derive(Debug, Clone)]
+pub struct HeldToolCall<'a> {
+    /// Step name / stage id (e.g. `"plan"`, `"review"`, `"design"`).
+    pub step: &'a str,
+    /// Canonical tool call name (safe label, never raw untrusted arguments; e.g. `"Edit"`, `"Bash"`).
+    pub tool_call: &'a str,
+    /// Action key mapped from the tool call (e.g. `"tool:file_write"`, `"shell.run.local"`).
+    pub action_key: &'a str,
+    /// Concrete classified level when narrower than the catalog default.
+    pub level: Option<u8>,
+    /// Explicit refusal reason when local security bounds already deny the call (e.g. secret
+    /// files, outside worktree, blocked sites): still audited with `decider: "rules"` and
+    /// `decisionMs`, and denied immediately without escalating.
+    pub hard_refusal: Option<&'a str>,
+    /// Optional role-permission check failure reason when the step's role may not exercise this
+    /// action.
+    pub role_denied: Option<&'a str>,
+    /// Human-readable card title if escalated to the person.
+    pub title: &'a str,
+    /// Optional rich card summary (redacted shared + local) if escalated to the person.
+    pub card: Option<CardSummary<'a>>,
+    /// Optional start instant captured when the harness approval request arrived, so
+    /// `decisionMs` records end-to-end decision time (classification + matcher walks +
+    /// git checks + rules evaluation + audit write). Defaults to `Instant::now()`.
+    pub started_at: Option<std::time::Instant>,
+    /// The rules decision's measured target (100 ms from the gate's entry). Never a switch: a
+    /// decision past it is still the rules' own (an allow is never turned into an ask or a
+    /// denial); it is recorded (`overTarget`) and reported with a `DECISION.TARGET.MISSED` WARN.
+    pub deadline: Option<std::time::Instant>,
+    /// Optional stable per-gate correlation key persisted on terminal `DECISION.AUDIT.MADE`
+    /// rows (`outcome: "proceed" | "refuse"`) so the caller can recover a durably committed
+    /// decision in bounded time if the worker's in-memory channel fails after `WORKER_WON`.
+    pub decision_key: Option<&'a str>,
+}
+
+/// The decision row of `decision_key`, if one is decided: `escalated` (asked and not answered
+/// yet) has nothing to recover.
+fn held_decision_row(c: &Connection, decision_key: &str) -> Result<Option<HeldToolDecision>> {
+    let row: Option<(String, String, Option<String>, i64)> = c
+        .prepare_cached(
+            "SELECT state, decider, reason, decision_ms
+                 FROM held_tool_decisions
+                 WHERE decision_key = ?1",
+        )?
+        .query_row([decision_key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+    let Some((state, decider_raw, reason, ms_raw)) = row else {
+        return Ok(None);
+    };
+    let decision_ms = u64::try_from(ms_raw).unwrap_or(0);
+    let decider = match decider_raw.as_str() {
+        "user" => "user",
+        _ => "rules",
+    };
+    match state.as_str() {
+        "proceed" => Ok(Some(HeldToolDecision::Allow {
+            decider,
+            decision_ms,
+        })),
+        "refuse" | "expired" => Ok(Some(HeldToolDecision::Deny {
+            decider,
+            reason: reason.unwrap_or_else(|| "Denied by durable orchestrator decision.".to_owned()),
+            decision_ms,
+        })),
+        // `escalated`: asked and not answered yet, so nothing to recover.
+        _ => Ok(None),
+    }
+}
+
+/// How a held tool call was denied without a decision of the rules or the person, for its
+/// terminal row ([`Workflows::record_held_denial`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldDenial {
+    /// Refused before it was decided (`refuse`).
+    Refused,
+    /// The step was cancelled or the approval timed out (`expired`).
+    Expired,
+}
+
+/// Outcome of the orchestrator's rules-only decision on a held tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeldToolDecision {
+    /// Allowed (immediately by rules within the automation dial, or after person accepted).
+    Allow {
+        decider: &'static str,
+        decision_ms: u64,
+    },
+    /// Denied (immediately by rules/policy/bounds, or after person declined/cancelled).
+    Deny {
+        decider: &'static str,
+        reason: String,
+        decision_ms: u64,
+    },
+}
+
+impl Workflows {
+    /// Loads one persisted workflow row by id.
+    pub fn workflow_row(&self, workflow_id: &str) -> Result<WorkflowRow> {
+        self.read(|c| load_workflow(c, workflow_id))
+    }
+
+    /// Reads a durably committed terminal held-tool decision (`state` in `"proceed"` | `"refuse"` |
+    /// `"expired"`) from the indexed `held_tool_decisions` table using the dedicated read-only WAL
+    /// connection, strictly bounded by `deadline` (never blocking on the writer connection mutex
+    /// and never answering an open `'escalated'` row).
+    pub fn lookup_held_tool_decision_until(
+        &self,
+        decision_key: &str,
+        deadline: std::time::Instant,
+    ) -> Result<Option<HeldToolDecision>> {
+        if decision_key.is_empty() {
+            return Ok(None);
+        }
+        if let Some(queued) = self.queued_held_allow(decision_key) {
+            return Ok(Some(queued));
+        }
+        let key_owned = decision_key.to_owned();
+        let found = self.read_bounded(deadline, move |c| held_decision_row(c, &key_owned))?;
+        Ok(found.flatten())
+    }
+
+    /// An allow the rules gave whose record is still queued: the answer stands.
+    fn queued_held_allow(&self, decision_key: &str) -> Option<HeldToolDecision> {
+        let decision_ms = self.store_arc().held.pending(decision_key)?;
+        Some(HeldToolDecision::Allow {
+            decider: "rules",
+            decision_ms,
+        })
+    }
+
+    /// Test-only: the held decision of `decision_key`, as
+    /// [`Self::lookup_held_tool_decision_until`] reads it, but waiting up to 30 s for the read.
+    /// A read that does not finish by then is an error, never "no decision".
+    #[cfg(feature = "test-fixtures")]
+    pub fn held_tool_decision_for_tests(
+        &self,
+        decision_key: &str,
+    ) -> Result<Option<HeldToolDecision>> {
+        if let Some(queued) = self.queued_held_allow(decision_key) {
+            return Ok(Some(queued));
+        }
+        let key_owned = decision_key.to_owned();
+        self.read_bounded(
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            move |c| held_decision_row(c, &key_owned),
+        )?
+        .ok_or_else(|| {
+            WorkflowError::internal("the held tool-call decision was not read within 30 s")
+        })
+    }
+
+    /// Decides a pre-execution tool call held outside a step's `allowed_tools` allowlist using
+    /// the orchestrator's rules engine only (no model call, targeting < 100 ms).
+    ///
+    /// - Evaluates `crate::policy::decide` / `crate::policy::decide_at_level` against the
+    ///   action key's effective level and the current automation dial, plus any hard local
+    ///   bounds or role refusal.
+    /// - Emits a `DECISION.AUDIT.MADE` event naming `step`, `toolCall`, `actionKey`,
+    ///   `decider` (`"rules"`, and `"human"` after escalation), and `decisionMs`.
+    /// - Returns `Allow` or `Deny` immediately when settled by rules. Only `Decision::Human`
+    ///   (level above dial or always-human floor) opens the existing action approval gate and
+    ///   waits for the person's response.
+    pub fn authorize_held_tool_call(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        call: &HeldToolCall<'_>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<HeldToolDecision> {
+        self.authorize_held_tool_call_with_commit(workflow, call, cancelled, || true)
+    }
+
+    /// Same as [`Self::authorize_held_tool_call`], with an atomic `try_claim_commit` callback:
+    /// a clear allow claims it before it is answered (its record is written after, by
+    /// `held_record`); a person's answer claims it INSIDE the single SQLite terminal-state
+    /// transaction before recording `Proceed` (preventing timeout-vs-accept races). Refusals
+    /// and asks are committed before they are answered.
+    pub fn authorize_held_tool_call_with_commit(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        call: &HeldToolCall<'_>,
+        cancelled: impl Fn() -> bool,
+        try_claim_commit: impl Fn() -> bool,
+    ) -> Result<HeldToolDecision> {
+        use crate::decision::{
+            action_entry_from_catalog, emit_decision_audit_with_extra_keyed, AbstractContext,
+            ActionRef, ChoiceId, ChoiceSet, DeciderKind, DecisionKind, DecisionModule,
+            DecisionOutcome, DecisionReason, DecisionRequest, LocalContext, ReasonCode,
+            ALWAYS_HUMAN,
+        };
+        use crate::governance::shipped_catalog;
+        use crate::service::TxOutcome;
+
+        use crate::held_record::{record_terminal_denial, upsert_held_tool_decision};
+
+        let started = call.started_at.unwrap_or_else(std::time::Instant::now);
+        let elapsed_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let decision_key_owned = call
+            .decision_key
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(new_id);
+        // Every denial is written (a terminal `refuse` or `expired` row) before it is answered.
+        let deny = |denial: HeldDenial, reason: &'static str, decision_ms: u64| {
+            self.record_held_denial(&decision_key_owned, denial, reason, decision_ms, workflow);
+            HeldToolDecision::Deny {
+                decider: "rules",
+                reason: reason.to_owned(),
+                decision_ms,
+            }
+        };
+        if cancelled() {
+            return Ok(deny(
+                HeldDenial::Expired,
+                "the step was cancelled",
+                elapsed_ms(),
+            ));
+        }
+
+        let now = self.now();
+        let stage_id = new_id();
+        let project_id = workflow
+            .map(|wf| wf.project_id.as_str())
+            .filter(|p| !p.is_empty())
+            .unwrap_or(crate::orc::DEFAULT_PROJECT)
+            .to_owned();
+        let run_id = workflow
+            .map(|wf| wf.workflow_id.as_str())
+            .unwrap_or("standalone")
+            .to_owned();
+
+        // Whether the run is still the one the call belongs to (always, for a standalone call).
+        let run_active = |c: &rusqlite::Connection| -> Result<bool> {
+            Ok(match workflow {
+                Some(wf) => {
+                    let current = load_workflow(c, &wf.workflow_id)?;
+                    current.status == "running" && current.generation == wf.generation
+                }
+                None => true,
+            })
+        };
+
+        // What the rules say. They are read ONCE, on the read-only connection, and the answer
+        // carries what is left to do: an allow is answered at once; a refusal or an ask is
+        // written before it is answered.
+        enum Settled {
+            Refuse(String),
+            Ask(Box<WorkflowRow>),
+        }
+        enum Verdict {
+            Allow,
+            Settled(Settled),
+        }
+        struct Ruled {
+            audit: crate::decision::AuditEvent,
+            verdict: Verdict,
+            always_escalate: bool,
+            /// The rules would allow it, but a storage error stopped automatic approvals: the
+            /// person is asked instead.
+            storage_trouble: bool,
+        }
+        let rules_of = |c: &rusqlite::Connection| -> Result<Ruled> {
+            let resolved = match call.level {
+                None => crate::policy::decide(c, call.action_key)?,
+                Some(lvl) => crate::policy::decide_at_level(c, call.action_key, lvl)?,
+            };
+            let policy = crate::policy::load_policy(c)?;
+            let (mut entry, category, traits) = action_entry_from_catalog(
+                shipped_catalog(),
+                &policy,
+                call.action_key,
+                resolved.dial,
+            );
+            if call.level.is_some() {
+                entry.level = Some(resolved.min_autonomy);
+            }
+            let refusal = call.hard_refusal.or(call.role_denied);
+            if refusal.is_some() {
+                entry.refused = true;
+                entry.force_reason = Some(DecisionReason::new(ReasonCode::PolicyDisabled));
+            }
+            let effective_level = entry.level.unwrap_or(ALWAYS_HUMAN);
+            let mut abstract_view =
+                AbstractContext::new(&entry.action_id, category, effective_level);
+            abstract_view.traits = traits;
+            abstract_view.stage = Some(tamma_decide::StageKind::classify(call.step));
+            let decision_req = DecisionRequest {
+                project_id: project_id.clone(),
+                run_id: run_id.clone(),
+                kind: DecisionKind::ToolApproval,
+                action: ActionRef::from_entry(entry),
+                concrete: LocalContext {
+                    subject_id: Some(call.step.to_owned()),
+                    baseline_choice: Some(ChoiceId::allow_once()),
+                    baseline_reason: Some(DecisionReason::within_dial(resolved.dial)),
+                    ..Default::default()
+                },
+                abstract_view,
+                choices: ChoiceSet::for_kind(DecisionKind::ToolApproval),
+            };
+            let (_decision, mut audit) =
+                DecisionModule::with_rules(resolved.dial).decide_with_audit(&decision_req);
+            // The 100 ms is a measured target, never a switch: the outcome is the rules' own.
+            let mut decision = if refusal.is_some() {
+                Decision::Denied
+            } else {
+                resolved.decision
+            };
+            // A storage error stopped automatic approvals: what the rules would allow is asked.
+            let storage_trouble =
+                decision == Decision::Automated && self.store_arc().held.in_trouble();
+            if storage_trouble {
+                decision = Decision::Human;
+            }
+            audit.decider = DeciderKind::Rules;
+            let verdict = match decision {
+                Decision::Automated => {
+                    audit.escalate = false;
+                    audit.outcome = DecisionOutcome::Proceed;
+                    audit.choice = Some(ChoiceId::allow_once());
+                    Verdict::Allow
+                }
+                Decision::Denied => {
+                    audit.escalate = false;
+                    audit.outcome = DecisionOutcome::Refuse;
+                    audit.choice = Some(ChoiceId::deny());
+                    Verdict::Settled(Settled::Refuse(match refusal {
+                        Some(reason) => reason.to_owned(),
+                        None => format!(
+                            "Orchestrator denied '{}' ({}): disabled by project policy. \
+                             Continue without using it.",
+                            call.tool_call, call.action_key,
+                        ),
+                    }))
+                }
+                Decision::Human => {
+                    audit.escalate = true;
+                    audit.outcome = DecisionOutcome::Escalate;
+                    audit.choice = None;
+                    Verdict::Settled(match workflow {
+                        Some(wf) => Settled::Ask(Box::new(wf.clone())),
+                        // No run inbox to ask the person in: refused.
+                        None if storage_trouble => {
+                            Settled::Refuse(crate::held_record::STORAGE_TROUBLE_NO_INBOX.to_owned())
+                        }
+                        None => Settled::Refuse(format!(
+                            "Orchestrator denied '{}' ({}): action level {} exceeds \
+                             automation dial {} and no workflow inbox is attached to ask \
+                             the person. Continue without using it.",
+                            call.tool_call, call.action_key, resolved.min_autonomy, resolved.dial,
+                        )),
+                    })
+                }
+            };
+            Ok(Ruled {
+                audit,
+                verdict,
+                always_escalate: resolved.always_escalate,
+                storage_trouble,
+            })
+        };
+
+        // The rules' own time (no write in it), its target, and the audit fields every held
+        // decision carries. An answer the rules gave (allow or refuse) carries `delayMs`, as
+        // every automatic answer does; over the accepted delay, `delayReason`.
+        let rules_ms = |at: std::time::Instant| {
+            u64::try_from(at.saturating_duration_since(started).as_millis()).unwrap_or(u64::MAX)
+        };
+        let target_ms = call.deadline.map(rules_ms);
+        let audit_extra = |audit: &crate::decision::AuditEvent, decision_ms: u64, over: bool| {
+            let mut extra = vec![
+                ("step", json!(call.step)),
+                ("toolCall", json!(call.tool_call)),
+                ("actionKey", json!(call.action_key)),
+                ("decisionMs", json!(decision_ms)),
+                ("outsideAllowlist", json!(true)),
+                ("overTarget", json!(over)),
+            ];
+            if matches!(
+                audit.outcome,
+                DecisionOutcome::Proceed | DecisionOutcome::Refuse
+            ) {
+                extra.push(("decisionKey", json!(&decision_key_owned)));
+                extra.push(("delayMs", json!(decision_ms)));
+                if decision_ms > tamma_decide::decision::AUTO_APPROVAL_BUDGET_MS {
+                    extra.push((
+                        "delayReason",
+                        json!(tamma_decide::decision::SLOW_AUTO_APPROVAL),
+                    ));
+                }
+            }
+            extra
+        };
+        let slow_of = |audit: &crate::decision::AuditEvent, decision_ms: u64| {
+            let target = target_ms.filter(|t| decision_ms > *t)?;
+            tracing::warn!(
+                decision_ms,
+                target_ms = target,
+                action = call.action_key,
+                "a held tool call's rules decision took longer than its target"
+            );
+            Some(crate::held_record::slow_payload(
+                call.step,
+                call.tool_call,
+                call.action_key,
+                audit.outcome.as_str(),
+                decision_ms,
+                target,
+            ))
+        };
+
+        // `None` when the run is no longer active. `decisionMs` is the rules' own time on every
+        // path: never a wait on the writer's lock or a commit.
+        let first = self.read_readonly(|c| {
+            if run_active(c)? {
+                rules_of(c).map(Some)
+            } else {
+                Ok(None)
+            }
+        })?;
+        let decision_ms = rules_ms(std::time::Instant::now());
+        let over_target = target_ms.is_some_and(|t| decision_ms > t);
+        if first.as_ref().is_some_and(|r| r.storage_trouble) {
+            // The run's thread is told once that automatic approvals stopped.
+            crate::held_record::HeldRecorder::note_trouble(
+                &self.store_arc(),
+                workflow.map(|w| w.workflow_id.as_str()),
+            );
+        }
+
+        // A clear allow: an action the rules settle automatically (under the dial, a remembered
+        // answer or a managed rule): no writer lock, no write, no fsync. It is answered now, and
+        // its record written after (`held_record`).
+        let settled = match first {
+            None => None,
+            Some(ruled) => match ruled.verdict {
+                Verdict::Allow => {
+                    if cancelled() || !try_claim_commit() {
+                        return Ok(deny(
+                            HeldDenial::Expired,
+                            "approval timed out or step cancelled",
+                            decision_ms,
+                        ));
+                    }
+                    let mut payload = ruled.audit.to_payload();
+                    if let Some(obj) = payload.as_object_mut() {
+                        for (k, v) in audit_extra(&ruled.audit, decision_ms, over_target) {
+                            obj.insert(k.to_owned(), v);
+                        }
+                    }
+                    crate::held_record::HeldRecorder::enqueue(
+                        &self.store_arc(),
+                        crate::held_record::HeldRecord {
+                            decision_key: decision_key_owned.clone(),
+                            project_id: ruled.audit.project_id.clone(),
+                            run_id: ruled.audit.run_id.clone(),
+                            workflow_id: workflow.map(|w| w.workflow_id.clone()),
+                            audit_id: ruled.audit.audit_id.clone(),
+                            payload,
+                            slow: slow_of(&ruled.audit, decision_ms),
+                            decision_ms,
+                            over_target,
+                            now: now.clone(),
+                        },
+                    );
+                    return Ok(HeldToolDecision::Allow {
+                        decider: "rules",
+                        decision_ms,
+                    });
+                }
+                Verdict::Settled(settled) => Some((
+                    ruled.audit,
+                    ruled.always_escalate,
+                    ruled.storage_trouble,
+                    settled,
+                )),
+            },
+        };
+
+        // Everything else (a refusal, a person's ask, a run no longer active) is written before
+        // it is answered.
+        enum RulesStep {
+            /// The person had already accepted this ask.
+            Allow,
+            /// Refused; its row is written.
+            Denied(String),
+            Wait(String),
+        }
+        let store = self.store_arc();
+        let step = store.held.injected_rules_commit_failure().and_then(|()| {
+            self.tx_commit_or_rollback_deferred_flush(|tx| {
+                if cancelled() {
+                    return Ok(TxOutcome::Rollback(()));
+                }
+                let active = run_active(tx)?;
+                let Some((audit, always_escalate, storage_trouble, settled)) =
+                    settled.filter(|_| active)
+                else {
+                    let reason = "This run is no longer active.";
+                    record_terminal_denial(
+                        tx,
+                        &decision_key_owned,
+                        "refuse",
+                        reason,
+                        decision_ms,
+                        &now,
+                        workflow,
+                    )?;
+                    return Ok(TxOutcome::Commit(RulesStep::Denied(reason.to_owned())));
+                };
+                let mut extra = audit_extra(&audit, decision_ms, over_target);
+                if storage_trouble {
+                    extra.push(("askReason", json!(crate::held_record::ASK_REASON_STORAGE)));
+                }
+                emit_decision_audit_with_extra_keyed(tx, &audit, &extra)?;
+                if let Some(slow) = slow_of(&audit, decision_ms) {
+                    crate::events::ev(crate::held_record::DECISION_TARGET_MISSED, slow)
+                        .tag("projectId", &audit.project_id)
+                        .tag("workflowId", &audit.run_id)
+                        .emit(tx)?;
+                }
+                let wf = match settled {
+                    Settled::Refuse(reason) => {
+                        upsert_held_tool_decision(
+                            tx,
+                            &decision_key_owned,
+                            "refuse",
+                            "rules",
+                            Some(&reason),
+                            decision_ms,
+                            over_target,
+                            &now,
+                        )?;
+                        return Ok(TxOutcome::Commit(RulesStep::Denied(reason)));
+                    }
+                    Settled::Ask(wf) => wf,
+                };
+                let revision = format!("g{}", wf.generation);
+                let gate = Gate {
+                    workflow_id: &wf.workflow_id,
+                    generation: wf.generation,
+                    gate: "action",
+                    subject_id: &stage_id,
+                    subject_revision: &revision,
+                    attempt: 0,
+                };
+                let mut subject_val = json!({
+                    "kind": "action",
+                    "id": stage_id,
+                    "action_key": call.action_key,
+                    "step": call.step,
+                    "tool_call": call.tool_call,
+                    "outside_allowlist": true,
+                });
+                if let Some(card) = &call.card {
+                    subject_val[crate::tasks::LOCAL_SUMMARY] = json!(card.local);
+                    if let Some(cmd) = card.command_shared.filter(|s| !s.is_empty()) {
+                        subject_val["command"] = json!(cmd);
+                    }
+                    if card.command_shared_truncated > 0 {
+                        subject_val["command_truncated"] = json!(card.command_shared_truncated);
+                    }
+                    if let Some(cmd) = card.command_local.filter(|s| !s.is_empty()) {
+                        subject_val[crate::tasks::LOCAL_COMMAND] = json!(cmd);
+                    }
+                    if card.command_local_truncated > 0 {
+                        subject_val[crate::tasks::LOCAL_COMMAND_TRUNCATED] =
+                            json!(card.command_local_truncated);
+                    }
+                }
+                let summary_text = call
+                    .card
+                    .as_ref()
+                    .map(|c| c.shared.to_owned())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "Step '{}' requested '{}' ({}) outside its allowed tools.",
+                            call.step, call.tool_call, call.action_key,
+                        )
+                    });
+                let (bm, _fresh) = open_bookmark(
+                    tx,
+                    &gate,
+                    &json!({
+                        "action_key": call.action_key,
+                        "stage_id": stage_id,
+                        "step": call.step,
+                        "tool_call": call.tool_call,
+                        "outside_allowlist": true,
+                    }),
+                    "action-approval/v1",
+                    &now,
+                )?;
+                if bm.is_open() {
+                    create_task(
+                        tx,
+                        &bm.bookmark_id,
+                        &NewTask {
+                            kind: "action",
+                            workflow_id: wf.workflow_id.clone(),
+                            issue_id: wf.issue_id.clone(),
+                            project_id: wf.project_id.clone(),
+                            title: call.title.to_owned(),
+                            summary: summary_text,
+                            subject: subject_val,
+                            action_key: call.action_key.to_owned(),
+                            reason: if storage_trouble {
+                                crate::held_record::STORAGE_TROUBLE_ASK.into()
+                            } else {
+                                "Your approval is required.".into()
+                            },
+                            always_escalate,
+                        },
+                        &now,
+                    )?;
+                    upsert_held_tool_decision(
+                        tx,
+                        &decision_key_owned,
+                        "escalated",
+                        "rules",
+                        None,
+                        decision_ms,
+                        over_target,
+                        &now,
+                    )?;
+                    // Re-check cancellation right before commit so a timeout that fired while
+                    // the task was written rolls back instead of leaving a late task behind
+                    // the caller.
+                    if cancelled() {
+                        return Ok(TxOutcome::Rollback(()));
+                    }
+                    return Ok(TxOutcome::Commit(RulesStep::Wait(bm.bookmark_id)));
+                }
+                // The same ask was answered before (the bookmark is already closed).
+                if bm
+                    .response
+                    .as_ref()
+                    .is_some_and(|r| r["decision"] == "accept")
+                {
+                    if cancelled() || !try_claim_commit() {
+                        return Ok(TxOutcome::Rollback(()));
+                    }
+                    upsert_held_tool_decision(
+                        tx,
+                        &decision_key_owned,
+                        "proceed",
+                        "user",
+                        None,
+                        decision_ms,
+                        false,
+                        &now,
+                    )?;
+                    return Ok(TxOutcome::Commit(RulesStep::Allow));
+                }
+                let reason = format!(
+                    "Denied for '{}' ({}). Continue without using it.",
+                    call.tool_call, call.action_key,
+                );
+                upsert_held_tool_decision(
+                    tx,
+                    &decision_key_owned,
+                    "refuse",
+                    "user",
+                    Some(&reason),
+                    decision_ms,
+                    over_target,
+                    &now,
+                )?;
+                Ok(TxOutcome::Commit(RulesStep::Denied(reason)))
+            })
+        });
+
+        let bookmark_id = match step {
+            Ok(TxOutcome::Commit(RulesStep::Allow)) => {
+                return Ok(HeldToolDecision::Allow {
+                    decider: "rules",
+                    decision_ms,
+                });
+            }
+            Ok(TxOutcome::Commit(RulesStep::Denied(reason))) => {
+                return Ok(HeldToolDecision::Deny {
+                    decider: "rules",
+                    reason,
+                    decision_ms,
+                });
+            }
+            Ok(TxOutcome::Commit(RulesStep::Wait(bookmark_id))) => bookmark_id,
+            Ok(TxOutcome::Rollback(())) => {
+                return Ok(deny(
+                    HeldDenial::Expired,
+                    "approval timed out or step cancelled",
+                    decision_ms,
+                ));
+            }
+            Err(e) => {
+                // A denial or an ask that could not be saved is never answered as one: the call
+                // fails closed, and the store is in trouble until a later write succeeds.
+                crate::held_record::HeldRecorder::failed_elsewhere(&store);
+                return Err(e);
+            }
+        };
+
+        // The person's answer.
+        loop {
+            if !cancelled() {
+                if let Some(b) = self.read(|c| get_bookmark(c, &bookmark_id))? {
+                    if b.is_open() {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        continue;
+                    }
+                }
+            }
+            // Single atomic terminal-state transaction: re-check cancellation, commit-claim
+            // gate, workflow generation/status, bookmark response, and live policy together.
+            // Uses deferred outbox flush so the committed decision returns to the caller
+            // immediately without waiting on event-sink delivery.
+            let now = self.now();
+            enum Terminal {
+                StillOpen,
+                TimedOut,
+                Allow,
+                Deny(String),
+            }
+            let term = store.held.injected_commit_failure().and_then(|()| {
+                self.tx_commit_or_rollback_deferred_flush(|tx| {
+                    let bm = get_bookmark(tx, &bookmark_id)?;
+                    let open = bm.as_ref().is_some_and(|b| b.is_open());
+                    if cancelled() {
+                        if open {
+                            let _ = crate::tasks::consume_bookmark(
+                                tx,
+                                &bookmark_id,
+                                "system:timeout",
+                                &json!({
+                                    "decision": "deny",
+                                    "reason": "approval timed out or step cancelled",
+                                }),
+                                &now,
+                            )?;
+                            crate::tasks::cancel_task_for_bookmark(tx, &bookmark_id, &now)?;
+                            return Ok(TxOutcome::Commit(Terminal::TimedOut));
+                        }
+                        return Ok(TxOutcome::Rollback(Terminal::TimedOut));
+                    }
+                    if open {
+                        return Ok(TxOutcome::Rollback(Terminal::StillOpen));
+                    }
+                    let gen_ok = run_active(tx).unwrap_or(false);
+                    let resolved = match call.level {
+                        None => crate::policy::decide(tx, call.action_key)?,
+                        Some(lvl) => crate::policy::decide_at_level(tx, call.action_key, lvl)?,
+                    };
+                    // A bookmark that is gone has no accept in it: denied.
+                    let want_accept = gen_ok
+                        && bm
+                            .as_ref()
+                            .and_then(|b| b.response.as_ref())
+                            .is_some_and(|r| r["decision"] == "accept")
+                        && resolved.decision != Decision::Denied;
+                    let policy = crate::policy::load_policy(tx)?;
+                    let (mut entry, category, traits) = action_entry_from_catalog(
+                        shipped_catalog(),
+                        &policy,
+                        call.action_key,
+                        resolved.dial,
+                    );
+                    if call.level.is_some() {
+                        entry.level = Some(resolved.min_autonomy);
+                    }
+                    let effective_level = entry.level.unwrap_or(ALWAYS_HUMAN);
+                    let mut abstract_view =
+                        AbstractContext::new(&entry.action_id, category, effective_level);
+                    abstract_view.traits = traits;
+                    abstract_view.stage = Some(tamma_decide::StageKind::classify(call.step));
+                    let req = DecisionRequest {
+                        project_id: project_id.clone(),
+                        run_id: run_id.clone(),
+                        kind: DecisionKind::ToolApproval,
+                        action: ActionRef::from_entry(entry),
+                        concrete: LocalContext {
+                            subject_id: Some(call.step.to_owned()),
+                            ..Default::default()
+                        },
+                        abstract_view,
+                        choices: ChoiceSet::for_kind(DecisionKind::ToolApproval),
+                    };
+                    let (_d, mut audit) =
+                        DecisionModule::with_rules(resolved.dial).decide_with_audit(&req);
+                    audit.decider = DeciderKind::User;
+                    audit.escalate = false;
+                    audit.outcome = if want_accept {
+                        DecisionOutcome::Proceed
+                    } else {
+                        DecisionOutcome::Refuse
+                    };
+                    audit.choice = Some(if want_accept {
+                        ChoiceId::allow_once()
+                    } else {
+                        ChoiceId::deny()
+                    });
+                    let extra = [
+                        ("step", json!(call.step)),
+                        ("toolCall", json!(call.tool_call)),
+                        ("actionKey", json!(call.action_key)),
+                        ("decisionMs", json!(decision_ms)),
+                        ("outsideAllowlist", json!(true)),
+                        ("decisionKey", json!(&decision_key_owned)),
+                    ];
+                    emit_decision_audit_with_extra_keyed(tx, &audit, &extra)?;
+                    let deny_reason = format!(
+                        "Denied by the person for '{}' ({}). Continue without using it.",
+                        call.tool_call, call.action_key,
+                    );
+                    upsert_held_tool_decision(
+                        tx,
+                        &decision_key_owned,
+                        if want_accept { "proceed" } else { "refuse" },
+                        "user",
+                        if want_accept {
+                            None
+                        } else {
+                            Some(&deny_reason)
+                        },
+                        decision_ms,
+                        false,
+                        &now,
+                    )?;
+                    // Claim atomic winner INSIDE the transaction right before `tx.commit()`; if
+                    // the caller already timed out, roll back so `Proceed` is never committed.
+                    if cancelled() || !try_claim_commit() {
+                        return Ok(TxOutcome::Rollback(Terminal::TimedOut));
+                    }
+                    if want_accept {
+                        Ok(TxOutcome::Commit(Terminal::Allow))
+                    } else {
+                        Ok(TxOutcome::Commit(Terminal::Deny(deny_reason)))
+                    }
+                })
+            });
+            let term = match term {
+                Ok(TxOutcome::Commit(t) | TxOutcome::Rollback(t)) => t,
+                Err(e) => {
+                    crate::held_record::HeldRecorder::failed_elsewhere(&store);
+                    return Err(e);
+                }
+            };
+            match term {
+                Terminal::StillOpen => {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Terminal::TimedOut => {
+                    // The open `escalated` row becomes `expired` before the answer.
+                    let reason = "the step was cancelled or timed out while waiting for approval";
+                    self.record_held_denial(
+                        &decision_key_owned,
+                        HeldDenial::Expired,
+                        reason,
+                        decision_ms,
+                        workflow,
+                    );
+                    return Ok(HeldToolDecision::Deny {
+                        decider: "user",
+                        reason: reason.to_owned(),
+                        decision_ms,
+                    });
+                }
+                Terminal::Allow => {
+                    return Ok(HeldToolDecision::Allow {
+                        decider: "user",
+                        decision_ms,
+                    });
+                }
+                Terminal::Deny(reason) => {
+                    return Ok(HeldToolDecision::Deny {
+                        decider: "user",
+                        reason,
+                        decision_ms,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Writes the terminal row of a held call denied before (or without) a rules decision,
+    /// before it is answered: an open (`escalated`) row becomes terminal, a decided one is kept.
+    /// A failed write is logged and stops automatic approvals (`held_record`); the call is
+    /// denied all the same. `reason` is a fixed text, so no tool argument reaches the row or its
+    /// `DECISION.HELD.DENIED`; `workflow`, when known, tags that event.
+    pub fn record_held_denial(
+        &self,
+        decision_key: &str,
+        denial: HeldDenial,
+        reason: &'static str,
+        decision_ms: u64,
+        workflow: Option<&WorkflowRow>,
+    ) {
+        use crate::service::TxOutcome;
+        let state = match denial {
+            HeldDenial::Refused => "refuse",
+            HeldDenial::Expired => "expired",
+        };
+        let now = self.now();
+        let store = self.store_arc();
+        let written = store.held.injected_commit_failure().and_then(|()| {
+            self.tx_commit_or_rollback_deferred_flush(|tx| {
+                crate::held_record::record_terminal_denial(
+                    tx,
+                    decision_key,
+                    state,
+                    reason,
+                    decision_ms,
+                    &now,
+                    workflow,
+                )?;
+                Ok(TxOutcome::<(), ()>::Commit(()))
+            })
+            .map(drop)
+        });
+        if let Err(e) = written {
+            tracing::warn!(
+                error = %e,
+                state,
+                "a held tool-call denial could not be saved before it was answered"
+            );
+            crate::held_record::HeldRecorder::failed_elsewhere(&store);
+        }
+    }
 
     /// Authorize one cloud-directed operation against the current local policy. A standalone
     /// run has no task inbox and therefore cannot execute an operation that needs a person.
@@ -8415,6 +9506,9 @@ impl Workflows {
             None => self.read(|c| crate::policy::decide(c, action_key))?,
             Some(level) => self.read(|c| crate::policy::decide_at_level(c, action_key, level))?,
         };
+        // A shipped build has no test hook here: no branch and no lock.
+        #[cfg(feature = "test-fixtures")]
+        let force_human = force_human || self.asked_for_tests(action_key);
         if force_human && resolved.decision == Decision::Automated {
             resolved.decision = Decision::Human;
             resolved.always_escalate = true;
@@ -9408,7 +10502,10 @@ impl Workflows {
             self.devrun_start(&crate::devruns::DevStart {
                 kind,
                 project_id: wf.project_id.clone(),
-                thread_id: source.as_ref().map(|s| s.thread_id.clone()),
+                thread_id: source
+                    .as_ref()
+                    .map(|s| s.thread_id.clone())
+                    .or_else(|| Some(wf.flow_thread_id().to_owned())),
                 work_workflow_id: wf.workflow_id.clone(),
                 // The stage and the attempt: a retry reuses the run this names.
                 work_stage,
@@ -9796,6 +10893,9 @@ impl Workflows {
         review: &Value,
         needs_changes: bool,
     ) -> Result<Option<&'static str>> {
+        if is_cloud_workflow(wf) {
+            return Ok(None);
+        }
         use crate::decision::{
             DecisionCounts, ForkAsk, ForkFacts, WorkflowFork, CHOICE_ASK_PERSON, CHOICE_DECLINE,
             CHOICE_FIX,
@@ -9857,6 +10957,9 @@ impl Workflows {
         state: &mut Value,
         waves: u64,
     ) -> Result<Option<Step>> {
+        if is_cloud_workflow(wf) {
+            return Ok(None);
+        }
         use crate::decision::{
             DecisionCounts, ForkAsk, ForkFacts, WorkflowFork, CHOICE_ONCE_MORE, CHOICE_STOP_AND_ASK,
         };

@@ -273,6 +273,19 @@ impl ProjectChecks {
     /// The working tree under `root` as a pin, walking it for Cargo files when `cargo`. `None`
     /// when the walk is too large; a symbolic link in a tracked place never matches a pin.
     pub fn live(root: &Path, cargo: bool) -> Option<Self> {
+        Self::live_until(root, cargo, None)
+    }
+
+    /// [`Self::live`] bounded by an optional absolute `deadline` (fails closed returning `None`
+    /// if directory walking exceeds `deadline`).
+    pub fn live_until(
+        root: &Path,
+        cargo: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> Option<Self> {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return None;
+        }
         let mut paths: Vec<String> = [
             "package.json",
             "pnpm-lock.yaml",
@@ -289,7 +302,7 @@ impl ProjectChecks {
         .collect();
         if cargo {
             let mut found = Vec::new();
-            walk(root, "", &mut found, &mut 0)?;
+            walk_until(root, "", &mut found, &mut 0, deadline)?;
             paths.extend(found.into_iter().filter(|p| cargo_file(p)));
             paths.sort();
             paths.dedup();
@@ -352,8 +365,19 @@ impl ProjectChecks {
     /// Compares what `argv` runs in the working tree under `root` with this pin. `None` when
     /// `argv` is not one of the pinned checks.
     pub fn verify(&self, root: &Path, argv: &[String]) -> Option<Verdict> {
+        self.verify_until(root, argv, None)
+    }
+
+    /// [`Self::verify`] bounded by an optional absolute `deadline` (fails closed as
+    /// `Verdict::Changed` with `confirmed: None` if the walk exceeds `deadline`).
+    pub fn verify_until(
+        &self,
+        root: &Path,
+        argv: &[String],
+        deadline: Option<std::time::Instant>,
+    ) -> Option<Verdict> {
         let scope = self.scope(argv)?;
-        let Some(live) = Self::live(root, scope.cargo) else {
+        let Some(live) = Self::live_until(root, scope.cargo, deadline) else {
             return Some(Verdict::Changed {
                 changes: vec![CheckChange {
                     item: "project files".into(),
@@ -446,10 +470,19 @@ fn read_live(root: &Path, path: &str) -> Option<Vec<u8>> {
 }
 
 /// Collects every path under `dir` (relative, `/`-separated), without following links or
-/// entering the skipped directories. `None` past [`MAX_WALK_ENTRIES`].
-fn walk(root: &Path, dir: &str, out: &mut Vec<String>, seen: &mut usize) -> Option<()> {
+/// entering the skipped directories. `None` past [`MAX_WALK_ENTRIES`] or `deadline`.
+fn walk_until(
+    root: &Path,
+    dir: &str,
+    out: &mut Vec<String>,
+    seen: &mut usize,
+    deadline: Option<std::time::Instant>,
+) -> Option<()> {
     let entries = std::fs::read_dir(root.join(dir)).ok()?;
     for entry in entries {
+        if (*seen & 31) == 0 && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return None;
+        }
         let entry = entry.ok()?;
         *seen += 1;
         if *seen > MAX_WALK_ENTRIES {
@@ -464,13 +497,70 @@ fn walk(root: &Path, dir: &str, out: &mut Vec<String>, seen: &mut usize) -> Opti
         let kind = entry.file_type().ok()?;
         if kind.is_dir() {
             if !SKIPPED_DIRS.contains(&name.as_str()) {
-                walk(root, &path, out, seen)?;
+                walk_until(root, &path, out, seen, deadline)?;
             }
         } else {
             out.push(path);
         }
     }
     Some(())
+}
+
+/// Runs a prepared command until `deadline`, killing the child process and returning `None` if
+/// `deadline` expires before exit (fail closed).
+fn run_cmd_until(
+    cmd: &mut tamma_core::process::Cmd,
+    deadline: Option<std::time::Instant>,
+) -> Option<std::process::Output> {
+    let Some(dl) = deadline else {
+        return cmd.output_retrying().ok();
+    };
+    if std::time::Instant::now() >= dl {
+        return None;
+    }
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn_retrying()
+        .ok()?;
+    let stdout_pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = reader.join().unwrap_or_default();
+                return Some(std::process::Output {
+                    status,
+                    stdout,
+                    stderr: Vec::new(),
+                });
+            }
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if now >= dl {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                let rem = dl.saturating_duration_since(now);
+                std::thread::sleep(rem.min(std::time::Duration::from_millis(2)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    }
 }
 
 /// Builds a `git` `Command` in `cwd` with `SCRUBBED_GIT_ENV` removed via `env_clear().envs(...)`,
@@ -507,8 +597,18 @@ fn safe_git_output_with_env(
     codes: &[i32],
     raw_env: &[(String, String)],
 ) -> Option<(i32, Vec<u8>)> {
+    safe_git_output_until(cwd, args, codes, raw_env, None)
+}
+
+fn safe_git_output_until(
+    cwd: &Path,
+    args: &[&str],
+    codes: &[i32],
+    raw_env: &[(String, String)],
+    deadline: Option<std::time::Instant>,
+) -> Option<(i32, Vec<u8>)> {
     let mut cmd = safe_git_command(cwd, args, raw_env)?;
-    let out = cmd.output_retrying().ok()?;
+    let out = run_cmd_until(&mut cmd, deadline)?;
     let code = out.status.code()?;
     codes.contains(&code).then_some((code, out.stdout))
 }
@@ -641,8 +741,17 @@ fn safe_filters_named_with_env(
 /// config/attributes cannot be inspected). Returns `Some(configured_filter_names)` when safe, so
 /// callers can also neutralize every configured filter name via `-c filter.<name>.{clean,process,smudge}=`
 /// as defense-in-depth when invoking `git status`.
+#[cfg(test)]
 fn inspect_git_filters_with_env(cwd: &Path, raw_env: &[(String, String)]) -> Option<Vec<String>> {
-    let (code, stdout) = safe_git_output_with_env(
+    inspect_git_filters_until(cwd, raw_env, None)
+}
+
+fn inspect_git_filters_until(
+    cwd: &Path,
+    raw_env: &[(String, String)],
+    deadline: Option<std::time::Instant>,
+) -> Option<Vec<String>> {
+    let (code, stdout) = safe_git_output_until(
         cwd,
         &[
             "config",
@@ -654,6 +763,7 @@ fn inspect_git_filters_with_env(cwd: &Path, raw_env: &[(String, String)]) -> Opt
         ],
         &[0, 1],
         raw_env,
+        deadline,
     )?;
     if code == 1 {
         return Some(Vec::new());
@@ -716,7 +826,7 @@ fn inspect_git_filters_with_env(cwd: &Path, raw_env: &[(String, String)]) -> Opt
 /// invoked. Fail-closed: returns `true` if Git config or attributes cannot be inspected.
 pub fn has_unsafe_git_filters(cwd: &Path) -> bool {
     let env: Vec<(String, String)> = std::env::vars().collect();
-    inspect_git_filters_with_env(cwd, &env).is_none()
+    inspect_git_filters_until(cwd, &env, None).is_none()
 }
 
 /// Formats deterministic file stat metadata `(len, mtime, ctime[, ino])` for an entry.
@@ -877,7 +987,7 @@ fn capture_clean_ignored_baseline_with_env(
     base_oid: &str,
     raw_env: &[(String, String)],
 ) -> Option<BTreeMap<String, String>> {
-    capture_checkout_baseline(root, base_oid, None, false, raw_env)
+    capture_checkout_baseline_until(root, base_oid, None, false, raw_env, None)
 }
 
 /// [`capture_clean_ignored_baseline`] that compares every tracked file's content with
@@ -892,8 +1002,19 @@ pub fn capture_clean_ignored_baseline_by_content(
     root: &Path,
     base_oid: &str,
 ) -> Option<BTreeMap<String, String>> {
+    capture_clean_ignored_baseline_by_content_until(root, base_oid, None)
+}
+
+/// [`capture_clean_ignored_baseline_by_content`] bounded by an optional absolute `deadline`.
+/// Kills in-flight `git` subprocesses and fails closed (`None`) if `deadline` expires before
+/// verification completes.
+pub fn capture_clean_ignored_baseline_by_content_until(
+    root: &Path,
+    base_oid: &str,
+    deadline: Option<std::time::Instant>,
+) -> Option<BTreeMap<String, String>> {
     let env: Vec<(String, String)> = std::env::vars().collect();
-    capture_checkout_baseline(root, base_oid, None, true, &env)
+    capture_checkout_baseline_until(root, base_oid, None, true, &env, deadline)
 }
 
 /// Settings `git status` always runs with here, whatever the repository configures: compare
@@ -911,11 +1032,15 @@ const STATUS_OVERRIDES: [&str; 5] = [
 /// hashes every working file. `None` (not clean) when it cannot be made, or when the tree
 /// holds a submodule (gitlink): a gitlink does not pin the live contents of a submodule
 /// checkout.
-fn private_index(
+fn private_index_until(
     root: &Path,
     commit: &str,
     raw_env: &[(String, String)],
+    deadline: Option<std::time::Instant>,
 ) -> Option<tempfile::TempDir> {
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return None;
+    }
     let dir = tempfile::tempdir().ok()?;
     let mut read_tree = safe_git_command(
         root,
@@ -934,18 +1059,13 @@ fn private_index(
         raw_env,
     )?;
     let index = dir.path().join("index");
-    if !read_tree
-        .env("GIT_INDEX_FILE", &index)
-        .status_retrying()
-        .ok()?
-        .success()
-    {
+    read_tree.env("GIT_INDEX_FILE", &index);
+    if !run_cmd_until(&mut read_tree, deadline)?.status.success() {
         return None;
     }
-    let entries = safe_git_command(root, &["ls-files", "--stage", "-z"], raw_env)?
-        .env("GIT_INDEX_FILE", &index)
-        .output_retrying()
-        .ok()?;
+    let mut ls_cmd = safe_git_command(root, &["ls-files", "--stage", "-z"], raw_env)?;
+    ls_cmd.env("GIT_INDEX_FILE", &index);
+    let entries = run_cmd_until(&mut ls_cmd, deadline)?;
     if !entries.status.success()
         || entries
             .stdout
@@ -998,34 +1118,54 @@ impl ReviewedCheckout {
     /// True when `root` still matches the exact sealed commit, `HEAD`, real index tree, and
     /// gitignored baseline captured at seal time.
     pub fn matches(&self, root: &Path) -> bool {
+        self.matches_until(root, None)
+    }
+
+    /// [`Self::matches`] bounded by an optional absolute `deadline` (fails closed `false` on expiry).
+    pub fn matches_until(&self, root: &Path, deadline: Option<std::time::Instant>) -> bool {
         if !is_full_hex_oid(&self.commit)
             || !is_full_hex_oid(&self.head)
             || !is_full_hex_oid(&self.index_tree)
         {
             return false;
         }
-        self.live_baseline(root).as_ref() == Some(&self.ignored)
+        self.live_baseline_until(root, deadline).as_ref() == Some(&self.ignored)
     }
 
     fn live_baseline(&self, root: &Path) -> Option<BTreeMap<String, String>> {
+        self.live_baseline_until(root, None)
+    }
+
+    fn live_baseline_until(
+        &self,
+        root: &Path,
+        deadline: Option<std::time::Instant>,
+    ) -> Option<BTreeMap<String, String>> {
         let env: Vec<(String, String)> = std::env::vars().collect();
-        capture_checkout_baseline(root, &self.head, Some(self), false, &env)
+        capture_checkout_baseline_until(root, &self.head, Some(self), false, &env, deadline)
     }
 }
 
-fn capture_checkout_baseline(
+fn capture_checkout_baseline_until(
     root: &Path,
     expected_head: &str,
     reviewed: Option<&ReviewedCheckout>,
     by_content: bool,
     raw_env: &[(String, String)],
+    deadline: Option<std::time::Instant>,
 ) -> Option<BTreeMap<String, String>> {
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return None;
+    }
     // 1. Refuse before running `git status` if any clean/process filter or fsmonitor hook exists.
-    let allowed_filters = inspect_git_filters_with_env(root, raw_env)?;
+    let allowed_filters = inspect_git_filters_until(root, raw_env, deadline)?;
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return None;
+    }
     // 1b. For reviewed checkouts, verify `root` is the exact worktree top-level so repo-relative
     //     paths from `git status` always resolve under `root`.
     if reviewed.is_some() {
-        let (_, top_bytes) = safe_git_output_with_env(
+        let (_, top_bytes) = safe_git_output_until(
             root,
             &[
                 "--no-replace-objects",
@@ -1038,6 +1178,7 @@ fn capture_checkout_baseline(
             ],
             &[0],
             raw_env,
+            deadline,
         )?;
         let top = std::str::from_utf8(&top_bytes).ok()?.trim();
         let canonical_root = tamma_core::paths::canonicalize(root).ok()?;
@@ -1047,7 +1188,7 @@ fn capture_checkout_baseline(
         }
     }
     // 2. Verify `HEAD` equals `expected_head`.
-    let (_, head_bytes) = safe_git_output_with_env(
+    let (_, head_bytes) = safe_git_output_until(
         root,
         &[
             "--no-replace-objects",
@@ -1061,13 +1202,14 @@ fn capture_checkout_baseline(
         ],
         &[0],
         raw_env,
+        deadline,
     )?;
     if std::str::from_utf8(&head_bytes).ok()?.trim() != expected_head {
         return None;
     }
     // 3. Reject any `assume-unchanged` (lowercase letter) or `skip-worktree` (`S`) index entry.
     //    `git ls-files -v -z` reads only `.git/index` and never runs filters.
-    let (_, ls_bytes) = safe_git_output_with_env(
+    let (_, ls_bytes) = safe_git_output_until(
         root,
         &[
             "-c",
@@ -1080,6 +1222,7 @@ fn capture_checkout_baseline(
         ],
         &[0],
         raw_env,
+        deadline,
     )?;
     for entry in ls_bytes.split(|b| *b == 0).filter(|e| !e.is_empty()) {
         if !entry.starts_with(b"H ") {
@@ -1093,7 +1236,7 @@ fn capture_checkout_baseline(
     //     untracked file.
     let review_index = if let Some(reviewed) = reviewed {
         let commit_spec = format!("{}^{{commit}}", reviewed.commit);
-        let (_, commit_bytes) = safe_git_output_with_env(
+        let (_, commit_bytes) = safe_git_output_until(
             root,
             &[
                 "--no-replace-objects",
@@ -1108,11 +1251,12 @@ fn capture_checkout_baseline(
             ],
             &[0],
             raw_env,
+            deadline,
         )?;
         if std::str::from_utf8(&commit_bytes).ok()?.trim() != reviewed.commit {
             return None;
         }
-        safe_git_output_with_env(
+        safe_git_output_until(
             root,
             &[
                 "--no-replace-objects",
@@ -1132,10 +1276,16 @@ fn capture_checkout_baseline(
             ],
             &[0],
             raw_env,
+            deadline,
         )?;
-        Some(private_index(root, &reviewed.commit, raw_env)?)
+        Some(private_index_until(
+            root,
+            &reviewed.commit,
+            raw_env,
+            deadline,
+        )?)
     } else if by_content {
-        Some(private_index(root, expected_head, raw_env)?)
+        Some(private_index_until(root, expected_head, raw_env, deadline)?)
     } else {
         None
     };
@@ -1174,21 +1324,32 @@ fn capture_checkout_baseline(
     );
     let status_refs: Vec<&str> = status_owned.iter().map(String::as_str).collect();
     let status_bytes = if let Some(dir) = &review_index {
-        let out = safe_git_command(root, &status_refs, raw_env)?
-            .args(["--no-renames", "--ignore-submodules=none"])
-            .env("GIT_INDEX_FILE", dir.path().join("index"))
-            .output_retrying()
-            .ok()?;
+        let index_path = dir.path().join("index");
+        let git = tamma_git::Git::system().ok()?.with_deadline(deadline);
+        if tamma_git::nested::has_changes_in_index(&git, root, Some(&index_path), true)
+            .unwrap_or(true)
+        {
+            return None;
+        }
+        let mut cmd = safe_git_command(root, &status_refs, raw_env)?;
+        cmd.args(["--no-renames", "--ignore-submodules=dirty"])
+            .env("GIT_INDEX_FILE", &index_path);
+        let out = run_cmd_until(&mut cmd, deadline)?;
         if !out.status.success() {
             return None;
         }
         out.stdout
     } else {
-        // `--ignore-submodules=none` here also beats any `submodule.<name>.ignore`.
-        let out = safe_git_command(root, &status_refs, raw_env)?
-            .arg("--ignore-submodules=none")
-            .output_retrying()
-            .ok()?;
+        // `--ignore-submodules=dirty` beats any `submodule.<name>.ignore` and starts no git
+        // inside a nested repository, whose own settings name programs; what changed in there
+        // is asked with those switched off.
+        let git = tamma_git::Git::system().ok()?.with_deadline(deadline);
+        if tamma_git::nested::has_changes(&git, root, true).unwrap_or(true) {
+            return None;
+        }
+        let mut cmd = safe_git_command(root, &status_refs, raw_env)?;
+        cmd.arg("--ignore-submodules=dirty");
+        let out = run_cmd_until(&mut cmd, deadline)?;
         if !out.status.success() {
             return None;
         }
@@ -1196,6 +1357,9 @@ fn capture_checkout_baseline(
     };
     let mut ignored = BTreeMap::new();
     for entry in status_bytes.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return None;
+        }
         // In the private index the entire sealed reviewed diff appears staged against `HEAD`
         // (`X` in {A, M, D, T}) with a clean worktree match (`Y == ' '`).
         if reviewed.is_some() && matches!(entry, [b'A' | b'M' | b'D' | b'T', b' ', b' ', _, ..]) {
@@ -1225,10 +1389,23 @@ pub fn worktree_clean_at_base(
     base_oid: &str,
     baseline: Option<&BTreeMap<String, String>>,
 ) -> bool {
+    worktree_clean_at_base_until(root, base_oid, baseline, None)
+}
+
+/// [`worktree_clean_at_base`] bounded by an optional absolute `deadline` (fails closed `false`
+/// on expiry).
+pub fn worktree_clean_at_base_until(
+    root: &Path,
+    base_oid: &str,
+    baseline: Option<&BTreeMap<String, String>>,
+    deadline: Option<std::time::Instant>,
+) -> bool {
     let Some(expected) = baseline else {
         return false;
     };
-    let Some(live) = capture_clean_ignored_baseline(root, base_oid) else {
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    let Some(live) = capture_checkout_baseline_until(root, base_oid, None, false, &env, deadline)
+    else {
         return false;
     };
     live == *expected
@@ -1251,6 +1428,12 @@ pub struct CheckoutMemo(std::sync::Arc<std::sync::Mutex<MemoState>>);
 #[derive(Debug, Default)]
 struct MemoState {
     last: Option<Remembered>,
+    /// Per-approval-request cache of `ProjectChecks::verify_until` results (scoped strictly to
+    /// `state.asking`, never reused across distinct approval requests or outside an approval).
+    verify_cache: BTreeMap<(String, std::path::PathBuf, Vec<String>), Option<Verdict>>,
+    /// Per-approval-request cache of `capture_clean_ignored_baseline_by_content_until` results
+    /// (scoped strictly to `state.asking`, never reused across distinct approval requests).
+    clean_by_content_cache: Option<(String, std::path::PathBuf, String, bool)>,
     /// Tool calls that may write and have not ended.
     writing: std::collections::BTreeSet<String>,
     /// Moves on each change, so an answer checked across one is not kept.
@@ -1286,7 +1469,87 @@ impl CheckoutMemo {
 
     fn forget(state: &mut MemoState) {
         state.last = None;
+        state.verify_cache.clear();
+        state.clean_by_content_cache = None;
         state.generation += 1;
+    }
+
+    /// Per-approval-request memoization for `ProjectChecks::verify_until`, matching
+    /// [`Self::clean`]: cached ONLY within the active `asking` request (never across distinct
+    /// approval requests or outside an approval, so any edit on disk between approvals is seen),
+    /// and invalidated whenever a non-read tool starts or completes.
+    pub fn verify_pinned(
+        &self,
+        root: &Path,
+        argv: &[String],
+        check: impl FnOnce() -> (Option<Verdict>, bool),
+    ) -> Option<Verdict> {
+        let (generation, asking) = {
+            let state = self.state();
+            if let Some(req_id) = state.asking.as_ref() {
+                if state.writing.is_empty() {
+                    let key = (req_id.clone(), root.to_path_buf(), argv.to_vec());
+                    if let Some(cached) = state.verify_cache.get(&key) {
+                        return cached.clone();
+                    }
+                }
+            }
+            (state.generation, state.asking.clone())
+        };
+        let (verdict, cacheable) = check();
+        if cacheable {
+            if let Some(req_id) = asking {
+                let mut state = self.state();
+                if state.generation == generation
+                    && state.writing.is_empty()
+                    && state.asking.as_deref() == Some(req_id.as_str())
+                {
+                    if state.verify_cache.len() >= 64 {
+                        state.verify_cache.clear();
+                    }
+                    state
+                        .verify_cache
+                        .insert((req_id, root.to_path_buf(), argv.to_vec()), verdict.clone());
+                }
+            }
+        }
+        verdict
+    }
+
+    /// Per-approval-request memoization for bounded content-verified clean-checkout checks
+    /// (`capture_clean_ignored_baseline_by_content_until`), scoped strictly to `state.asking`.
+    /// Outside an approval or across distinct approval requests, it always checks live.
+    pub fn clean_by_content_turn(
+        &self,
+        root: &Path,
+        base_oid: &str,
+        check: impl FnOnce() -> Option<bool>,
+    ) -> Option<bool> {
+        let (generation, asking) = {
+            let state = self.state();
+            if let Some(req_id) = state.asking.as_ref() {
+                if state.writing.is_empty() {
+                    if let Some((cached_req, r, b, clean)) = state.clean_by_content_cache.as_ref() {
+                        if cached_req == req_id && r == root && b == base_oid {
+                            return Some(*clean);
+                        }
+                    }
+                }
+            }
+            (state.generation, state.asking.clone())
+        };
+        let clean = check()?;
+        if let Some(req_id) = asking {
+            let mut state = self.state();
+            if state.generation == generation
+                && state.writing.is_empty()
+                && state.asking.as_deref() == Some(req_id.as_str())
+            {
+                state.clean_by_content_cache =
+                    Some((req_id, root.to_path_buf(), base_oid.to_owned(), clean));
+            }
+        }
+        Some(clean)
     }
 
     /// The turn starts deciding approval request `request_id`.
@@ -1516,6 +1779,99 @@ mod tests {
             !marker.exists(),
             "clean filter must never execute before being rejected"
         );
+    }
+
+    /// A nested repository can hold up git (here its settings include a pipe nobody writes to):
+    /// the clean check still ends at its deadline, and the checkout is not clean.
+    #[cfg(unix)]
+    #[test]
+    fn clean_check_ends_at_its_deadline_inside_a_nested_repository() {
+        use std::time::{Duration, Instant};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let nested = root.join("n");
+        std::fs::create_dir_all(&nested).unwrap();
+        write(&nested, "f", "f\n");
+        init_git_repo(&nested);
+        write(&root, "lint.mjs", "console.log('ok');\n");
+        let oid = init_git_repo(&root);
+        let baseline = capture_clean_ignored_baseline(&root, &oid).unwrap();
+        let clean = |limit| {
+            let deadline = Instant::now() + Duration::from_secs(limit);
+            worktree_clean_at_base_until(&root, &oid, Some(&baseline), Some(deadline))
+        };
+        assert!(clean(60));
+
+        let pipe = tmp.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        git(&nested, &["config", "include.path", pipe.to_str().unwrap()]);
+        // Without the deadline the check waits for this: after 30 s every reader gets an empty
+        // file, so the check ends late instead of never.
+        let writer = pipe.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(30));
+            loop {
+                let _ = std::fs::File::options().write(true).open(&writer);
+            }
+        });
+        let started = Instant::now();
+        assert!(!clean(3));
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    /// The clean check of a checkout holding a nested repository: its own filter never runs,
+    /// and a moved pointer or an edit inside still makes the checkout unclean.
+    #[cfg(unix)]
+    #[test]
+    fn clean_base_guard_never_runs_a_nested_repositorys_filter_and_sees_its_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let nested = root.join("n");
+        let marker = tmp.path().join("filter_ran");
+        std::fs::create_dir_all(&nested).unwrap();
+        write(&nested, ".gitattributes", "*.x filter=own\n");
+        write(&nested, "v.x", "v\n");
+        init_git_repo(&nested);
+        write(&root, "lint.mjs", "console.log('ok');\n");
+        let oid = init_git_repo(&root);
+        let program = format!("touch '{}'; cat", marker.display());
+        git(&nested, &["config", "filter.own.clean", &program]);
+        let touch = || {
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+            let file = std::fs::File::options()
+                .write(true)
+                .open(nested.join("v.x"));
+            file.unwrap().set_modified(later).unwrap();
+            let _ = std::fs::remove_file(&marker);
+        };
+
+        touch();
+        assert!(capture_clean_ignored_baseline(&root, &oid).is_some());
+        assert!(!marker.exists(), "the nested repository's filter ran");
+        git(&root, &["--no-optional-locks", "status", "--porcelain"]);
+        assert!(marker.exists(), "control: a plain status runs it");
+
+        touch();
+        write(&nested, "new.sh", "echo\n");
+        assert!(capture_clean_ignored_baseline(&root, &oid).is_none());
+        std::fs::remove_file(nested.join("new.sh")).unwrap();
+        assert!(capture_clean_ignored_baseline(&root, &oid).is_some());
+        assert!(!marker.exists(), "the nested repository's filter ran");
+        git(
+            &nested,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "--no-verify",
+                "-m",
+                "moved",
+            ],
+        );
+        touch();
+        assert!(capture_clean_ignored_baseline(&root, &oid).is_none());
+        assert!(!marker.exists(), "the nested repository's filter ran");
     }
 
     #[test]

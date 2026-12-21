@@ -108,6 +108,8 @@ export type DaemonOp =
   | { op: "orc_peer_reply"; project_id: string; message_id: string; text: string; metadata?: Record<string, unknown> }
   | { op: "orc_peer_retry_offline"; force?: boolean }
   | { op: "workflow_status"; workflow_id: string }
+  // Names of nested repositories that hold back a finished run; never in an event.
+  | { op: "workflow_nested_changes"; workflow_id: string }
   | { op: "workflow_timing"; workflow_id: string }
   // The Overview's status: runs `status-answer` and returns its sourced claims (never posts to the chat).
   | { op: "workflow_status_answer"; project_id: string }
@@ -151,6 +153,7 @@ export type DaemonOp =
       until_ms?: number;
       group_by?: ("run" | "role" | "agent" | "account" | "project" | "model" | "day" | "week")[];
     }
+  | { op: "usage_widget"; refresh?: boolean }
     | { op: "quota_probe"; instance_id: string }
   | { op: "limits_try_again"; instance_id: string }
   | { op: "provider_quota_probe"; instance_id: string }
@@ -227,6 +230,10 @@ export type DaemonOp =
   | { op: "project_rename"; project_id:string; name:string }
   | { op: "project_git_status"; project_id: string }
   | { op: "project_git_init"; project_id: string }
+  | { op: "project_repos_list"; project_id: string }
+  | { op: "project_repos_add"; project_id: string; path: string }
+  | { op: "project_repos_remove"; project_id: string; name: string }
+  | { op: "project_repos_discover"; project_id: string; trigger: "project-opened" | "person-request" }
   | { op: "project_jev_reasoning_get"; project_id: string }
   | { op: "project_jev_reasoning_set"; project_id: string; enabled: boolean }
   | { op: "secret_hook_status" }
@@ -339,7 +346,7 @@ export type DaemonOp =
       op: "devruns_respond";
       run_id: string;
       wait_id: string;
-      choice: "answer" | "proceed" | "more_info" | "no_repro" | "escalate" | "retry" | "abort" | "known_issue" | "known_issue_fix_next" | "tech_debt" | "tech_debt_fix_next" | "approve" | "skip";
+      choice: "answer" | "proceed" | "more_info" | "no_repro" | "escalate" | "retry" | "abort" | "known_issue" | "known_issue_fix_next" | "tech_debt" | "tech_debt_fix_next" | "restore_red_tests" | "approve_red_edit" | "back_to_coding" | "approve" | "skip";
       answers?: { question_id: string; answer: string }[];
       note?: string;
       command_id?: string;
