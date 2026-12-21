@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use tamma_decide::matrix::{
-    classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+    classify_call_with_map, shipped_matrix, CommandMap, InheritedEnv, MatchContext, ShippedLevels,
+    ToolCall,
 };
 use tamma_providers::approvals::{is_governance_command, ReadPolicy};
 use tamma_providers::driver::ApprovalRequest;
@@ -200,6 +201,7 @@ fn replay(commands: &[Vec<String>], fixtures: &[&'static str]) -> Vec<Row> {
             ..Default::default()
         };
         let ctx = MatchContext::for_run(&run.worktree)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_cwd(&run.worktree)
             .with_scratch_root(&run.scratch)
             .with_test_commands(commands.to_vec());
@@ -207,7 +209,7 @@ fn replay(commands: &[Vec<String>], fixtures: &[&'static str]) -> Vec<Row> {
             let cmd = run.fill(cmd);
             let req = bash(&cmd);
             let runs = policy.allows(Some(&run.worktree), &req);
-            let governance = is_governance_command(&cmd);
+            let governance = is_governance_command(&cmd, &InheritedEnv::empty_known());
             let matcher = classify_call_with_map(
                 shipped_matrix(),
                 &ctx,
@@ -336,7 +338,7 @@ fn governance_rows_in_the_corpus() {
         let run = run_for(&[]);
         for (index, cmd) in cmds.iter().enumerate() {
             rows += 1;
-            if is_governance_command(&run.fill(cmd)) {
+            if is_governance_command(&run.fill(cmd), &InheritedEnv::empty_known()) {
                 found.push(format!("{name}#{index}"));
             }
         }

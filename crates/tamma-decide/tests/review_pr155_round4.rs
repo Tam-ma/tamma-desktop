@@ -1,6 +1,8 @@
 //! Round-4 security regression tests, real-fs symlink copy/archive checks, archive create/list
 //! carve-out, and safe-command over-raise baselines for the action levels v2 matcher.
 #![allow(clippy::disallowed_types)]
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,7 +26,7 @@ fn classify_fixture(
 }
 
 fn ctx() -> MatchContext {
-    MatchContext::for_run("/workspace/worktrees/run-1")
+    walk_budget::for_run("/workspace/worktrees/run-1")
         .with_project_root("/workspace")
         .with_scratch_root("/workspace/scratch/run-1")
         .with_home_dir("/home/dev")
@@ -250,7 +252,7 @@ fn high5_realfs_symlink_copies_archives_and_ln_outside() {
         std::fs::write(run.join("src/a.rs"), "fn main() {}").expect("write src/a.rs");
         symlink(&home, run.join("link")).expect("symlink home");
 
-        let real = MatchContext::for_run(&run)
+        let real = walk_budget::for_run(&run)
             .with_project_root(&run)
             .with_home_dir(&home)
             .with_log_fallbacks(false);

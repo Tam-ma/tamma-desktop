@@ -38,6 +38,7 @@ pub(crate) mod asks;
 mod chat_confirm;
 mod intent;
 pub mod peer;
+pub mod queue;
 pub mod subthreads;
 pub mod workdir;
 
@@ -50,7 +51,7 @@ use serde_json::{json, Map, Value};
 use crate::docs::parse;
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
-use crate::governance::{Decision, MCP_TOOL_INVOKE_KEY};
+use crate::governance::Decision;
 use crate::ports::{chat_route, ChatRequest, ToolCall};
 use crate::service::{new_id, receipt_lookup, receipt_store, stable_id, Workflows};
 
@@ -118,13 +119,24 @@ fn lookup_tool(name: &str) -> bool {
     name != "thread_wait"
         && crate::tools::builtin_tool(name).map_or_else(
             || {
-                TOOLS
-                    .iter()
-                    .any(|(n, _, kind, _)| *n == name && *kind == "read")
+                crate::orch_tools::orch_tool(name).map_or_else(
+                    || {
+                        TOOLS
+                            .iter()
+                            .any(|(n, _, kind, _)| *n == name && *kind == "read")
+                    },
+                    |spec| spec.read_only,
+                )
             },
             |tool| tool.read_only,
         )
 }
+
+/// How a Tamma turn's prompt introduces the person's message.
+const USER: &str = "User";
+/// The same for one that waited in the chat queue while Tamma posted more: it is no answer,
+/// and no go-ahead, to anything in those later messages.
+const UNSEEN_USER: &str = "User (written before your latest messages above were posted, so it does not answer, approve or confirm anything in them)";
 
 /// The project used when a caller names none.
 pub const DEFAULT_PROJECT: &str = "default";
@@ -995,12 +1007,6 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "Run a schedule now.",
     ),
     (
-        "mcp.invoke",
-        Some(MCP_TOOL_INVOKE_KEY),
-        "mutation",
-        "Invoke an MCP tool (always needs a human).",
-    ),
-    (
         "project_list",
         Some("tool:project.list"),
         "read",
@@ -1280,6 +1286,10 @@ struct ChatParams {
     /// The run this turn's usage counts toward (a benchmark run spanning several turns).
     #[serde(default)]
     run_id: Option<String>,
+    /// Optional flow sub-thread target (`wf-...` or `orc:<project>`). When omitted, targets
+    /// the project's main Orchestrator thread (`orc:<project>`).
+    #[serde(default)]
+    thread_id: Option<String>,
     /// A benchmark run's Jev settings (context mode and act thresholds). Needs `run_id`, and
     /// only a benchmark data folder accepts them; recorded on the run.
     #[serde(default)]
@@ -1338,21 +1348,31 @@ fn bounded_text(text: &str) -> Result<String> {
     Ok(text.to_owned())
 }
 
-fn bounded_chat_input(text: &str, attachments: &[ChatAttachmentInput]) -> Result<String> {
+/// A chat message's text, trimmed: within the limit, possibly empty.
+fn chat_text(text: &str) -> Result<String> {
     let trimmed = text.trim();
     if trimmed.contains('\0') {
         return Err(WorkflowError::invalid("`text` contains a NUL byte"));
     }
     if trimmed.chars().count() > MAX_TEXT_CHARS {
-        return Err(WorkflowError::invalid(format!(
-            "`text` exceeds {MAX_TEXT_CHARS} characters"
-        )));
+        return Err(WorkflowError::coded(
+            tamma_core::ErrorCode::InvalidParams,
+            "CHAT.TEXT.TOO_LONG",
+            format!("`text` exceeds {MAX_TEXT_CHARS} characters"),
+        )
+        // The app says the limit in the person's language, from here.
+        .with_data(json!({"code": "CHAT.TEXT.TOO_LONG", "limit": MAX_TEXT_CHARS})));
     }
+    Ok(trimmed.to_owned())
+}
+
+fn bounded_chat_input(text: &str, attachments: &[ChatAttachmentInput]) -> Result<String> {
+    let trimmed = chat_text(text)?;
     if attachments.is_empty() {
         if trimmed.is_empty() {
             return Err(WorkflowError::invalid("`text` must not be empty"));
         }
-        return Ok(trimmed.to_owned());
+        return Ok(trimmed);
     }
     if attachments.len() > MAX_CHAT_ATTACHMENTS {
         return Err(WorkflowError::invalid(format!(
@@ -1387,7 +1407,7 @@ fn bounded_chat_input(text: &str, attachments: &[ChatAttachmentInput]) -> Result
             )));
         }
     }
-    Ok(trimmed.to_owned())
+    Ok(trimmed)
 }
 
 fn safe_attachment_segment(raw: &str, fallback: &str, max_len: usize) -> String {
@@ -1652,7 +1672,8 @@ fn request_messages(
 }
 
 /// One chat message of the person's in a request, with who sent it and what Tamma said
-/// since their message before it (what it answers).
+/// since their message before it (what it answers). A message that waited in the chat queue
+/// answers only what was there when it was written (`seen_seq`).
 struct PersonSaid {
     author: String,
     /// Recorded as the verified person's own words (`person: true`: Tamma Desktop, or the
@@ -1689,8 +1710,10 @@ fn person_said(conn: &Connection, project: &str, message_id: &str) -> Result<Vec
                     FROM orc_messages o
                     WHERE o.project_id = ?1 AND o.channel = 'chat' AND o.direction = 'outbound'
                       AND o.kind IN ('orc', 'reply') AND o.seq < m.seq
+                      AND o.seq <= COALESCE(json_extract(m.body, '$.seen_seq'), m.seq)
                       AND o.seq > COALESCE((
-                        SELECT MAX(p.seq) FROM orc_messages p
+                        SELECT MAX(COALESCE(json_extract(p.body, '$.seen_seq'), p.seq))
+                        FROM orc_messages p
                         WHERE p.project_id = ?1 AND p.channel = 'chat'
                           AND p.direction = 'inbound' AND p.kind = 'user' AND p.seq < m.seq), 0)
                     ORDER BY o.seq)
@@ -2219,7 +2242,8 @@ impl Workflows {
         })
     }
 
-    /// `orc.tools`: the closed, governed toolset with each mutation's current decision.
+    /// `orc.tools`: the closed, governed toolset with each mutation's current decision and unified
+    /// handler-schema contract.
     pub fn orc_tools(&self) -> Result<Value> {
         self.read(|c| {
             let mut tools = Vec::new();
@@ -2240,15 +2264,31 @@ impl Workflows {
                     "action_key": action,
                     "decision": decision,
                     "description": description,
+                    "input_schema": crate::orch_tools::unified_tool_schema(name),
                 });
                 if !outside_fallback.is_null() {
                     view["outside_fallback"] = outside_fallback;
                 }
                 tools.push(view);
             }
+            for spec in crate::orch_tools::ORCH_TOOLS {
+                let decision =
+                    serde_json::to_value(crate::policy::decide(c, spec.action_id)?.decision)?;
+                let kind = if spec.read_only { "read" } else { "mutation" };
+                tools.push(json!({
+                    "name": spec.name,
+                    "kind": kind,
+                    "group": spec.group.as_str(),
+                    "action_key": spec.action_id,
+                    "decision": decision,
+                    "paginated": spec.paginated,
+                    "description": spec.description,
+                    "input_schema": (spec.schema)(),
+                }));
+            }
             Ok(json!({
                 "tools": tools,
-                "excluded": ["document.register", "task.respond", "governance.dial.set", "tool:shell_execute", "tool:file_write", "effect:git.push"],
+                "excluded": ["mcp.invoke", "document.register", "task.respond", "governance.dial.set", "tool:shell_execute", "tool:file_write", "effect:git.push"],
             }))
         })
     }
@@ -2422,6 +2462,9 @@ impl Workflows {
             }
             for (name, action, _, description) in TOOLS {
                 out.push_str(&format!("- {name}: {description}{}\n", action.map(|a| format!(" [governed by {a}]")).unwrap_or_default()));
+            }
+            for spec in crate::orch_tools::ORCH_TOOLS {
+                out.push_str(&format!("- {}: {} [governed by {}]\n", spec.name, spec.description, spec.action_id));
             }
             out.push_str(&format!("- {CHAT_ASK}: {CHAT_ASK_DESCRIPTION}\n"));
             if self.side_quest_runner().is_some() {
@@ -2798,31 +2841,25 @@ impl Workflows {
             cloud_enabled,
             original_request,
             asked_from,
-            new_request,
+            queued,
         } = start;
+        let written = queued.map(|q| q.written);
         if call.tool == JEV_DECIDE {
             return self.orc_jev_decide(project, call, chat, root);
         }
-        // A Tamma turn never starts a second flow beside the thread's open requirements run;
-        // the reply goes to that run. Only the person's "new request" starts separate work
-        // (#529). A dry run lands nothing, so it may still preview. The start re-checks in its
-        // own transaction, as does a start card's.
-        let busy_thread = (starts_work(&call.tool) && !new_request && call.args["dry_run"] != true)
-            .then(|| crate::requirements::driver::project_thread(project));
-        if let Some(thread) = &busy_thread {
-            if let Err(e) = self.read(|c| {
-                crate::requirements::driver::refuse_if_requirements_open(c, project, thread)
-            }) {
-                return requirements_open_refused(&call.tool, &e).unwrap_or_else(
-                    || json!({"tool": call.tool, "status": "failed", "reason": e.message}),
-                );
-            }
-        }
         if let Some(tool) = crate::tools::builtin_tool(&call.tool) {
-            return self.orc_builtin_tool(orc_id, project, tool, call, busy_thread.as_deref());
+            return self.orc_builtin_tool(orc_id, project, tool, call);
+        }
+        if let Some(spec) = crate::orch_tools::orch_tool(&call.tool) {
+            return self.orc_orch_tool(orc_id, project, spec, call);
         }
         let Some((name, action, _, _)) = TOOLS.iter().find(|(n, ..)| *n == call.tool) else {
-            return json!({"tool": call.tool, "status": "denied", "reason": "not in the orchestrator toolset"});
+            return json!({
+                "tool": call.tool,
+                "status": "denied",
+                "code": crate::orch_tools::RefusalCode::UnknownTool.as_str(),
+                "reason": "not in the orchestrator toolset",
+            });
         };
         let principal = principal(project, orc_id);
         // Every action the call takes; the strictest answer decides, and names its key.
@@ -2952,6 +2989,12 @@ impl Workflows {
                             .join("\n\n"),
                     };
                     args["input"]["original_request"] = json!(request);
+                    // The run, or the card that proposes it, carries the queued message it
+                    // answers: sending that message again finds it, even when the daemon died
+                    // before the turn recorded the start.
+                    if let Some(q) = queued {
+                        args["input"]["queued_message"] = json!(q.queue_id);
+                    }
                     if messages.is_empty() {
                         if let Some(input) = args["input"].as_object_mut() {
                             input.remove("request_messages");
@@ -3044,12 +3087,7 @@ impl Workflows {
                                 planned
                             })
                     } else if decision == Decision::Automated && can_start {
-                        self.start_replacing_cards(
-                            project,
-                            args,
-                            &principal,
-                            busy_thread.as_deref(),
-                        )
+                        self.start_replacing_cards(project, args, &principal)
                     } else {
                         let Some(definition) = args["definition_id"]
                             .as_str()
@@ -3071,13 +3109,6 @@ impl Workflows {
                         }
                         args["command_id"] = json!(new_id());
                         match self.tx(|tx| {
-                            // The thread's requirements run may have opened since the turn's
-                            // check: no card for a second flow beside it either (#529).
-                            if let Some(thread) = &busy_thread {
-                                crate::requirements::driver::refuse_if_requirements_open(
-                                    tx, project, thread,
-                                )?;
-                            }
                             // Supersede any earlier pending start proposal for this project so
                             // only the latest proposal can be approved.
                             tx.execute(
@@ -3120,7 +3151,7 @@ impl Workflows {
             },
             "workflow.resume" => self
                 .own_row("workflows", "workflow_id", &args, project)
-                .and_then(|()| self.workflow_resume(args, &principal)),
+                .and_then(|()| self.workflow_resume_written(args, &principal, written)),
             "workflow.cancel" => self
                 .own_row("workflows", "workflow_id", &args, project)
                 .and_then(|()| self.workflow_cancel(args, &principal)),
@@ -3129,7 +3160,7 @@ impl Workflows {
                 .and_then(|()| self.workflow_ask_person(&args)),
             "workflow.answer" => self
                 .own_row("workflows", "workflow_id", &args, project)
-                .and_then(|()| self.workflow_answer(&args, &principal)),
+                .and_then(|()| self.workflow_answer(&args, &principal, written)),
             "project_list" | "project_create" | "project_clone" | "thread_launch"
             | "thread_send" | "thread_read" | "thread_wait" => {
                 self.handoff_tool(project, name, args)
@@ -3154,8 +3185,7 @@ impl Workflows {
                 }
                 done
             }
-            Err(e) => requirements_open_refused(name, &e)
-                .unwrap_or_else(|| json!({"tool": name, "status": "failed", "reason": e.message})),
+            Err(e) => json!({"tool": name, "status": "failed", "reason": e.message}),
         }
     }
 
@@ -3187,36 +3217,61 @@ impl Workflows {
         project: &str,
         tool: &crate::tools::BuiltinTool,
         call: &ToolCall,
-        unless_open_on: Option<&str>,
     ) -> Value {
         let caller = crate::tools::ToolCaller::Tamma {
             project_id: project.to_owned(),
             orc_id: orc_id.to_owned(),
         };
-        let called = match unless_open_on {
-            Some(thread) => self.builtin_tool_call_unless_requirements_open(
-                &caller,
-                tool.name,
-                call.args.clone(),
-                thread,
-            ),
-            None => self.builtin_tool_call(&caller, tool.name, call.args.clone()),
-        };
+        let called = self.builtin_tool_call(&caller, tool.name, call.args.clone());
         match called {
             Ok(v) => match v["status"].as_str() {
                 Some("completed") => {
                     json!({"tool": tool.name, "status": "completed", "action_key": v["action_id"], "result": v["result"]})
                 }
                 Some("needs_you") => {
-                    json!({"tool": tool.name, "status": "approval_required", "action_key": v["action_id"], "reason": v["message"], "decision_id": v["decision_id"]})
+                    json!({"tool": tool.name, "status": "approval_required", "code": v["code"], "action_key": v["action_id"], "reason": v["message"], "decision_id": v["decision_id"]})
                 }
                 _ => {
-                    json!({"tool": tool.name, "status": "denied", "action_key": v["action_id"], "reason": v["reason"]})
+                    json!({"tool": tool.name, "status": "denied", "code": v["code"], "action_key": v["action_id"], "reason": v["reason"]})
                 }
             },
-            Err(e) => requirements_open_refused(tool.name, &e).unwrap_or_else(
-                || json!({"tool": tool.name, "status": "failed", "reason": e.message}),
-            ),
+            Err(e) => json!({"tool": tool.name, "status": "failed", "reason": e.message}),
+        }
+    }
+
+    /// One Story D15-7 orchestrator tool called by the project's own Tamma.
+    fn orc_orch_tool(
+        &self,
+        orc_id: &str,
+        project: &str,
+        spec: &crate::orch_tools::OrchToolSpec,
+        call: &ToolCall,
+    ) -> Value {
+        let caller = crate::tools::ToolCaller::Tamma {
+            project_id: project.to_owned(),
+            orc_id: orc_id.to_owned(),
+        };
+        match self.orch_tool_call(&caller, spec.name, call.args.clone()) {
+            Ok(v) => match v["status"].as_str() {
+                Some("completed") => {
+                    json!({"tool": spec.name, "status": "completed", "action_key": v["action_id"], "result": v["result"]})
+                }
+                Some("needs_you") => {
+                    json!({"tool": spec.name, "status": "approval_required", "code": v["code"], "action_key": v["action_id"], "reason": v["message"], "decision_id": v["decision_id"]})
+                }
+                Some("refused") => {
+                    json!({"tool": spec.name, "status": "refused", "code": v["code"], "action_key": v["action_id"], "reason": v["reason"], "detail": v["detail"]})
+                }
+                _ => {
+                    json!({"tool": spec.name, "status": "denied", "code": v["code"], "action_key": v["action_id"], "reason": v["reason"]})
+                }
+            },
+            Err(e) => json!({
+                "tool": spec.name,
+                "status": "failed",
+                "code": e.stable_code().unwrap_or(crate::orch_tools::RefusalCode::InvalidArguments.as_str()),
+                "reason": e.message,
+            }),
         }
     }
 
@@ -3356,15 +3411,7 @@ impl Workflows {
     /// `project` so an older card cannot start the work a second time. The cards are replaced
     /// before the start (an approval racing it then finds them replaced), and given back if
     /// the start fails. The start runs its own transactions, so it cannot share one with this.
-    /// With `unless_open_on`, the start is refused in its own transaction while that thread
-    /// has an open requirements run (a Tamma turn's own start, #529).
-    fn start_replacing_cards(
-        &self,
-        project: &str,
-        args: Value,
-        principal: &str,
-        unless_open_on: Option<&str>,
-    ) -> Result<Value> {
+    fn start_replacing_cards(&self, project: &str, args: Value, principal: &str) -> Result<Value> {
         let replaced: Vec<String> = self.tx(|tx| {
             let ids = tx
                 .prepare(
@@ -3380,16 +3427,13 @@ impl Workflows {
             )?;
             Ok(ids)
         })?;
-        match unless_open_on {
-            Some(thread) => self.start_unless_requirements_open(args, principal, thread),
-            None => self.start_with_approved_lint(args, principal),
-        }
-        .inspect_err(|_| {
-            // Nothing started: the cards wait again, unless a newer proposal came since.
-            let _ = self.tx(|tx| {
-                for id in &replaced {
-                    tx.execute(
-                        "UPDATE orc_messages SET state = 'recorded'
+        self.start_with_approved_lint(args, principal)
+            .inspect_err(|_| {
+                // Nothing started: the cards wait again, unless a newer proposal came since.
+                let _ = self.tx(|tx| {
+                    for id in &replaced {
+                        tx.execute(
+                            "UPDATE orc_messages SET state = 'recorded'
                              WHERE message_id = ?1 AND project_id = ?2 AND state = 'superseded'
                                AND NOT EXISTS (
                                  SELECT 1 FROM orc_messages newer
@@ -3397,12 +3441,12 @@ impl Workflows {
                                    AND newer.kind = 'start.proposal'
                                    AND newer.seq > orc_messages.seq
                                )",
-                        [id.as_str(), project],
-                    )?;
-                }
-                Ok(())
-            });
-        })
+                            [id.as_str(), project],
+                        )?;
+                    }
+                    Ok(())
+                });
+            })
     }
 
     /// `orc.dismiss_start {project_id, proposal_id}`: the person turns down a start proposal
@@ -3558,7 +3602,7 @@ impl Workflows {
             orc_id: &orc_id,
             message_id: &message_id,
             text: &text,
-            speaker: "User",
+            speaker: USER,
             command_id: None,
             normalized: None,
             model: None,
@@ -3566,13 +3610,10 @@ impl Workflows {
             run_id: None,
             root: root.as_ref(),
             allow_cloud: true,
-            // The person said it is separate work: it may start beside the open run.
-            wake: WakeRules {
-                new_request: true,
-                ..WakeRules::default()
-            },
+            wake: WakeRules::default(),
             turn_key: None,
             suppress_unavailable_message: false,
+            queued: None,
         })?;
         self.requirements_drop_held(&row.run_id, &message_id, "new_request")?;
         Ok(json!({"route": "new_request", "run_id": row.run_id, "turn": turn}))
@@ -3596,6 +3637,21 @@ impl Workflows {
         root: Option<(String, String)>,
         person_verified: bool,
     ) -> Result<Value> {
+        self.orc_project_chat_written(raw, principal, root, person_verified, None)
+    }
+
+    /// [`Self::orc_project_chat_from`] for a message that waited in the chat queue: `queued`
+    /// says what its writer could have seen. It answers, approves and confirms nothing posted
+    /// later. `None`: it was written now.
+    pub(crate) fn orc_project_chat_written(
+        &self,
+        raw: Value,
+        principal: &str,
+        root: Option<(String, String)>,
+        person_verified: bool,
+        queued: Option<queue::Queued<'_>>,
+    ) -> Result<Value> {
+        let written = queued.map(|q| q.written);
         let normalized = raw.clone();
         let p: ChatParams = parse(raw)?;
         let text = bounded_chat_input(&p.text, &p.attachments)?;
@@ -3607,6 +3663,13 @@ impl Workflows {
         if let Some(run_id) = &p.run_id {
             stable_id("run_id", run_id)?;
         }
+        if let Some(thread_id) = &p.thread_id {
+            stable_id("thread_id", thread_id)?;
+        }
+        let target_thread = p
+            .thread_id
+            .clone()
+            .unwrap_or_else(|| crate::requirements::driver::project_thread(&project));
         if let Some(jev) = &p.jev {
             let run_id = p
                 .run_id
@@ -3646,7 +3709,7 @@ impl Workflows {
         let tx_out = self.tx(|tx| {
             if let Some(cid) = &p.command_id {
                 if let (_, Some(previous)) = receipt_lookup(tx, "orc.chat", cid, &normalized)? {
-                    return Ok((String::new(), String::new(), Vec::new(), Some(previous), None));
+                    return Ok((String::new(), String::new(), Vec::new(), Some(previous), None, false));
                 }
             }
             if let Some(cid) = &p.command_id {
@@ -3668,6 +3731,19 @@ impl Workflows {
             let mut body = json!({"text": text, "author": principal, "person": person});
             if !attachment_values.is_empty() {
                 body["attachments"] = json!(attachment_values);
+            }
+            // What Tamma said, and asked with `chat.ask`, after the person wrote this.
+            let (mut unseen, mut unseen_question) = (false, false);
+            if let Some(written) = written {
+                body["seen_seq"] = json!(written.seen_seq);
+                (unseen, unseen_question) = tx.query_row(
+                    "SELECT COUNT(*) > 0, COALESCE(MAX(json_extract(body, '$.asks') = 1), 0)
+                     FROM orc_messages
+                     WHERE project_id = ?1 AND channel = 'chat' AND direction = 'outbound'
+                       AND kind IN ('orc', 'reply') AND seq > ?2",
+                    params![project, written.seen_seq],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
             }
             let id = record_message(
                 tx,
@@ -3694,12 +3770,9 @@ impl Workflows {
             )?;
             // A message to a thread with an open requirements run is an answer (or is held until
             // the person says). The submitted event is also the chat's visible message.
-            let requirements_run = crate::requirements::driver::open_thread_run(
-                tx,
-                &project,
-                &crate::requirements::driver::project_thread(&project),
-            )?
-            .map(|r| r.run_id);
+            let requirements_run =
+                crate::requirements::driver::open_thread_run(tx, &project, &target_thread)?
+                    .map(|r| r.run_id);
             let mut submitted = json!({
                 "projectId": project, "text": submitted_message_text(&text),
                 "author": "user", "messageId": id, "commandId": p.command_id,
@@ -3709,6 +3782,9 @@ impl Workflows {
             }
             if let Some(run_id) = &requirements_run {
                 submitted["requirementsRunId"] = json!(run_id);
+            }
+            if unseen_question {
+                submitted["beforeQuestion"] = json!(true);
             }
             ev("ORC.MESSAGE.SUBMITTED", submitted)
             .tag("projectId", &project)
@@ -3725,7 +3801,10 @@ impl Workflows {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 if let [workflow_id] = matches.as_slice() {
                     let wf = crate::engine::load_workflow(tx, workflow_id)?;
-                    if crate::done_gates::release(tx, &wf, principal, None, false, &now)? {
+                    // Words written before the run stopped are no answer to why it did.
+                    if written.is_none_or(|w| asks::saw_stop(w, &wf))
+                        && crate::done_gates::release(tx, &wf, principal, None, false, &now)?
+                    {
                         crate::intake::follow_resumed_run(tx, workflow_id, &now)?;
                         let resumed = crate::engine::load_workflow(tx, workflow_id)?;
                         crate::engine::emit_resumed_event(tx, &resumed, principal)?;
@@ -3748,9 +3827,9 @@ impl Workflows {
             } else {
                 None
             };
-            Ok((orc_id, id, saved, None, repair))
+            Ok((orc_id, id, saved, None, repair, unseen))
         });
-        let (orc_id, message_id, saved_attachments, replay, repair) = match tx_out {
+        let (orc_id, message_id, saved_attachments, replay, repair, unseen) = match tx_out {
             Ok(v) => v,
             Err(e) => {
                 remove_saved_chat_attachments(&written_attachments.borrow());
@@ -3774,6 +3853,7 @@ impl Workflows {
         // Never leak absolute host attachment paths into held requirements answers.
         if let Some(routed) = self.requirements_chat(
             &project,
+            &target_thread,
             &orc_id,
             &message_id,
             &req_chat_text,
@@ -3781,6 +3861,7 @@ impl Workflows {
                 person,
                 device: self.device_of(principal),
             },
+            written,
             p.command_id.as_deref(),
             &normalized,
         )? {
@@ -3821,7 +3902,7 @@ impl Workflows {
             orc_id: &orc_id,
             message_id: &message_id,
             text: &turn_text,
-            speaker: "User",
+            speaker: if unseen { UNSEEN_USER } else { USER },
             command_id: p.command_id.as_deref(),
             normalized: Some(&normalized),
             model: p.model.clone(),
@@ -3832,6 +3913,7 @@ impl Workflows {
             wake: WakeRules::default(),
             turn_key: None,
             suppress_unavailable_message: false,
+            queued,
         });
         // A question held while Tamma asked the person in chat: this turn had their reply.
         let asked = out.as_ref().is_ok_and(asked_in_chat);
@@ -3925,7 +4007,7 @@ impl Workflows {
                 .emit(tx)?;
                 id
             };
-            let response = json!({
+            let mut response = json!({
                 "message_id": w.message_id,
                 "reply_id": reply_id,
                 "reply": reply,
@@ -3934,6 +4016,9 @@ impl Workflows {
                 "orc": orc_row(tx, project)?,
                 "replayed": false,
             });
+            if status == "failed" {
+                response["unavailable"] = json!(true);
+            }
             if let Some(cid) = w.command_id {
                 let (digest, _) = receipt_lookup(tx, "orc.chat", cid, w.normalized)?;
                 receipt_store(tx, "orc.chat", cid, &digest, &response)?;
@@ -3983,7 +4068,8 @@ impl Workflows {
         let command_id = t.command_id;
         let t_wake = t.wake.clone();
         // P1 reads only a person's chat message, never a wake-up.
-        let hint = (t.speaker == "User")
+        let hint = [USER, UNSEEN_USER]
+            .contains(&t.speaker)
             .then(|| intent::flow_hint(self.cfg.ports.decisions.as_ref(), &text, &message_id))
             .flatten();
         // Only Jev acting on a confident reading (over its threshold) counts; a recommendation
@@ -4270,6 +4356,13 @@ impl Workflows {
                     )
                 {
                     json!({"tool":call.tool,"status":"denied","reason":t_wake.must_ask_reason.as_deref().unwrap_or("Runs have stopped too many times in a row. Ask the person how to go on; they can start it again.")})
+                } else if let (true, Some(run)) = (
+                    starts_work(&call.tool),
+                    t.queued.and_then(|q| q.started_run),
+                ) {
+                    json!({"tool":call.tool,"status":"denied","reason":format!("An earlier reply to this message already started run {run}, and it is still open. Nothing new started. Read it with workflow.status and tell the person where it stands.")})
+                } else if starts_work(&call.tool) && t.queued.is_some_and(|q| q.proposed) {
+                    json!({"tool":call.tool,"status":"denied","reason":"An earlier reply to this message already proposed this work on a card that still waits for the person. Nothing new was proposed. Tell the person the card is there for them to approve or dismiss."})
                 } else if starts_work(&call.tool) && tool_results.iter().any(started_or_proposed) {
                     json!({"tool":call.tool,"status":"denied","reason":"Work has already been started or proposed for this message."})
                 } else if call.tool == CHAT_ASK {
@@ -4302,7 +4395,7 @@ impl Workflows {
                             cloud_enabled,
                             original_request: t_wake.original_request.as_deref(),
                             asked_from: t_wake.asked_from.as_deref(),
-                            new_request: t_wake.new_request,
+                            queued: t.queued,
                         },
                         root.as_ref(),
                     )
@@ -4316,6 +4409,7 @@ impl Workflows {
                 let asked = r["tool"] == CHAT_ASK && r["status"] == "completed";
                 only_asked &= asked;
                 if !asked {
+                    self.cfg.faults.hit("orc.tool.before_record")?;
                     self.tx(|tx| {
                     let ty = match r["status"].as_str() {
                         Some("completed") => "ORC.TOOL.COMPLETED",
@@ -4407,8 +4501,9 @@ impl Workflows {
                 "orc": row,
                 "replayed": false,
             });
-            if failure.is_some() {
+            if let Some(failure) = &failure {
                 response["unavailable"] = json!(true);
+                response["failure"] = json!(failure);
             }
             if let (Some(cid), Some(normalized)) = (command_id, t.normalized) {
                 let (digest, _) = receipt_lookup(tx, "orc.chat", cid, normalized)?;
@@ -4509,7 +4604,6 @@ impl Workflows {
                     .is_string()
                     .then(|| body["workflow_id"].as_str().map(str::to_owned))
                     .flatten(),
-                new_request: false,
             };
             let mut wake_text = body["text"].as_str().unwrap_or("Wake-up.").to_owned();
             if let Some(draft) = body["ask"]["draft_document"]
@@ -4577,6 +4671,7 @@ impl Workflows {
                 // Only the initial attempt writes an `orc.unavailable` chat note; retries stay quiet
                 // while retrying and if exhausted.
                 suppress_unavailable_message: retry_count > 0,
+                queued: None,
             })
         })();
         // A wake-up whose turn could not reach a model backs off and retries up to
@@ -4672,6 +4767,8 @@ struct OrcTurn<'a> {
     /// Suppress appending another `orc.unavailable` chat note if the model cannot be reached
     /// (used on wake-up retries after the initial attempt already reported unavailability).
     suppress_unavailable_message: bool,
+    /// The chat queue's message this turn reads (chat only).
+    queued: Option<queue::Queued<'a>>,
 }
 
 /// Maximum failed attempts (initial attempt plus retries) before a wake-up stops retrying and
@@ -4717,9 +4814,9 @@ struct StartFrom<'a> {
     original_request: Option<&'a str>,
     /// The failed run this wake-up starts again: the run started takes its asked items.
     asked_from: Option<&'a str>,
-    /// The person said this message is a new request: an open requirements run on the
-    /// thread does not refuse the start (#529).
-    new_request: bool,
+    /// The queued message this turn reads: what the person could see when they wrote it, and
+    /// its id, which a run or card the turn makes carries.
+    queued: Option<queue::Queued<'a>>,
 }
 
 /// The tools a Tamma turn starts work with: a flow, or an issue it takes on.
@@ -4743,31 +4840,6 @@ fn started_or_proposed(r: &Value) -> bool {
     }
 }
 
-/// The refusal tool result for `e` when it is a start refused in its transaction because the
-/// thread's requirements run is open (#529).
-fn requirements_open_refused(tool: &str, e: &WorkflowError) -> Option<Value> {
-    (e.stable_code() == Some(crate::requirements::driver::REQUIREMENTS_OPEN_CODE)).then(|| {
-        let run_id = e
-            .data
-            .as_ref()
-            .and_then(|d| d["requirements_run_id"].as_str())
-            .unwrap_or_default();
-        requirements_open_refusal(tool, run_id)
-    })
-}
-
-/// The tool result of a Tamma turn's start refused while the thread's requirements run
-/// `run_id` is open (#529): denied, with a reason the model can tell the person.
-fn requirements_open_refusal(tool: &str, run_id: &str) -> Value {
-    json!({
-        "tool": tool,
-        "status": "denied",
-        "code": crate::requirements::driver::REQUIREMENTS_OPEN_CODE,
-        "reason": crate::requirements::driver::REQUIREMENTS_OPEN_REASON,
-        "requirements_run_id": run_id,
-    })
-}
-
 /// What a wake-up turn may do (#255).
 #[derive(Debug, Default, Clone)]
 struct WakeRules {
@@ -4780,9 +4852,6 @@ struct WakeRules {
     original_request: Option<String>,
     /// The failed run, whose asked items the run started again takes.
     asked_from: Option<String>,
-    /// The person chose "new request" for a held message (`requirements.route`): the turn may
-    /// start work while the thread's requirements run is open, as separate work (#529).
-    new_request: bool,
 }
 /// Strips any legacy `proposal` body (folder paths, proposed commands, free text) from
 /// `orc.chat` `tool_results` (e.g. replayed receipts persisted before #360).
@@ -5356,26 +5425,8 @@ mod work_state_checks_tests {
 }
 
 #[cfg(test)]
-mod requirements_open_tests {
+mod start_work_tests {
     use super::*;
-
-    /// #529: a start refused in its transaction (the engine's, an issue's, or a card's) comes
-    /// back to the model as the same denied result as the turn's own check; other errors stay
-    /// failures.
-    #[test]
-    fn a_transactional_refusal_maps_to_the_denied_tool_result() {
-        let e = crate::requirements::driver::requirements_open_error("req-1");
-        for tool in ["workflow.start", "issue.work"] {
-            let r = requirements_open_refused(tool, &e).unwrap();
-            assert_eq!(r, requirements_open_refusal(tool, "req-1"));
-            assert_eq!(r["status"], "denied");
-            assert_eq!(r["code"], "WORKFLOW.START.REQUIREMENTS_OPEN");
-            assert_eq!(r["requirements_run_id"], "req-1");
-        }
-        assert!(
-            requirements_open_refused("workflow.start", &WorkflowError::conflict("x")).is_none()
-        );
-    }
 
     /// Only one start per reply, whichever tool made it.
     #[test]

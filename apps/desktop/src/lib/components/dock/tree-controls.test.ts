@@ -16,6 +16,8 @@ async function tree() {
       case "thread_tree": return { root };
       case "thread_merge_back": return { diff: { landing: "ready_to_merge", branch: "refs/heads/feature",
         message: "Merge this branch after checking the changes." } };
+      case "thread_cancel": return { outcomes: [{ thread_id: "finished", outcome: "preserved_dirty",
+        detail: { reason: "kept", nested_repositories: '"vendored"' } }] };
       case "thread_fork":
         children.push({ thread_id: "child", title: op.task!, workspace_mode: "worktree", work_state: "running" });
         return {};
@@ -53,4 +55,10 @@ it("shows a copyable local merge command only when the completed worktree still 
   expect(screen.getByTestId("ready-to-merge-command")).toHaveTextContent("git merge feature");
   expect(screen.getByTestId("ready-to-merge-message")).toHaveTextContent("after checking the changes");
   expect(screen.queryByRole("status")).toBeNull();
+});
+
+it("says which nested repository kept a cancelled thread's checkout", async () => {
+  await tree();
+  await fireEvent.click(screen.getByTestId("tree-cancel-parent"));
+  expect(await screen.findByRole("status")).toHaveTextContent('"vendored"');
 });

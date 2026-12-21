@@ -628,11 +628,10 @@ impl DecisionEngine for DecisionService {
     fn decision_module_act_enabled(&self) -> bool {
         self.consented().is_some_and(|s| s.act_enabled) && self.cached_key().is_some()
     }
-    fn role_model_pair(&self, role: &str) -> Option<(String, String)> {
-        let settings = self.consented()?;
-        self.cached_key()?;
-        let pair = settings.points.get("P3")?.role_models.get(role)?;
-        Some((pair.small.clone(), pair.large.clone()))
+    /// D15-5 / Owner Rule 3: Jev P3 model sizing is unconditionally removed.
+    /// Models are resolved strictly from the canonical role's D13 model order.
+    fn role_model_pair(&self, _role: &str) -> Option<(String, String)> {
+        None
     }
     fn configure(&self, point: &mut DecisionPoint) {
         if let Some(settings) = self.consented() {
@@ -939,7 +938,8 @@ mod tests {
         assert_eq!(service.verify_key().unwrap(), (false, "missing"));
         assert!(wire.requests().is_empty());
 
-        // Save key + consent on -> role_model_pair and evaluate both work without any launch flag.
+        // Save key + consent on -> evaluate works without any launch flag, while
+        // role_model_pair stays unconditionally None (D15-5 / Owner Rule 3).
         assert_eq!(
             service
                 .update(Some(Secret::new(fake_key).unwrap()))
@@ -947,10 +947,7 @@ mod tests {
             Some("9942".into())
         );
         assert_eq!(service.key_status().unwrap(), (true, Some("9942".into())));
-        assert_eq!(
-            service.role_model_pair("implementer"),
-            Some(("small-model".into(), "large-model".into()))
-        );
+        assert_eq!(service.role_model_pair("implementer"), None);
         service.configure(&mut point);
         assert_eq!(point.mode, DecisionMode::Observe);
         point.mode = DecisionMode::Off;
@@ -1397,10 +1394,8 @@ retry_budget = 1
             )
             .unwrap();
         assert!(service.has_consent());
-        assert_eq!(
-            service.role_model_pair("implementer"),
-            Some(("small-model".into(), "large-model".into()))
-        );
+        // D15-5 / Owner Rule 3: P3 model pairs are never returned even after consent.
+        assert_eq!(service.role_model_pair("implementer"), None);
 
         let mut point = DecisionPoint::new("P3");
         service.configure(&mut point);
@@ -1514,7 +1509,14 @@ retry_budget = 1
             suggestions: None,
             tool_set: None,
         };
-        tamma_providers::approvals::ApprovalReview::evaluate(engine, &req, baseline, 75).disposition
+        tamma_providers::approvals::ApprovalReview::evaluate(
+            engine,
+            &req,
+            baseline,
+            75,
+            &tamma_decide::matrix::InheritedEnv::empty_known(),
+        )
+        .disposition
     }
 
     #[test]
@@ -1852,6 +1854,7 @@ retry_budget = 1
             &req,
             baseline,
             75,
+            &tamma_decide::matrix::InheritedEnv::empty_known(),
         )
         .disposition;
         let body = f.wire.requests().last().unwrap().body.clone().unwrap();

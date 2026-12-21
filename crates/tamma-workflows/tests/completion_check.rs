@@ -17,6 +17,7 @@ use tamma_workflows::decision::DECISION_MADE_EVENT;
 use tamma_workflows::documents::DocumentTypeKey as K;
 use tamma_workflows::ports::{
     ChatModel, ChatReply, ChatRequest, EffectRequest, Forge, ImplementPhase, PortError, Scripted,
+    ToolCall,
 };
 use tamma_workflows::{WorkflowEvent, Workflows};
 
@@ -2173,11 +2174,19 @@ fn escalated_nit_fixture(
     answer: Option<&'static str>,
     completion_repair_only: bool,
 ) -> (Harness, Workflows, Value) {
+    escalated_nit_fixture_with(answer, completion_repair_only, CompletionChat::all_done())
+}
+
+fn escalated_nit_fixture_with(
+    answer: Option<&'static str>,
+    completion_repair_only: bool,
+    chat: Arc<dyn ChatModel>,
+) -> (Harness, Workflows, Value) {
     let (h, repo) = Harness::new().with_git();
     let mut cfg = h.config();
     cfg.ports.forge = Arc::new(LocalMergeForge(h.workspace.clone().unwrap()));
     cfg.ports.decisions = Arc::new(EscalateNitP5);
-    cfg.ports.chat = CompletionChat::all_done();
+    cfg.ports.chat = chat;
     cfg.ports.implementer = Arc::new(AnsweringImplementer {
         inner: h.implementer.clone(),
         answer,
@@ -2470,6 +2479,210 @@ fn landed_review_failure_resumes_with_the_original_unanswered_comment() {
         );
         assert_eq!(after["completion_check"]["verdict"], "all_done", "{after}");
     }
+}
+
+/// #980 second review: "Address …" written before the run stopped for the review is not the
+/// person's answer to it; the run waits on.
+#[test]
+fn address_review_written_before_the_run_stopped_does_not_release_it() {
+    let (_h, wf, stalled) =
+        escalated_nit_fixture(Some("n-1 - Tidied the helper as suggested."), true);
+    let id = stalled["workflow_id"].as_str().unwrap();
+    wf.set_chat_queue_runner(Arc::new(|_| {}));
+    let queued = wf
+        .orc_queue_enqueue(
+            json!({"text": stalled["completion_check"]["next_step"]["label"], "project_id": "shop"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap();
+    // As if it had been sent before the run stopped: an edit box that opened then.
+    let opened = json!({"seq": 0, "waits": []}).to_string();
+    let label = stalled["completion_check"]["next_step"]["label"].clone();
+    wf.orc_queue_edit(
+        json!({"project_id": "shop", "queue_id": queued["queue_id"], "text": label, "seen": opened}),
+        true,
+    )
+    .unwrap();
+    wf.orc_queue_drain("shop").unwrap();
+    assert_eq!(common::status(&wf, id)["status"], "escalated");
+
+    // Written with the stop in view, it releases the run.
+    wf.orc_queue_enqueue(
+        json!({"text": label, "project_id": "shop"}),
+        "local:test",
+        None,
+        true,
+    )
+    .unwrap();
+    wf.orc_queue_drain("shop").unwrap();
+    assert_eq!(
+        common::status(&wf, id)["completion_check"]["verdict"],
+        "all_done"
+    );
+}
+
+/// Answers like a completion chat where it is asked about completion. In a chat turn, once
+/// `run` is set, it asks to resume that run, then replies.
+#[derive(Debug)]
+struct ResumesInChat {
+    inner: Arc<CompletionChat>,
+    run: Mutex<Option<String>>,
+}
+
+impl ChatModel for ResumesInChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let run = self.run.lock().unwrap().clone();
+        let Some(run) = run.filter(|_| !req.prompt.contains("Evidence:\n")) else {
+            return self.inner.reply(req);
+        };
+        let tool_calls = if req.prompt.contains("Tool request:") {
+            vec![]
+        } else {
+            vec![ToolCall {
+                tool: "workflow.resume".into(),
+                args: json!({"workflow_id": run}),
+            }]
+        };
+        Ok(ChatReply {
+            models: Default::default(),
+            text: "Going on with it.".into(),
+            tool_calls,
+            provider_instance_id: None,
+            output_tokens: 1,
+        })
+    }
+}
+
+/// #980 fourth review: `workflow.resume` takes the person's not-done card as answered, as the
+/// "Address …" shortcut does. On a turn for words written before the run stopped, it must not.
+#[test]
+fn a_resume_on_a_turn_for_words_written_before_the_run_stopped_does_not_release_it() {
+    let chat = Arc::new(ResumesInChat {
+        inner: CompletionChat::all_done(),
+        run: Mutex::default(),
+    });
+    let (h, wf, stalled) = escalated_nit_fixture_with(
+        Some("n-1 - Tidied the helper as suggested."),
+        true,
+        chat.clone(),
+    );
+    let id = stalled["workflow_id"].as_str().unwrap().to_owned();
+    let db = rusqlite::Connection::open(
+        h.base
+            .join("state")
+            .join("workflows")
+            .join("workflows.sqlite"),
+    )
+    .unwrap();
+    let card: String = db
+        .query_row(
+            "SELECT json_extract(escalation, '$.user_escalation_bookmark') FROM workflows
+             WHERE workflow_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let card_open = || -> bool {
+        db.query_row(
+            "SELECT closed_at IS NULL FROM bookmarks WHERE bookmark_id = ?1",
+            [&card],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    *chat.run.lock().unwrap() = Some(id.clone());
+    wf.set_chat_queue_runner(Arc::new(|_| {}));
+    let send = || {
+        wf.orc_queue_enqueue(
+            json!({"text": "Go on with it.", "project_id": "shop"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap()
+    };
+    let queued = send();
+    // As if it had been sent before the run stopped: an edit box that opened then.
+    let opened = json!({"seq": 0, "waits": []}).to_string();
+    wf.orc_queue_edit(
+        json!({"project_id": "shop", "queue_id": queued["queue_id"], "text": "Go on with it.", "seen": opened}),
+        true,
+    )
+    .unwrap();
+    wf.orc_queue_drain("shop").unwrap();
+    assert_eq!(common::status(&wf, &id)["status"], "escalated");
+    assert!(card_open(), "the card is still the person's");
+
+    // Written with the stop in view, it releases the run.
+    send();
+    wf.orc_queue_drain("shop").unwrap();
+    assert!(!card_open(), "the resume answered the card");
+}
+
+/// The run stops again, with a new card, after the person's words were written with the old one
+/// in view. A resume on the turn for those words must not take the new card as answered: the
+/// floor is checked in the resume's own transaction, against the card it would consume.
+#[test]
+fn a_resume_never_releases_a_card_put_to_the_person_after_its_words_were_written() {
+    let chat = Arc::new(ResumesInChat {
+        inner: CompletionChat::all_done(),
+        run: Mutex::default(),
+    });
+    let (h, wf, stalled) = escalated_nit_fixture_with(
+        Some("n-1 - Tidied the helper as suggested."),
+        true,
+        chat.clone(),
+    );
+    let id = stalled["workflow_id"].as_str().unwrap().to_owned();
+    let db = rusqlite::Connection::open(
+        h.base
+            .join("state")
+            .join("workflows")
+            .join("workflows.sqlite"),
+    )
+    .unwrap();
+    let old: String = db
+        .query_row(
+            "SELECT json_extract(escalation, '$.user_escalation_bookmark') FROM workflows
+             WHERE workflow_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    *chat.run.lock().unwrap() = Some(id.clone());
+    wf.set_chat_queue_runner(Arc::new(|_| {}));
+    // Written with the first card in view.
+    wf.orc_queue_enqueue(
+        json!({"text": "Go on with it.", "project_id": "shop"}),
+        "local:test",
+        None,
+        true,
+    )
+    .unwrap();
+    // The run stops again before the message is read: a new card is the person's now.
+    db.execute_batch(&format!(
+        "INSERT INTO bookmarks (bookmark_id, workflow_id, generation, gate, subject_id,
+            subject_revision, attempt, request, response_schema, opened_at)
+         SELECT 'bm-new', workflow_id, generation, gate, subject_id, subject_revision,
+            attempt + 1000, request, response_schema, opened_at FROM bookmarks
+         WHERE bookmark_id = '{old}';
+         UPDATE bookmarks SET closed_at = '2026-12-02T00:00:00Z' WHERE bookmark_id = '{old}';
+         UPDATE workflows SET escalation = json_set(escalation, '$.user_escalation_bookmark', 'bm-new')
+         WHERE workflow_id = '{id}';"
+    ))
+    .unwrap();
+    wf.orc_queue_drain("shop").unwrap();
+    let open: bool = db
+        .query_row(
+            "SELECT closed_at IS NULL FROM bookmarks WHERE bookmark_id = 'bm-new'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(open, "the new card is still the person's");
+    assert_eq!(common::status(&wf, &id)["status"], "escalated");
 }
 
 /// Wraps another completion chat's JSON the way models often answer: in a fenced block,

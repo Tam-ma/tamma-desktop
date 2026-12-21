@@ -85,6 +85,9 @@ pub struct DaemonConfig {
     /// Hosted Lawh app origin (`TAMMA_LAWH_URL`, https; loopback http for tests). `None`: no
     /// hosted mirror, signed-in people use this computer's Lawh only.
     pub lawh_hosted_origin: Option<String>,
+    /// Where the published flow definitions come from ([`crate::flow_store`]). `None` in test
+    /// binaries, so no test asks the live store: no flows unless the test provides them.
+    pub flow_store: Option<crate::flow_store::FlowStoreConfig>,
     /// Tamma Saqr settings (default `TAMMA_HOME/saqr`). Authorized remote commands commit
     /// to the event store under the device's remote principal.
     pub saqr: tamma_saqr::SaqrConfig,
@@ -346,6 +349,11 @@ impl DaemonConfig {
             },
             lawh_sign_in_required: !test_harness,
             lawh_hosted_origin: crate::ipc::lawh_hosted::configured_origin(),
+            flow_store: (!test_harness).then(|| {
+                crate::flow_store::FlowStoreConfig::from_env(
+                    std::env::var(crate::flow_store::ADDRESS_ENV).ok(),
+                )
+            }),
             saqr: tamma_saqr::SaqrConfig::new(state_root.path().join("saqr")),
             native: tamma_computer_use::RuntimeConfig::new(state_root.path().join("native")),
             native_consent_executable: None,
@@ -728,6 +736,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         health_notices.attach(hub, wf);
     }
     if let Some(wf) = &server_state.workflows {
+        read_chat_queues(wf, shutdown.clone(), server_state.chat_queues.clone());
         // Sub-agents' tool approvals are recorded by their project's Tamma (agent channel).
         server_state
             .turns
@@ -993,10 +1002,15 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     if let Some(host) = &state.saqr {
         let _ = host.state.set(Arc::downgrade(&state));
     }
-    let workflow_background = state
-        .workflows
-        .clone()
-        .map(|wf| start_workflow_background(wf, config.schedule_tick, shutdown.clone()));
+    let workflow_background = match state.workflows.clone() {
+        Some(wf) => {
+            let saved = config.state_root.path().join("flows");
+            let store = config.flow_store.as_ref().map(|store| (store, saved));
+            let stop = shutdown.clone();
+            Some(start_workflow_background(wf, store, config.schedule_tick, stop).await)
+        }
+        None => None,
+    };
     // GitHub App updates run with the other background work (bindings and the event poll; no
     // network at all until the person connects GitHub).
     if let (Some(github), Some(_)) = (&state.github, config.schedule_tick) {
@@ -1409,6 +1423,30 @@ fn open_net_digests(
     digests
 }
 
+/// Reads each project's chat queue on a blocking thread of its own, so Send returns at once and
+/// one project's reply never holds another's. Once `shutdown` is asked for, nothing more is
+/// picked up; the drain waits for the messages being read to settle (`readers`).
+fn read_chat_queues(
+    wf: &Arc<tamma_workflows::Workflows>,
+    shutdown: CancellationToken,
+    readers: TaskTracker,
+) {
+    wf.set_chat_queue_stopping(Arc::new(move || shutdown.is_cancelled()));
+    let handle = tokio::runtime::Handle::current();
+    let weak = Arc::downgrade(wf);
+    wf.set_chat_queue_runner(Arc::new(move |project_id: String| {
+        let weak = weak.clone();
+        let read = move || {
+            if let Some(wf) = weak.upgrade() {
+                if let Err(e) = wf.orc_queue_drain(&project_id) {
+                    tracing::warn!(project_id, error = %e, "chat queue drain failed");
+                }
+            }
+        };
+        readers.spawn_blocking_on(read, &handle);
+    }));
+}
+
 /// Opens the workflow runtime (documents, lifecycle, orchestrator, governance, schedules). A
 /// corrupt workflow database disables the D4 methods instead of failing daemon startup.
 #[allow(clippy::too_many_arguments)]
@@ -1763,16 +1801,23 @@ async fn open_threads(
     }
 }
 
-/// Restart recovery (outbox redelivery, resident orc boot, unknown schedule claims, acceptance
-/// redelivery, resuming interrupted workflows) and the schedule ticker, both off the request
-/// path. The returned task ends once recovery is done and, after shutdown, the ticker has
-/// stopped: the drain waits for it, so nothing of this daemon still works on the state root
-/// (or sends a run's cancel again) after the lock is released.
-fn start_workflow_background(
+/// The saved flows and the checks of their `store` (with the folder they are saved in), then
+/// restart recovery (outbox redelivery, resident orc boot, unknown schedule claims, acceptance
+/// redelivery, resuming interrupted workflows) and the schedule ticker, all off the request
+/// path. The returned task ends once recovery is done and, after shutdown, the ticker and the
+/// flow checks have stopped: the drain waits for it, so nothing of this daemon still works on the
+/// state root (or sends a run's cancel again) after the lock is released.
+pub(crate) async fn start_workflow_background(
     wf: Arc<tamma_workflows::Workflows>,
+    store: Option<(&crate::flow_store::FlowStoreConfig, PathBuf)>,
     tick: Option<Duration>,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
+    // The saved flows are in place before the workflows recover: a recovery may start one.
+    let flows = match store {
+        Some((store, saved)) => crate::flow_store::Flows::open(store, saved, wf.clone()).await,
+        None => None,
+    };
     let recovering = wf.clone();
     let recovery = tokio::task::spawn_blocking(move || match recovering.recover() {
         Ok(report) => tracing::info!(%report, "workflow runtime recovered"),
@@ -1783,7 +1828,8 @@ fn start_workflow_background(
             let _ = recovery.await;
         });
     };
-    tokio::spawn(async move {
+    let checks = flows.map(|flows| flows.start(shutdown.clone()));
+    let ticks = async move {
         let _ = recovery.await;
         // A shutdown that came while recovery ran stops here: no tick after it.
         if shutdown.is_cancelled() {
@@ -1818,6 +1864,12 @@ fn start_workflow_background(
                     .await;
                 }
             }
+        }
+    };
+    tokio::spawn(async move {
+        ticks.await;
+        if let Some(checks) = checks {
+            let _ = checks.await;
         }
     })
 }
@@ -1987,9 +2039,11 @@ fn start_limits_background(
 ///
 /// Until the automation tutorial is finished, only plain account reads run (model lists and
 /// limit reads over HTTP, which show accounts and take no action): a re-check that starts the
-/// model is skipped, and waiting work is not resumed. Finishing the tutorial resumes it.
+/// model is skipped, and waiting work is not resumed. Finishing the tutorial resumes it. The
+/// person's own chat messages are no automation: a queue of them is looked at on every tick.
 pub(crate) fn limits_tick(state: &ServerState) -> LimitsTick {
     let Some(hub) = state.providers.clone() else {
+        crate::ipc::providers::read_chat_queues(state);
         return LimitsTick::NoAccounts;
     };
     let automation_on = state
@@ -1998,10 +2052,13 @@ pub(crate) fn limits_tick(state: &ServerState) -> LimitsTick {
         .is_some_and(|w| w.unprompted_work_allowed().unwrap_or(false));
     if !automation_on {
         hub.recheck_stale_without_model();
+        crate::ipc::providers::read_chat_queues(state);
+        crate::ipc::usage::refresh_widget_snapshot_file(state);
         return LimitsTick::ReadsOnly;
     }
     hub.recheck_stale();
     crate::ipc::providers::resume_waiting_work(state, &hub);
+    crate::ipc::usage::refresh_widget_snapshot_file(state);
     LimitsTick::Full
 }
 
@@ -2108,6 +2165,14 @@ async fn serve(
     {
         tracing::warn!("drain timeout elapsed; closing remaining connections");
     }
+    // The chat messages whose replies just ended are recorded as cut off before the stores close.
+    state.chat_queues.close();
+    if tokio::time::timeout(config.drain_timeout, state.chat_queues.wait())
+        .await
+        .is_err()
+    {
+        tracing::warn!("a chat reply is still running at shutdown; it shows as cut off next time");
+    }
     if let Some(g) = state.github.clone() {
         g.shutdown(config.drain_timeout).await;
     }
@@ -2122,8 +2187,8 @@ async fn serve(
     // sign-in still waiting.
     let mcp = state.mcp_servers.clone();
     let _ = tokio::task::spawn_blocking(move || mcp.shutdown()).await;
-    // Restart recovery and the schedule ticker finish first (the ticker stops at shutdown), so
-    // they neither write the stores nor call out once this daemon has stopped.
+    // Restart recovery, the schedule ticker and the flow checks finish first (the last two stop
+    // at shutdown), so they neither write the stores nor call out once this daemon has stopped.
     if let Some(mut background) = workflow_background {
         if tokio::time::timeout(config.drain_timeout, &mut background)
             .await
@@ -2132,7 +2197,9 @@ async fn serve(
             // Abort rather than detach: the task must not go on into the ticker once the
             // stores are closed (a blocking step already running can't be stopped).
             background.abort();
-            tracing::warn!("workflow recovery or a schedule tick still running at shutdown");
+            tracing::warn!(
+                "workflow recovery, a schedule tick or a flow check still running at shutdown"
+            );
         }
     }
     // Deliver any committed workflow events before the store closes (the rest redeliver at
@@ -2180,6 +2247,7 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod flow_triggers;
     mod watchdog;
 
     /// The drain closes the provider hub: a thread of this daemon still running afterwards (a
@@ -2219,12 +2287,40 @@ mod tests {
         let mut config = DaemonConfig::new(root);
         config.schedule_tick = None;
         let daemon = crate::start(config).await.unwrap();
+        // Only this test's own calls count: the daemon's startup recovery reads the queues too,
+        // on a thread of its own and at a moment of its own.
+        thread_local! {
+            static OURS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
         let tick = |state: Arc<ServerState>| async move {
-            tokio::task::spawn_blocking(move || limits_tick(&state))
-                .await
-                .unwrap()
+            tokio::task::spawn_blocking(move || {
+                OURS.set(true);
+                let ticked = limits_tick(&state);
+                OURS.set(false);
+                ticked
+            })
+            .await
+            .unwrap()
         };
+        // The person's own waiting messages are not unprompted work: every tick looks at them.
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let workflows = daemon.state.workflows.clone().unwrap();
+        let count = reads.clone();
+        workflows.set_chat_queue_runner(Arc::new(move |_| {
+            if OURS.get() {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
+        let hello = serde_json::json!({"project_id": "proj", "text": "hello"});
+        OURS.set(true);
+        workflows
+            .orc_queue_enqueue(hello, "local:test", None, true)
+            .unwrap();
+        OURS.set(false);
+        let reads = || reads.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(reads(), 1);
         assert_eq!(tick(daemon.state.clone()).await, LimitsTick::ReadsOnly);
+        assert_eq!(reads(), 2);
         let ticks: Vec<serde_json::Value> = tamma_workflows::tutorial::STATEMENTS
             .iter()
             .map(|(screen, statement)| {
@@ -2242,6 +2338,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tick(daemon.state.clone()).await, LimitsTick::Full);
+        assert_eq!(reads(), 3);
         daemon.shutdown().await;
     }
 

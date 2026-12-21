@@ -27,6 +27,8 @@ tamma-brain-client.workspace = true
 bytes.workspace = true
 # Hosted Lawh sync (`ipc::lawh_hosted`): HTTPS to Tamma's hosted Lawh app origin.
 reqwest.workspace = true
+# The flow store tells a TLS failure by rustls's own error (the version reqwest already brings).
+rustls = { version = "0.23", default-features = false }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 url = "2"
 if-addrs = "0.14"
@@ -86,12 +88,13 @@ windows-sys = { version = "0.61", features = [
 keyring = { version = "3.6", features = ["sync-secret-service","crypto-rust","vendored"] }
 
 [dev-dependencies]
-tamma-workflows = { workspace = true, features = ["test-fixtures"] }
+base64.workspace = true
 tamma-core = { workspace = true, features = ["test-fixtures"] }
 tamma-decide = { workspace = true, features = ["test-fixtures"] }
 tamma-computer-use = { workspace = true, features = ["test-fixtures"] }
 tamma-connectors = { workspace = true, features = ["test-fixtures"] }
 tamma-providers = { workspace = true, features = ["test-fixtures"] }
+tamma-workflows = { workspace = true, features = ["test-fixtures"] }
 tamma-brain-client = { workspace = true, features = ["mock"] }
 ed25519-dalek.workspace = true
 rusqlite.workspace = true

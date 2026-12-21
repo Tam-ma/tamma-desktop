@@ -10,19 +10,18 @@
 
 #[path = "support/foreign_env.rs"]
 mod foreign_env;
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use tamma_decide::matrix::host_disk::{hermetic_env, HermeticEnv};
 use tamma_decide::matrix::{
     classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
 };
 
 /// A git checkout as the run's folder, with `README.md` committed and `build/` untracked.
 struct Repo {
-    /// The test's own environment: none of this process's variables (`foreign_env`).
-    _env: HermeticEnv,
     _tmp: tempfile::TempDir,
     root: PathBuf,
 }
@@ -56,11 +55,7 @@ impl Repo {
         );
         git(&root, &["commit", "-qm", "base"]);
         git(&root, &["commit", "-qm", "two", "--allow-empty"]);
-        Self {
-            _env: hermetic_env(&[]),
-            _tmp: tmp,
-            root,
-        }
+        Self { _tmp: tmp, root }
     }
 
     fn classify_with(&self, ctx: &MatchContext, command: &str) -> (String, u8) {
@@ -77,7 +72,7 @@ impl Repo {
     }
 
     fn ctx(&self) -> MatchContext {
-        MatchContext::for_run(&self.root)
+        walk_budget::for_run(&self.root)
             .with_project_root(&self.root)
             .with_log_fallbacks(false)
     }

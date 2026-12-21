@@ -68,13 +68,21 @@ impl Fx {
         &self,
         runner: Arc<dyn tamma_workflows::ports::CommandRunner>,
     ) -> RunningDaemon {
+        self.start_with(runner, self.chat.clone()).await
+    }
+
+    async fn start_with(
+        &self,
+        runner: Arc<dyn tamma_workflows::ports::CommandRunner>,
+        chat: Arc<dyn tamma_workflows::ports::ChatModel>,
+    ) -> RunningDaemon {
         let mut config = self.home.config();
         config.workflows.ports = Ports {
             agent: self.agent.clone(),
             implementer: self.implementer.clone(),
             runner,
             forge: self.forge.clone(),
-            chat: self.chat.clone(),
+            chat,
             workspace: None,
             hub: None,
             ..Ports::with_agent_pids(tamma_core::agent_pids::AgentPidRegistry::new())
@@ -559,6 +567,201 @@ async fn ac4_resident_orc_survives_restart_and_mirrors_steers_silently() {
     daemon.shutdown().await;
 }
 
+/// A chat model whose first reply waits until the test gives it, then answers "Noted.".
+#[derive(Debug)]
+struct HeldChat {
+    first: std::sync::Mutex<Option<std::sync::mpsc::Receiver<FirstReply>>>,
+    texts: std::sync::Mutex<Vec<String>>,
+}
+
+type FirstReply = Result<(), tamma_workflows::ports::PortError>;
+
+impl HeldChat {
+    fn new() -> (Arc<HeldChat>, std::sync::mpsc::Sender<FirstReply>) {
+        let (give, first) = std::sync::mpsc::channel();
+        let chat = HeldChat {
+            first: std::sync::Mutex::new(Some(first)),
+            texts: std::sync::Mutex::default(),
+        };
+        (Arc::new(chat), give)
+    }
+
+    fn texts(&self) -> Vec<String> {
+        self.texts.lock().unwrap().clone()
+    }
+}
+
+impl tamma_workflows::ports::ChatModel for HeldChat {
+    fn reply(
+        &self,
+        req: &tamma_workflows::ports::ChatRequest,
+    ) -> Result<tamma_workflows::ports::ChatReply, tamma_workflows::ports::PortError> {
+        self.texts.lock().unwrap().push(req.text.clone());
+        let first = self.first.lock().unwrap().take();
+        if let Some(first) = first {
+            first.recv_timeout(Duration::from_secs(20)).unwrap()?;
+        }
+        Ok(tamma_workflows::ports::ChatReply {
+            models: Default::default(),
+            text: "Noted.".into(),
+            tool_calls: vec![],
+            provider_instance_id: None,
+            output_tokens: 1,
+        })
+    }
+}
+
+async fn enqueue(c: &mut Client, text: &str) -> String {
+    let queued = tokio::time::timeout(
+        Duration::from_secs(5),
+        call(
+            c,
+            "orc.queue.enqueue",
+            json!({"text": text, "project_id": "proj"}),
+        ),
+    )
+    .await
+    .expect("Send never waits for the reply");
+    queued["queue_id"].as_str().unwrap().to_owned()
+}
+
+/// The queue as `(text, state)`, once `done` holds for it.
+async fn queue_when(
+    c: &mut Client,
+    done: impl Fn(&[(String, String)]) -> bool,
+) -> Vec<(String, String)> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let list = call(c, "orc.queue.list", json!({"project_id": "proj"})).await;
+        let items: Vec<(String, String)> = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                let get = |k: &str| i[k].as_str().unwrap().to_owned();
+                (get("text"), get("state"))
+            })
+            .collect();
+        if done(&items) {
+            return items;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the queue never got there: {items:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn is(items: &[(String, String)], want: &[(&str, &str)]) -> bool {
+    items.len() == want.len()
+        && items
+            .iter()
+            .zip(want)
+            .all(|((text, state), (t, s))| text == t && state == s)
+}
+
+/// #976 A: Send returns while Tamma is still replying: the message is stored, and the daemon's
+/// own runner reads it, off the request path.
+#[tokio::test]
+async fn a_queued_chat_message_is_read_off_the_request_path() {
+    let fx = Fx::new();
+    let (chat, give) = HeldChat::new();
+    let daemon = fx.start_with(fx.runner.clone(), chat.clone()).await;
+    let mut c = client(&daemon).await;
+    // The reply is held, so a Send that waited for it would time out here.
+    enqueue(&mut c, "hello queue").await;
+    queue_when(&mut c, |q| is(q, &[("hello queue", "picked")])).await;
+    enqueue(&mut c, "and this").await;
+    queue_when(&mut c, |q| {
+        is(q, &[("hello queue", "picked"), ("and this", "waiting")])
+    })
+    .await;
+    give.send(Ok(())).unwrap();
+    queue_when(&mut c, |q| q.is_empty()).await;
+    assert_eq!(chat.texts(), ["hello queue", "and this"]);
+    let types = store_types(&mut c).await;
+    assert!(types.iter().any(|t| t == "ORC.QUEUE.CHANGED"), "{types:?}");
+    daemon.shutdown().await;
+}
+
+/// #980 review: an app update or a SIGTERM during a reply. The daemon ends the reply; the
+/// message it was reading shows as cut off, and the ones waiting are read after the restart.
+#[tokio::test]
+async fn a_graceful_stop_keeps_the_queue_for_the_next_start() {
+    let fx = Fx::new();
+    let (chat, give) = HeldChat::new();
+    let daemon = fx.start_with(fx.runner.clone(), chat.clone()).await;
+    let mut c = client(&daemon).await;
+    for text in ["being read", "waits first", "waits second"] {
+        enqueue(&mut c, text).await;
+    }
+    queue_when(&mut c, |q| q.first().is_some_and(|(_, s)| s == "picked")).await;
+    // `shutdown` first asks the daemon to stop, then waits; the reply ends only after that.
+    tokio::join!(daemon.shutdown(), async {
+        give.send(Err(tamma_workflows::ports::PortError::retryable(
+            "The turn was stopped.",
+        )))
+        .unwrap();
+    });
+    assert_eq!(chat.texts(), ["being read"], "nothing new is picked up");
+
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    queue_when(&mut c, |q| is(q, &[("being read", "interrupted")])).await;
+    let read: Vec<String> = fx.chat.calls().into_iter().map(|r| r.text).collect();
+    assert_eq!(read, ["waits first", "waits second"]);
+    daemon.shutdown().await;
+}
+
+/// #980 review: the person's queued words are theirs. Another local client may not change them,
+/// take them back or have them read again; Tamma Desktop may.
+#[tokio::test]
+async fn only_the_person_changes_the_persons_waiting_messages() {
+    let fx = Fx::new();
+    let (chat, give) = HeldChat::new();
+    let daemon = fx.start_with(fx.runner.clone(), chat.clone()).await;
+    let mut desktop = client(&daemon).await;
+    let mut other = Client::connect_and_hello(daemon.endpoint(), "other")
+        .await
+        .unwrap();
+    let failed = enqueue(&mut desktop, "read me").await;
+    queue_when(&mut desktop, |q| is(q, &[("read me", "picked")])).await;
+    let waiting = enqueue(&mut desktop, "deploy to staging").await;
+    let id = |queue_id: &str| json!({"project_id": "proj", "queue_id": queue_id});
+    let edit = json!({"project_id": "proj", "queue_id": waiting, "text": "deploy to production"});
+    for (method, params) in [
+        ("orc.queue.edit", edit.clone()),
+        ("orc.queue.remove", id(&waiting)),
+    ] {
+        let e = call_err(&mut other, method, params).await;
+        assert_eq!(
+            stable(&e),
+            Some("CHAT.QUEUE.PERSON_ONLY"),
+            "{method}: {e:?}"
+        );
+    }
+    let resume = json!({"project_id": "proj"});
+    let e = call_err(&mut other, "orc.queue.resume", resume.clone()).await;
+    assert_eq!(stable(&e), Some("CHAT.QUEUE.PERSON_ONLY"), "{e:?}");
+    call(&mut desktop, "orc.queue.resume", resume).await;
+    // A message of its own is its own to take back.
+    let own = enqueue(&mut other, "from a script").await;
+    call(&mut other, "orc.queue.remove", id(&own)).await;
+    call(&mut desktop, "orc.queue.remove", id(&waiting)).await;
+    give.send(Err(tamma_workflows::ports::PortError::retryable(
+        "No answer.",
+    )))
+    .unwrap();
+    queue_when(&mut desktop, |q| is(q, &[("read me", "failed")])).await;
+    let e = call_err(&mut other, "orc.queue.send_again", id(&failed)).await;
+    assert_eq!(stable(&e), Some("CHAT.QUEUE.PERSON_ONLY"), "{e:?}");
+    call(&mut desktop, "orc.queue.send_again", id(&failed)).await;
+    queue_when(&mut desktop, |q| q.is_empty()).await;
+    assert_eq!(chat.texts(), ["read me", "read me"]);
+    daemon.shutdown().await;
+}
+
 #[tokio::test]
 async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     use tamma_workflows::ports::{ChatReply, ToolCall};
@@ -740,6 +943,22 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     assert_eq!(params["lint_command"], params["input"]["lint_command"]);
     let finished = settle(&mut c, started["workflow_id"].as_str().unwrap()).await;
     common::assert_ended(&finished);
+    // Which nested repositories hold the run back: for Tamma Desktop only.
+    let run = json!({"workflow_id": started["workflow_id"]});
+    assert_eq!(
+        call(&mut c, "workflow.nested_changes", run.clone()).await,
+        json!({"project": null, "checkout": null})
+    );
+    let err = untrusted
+        .call("workflow.nested_changes", run)
+        .await
+        .expect_err("another client cannot read the names");
+    assert_eq!(
+        err.rpc()
+            .and_then(|r| r.data.as_ref())
+            .and_then(|d| d["code"].as_str()),
+        Some(tammad::CODE_USER_SESSION_REQUIRED)
+    );
     let stage = &finished["outputs"]["implement"];
     assert_eq!(stage["red"]["passed"], false);
     assert_eq!(stage["green"]["passed"], true);

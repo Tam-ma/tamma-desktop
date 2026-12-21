@@ -707,13 +707,20 @@ fn offline_the_floor_reads_no_environment() {
         assert!(std::env::var_os("PGHOST").is_some());
         assert!(Ambient::from_process(true).db_env);
         assert!(state_root().is_some());
+        assert_eq!(discover_kube_contexts(), ["sample"]);
         crate::matrix::host_disk::go_offline();
         assert_eq!(Ambient::from_process(true), Ambient::default());
         assert_eq!(state_root(), None);
+        assert_eq!(discover_kube_contexts(), Vec::<String>::new());
         assert_eq!(discover_ssh_hosts(), Vec::<String>::new());
         return;
     }
     let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("kube"),
+        "contexts:\n- name: sample\ncurrent-context: sample\n",
+    )
+    .unwrap();
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", NAME, "--test-threads", "1"])
         .env(CHILD, "1")

@@ -207,7 +207,7 @@ Fixing `brain_exec.rs:613` and `tamma-brain-client/src/triage.rs:34,42`:
 
 ### 6.2 Wave 7 Lawh Review Harness
 
-`scripts/flow-review-publish` reads `flow-catalog.v1.json` + captured real run traces and publishes **120 Lawh sections** (strictly **one item per job**, showing Local/Lite/Full side by side with steps, roles, triggers, gates, per-flow tier choice, end outcomes, tier additions, and real run evidence per version). `docs/stories/epic-D15/review-status.yaml` tracks each job individually: **each job is done once its own Lawh item is approved** (covering all its tier versions); all 120 approved closes Epic D15. Wave 7 runs once each job has real run evidence; do not block building earlier waves on it.
+`tools/flow_review.py` in the internal `Tam-ma/flows` repo reads `flow-catalog.v1.json` + captured real run traces and publishes **120 Lawh sections** (strictly **one item per job**, showing Local/Lite/Full side by side with steps, roles, triggers, gates, per-flow tier choice, end outcomes, tier additions, and real run evidence per version). `review/status.yaml`, also in `Tam-ma/flows`, tracks each job individually: **each job is done once its own Lawh item is approved** (covering all its tier versions); all 120 approved closes Epic D15. Wave 7 runs once each job has real run evidence; do not block building earlier waves on it.
 
 ---
 

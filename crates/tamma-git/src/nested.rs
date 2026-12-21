@@ -1,0 +1,373 @@
+//! Repositories nested in a checkout (gitlinks: submodules, or just `git init n && git add n`).
+//!
+//! A nested repository has settings of its own, which an agent can write. For a plain `diff`,
+//! `status` or `add` of the outer checkout, git runs `git status` inside each nested repository,
+//! and that runs the filter drivers its settings name: switching off the outer checkout's
+//! drivers does not reach them. `--ignore-submodules=dirty` stops it, and still reports a
+//! nested repository whose commit changed. Only the command-line option does: the checkout's
+//! own `.gitmodules` and `submodule.<name>.ignore` beat `-c diff.ignoreSubmodules`.
+//!
+//! * The runner adds the option to every command that takes it ([`option_position`]).
+//! * `git add` does not take it: [`stage`] leaves the nested repositories out of its paths and
+//!   stages their commits with `update-index`, which never looks inside.
+//! * What changed inside is asked with the nested repository's own programs switched off
+//!   ([`changed`]), for a caller that must not lose or overlook it.
+
+use std::ffi::OsString;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use crate::error::{GitError, Result};
+use crate::runner::{rel_path, split_nul, Git};
+
+/// Reports a nested repository's changed commit, and never starts git inside it.
+pub(crate) const OPTION: &str = "--ignore-submodules=dirty";
+
+/// Commands that would start `git status` inside nested repositories and take [`OPTION`].
+const READS: &[&str] = &["diff", "diff-files", "diff-index", "status"];
+
+/// Where [`OPTION`] goes in `args`, whose git command is at `command`: after every other option
+/// (the last one wins), so before `--`. `None` when the command needs none, or ignores nested
+/// repositories altogether (`--ignore-submodules=all`).
+pub(crate) fn option_position(args: &[OsString], command: usize) -> Option<usize> {
+    if !READS.iter().any(|r| args[command] == *r) {
+        return None;
+    }
+    let end = args[command..]
+        .iter()
+        .position(|a| a == "--" || a == "--end-of-options")
+        .map_or(args.len(), |at| command + at);
+    let all = args[command..end]
+        .iter()
+        .any(|a| a == "--ignore-submodules=all");
+    (!all).then_some(end)
+}
+
+/// What [`stage`] stages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Changed and deleted tracked files (`git add --update`).
+    Tracked,
+    /// Those and every untracked file that isn't ignored (`git add -A`).
+    All,
+}
+
+/// Stages exactly what `git add` does, into `index` (`None`: the checkout's own), without
+/// starting git inside a nested repository.
+///
+/// `git add` does the staging itself, so filters, line endings, sparse checkouts, modes and
+/// names behave as they do for anyone. Only the tracked nested repositories are kept out of it;
+/// `update-index` stages those, and reads nothing of them but their current commit. (Adding a
+/// new one is safe as it is: git only looks inside one it tracks.) When this fails, `index` may
+/// hold part of the changes.
+pub fn stage(git: &Git, checkout: &Path, index: Option<&Path>, what: Stage) -> Result<()> {
+    let cmd = || match index {
+        Some(index) => git.cmd(checkout).index_file(index),
+        None => git.cmd(checkout),
+    };
+    let mut links = gitlinks(
+        &cmd()
+            // Without it, git forgets which entries a sparse checkout leaves out when their
+            // folders exist.
+            .args(["-c", "sparse.expectFilesOutsideOfPatterns=true"])
+            .args(LIST)
+            .run()?
+            .stdout,
+    )?;
+    if links.is_empty() {
+        let add: &[&str] = match what {
+            Stage::Tracked => &["add", "--update"],
+            Stage::All => &["add", "-A", "--", "."],
+        };
+        cmd().args(add).run()?;
+        return Ok(());
+    }
+
+    // A folder above it became a symlink: to git it is deleted (so `git add` looks at nothing in
+    // it), and it can't be named in a path.
+    links.retain(|l| !beyond_symlink(checkout, &l.path));
+
+    // Those that changed, listed before `git add` runs. `git add` stages nothing a sparse
+    // checkout leaves out.
+    let changed = cmd()
+        .args(["diff-files", "--name-only", "-z"])
+        .run()?
+        .stdout;
+    let changed = nul_list(
+        split_nul(&changed).filter(|name| links.iter().any(|l| !l.left_out && l.path == *name)),
+    );
+
+    let excluded: Vec<Vec<u8>> = links
+        .iter()
+        .map(|l| [&b":(top,exclude,literal)"[..], &l.path[..]].concat())
+        .collect();
+    let paths = std::iter::once(&b":(top)"[..]).chain(excluded.iter().map(|e| &e[..]));
+    cmd()
+        .arg("add")
+        .arg(match what {
+            Stage::Tracked => "--update",
+            Stage::All => "-A",
+        })
+        .args(["--pathspec-from-file=-", "--pathspec-file-nul"])
+        .env("GIT_LITERAL_PATHSPECS", "0")
+        .stdin(nul_list(paths))
+        .run()?;
+    if !changed.is_empty() {
+        cmd()
+            .args(["update-index", "-z", "--remove", "--stdin"])
+            .stdin(changed)
+            .run()?;
+    }
+    Ok(())
+}
+
+fn nul_list<'a>(names: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
+    names.flat_map(|n| [n, b"\0"].concat()).collect()
+}
+
+/// Whether a folder above `path` in `checkout` is a symlink.
+fn beyond_symlink(checkout: &Path, path: &[u8]) -> bool {
+    let path = rel_path(path);
+    path.ancestors()
+        .skip(1)
+        .filter(|a| !a.as_os_str().is_empty())
+        .any(|a| {
+            std::fs::symlink_metadata(checkout.join(a)).is_ok_and(|m| m.file_type().is_symlink())
+        })
+}
+
+/// Nested repositories inside nested repositories are followed this far.
+const MAX_DEPTH: usize = 8;
+
+/// Whether a repository nested in `checkout` holds uncommitted changes (see [`changed`]).
+pub fn has_changes(git: &Git, checkout: &Path, untracked: bool) -> Result<bool> {
+    has_changes_in_index(git, checkout, None, untracked)
+}
+
+/// Like [`has_changes`], reading `checkout`'s gitlinks from `index` (`None`: the checkout's own
+/// index) without leaking `GIT_INDEX_FILE` into nested repositories.
+pub fn has_changes_in_index(
+    git: &Git,
+    checkout: &Path,
+    index: Option<&Path>,
+    untracked: bool,
+) -> Result<bool> {
+    Ok(!changed_at(git, checkout, index, untracked, 0)?.is_empty())
+}
+
+/// The names of what [`changed`] found, only for the person at this computer: never in an event,
+/// a log, or anything a model or another device reads. They come from the checkout, so they are
+/// quoted and escaped.
+pub fn names(changed: &[PathBuf]) -> String {
+    const SHOWN: usize = 3;
+    let names: Vec<String> = changed
+        .iter()
+        .take(SHOWN)
+        .map(|p| format!("{p:?}"))
+        .collect();
+    let names = names.join(", ");
+    match changed.len().saturating_sub(SHOWN) {
+        0 => names,
+        more => format!("{names} and {more} more"),
+    }
+}
+
+/// The repositories nested in `checkout` (paths in it) that hold uncommitted changes (with
+/// `untracked`, new files too), themselves or in one nested in them. Each is asked with its own
+/// programs switched off ([`crate::repo_guard::for_checks`]); one that can't be asked counts as
+/// changed. A nested repository whose commit changed shows in the checkout's own `git status`,
+/// not here.
+pub fn changed(git: &Git, checkout: &Path, untracked: bool) -> Result<Vec<PathBuf>> {
+    changed_at(git, checkout, None, untracked, 0)
+}
+
+fn changed_at(
+    git: &Git,
+    checkout: &Path,
+    index: Option<&Path>,
+    untracked: bool,
+    depth: usize,
+) -> Result<Vec<PathBuf>> {
+    let mut paths = checked_out(git, checkout, index)?;
+    paths.retain(|path| {
+        let nested = checkout.join(path);
+        depth == MAX_DEPTH || is_changed(git, &nested, untracked, depth).unwrap_or(true)
+    });
+    Ok(paths)
+}
+
+/// The repositories nested in `checkout` (paths in it) that are there. In one that is not,
+/// nothing can change and git starts nothing.
+fn checked_out(git: &Git, checkout: &Path, index: Option<&Path>) -> Result<Vec<PathBuf>> {
+    let mut cmd = git.cmd(checkout);
+    if let Some(index) = index {
+        cmd = cmd.index_file(index);
+    }
+    let index = cmd.args(LIST).run()?.stdout;
+    let mut paths: Vec<PathBuf> = gitlinks(&index)?
+        .iter()
+        .map(|l| rel_path(&l.path))
+        .collect();
+    paths.retain(|path| {
+        let not_there = [ErrorKind::NotFound, ErrorKind::NotADirectory];
+        !std::fs::symlink_metadata(checkout.join(path).join(".git"))
+            .is_err_and(|e| not_there.contains(&e.kind()))
+    });
+    Ok(paths)
+}
+
+/// Refuses to merge the commit `target` into `checkout` when that would start a nested
+/// repository's own programs. For a real merge (no fast-forward) over local edits, git saves the
+/// edits with `git stash create` first, whatever `--no-autostash` says, and that runs a plain
+/// `git status` inside each nested repository. Nothing turns it off, so the edits must be
+/// committed before.
+pub(crate) fn check_merge(git: &Git, checkout: &Path, head: &str, target: &str) -> Result<()> {
+    if git.is_ancestor(checkout, head, target)? || git.is_ancestor(checkout, target, head)? {
+        return Ok(());
+    }
+    let edits = git
+        .cmd(checkout)
+        .args(["status", "--porcelain=v1", "-z", "--untracked-files=no"])
+        .run()?;
+    if !edits.stdout.is_empty() && status_starts_programs(git, checkout, 0)? {
+        return Err(GitError::Conflict(
+            "a repository nested in the checkout has git settings that start programs, and \
+             merging over uncommitted changes would run them; commit the changes, then merge again"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a plain `git status` of `checkout` could start a program that the own settings of a
+/// repository nested in it name, at any depth. One that can't be asked counts.
+fn status_starts_programs(git: &Git, checkout: &Path, depth: usize) -> Result<bool> {
+    Ok(checked_out(git, checkout, None)?.iter().any(|path| {
+        let nested = checkout.join(path);
+        depth == MAX_DEPTH
+            || crate::repo_guard::own_status_programs(git, &nested).unwrap_or(true)
+            || status_starts_programs(git, &nested, depth + 1).unwrap_or(true)
+    }))
+}
+
+/// The index listing [`gitlinks`] reads: `<tag> <mode> <id> <stage>\t<path>`.
+const LIST: [&str; 4] = ["ls-files", "-z", "--stage", "-v"];
+
+/// A tracked nested repository.
+#[derive(Debug, PartialEq, Eq)]
+struct Gitlink {
+    path: Vec<u8>,
+    /// A sparse checkout leaves it out.
+    left_out: bool,
+}
+
+/// The nested repositories in a [`LIST`] listing.
+fn gitlinks(index: &[u8]) -> Result<Vec<Gitlink>> {
+    split_nul(index)
+        .filter(|entry| entry.get(1..).is_some_and(|e| e.starts_with(b" 160000 ")))
+        .map(|entry| {
+            let tab = entry.iter().position(|b| *b == b'\t');
+            let tab = tab.ok_or_else(|| GitError::Conflict("unexpected git output".into()))?;
+            Ok(Gitlink {
+                path: entry[tab + 1..].to_vec(),
+                left_out: entry[0].eq_ignore_ascii_case(&b'S'),
+            })
+        })
+        .collect()
+}
+
+fn is_changed(git: &Git, nested: &Path, untracked: bool, depth: usize) -> Result<bool> {
+    let git = crate::repo_guard::for_checks(git, nested, false)?;
+    let status = git
+        .cmd(nested)
+        .args(["status", "--porcelain=v1", "-z"])
+        .arg(if untracked {
+            "--untracked-files=all"
+        } else {
+            "--untracked-files=no"
+        })
+        .run()?;
+    Ok(!status.stdout.is_empty()
+        || !changed_at(&git, nested, None, untracked, depth + 1)?.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use super::{gitlinks, has_changes, names, option_position, MAX_DEPTH};
+    use crate::Git;
+
+    #[test]
+    fn the_option_comes_last_before_the_paths_and_only_where_git_takes_it() {
+        for (args, want) in [
+            (&["diff", "--raw"][..], Some(2)),
+            (
+                &["diff", "--ignore-submodules=none", "HEAD", "--", "a"],
+                Some(3),
+            ),
+            (
+                &["diff-index", "--cached", "--end-of-options", "HEAD", "--"],
+                Some(2),
+            ),
+            (&["diff-files"], Some(1)),
+            (&["status", "--ignore-submodules=untracked"], Some(2)),
+            (&["status", "--ignore-submodules=all", "-z"], None),
+            // After `--` it is a path.
+            (&["status", "--", "--ignore-submodules=all"], Some(1)),
+            (&["diff-tree", "-r", "HEAD"], None),
+            (&["log", "-p"], None),
+        ] {
+            let args: Vec<OsString> = args.iter().map(Into::into).collect();
+            assert_eq!(option_position(&args, 0), want, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn gitlinks_are_read_from_the_index_listing() {
+        let listing = b"H 100644 a 0\tf\0H 160000 b 0\tn\0S 160000 c 0\todd \t\nname\0";
+        let found = gitlinks(listing).unwrap();
+        let found: Vec<_> = found.iter().map(|l| (&l.path[..], l.left_out)).collect();
+        assert_eq!(found, [(&b"n"[..], false), (b"odd \t\nname", true)]);
+        assert!(gitlinks(b"H 160000 b 0 n\0").is_err());
+    }
+
+    #[test]
+    fn names_are_quoted_escaped_and_at_most_three() {
+        let of = |n: &[&str]| names(&n.iter().map(PathBuf::from).collect::<Vec<_>>());
+        assert_eq!(of(&["a\nb"]), r#""a\nb""#);
+        assert_eq!(of(&["a", "b", "c"]), r#""a", "b", "c""#);
+        assert_eq!(
+            of(&["a", "b", "c", "d", "e"]),
+            r#""a", "b", "c" and 2 more"#
+        );
+    }
+
+    /// Nesting deeper than is followed counts as changed, never as unchanged.
+    #[test]
+    fn nesting_too_deep_to_follow_counts_as_changed() {
+        let git = Git::system().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        // Innermost first, so each level is committed once: `at(0)` is the outer checkout.
+        let at = |level: usize| {
+            let mut path = tmp.path().to_owned();
+            path.extend(std::iter::repeat_n("n", level));
+            path
+        };
+        let deepest = MAX_DEPTH + 1;
+        std::fs::create_dir_all(at(deepest)).unwrap();
+        for level in (0..=deepest).rev() {
+            let run = |args: &[&str]| {
+                let out = git.cmd(&at(level)).checkpoint_identity().args(args).run();
+                out.unwrap()
+            };
+            run(&["init", "-q"]);
+            std::fs::write(at(level).join("f"), "f").unwrap();
+            run(&["add", "-A"]);
+            run(&["commit", "-q", "-m", "level"]);
+        }
+        assert!(has_changes(&git, &at(0), true).unwrap());
+        assert!(!has_changes(&git, &at(1), true).unwrap());
+    }
+}

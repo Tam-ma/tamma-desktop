@@ -506,7 +506,11 @@ fn inspect_shell_command_depth(
     depth: u8,
 ) -> Option<LocalServiceInspection> {
     const MAX_NESTED_DEPTH: u8 = 4;
-    let parts = shell_part_argvs(command)?;
+    // No turn here: the environment this process passes on, as the classifier read it before.
+    let parts = shell_part_argvs(
+        command,
+        &tamma_decide::matrix::InheritedEnv::of_this_process(),
+    )?;
     let mut combined: Option<LocalServiceInspection> = None;
 
     for argv in parts {
@@ -719,6 +723,7 @@ mod tests {
 
     fn base_match_ctx() -> MatchContext {
         MatchContext::for_run("/home/dev/project/wt-1")
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_project_root("/home/dev/project")
             .with_scratch_root("/home/dev/scratch")
             .with_home_dir("/home/dev")
@@ -1369,6 +1374,7 @@ mod tests {
             line_ports: &[],
         };
         let match_ctx_sub = MatchContext::for_run(&wt)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_cwd(&wt_sub)
             .with_state_root(&state_root)
             .with_log_fallbacks(false);
@@ -1390,6 +1396,7 @@ mod tests {
             ..svc_ctx_sub
         };
         let match_ctx_root = MatchContext::for_run(&wt)
+            .with_inherited_env(tamma_decide::matrix::InheritedEnv::empty_known())
             .with_cwd(&wt)
             .with_state_root(&state_root)
             .with_log_fallbacks(false);
