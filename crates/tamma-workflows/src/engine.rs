@@ -465,6 +465,13 @@ pub(crate) fn local_only(stages: &[StageDef]) -> bool {
             .all(|s| matches!(s, StageDef::Local { .. } | StageDef::Action { .. }))
 }
 
+/// Whether `wf` is driven by Tamma AI (Full/Cloud mode), where Brain alone owns forks,
+/// retries, gates and verdicts and Desktop must never invoke local Jev `WorkflowFork`s (D15-2b).
+fn is_cloud_workflow(wf: &WorkflowRow) -> bool {
+    wf.definition_id.starts_with("tamma-ai.")
+        || wf.graph.iter().any(|s| matches!(s, StageDef::Cloud { .. }))
+}
+
 /// A versioned catalog entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowDefinition {
@@ -715,7 +722,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             version: 1,
             title: "Triage an issue".into(),
             description: "Classify and route one issue (read-only).".into(),
-            stages: vec![lc("triage", K::TriageDecision, "triager", "triage-issue", "Classify the issue and decide its disposition.", &[], 0)],
+            stages: vec![lc("triage", K::TriageDecision, "orchestrator", "triage-issue", "Classify the issue and decide its disposition.", &[], 0)],
             deliverable_stage: Some("triage".into()),
         },
         crate::repo_hygiene::definition(),
@@ -3947,6 +3954,9 @@ impl Workflows {
         stage: &StageDef,
         error: &WorkflowError,
     ) -> Result<Option<(&'static str, String)>> {
+        if is_cloud_workflow(wf) {
+            return Ok(None);
+        }
         use crate::decision::{
             DecisionCounts, ForkAsk, ForkFacts, WorkflowFork, CHOICE_ASK_PERSON, CHOICE_REPAIR,
             CHOICE_RETRY,
@@ -10800,6 +10810,9 @@ impl Workflows {
         review: &Value,
         needs_changes: bool,
     ) -> Result<Option<&'static str>> {
+        if is_cloud_workflow(wf) {
+            return Ok(None);
+        }
         use crate::decision::{
             DecisionCounts, ForkAsk, ForkFacts, WorkflowFork, CHOICE_ASK_PERSON, CHOICE_DECLINE,
             CHOICE_FIX,
@@ -10861,6 +10874,9 @@ impl Workflows {
         state: &mut Value,
         waves: u64,
     ) -> Result<Option<Step>> {
+        if is_cloud_workflow(wf) {
+            return Ok(None);
+        }
         use crate::decision::{
             DecisionCounts, ForkAsk, ForkFacts, WorkflowFork, CHOICE_ONCE_MORE, CHOICE_STOP_AND_ASK,
         };

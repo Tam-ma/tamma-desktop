@@ -154,6 +154,11 @@ async fn world_built(
             {"role": "architect", "entries": entries},
             {"role": "reviewer", "entries": entries},
             {"role": "orchestrator", "entries": entries},
+            {"role": "developer", "entries": entries},
+            {"role": "product_owner", "entries": entries},
+            {"role": "tester", "entries": entries},
+            {"role": "pentester", "entries": entries},
+            {"role": "devops", "entries": entries},
         ]}))
         .unwrap(),
     )
@@ -357,17 +362,19 @@ async fn a_desktop_triage_run_marks_decides_labels_and_unmarks_in_its_worktree()
         assert!(req.input.contains("<untrusted_issue_data>"));
     }
 
-    // The receipts carry the closed vocabulary, never the model's text.
+    // The receipts carry the closed vocabulary + `executed_role` on AI turns (omitted on
+    // bookkeeping steps), never the model's text.
     let receipts = w.mock.receipts();
     assert_eq!(
         receipts,
         vec![
             json!({"status": "succeeded"}),
-            json!({"status": "succeeded"}),
-            json!({"status": "succeeded", "triage": {"clarity": "clear"}}),
+            json!({"status": "succeeded", "executed_role": "architect"}),
+            json!({"status": "succeeded", "triage": {"clarity": "clear"}, "executed_role": "architect"}),
             json!({"status": "succeeded", "triage": {
-                "kind": "backend-bug", "priority": "p1", "automation": "auto", "split": false}}),
-            json!({"status": "succeeded", "review_approved": true}),
+                "kind": "backend-bug", "priority": "p1", "automation": "auto", "split": false},
+                "executed_role": "architect"}),
+            json!({"status": "succeeded", "review_approved": true, "executed_role": "reviewer"}),
             json!({"status": "succeeded"}),
             json!({"status": "succeeded"}),
         ]
@@ -467,7 +474,15 @@ async fn a_triage_turn_without_the_runs_worktree_never_runs() {
 }
 
 /// Runs one `desktop-triage` stage's default call through the executor, as the driver does.
-fn step(exec: &DaemonExecutor, run_id: &str, stage: &str, role: Role) -> CallOutcome {
+fn step_with(
+    exec: &DaemonExecutor,
+    run_id: &str,
+    stage: &str,
+    role: Role,
+    review_vote: Option<bool>,
+    output_schema: Option<&str>,
+    labels: Vec<&str>,
+) -> CallOutcome {
     use tamma_brain_client::protocol::{ModelTier, StepDirective};
     let directive = StepDirective {
         step_id: stage.into(),
@@ -484,6 +499,9 @@ fn step(exec: &DaemonExecutor, run_id: &str, stage: &str, role: Role) -> CallOut
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        review_vote,
+        output_schema: output_schema.map(str::to_owned),
+        labels: labels.into_iter().map(str::to_owned).collect(),
     };
     let cancel = tokio_util::sync::CancellationToken::new();
     let ctx = StepContext {
@@ -494,6 +512,10 @@ fn step(exec: &DaemonExecutor, run_id: &str, stage: &str, role: Role) -> CallOut
     };
     let call = tamma_brain_client::driver::default_turn(&directive);
     tokio::task::block_in_place(|| exec.execute(&ctx, &call))
+}
+
+fn step(exec: &DaemonExecutor, run_id: &str, stage: &str, role: Role) -> CallOutcome {
+    step_with(exec, run_id, stage, role, None, None, Vec::new())
 }
 
 fn decided(w: &World, action: &str) -> bool {
@@ -543,8 +565,187 @@ async fn tracker_writes_wait_for_their_own_level_not_the_triage_level() {
     assert_eq!(w.issues.updates().len(), 1);
 }
 
+/// D15-2b CT-3: a 3–1 majority approval (1 negative review vote + 3 positive specialist votes)
+/// never drops the draft or writes `tamma:error`; `labels.write` writes Brain's supplied
+/// `tamma:` labels verbatim and `triage.unmark` removes `tamma:triaging`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_draft_a_review_rejected_or_that_failed_is_never_written_as_labels() {
+async fn ct3_three_to_one_majority_approve_writes_brain_labels_without_dropping_draft() {
+    use tamma_brain_client::protocol::{CanonicalRole, ModelTier, StepDirective};
+    let w = world().await;
+    w.issues.add(issue("acme/ledger#21", &["bug", HUMAN_LABEL]));
+
+    let dir_step = |seq: u32,
+                    stage: &str,
+                    role: Role,
+                    review_vote: Option<bool>,
+                    output_schema: Option<&str>,
+                    labels: Vec<&str>| StepDirective {
+        step_id: format!("{stage}-{seq}"),
+        step_seq: seq,
+        stage_id: stage.into(),
+        pack_version: "core@2026.11".into(),
+        workflow_version: "3".into(),
+        role,
+        recommended_tier: ModelTier::Frontier,
+        compiled_brief: format!("## {stage}\nTriage step."),
+        acceptance_checks: vec![],
+        exact_calls: vec![],
+        max_retries: 2,
+        directive_hash: "0".repeat(64),
+        expires_at_ms: 9_999_999_999_999,
+        watermark_id: String::new(),
+        review_vote,
+        output_schema: output_schema.map(str::to_owned),
+        labels: labels.into_iter().map(str::to_owned).collect(),
+    };
+
+    w.mock.set_playbook_directives(
+        DESKTOP_TRIAGE_WORKFLOW_ID,
+        vec![
+            dir_step(1, "triage.mark", Role::Orchestrator, None, None, vec![]),
+            dir_step(2, "triage.context", Role::Developer, None, None, vec![]),
+            dir_step(3, "ambiguity.score", Role::ProductOwner, None, None, vec![]),
+            dir_step(4, "decision.draft", Role::ProductOwner, None, None, vec![]),
+            dir_step(
+                5,
+                "decision.review.developer",
+                Role::Developer,
+                Some(true),
+                Some("review_vote"),
+                vec![],
+            ),
+            dir_step(
+                6,
+                "decision.review.tester",
+                Role::Tester,
+                Some(true),
+                Some("review_vote"),
+                vec![],
+            ),
+            dir_step(
+                7,
+                "decision.review.pentester",
+                Role::Pentester,
+                Some(true),
+                Some("review_vote"),
+                vec![],
+            ),
+            dir_step(
+                8,
+                "decision.review.devops",
+                Role::Devops,
+                Some(true),
+                Some("review_vote"),
+                vec![],
+            ),
+            dir_step(
+                9,
+                "labels.write",
+                Role::Orchestrator,
+                None,
+                None,
+                vec!["tamma:backend-bug", "tamma:p1", "tamma:auto"],
+            ),
+            dir_step(10, "triage.unmark", Role::Orchestrator, None, None, vec![]),
+        ],
+    );
+
+    // 7 AI turns: context, score, draft, then 4 specialist seats (1 reject + 3 approve = 3-1).
+    w.account
+        .next_turn_from(|_| reply("Context gathered.".into()));
+    w.account
+        .next_turn_from(|_| reply(json!({"clarity": "clear"}).to_string()));
+    w.account.next_turn_from(|_| {
+        reply(
+            json!({"kind": "backend-bug", "priority": "p1", "automation": "auto", "split": false})
+                .to_string(),
+        )
+    });
+    // Seat 1 (developer): negative vote!
+    w.account.next_turn_from(|_| {
+        reply(
+            json!({"verdict": "request_changes", "issues": [
+                {"id": "R1", "severity": "blocking", "description": "Check priority."}]})
+            .to_string(),
+        )
+    });
+    // Seats 2, 3, 4 (tester, pentester, devops): approve!
+    for _ in 0..3 {
+        w.account
+            .next_turn_from(|_| reply(json!({"verdict": "approve", "issues": []}).to_string()));
+    }
+
+    let result = w.run(w.executor("acme/ledger#21")).await;
+    assert_eq!(result["status"], "completed", "{result}");
+
+    // Verify all 10 receipts: specialist votes extracted without Role::Reviewer,
+    // `executed_role` present on all 7 AI turns and omitted on all 3 bookkeeping steps.
+    let receipts = w.mock.receipts();
+    assert_eq!(receipts.len(), 10, "{receipts:?}");
+    assert_eq!(receipts[0], json!({"status": "succeeded"})); // triage.mark
+    assert_eq!(
+        receipts[1],
+        json!({"status": "succeeded", "executed_role": CanonicalRole::Developer.as_str()})
+    );
+    assert_eq!(
+        receipts[4],
+        json!({
+            "status": "succeeded",
+            "review_approved": false,
+            "executed_role": CanonicalRole::Developer.as_str(),
+        })
+    );
+    assert_eq!(
+        receipts[5],
+        json!({
+            "status": "succeeded",
+            "review_approved": true,
+            "executed_role": CanonicalRole::Tester.as_str(),
+        })
+    );
+    assert_eq!(
+        receipts[6],
+        json!({
+            "status": "succeeded",
+            "review_approved": true,
+            "executed_role": CanonicalRole::Pentester.as_str(),
+        })
+    );
+    assert_eq!(
+        receipts[7],
+        json!({
+            "status": "succeeded",
+            "review_approved": true,
+            "executed_role": CanonicalRole::Devops.as_str(),
+        })
+    );
+    assert_eq!(receipts[8], json!({"status": "succeeded"})); // labels.write (bookkeeping)
+    assert_eq!(receipts[9], json!({"status": "succeeded"})); // triage.unmark (bookkeeping)
+
+    // Tracker received exact Brain-supplied labels (never `tamma:error`) and `tamma:triaging`
+    // was removed.
+    let after = w.issues.issue("acme/ledger#21").unwrap();
+    assert_eq!(
+        after.labels,
+        vec![
+            "bug",
+            HUMAN_LABEL,
+            "tamma:backend-bug",
+            "tamma:p1",
+            "tamma:auto"
+        ]
+    );
+    assert!(!after.triaging);
+    w.assert_nothing_leaked();
+}
+
+/// D15-2b CT-3: on 2–2 panel reject after max rounds, tracker receives Brain's
+/// `tamma:needs-human` (never stale draft labels); a malformed or failed review turn returns
+/// `needs_revision` / `failed` without wiping the draft and succeeds cleanly on retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ct3_panel_reject_writes_brain_needs_human_and_failed_review_retries_without_wiping_draft()
+{
+    use tamma_brain_client::protocol::CanonicalRole;
     let w = world().await;
     let draft = || {
         reply(
@@ -552,48 +753,135 @@ async fn a_draft_a_review_rejected_or_that_failed_is_never_written_as_labels() {
                 .to_string(),
         )
     };
-    // A review that asks for changes.
-    w.issues.add(issue("acme/ledger#21", &["bug"]));
-    let exec = w.executor("acme/ledger#21");
+
+    // Case 1: 2–2 panel reject → Brain supplies `["tamma:needs-human"]` on `labels.write`.
+    // Tracker must receive `tamma:needs-human`, NOT stale draft labels.
+    w.issues.add(issue("acme/ledger#210", &["bug"]));
+    let exec = w.executor("acme/ledger#210");
     w.account.next_turn_from(move |_| draft());
-    w.account.next_turn_from(|_| {
-        reply(
-            json!({"verdict": "request_changes", "issues": [
-                {"id": "R1", "severity": "blocking", "description": "Wrong kind."}]})
-            .to_string(),
-        )
-    });
-    let drafted = step(&exec, "triage-run-21", "decision.draft", Role::Planner);
-    assert!(drafted
-        .triage
-        .as_ref()
-        .is_some_and(|t| t.automation.is_some()));
-    let review = step(
+    let drafted = step(
         &exec,
-        "triage-run-21",
-        "decision.review.developer",
-        Role::Reviewer,
+        "triage-run-210",
+        "decision.draft",
+        Role::ProductOwner,
     );
-    assert_eq!(review.review_approved, Some(false));
+    assert_eq!(drafted.status, CallStatus::Succeeded);
+    assert_eq!(drafted.executed_role, Some(CanonicalRole::ProductOwner));
+
+    // 2 reject + 2 approve votes across specialist seats.
+    for (stage, role, verdict) in [
+        (
+            "decision.review.developer",
+            Role::Developer,
+            "request_changes",
+        ),
+        ("decision.review.tester", Role::Tester, "approve"),
+        ("decision.review.pentester", Role::Pentester, "reject"),
+        ("decision.review.devops", Role::Devops, "approve"),
+    ] {
+        w.account
+            .next_turn_from(move |_| reply(json!({"verdict": verdict, "issues": []}).to_string()));
+        let vote = step_with(
+            &exec,
+            "triage-run-210",
+            stage,
+            role,
+            Some(true),
+            Some("review_vote"),
+            vec![],
+        );
+        assert_eq!(vote.status, CallStatus::Succeeded, "{stage}");
+        assert_eq!(vote.review_approved, Some(verdict == "approve"), "{stage}");
+        assert_eq!(vote.executed_role, Some(role.canonical()), "{stage}");
+    }
+
+    // Brain rejects after max rounds and instructs `labels.write` with `tamma:needs-human`
+    // (plus an unallowlisted human label that Desktop must filter out).
+    let wrote = step_with(
+        &exec,
+        "triage-run-210",
+        "labels.write",
+        Role::Orchestrator,
+        None,
+        None,
+        vec!["tamma:needs-human", "untrusted-human-label"],
+    );
+    assert_eq!(wrote.status, CallStatus::Succeeded, "{wrote:?}");
+    assert_eq!(wrote.executed_role, None);
+    let labels = w.issues.issue("acme/ledger#210").unwrap().labels;
+    assert_eq!(labels, vec!["bug", "tamma:needs-human"]);
+
+    // Case 2: malformed vote returns `needs_revision` with `review_approved: None` (never
+    // corrupting tally) and does NOT wipe draft; retry succeeds and writes decided labels
+    // even on pre-D15-2b fallback (`labels: []`).
+    w.issues.add(issue("acme/ledger#211", &["bug"]));
+    let exec = w.executor("acme/ledger#211");
+    w.account.next_turn_from(move |_| draft());
     assert_eq!(
-        step(&exec, "triage-run-21", "labels.write", Role::Orchestrator).status,
+        step(
+            &exec,
+            "triage-run-211",
+            "decision.draft",
+            Role::ProductOwner
+        )
+        .status,
         CallStatus::Succeeded
     );
-    let labels = w.issues.issue("acme/ledger#21").unwrap().labels;
-    assert_eq!(labels, vec!["bug", "tamma:error"]);
+    // Malformed vote (no verdict field): must return NeedsRevision and review_approved: None.
+    w.account
+        .next_turn_from(|_| reply("not valid json verdict".to_owned()));
+    let malformed = step_with(
+        &exec,
+        "triage-run-211",
+        "decision.review.pentester",
+        Role::Pentester,
+        Some(true),
+        Some("review_vote"),
+        vec![],
+    );
+    assert_eq!(malformed.status, CallStatus::NeedsRevision, "{malformed:?}");
+    assert_eq!(malformed.review_approved, None, "{malformed:?}");
+    assert_eq!(malformed.executed_role, Some(CanonicalRole::Pentester));
 
-    // A later draft that fails replaces an earlier good one.
+    // Retry succeeds with approve vote.
+    w.account
+        .next_turn_from(|_| reply(json!({"verdict": "approve", "issues": []}).to_string()));
+    let retried = step_with(
+        &exec,
+        "triage-run-211",
+        "decision.review.pentester",
+        Role::Pentester,
+        Some(true),
+        Some("review_vote"),
+        vec![],
+    );
+    assert_eq!(retried.status, CallStatus::Succeeded, "{retried:?}");
+    assert_eq!(retried.review_approved, Some(true));
+
+    // Even without explicit directive.labels (pre-D15-2b Brain fallback), draft was NOT wiped
+    // by the failed/retried review turn.
+    assert_eq!(
+        step(&exec, "triage-run-211", "labels.write", Role::Orchestrator).status,
+        CallStatus::Succeeded
+    );
+    let labels = w.issues.issue("acme/ledger#211").unwrap().labels;
+    assert_eq!(
+        labels,
+        vec!["bug", "tamma:backend-bug", "tamma:p1", "tamma:auto"]
+    );
+
+    // Case 3: a later `decision.draft` that fails replaces an earlier good local fallback draft.
     w.issues.add(issue("acme/ledger#22", &["bug"]));
     let exec = w.executor("acme/ledger#22");
     w.account.next_turn_from(move |_| draft());
     w.account
         .next_turn_from(|_| reply("I could not decide.".to_owned()));
     assert_eq!(
-        step(&exec, "triage-run-22", "decision.draft", Role::Planner).status,
+        step(&exec, "triage-run-22", "decision.draft", Role::ProductOwner).status,
         CallStatus::Succeeded
     );
     assert_eq!(
-        step(&exec, "triage-run-22", "decision.draft", Role::Planner).status,
+        step(&exec, "triage-run-22", "decision.draft", Role::ProductOwner).status,
         CallStatus::NeedsRevision
     );
     let wrote = step(&exec, "triage-run-22", "labels.write", Role::Orchestrator);
@@ -718,11 +1006,11 @@ impl tamma_decide::DecisionEngine for SplitJev {
     }
 }
 
-/// #204: the triage size fork lets Jev choose among small / medium / large / split from
-/// closed facts only; its `split` reaches the draft's receipt and the labels, and nothing the
-/// issue holds is sent to Jev.
+/// D15-2b CT-3: Desktop never rewrites `draft.split` or invokes `triage_size_fork` in Full
+/// mode. Both `split: false` and `split: true` reach Brain untouched even when an acting local
+/// Jev prefers the opposite, and zero `WorkflowFork` deciders are invoked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_triage_size_fork_lets_jev_split_from_abstract_facts_only() {
+async fn ct3_split_override_is_blocked_and_zero_jev_forks_run_in_full_mode() {
     let jev = Arc::new(SplitJev::default());
     let w = world_with(Some(jev.clone())).await;
     w.issues.add(issue("acme/ledger#9", &["bug", HUMAN_LABEL]));
@@ -732,36 +1020,50 @@ async fn the_triage_size_fork_lets_jev_split_from_abstract_facts_only() {
     let result = w.run(w.executor("acme/ledger#9")).await;
     assert_eq!(result["status"], "completed", "{result}");
 
+    // `answer` emits `split: false`; Brain must receive `split: false` untouched even though
+    // `SplitJev` always wants `"split"`.
     let draft = &w.mock.receipts()[3];
-    assert_eq!(draft["triage"]["split"], true, "{draft}");
+    assert_eq!(draft["triage"]["split"], false, "{draft}");
     let after = w.issues.issue("acme/ledger#9").unwrap();
     assert!(
-        after.labels.iter().any(|l| l == "tamma:split"),
+        !after.labels.iter().any(|l| l == "tamma:split"),
         "{:?}",
         after.labels
     );
     w.assert_nothing_leaked();
 
+    // Also verify `split: true` passes through untouched with zero Jev fork calls.
+    w.issues.add(issue("acme/ledger#10", &["bug"]));
+    let exec = w.executor("acme/ledger#10");
+    w.account.next_turn_from(|_| {
+        reply(
+            json!({"kind": "feature", "priority": "p2", "automation": "auto", "split": true})
+                .to_string(),
+        )
+    });
+    let drafted_true = step(&exec, "triage-run-10", "decision.draft", Role::ProductOwner);
+    assert_eq!(
+        drafted_true.triage.as_ref().and_then(|t| t.split),
+        Some(true),
+        "{drafted_true:?}"
+    );
+
+    // Zero Jev `WorkflowFork` invocations during Full-mode runs.
     let states = jev.states.lock().unwrap().clone();
-    let fork: Vec<_> = states
-        .iter()
-        .filter(|s| s.contains("\"triage_size\""))
-        .collect();
-    assert_eq!(fork.len(), 1, "{states:?}");
-    for state in &states {
-        for canary in [TITLE_CANARY, BODY_CANARY, "ledger", HUMAN_LABEL, PROJECT] {
-            assert!(!state.contains(canary), "{canary} reached Jev: {state}");
-        }
-    }
-    let fork: serde_json::Value = serde_json::from_str(fork[0]).unwrap();
-    assert_eq!(fork["fork"]["split_proposed"], false);
-    assert_eq!(fork["option_count"], 4);
+    assert!(
+        states.iter().all(|s| !s.contains("\"triage_size\"")),
+        "Full-mode triage must never invoke triage_size_fork: {states:?}"
+    );
+    assert!(
+        states.is_empty(),
+        "Full-mode triage must record zero Desktop Jev fork invocations: {states:?}"
+    );
 }
 
-/// #204: a triage run restarted after it filed sub-issues still keeps the split cap: the size
-/// fork no longer offers `split` (Jev naming it changes nothing), and nothing is filed again.
+/// D15-2b: a restarted triage run still files sub-issues at most once per run and invokes zero
+/// Desktop Jev `triage_size` forks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_restarted_triage_run_keeps_the_split_cap_of_the_size_fork() {
+async fn a_restarted_triage_run_files_once_and_invokes_zero_jev_forks() {
     let jev = Arc::new(SplitJev::default());
     let w = world_with(Some(jev.clone())).await;
     w.issues.add(issue("acme/ledger#31", &["bug"]));
@@ -771,7 +1073,7 @@ async fn a_restarted_triage_run_keeps_the_split_cap_of_the_size_fork() {
     );
     w.account.next_turn_from(move |_| children.clone());
     let first = w.executor("acme/ledger#31");
-    step(&first, "triage-run-31", "split.decompose", Role::Planner);
+    step(&first, "triage-run-31", "split.decompose", Role::Developer);
     step(&first, "triage-run-31", "split.create", Role::Orchestrator);
     assert_eq!(w.issues.creates().len(), 2);
     drop(first);
@@ -779,20 +1081,21 @@ async fn a_restarted_triage_run_keeps_the_split_cap_of_the_size_fork() {
     // The daemon restarts: a fresh executor with no in-memory triage state.
     let resumed = w.executor("acme/ledger#31");
     w.account.next_turn_from(answer);
-    let draft = step(&resumed, "triage-run-31", "decision.draft", Role::Planner);
+    let draft = step(
+        &resumed,
+        "triage-run-31",
+        "decision.draft",
+        Role::ProductOwner,
+    );
     assert_eq!(
         draft.triage.as_ref().and_then(|t| t.split),
         Some(false),
         "{draft:?}"
     );
-    let states = jev.states.lock().unwrap().clone();
-    let fork: Vec<serde_json::Value> = states
-        .iter()
-        .filter(|s| s.contains("\"triage_size\""))
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
-    assert_eq!(fork.len(), 1, "{states:?}");
-    assert_eq!(fork[0]["option_count"], 3, "split is not offered");
+    assert!(
+        jev.states.lock().unwrap().is_empty(),
+        "zero Jev forks on Full-mode triage"
+    );
     let created = step(
         &resumed,
         "triage-run-31",
@@ -801,6 +1104,107 @@ async fn a_restarted_triage_run_keeps_the_split_cap_of_the_size_fork() {
     );
     assert_eq!(created.triage.as_ref().and_then(|t| t.child_count), Some(2));
     assert_eq!(w.issues.creates().len(), 2, "nothing filed twice");
+}
+
+/// D15-2 CT-3: explicit `review_vote` / `output_schema: "review_vote"` extracts
+/// `review_approved` on ANY specialist role (even outside `desktop-triage` stages and without
+/// `Role::Reviewer`), including `split.review.*` and `split.decide`, while propagating real
+/// `executed_role` from `ProviderHub` admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ct3_specialist_review_votes_extract_without_reviewer_role() {
+    use tamma_brain_client::protocol::CanonicalRole;
+    let w = world().await;
+    w.issues.add(issue("acme/ledger#40", &["bug"]));
+    let exec = w.executor("acme/ledger#40");
+
+    // Triage split review panel seats + orchestrator tie-break (`split.decide`).
+    for (stage, role, verdict) in [
+        ("split.review.product_owner", Role::ProductOwner, "approve"),
+        ("split.review.tester", Role::Tester, "approve"),
+        ("split.review.pentester", Role::Pentester, "request_changes"),
+        ("split.review.devops", Role::Devops, "approve"),
+        ("split.decide", Role::Orchestrator, "approve"),
+    ] {
+        w.account
+            .next_turn_from(move |_| reply(json!({"verdict": verdict, "issues": []}).to_string()));
+        let out = step_with(
+            &exec,
+            "triage-run-40",
+            stage,
+            role,
+            Some(true),
+            Some("review_vote"),
+            vec![],
+        );
+        assert_eq!(out.status, CallStatus::Succeeded, "{stage}");
+        assert_eq!(out.review_approved, Some(verdict == "approve"), "{stage}");
+        assert_eq!(out.executed_role, Some(role.canonical()), "{stage}");
+    }
+
+    // Non-triage Brain step with `output_schema: "review_vote"` on a specialist role
+    // (`Role::Pentester`, NOT `Role::Reviewer`): must still extract `review_approved`.
+    w.account
+        .next_turn_from(|_| reply(json!({"verdict": "approve", "issues": []}).to_string()));
+    let non_triage = step_with(
+        &exec,
+        "non-triage-40",
+        "security.audit.vote",
+        Role::Pentester,
+        None,
+        Some("review_vote"),
+        vec![],
+    );
+    assert_eq!(non_triage.status, CallStatus::Succeeded, "{non_triage:?}");
+    assert_eq!(non_triage.review_approved, Some(true));
+    assert_eq!(non_triage.executed_role, Some(CanonicalRole::Pentester));
+}
+
+/// D15-2b CT-3: Full-mode coding/review/repair failure run records zero invocations of Desktop
+/// Jev `WorkflowFork` deciders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ct3_full_mode_failure_run_records_zero_desktop_jev_fork_invocations() {
+    let jev = Arc::new(SplitJev::default());
+    let w = world_with(Some(jev.clone())).await;
+    w.mock.set_playbook(
+        "full-review-repair-fail",
+        vec![
+            ("implement", Role::Developer, vec![]),
+            ("review", Role::Reviewer, vec![]),
+            ("repair", Role::Repairer, vec![]),
+        ],
+        MARKER,
+    );
+    w.account.next_turn_from(|_| reply("implemented".into()));
+    w.account.next_turn_from(|_| {
+        reply(
+            json!({"verdict": "request_changes", "issues": [
+                {"id": "B1", "severity": "blocking", "description": "Missing check."}]})
+            .to_string(),
+        )
+    });
+    w.account.next_turn_from(|_| reply("repaired".into()));
+
+    let exec = Arc::new(DaemonExecutor::new(
+        Some(w.hub.clone()),
+        Some(w.checkout.clone()),
+        Arc::downgrade(&w.wf),
+        Some(w.work()),
+        w.pids.clone(),
+    ));
+    exec.worktree.set(w.worktree.clone()).unwrap();
+
+    let params = serde_json::from_value(json!({
+        "workflow_id": "full-review-repair-fail",
+        "issue": {"title": "Fix check", "summary": "details", "labels": []},
+        "wait": true,
+    }))
+    .unwrap();
+    let _ = w.svc.run_from_chat(params, exec).await.unwrap();
+    assert!(
+        jev.states.lock().unwrap().is_empty(),
+        "Full-mode coding/review/repair run must invoke zero Desktop Jev forks: {:?}",
+        jev.states.lock().unwrap()
+    );
 }
 
 /// D15-1: a step that ran an AI turn reports the canonical role the hub admitted its dispatch
