@@ -75,6 +75,10 @@ pub struct Limits {
     /// How long the check before merge waits for the asked-items read that review
     /// started on the same change, before it stops that read and starts its own.
     pub early_read_wait: Duration,
+    /// Optional user-configured maximum concurrent top-level sub-threads per project.
+    /// `None` derives the default from hardware capacity (`available_parallelism()`,
+    /// floored at [`crate::orc::subthreads::MIN_DEFAULT_SUBTHREAD_CONCURRENCY`]) per Lawh D-9.
+    pub max_concurrent_subthreads: Option<usize>,
 }
 
 impl Default for Limits {
@@ -87,6 +91,7 @@ impl Default for Limits {
             max_queued_occurrences: 1,
             misfire_grace_ms: 60_000,
             early_read_wait: Duration::from_secs(120),
+            max_concurrent_subthreads: None,
         }
     }
 }
@@ -410,6 +415,9 @@ pub struct WorkflowState {
     /// Runs the Orchestrator's background threads (installed by the host; `None` = a side task
     /// runs inside the turn that asked for it).
     pub(crate) side_quest_runner: Mutex<Option<crate::orc::subthreads::SideQuestRunner>>,
+    /// Optional user-configured concurrency limit for live sub-threads per project (`None` =
+    /// hardware-derived default via `default_subthread_concurrency()`).
+    pub(crate) max_concurrent_subthreads: Mutex<Option<usize>>,
     /// The issue sources behind `issue.*` and alert watchers (installed by the host).
     pub(crate) issues: Mutex<Option<Arc<crate::issue_sources::IssueSources>>>,
     pub(crate) limits: Mutex<Option<Arc<dyn crate::tools::LimitsSource>>>,
@@ -476,6 +484,7 @@ impl Workflows {
         let bounded_interrupt = bounded_conn.get_interrupt_handle();
         crate::orc::begin_boot(&conn)?;
         crate::policy::drop_custom_levels(&conn, &now)?;
+        let initial_subthread_cap = cfg.limits.max_concurrent_subthreads.map(|n| n.max(1));
         let svc = Workflows(Arc::new(WorkflowState {
             store: Arc::new(WorkflowStore {
                 conn: Mutex::new(conn),
@@ -527,6 +536,7 @@ impl Workflows {
             waker: Mutex::new(None),
             ask_wakes: Mutex::new(Vec::new()),
             side_quest_runner: Mutex::new(None),
+            max_concurrent_subthreads: Mutex::new(initial_subthread_cap),
             issues: Mutex::new(None),
             limits: Mutex::new(None),
             thread_switch: Mutex::new(None),
@@ -1045,6 +1055,20 @@ impl Workflows {
         self.store.flush()
     }
 
+    /// Test-only: a slow bounded read, as on a loaded machine. Another thread holds the bounded
+    /// reads' connection for `hold` from the moment this returns.
+    #[cfg(feature = "test-fixtures")]
+    pub fn hold_bounded_reads_for_tests(&self, hold: Duration) {
+        let store = Arc::clone(&self.store);
+        let (held, is_held) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _conn = lock(&store.bounded_conn);
+            let _ = held.send(());
+            std::thread::sleep(hold);
+        });
+        let _ = is_held.recv();
+    }
+
     /// Test-only: holds the held-record writer (a stop before the record is written).
     #[cfg(feature = "test-fixtures")]
     pub fn pause_held_records_for_tests(&self, paused: bool) {
@@ -1104,6 +1128,12 @@ impl Workflows {
     #[cfg(feature = "test-fixtures")]
     pub fn parked_held_records_for_tests(&self) -> std::collections::HashSet<String> {
         self.store.held.parked_keys_for_tests()
+    }
+
+    /// Test-only: held records queued for the writer and not yet written.
+    #[cfg(feature = "test-fixtures")]
+    pub fn queued_held_records_for_tests(&self) -> usize {
+        self.store.held.queued_for_tests()
     }
 
     /// Test-only: a live-dial read on the shared read connection that keeps a query running for
@@ -1718,63 +1748,26 @@ mod tests {
         .unwrap();
     }
 
-    /// #529: a Tamma turn's own start re-checks the thread inside its start transaction, so
-    /// a requirements run opened after the turn's first check still refuses it, with nothing
-    /// written: no work row, no event, no second requirements run. Another thread, or an
-    /// ended run, does not refuse it.
+    /// D15-6b: a second top-level flow starts concurrently in its own sub-thread even while
+    /// another requirements run is open in the same project (no `WORKFLOW.START.REQUIREMENTS_OPEN`
+    /// refusal), and its requirements run is attached to its own flow sub-thread instead of
+    /// `orc:<project>`.
     #[test]
-    fn a_tamma_start_is_refused_in_its_transaction_while_the_thread_has_an_open_run() {
+    fn a_second_flow_starts_concurrently_while_a_requirements_run_is_open() {
         let (_dir, wf) = open_test_workflows();
-        // A real start that gathers requirements (no dry run).
-        let start = |thread: &str| {
-            serde_json::json!({"definition_id": "adl.plan", "project_id": "proj", "brief": "x",
-                "wait": false,
-                "requirements": {"origin": "chat", "request_id": "m-1", "thread_id": thread}})
-        };
-        let rows = |wf: &Workflows| -> (i64, i64, i64) {
-            wf.read(|c| {
-                let count = |table: &str| -> Result<i64> {
-                    Ok(c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?)
-                };
-                Ok((
-                    count("workflows")?,
-                    count("outbox")?,
-                    count("requirements_runs")?,
-                ))
-            })
-            .unwrap()
-        };
         insert_requirements_run(&wf, "req-open", None, "active", "step", "step", None);
-        let before = rows(&wf);
-        for refused in [
-            wf.start_unless_requirements_open(start("orc:proj"), "local:test", "orc:proj"),
-            wf.workflow_start_unless_requirements_open(start("orc:proj"), "local:test", "orc:proj"),
-        ] {
-            let e = refused.unwrap_err();
-            assert_eq!(
-                e.stable_code(),
-                Some(crate::requirements::driver::REQUIREMENTS_OPEN_CODE)
-            );
-            assert_eq!(e.data.unwrap()["requirements_run_id"], "req-open");
-            assert_eq!(rows(&wf), before, "nothing written");
-        }
-
-        // Another thread's open run does not refuse it.
-        wf.start_unless_requirements_open(start("orc:other"), "local:test", "orc:other")
+        let started = wf
+            .workflow_start(
+                serde_json::json!({"definition_id": "adl.plan", "project_id": "proj", "brief": "x",
+                    "wait": false,
+                    "requirements": {"origin": "chat", "request_id": "m-1"}}),
+                "local:test",
+            )
             .unwrap();
-        assert_eq!(rows(&wf).0, before.0 + 1);
-        // Once the run ended, the thread's start goes through.
-        wf.tx(|tx| {
-            tx.execute(
-                "UPDATE requirements_runs SET status = 'completed' WHERE run_id = 'req-open'",
-                [],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-        wf.start_unless_requirements_open(start("orc:proj"), "local:test", "orc:proj")
-            .unwrap();
-        assert_eq!(rows(&wf).0, before.0 + 2);
+        let wf_id = started["workflow_id"].as_str().unwrap();
+        assert_eq!(started["flow_thread_id"], wf_id);
+        assert_ne!(started["flow_thread_id"], "orc:proj");
+        assert_eq!(started["requirements"]["thread_id"], wf_id);
     }
 
     #[test]

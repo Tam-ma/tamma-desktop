@@ -133,6 +133,13 @@ pub fn family(workflow: &str) -> &'static str {
         "adl.requirements" | "desktop-requirements" => "requirements",
         "adl.coding" | "desktop-coding" => "coding",
         "adl.debug" | "desktop-debug" => "debug",
+        "adl.bisect" => "bisect",
+        "adl.flake-hunt" => "flake-hunt",
+        "adl.test-authoring" => "test-authoring",
+        "adl.refactor" => "refactor",
+        "adl.ux-design" => "ux-design",
+        "adl.research" => "research",
+        "adl.new-project" => "new-project",
         w if w == "desktop-issue-cycle" || w.starts_with("tamma-ai.") => "cycle",
         _ => "adl",
     }
@@ -288,12 +295,16 @@ pub fn needs(workflow: &str, stage: &str) -> &'static [InputKind] {
         ("requirements", "incorporate" | "write") => {
             &[Request, Answers, Requirements, ReviewHistory, StageResult]
         }
+        ("requirements", "clarify") => &[Request, Answers, Requirements],
+        ("requirements", "scope-and-nfrs" | "acceptance-criteria") => {
+            &[Request, Answers, Requirements, StageResult]
+        }
         // --- adl.debug / desktop-debug --------------------------------------------------
         ("debug", "intake") => &[Request, Answers, Requirements],
         ("debug", "gather" | "instrument" | "reproduce" | "root_cause") => {
             &[Request, Answers, Requirements, Findings, Evidence]
         }
-        ("debug", "hypothesize" | "experiment" | "root_cause_review") => &[
+        ("debug", "hypothesize" | "hypothesise" | "experiment" | "root_cause_review") => &[
             Request,
             Answers,
             Requirements,
@@ -378,6 +389,62 @@ pub fn needs(workflow: &str, stage: &str) -> &'static [InputKind] {
             Diff,
             Checks,
             ReviewHistory,
+        ],
+        // --- adl.bisect -----------------------------------------------------------------
+        ("bisect", "verify-bounds") => &[Request, Answers, Requirements],
+        ("bisect", "bisect-run") => &[Request, Answers, Requirements, Findings],
+        ("bisect", "culprit-report") => &[Request, Answers, Requirements, Findings, StageResult],
+        // --- adl.flake-hunt -------------------------------------------------------------
+        ("flake-hunt", "reproduce-trials") => &[Request, Answers, Requirements],
+        ("flake-hunt", "classify-fix") => &[Request, Answers, Requirements, Findings],
+        ("flake-hunt", "prove-zero-flakes") => {
+            &[Request, Answers, Requirements, Findings, StageResult]
+        }
+        // --- adl.test-authoring ---------------------------------------------------------
+        ("test-authoring", "pick-targets") => &[Request, Answers, Requirements],
+        ("test-authoring", "characterization" | "write-tests") => {
+            &[Request, Answers, Requirements, TestSpec]
+        }
+        ("test-authoring", "coverage-verify") => {
+            &[Request, Answers, Requirements, TestSpec, StageResult]
+        }
+        ("test-authoring", "review") => &[
+            Request,
+            Answers,
+            Requirements,
+            TestSpec,
+            Findings,
+            StageResult,
+        ],
+        // --- adl.refactor ---------------------------------------------------------------
+        ("refactor", "plan-refactor") => &[Request, Answers, Requirements],
+        ("refactor", "characterization") => &[Request, Answers, Requirements, Plan],
+        ("refactor", "apply-steps") => &[Request, Answers, Requirements, Plan, TestSpec],
+        ("refactor", "prove-tests-unchanged") => {
+            &[Request, Answers, Requirements, TestSpec, StageResult]
+        }
+        ("refactor", "review") => &[Request, Answers, Requirements, Plan, Findings, StageResult],
+        // --- adl.ux-design --------------------------------------------------------------
+        ("ux-design", "user-flows") => &[Request, Answers, Requirements],
+        ("ux-design", "ui-spec-states" | "a11y-review" | "review") => {
+            &[Request, Answers, Requirements, Design]
+        }
+        // --- adl.research ---------------------------------------------------------------
+        ("research", "code-scan") => &[Request, Answers, Requirements],
+        ("research", "history-owners" | "external-docs" | "summarize") => {
+            &[Request, Answers, Requirements, Findings]
+        }
+        // --- adl.new-project ------------------------------------------------------------
+        ("new-project", "requirements" | "architecture") => &[Request, Answers, Requirements],
+        ("new-project", "scaffold") => &[Request, Answers, Requirements, Design],
+        ("new-project", "verify") => &[Request, Answers, Requirements, Design, StageResult],
+        ("new-project", "review") => &[
+            Request,
+            Answers,
+            Requirements,
+            Design,
+            Findings,
+            StageResult,
         ],
         // --- desktop-issue-cycle (Tamma AI): by the role a step runs as ------------------
         ("cycle", "planner") => &[Request, Answers, Requirements],

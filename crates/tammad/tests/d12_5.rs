@@ -1,66 +1,46 @@
-//! P3 at the daemon RPC boundary, with scripted decisions and provider drivers.
+//! D15-5 / CT-5 at the daemon RPC boundary: Jev P3 model sizing is unconditionally removed.
+//!
+//! Even when a decision engine advertises P3 in `Act` mode with a configured `(small, large)`
+//! `role_model_pair`, `provider.routing.select` and `provider.turn.run` make zero P3 calls,
+//! emit no `why_this_model` swap payload, and resolve strictly to the #1 available model in
+//! the canonical role's D13 routing order (while preserving manual pins and quota failover).
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 
 use common::{client, Home};
 use serde_json::{json, Value};
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex},
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
 };
-use tamma_decide::{
-    Answer, DecisionEngine, DecisionMode, DecisionPoint, DecisionState, Evaluation, RulesEngine,
-};
+use tamma_decide::{DecisionEngine, DecisionMode, DecisionPoint, DecisionState, Evaluation};
 use tamma_providers::{driver::ProviderError, drivers::ScriptedFactory, usage::WindowKind};
 use tammad::Client;
 
-#[derive(Debug)]
-struct Script {
-    mode: Mutex<DecisionMode>,
-    // Each evaluation consumes one probability. An unexpected second call fails the test.
-    probabilities: Mutex<VecDeque<f64>>,
+#[derive(Debug, Default)]
+struct ForbiddenP3Engine {
+    p3_calls: AtomicUsize,
 }
 
-impl DecisionEngine for Script {
+impl DecisionEngine for ForbiddenP3Engine {
     fn configure(&self, point: &mut DecisionPoint) {
         if point.id == "P3" {
-            point.mode = *self.mode.lock().unwrap();
-            point.thresholds = [("small".into(), 0.90), ("large".into(), 0.90)].into();
+            point.mode = DecisionMode::Act;
+            point.thresholds = [("small".into(), 0.50), ("large".into(), 0.50)].into();
         }
     }
 
     fn role_model_pair(&self, role: &str) -> Option<(String, String)> {
-        (role == "implementer").then(|| ("mini".into(), "max".into()))
+        matches!(role, "implementer" | "developer").then(|| ("mini".into(), "max".into()))
     }
 
     fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
-        assert_eq!(point.id, "P3");
-        assert!(point.correlation_id.is_some());
-        let small = self
-            .probabilities
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("unexpected evaluation");
-        let mut result = RulesEngine.evaluate(point, state);
-        result.answers.insert(
-            "complexity".into(),
-            Answer::Score {
-                score: 1.0 - small,
-                confidence: small.max(1.0 - small),
-                probabilities: [("0".into(), small), ("1".into(), 1.0 - small)].into(),
-            },
-        );
-        let candidate = point.map_action.unwrap()(point, &result.answers).unwrap();
-        result.engine = "jev".into();
-        result.fallback_reason = None;
-        if point.mode == DecisionMode::Act
-            && candidate.probability >= point.thresholds[&candidate.action]
-        {
-            result.chosen_action = candidate.action;
+        if point.id == "P3" {
+            self.p3_calls.fetch_add(1, Ordering::SeqCst);
+            panic!("D15-5 / Owner Rule 3: Jev P3 model sizing must never be called");
         }
-        result
+        tamma_decide::RulesEngine.evaluate(point, state)
     }
 }
 
@@ -95,16 +75,13 @@ async fn route(c: &mut Client, workflow: &str, task: &str, select: bool) -> Valu
 }
 
 #[tokio::test]
-async fn every_size_hint_sequence_preserves_company_admission() {
+async fn jev_p3_model_sizing_is_unconditionally_removed() {
     let home = Home::new();
     let drivers = ScriptedFactory::new();
-    let script = Arc::new(Script {
-        mode: Mutex::new(DecisionMode::Act),
-        probabilities: Mutex::default(),
-    });
+    let engine = Arc::new(ForbiddenP3Engine::default());
     let mut config = home.config();
     config.providers.factory = drivers.clone();
-    config.decision_engine = Some(script.clone());
+    config.decision_engine = Some(engine.clone());
     let daemon = tammad::start(config).await.unwrap();
     let mut c = client(&daemon).await;
     for (id, driver) in [
@@ -120,135 +97,58 @@ async fn every_size_hint_sequence_preserves_company_admission() {
         .unwrap();
     }
     chain(&mut c, "implementer", &["max", "mini"]).await;
-    // Exhaust every sequence of three binary size decisions, including repeats and reversals.
-    for sequence in 0..8 {
-        let wf = format!("sequence-{sequence}");
-        for bit in 0..3 {
-            let small = sequence & (1 << bit) == 0;
-            let model = if small { "mini" } else { "max" };
-            let task = format!("task {bit}");
-            script
-                .probabilities
-                .lock()
-                .unwrap()
-                .push_back(if small { 0.96 } else { 0.04 });
-            for select in [true, false] {
-                let result = route(&mut c, &wf, &task, select).await;
-                assert_eq!(result["selected"]["instance_id"], "primary", "{result}");
-                assert_eq!(result["selected"]["model"], model);
-                if !select {
-                    assert!(result["output"]
-                        .as_str()
-                        .unwrap()
-                        .contains(&format!("[primary:{model}]")));
-                }
-                assert!(result["why_this_model"]
-                    .as_str()
-                    .unwrap()
-                    .ends_with(&format!("selected {model}.")));
+
+    // Simple and complex tasks alike always pick the #1 model in the role's routing order (`max`).
+    for (wf, task) in [
+        ("simple-task", "fix typo in README"),
+        (
+            "complex-task",
+            "redesign multi-region zero-trust auth and cross-service database migration",
+        ),
+    ] {
+        for select in [true, false] {
+            let result = route(&mut c, wf, task, select).await;
+            assert_eq!(result["selected"]["instance_id"], "primary", "{result}");
+            assert_eq!(result["selected"]["model"], "max", "{result}");
+            assert!(
+                result.get("why_this_model").is_none(),
+                "no P3 why_this_model payload may be emitted: {result}"
+            );
+            if !select {
+                assert!(result["output"].as_str().unwrap().contains("[primary:max]"));
             }
         }
     }
-    // A manual model remains pinned on the subsequent turn.
-    c.call("provider.routing.select", json!({"workflow_id":"pin","role":"implementer","target_instance_id":"primary","target_model":"max"})).await.unwrap();
+
+    // A manual model pin still works on the subsequent turn.
+    c.call(
+        "provider.routing.select",
+        json!({"workflow_id":"pin","role":"implementer","target_instance_id":"primary","target_model":"mini"}),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         route(&mut c, "pin", "easy", false).await["selected"]["model"],
-        "max"
+        "mini"
     );
 
-    for (mode, score) in [
-        (DecisionMode::Observe, 0.99),
-        (DecisionMode::Recommend, 0.99),
-        (DecisionMode::Act, 0.65),
-        (DecisionMode::Off, 0.99),
-    ] {
-        *script.mode.lock().unwrap() = mode;
-        if mode != DecisionMode::Off {
-            script.probabilities.lock().unwrap().push_back(score);
-        }
-        let result = route(&mut c, "fallback", "small change", false).await;
-        assert_eq!(result["selected"]["model"], "max");
-        assert_eq!(
-            result["why_this_model"].is_string(),
-            mode == DecisionMode::Recommend
-        );
-    }
-
-    *script.mode.lock().unwrap() = DecisionMode::Act;
-    script.probabilities.lock().unwrap().push_back(0.99);
-    let preview = route(&mut c, "missing-model", "easy", true).await;
-    assert_eq!(preview["selected"]["model"], "mini");
-    // A chain edit invalidates the preview and admission sees the new model list.
-    chain(&mut c, "implementer", &["max"]).await;
-    script.probabilities.lock().unwrap().push_back(0.99);
-    let denied = route(&mut c, "missing-model", "easy", false).await;
-    assert_eq!(denied["selected"]["instance_id"], "primary");
-    assert_eq!(denied["selected"]["model"], "max");
-
-    chain(&mut c, "reviewer", &["max", "mini"]).await;
-    let no_pair = c
-        .call(
-            "provider.turn.run",
-            json!({"workflow_id":"no-pair","role":"reviewer","input":"easy"}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(no_pair["selected"]["model"], "max");
-
-    // A real quota error still advances to the next subscription in the configured order.
+    // A real quota error still advances to the next subscription's #1 model in the configured order.
     drivers
         .account("primary")
         .fail_next_turn(ProviderError::quota("weekly", WindowKind::Weekly, None));
-    script.probabilities.lock().unwrap().push_back(0.98);
     let exhausted = route(&mut c, "exhaustion", "easy", false).await;
     assert_eq!(
         exhausted["selected"]["instance_id"], "sibling",
         "{exhausted}"
     );
-    assert_eq!(exhausted["selected"]["model"], "mini");
+    assert_eq!(exhausted["selected"]["model"], "max", "{exhausted}");
+    assert!(exhausted.get("why_this_model").is_none(), "{exhausted}");
     assert_eq!(exhausted["attempts"].as_array().unwrap().len(), 2);
-    let mut after = json!("0");
-    let mut matching_events = Vec::new();
-    loop {
-        let page = c
-            .call("events.replay", json!({"after_seq":after,"limit":128}))
-            .await
-            .unwrap();
-        matching_events.extend(
-            page["events"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|event| {
-                    event["payload"]["workflowId"] == "exhaustion"
-                        && event["payload"]["why_this_model"].is_string()
-                        && event["payload"]["model"] == "mini"
-                })
-                .cloned(),
-        );
-        if page["has_more"] != true {
-            break;
-        }
-        after = page["next_after_seq"].clone();
-    }
-    let selected = matching_events
-        .iter()
-        .find(|event| event["type"] == tamma_providers::events::ROUTING_SELECTED)
-        .unwrap();
-    let completed = matching_events
-        .iter()
-        .find(|event| event["type"] == tamma_providers::events::TURN_COMPLETED)
-        .unwrap();
-    assert_eq!(selected["payload"]["instanceId"], "sibling");
+
     assert_eq!(
-        completed["payload"]["why_this_model"],
-        exhausted["why_this_model"]
+        engine.p3_calls.load(Ordering::SeqCst),
+        0,
+        "Jev P3 must never be invoked"
     );
-    assert!(completed["payload"]["operation_id"].is_string());
-    assert_eq!(
-        completed["payload"]["operation_id"],
-        selected["payload"]["operation_id"]
-    );
-    assert!(script.probabilities.lock().unwrap().is_empty());
     daemon.shutdown().await;
 }

@@ -1291,6 +1291,9 @@ impl Workflows {
     /// Dry run: what would happen if `project_id` called `tool_name` now (rules only, no audit,
     /// no remote decider, nothing runs).
     pub fn builtin_tool_preview(&self, project_id: &str, tool_name: &str) -> Result<Decision> {
+        if crate::orch_tools::orch_tool(tool_name).is_some() {
+            return self.orch_tool_preview(project_id, tool_name);
+        }
         let tool = builtin_tool(tool_name)
             .ok_or_else(|| WorkflowError::invalid(format!("unknown tool `{tool_name}`")))?;
         let (req, dial) = self.tool_request(project_id, tool, None)?;
@@ -1316,20 +1319,7 @@ impl Workflows {
         args: Value,
         claim: Option<&str>,
     ) -> Result<Value> {
-        self.builtin_tool_call_with(caller, tool_name, args, claim, None)
-    }
-
-    /// [`Self::builtin_tool_call`] for a Tamma turn's own call: an `issue.work` it makes is
-    /// refused, in the start's own transaction, while `thread` has an open requirements run
-    /// (#529).
-    pub(crate) fn builtin_tool_call_unless_requirements_open(
-        &self,
-        caller: &ToolCaller,
-        tool_name: &str,
-        args: Value,
-        thread: &str,
-    ) -> Result<Value> {
-        self.builtin_tool_call_with(caller, tool_name, args, None, Some(thread))
+        self.builtin_tool_call_with(caller, tool_name, args, claim)
     }
 
     fn builtin_tool_call_with(
@@ -1338,8 +1328,10 @@ impl Workflows {
         tool_name: &str,
         args: Value,
         claim: Option<&str>,
-        unless_open_on: Option<&str>,
     ) -> Result<Value> {
+        if crate::orch_tools::orch_tool(tool_name).is_some() {
+            return self.orch_tool_call(caller, tool_name, args);
+        }
         let project_id = caller.project_id().to_owned();
         crate::service::stable_id("project_id", &project_id)?;
         let tool = builtin_tool(tool_name)
@@ -1461,7 +1453,7 @@ impl Workflows {
             self.tool_event(caller, tool, json!({"switchKind": result["switch_kind"]}))?;
             result
         } else {
-            self.run_builtin(caller, tool, planned, claim, unless_open_on)?
+            self.run_builtin(caller, tool, planned, claim)?
         };
         Ok(with(base, json!({"status": "completed", "result": result})))
     }
@@ -1552,12 +1544,17 @@ impl Workflows {
         match decision.outcome {
             DecisionOutcome::Refuse => Ok(Governed::Stop(with(
                 base,
-                json!({"status": "denied", "reason": decision.reason.message()}),
+                json!({
+                    "status": "denied",
+                    "code": crate::orch_tools::RefusalCode::PolicyDenied.as_str(),
+                    "reason": decision.reason.message(),
+                }),
             ))),
             DecisionOutcome::Escalate if !human && !answered => Ok(Governed::Stop(with(
                 base,
                 json!({
                     "status": "needs_you",
+                    "code": crate::orch_tools::RefusalCode::ApprovalRequired.as_str(),
                     "reason": decision.reason.message(),
                     "message": format!("{} needs your OK at the current automation level.", tool.step),
                 }),
@@ -1576,7 +1573,6 @@ impl Workflows {
         tool: &BuiltinTool,
         planned: Planned,
         claim: Option<&str>,
-        unless_open_on: Option<&str>,
     ) -> Result<Value> {
         let project_id = caller.project_id();
         let ctx = || -> Result<IssueContext> {
@@ -1615,7 +1611,7 @@ impl Workflows {
                 self.tool_event(caller, tool, json!({"issue": found.reference, "comments": found.comments.len(), "linkedPrs": found.linked_prs.len()}))?;
                 Ok(found.to_tool_json())
             }
-            Planned::Work(issue) => self.intake_run(caller, &issue, claim, unless_open_on),
+            Planned::Work(issue) => self.intake_run(caller, &issue, claim),
             Planned::IssueUpdate(issue, change, command_id) => {
                 // A bare number means the project's own tracker; resolve it first so the
                 // intake records below use the same key as the issue they describe.

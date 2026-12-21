@@ -524,28 +524,18 @@ impl tamma_decide::DecisionEngine for SizesSmall {
     fn evaluate(
         &self,
         point: &tamma_decide::DecisionPoint,
-        state: &tamma_decide::DecisionState,
+        _state: &tamma_decide::DecisionState,
     ) -> tamma_decide::Evaluation {
-        let small = 0.99;
-        let mut result = tamma_decide::RulesEngine.evaluate(point, state);
-        result.answers.insert(
-            "complexity".into(),
-            tamma_decide::Answer::Score {
-                score: 1.0 - small,
-                confidence: small,
-                probabilities: [("0".into(), small), ("1".into(), 1.0 - small)].into(),
-            },
+        panic!(
+            "D15-5 / Owner Rule 3: Jev P3 model sizing must never be invoked (got {})",
+            point.id
         );
-        let candidate = point.map_action.unwrap()(point, &result.answers).unwrap();
-        result.engine = "jev".into();
-        result.fallback_reason = None;
-        result.chosen_action = candidate.action;
-        result
     }
 }
 
-/// Model sizing never moves a pinned turn off its model: a strict pin to `m2` stays on `m2`
-/// while the same unpinned turn is sized down to `m`.
+/// D15-5 / Owner Rule 3: Jev P3 model sizing is unconditionally removed.
+/// Both unpinned and pinned turns select strictly from the canonical role's D13 order
+/// (`m2` first, never swapped to `m`) and never invoke Jev P3.
 #[test]
 fn model_sizing_never_swaps_a_pinned_model() {
     let dir = tempfile::tempdir().unwrap();
@@ -557,8 +547,12 @@ fn model_sizing_never_swaps_a_pinned_model() {
         }),
         Some(Arc::new(SizesSmall)),
     );
-    let sized = hub.run_turn(chat("sized", None)).unwrap();
-    assert_eq!(sized["selected"]["model"], "m", "sizing is active: {sized}");
+    let unpinned = hub.run_turn(chat("sized", None)).unwrap();
+    assert_eq!(
+        unpinned["selected"]["model"], "m2",
+        "role order #1 must always win (no Jev P3 sizing): {unpinned}"
+    );
+    assert!(unpinned.get("why_this_model").is_none(), "{unpinned}");
     let v = hub.run_turn(strict("vote", "first", "m2")).unwrap();
     assert_eq!(
         (&v["selected"]["instance_id"], &v["selected"]["model"]),

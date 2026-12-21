@@ -2,8 +2,10 @@
 //! that reaches the fallback log line first could hide it from this test's scoped subscriber.
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
+#[path = "support/walk_budget.rs"]
+mod walk_budget;
 use tamma_decide::decision::ActionTrait;
-use tamma_decide::matrix::{classify_step, shipped_matrix, MatchContext, ToolCall};
+use tamma_decide::matrix::{classify_step, shipped_matrix, ToolCall};
 
 #[test]
 fn an_interrupted_activity_subscriber_returns_an_unknown_step_for_personal_review() {
@@ -29,7 +31,7 @@ fn an_interrupted_activity_subscriber_returns_an_unknown_step_for_personal_revie
     let call = ToolCall::Mcp {
         tool_name: "fixture.lookup".into(),
     };
-    let ctx = MatchContext::default().with_log_fallbacks(true);
+    let ctx = walk_budget::default_ctx().with_log_fallbacks(true);
     let result = tracing::subscriber::with_default(InterruptedActivity, || {
         classify_step(shipped_matrix(), &ctx, std::slice::from_ref(&call))
     });
